@@ -53,21 +53,11 @@ export function CoverageBar({ series, axis }: { series: Series; axis: Axis }) {
   </span>;
 }
 
-const BINS = 120;
-
-/** Many series on one axis: each slice is as bright as the share of the dataset's instruments that have rows there. */
-export function CoverageDensity({ series, axis }: { series: Series[]; axis: Axis }) {
-  const step = (axis.to - axis.from) / BINS;
-  const spans = series.map(item => [day(item.from), day(item.to)]);
-  const cells = Array.from({ length: BINS }, (_, index) => {
-    const mid = axis.from + step * (index + .5);
-    return spans.filter(([from, to]) => from <= mid && to >= mid).length / series.length;
-  });
-  const gaps = series.flatMap(item => item.gaps.filter(gap => gap.fillable).map(gap => at(axis, gap.from)));
-  const failed = series.some(item => item.status === "failed"), behind = series.some(item => item.status === "behind");
+/** Many series on one axis: each slice is as bright as the share of the dataset's instruments that have rows there
+    (Market counts the shares on the overview's axis, axisFrom the earliest dataset's first day to today). */
+export function CoverageDensity({ shares, end }: { shares: number[]; end: "failed" | "behind" | null }) {
   return <span className="market-density" aria-hidden="true">
-    {cells.map((share, index) => <i key={index} style={{ opacity: share === 0 ? 0 : .25 + share * .75 }} />)}
-    {gaps.map((left, index) => <b key={index} className="market-bar-gap" style={{ left: `${left}%` }} />)}
-    {(failed || behind) && <b className="market-density-end" data-status={failed ? "failed" : "behind"} />}
+    {shares.map((share, index) => <i key={index} style={{ opacity: share === 0 ? 0 : .25 + share * .75 }} />)}
+    {end && <b className="market-density-end" data-status={end} />}
   </span>;
 }

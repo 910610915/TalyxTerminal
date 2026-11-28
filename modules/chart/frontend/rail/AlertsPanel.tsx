@@ -38,10 +38,9 @@ function AlertList({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
         const failed = alert.state === "paused" && alert.reason;
         return <div key={alert.id} className="chart-alert-item" role="listitem">
           <div className="chart-alert-text">
-            <span className="chart-alert-title">{target}</span>
+            <span className="chart-alert-title">{target} {running && alert.source && <span className="chart-muted chart-alert-recovering">{t("Paused until data resumes")}</span>}</span>
             <span className="chart-muted">{alert.name || alert.message}</span>
             {failed && <span className="chart-alert-error">{alert.reason!.message}</span>}
-            {running && alert.source && <span className="chart-muted">{alert.source.message}</span>}
           </div>
           <span className="chart-alert-tags">
             {alert.outdated && <TxTag tone="watch">{t("Uses an older version")}</TxTag>}

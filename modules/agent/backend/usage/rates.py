@@ -17,7 +17,8 @@ from talyx_sdk.network import (
     NetworkConfigurationError,
     NetworkRouteChanged,
     await_network_route,
-    system_http_proxy_url,
+    proxy_fingerprint,
+    system_route,
 )
 
 # Frankfurter's free, keyless mirror of the ECB reference rates: one record per currency, each per 1 EUR.
@@ -57,15 +58,16 @@ class ExchangeRates:
         self.latest = value
 
     async def refresh(self):
-        proxy = system_http_proxy_url()
+        fingerprint = proxy_fingerprint()
+        route = await asyncio.to_thread(system_route, SOURCE)
 
         async def fetch():
-            async with httpx2.AsyncClient(proxy=proxy, trust_env=False, verify=ssl.create_default_context(), timeout=30) as client:
+            async with httpx2.AsyncClient(proxy=route.proxy, trust_env=False, verify=ssl.create_default_context(), timeout=30) as client:
                 response = await client.get(SOURCE)
                 response.raise_for_status()
                 return response.json()
 
-        records = await await_network_route(fetch, proxy)
+        records = await await_network_route(fetch, fingerprint)
         per_euro = {"EUR": "1"}
         for record in records:
             rate = Decimal(str(record["rate"]))

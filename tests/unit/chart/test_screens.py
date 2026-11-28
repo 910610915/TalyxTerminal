@@ -103,8 +103,9 @@ def test_a_screen_run_can_be_cancelled_and_crossing_looks_at_the_bar_before(tmp_
     asyncio.run(main())
 
 
-def test_a_run_chart_stopped_in_is_failed_on_the_next_start_and_runs_again(tmp_path):
-    """Its task ended with the process: the panel would show Cancel for good, and cancel found nothing to stop."""
+def test_a_run_chart_stopped_in_is_stopped_on_the_next_start_and_runs_again(tmp_path):
+    """Its task ended with the process: the panel would show Cancel for good, and cancel found nothing to stop. It shows
+    as stopped, as when its workspace closes, keeping what it found, not as failed."""
     async def main():
         market = FakeMarket()
         market.histories = {BTC["instrumentId"]: history(5, 200.0)}
@@ -117,7 +118,7 @@ def test_a_run_chart_stopped_in_is_failed_on_the_next_start_and_runs_again(tmp_p
         await app.close()  # its task goes with it; the stored run still says running
         again = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
         run = again.screens.get("w1", saved["id"])["lastRun"]
-        assert run["state"] == "failed" and run["finishedAt"] is not None and run["error"]
+        assert run["state"] == "cancelled" and run["finishedAt"] is not None and run["error"] is None
         market.read_gate = None
         await again.run_screen("w1", ScreenId(screenId=saved["id"]))
         assert (await finished(again, saved["id"]))["lastRun"]["state"] == "completed"

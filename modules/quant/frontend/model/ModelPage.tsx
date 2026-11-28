@@ -11,6 +11,7 @@ import type { ShellState } from "../QuantShell";
 import { LongRunConfirm, isLong } from "../shared/LongRun";
 import { modelApi, type CheckAnswer, type DeepEnvironment, type HeldOutPlan, type ModelPrep, type ModelRun, type RunList, type Vary } from "./api";
 import type { FactorFields } from "../factor/api";
+import type { ModelCheckData, ModelCheckProgressEvent } from "../../public/ts/types";
 import { ComparePane } from "./ComparePane";
 import { Experiments } from "./Experiments";
 import { FirstRun, NoResultsYet, type FirstLine } from "../shared/FirstRun";
@@ -101,6 +102,10 @@ export function ModelPage({ctx, api, detail, onDetail, state, update, title, men
   // ---------------------------------------------------------------- the check
   const [check, setCheck] = useState<CheckAnswer | null>(null);
   const [checking, setChecking] = useState(false);
+  // While the check fetches its data (minutes for hundreds of names, longer behind another fetch of them) the band says how far and what it waits for.
+  const [fetching, setFetching] = useState<ModelCheckData | null>(null);
+  useEvent(ctx, "quant.model_check_progress", payload => {const event = payload as unknown as ModelCheckProgressEvent; if (event.objectId === detail.id) setFetching(event.data);});
+  useEffect(() => {if (!checking) setFetching(null);}, [checking]);
   const serial = useRef(latestOnly()), newCard = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const checkNow = useCallback((params: Record<string, ParamValue>, groups: Vary[], save: boolean, data = detail.settings.data) => {
@@ -316,7 +321,7 @@ export function ModelPage({ctx, api, detail, onDetail, state, update, title, men
         onSelect={id => update({runId: id})} onStar={run => void mapi.annotate(run.id, {starred: !run.starred}).then(() => loadRuns(), fail)} error={fail} onHeldOut={() => void mapi.heldOutPlan(selected.id).then(plan => setConfirm({run: selected, plan}), fail)} onUseSettings={() => void useRun(selected.id).catch(fail)} /> : list !== null && runs.length === 0 ? <NoResultsYet lines={firstLines} toWork={() => update({modelView: undefined} as Partial<ShellState>)} /> : <TxEmpty title={t("No runs yet")} />) : <>
         {prep === null && <div className="mx-prepbox" style={prepFlex}><div className="mx-none"><TxSkeleton width="60%" /></div></div>}
         {prep && <div className="mx-prepbox" style={prepFlex}>
-          <Prep dataBasics={<DataInline ctx={ctx} api={api} data={detail.settings.data} onSave={async next => {onDetail(await api.settings(detail.id, {data: next})); void loadPrep(); checkNow(draft, vary, false, next);}} />} deep={deep} onInstallDeep={installDeep} onCancelDeep={cancelDeep} fields={fields} inspect={(input, feature) => mapi.inspect(detail.id, {input, ...(feature ? {feature} : {})})} prep={prep} values={draft} base={baseRun ? baseRun.params : null} baseNumber={baseRun?.number ?? null} width={mode} check={check} checking={checking} vary={vary} onVary={changeVary}
+          <Prep dataBasics={<DataInline ctx={ctx} api={api} data={detail.settings.data} onSave={async next => {onDetail(await api.settings(detail.id, {data: next})); void loadPrep(); checkNow(draft, vary, false, next);}} />} deep={deep} onInstallDeep={installDeep} onCancelDeep={cancelDeep} fields={fields} inspect={(input, feature) => mapi.inspect(detail.id, {input, ...(feature ? {feature} : {})})} prep={prep} values={draft} base={baseRun ? baseRun.params : null} baseNumber={baseRun?.number ?? null} width={mode} check={check} checking={checking} fetching={fetching} vary={vary} onVary={changeVary}
             baseRun={baseRun?.run ?? null} onRevert={(name, value) => {const next = {...draft, [name]: value}; setDraft(next); checkNow(next, vary, true);}}
             onChange={change} onRun={saveRun} onHeldOut={saveHeldOut} onReset={() => baseRun && (setDraft(baseRun.params), checkNow(baseRun.params, vary, true))} onWidth={setWidth}
             onWriteCode={() => void mapi.writeCode(detail.id).then(() => api.read(detail.id).then(next => {onDetail(next); update({side: "code"}); void loadPrep();}), fail)} onGo={group => document.querySelector(`[data-group="${group}"]`)?.scrollIntoView()} /></div>}

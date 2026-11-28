@@ -45,16 +45,15 @@ function Usage({settings,client}:{settings:AgentSettings;client:AgentClient}){
         </tr>;})}</tbody></TxTable></div></TxSettingsGroup>
   </TxSettingsPage>;
 }
-// Spent is in the limit's currency, other currencies converted; null while missingRates have no exchange rate.
-type Spending = {spent:string|null;missingRates:string[];bots:{groupId:string;name:string;currency:string;monthlyLimit:string;spent:string|null;missingRates:string[]}[];unpriced:UsageGroup[]};
+// Spent is in the limit's currency, other currencies converted; null before the first exchange rates.
+type Spending = {spent:string|null;bots:{groupId:string;name:string;currency:string;monthlyLimit:string;spent:string|null}[];unpriced:UsageGroup[]};
 function Limit({settings,client,refresh,models}:{settings:AgentSettings;client:AgentClient;refresh:()=>Promise<void>;models:()=>void}){
   const limit=settings.usage.monthlyLimit, currency=settings.usage.currency;
   const [enabled,setEnabled]=useState(limit!==null),[amount,setAmount]=useState(limit??""),[data,setData]=useState<Spending|null>(null),[error,setError]=useState("");
   useEffect(()=>{void client.settings<Spending>("spending").then(setData).catch(e=>setError(errorText(e)));},[client,limit]);
   const save=(v:string|null)=>{void client.settings("usage",{...settings.usage,monthlyLimit:v}).then(refresh).catch(e=>setError(errorText(e)));};
-  const meter=(title:string,used:{spent:string|null;missingRates:string[]},ceiling:number,unit=currency)=>{
-    if(used.spent===null)return <div key={title} className="sm-meter"><div className="sm-meter-copy"><span className="sm-meter-title">{title}</span>
-      <span className="sm-meter-sub">{t("No exchange rate for {currencies} yet", { currencies: used.missingRates.join(", ") })}</span></div></div>;
+  const meter=(title:string,used:{spent:string|null},ceiling:number,unit=currency)=>{
+    if(used.spent===null)return <div key={title} className="sm-meter"><div className="sm-meter-copy"><span className="sm-meter-title">{title}</span><span className="sm-meter-sub">—</span></div></div>;
     const spent=Number(used.spent),percent=ceiling>0?spent/ceiling*100:100;return <div key={title} className="sm-meter"><div className="sm-meter-copy"><span className="sm-meter-title">{title}</span>
     <span className="sm-meter-sub">{t("{spent} of {limit}", { spent: money(spent,unit), limit: money(ceiling,unit) })}</span></div><TxProgress value={Math.min(100,percent)} className="sm-meter-bar"/><span className="sm-meter-share">{t("{percent}% used", { percent: Math.round(percent) })}</span></div>;};
   return <TxSettingsPage>{error&&<TxAlert title={t("Spending limit")}>{error}</TxAlert>}

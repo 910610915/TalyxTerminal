@@ -7,6 +7,12 @@ import dataclasses
 from pathlib import Path
 
 from talyx_sdk.i18n import t
+from talyx_sdk.network import (
+    NetworkRouteChanged,
+    await_network_route,
+    proxy_fingerprint,
+    retire_network_connections,
+)
 
 from vocabulary.instruments import MarketInstrument
 
@@ -87,6 +93,27 @@ class Market:
             self.instruments.start_loading()
             self.track_task(asyncio.ensure_future(self._after_loading()))
         self.track_task(asyncio.ensure_future(self._housekeeping()))
+        self.track_task(asyncio.create_task(self._watch_routes()))
+
+    async def _watch_routes(self) -> None:
+        while True:
+            fingerprint = await in_worker(proxy_fingerprint)
+            try:
+                await await_network_route(asyncio.Event().wait, fingerprint)
+            except NetworkRouteChanged:
+                await self.route_changed()
+
+    async def route_changed(self) -> None:
+        retire_network_connections()
+        await in_worker(self.store.clear_region_refusals)
+        for source_id, entry in self.registry.entries.items():
+            if entry.failed and entry.failed.get("status") in (403, 451):
+                entry.failed = None
+            tested = self.admin.last_tests.get(source_id)
+            if tested and tested["tests"][0]["httpStatus"] in (403, 451):
+                del self.admin.last_tests[source_id]
+        self.sessions.retry_region_refusals()
+        self.quotes.retry_region_refusals()
 
     async def _after_loading(self) -> None:
         loads = [task for task in self.instruments._loads.values() if not task.done()]
@@ -209,7 +236,8 @@ class Market:
                 continue
             mine = documents.read(survivor_id)
             if mine is None or len(theirs.get("rows", [])) > len(mine.get("rows", [])):
-                documents.write(survivor_id, theirs)
+                # The survivor's revision only moves on, so a reader that froze its document sees the change.
+                documents.write(survivor_id, theirs if mine is None else {**theirs, "revision": max(theirs["revision"], mine["revision"] + 1)})
             documents.delete(merged_id)
 
     def _better(self, record: dict | None, key, theirs: dict, mine: dict) -> bool:

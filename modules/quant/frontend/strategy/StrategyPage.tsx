@@ -413,7 +413,7 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
                 onSelect={id => update({runId: id})} onOpen={id => update({runId: id, strategyTab: undefined})} onTick={(id, on) => setTicked(current => {const next = new Set(current); if (on) next.add(id); else next.delete(id); return next;})} /></div>
               : selected === null ? runs === null ? <div className="fx-pad"><TxSkeleton width="40%" /></div> : <FirstRun lines={firstLines} />
               : <>
-                {run !== null && run.failure !== null ? <FailedBlock run={run} onLine={goLine} />
+                {run !== null && run.failure !== null ? <FailedBlock run={run} onLine={goLine} onRetry={() => void api.retryRun(run.id).then(() => loadRuns(), fail)} />
                   : run !== null && (run.kind === "sweep" || run.kind === "walk") ? (run.notes.length > 0 ? <div className="qx-notes" role="status">{run.notes.map((note, index) => <span key={index}>{note}</span>)}</div> : null)
                   : work !== null ? <KeyNumbersRow work={work} go={goSection} />
                   : run !== null && isActive(selected) && run.state === "running" && run.kind === "backtest" ? <LiveRun run={run.progress} name={liveName} kind={liveKind} benchmark={liveBenchmark} />

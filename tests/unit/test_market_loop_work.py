@@ -83,3 +83,37 @@ def test_a_live_row_is_written_as_the_same_text_without_arrow():
     assert bars._short_text(times) == bars._column_text(times, False)
     row = {"time": times[:1], "open": values[:1], "close": values[-2:-1]}
     assert bars.to_wire(row) == {"time": ["0"], "open": bars._column_text(values[:1], False), "close": [None]}
+
+
+def test_a_venues_market_list_is_parsed_off_the_event_loop(tmp_path, monkeypatch):
+    """Loading Binance's market list parsed every market on Market's event loop (0.4-0.75 s with charts and quotes
+    stopped); it is fetched and parsed in a worker thread and handed to the venue's client whole."""
+    from ccxt.base.exchange import Exchange
+
+    from modules.market.backend.app import Market
+    from tests.fixtures.market.replay import CcxtReplay, ReplayEgress
+
+    parsed_on = []
+    original = Exchange.set_markets
+
+    def set_markets(self, *args, **kwargs):
+        parsed_on.append(threading.current_thread() is threading.main_thread())
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Exchange, "set_markets", set_markets)
+    CcxtReplay(monkeypatch, ("binance", "markets"))
+
+    async def scenario():
+        market = Market(None, tmp_path, egress=ReplayEgress(("binance", "files")))
+        await market.start(load_catalogs=False)
+        try:
+            source = market.registry.entry("binance").source
+            markets = await source.markets("binance")
+            assert "BTC/USDT" in markets and source.client("binance").markets_by_id
+            # The live client takes the same list rather than loading its own.
+            assert source.pro_client("binance").markets is markets
+        finally:
+            await market.close()
+
+    asyncio.run(scenario())
+    assert parsed_on and not any(parsed_on)

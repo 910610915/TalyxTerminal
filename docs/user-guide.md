@@ -88,7 +88,7 @@ Sources that need your key:
 - **Alpaca** (free account): US intraday bars back to 2016, and code changes so a renamed company stays one instrument.
 - **Sharadar (Nasdaq Data Link)**, paid: US daily prices and delisted US stocks, so past S&P 500 members that were delisted or acquired have prices.
 - **Tushare Pro**, paid: A-share daily bars, monthly index weights, share counts.
-- **Databento**, paid per use: US equity bars from the chosen dataset (**XNAS.ITCH**, **DBEQ.BASIC**, **EQUS.MINI**, **EQUS.SUMMARY**).
+- **Databento**, paid per use: US equity bars from the chosen dataset: **XNAS.ITCH** (Nasdaq only, from May 2018), **EQUS.MINI** (several exchanges and ATSs combined, from March 2023) or **EQUS.SUMMARY** (daily bars only). Databento retired **DBEQ.BASIC**; if you had chosen it, TALYX switches the setting to EQUS.MINI, its successor.
 
 For these four, set **Requests per minute** to your plan's limit; Market paces its requests accordingly. **Interactive Brokers (IB Gateway)** and **Futu (OpenD)** can serve history through their local apps.
 

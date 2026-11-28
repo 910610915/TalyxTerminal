@@ -11,10 +11,19 @@ import aiohttp
 import trafilatura
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
-from talyx_sdk.network import await_network_route, system_http_proxy_url
+from talyx_sdk.network import await_network_route, proxy_fingerprint, system_client_session
 from yarl import URL
 
 MAX_BYTES = 2 * 1024 * 1024
+FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _literal(host):
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 async def public_target(url):
@@ -25,8 +34,9 @@ async def public_target(url):
             raise ValueError("Only public HTTP(S) pages on standard ports can be read")
         addresses = await asyncio.get_running_loop().getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
         ips = [ipaddress.ip_address(item[4][0]) for item in addresses]
-        if any(address in ipaddress.ip_network("198.18.0.0/15") for address in ips if address.version == 4):
-            raise ContractError("network_dns_unverifiable", t("The active network returns reserved DNS addresses; configure real DNS in the TUN to verify public web targets"))
+        if ips and all(address in FAKE_IP for address in ips) and not _literal(parsed.hostname):
+            # A TUN's fake-IP DNS (Clash, mihomo): the TUN resolves the name itself, so the page is asked by name.
+            return url, parsed.hostname, parsed.netloc
         if not ips or any(not address.is_global for address in ips):
             raise ValueError("Web reading cannot access local, private or reserved services")
         return str(URL(url).with_host(str(ips[0]))), parsed.hostname, parsed.netloc
@@ -36,15 +46,15 @@ async def public_target(url):
 
 class WebReader:
     async def read(self, url):
-        proxy = system_http_proxy_url()
+        fingerprint = proxy_fingerprint()
         async def fetch():
             current = url
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30),
-                    trust_env=False, cookie_jar=aiohttp.DummyCookieJar()) as client:
+            async with system_client_session(timeout=aiohttp.ClientTimeout(total=30),
+                    cookie_jar=aiohttp.DummyCookieJar()) as client:
                 for hop in range(6):
                     pinned, hostname, host = await public_target(current)
                     async with client.get(pinned, headers={"Host": host, "User-Agent": "TALYX-WebReader/1.0"},
-                            proxy=proxy, server_hostname=hostname if urlsplit(current).scheme == "https" else None,
+                            server_hostname=hostname,
                             allow_redirects=False) as response:
                         if response.status in {301, 302, 303, 307, 308}:
                             if hop == 5 or "Location" not in response.headers:
@@ -74,6 +84,6 @@ class WebReader:
                                 "summary": text[:1600], "characters": len(text)}
             raise ContractError("unavailable", t("The page did not produce a readable response"))
         try:
-            return await await_network_route(fetch, proxy)
+            return await await_network_route(fetch, fingerprint)
         except (aiohttp.ClientError, TimeoutError, UnicodeError) as error:
             raise ContractError("network_error", t("Page reading failed; check the page and network")) from error

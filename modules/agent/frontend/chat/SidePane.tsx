@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 import { useEffect, useRef, type ReactNode } from "react";
 import { TxButton, TxIcon } from "@talyx/sdk";
-import type { ItemActions, PaneSection } from "./Items";
+import { subagentSummary, type ItemActions, type PaneSection } from "./Items";
 import { DragEdge, useDragWidth } from "./resize";
 import type { Chat, SubAgent, Task } from "./model";
 
@@ -26,9 +26,10 @@ export function SidePane({ chat, focus, actions, agent, onAgent }: {
   const sections = useRef<Record<PaneSection, HTMLElement | null>>({ agents: null, changes: null });
   useEffect(() => { if (focus) sections.current[focus.section]?.scrollIntoView({ block: "nearest" }); }, [focus?.n]);
 
-  // Running first, then the rest in the order they started tasks.
+  // Running agents first, then the rest in start order.
+  const agents = chat.items.flatMap(item => item.kind === "agents" ? item.agents : []);
   const work: Work[] = [
-    ...chat.items.flatMap(item => item.kind === "agents" ? item.agents : []).map(agent => ({ id: agent.id, title: agent.title, state: agent.state, now: agent.state === "done" ? agent.cost : agent.now,
+    ...agents.map(agent => ({ id: agent.id, title: agent.title, state: agent.state, now: agent.state === "done" ? agent.cost : agent.now,
       kind: t("Subagent"), open: () => onAgent(agent.id) })),
     ...(chat.tasks ?? []).map(task => ({ id: task.id, title: task.title, state: task.state, now: task.now, kind: task.module,
       open: () => actions.open({ id: task.id, label: task.title, where: task.module, target:task.target }) })),
@@ -43,7 +44,7 @@ export function SidePane({ chat, focus, actions, agent, onAgent }: {
   return <aside className="chat-rail" aria-label={t("Chat summary")} style={drag.style("--chat-rail-width")}>
     <DragEdge side="left" label={t("Resize the summary")} drag={drag} />
     <div className="chat-rail-body">
-      {work.length > 0 && <Section title={t("Tasks")} figure={running.length ? `${running.length} running` : undefined} refTo={element => { sections.current.agents = element; }}>
+      {work.length > 0 && <Section title={t("Tasks")} figure={agents.length ? subagentSummary(agents) : undefined} refTo={element => { sections.current.agents = element; }}>
         {running.map(item => <TxButton key={item.id} variant="row" className="chat-rail-row chat-rail-live" aria-current={item.id === agent || undefined} onClick={item.open}>
           <TxIcon name="loader" className="chat-rail-icon chat-spin" />
           <span className="chat-rail-copy"><span className="chat-rail-title">{item.title}</span><span className="chat-rail-now">{item.now}</span></span>

@@ -118,7 +118,7 @@ def test_a_book_holding_a_delisted_name_earns_the_move_to_its_last_close_and_not
 def test_a_strategy_sells_a_delisted_name_at_its_last_close(monkeypatch):
     """X's prices stop after its third bar while Y trades on: X has ended, and the order selling it is priced at its last close and dated
     at that bar's close, though it reaches the venue later."""
-    from native.strategy_costs import Ledger, Prices, fill_model
+    from native.strategy_costs import Ledger, Prices, PriceSteps, fill_model
     day = 86_400_000_000_000
     times = [day * at for at in range(1, 6)]
     frame = pd.DataFrame({"instrument": ["X"] * 3 + ["Y"] * 5, "ts_event": times[:3] + times, "ts_init": times[:3] + times,
@@ -150,10 +150,10 @@ def test_a_strategy_sells_a_delisted_name_at_its_last_close(monkeypatch):
         BookOrder=lambda side, price, size, number: (side, float(price), size), BookType=SimpleNamespace(L2_MBP="L2"), OrderBook=Book,
         OrderSide=SimpleNamespace(BUY="BUY", SELL="SELL"), Quantity=SimpleNamespace(from_str=float)))
     ledger = Ledger()
-    model = fill_model({"halfSpreadBps": 0, "impact": 0}, "nextOpen", prices, ledger, lambda: times[4])
+    model = fill_model({"halfSpreadBps": 0, "impact": 0}, "nextOpen", prices, ledger, lambda: times[4], PriceSteps({}))
     order = SimpleNamespace(order_type="OrderType.MARKET", client_order_id="O-1", ts_init=times[3], side="SELL",
                             leaves_qty=Size(10))
-    instrument = SimpleNamespace(id="X", make_price=Price, price_increment="0.01")
+    instrument = SimpleNamespace(id="X", make_price=Price, price_increment="0.01", price_precision=2)
     monkeypatch.setitem(q._delisted_exits, "O-1", times[2])
     book = model.get_orderbook_for_fill_simulation(instrument, order, None, None)
     assert [price for _side, price, _size in book.orders] == [110.0]

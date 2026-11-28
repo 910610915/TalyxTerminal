@@ -12,11 +12,12 @@ import type { Alert, AlertDefaults, CatalogEntry, ChartItem, ChartState, Command
 
 export interface ChartEntry {
   chart: ChartState | null;
-  status: { state: MarketState; problem: MarketProblem | null; since: number } | null;
+  status: { state: MarketState; problem: MarketProblem | null; since: number; delayMinutes?: number | null } | null;
   indicatorErrors: Record<string, { code: string; message: string; line?: number }>;
   replay: { active: boolean; at: number | null; end: boolean } | null;
   /** The stream ended with an error, or a change was refused; shown on the chart until the next good news. */
   error: string | null;
+  retryOperation?: () => void;
   feed: ChartFeed;
   /** Bar index under the pointer (null: the newest bar). */
   hover: number | null;
@@ -124,7 +125,7 @@ function takeChart(chartId: string, chart: ChartState): void {
     setChart(chartId, () => ({ status: null, indicatorErrors: {}, hover: null }));
     entry.feed.reset(chart.revision);
   }
-  setChart(chartId, () => ({ chart, error: null }));
+  setChart(chartId, () => ({ chart, error: null, retryOperation: undefined }));
 }
 
 // ── charts ───────────────────────────────────────────────────────────────
@@ -161,7 +162,7 @@ export function opensChart(ctx: ModuleContext, chartId: string): boolean { retur
 /** A failed source stays failed until the user retries: the stream opens again. */
 export function retryChart(ctx: ModuleContext, chartId: string): void {
   void streams.get(chartId)?.subscription.then(subscription => subscription?.close());
-  setChart(chartId, () => ({ error: null, status: null }));
+  setChart(chartId, () => ({ error: null, status: null, retryOperation: undefined }));
   openStream(ctx, chartId);
 }
 
@@ -186,7 +187,7 @@ function receive(chartId: string, item: ChartItem): void {
     case "bars": entry.feed.takeBars(item); break;
     case "update": entry.feed.takeUpdate(item); break;
     case "price_format": entry.feed.takePriceFormat(item.priceFormat); break;
-    case "status": setChart(chartId, () => ({ status: { state: item.state, problem: item.problem, since: item.since } })); break;
+    case "status": setChart(chartId, () => ({ status: { state: item.state, problem: item.problem, since: item.since, delayMinutes: item.delayMinutes } })); break;
     case "indicator":
       entry.feed.takeIndicator(item);
       if (entry.indicatorErrors[item.instanceId]) setChart(chartId, current => { const errors = { ...current.indicatorErrors }; delete errors[item.instanceId]; return { indicatorErrors: errors }; });
@@ -211,7 +212,10 @@ export function commit(ctx: ModuleContext, chartId: string, commands: Command[],
     try {
       takeChart(chartId, await post(ctx, "/charts/commit", { chartId, baseRevision: chartEntry(chartId).chart!.revision, commands: change.commands }));
       return true;
-    } catch (error) { setChart(chartId, () => ({ error: message(error) })); return false; }
+    } catch (error) {
+      reportChartError(chartId, message(error), () => { void commit(ctx, chartId, commands, field); });
+      return false;
+    }
   });
   if (slot !== null) waitingCommits.set(slot, change);
   commitQueues.set(chartId, change.done);
@@ -265,7 +269,20 @@ export function setExchangeZone(chartId: string, zone: string): void { setChart(
 
 export function focusChart(chartId: string, focus: Focus | null): void { setChart(chartId, () => ({ focus })); }
 
-export function reportChartError(chartId: string, text: string): void { setChart(chartId, () => ({ error: text })); }
+export async function chartAction(chartId: string, operation: () => Promise<unknown>): Promise<boolean> {
+  try {
+    await operation();
+    if (chartEntry(chartId)?.error) setChart(chartId, () => ({error: null, retryOperation: undefined}));
+    return true;
+  } catch (error) {
+    reportChartError(chartId, message(error), () => { void chartAction(chartId, operation); });
+    return false;
+  }
+}
+
+export function reportChartError(chartId: string, text: string, retryOperation?: () => void): void {
+  setChart(chartId, () => ({ error: text, retryOperation }));
+}
 
 // ── layouts and panel state ──────────────────────────────────────────────
 

@@ -24,6 +24,7 @@ from talyx_sdk.contract import build
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Codec, error_value
+from talyx_sdk.uv import uv_environment
 
 from kernel.router import Endpoint, Route, Router
 
@@ -302,7 +303,7 @@ class Host:
         item.environment_problem = None
         if not python.exists():
             done = await asyncio.to_thread(subprocess.run, ["uv", "venv", "--python", sys.executable, str(folder)],
-                                           capture_output=True, text=True)
+                                           env=await asyncio.to_thread(uv_environment), capture_output=True, text=True)
             if done.returncode != 0:
                 item.environment_problem = f"Its Python environment could not be created:\n{done.stderr[-3000:]}"
                 return
@@ -315,7 +316,7 @@ class Host:
                                     "".join(f"import site; site.addsitedir({path!r})\n"
                                             for path in dict.fromkeys(shared)), encoding="utf-8")
         done = await asyncio.to_thread(subprocess.run, ["uv", "pip", "install", "--python", str(python),
-                                                        *requirements], capture_output=True, text=True)
+                                                        *requirements], env=await asyncio.to_thread(uv_environment), capture_output=True, text=True)
         if done.returncode != 0:
             item.environment_problem = ("Its packages could not be installed (" + ", ".join(requirements) + "):\n"
                                         + done.stderr[-3000:])

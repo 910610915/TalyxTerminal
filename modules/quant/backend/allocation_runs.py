@@ -24,6 +24,7 @@ from talyx_sdk.i18n import t
 from . import allocation_prep as P
 from . import allocation_sweep as S
 from .library_summary import reviewable
+from .native_environment import frozen_environment
 from .object_data import resolve_text, resolve_until
 from .project_paths import MODULE
 
@@ -708,6 +709,13 @@ class AllocationRuns:
         self.ctx.publish("object_run_changed", {"runId": identity, "objectId": obj["id"], "workspaceId": record["workspaceId"], "state": "queued"})
         return record
 
+    def retry(self, record):
+        from .runtime import call_attribution
+        record = self.update(record["id"], state="queued", stage="queued", endedAt=None, error=None, failure=None,
+                             message=None, progress={"done": 0, "of": None, "stage": "queued"}, **call_attribution())
+        self._launch(record["id"])
+        return summary(record)
+
     def _launch(self, identity, *, activity=None):
         self.tasks[identity] = self.ctx.start(self.execute(identity), run_record=self.read(identity),activity=activity)
 
@@ -751,6 +759,7 @@ class AllocationRuns:
                 self.update(identity, stage="environment", info=job["data"]["info"], settings={**record["settings"], "pool": pool})
                 if record["of"]:
                     environment = self.saved_environment(self.read(record["of"]))
+                    await frozen_environment(self.ctx, environment["preparationId"])   # deleted since: prepared again, as the first time
                 else:
                     environment = await self.packages.research_environment()
                 lock = self.directory(identity) / "execution.lock"
@@ -787,8 +796,9 @@ class AllocationRuns:
         except Exception as error:  # noqa: BLE001 - a background run must end and say what broke
             import logging
             logging.getLogger(__name__).exception("Allocation run failed (%s)", identity)
-            message = f"Quant hit an internal error ({type(error).__name__}) and stopped this run; the details are in Quant's log."
-            ending = {"state": "failed", "message": message, "failure": {"stage": "compute", "title": t("stopped"), "message": message, "fields": []}}
+            message = t("The run stopped unexpectedly")
+            ending = {"state": "failed", "message": message, "failure": {"stage": "compute", "title": t("stopped"), "message": message, "fields": []},
+                      "error": {"stage": "compute", "code": "internal_error", "message": message, "details": {"reason": str(error)}}}
         finally:
             self.tasks.pop(identity, None)
             self.stopping.discard(identity)
@@ -847,7 +857,7 @@ class AllocationRuns:
             record = json.loads(row[0])
             if record["id"] not in self.tasks and (workspace_id is None or record["workspaceId"] == workspace_id):
                 done = len(self.periods_done(record["id"]))
-                self.save(record, state="interrupted", message=f"Interrupted; the {done} periods so far are kept.", stopped={"period": done, "at": int(time.time() * 1000), "auto": True})
+                self.save(record, state="interrupted", message=t("Interrupted"), stopped={"period": done, "at": int(time.time() * 1000), "auto": True})
 
     # ------------------------------------------------------------------------------------------------------- reading
     def list(self, object_id):

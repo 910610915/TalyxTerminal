@@ -1,4 +1,5 @@
-"""The fixed Quant environments for the native checks, installed from the bundled locks with uv into %LOCALAPPDATA%\\TALYX\\native-smoke (reused while the lock is unchanged)."""
+"""The fixed Quant environments for the native checks, installed from the bundled locks with uv into the repository's output\\native-smoke
+(reused while the lock is unchanged; like everything under output, it can be deleted at any time)."""
 from __future__ import annotations
 
 import hashlib
@@ -9,7 +10,9 @@ from pathlib import Path
 
 from modules.quant.backend.native_environment import bundled_wheels
 
-QUANT = Path(__file__).resolve().parents[2] / "modules" / "quant"
+ROOT = Path(__file__).resolve().parents[2]
+QUANT = ROOT / "modules" / "quant"
+SMOKE = ROOT / "output" / "native-smoke"
 
 
 def environment(lock_name, python):
@@ -18,7 +21,7 @@ def environment(lock_name, python):
         return Path(override)  # an environment installed from this lock elsewhere (a drive with room)
     lock = bundled_wheels((QUANT / "runtime" / lock_name).read_text(encoding="utf-8"), QUANT / "runtime")
     key = hashlib.sha256((python + lock).encode()).hexdigest()[:16]
-    target = Path(os.environ["LOCALAPPDATA"]) / "TALYX" / "native-smoke" / f"{Path(lock_name).stem}-{key}"
+    target = SMOKE / f"{Path(lock_name).stem}-{key}"
     interpreter = target / "Scripts" / "python.exe"
     if not (target / "ready").is_file():
         shutil.rmtree(target, ignore_errors=True)

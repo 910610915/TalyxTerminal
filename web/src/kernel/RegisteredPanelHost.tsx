@@ -85,31 +85,34 @@ export function RegisteredPanelHost(props: RegisteredPanelHostProps) {
   // The module is gone (uninstalled, or never installed here): the panel keeps its place and its saved state.
   const missing = !installed && kernel.definitions.has("platform");
   // The module couldn't start or is stopped: its reason, and a retry that starts it again.
-  const notStarted = installed && (installed.state === "failed" || !installed.enabled || runtime.faults.has(props.owner) && !live?.ready)
-    ? runtime.faults.get(props.owner) ?? installed.problem ?? (installed.enabled ? "The module couldn't start." : "The module is stopped.") : null;
+  const disabled = installed && !installed.enabled;
+  const notStarted = installed && (disabled || installed.state === "failed" || runtime.faults.has(props.owner) && !live?.ready);
   const content = <div data-talyx-module={props.owner} data-talyx-panel={props.id} onMouseDown={props.onActivate}
     style={{ height: "100%", minHeight: 0, overflow: "hidden" }}>
     <div ref={root} style={{ height: "100%", minHeight: 0, display: error || missing || notStarted ? "none" : undefined }} />
     {missing ? <ModuleMissing title={props.title ?? title} />
-      : notStarted ? <PanelFailure owner={props.owner} reason={notStarted} onRetry={() => runtime.retry(props.owner).then(() => setAttempt(value => value + 1))} />
-      : error && <PanelFailure owner={props.owner} reason={error} onRetry={() => { setError(null); setAttempt(value => value + 1); }} />}
+      : notStarted ? <PanelFailure owner={props.owner} state={disabled ? "disabled" : "failed"} reason={runtime.faults.get(props.owner) ?? installed.problem} onRetry={() => runtime.retry(props.owner).then(() => setAttempt(value => value + 1))} />
+      : error && <PanelFailure owner={props.owner} state="frontend" reason={error} onRetry={() => { setError(null); setAttempt(value => value + 1); }} />}
   </div>;
   return content;
 }
 
 /** A panel whose module couldn't open: what failed and a retry, filling the panel instead of leaving it blank.
     The panel's saved state is kept, so retrying (or reopening the workspace) picks up where it was. */
-export function PanelFailure({ owner, reason, onRetry }: { owner: string; reason: string; onRetry: () => void | Promise<void> }) {
+export function PanelFailure({ owner, state, reason, onRetry }: { owner: string; state: "disabled" | "failed" | "frontend"; reason?: string | null; onRetry: () => void | Promise<void> }) {
   const installed = platformRuntime().kernel.definitions.get(owner);
   const [retrying, setRetrying] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
-  return <div role="alert" style={{ display: "grid", placeItems: "center", height: "100%", minHeight: 0, background: "var(--tx-panel)" }}>
-    <TxEmpty title={t("{value} couldn't open", { value: translator(owner)(installed?.name ?? owner) })} text={failed ?? reason}
+  const name = translator(owner)(installed?.name ?? owner);
+  const title = state === "disabled" ? t("{Module} is turned off", { Module: name }) : state === "failed"
+    ? t("{Module} can't start", { Module: name }) : t("{Module} didn't load", { Module: name });
+  return <div title={failed ?? reason ?? undefined} role={state === "disabled" ? "status" : "alert"} style={{ display: "grid", placeItems: "center", height: "100%", minHeight: 0, background: "var(--tx-panel)" }}>
+    <TxEmpty title={title}
       action={<TxButton size="sm" loading={retrying} onClick={() => {
         setRetrying(true); setFailed(null);
         void Promise.resolve(onRetry()).catch(error => setFailed(error instanceof Error ? error.message : String((error as { message?: string })?.message ?? error)))
           .finally(() => setRetrying(false));
-      }}>{t("Retry")}</TxButton>} />
+      }}>{state === "disabled" ? t("Enable") : t("Retry")}</TxButton>} />
   </div>;
 }
 

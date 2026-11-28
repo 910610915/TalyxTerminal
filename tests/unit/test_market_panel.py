@@ -37,6 +37,18 @@ async def resolve(market_, text, **options):
     return (await market_.instruments.resolve({"text": text, **options}))["instrument"]
 
 
+async def panel_series(market) -> list[dict]:
+    """Every series the panel can list, read as the panel does: the datasets, then each one's pages."""
+    out = []
+    for item in (await market.panel.call({"op": "library"}))["datasets"]:
+        offset = 0
+        while offset is not None:
+            page = await market.panel.call({"op": "library", "dataset": item["id"], "offset": offset})
+            out += [dict(zip(page["series"]["columns"], row, strict=True)) for row in page["series"]["rows"]]
+            offset = page["next"]
+    return out
+
+
 async def stocks_2024(market):
     records = [await resolve(market, code, market="US") for code in STOCKS]
     result = await market.jobs.fetch(request_2024(records), workspace_id=None)
@@ -45,6 +57,44 @@ async def stocks_2024(market):
 
 
 # ── 33. the local library ──────────────────────────────────────────────────
+
+
+
+
+def test_the_panel_reads_the_library_a_dataset_at_a_time(tmp_path, monkeypatch):
+    """All data is one row a dataset with no series; a dataset's series (or a search's) come a page at a time, so
+    no answer grows with the whole library (all series at once passed the bridge's 2 MB frame at ~10,000)."""
+    from modules.market.backend import panel as panel_module
+
+    async def scenario():
+        market = await open_market(tmp_path)
+        try:
+            await stocks_2024(market)
+            monkeypatch.setattr(panel_module, "LIBRARY_PAGE", 8)
+            overview = await market.panel.call({"op": "library"})
+            us, = overview["datasets"]
+            assert set(overview) == {"datasets", "imports", "now"}
+            assert (us["id"], us["instruments"], us["statuses"], us["held"][0][:2]) == ("US|ohlcv|1d", 20, {"behind": 20}, ["yfinance", 20])
+            # Every instrument has rows from 2024-01-02 to 2024-12-31: the axis starts in 2024, its slices since 2025 are empty.
+            assert len(us["density"]) == 120 and (us["density"][0], us["density"][-1]) == (1, 0)
+            pages = []
+            offset = 0
+            while offset is not None:
+                page = await market.panel.call({"op": "library", "dataset": us["id"], "offset": offset})
+                pages.append(len(page["series"]["rows"]))
+                offset = page["next"]
+            assert pages == [8, 8, 4]
+            found = await market.panel.call({"op": "library", "query": "aapl"})
+            symbol = found["series"]["columns"].index("symbol")
+            assert [row[symbol] for row in found["series"]["rows"]] == ["AAPL"] and found["next"] is None
+            # Update all: Market lists what to fetch per stored kind, from the latest first day among them.
+            requests = (await market.panel.call({"op": "updates", "datasets": []}))["requests"]
+            assert [(len(item["symbols"]), item["data"], item["start"]) for item in requests] == \
+                [(20, [{"kind": "bars", "timeframe": "1d"}], "2024-01-02")]
+        finally:
+            await market.close()
+
+    run(scenario())
 
 
 # ── 34. importing a folder ─────────────────────────────────────────────────
@@ -117,7 +167,7 @@ def test_import_keeps_files_as_their_own_series_and_refuses_bad_rows_one_by_one(
             series = market.extra_series(record)[0]["series"]
             assert len((await market.data.read({"instrument": record, "series": series, "limit": 1000}))
                        ["columns"]["time"]) == 252
-            panel = await market.panel.call({"op": "library", "kind": f"import:{result['importId']}"})
+            panel = await market.panel.call({"op": "library", "dataset": f"import:{result['importId']}"})
             symbol = panel["series"]["columns"].index("symbol")
             assert sorted(row[symbol] for row in panel["series"]["rows"]) == ["AAPL", "BAD", "XYZQ"]
         finally:
@@ -229,13 +279,12 @@ def test_deleting_a_source_keeps_instruments_and_a_cancelled_job_keeps_what_it_f
             assert (await market.panel.call({"op": "cancel", "jobId": job.id}, "w"))["state"] == "cancelled"
             jobs = (await market.panel.call({"op": "jobs"}, "w"))["jobs"]
             assert jobs[0]["state"] == "cancelled" and jobs[0]["done"] == 8
-            library = (await market.panel.call({"op": "library"}))["series"]
-            assert sorted(row[library["columns"].index("instrumentId")] for row in library["rows"]) == sorted(done)
+            assert sorted(row["instrumentId"] for row in await panel_series(market)) == sorted(done)
             # Delete everything Yahoo gave: rows go, instruments stay.
             deleted = await market.write_data.run({"operation": {"op": "delete", "sourceId": "yfinance"}},
                                                   read=None)
             assert deleted["deletedBytes"] > 0 and deleted["instruments"] == 8
-            assert (await market.panel.call({"op": "library"}))["series"]["rows"] == []
+            assert (await market.panel.call({"op": "library"}))["datasets"] == []
             local = await market.public.coverage({})
             assert local["rows"] == []
             aapl = await resolve(market, "AAPL", market="US")

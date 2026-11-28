@@ -257,7 +257,7 @@ class ModelLibrary:
             directory.mkdir(parents=True, exist_ok=True)
             answer = await self.models.engine.call("formula_values", job)
             if not answer.get("ok"):
-                raise ContractError("invalid_input", f"{factor['name']}: {answer['failure']['message']}")
+                raise ContractError("invalid_input", answer["failure"]["message"], {"factor": factor["name"]})
             return await asyncio.to_thread(pd.read_parquet, answer["path"])
         cross = self.models.factors.directory(factor["id"]) / "output" / "cross"
         if not (cross / "raw.npy").is_file():

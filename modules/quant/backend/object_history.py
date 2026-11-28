@@ -46,7 +46,7 @@ def describe_failure(result, object_directory, stderr, code):
     frames = [{"root": item["root"], "file": item["file"], "path": (Path(object_directory) / item["file"]).as_posix() if item["root"] == "source" else item["path"],
                "line": item["line"], "function": item["function"], "text": item["text"]} for item in failure["frames"]]
     inner = next((item for item in reversed(frames) if item["root"] in {"source", "library"}), None)
-    return {"code": "strategy_error", "type": failure["type"], "message": f"{failure['type']}: {failure['message']}",
+    return {"code": "strategy_error", "type": failure["type"], "message": f"{failure['type']}: {failure['message']}",  # i18n: ignore - user script diagnostic
             "file": inner["file"] if inner else None, "line": inner["line"] if inner else None,
             "frames": frames, "traceback": failure["traceback"]}
 

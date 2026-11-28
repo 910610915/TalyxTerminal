@@ -802,13 +802,17 @@ def test_inputs_are_described_in_the_form_a_param_takes(tmp_path):
         assert (inputs["tint"]["type"], inputs["tint"]["default"]) == ("color", "#FF0000FF")
         assert (inputs["mode"]["type"], inputs["mode"]["default"], inputs["mode"]["options"]) == ("enum", "Slow", ["Fast", "Slow"])
         assert (inputs["since"]["type"], inputs["since"]["default"]) == ("time", 1700000000000)
-        collectors = {"default": Collector(), "chosen": Collector()}
+        collectors = {"default": Collector(), "chosen": Collector(), "named": Collector(), "css": Collector()}
         await engine.attach("s", script, {}, collectors["default"])
-        # #RGB as an AI may write it reads as the settings would send it (PyneCore's Color read #0F0 as a number)
+        # #RGB as an AI may write it reads as the settings would send it (PyneCore's Color read #0F0 as a number);
+        # a Pine colour's name and CSS rgba() read too
         await engine.attach("s", script, {"tint": "#0F0", "mode": "Fast"}, collectors["chosen"])
+        await engine.attach("s", script, {"tint": "color.blue"}, collectors["named"])
+        await engine.attach("s", script, {"tint": "rgba(0, 0, 255, 0.5)"}, collectors["css"])
         for collector in collectors.values():
             await collector.wait(1)
-        for name, color, fast in (("default", "#FF0000FF", 0.0), ("chosen", "#00FF00FF", 1.0)):
+        for name, color, fast in (("default", "#FF0000FF", 0.0), ("chosen", "#00FF00FF", 1.0),
+                                  ("named", "#2962FFFF", 0.0), ("css", "#0000FF80", 0.0)):
             item = collectors[name].items[0]
             assert next(entry["color"] for entry in item["meta"] if entry["id"] == "close") == color
             assert set(item["values"]["fast"]) == {fast}

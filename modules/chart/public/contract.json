@@ -100,7 +100,7 @@
    ]
   },
   "read_data": {
-   "description": "Bars and indicator values, as columns: of a chart (chartId: its series and every indicator on it, the values\nit shows), or of a symbol and timeframe with indicators computed without a chart (indicators: [{name,\nparams}], names from read_indicator). Rows are closed bars, oldest first, the latest `limit` (default 100, max\n500) of the window Chart computes on (the latest 10,000 bars, the same window charts and alerts use); nextCursor\npages back through it. Columns: time (bar open, ISO-8601 UTC), open, high, low, close, volume, then\n<indicatorId>.<output> (null where the indicator has no value); `columns` picks some. indicators[].outputs names\neach output column; an indicator that cannot compute says why in its error and the others still come. status is\nMarket's state of the series (connecting, live, delayed, history_only, market_closed, recovering, failed);\nforming is the bar still open. An answer over 18,000 characters fails with too_large and how many rows fit.\nExample: {\"symbol\":\"okx:BTC/USDT\",\"timeframe\":\"1h\",\"indicators\":[{\"name\":\"rsi\",\"params\":{\"period\":14}}],\n\"limit\":50}.",
+   "description": "Bars and indicator values, as columns: of a chart (chartId: its series and every indicator on it, the values\nit shows), or of a symbol and timeframe with indicators computed without a chart (indicators: [{name,\nparams}], names from read_indicator). Rows are closed bars, oldest first, the latest `limit` (default 100, max\n500) of the window Chart computes on (the latest 10,000 bars, the same window charts and alerts use, so the values\nare the chart's; for a series Market has not stored yet, a read with indicators answers once Market has filled\nthat window, which can take a minute or more, and bars alone as soon as the asked rows are in); nextCursor pages\nback through the whole window. Columns: time (bar open, ISO-8601 UTC), open, high, low, close, volume, then\n<indicatorId>.<output> (null where the indicator has no value); `columns` picks some. indicators[].outputs names\neach output column; an indicator that cannot compute says why in its error and the others still come. status is\nMarket's state of the series (connecting, live, delayed, history_only, market_closed, recovering, failed);\nforming is the bar still open. An answer over 18,000 characters fails with too_large and how many rows fit.\nExample: {\"symbol\":\"okx:BTC/USDT\",\"timeframe\":\"1h\",\"indicators\":[{\"name\":\"rsi\",\"params\":{\"period\":14}}],\n\"limit\":50}.",
    "effects": [
     "read"
    ],
@@ -247,6 +247,25 @@
    },
    "output": {
     "$ref": "#/$defs/RestartIndicatorsInput"
+   },
+   "examples": [
+    {}
+   ]
+  },
+  "retry_alert_save": {
+   "description": "Retry pending alert saves from the storage status item.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/Empty"
    },
    "examples": [
     {}
@@ -2136,6 +2155,12 @@
     "price"
    ],
    "title": "DrawingPoint",
+   "type": "object"
+  },
+  "Empty": {
+   "additionalProperties": false,
+   "properties": {},
+   "title": "Empty",
    "type": "object"
   },
   "ExportChart": {

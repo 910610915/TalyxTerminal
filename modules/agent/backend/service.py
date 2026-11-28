@@ -371,16 +371,17 @@ class AgentService:
             return None
         raise ContractError("invalid_input", t("This action does not apply to this card"))
 
-    def admit(self, conversation_id, workspace, attachments=()):
+    def admit(self, conversation_id, workspace, attachments=(), *, images=True):
         """The attachments a message to the conversation carries, once its model can take the message: it has a model,
-        and the model reads the images among them."""
+        and, with ``images``, the model reads the images among them (a message to a group goes to every bot; one whose
+        model reads no images is told an image came with it)."""
         conversation = self.store.conversation(conversation_id, workspace)
         if conversation["modelId"] is None:
             raise ContractError("model_missing", t("Add and select a tool-capable model in Agent settings before sending"))
         selected = [self.attachment(item, conversation_id) for item in attachments]
         model = self.catalogue.resolve(conversation["modelId"])
         for attachment in selected:
-            if attachment["mime"].startswith("image/") and model["images"] is not True:
+            if images and attachment["mime"].startswith("image/") and model["images"] is not True:
                 raise ContractError("unsupported", t("This model cannot read image attachments; choose an image-capable model"))
         return selected
 
@@ -443,7 +444,9 @@ class AgentService:
         for attachment_id in turn["attachments"]:
             attachment = self.attachment(attachment_id, conversation["id"])
             if attachment["mime"].startswith("image/") and model["images"] is not True:
-                raise ContractError("unsupported", t("The newly selected model cannot read this image attachment"))
+                blocks.append({"type": "text", "text": f"Attached image {attachment['name']}. Your model cannot read "  # i18n: ignore (model input)
+                               "images; if the message depends on it, say you could not see it."})
+                continue
             if attachment["mime"] == "application/pdf" and model["pdf"] is not True:
                 blocks.append({"type": "text", "text": f"Attached PDF {attachment['name']}. Use read_pdf with "  # i18n: ignore (model input)
                                f"attachment_id={attachment_id} and a 1-based page number."})

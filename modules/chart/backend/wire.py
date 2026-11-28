@@ -309,6 +309,7 @@ class Reason(Model):
     """Why an alert is not watching, or what its source says; ``message`` is for people."""
     code: str
     message: str
+    detail: str | None = None
 
 
 class Alert(AlertSpec):
@@ -595,6 +596,7 @@ class StatusItem(TypedDict):
     state: str
     problem: dict | None
     since: int
+    delayMinutes: NotRequired[int | None]
 
 
 class IndicatorItem(TypedDict):

@@ -38,7 +38,7 @@ A few details affect how to read a stock backtest.
 Stock price coverage also varies by source.
 
 - **Hong Kong hourly bars** go back about 60 days. Yahoo's 60-minute bars do not line up with HKEX sessions, so hourly bars are built from 15-minute bars, which Yahoo keeps for about 60 days.
-- **Databento US equities.** XNAS.ITCH covers Nasdaq trades and EQUS.MINI aggregates its included venues. EQUS.SUMMARY provides daily bars with extended-hours volume. Hourly bars follow trading sessions.
+- **Databento US equities.** XNAS.ITCH covers Nasdaq trades and EQUS.MINI aggregates its participating exchanges and ATSs from March 28, 2023. EQUS.SUMMARY provides daily bars with extended-hours volume. Hourly bars follow trading sessions.
 - **Intraday stock data** carries the source's publication delay.
 
 ## Fetching and real time

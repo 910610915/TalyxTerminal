@@ -19,6 +19,7 @@ from pathlib import Path
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import mark, t
+from talyx_sdk.uv import uv_environment
 
 from .materials import plain
 from .native_environment import bundled_wheels, prepare_lock
@@ -199,7 +200,7 @@ class UserPackages:
         if environment == "deep":
             if not self.deep_status()["installed"]:
                 raise ContractError("deep_not_installed", t("The deep-learning environment is not installed."), {"offer": self.deep_status().get("offer")})
-            return await self.deep_environment()
+            return await self.deep_environment(publish)
         raise ContractError("invalid_input", t("There is no kernel environment named {environment}.", environment=environment), {"environments": [item["id"] for item in self.kernel_environments()]})
 
     # the deep learning environment: the research packages plus one PyTorch build, installed once for every neural network
@@ -298,7 +299,8 @@ class UserPackages:
         uv = shutil.which("uv")
         if uv is None:
             raise ContractError("unavailable", t("Install uv to add packages."))
-        process = await asyncio.create_subprocess_exec(uv, *arguments, cwd=cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        process = await asyncio.create_subprocess_exec(uv, *arguments, cwd=cwd, env=await asyncio.to_thread(uv_environment),
+                                                       stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             _, stderr = await process.communicate()
         except asyncio.CancelledError:

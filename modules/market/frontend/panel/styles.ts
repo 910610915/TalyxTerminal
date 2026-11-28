@@ -87,6 +87,9 @@ tr[data-selected="true"] .market-bar-fill:not([data-status="delisted"]):not([dat
 .market-sources-view { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .market-col-use { width: 56px; } .market-col-name { width: 160px; } .market-col-state { width: 240px; } 
 .market-latency { color: var(--tx-text-2); }
+.market-source-error { color: var(--tx-state-fix); }
+.market-retry-status { animation: market-status-delay 3s step-end; }
+@keyframes market-status-delay { from { visibility: hidden; } to { visibility: visible; } }
 .market-source-status { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; }
 .market-sources-view > .tx-split > .tx-split-main > .tx-toolbar { flex: none; } .market-col-local { width: 84px; } .market-col-key { width: 92px; }
 .market-source-name { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; }

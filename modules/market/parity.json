@@ -11,5 +11,6 @@
   "panel:resume": {"actions":["market.downloads"]},
   "panel:scan": {"actions":["market.scan_import"]},
   "panel:selections": {"actions":["market.instruments.get","market.read_coverage"]},
-  "panel:sources": {"actions":["market.read_source"]}
+  "panel:sources": {"actions":["market.read_source"]},
+  "panel:updates": {"actions":["market.read_coverage","market.fetch"]}
 }

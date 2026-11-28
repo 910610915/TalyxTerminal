@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -13,13 +14,16 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
-from talyx_sdk.network import await_network_route, system_http_proxy_url
+from talyx_sdk.network import await_network_route, proxy_fingerprint, system_route
 
 from ..providers.presets import OFFICIAL_SITES, SEARCH_ENDPOINTS
 from ..providers.projection import safe_source
 from ..providers.retry import retry_request
 from ..usage import Price
 from .web import WebReader
+
+EXA = "https://mcp.exa.ai/mcp"
+TAVILY = "https://api.tavily.com/search"
 
 
 class SearchService:
@@ -116,17 +120,19 @@ class SearchService:
         payload = self._payload(provider, site, query, objective) if provider not in {"exa", "tavily"} else None
         unit = SEARCH_ENDPOINTS[(provider, site)][1] if payload is not None else "exa_search_request" if provider == "exa" else "tavily_credit"
         request_id = uuid4().hex
-        self.ledger.start(request_id, selected["connectionId"], "search:" + provider, price=selected["price"],
-                            search_units={unit: 1}, context=usage_context)
-        proxy = system_http_proxy_url()
+        await self.ledger.admit(request_id, selected["connectionId"], "search:" + provider, price=selected["price"],
+                                 search_units={unit: 1}, context=usage_context)
+        fingerprint = proxy_fingerprint()
         settled = False
         try:
+            endpoint = EXA if provider == "exa" else TAVILY if provider == "tavily" else SEARCH_ENDPOINTS[(provider, site)][0]
+            proxy = (await asyncio.to_thread(system_route, endpoint)).proxy
             if provider == "exa":
-                result = await await_network_route(lambda: self._exa(query, objective, proxy), proxy)
+                result = await await_network_route(lambda: self._exa(query, objective, proxy), fingerprint)
             elif provider == "tavily":
-                result = await await_network_route(lambda: self._tavily(query, objective, selected["key"], proxy), proxy)
+                result = await await_network_route(lambda: self._tavily(query, objective, selected["key"], proxy), fingerprint)
             else:
-                result = await await_network_route(lambda: self._official_search(provider, site, payload, selected["key"], proxy), proxy)
+                result = await await_network_route(lambda: self._official_search(provider, site, payload, selected["key"], proxy), fingerprint)
             result = {**result, "site": site, "query": query, "observedAt": datetime.now(UTC).isoformat()}
             result["truncated"] = len(result["text"]) > 20000
             result["text"] = result["text"][:20000]
@@ -194,7 +200,7 @@ class SearchService:
 
     async def _exa(self, query, objective, proxy):
         async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=30) as client:
-            async with streamable_http_client("https://mcp.exa.ai/mcp", http_client=client) as (read, write, _):
+            async with streamable_http_client(EXA, http_client=client) as (read, write, _):
                 async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=25)) as session:
                     await session.initialize()
                     tools = await session.list_tools()
@@ -217,7 +223,7 @@ class SearchService:
     async def _tavily(self, query, objective, key, proxy):
         try:
             async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=30) as client:
-                response = await client.post("https://api.tavily.com/search", headers={"Authorization": "Bearer " + key},
+                response = await client.post(TAVILY, headers={"Authorization": "Bearer " + key},
                     json={"query": query + ("\n" + objective if objective else ""), "max_results": 5,
                           "search_depth": "basic", "include_raw_content": False})
                 if response.status_code in {401, 403}:

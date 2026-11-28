@@ -236,6 +236,7 @@ class AuxSession:
                     kind = event["type"]
                     if kind == "subscribed":
                         attempt = 0
+                        self.market.registry.reached(self.source_id)
                         self.set_status("live")
                     elif kind == "gap":
                         problem = event.get("problem")
@@ -251,14 +252,15 @@ class AuxSession:
                     elif kind == "trades":
                         self.set_status("live")
                         self._on_trades(event["rows"])
-                raise MarketError("source_unavailable", t("{source_id} ended the live stream", source_id=self.source_id),
+                raise MarketError("source_unavailable", t("Reconnecting…"),
                                   source_id=self.source_id)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - a live stream never dies of an unexpected error
                 if not isinstance(exc, MarketError):
                     log.exception("Live %s stream %s failed", self.capability, self.key)
-                    exc = MarketError("source_unavailable", f"{type(exc).__name__}: {exc}"[:300],
+                    exc = MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.",
+                                          Source=self.market.source_ref(self.source_id)["name"]),
                                       source_id=self.source_id)
                 if exc.code in FATAL:
                     self.set_status("failed", exc.problem())
@@ -267,6 +269,7 @@ class AuxSession:
                 delay = BACKOFF[min(attempt, len(BACKOFF) - 1)]
                 if exc.retry_at:
                     delay = max(delay, (exc.retry_at - now_ns()) / 1e9)
+                self.market.registry.unreached(self.source_id, exc, now_ns() + int(delay * 1e9))
                 attempt += 1
                 await asyncio.sleep(delay)
 

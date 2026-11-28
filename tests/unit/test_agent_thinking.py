@@ -143,9 +143,8 @@ def test_thinking_level_reaches_each_provider_natively(tmp_path, monkeypatch, ki
     import talyx_sdk.network as network
 
     import modules.agent.backend.providers.catalog as catalog_module
-    import modules.agent.backend.providers.runtime as runtime_module
-    monkeypatch.setattr(runtime_module, "system_http_proxy_url", lambda: None)
-    monkeypatch.setattr(network, "system_http_proxy_url", lambda: None)
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
     with provider_server() as (base, requests):
         # Official Chinese sites are fixed addresses; this local server stands in for them.
         for site in (("moonshotai", "international"), ("zhipuai", "international")):
@@ -186,9 +185,8 @@ def test_thinking_level_reaches_each_provider_natively(tmp_path, monkeypatch, ki
 def test_chat_completions_reasoning_is_shown_and_sent_back_with_tools(tmp_path, monkeypatch):
     import talyx_sdk.network as network
 
-    import modules.agent.backend.providers.runtime as runtime_module
-    monkeypatch.setattr(runtime_module, "system_http_proxy_url", lambda: None)
-    monkeypatch.setattr(network, "system_http_proxy_url", lambda: None)
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
     with provider_server() as (base, requests):
         async def scenario():
             catalog = ProviderCatalog(tmp_path / "models.sqlite")

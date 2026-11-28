@@ -6,7 +6,7 @@ import { chartable, isStock, SeriesStatus, usePanelContext } from "./MarketPanel
 
 const months = Array.from({ length: 12 }, (_, month) => new Date(2000, month, 1).toLocaleDateString(intlLocale(), { month: "short" }));
 
-interface DetailGap { from: string; to: string; fillable: boolean }
+interface DetailGap { from: string; to: string; fillable: boolean; reason: "missing" | "none" | "waiting" }
 interface DetailAction { date: string; events: { kind: string; ratio: string | null; amount: string | null; currency: string | null }[]; factor: string }
 interface Row { time: string; open: number; high: number; low: number; close: number; volume?: number }
 interface Detail {
@@ -50,7 +50,7 @@ function Periods({ gaps, chart }: { gaps: DetailGap[]; chart?: (date: string) =>
     <thead><tr><TxTh>{t("From")}</TxTh><TxTh>{t("To")}</TxTh><TxTh>{t("Reason")}</TxTh>{chart && <TxTh />}</tr></thead>
     <tbody>{gaps.map(gap => <tr key={gap.from}>
       <TxTd className="tx-num">{gap.from.slice(0, 16)}</TxTd><TxTd className="tx-num">{gap.to.slice(0, 16)}</TxTd>
-      <TxTd className="tx-cell-wrap tx-secondary">{gap.fillable ? t("Not fetched yet") : t("The source has no rows")}</TxTd>
+      <TxTd className="tx-cell-wrap tx-secondary">{gap.reason === "waiting" ? t("Fills in later") : gap.fillable ? t("Not fetched yet") : t("The source has no data here")}</TxTd>
       {chart && <TxTd className="market-open-cell"><TxIconButton variant="tool" size="sm" icon="chart" label={t("Open in Chart at {from}", { from: gap.from.slice(0, 10) })} onClick={() => chart(gap.from)} /></TxTd>}
     </tr>)}</tbody>
   </TxTable>;
@@ -110,7 +110,7 @@ export function DataDetail({ series, onClose, onStep, onFill, onChart }: { serie
       </div>)}</div>
     </TxSection>
     <TxSection title={t("Gaps · {fillableCount}", { fillableCount: fillable.length })} actions={fillable.length > 0 && !imported && <TxButton size="sm" onClick={onFill}><TxIcon name="refresh" />{(fillable.length === 1 ? t("Fill gap") : t("Fill {fillableCount} gaps", { fillableCount: fillable.length }))}</TxButton>}>
-      {fillable.length > 0 ? <Periods gaps={fillable} chart={chartable(series) ? onChart : undefined} /> : <span className="tx-secondary">{t("None")}</span>}
+      {gaps.length > 0 ? <Periods gaps={gaps} chart={chartable(series) ? onChart : undefined} /> : <span className="tx-secondary">{t("None")}</span>}
     </TxSection>
     {detail && detail.codes.length > 1 && <TxSection title={t("Codes over time")}>
       <TxTable density="compact">

@@ -206,6 +206,7 @@ class ChartFlow:
         self.replay_bindings: dict[str, IndicatorBinding] = {}
         self.view: dict = DEFAULT_VIEW
         self.viewing: asyncio.Task | None = None
+        self.failure: str | None = None  # why the document's bars did not open (its chart type, Market), while they have not
 
     @property
     def current(self) -> bool:
@@ -241,13 +242,22 @@ class ChartFlow:
             try:
                 await work
             except ContractError as error:
-                self.out.put({"type": "status", "state": "failed", "since": now_ms(),
-                              "problem": {"code": error.code, "message": error.message}})
+                self.failed(error.code, error.message)
             except Exception as error:  # noqa: BLE001 -- the reader must hear why nothing comes
                 LOG.exception("Chart %s could not follow its document", self.chart_id)
-                self.out.put({"type": "status", "state": "failed", "since": now_ms(),
-                              "problem": {"code": "unavailable", "message": str(error)}})
+                self.failed("unavailable", str(error))
         return asyncio.create_task(run())
+
+    def failed(self, code: str, message: str) -> None:
+        if self.feed is None:
+            self.failure = message
+        self.out.put({"type": "status", "state": "failed", "since": now_ms(), "problem": {"code": code, "message": message}})
+
+    def no_feed(self) -> ContractError:
+        """Scrolling back or replaying a chart whose bars are not open: why they are not, when they failed."""
+        if self.failure is not None:
+            return ContractError("unavailable", t("The chart's bars did not open: {reason}", reason=self.failure))
+        return ContractError("unavailable", t("The chart's bars are still opening"))
 
     # ── following the document ──
 
@@ -283,7 +293,7 @@ class ChartFlow:
         finally:
             if old is not None:
                 await self.hub.release(old)
-        self.feed_spec = spec
+        self.feed_spec, self.failure = spec, None
         self.feed.listeners.append(self)
         if self.feed.ready.is_set():
             self.on_replaced(self.feed)
@@ -323,7 +333,7 @@ class ChartFlow:
     async def start_replay(self, at: int) -> None:
         async with self.lock:
             if not self.current:
-                raise ContractError("unavailable", t("The chart has no current feed"))
+                raise self.no_feed()
             base = self.feed.raw
             await base.wait_whole(latest_rows=1)
             if not base.columns["time"]:
@@ -400,7 +410,7 @@ class ChartFlow:
     async def backfill(self, to: int | None, bars: int | None) -> dict:
         async with self.lock:
             if not self.current:
-                raise ContractError("unavailable", t("The chart has no current feed"))
+                raise self.no_feed()
             base = self.feed.raw
             await base.wait_whole(latest_rows=1)
             if not base.has_more_before or base.limit_reached:  # nothing older: no window of its own, no resend

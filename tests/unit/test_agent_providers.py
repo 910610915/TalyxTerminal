@@ -160,9 +160,8 @@ def test_request_rejection_reports_provider_reason_without_credentials():
 def test_all_provider_metadata_and_unknown_tool_capabilities_are_explicit(tmp_path, monkeypatch):
     import talyx_sdk.network as network
 
-    import modules.agent.backend.providers.runtime as runtime_module
-    monkeypatch.setattr(runtime_module, "system_http_proxy_url", lambda: None)
-    monkeypatch.setattr(network, "system_http_proxy_url", lambda: None)
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
     with provider_server() as (base, requests):
         async def scenario():
             catalog = ProviderCatalog(tmp_path / "models.sqlite")
@@ -196,9 +195,8 @@ def test_all_provider_metadata_and_unknown_tool_capabilities_are_explicit(tmp_pa
 def test_openai_responses_native_search_and_relay_probe(tmp_path, monkeypatch):
     import talyx_sdk.network as network
 
-    import modules.agent.backend.providers.runtime as runtime_module
-    monkeypatch.setattr(runtime_module, "system_http_proxy_url", lambda: None)
-    monkeypatch.setattr(network, "system_http_proxy_url", lambda: None)
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
     with provider_server() as (base, requests):
         async def scenario():
             catalog = ProviderCatalog(tmp_path / "models.sqlite")
@@ -228,9 +226,8 @@ def test_openai_responses_native_search_and_relay_probe(tmp_path, monkeypatch):
 def test_native_http_integrations_tools_usage_and_owned_transport(tmp_path, monkeypatch, protocol):
     import talyx_sdk.network as network
 
-    import modules.agent.backend.providers.runtime as runtime_module
-    monkeypatch.setattr(runtime_module, "system_http_proxy_url", lambda: None)
-    monkeypatch.setattr(network, "system_http_proxy_url", lambda: None)
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
     monkeypatch.setenv("NO_PROXY", "")
@@ -270,9 +267,8 @@ def test_native_http_integrations_tools_usage_and_owned_transport(tmp_path, monk
 def test_route_change_rejects_an_existing_model_and_local_services_are_finite(tmp_path, monkeypatch):
     import talyx_sdk.network as network
 
-    import modules.agent.backend.providers.runtime as runtime_module
-    monkeypatch.setattr(runtime_module, "system_http_proxy_url", lambda: None)
-    monkeypatch.setattr(network, "system_http_proxy_url", lambda: None)
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
     async def scenario():
         catalog = ProviderCatalog(tmp_path / "models.sqlite")
         ledger = UsageLedger(tmp_path / "usage.sqlite")
@@ -283,7 +279,7 @@ def test_route_change_rejects_an_existing_model_and_local_services_are_finite(tm
         catalog.put_model({"id": "here", "connectionId": "loopback", "model": "model", "contextWindow": 8192, "tools": True})
         runtime = ProviderRuntime(catalog, ledger, lambda _ref: None)
         async with runtime.model("model") as lease, runtime.model("here") as here:
-            monkeypatch.setattr(runtime_module, "system_http_proxy_url", lambda: "http://127.0.0.1:2")
+            monkeypatch.setattr(network.request, "getproxies_environment", lambda: {"https": "http://127.0.0.1:2"})
             with pytest.raises(NetworkRouteChanged):
                 await lease.model.ainvoke([HumanMessage(content="no request")])
             here.route.check()
@@ -317,10 +313,9 @@ def test_unexecuted_model_tool_arguments_are_not_search_sources():
 def test_xai_responses_retains_actual_search_billing_and_attribution(tmp_path, monkeypatch, stream):
     import talyx_sdk.network as network
 
-    import modules.agent.backend.providers.runtime as runtime_module
     from modules.agent.backend.usage import Price, UsageContext
-    monkeypatch.setattr(runtime_module, "system_http_proxy_url", lambda: None)
-    monkeypatch.setattr(network, "system_http_proxy_url", lambda: None)
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
     with provider_server() as (base, requests):
         async def scenario():
             catalog = ProviderCatalog(tmp_path / "models.sqlite")
@@ -373,9 +368,8 @@ def test_official_sites_are_connection_identity(tmp_path):
 def test_google_search_is_one_independent_grounding_request(tmp_path, monkeypatch, retry):
     import talyx_sdk.network as network
 
-    import modules.agent.backend.providers.runtime as runtime_module
-    monkeypatch.setattr(runtime_module, "system_http_proxy_url", lambda: None)
-    monkeypatch.setattr(network, "system_http_proxy_url", lambda: None)
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
     with provider_server((429, 200) if retry else ()) as (base, requests):
         async def scenario():
             catalog = ProviderCatalog(tmp_path / "models.sqlite")
@@ -405,9 +399,8 @@ def test_google_search_is_one_independent_grounding_request(tmp_path, monkeypatc
 def test_inflight_cancel_and_quiet_route_change_mark_usage_unknown(tmp_path, monkeypatch, change_route):
     import talyx_sdk.network as network
 
-    import modules.agent.backend.providers.runtime as runtime_module
-    monkeypatch.setattr(runtime_module, "system_http_proxy_url", lambda: None)
-    monkeypatch.setattr(network, "system_http_proxy_url", lambda: None)
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
     with provider_server() as (base, requests):
         async def scenario():
             catalog = ProviderCatalog(tmp_path / "models.sqlite")
@@ -424,7 +417,7 @@ def test_inflight_cancel_and_quiet_route_change_mark_usage_unknown(tmp_path, mon
                     while not requests:
                         await asyncio.sleep(.01)
                 if change_route:
-                    monkeypatch.setattr(network, "system_http_proxy_url", lambda: "http://127.0.0.1:1")
+                    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {"https": "http://127.0.0.1:1"})
                     with pytest.raises(NetworkRouteChanged):
                         await work
                 else:
@@ -492,4 +485,4 @@ def test_an_empty_provider_balance_is_not_reported_as_a_network_problem():
     empty = openai.APIStatusError("Insufficient Balance", response=httpx2.Response(402, request=request), body=None)
     assert provider_error(empty)["code"] == "insufficient_balance"
     down = openai.InternalServerError("Unavailable", response=httpx2.Response(503, request=request), body=None)
-    assert provider_error(down) == {"state": "failed", "code": "provider_error", "message": "The provider returned an error (HTTP 503); try again later"}
+    assert provider_error(down) == {"state": "failed", "code": "provider_error", "message": "The provider had a problem. Try again later."}

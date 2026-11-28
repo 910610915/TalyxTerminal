@@ -4,7 +4,7 @@ import { t } from "../i18n";
 import type { WheelEvent } from "react";
 import type { ModuleContext } from "@talyx/sdk";
 import { TxButton, TxIcon, TxIconButton, TxTooltip } from "@talyx/sdk";
-import { commit, openOverlay, setUi, undo, useStore, message, reportChartError } from "../store";
+import { commit, openOverlay, setUi, undo, useStore, chartAction } from "../store";
 import { PRICE_PANE, type Indicator, type Pane } from "../wire";
 import { TemplateMenu } from "./TemplateMenu";
 import { ChartGlyph } from "../chart/icons";
@@ -25,7 +25,7 @@ export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext;
   const picking = useStore(state => state.ui[panelId]?.replayPick === chartId);
   if (!chart) return <div className="chart-topbar" />;
   const { document } = chart;
-  const step = (redo: boolean) => undo(ctx, chartId, redo).catch(error => reportChartError(chartId, message(error)));
+  const step = (redo: boolean) => chartAction(chartId, () => undo(ctx, chartId, redo));
   return <div className="chart-topbar" role="toolbar" aria-label={t("Chart")} onWheel={wheelSideways}>
     <TxButton variant="tool" size="sm" className="chart-tb-symbol" onClick={() => openOverlay(panelId, { kind: "symbol", mode: "symbol", query: "" })}>
       <TxIcon name="search" />{document.instrument.displaySymbol}

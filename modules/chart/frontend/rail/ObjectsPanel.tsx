@@ -1,4 +1,4 @@
-import { indicatorLabel } from "../indicatorText";
+import { dataWindowRows, indicatorLabel } from "../indicatorText";
 import { t } from "../i18n";
 /* Object tree and data window (TradingView keeps them in one panel, two tabs), for the active chart.
    Object tree: each pane's series, indicators and drawings, with show/hide, lock and remove. Data window: the values of
@@ -100,11 +100,11 @@ function DataWindow({ entry }: { entry: ChartEntry }) {
     {document.indicators.map(indicator => {
       const data = feed.indicators.get(indicator.id);
       const definition = catalog?.find(item => item.source === indicator.definition.source && item.id === indicator.definition.id);
-      const plots = (data?.meta ?? []).filter(meta => meta.kind === "plot" && meta.display !== "none");
+      const outputs = data ? dataWindowRows(indicator.definition.source, data.meta, data.values, index) : [];
       return <div key={indicator.id}>
         <div className="chart-tree-pane">{indicator.name ?? indicatorLabel(indicator.definition.source, definition?.shortTitle ?? indicator.definition.id)}</div>
-        {plots.map(meta => { const value = data!.values[meta.id]?.[index];
-          return <div key={meta.id} className="chart-data-row"><span>{indicatorLabel(indicator.definition.source, meta.title ?? meta.id)}</span><span>{value === null || value === undefined ? "∅" : formatValue(value, meta.format, meta.precision ?? (definition?.overlay ? precision : 2))}</span></div>; })}
+        {outputs.map(({ key, label, value, meta }) =>
+          <div key={key} className="chart-data-row"><span>{label}</span><span>{value === null ? "∅" : formatValue(value, meta.format, meta.precision ?? (definition?.overlay ? precision : 2))}</span></div>)}
       </div>;
     })}
   </div>;

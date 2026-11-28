@@ -22,7 +22,7 @@ from vocabulary.identity import timeframe_nanoseconds
 from vocabulary.instruments import MarketInstrument, MarketSeries, ohlcv_series
 
 from . import bars, calendars
-from .common import DAY_NS, MarketError, iso_of_ns, now_ns, problem_of, time_range
+from .common import DAY_NS, MarketError, now_ns, problem_of, time_range
 from .planner import RETRY_REFUSED, Layers, Unit
 from .routing import duration_ns, in_worker, period_start
 from .sources.base import Target
@@ -340,8 +340,7 @@ class Data:
                     if cause is not None:
                         await failed(unit.start, unit.end, cause)
                         return
-                    problem = MarketError("no_data", t("{source_id} has no file for this span yet and its API reaches back to {api_from}", source_id=plan.source_id, api_from=iso_of_ns(layers.api_from)[:10]),
-                                          source_id=plan.source_id).problem()
+                    problem = MarketError("no_data", t("Fills in later"), source_id=plan.source_id, retry_at=unit.retry_at).problem()
                     await self.unavailable(plan, unit.start, unit.end, unit.retry_at, problem)
                     problems.append(problem)
                     return
@@ -578,7 +577,11 @@ class Data:
             if result.problem is None and result.state != "filling" and \
                     (waiting := self.waiting_problem(plan, start, window_end)) is not None:
                 result = Fill("partial" if has_rows else "failed", waiting)  # not asked again yet: say why it is missing
-            if not has_rows and result.problem is not None and result.state != "filling":
+            # Reaching back, a span that only waits (no file yet, a rate limit) comes as an empty page with its retryAt
+            # and Chart reads it again then; any other problem is raised, so the chart says why it can't go back.
+            waits = before is not None and result.problem is not None and result.problem.get("retryAt") is not None \
+                and result.problem["code"] in ("no_data", "rate_limited")
+            if not has_rows and result.problem is not None and result.state != "filling" and not waits:
                 raise _problem_error(result.problem)
             rows = columns if columns else bars.empty(_columns_for(series))
             rows = bars.take(rows, slice(max(bars.length(rows) - limit, 0), None)) if end is None else \
@@ -824,7 +827,7 @@ class Data:
         for a, b, retry, problem in unavailable:
             if a < end and start < b:
                 out.append({"start": str(max(a, start)), "end": str(min(b, end)), "reason": "unavailable",
-                            "retryAt": str(retry), "problem": problem})
+                            "retryAt": str(retry), "problem": self.waiting_text(problem, retry)})
         now = now_ns()
         layers = self.layers(plan, now)
         reach = layers.reach() if layers is not None else [(0, 2**62)]
@@ -839,14 +842,26 @@ class Data:
                 if a < hi and lo < b:
                     out.append({"start": str(max(a, lo)), "end": str(min(b, hi)), "reason": "unavailable",
                                 "retryAt": None, "problem": MarketError(
-                                    "no_data", t("{source_id} keeps no file for this span and its API reaches back to {api_from}", source_id=plan.source_id, api_from=iso_of_ns(layers.api_from)[:10]), source_id=plan.source_id).problem()})
+                                    "no_data", t("The source has no data here"), source_id=plan.source_id).problem()})
         out.sort(key=lambda g: int(g["start"]))
         return out
+
+    def waiting_text(self, problem: dict, retry: int) -> dict:
+        if problem["status"] in (403, 451):
+            name = self.market.source_ref(problem["sourceId"])["name"]
+            message = t("{Source} isn't available in your region. Change your proxy, then retry.", Source=name)
+        elif problem["status"] == 402:
+            message = t("{Source} needs a paid plan", Source=self.market.source_ref(problem["sourceId"])["name"])
+        elif problem["code"] == "forbidden":
+            message = t("Refused")
+        else:
+            message = t("Fills in later")
+        return {**problem, "message": message, "retryAt": str(retry)}
 
     def waiting_problem(self, plan: Plan, start: int, end: int) -> dict | None:
         """The reason of a span in [start, end) recorded unavailable that is asked again later, if any."""
         pointer = self.store.pointer(plan.key)
-        return next((problem for a, b, retry, problem in (pointer.get("unavailable", []) if pointer else [])
+        return next((self.waiting_text(problem, retry) for a, b, retry, problem in (pointer.get("unavailable", []) if pointer else [])
                      if a < end and start < b and int(retry) > now_ns()), None)
 
 

@@ -1,3 +1,4 @@
+import { UnexpectedRun } from "../shared/UnexpectedRun";
 /* A run that stopped: where in the code it broke (a click goes there), when in the backtest, and the values the code held. Missing prices list the names. */
 import { t } from "../i18n";
 import { useState } from "react";
@@ -18,9 +19,10 @@ export function FailureLocals({run, onNotebook}: {run: StrategyRun; onNotebook?(
 const BEFORE: Record<string, string> = {check: t("Stopped at the checks before the run"), code: t("Stopped while reading the code"), data: t("Stopped while fetching prices"), environment: t("Stopped while preparing Python")};
 
 /** The whole error output (the traceback, or the error's own words) opens under the failure. */
-export function FailedBlock({run, onLine}: {run: StrategyRun; onLine(file: string | null, line: number): void}) {
+export function FailedBlock({run, onLine, onRetry}: {run: StrategyRun; onRetry(): void; onLine(file: string | null, line: number): void}) {
   const [output, setOutput] = useState(false);
   const failure = run.failure as Failure;
+  if (failure.internalDetails) return <UnexpectedRun details={failure.internalDetails} onRetry={onRetry} />;
   const inEngine = failure.inEngine || failure.line === null;
   const message = failure.error.split("\n")[0];
   const title = inEngine ? (BEFORE[failure.stage] ?? t("Stopped inside the engine")) : t("#{run} stopped at line {line}", { run: run.number, line: String(failure.line) });

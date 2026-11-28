@@ -294,9 +294,9 @@ class Bots:
         return entry, text, mentions, reply, targets
 
     async def send(self, ws, args):
-        """Post the user's message and hand it to each bot it is for. Every bot is checked first (a model, one that
-        reads the attached images): the message goes to those that can take it and says which could not and why;
-        only when none can is it not posted at all. Answers ``{skipped: [{botId, name, reason}]}``."""
+        """Post the user's message and hand it to each bot it is for. Every bot is checked first (a model; to one bot,
+        one that reads the attached images): the message goes to those that can take it and says which could not and
+        why; only when none can is it not posted at all. Answers ``{skipped: [{botId, name, reason}]}``."""
         view = await self.agent.current_view(ws) if args.get("includeView") else None
         entry, text, mentions, reply, targets = self.recipients(ws, args)
         line = entry["id"]
@@ -308,7 +308,7 @@ class Bots:
             with self.store.transaction():
                 conversation = self.line(ws, bot, line)
             try:
-                selected = self.agent.admit(conversation, ws, attachments.get(bot_id, []))
+                selected = self.agent.admit(conversation, ws, attachments.get(bot_id, []), images=not group)
             except ContractError as error:   # what the user sent, or the bot's model, does not fit
                 refusal = refusal or error
                 skipped.append({"botId": bot_id, "name": bot["name"], "reason": error.message})

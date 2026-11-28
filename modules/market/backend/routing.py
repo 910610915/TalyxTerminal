@@ -36,6 +36,9 @@ from .source_settings import SourceSettings
 INTERACTIVE, LIVE, QUOTES, JOBS = range(4)
 PRIORITY: contextvars.ContextVar[int] = contextvars.ContextVar("market_priority", default=INTERACTIVE)
 LIVE_KINDS = {"quotes", "trades", "order_book"}
+# A request or live stream that did not get through (the source down, refusing, or the network gone); rate limits, rejected
+# keys and plans have their own states, and an answer that a symbol or kind is not there is an answer.
+UNREACHED = {"source_unavailable", "network_unreachable"}
 # Fetch jobs' file and parsing work has its own threads: a download of a thousand series keeps them all busy.
 _JOB_WORKERS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="market-jobs")
 
@@ -160,6 +163,8 @@ class SourceEntry:
     rejected: str | None = None  # "unauthorized" or "unsubscribed"
     denied_kinds: set[str] = field(default_factory=set)
     test: dict | None = None
+    reached: int | None = None  # when a request or live stream last got an answer from it (ns), since Market started
+    failed: dict | None = None  # why the last request or live stream that did not get through failed, until one does
 
 
 class Registry:
@@ -195,6 +200,19 @@ class Registry:
 
     def set_settings(self, source_id: str, values: dict, call=None) -> None:
         self.preferences.write(source_id, "settings", values.keys(), values, call)
+
+    def reached(self, source_id: str) -> None:
+        """The source answered a real request or a live subscription: it is known to be reachable."""
+        entry = self.entry(source_id)
+        entry.reached, entry.failed = now_ns(), None
+
+    def unreached(self, source_id: str, error: MarketError, retry_at: int | None = None) -> None:
+        """A real request or live stream did not get through: the source is failing for this reason (and is tried again at
+        ``retry_at`` when that is known) until one gets an answer. A keyless source refusing (HTTP 403, 451) is blocked."""
+        entry = self.entry(source_id)
+        if error.code in UNREACHED or (error.code == "forbidden" and entry.descriptor["credentials"] != "required"):
+            problem = error.problem()
+            entry.failed = {**problem, "sourceId": source_id, "retryAt": str(retry_at) if retry_at is not None else problem["retryAt"]}
 
     def usable(self, entry: SourceEntry) -> bool:
         if not self.enabled(entry.source_id) or entry.rejected or entry.coverage is None:
@@ -287,23 +305,26 @@ class Registry:
         if not metered:
             await entry.gate.acquire(priority)
         try:
-            return await getattr(entry.source, method)(source_id, *args)
+            answer = await getattr(entry.source, method)(source_id, *args)
         except MarketError as exc:
             if exc.code == "rate_limited":
                 entry.gate.cool(exc.retry_at or now_ns() + 60 * 10**9, exc.message)
             if exc.code == "unauthorized":
                 entry.rejected = "unauthorized"
-            if exc.code == "forbidden" and entry.descriptor["credentials"] == "required":
+            if exc.code == "forbidden" and exc.status not in (403, 451) and entry.descriptor["credentials"] == "required":
                 denied = (exc.details or {}).get("dataKind")
                 if denied:
                     entry.denied_kinds.add(denied)
                 else:
                     entry.rejected = "unsubscribed"
+            self.unreached(source_id, exc)
             raise
         finally:
             if not metered:
                 entry.gate.release()
             rest_queue.PRIORITY.reset(token)
+        self.reached(source_id)
+        return answer
 
 
 def _intraday(timeframe: str) -> bool:

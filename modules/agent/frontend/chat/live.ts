@@ -66,7 +66,9 @@ function describe(card: AgentCard, retryable = false): Item[] {
     case "todos": return [{kind:"todo",id,items:card.items.map(item => ({text:item.content,state:item.status === "completed" ? "done" : item.status === "in_progress" ? "active" : "open"}))}];
     case "summary": return [{kind:"result",id,title:card.title,subtitle:card.subtitle,target:card.openTarget,numbers:card.keyNumbers.map(n => ({
       label:n.label,value:[n.value,n.unit].filter(Boolean).join(" "),tone:n.direction === "none" ? undefined : n.direction}))}];
-    case "error": return [{kind:"error",id,title:retryable ? t("Run stopped") : t("Error"),text:card.message,retry:retryable}];
+    case "error":
+      if (card.code === "provider_error" || card.code === "provider_request_rejected") return [{kind:"error", id, title:card.message, text:"", retry:retryable && card.code === "provider_error"}];
+      return [{kind:"error",id,title:retryable ? t("Run stopped") : t("Error"),text:card.message,retry:retryable}];
     case "compaction": return [{kind:"notice",id,text:t("Conversation compacted")}];
     case "memory_saved": return card.changeId ? [{kind:"memory", id, text:card.memory.body, undone:card.memory.status !== "active"}]
       : [{kind:"notice",id,text:card.memory.status === "active" ? t("Remembered: {text}", { text: card.memory.body }) : t("Forgot: {text}", { text: card.memory.body })}];
@@ -96,7 +98,7 @@ function workSteps(card: Extract<AgentCard, {type: "thinking" | "process_group"}
     const icon = effects.includes("delete") ? "delete" : effects.includes("external") ? "send" : effects.includes("code") ? "run" : effects.includes("write") ? "change" : "read";
     const isNote = !step.action && text.length > 0;
     return [{at: step.startedAt, order: step.orderKey, step: {
-      id: step.id, label: isNote ? text : step.title, note: isNote, icon,
+      id: step.id, label: step.state === "failed" ? t("This step failed") : isNote ? text : step.title, note: isNote && step.state !== "failed", icon,
       state: step.state === "running" || step.state === "failed" ? step.state : undefined,
       detail: isNote ? undefined : JSON.stringify(step.error ?? step.details, null, 2),
     }}];

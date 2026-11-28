@@ -64,11 +64,12 @@ class Session:
             await asyncio.sleep(0)
 
     # what Market sends
-    def replace(self, rows: list[dict], forming: dict | None = None, has_more_before: bool = False, fill: str = "done"):
+    def replace(self, rows: list[dict], forming: dict | None = None, has_more_before: bool = False, fill: str = "done",
+                gaps: list[dict] = ()):
         self.queue.put_nowait({"type": "replace", "page": {
             "instrumentId": self.params["instrument"]["instrumentId"], "seriesId": self.params["series"]["seriesId"],
             "columns": market_columns(rows), "forming": market_row(forming) if forming else None, "range": None,
-            "gaps": [], "hasMoreBefore": has_more_before, "nextBefore": None, "source": None,
+            "gaps": list(gaps), "hasMoreBefore": has_more_before, "nextBefore": None, "source": None,
             "fill": {"state": fill, "problem": None}, "revision": 1}})
 
     def append(self, rows: list[dict]):
@@ -106,6 +107,9 @@ class FakeMarket:
         self.older: list[dict] = []
         self.histories: dict[str, list[dict]] = {}  # per instrument, where a test gives one (screens)
         self.read_gate: asyncio.Event | None = None  # set to hold older-history reads back
+        # [start, end) spans (ms) the source cannot give until a time (ms): withheld, reported as unavailable gaps
+        self.unavailable: list[tuple[int, int, int]] = []
+        self.reads: list[dict] = []
         self.redirects: dict[str, str] = {}
         self.settings = {"alertPopup": True, "alertSound": True}  # Chart's, as the platform answers them
 
@@ -156,10 +160,27 @@ class FakeMarket:
     async def read(self, value):
         if self.read_gate is not None:
             await self.read_gate.wait()
-        before = int(value["before"]) // 1_000_000
+        self.reads.append(value)
         history = self.histories.get(value["instrumentId"], self.older)
-        rows = [row for row in history if row["time"] < before][-value["limit"]:]
-        return {"columns": market_columns(rows), "hasMoreBefore": bool(rows) and rows[0]["time"] > history[0]["time"]}
+        now = int(asyncio.get_running_loop().time() * 1000)
+        withheld = [(start, end, retry) for start, end, retry in self.unavailable if now < retry]
+        rows = [row for row in history if not any(start <= row["time"] < end for start, end, _retry in withheld)]
+        if value.get("before"):
+            rows = [row for row in rows if row["time"] < int(value["before"]) // 1_000_000][-value["limit"]:]
+        else:
+            start, end = int(value["start"]) // 1_000_000, (int(value["end"]) + 1) // 1_000_000
+            rows = [row for row in rows if start <= row["time"] < end][:value["limit"]]
+        low = rows[0]["time"] if rows else 0
+        gaps = [{"start": ns(start), "end": ns(end), "reason": "unavailable", "retryAt": ns(self.retry_wall(retry)),
+                 "problem": None} for start, end, retry in withheld if end > low]
+        return {"columns": market_columns(rows), "hasMoreBefore": bool(rows) and rows[0]["time"] > history[0]["time"],
+                "gaps": gaps, "fill": {"state": "partial" if gaps else "done", "problem": None}}
+
+    @staticmethod
+    def retry_wall(loop_ms: int) -> int:
+        """A retry time on the loop's clock as wall-clock ms (what Market sends)."""
+        import time
+        return int(time.time() * 1000) + loop_ms - int(asyncio.get_running_loop().time() * 1000)
 
     async def bar_times(self, value):
         """A 24/7 calendar of minute bars (1m, 5m, ...), opening from the start asked for."""

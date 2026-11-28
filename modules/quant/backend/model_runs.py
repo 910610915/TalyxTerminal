@@ -20,6 +20,7 @@ import os
 import shutil
 import time
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -74,6 +75,28 @@ def label_of(params):
     """The label as the table says it: "5D rank" for one of the twelve quick choices, the formula itself for any other."""
     source = (params.get("label") or "").strip() if params.get("label") else quick_formula(params.get("label_days", 5), params.get("label_form", "rank"))
     return QUICK.get(source, source)
+
+
+def data_step(rows, stage, done=None, progress=None):
+    """Where a check fetching its data is (`FactorData.prepare`'s report): {stage: prices or facts, done, total, waitingFor}, None once it is ready."""
+    if stage == "ready":
+        return None
+    total = progress["total"] if progress is not None else len(rows)
+    count = done if done is not None else sum(1 for row in rows if row.get("result") not in (None, "waiting"))
+    return {"stage": "facts" if stage == "facts" else "prices", "done": count, "total": total, "waitingFor": (progress or {}).get("waitingFor")}
+
+
+def every_half_second(show):
+    """A data report passing its step to `show` at most twice a second (each a save or an event), and always the step that the data is ready."""
+    last = {"at": 0.0, "stage": None}
+
+    def report(rows, stage, done=None, progress=None):
+        now = time.time()
+        if now - last["at"] < .5 and stage == last["stage"] and stage != "ready":
+            return
+        last.update(at=now, stage=stage)
+        show(data_step(rows, stage, done, progress))
+    return report
 
 
 def summary(record):
@@ -238,17 +261,23 @@ class ModelRuns:
     async def check(self, object_id, args=None, report=None):
         """Without training, in seconds: each window's rows and names a day, the inputs' coverage and start, inputs that are nearly the
         same, the label, look-ahead, and each group's memory against what is free; the time axis; the batch's groups. Only what would
-        fail for certain blocks sending."""
+        fail for certain blocks sending. While it fetches the data (minutes for hundreds of names) `report` hears where it is; without one,
+        the page hears it as `model_check_progress`."""
         args = args or {}
-        started = time.perf_counter()
         obj = self.model(object_id)
+        if report is None:
+            report = every_half_second(lambda step: self.ctx.publish("model_check_progress", {"objectId": obj["id"], "workspaceId": obj["workspaceId"], "data": step}))
         params = P.values_of(self.store, obj, args.get("params"))
         data_settings = obj["settings"].get("data") or {}
+        return await self.check_inputs(object_id, params, data_settings, args.get("vary"), report)
+
+    async def check_inputs(self, object_id, params, data_settings, vary, report):
+        started = time.perf_counter()
         P.data_ready(data_settings)
         data_settings = await resolve_until(self.ctx, data_settings, instruments=await self.data.calendar_items(data_settings))
-        groups = P.expand(params, args.get("vary"))
+        groups = P.expand(params, vary)
         ready = await self.data.prepare(data_settings, report=report)
-        folder = self.records.root / "qmodel-checks" / obj["id"]
+        folder = self.records.root / "qmodel-checks" / object_id
         made = folder / "inputs"
         inputs, pins = await P.prepare_inputs(self, params.get("inputs") or [], ready["info"], made)
         held = P.held_out_of(data_settings, day_ms)
@@ -258,7 +287,7 @@ class ModelRuns:
                "settings": P.settings_of(params), "algorithm": params.get("algorithm") or "", "params": P.algorithm_params(params), "threads": threads,
                "budget": self.queue.budget, "heldOut": held,
                "groups": [{"algorithm": group["params"].get("algorithm") or "", "params": P.algorithm_params(group["params"])} for group in groups],
-               "calibration": self.calibration(obj["id"]), "engineText": params.get("engine_params") or "",
+               "calibration": self.calibration(object_id), "engineText": params.get("engine_params") or "",
                "deepInstalled": self.engine.packages.deep_status()["installed"], "concurrency": concurrency,
                "devices": self.engine.packages.devices()["nvidia"], "startFrom": self.start_from(params),
                "concepts": await asyncio.to_thread(self.concept_file, params, ready["info"], made)}
@@ -267,6 +296,8 @@ class ModelRuns:
         answer.pop("id", None)
         if not answer.get("ok"):
             failure = answer.get("failure") or {"title": t("cannot be checked"), "message": t("The check could not run.")}
+            if failure.get("code") == "internal_error":
+                raise ContractError("internal_error", failure["message"], failure["details"])
             return {"ok": False, "failure": failure, "blocked": True, "checks": [{"name": failure.get("title", "Data"), "value": failure["message"], "need": "", "state": "block",
                                                                                  "group": failure.get("stage", "data"), "detail": failure["message"]}],
                     "seconds": round(time.perf_counter() - started, 2)}
@@ -277,7 +308,7 @@ class ModelRuns:
             plan.append({"group": index + 1, "values": group["values"], "time": found.get("seconds"), "memory": found.get("memory"), **({"vram": found["vram"]} if found.get("vram") else {})})
         total = sum(item["time"] or 0 for item in plan) / concurrency
         waiting = self.queue.view()["waiting"]
-        answer["batch"] = {"vary": [item["name"] for item in args.get("vary") or [] if item.get("values")], "groups": plan, "total": total,
+        answer["batch"] = {"vary": [item["name"] for item in vary or [] if item.get("values")], "groups": plan, "total": total,
                            "peak": max([item["memory"] or 0 for item in plan] + [0]), "free": self.queue.free(), "queue": len(waiting) + 1,
                            "concurrency": concurrency, "threads": threads}
         answer["pins"] = pins
@@ -344,47 +375,41 @@ class ModelRuns:
         if batch:
             self.records.put(BATCH, {**batch, "runs": [record["id"] for record in created]})
         identities = [record["id"] for record in created]
-        task = self.ctx.start(self.check_then_queue(object_id, args, identities), f"Training {obj['name']}", run_record=created[0])
+        task = self.ctx.start(self.check_then_queue(partial(self.check, object_id, args), identities), f"Training {obj['name']}", run_record=created[0])
         for identity in identities:
             self.tasks[identity] = task
         return {"runs": [summary(record) for record in created], "batch": batch}
 
-    async def check_then_queue(self, object_id, args, identities):
+    async def check_then_queue(self, check, identities):
         """The runs' first step: the check, once for the batch. Then each run gets its estimate and goes to the queue, or every run ends with what blocks it."""
         try:
-            last = {"at": 0.0, "stage": None}
-
-            def report(rows, stage, done=None, progress=None):
+            def show(step):
                 # Fetching the data can take minutes (new bars for hundreds of names): the runs say so with the count, not a bare "Checking".
-                now = time.time()
-                if now - last["at"] < .5 and stage == last["stage"] and stage != "ready":
-                    return
-                last.update(at=now, stage=stage)
-                if stage == "ready":
-                    shown = {"stage": "check", "progress": {}}
-                else:
-                    total = progress["total"] if progress is not None else len(rows)
-                    count = done if done is not None else sum(1 for row in rows if row.get("result") not in (None, "waiting"))
-                    shown = {"stage": "data", "progress": {"stage": "facts" if stage == "facts" else "prices", "done": count, "total": total,
-                                                           "waitingFor": (progress or {}).get("waitingFor")}}
+                shown = {"stage": "check", "progress": {}} if step is None else {"stage": "data", "progress": step}
                 for identity in identities:
                     if self.read(identity)["state"] == "preparing":
                         self.update(identity, **shown)
+            report = every_half_second(show)
 
             try:
-                checked = await self.check(object_id, args, report=report)
+                checked = await check(report=report)
             except asyncio.CancelledError:
                 await self.end_checking(identities, lambda identity: {"state": "cancelled" if identity in self.stopping else "interrupted", "message": t("Stopped before training.")})
                 raise
             except ContractError as error:
-                said = error.message
-                await self.end_checking(identities, lambda identity: self.check_failure(identity, {"stage": "check", "title": t("cannot be checked"), "message": said}))
+                problem = error.to_dict()
+                def ending(identity):
+                    failed = self.check_failure(identity, {"stage": "check", "title": t("cannot be checked"), "message": problem["message"]})
+                    failed["error"] = {"stage": "check", **problem}
+                    return failed
+                await self.end_checking(identities, ending)
                 return
             except Exception as error:  # a background step must end its runs and say what broke
                 import logging
                 logging.getLogger(__name__).exception("The check of model runs failed (%s)", identities)
-                message = f"Quant hit an internal error ({type(error).__name__}) while checking; the details are in Quant's log."
-                await self.end_checking(identities, lambda identity: self.check_failure(identity, {"stage": "check", "title": t("stopped"), "message": message}))
+                message = t("The run stopped unexpectedly")
+                details = {"stage": "check", "code": "internal_error", "message": message, "details": {"reason": str(error)}}
+                await self.end_checking(identities, lambda identity: {**self.check_failure(identity, {"stage": "check", "title": t("stopped"), "message": message}), "error": details})
                 return
             if checked.get("blocked"):
                 reasons = [item for item in checked["checks"] if item["state"] == "block"]
@@ -501,9 +526,9 @@ class ModelRuns:
         except Exception as error:  # a background run must end and say what broke
             import logging
             logging.getLogger(__name__).exception("Model run failed (%s)", identity)
-            message = f"Quant hit an internal error ({type(error).__name__}) and stopped this run; the details are in Quant's log."
+            message = t("The run stopped unexpectedly")
             ending = {"state": "failed", "message": message, "failure": self.failure_of(identity, {"stage": "compute", "title": t("stopped"), "message": message}),
-                      "error": {"stage": "compute", "code": "internal_error", "message": message}}
+                      "error": {"stage": "compute", "code": "internal_error", "message": message, "details": {"reason": str(error), "exceptionType": type(error).__name__}}}
         finally:
             self.tasks.pop(identity, None)
             self.stopping.discard(identity)
@@ -627,6 +652,8 @@ class ModelRuns:
             self.follow(identity, [json.loads(line) for line in lines if line.strip()], replay=True)
         if not answer.get("ok"):
             failure = answer.get("failure") or {"stage": "compute", "title": t("stopped"), "message": t("The run failed.")}
+            if failure.get("code") == "internal_error":
+                raise ContractError("internal_error", failure["message"], failure["details"])
             raise ContractError("invalid_input" if failure.get("stage") in ("code", "settings", "data") else "unavailable", failure["message"], {"failure": failure})
         return answer
 
@@ -778,6 +805,14 @@ class ModelRuns:
         if args.get("override"):
             obj = self.store.read(record["objectId"])
             P.values_of(self.store, obj, {**record["settings"]["params"], **overrides})
+        error = record.get("error") or {}
+        if error.get("code") == "internal_error" and error["stage"] == "check":
+            record = self.save(record, state="preparing", stage="check", error=None, failure=None,
+                               message=None, endedAt=None, overrides=overrides, alone=bool(args.get("alone")), **call_attribution())
+            check = partial(self.check_inputs, record["objectId"], record["settings"]["params"],
+                            record["settings"]["data"], None)
+            self.tasks[identity] = self.ctx.start(self.check_then_queue(check, [identity]), run_record=record)
+            return summary(record)
         self.save(record, state="queued", stage="queued", failure=None, stopped=None, message=None, error=None, endedAt=None, overrides=overrides,
                   **call_attribution(),
                   alone=bool(args.get("alone")), resumedAt=int(time.time() * 1000), resumedAfterClose=False,

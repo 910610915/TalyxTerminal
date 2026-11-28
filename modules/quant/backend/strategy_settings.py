@@ -249,19 +249,23 @@ def effective(kind, stored, account, fee=None, fee_source=None, commission=None,
 
 
 def cut_data(data, run_kind):
-    """The data a run reads: every run but the held-out validation stops the day before the held-out start, so nothing it computes has seen it."""
+    """The data a run reads (its end already resolved): every run but the held-out validation stops the day before the held-out start, so
+    nothing it computes has seen it, or earlier where the data end earlier (Latest close stopped at a signal's last day)."""
     held = data.get("heldOutFrom")
     if not held or run_kind == "heldout":
         return data
-    until = (date.fromisoformat(held) - timedelta(days=1)).isoformat()
+    until = min((date.fromisoformat(held) - timedelta(days=1)).isoformat(), data["until"])
     if data.get("since") and until < data["since"]:
-        # what to do, in the settings' own words (it read like a statement, with the internal key).
-        def day(iso):
-            found = date.fromisoformat(iso)
-            return f"{found:%b} {found.day}, {found.year}"
-        raise ContractError("invalid_input", t("Held out from {held} leaves no data to run on: the data start {since}. Move the held-out start after the data start, or start the data earlier.", held=day(held), since=day(data['since'])),
+        # What to do, in the settings' own words (it read like a statement, with the internal key).
+        raise ContractError("invalid_input", t("Held out from {held} leaves no data to run on: the data start {since}. Move the held-out start after the data start, or start the data earlier.", held=shown_day(held), since=shown_day(data['since'])),
                             {"heldOutFrom": held, "since": data["since"]})
     return {**data, "until": until}
+
+
+def shown_day(iso):
+    """A settings day as messages write it: Mar 8, 2024."""
+    found = date.fromisoformat(iso)
+    return f"{found:%b} {found.day}, {found.year}"
 
 
 def memory_estimate(names, bars):

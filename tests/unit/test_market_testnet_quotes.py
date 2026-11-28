@@ -109,7 +109,8 @@ def test_one_failing_quote_leaves_the_others(market, monkeypatch):
             assert by_symbol["ETH/USD"]["quote"]["price"] == "2610.25"
             assert by_symbol["SOL/USD"]["quote"] is None
             assert by_symbol["SOL/USD"]["problem"]["code"] == "source_unavailable"
-            assert "503" in by_symbol["SOL/USD"]["problem"]["message"]
+            assert by_symbol["SOL/USD"]["problem"]["message"] == "Can't reach Kraken. Check your network or proxy."
+            assert by_symbol["SOL/USD"]["problem"]["status"] == 503
         finally:
             await market.close()
     run(scenario())

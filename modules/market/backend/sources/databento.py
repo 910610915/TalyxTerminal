@@ -1,8 +1,10 @@
 """Databento historical API (paid, billed by usage): US equity bars from the exchanges' own feeds.
 
 ``POST hist.databento.com/v0/timeseries.get_range`` with HTTP basic auth (the key as user
-name), ``dataset`` (XNAS.ITCH: Nasdaq TotalView-ITCH from 2018-05-01), ``schema``
-(ohlcv-1m or ohlcv-1d), ``symbols`` and ``stype_in=raw_symbol``; with
+name), ``dataset`` (XNAS.ITCH: Nasdaq TotalView-ITCH from 2018-05-01; EQUS.MINI: Databento US Equities Mini, one
+composite of several exchanges' and ATSs' feeds from 2023-03-28, which replaced the retired DBEQ.BASIC bundle;
+EQUS.SUMMARY: consolidated daily bars only, from 2024-07-01), ``schema`` (ohlcv-1m or ohlcv-1d), ``symbols`` and
+``stype_in=raw_symbol``; with
 ``encoding=json``, ``pretty_px`` and ``pretty_ts`` each line is one bar ``{"hd": {"ts_event":
 ISO time, "rtype", "publisher_id", "instrument_id"}, "open": "192.900000000", ..., "volume":
 "50080539"}`` stamped at the bar's start. Daily bars are UTC days, which are the trading
@@ -25,8 +27,7 @@ from .gateways import _intraday_columns
 
 URL = "https://hist.databento.com/v0/timeseries.get_range"
 _SCHEMA = {"1m": "ohlcv-1m", "1d": "ohlcv-1d"}
-_DATASETS = {"XNAS.ITCH": "2018-05-01", "DBEQ.BASIC": "2023-03-28", "EQUS.MINI": "2023-03-28",
-             "EQUS.SUMMARY": "2024-07-01"}
+_DATASETS = {"XNAS.ITCH": "2018-05-01", "EQUS.MINI": "2023-03-28", "EQUS.SUMMARY": "2024-07-01"}
 
 
 class DatabentoSource(MeteredSource):
@@ -57,7 +58,7 @@ class DatabentoSource(MeteredSource):
                       start: int, end: int,
                       archive: tuple[str, int] | None = None) -> History:
         if kind != "bars" or timeframe not in _SCHEMA or self._dataset() == "EQUS.SUMMARY" and timeframe != "1d":
-            raise MarketError("unsupported", f"Databento has no {kind} {timeframe or ''}".strip(), source_id=self.id)
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
         key = await self.secret(self.id, "apiKey")
         if not key:
             raise MarketError("unauthorized", t("Databento needs an API key"), source_id=self.id)

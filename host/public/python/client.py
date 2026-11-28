@@ -78,6 +78,10 @@ class PlatformClient:
         """Stop and remove an installed module and its environment. Returns the result."""
         return await self.ctx.call("platform.modules.uninstall", input, workspace=workspace)
 
+    async def network_pac_problem(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Whether an observed proxy script error still affects a requested destination. Returns the result."""
+        return await self.ctx.call("platform.network.pac_problem", input, workspace=workspace)
+
     async def notifications_channels(self, input: dict, *, workspace: str | None = None) -> Any:
         """The user's push channels (Telegram, Feishu, Discord); credentials are never returned. Returns the result."""
         return await self.ctx.call("platform.notifications.channels", input, workspace=workspace)

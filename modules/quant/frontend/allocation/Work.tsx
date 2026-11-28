@@ -1,3 +1,4 @@
+import { UnexpectedRun } from "../shared/UnexpectedRun";
 /** The allocation's Work view: the run shown and its key numbers, this period beside every period, the allocation's own checks and the runs. A failed run shows its reason with the way to
     the setting; a stopped run the periods kept. Everything comes from the run record and its work.json. */
 import { t } from "../i18n";
@@ -102,17 +103,18 @@ export function failedWhere(run: AllocationRun): string {
 }
 
 export interface WorkProps {
+  onRetry(id: string): void;
   run: AllocationRun | null; metrics: Metrics | undefined; checks: Check[] | undefined; runs: AllocationRun[]; compared: AllocationRun | null; review: ReactNode; period: ReactNode; notes: string[];
   onRow: (id: string) => void; onStar?: (run: AllocationRun) => void; onGo: (where: string) => void; write?: ChangeWriter; held?: ReactNode; lead?: ReactNode;
 }
-export function Work({ run, metrics, checks, runs, compared, review, period, notes, onRow, onStar, onGo, write, held, lead }: WorkProps) {
+export function Work({ onRetry, run, metrics, checks, runs, compared, review, period, notes, onRow, onStar, onGo, write, held, lead }: WorkProps) {
   const running = run !== null && ["queued", "preparing", "running", "cancel_requested"].includes(run.state);
   const failed = run?.state === "failed";
   const numbers = keyNumbers(running || failed || !run ? undefined : metrics, compared, tab => onGo(`r:${tab}`), failed ? t("not run") : undefined);
   return <div className="qv-scroll al-work">
     {lead}
-    {failed && run?.failure && <div className="qv-pad al-failure"><TxFailure title={run.failure.message.startsWith("Limits") ? t("Limits can't add up to 100%") : run.failure.title === "stopped" ? run.failure.message : run.failure.title} message={run.failure.title === "stopped" && !run.failure.message.startsWith("Limits") ? "" : run.failure.message}
-      context={failedWhere(run)} actions={run.failure.fields.length ? <TxButton size="sm" onClick={() => onGo(run.failure!.fields[0] === "pool" ? "set:pool" : "set:limits")}>{(run.failure.fields[0] === "pool" ? t("Go to the asset pool") : t("Go to Limits"))}</TxButton> : undefined} /></div>}
+    {failed && run?.failure && <div className="qv-pad al-failure">{run.failure.internalDetails ? <UnexpectedRun details={run.failure.internalDetails} onRetry={() => onRetry(run.id)} /> : <TxFailure title={run.failure.message.startsWith("Limits") ? t("Limits can't add up to 100%") : run.failure.title === "stopped" ? run.failure.message : run.failure.title} message={run.failure.title === "stopped" && !run.failure.message.startsWith("Limits") ? "" : run.failure.message}
+      context={failedWhere(run)} actions={run.failure.fields.length ? <TxButton size="sm" onClick={() => onGo(run.failure!.fields[0] === "pool" ? "set:pool" : "set:limits")}>{(run.failure.fields[0] === "pool" ? t("Go to the asset pool") : t("Go to Limits"))}</TxButton> : undefined} />}</div>}
     {held ?? <>
     {run && <TxKeyNumbers items={numbers} />}
     {notes.length > 0 && <div className="qx-notes" role="status">{notes.map((note, index) => <span key={index}>{note}</span>)}</div>}

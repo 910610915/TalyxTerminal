@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlparse
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.uv import uv_proxy_variables
 
 from .materials import plain
 from .project_snapshots import snapshot_project
@@ -72,9 +73,25 @@ async def prepare_lock(ctx, lock, origin, publish=None):
     if earlier and state["state"] in {"failed", "cancelled"}:
         # The new request starts a fresh attempt with the same lock after a failure or explicit cancellation.
         state = plain(ctx.environments.retry(state["preparationId"]))
+    state = await until_prepared(ctx, state, (lambda item: publish({**item, "origin": origin})) if publish else None)
+    return {**state, "origin": origin}
+
+
+async def frozen_environment(ctx, preparation_id, publish=None):
+    """The environment a run or a library version was made in, ready to use. One whose folder has been deleted since (by hand, or a disk clean-up)
+    is prepared again from its own lock, the same preparation with the same progress as the first time; so is one whose earlier attempt failed,
+    was cancelled or was cut short."""
+    state = plain(ctx.environments.get(preparation_id))
+    if state["state"] in {"missing", "failed", "cancelled", "interrupted"}:
+        state = plain(ctx.environments.retry(preparation_id))
+    return await until_prepared(ctx, state, publish)
+
+
+async def until_prepared(ctx, state, publish=None):
+    """Follow a preparation to its end, telling `publish` each state; the completed environment, or why it could not be prepared."""
     while True:
         if publish:
-            publish({**state, "origin": origin})
+            publish(state)
         if state["state"] not in {"queued", "running", "cancel_requested"}:
             break
         await asyncio.sleep(.2)
@@ -88,12 +105,13 @@ async def prepare_lock(ctx, lock, origin, publish=None):
         lines = log.strip().splitlines()
         reason = lines[-1].strip() if lines else "the preparation stopped without saying why"
         raise ContractError("unavailable", t("The research environment could not be prepared: {reason}", reason=reason), {"preparation": state})
-    return {**state, "origin": origin}
+    return state
 
 
-async def command(ctx, argv, cwd, directory, name):
-    """Run one trusted helper step."""
+async def command(ctx, argv, cwd, directory, name, network=None):
+    """Run one trusted helper step. `network`: the proxy variables of a step that downloads."""
     environment = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "TEMP", "TMP", "PATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA") if key in os.environ}
+    environment.update(network or {})
     lease = None
     launch = {"submission_key": digest(str(directory)) + ":" + name, "argv": argv, "cwd": str(cwd), "env": environment, "stdout_path": str(directory / (name + ".stdout.log")), "stderr_path": str(directory / (name + ".stderr.log"))}
     launching = asyncio.create_task(ctx.processes.start(launch))
@@ -133,7 +151,7 @@ async def project_lock(ctx, project, captured, directory, baseline):
         fixed_python = version
 
         async def run(arguments, working, name):
-            await command(ctx, [uv, *arguments], working, directory, name)
+            await command(ctx, [uv, *arguments], working, directory, name, await asyncio.to_thread(uv_proxy_variables))
         lock_path = directory / "requirements.resolved.lock"
         if (root / "uv.lock").is_file():
             await run(["export", "--frozen", "--format", "requirements.txt", "--no-emit-project", "--output-file", str(lock_path)], root, "export-lock")

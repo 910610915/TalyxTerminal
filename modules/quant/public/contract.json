@@ -1459,7 +1459,7 @@
    ]
   },
   "resume_run": {
-   "description": "Continue a cancelled, interrupted or failed run: a model training from its finished windows (override sets params\nfor the windows left, such as nn_batch; epoch continues a neural network from its saved checkpoint), a strategy sweep from the combinations that did not complete, a walk-forward from its first window\nthat did not run, or a factor that failed during data preparation. Returns runId; the result comes when it ends.",
+   "description": "Continue a cancelled, interrupted or failed run: a model training from its finished windows (override sets params\nfor the windows left, such as nn_batch; epoch continues a neural network from its saved checkpoint), a strategy sweep from the combinations that did not complete, a walk-forward from its first window\nthat did not run, a factor that failed during data preparation, or a run stopped by an internal error using its\noriginal settings. Returns runId; the result comes when it ends.",
    "effects": [
     "code",
     "write"
@@ -2192,6 +2192,12 @@
    "description": "library_update_failed",
    "payload": {
     "$ref": "#/$defs/LibraryUpdateFailedEvent"
+   }
+  },
+  "model_check_progress": {
+   "description": "A model's check before training is fetching its data: which step (prices or facts), how far, and which source it waits for; data null once the data is ready.",
+   "payload": {
+    "$ref": "#/$defs/ModelCheckProgressEvent"
    }
   },
   "object_changed": {
@@ -5529,6 +5535,84 @@
     "seconds"
    ],
    "title": "ModelCheck",
+   "type": "object"
+  },
+  "ModelCheckData": {
+   "additionalProperties": false,
+   "properties": {
+    "stage": {
+     "enum": [
+      "prices",
+      "facts"
+     ],
+     "title": "Stage",
+     "type": "string"
+    },
+    "done": {
+     "title": "Done",
+     "type": "integer"
+    },
+    "total": {
+     "title": "Total",
+     "type": "integer"
+    },
+    "waitingFor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Waitingfor"
+    }
+   },
+   "required": [
+    "stage",
+    "done",
+    "total",
+    "waitingFor"
+   ],
+   "title": "ModelCheckData",
+   "type": "object"
+  },
+  "ModelCheckProgressEvent": {
+   "additionalProperties": false,
+   "properties": {
+    "objectId": {
+     "minLength": 1,
+     "title": "Objectid",
+     "type": "string"
+    },
+    "workspaceId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Workspaceid"
+    },
+    "data": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ModelCheckData"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "objectId",
+    "workspaceId",
+    "data"
+   ],
+   "title": "ModelCheckProgressEvent",
    "type": "object"
   },
   "ModelFigures": {

@@ -71,6 +71,10 @@ restart_indicators: {
 input: RestartIndicatorsInput
 output: RestartIndicatorsInput
 }
+retry_alert_save: {
+input: Empty
+output: Empty
+}
 write_alert: {
 input: WriteAlertInput
 output: {
@@ -295,6 +299,9 @@ op: "stop"
 chartId: string
 }
 export interface RestartIndicatorsInput {
+
+}
+export interface Empty {
 
 }
 export interface WriteAlertInput {
@@ -670,7 +677,7 @@ objectId: string
 }
 
 export const MODULE = "chart";
-export const ACTIONS = ["backfill_chart", "export_chart", "read_alert", "read_chart", "read_data", "read_indicator", "read_screen", "read_watchlist", "replay_chart", "restart_indicators", "write_alert", "write_chart", "write_indicator", "write_screen", "write_template", "write_watchlist"] as const;
+export const ACTIONS = ["backfill_chart", "export_chart", "read_alert", "read_chart", "read_data", "read_indicator", "read_screen", "read_watchlist", "replay_chart", "restart_indicators", "retry_alert_save", "write_alert", "write_chart", "write_indicator", "write_screen", "write_template", "write_watchlist"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = ["write_screen"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

@@ -717,6 +717,11 @@ def handle_actions(ctx, services: Services):
             record = runs.read(identity)
             if record["objectKind"] == "factor":
                 return public_runs.receipt(await factors.retry(identity))
+            if record["state"] == "failed" and (record.get("error") or {}).get("code") == "internal_error":
+                if record.get("allocation"):
+                    return public_runs.receipt(allocations.retry(record))
+                if record["runKind"] in {"run", "heldout"}:
+                    return public_runs.receipt(await runs.retry(record))
             if record["objectKind"] != "strategy" or record["runKind"] not in ("sweep", "walk"):
                 raise ContractError("invalid_input",t("resume_run continues a model run, or a strategy sweep or walk-forward."))
             result = await sweeps.resume(identity)

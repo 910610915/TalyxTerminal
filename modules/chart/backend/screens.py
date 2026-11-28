@@ -69,15 +69,15 @@ class Screens:
 
     def interrupted(self) -> None:
         """A run still recorded as running when Chart starts ended with Chart's last process (its task went with it):
-        it is closed as failed, with what it found so far, so the screen can be run again."""
+        it stopped, as a run its workspace's closing stops, with what it found so far; the screen runs again when
+        asked."""
         rows = self.store.db.execute("SELECT workspace, record FROM objects WHERE kind = 'screen'").fetchall()
         for workspace, record in rows:
             screen = json.loads(record)["value"]
             run = screen["lastRun"]
             if run is not None and run["state"] == "running":
                 self.store.put_object("screen", {"id": screen["id"], "value": {**screen, "lastRun": {
-                    **run, "state": "failed", "finishedAt": now_ms(),
-                    "error": t("Chart stopped during this run; run it again")}}}, workspace)
+                    **run, "state": "cancelled", "finishedAt": now_ms()}}}, workspace)
 
     def all(self, workspace: str) -> list[dict]:
         return [record["value"] for record in self.store.objects("screen", workspace)]
@@ -178,7 +178,7 @@ class Screens:
                     definition, _changed = self.pins.definition(operand["definition"], pins[tap_key(operand)])
                     reply = await self.engine.describe(definition)
                     if "error" in reply:
-                        raise ContractError("script_error", f"{operand['definition']['id']}: {reply['error']}")
+                        raise ContractError("script_error", f"{operand['definition']['id']}: {reply['error']}")  # i18n: ignore - user script diagnostic
                     names[tap_key(operand)] = legend_name(reply["ok"], operand["params"])
         return names
 
@@ -255,7 +255,7 @@ class Screens:
                 attached.append((instance, listener))
                 message = await done
                 if message["op"] == "error":
-                    raise ContractError("script_error", f"{operand['definition']['id']}: {message['message']}")
+                    raise ContractError("script_error", f"{operand['definition']['id']}: {message['message']}")  # i18n: ignore - user script diagnostic
                 outputs[name] = {"values": message["values"],  # and the outputs' titles (Pine's plot titles)
                                  "titles": {meta["id"]: meta.get("title", meta["id"]) for meta in message["meta"]}}
         finally:

@@ -637,7 +637,7 @@ def error_value(exc: BaseException, *, invalid_input: bool = False) -> dict:
     if isinstance(exc, ValidationError) and invalid_input:
         return ContractError("invalid_input", _short(exc)).to_dict()
     log.error("Handler failed\n%s", "".join(traceback.format_exception(exc)))
-    return ContractError("handler_error", f"{type(exc).__name__}: {exc}"[:2000], execution="failed",
+    return ContractError("handler_error", platform_t("That didn't go through"), {"reason": f"{type(exc).__name__}: {exc}"[:2000]}, execution="failed",
                          effects="may_have_occurred").to_dict()
 
 
@@ -741,6 +741,10 @@ async def main() -> None:
     stall.watch(module.id)
     process = ModuleProcess(module, reader, writer)
     process.send({"t": "hello", "module": module.id, "pid": os.getpid(), "token": os.environ.pop("TALYX_TOKEN")})
+    from . import network_changes
+    loop = asyncio.get_running_loop()
+    network_changes.report_pac_failure = lambda origin: loop.call_soon_threadsafe(
+        process.send, {"t": "pac_failure"}, wire.encode(origin))
     serving = asyncio.create_task(process.serve())
     language = asyncio.create_task(_follow_language(process.ctx))
     language.add_done_callback(lambda task: task.cancelled() or task.exception() is None or log.error(

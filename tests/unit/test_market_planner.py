@@ -163,6 +163,9 @@ def test_a_late_file_is_unavailable_until_it_is_due_not_none(tmp_path, clock):
             first_waiting = local("2024-03-06")
             assert gaps and gaps[0]["start"] == str(first_waiting)
             assert gaps[0]["retryAt"] == str(local("2024-03-07") + 4 * DAY_NS)
+            # Reaching back into a span that waits gives an empty page with its retryAt, not an error.
+            page = await market.data.page(record, series, before=local("2024-03-07"), limit=10)
+            assert not page["columns"]["time"] and any(gap.get("retryAt") for gap in page["gaps"])
             pointer = market.store.pointer(plan.key)
             assert not [span for span in pointer["spans"] if span[2] == "none"]
         finally:
@@ -190,6 +193,22 @@ def test_a_refusal_is_unavailable_for_a_while_not_none(tmp_path, clock):
                 await market.data.read({"instrument": record, "series": series.to_dict(), "start": str(start),
                                         "end": str(NOW)})
             assert raised.value.code == "forbidden" and not source.calls
+            # Reaching back says so too: the user has to change the route (only a span that waits comes empty).
+            with pytest.raises(MarketError) as raised:
+                await market.data.page(record, series, before=NOW, limit=10)
+            assert raised.value.code == "forbidden" and not source.calls
+            # Opening the series anew (the chart's Retry after switching node inside the proxy client) asks again.
+            session = await market.sessions._session({"instrument": record, "series": series.to_dict()})
+            assert not market.store.pointer(plan.key).get("unavailable")
+            for consumer in list(session.consumers):
+                session.remove(consumer)
+            await market.data.fill(plan, start, NOW, limit=None)
+            assert market.store.pointer(plan.key).get("unavailable")  # refused again: waits again
+            source.calls.clear()
+            source.refuse = False
+            await market.route_changed()
+            await market.data.fill(plan, start, NOW, limit=None)
+            assert source.calls
         finally:
             await market.close()
 

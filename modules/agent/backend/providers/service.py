@@ -16,7 +16,8 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 from talyx_sdk.network import (
     await_network_route,
-    system_http_proxy_url,
+    proxy_fingerprint,
+    system_route,
 )
 
 from .errors import PROVIDER_ERRORS, provider_error
@@ -116,9 +117,10 @@ class ProviderService:
             return {"kind": kind, "state": "unavailable", "models": [], "reason": provider_error(error)}
 
     async def refresh_profiles(self):
-        proxy = system_http_proxy_url()
+        fingerprint = proxy_fingerprint()
+        route = await asyncio.to_thread(system_route, MODELS_DEV)
         async def fetch():
-            async with httpx2.AsyncClient(proxy=proxy, trust_env=False, verify=ssl.create_default_context(), timeout=30) as client:
+            async with httpx2.AsyncClient(proxy=route.proxy, trust_env=False, verify=ssl.create_default_context(), timeout=30) as client:
                 async with client.stream("GET", MODELS_DEV) as response:
                     response.raise_for_status()
                     content = bytearray()
@@ -130,7 +132,7 @@ class ProviderService:
             version, refreshed = hashlib.sha256(content).hexdigest(), time.time()
             self.catalog.update_profiles(data, version=version, refreshed=refreshed)
             return {"version": version, "refreshedAt": refreshed}
-        return await await_network_route(fetch, proxy)
+        return await await_network_route(fetch, fingerprint)
 
     async def provider_search(self, model_id, query, objective="", *, _test=False, usage_context=None):
         resolved = self.catalog.resolve(model_id, billing=True)

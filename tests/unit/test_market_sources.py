@@ -17,7 +17,7 @@ from ib_async import BarData
 from modules.market.backend import bars, calendars
 from modules.market.backend.app import Market
 from modules.market.backend.common import DAY_NS, NS, MarketError, now_ns, ns_of_date
-from modules.market.backend.sources.base import History, Source, coverage, row
+from modules.market.backend.sources.base import History, Source, Target, coverage, row
 from modules.market.backend.sources.gateways import FutuSource, IbSource, local_off
 from tests.fixtures.market.replay import ReplayEgress
 from vocabulary.instruments import MarketInstrument, ohlcv_series
@@ -371,6 +371,86 @@ def test_conformance_checks_pass_for_ib_databento_futu_and_catch_a_faulty_source
     run(scenario())
 
 
+
+def databento_daily(_url, params):
+    """Databento's documented ohlcv-1d JSON lines (pretty_px, pretty_ts) from EQUS.MINI: rtype 35, publisher
+    EQUS.MINI.EQUS (95), each bar stamped at the start of its UTC day."""
+    lines = [{"hd": {"ts_event": f"{day}T00:00:00.000000000Z", "rtype": 35, "publisher_id": 95, "instrument_id": 38},
+              "open": o, "high": h, "low": low, "close": c, "volume": v, "symbol": params["symbols"]}
+             for day, o, h, low, c, v in (("2024-01-02", "187.150000000", "188.440000000", "183.890000000",
+                                           "185.640000000", "82488674"),
+                                          ("2024-01-03", "184.220000000", "185.880000000", "183.430000000",
+                                           "184.250000000", "58414460"))]
+    return "\n".join(json.dumps(line) for line in lines)
+
+
+def test_databento_reads_equs_mini_and_no_longer_offers_dbeq_basic(tmp_path):
+    from modules.market.backend.sources.base import Target
+
+    async def scenario():
+        egress = ReplayEgress()
+        egress.add(lambda url, params: "hist.databento.com" in url, databento_daily)
+        market = Market(None, tmp_path, egress=egress)
+        await market.start(load_catalogs=False)
+        try:
+            # Databento retired DBEQ.BASIC; EQUS.MINI is its successor.
+            with pytest.raises(MarketError) as refused:
+                await keys(market, "databento", {"apiKey": "test-key", "dataset": "DBEQ.BASIC"})
+            assert refused.value.code == "invalid_input"
+            await keys(market, "databento", {"apiKey": "test-key", "dataset": "EQUS.MINI"})
+            source = market.registry.entry("databento").source
+            assert (await source.describe("databento"))["plan"] == "EQUS.MINI"
+            aapl = {"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": "US", "symbol": "AAPL",
+                    "calendarId": "XNYS"}
+            history = await source.history("databento", Target(aapl, []), "bars", "1d", "last", ny("2024-01-02"),
+                                           ny("2024-01-04"))
+            sent = egress.requests[-1]["params"]
+            assert (sent["dataset"], sent["schema"], sent["symbols"]) == ("EQUS.MINI", "ohlcv-1d", "AAPL")
+            columns = history.columns
+            assert columns["time"].tolist() == [ny("2024-01-02"), ny("2024-01-03")]
+            assert columns["close"].tolist() == [185.64, 184.25] and columns["volume"].tolist() == [82488674, 58414460]
+        finally:
+            await market.close()
+    run(scenario())
+
+
+def test_saved_dbeq_basic_choice_becomes_equs_mini_and_stored_data_stays(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from modules.market.backend.entry import upgrade_databento_dataset
+    from modules.market.backend.source_settings import SourceSettings
+
+    ctx = SimpleNamespace(platform=SimpleNamespace(storage=AsyncMock(return_value={"dataDir": str(tmp_path)})))
+    run(upgrade_databento_dataset(ctx))  # nothing saved yet: nothing to do, and no settings file appears
+    assert list(tmp_path.iterdir()) == []
+
+    call = SimpleNamespace(call_id="c1", workspace_id="w1", caller=SimpleNamespace(origin="agent", run=None))
+    saved = SourceSettings(tmp_path)
+    saved.write("databento", "settings", {"dataset", "requestsPerMinute"},
+                {"dataset": "XNAS.ITCH", "requestsPerMinute": 30})
+    saved.write("databento", "settings", {"dataset"}, {"dataset": "DBEQ.BASIC"}, call)
+    saved.write("databento", "enabled", {"enabled"}, {"enabled": False})
+    other = tmp_path / "series" / "kept.parquet"
+    other.parent.mkdir()
+    other.write_bytes(b"rows")
+    for _ in range(2):  # a step may run again after failing part way
+        run(upgrade_databento_dataset(ctx))
+    reread = SourceSettings(tmp_path)
+    assert reread.saved["databento"] == {"settings": {"dataset": "EQUS.MINI", "requestsPerMinute": 30},
+                                         "enabled": False}
+    assert reread.change("c1", "undo")[3] == {"dataset": "XNAS.ITCH"}
+    assert reread.change("c1", "redo")[3] == {"dataset": "EQUS.MINI"}
+    assert other.read_bytes() == b"rows"
+
+    async def opened():
+        market = Market(None, tmp_path, egress=ReplayEgress())
+        try:
+            return market.registry.entry("databento").source.settings["dataset"]
+        finally:
+            await market.close()
+    assert run(opened()) == "EQUS.MINI"
+
+
 class Fake(Source):
     def __init__(self, market, source_id, behaviour, *, credentials="none", local=False):
         super().__init__(market)
@@ -462,6 +542,88 @@ def test_a_single_test_that_did_not_get_through_stands_until_the_next(tmp_path):
             source.behaviour = "ok"
             await market.admin.write({"operation": {"op": "test", "sources": ["keyed"]}})
             assert (await market.admin.read({"view": "list"}))["sources"][0]["state"] == "working"
+        finally:
+            await market.close()
+    run(scenario())
+
+
+def test_a_source_is_working_only_once_it_answered(tmp_path):
+    """On and set up is not connected: a source nothing has reached yet since Market started is listed as untested;
+    a real request that gets an answer (or a test that gets through) makes it working."""
+    async def scenario():
+        market = Market(None, tmp_path, egress=ReplayEgress(), sources=[])
+        market.registry.add(Fake(market, "fresh", "ok"))
+        market.registry.add(Fake(market, "used", "ok"))
+        market.registry.add(Fake(market, "tested", "ok"))
+        await market.start(load_catalogs=False)
+        try:
+            listed = {item["source"]["sourceId"]: item["state"] for item in
+                      (await market.admin.read({"view": "list"}))["sources"]}
+            assert listed == {"fresh": "untested", "used": "untested", "tested": "untested"}
+            target = Target({"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": "US", "symbol": "AAPL",
+                             "displaySymbol": "AAPL", "assetClass": "equity", "marketType": "spot",
+                             "calendarId": "XNYS", "adjustmentEligible": True}, [])
+            await market.registry.call("used", "history", target, "bars", "1d", "last", 0, 1)
+            await market.admin.write({"operation": {"op": "test", "sources": ["tested"]}})
+            listed = {item["source"]["sourceId"]: item["state"] for item in
+                      (await market.admin.read({"view": "list"}))["sources"]}
+            assert listed == {"fresh": "untested", "used": "working", "tested": "working"}
+        finally:
+            await market.close()
+    run(scenario())
+
+
+def test_a_source_whose_real_request_did_not_get_through_is_failing_until_one_does(tmp_path):
+    """Market's state of a source follows its real requests, not only its tests: one that did not get through shows the
+    source failing with the source's reason (and, for a live stream, when Market tries again); an answer makes it working
+    again. A symbol the source does not have is an answer, not a failure."""
+    class Flaky(Fake):
+        async def history(self, source_id, target, *args):
+            if self.behaviour == "down":
+                raise MarketError("source_unavailable", "flaky answered HTTP 502", source_id=source_id, status=502)
+            if self.behaviour == "unknown":
+                raise MarketError("not_found", "No such symbol", source_id=source_id)
+            return await super().history(source_id, target, *args)
+
+    async def scenario():
+        market = Market(None, tmp_path, egress=ReplayEgress(), sources=[])
+        flaky = Flaky(market, "flaky", "ok")
+        market.registry.add(flaky)
+        market.registry.add(Fake(market, "blocked", "451"))
+        await market.start(load_catalogs=False)
+        target = Target({"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": "US", "symbol": "AAPL",
+                         "displaySymbol": "AAPL", "assetClass": "equity", "marketType": "spot",
+                         "calendarId": "XNYS", "adjustmentEligible": True}, [])
+
+        async def ask(source_id):
+            try:
+                await market.registry.call(source_id, "history", target, "bars", "1d", "last", 0, 1)
+            except MarketError:
+                pass
+
+        async def listed():
+            return {item["source"]["sourceId"]: (item["state"], item["problem"]) for item in
+                    (await market.admin.read({"view": "list"}))["sources"]}
+        try:
+            await ask("flaky")
+            assert (await listed())["flaky"] == ("working", None)
+            flaky.behaviour = "down"
+            await ask("flaky")
+            await ask("blocked")
+            states = await listed()
+            assert states["flaky"][0] == "failing" and states["flaky"][1]["sourceId"] == "flaky"
+            assert (states["flaky"][1]["code"], states["flaky"][1]["message"], states["flaky"][1]["status"]) == ("source_unavailable", "flaky answered HTTP 502", 502)
+            assert states["blocked"][0] == "failing" and states["blocked"][1]["status"] == 451
+            # a live stream that dropped says when Market connects again
+            again = now_ns() + 30 * NS
+            market.registry.unreached("flaky", MarketError("network_unreachable", "The network is unreachable", source_id="flaky"), again)
+            assert (await listed())["flaky"][1]["retryAt"] == str(again)
+            flaky.behaviour = "unknown"
+            await ask("flaky")
+            assert (await listed())["flaky"][0] == "failing"
+            flaky.behaviour = "ok"
+            await ask("flaky")
+            assert (await listed())["flaky"] == ("working", None)
         finally:
             await market.close()
     run(scenario())

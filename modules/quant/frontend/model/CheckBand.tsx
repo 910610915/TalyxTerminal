@@ -6,6 +6,8 @@ import type { ReactNode } from "react";
 import { TxChecks, TxIcon } from "@talyx/sdk";
 import type { Axis, Check, CheckAnswer } from "./api";
 import type { Width } from "./Prep";
+import { dataCount } from "./Experiments";
+import type { ModelCheckData } from "../../public/ts/types";
 
 const my = (stamp: number) => new Date(stamp).toLocaleString(intlLocale(), {month: "short", year: "numeric", timeZone: "UTC"});
 
@@ -40,15 +42,20 @@ export function Timeline({axis, width = "narrow"}: {axis: Axis; width?: Width}) 
   </div>;
 }
 
-export function CheckBand({check, checking, width, onGo}: {check: CheckAnswer | null; checking: boolean; width: Width; onGo(group: string): void}) {
-  if (check === null) return <div className="mx-checks" data-state="wait"><div className="mx-ckhead"><b>{t("Checks")}</b><span className="mx-t3">{checking ? t("checking…") : t("waiting for a universe, inputs and an algorithm")}</span></div></div>;
+/** What a check in progress is doing: fetching its data (how far, and which source it waits for), or checking. */
+function checkingText(fetching: ModelCheckData | null) {
+  return fetching ? t("Preparing the data") + dataCount(fetching) : t("checking…");
+}
+
+export function CheckBand({check, checking, fetching = null, width, onGo}: {check: CheckAnswer | null; checking: boolean; fetching?: ModelCheckData | null; width: Width; onGo(group: string): void}) {
+  if (check === null) return <div className="mx-checks" data-state="wait"><div className="mx-ckhead"><b>{t("Checks")}</b><span className="mx-t3">{checking ? checkingText(fetching) : t("waiting for a universe, inputs and an algorithm")}</span></div></div>;
   if (!check.ok && check.failure) return <div className="mx-checks"><div className="mx-ckhead"><b>{t("Checks")}</b></div><div className="mx-ck" data-state="block"><TxIcon name="alert" /><span>{check.failure.title}</span><span className="mx-t3">{check.failure.message}</span></div></div>;
   const open = (item: Check) => item.state !== "ok";
   const shown = width === "narrow" ? check.checks.filter(open) : check.checks;
   const hidden = check.checks.length - shown.length;
   const need = check.checks.filter(item => item.state === "block" || item.state === "fix").length, review = check.checks.filter(item => item.state === "watch").length;
   return <div className="mx-checks" data-width={width} data-state={need ? "fix" : review ? "watch" : "ok"}>
-    <div className="mx-ckhead"><b>{width === "narrow" ? t("Checks") : t("Check before training")}</b>{checking && <span className="mx-t3">{t("checking…")}</span>}{need > 0 && <span className="mx-ckfix">{t("{need} to fix", { need })}</span>}{review > 0 && <span className="mx-ckwatch">{t("{review} to review", { review })}</span>}
+    <div className="mx-ckhead"><b>{width === "narrow" ? t("Checks") : t("Check before training")}</b>{checking && <span className="mx-t3">{checkingText(fetching)}</span>}{need > 0 && <span className="mx-ckfix">{t("{need} to fix", { need })}</span>}{review > 0 && <span className="mx-ckwatch">{t("{review} to review", { review })}</span>}
       {!need && !review && <span className="mx-t3">{t("all pass")}</span>}{check.seconds ? <span className="tx-spacer" /> : null}{check.seconds ? <span className="mx-t3">{check.seconds.toFixed(1)} s</span> : null}
       {width !== "narrow" && <span className="mx-legend">{[["train", t("Train")], ["valid", t("Validation")], ["test", t("Test")], ["warm", t("Warm-up")], ["held", t("Held out")]].map(([kind, text]) => <span key={kind}><i data-kind={kind} />{text}</span>)}</span>}</div>
     <div className="mx-bandbody" data-width={width}>

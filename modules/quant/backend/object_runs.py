@@ -34,7 +34,7 @@ from . import (
 from .execution_recipe import recipe_lock, write_recipe
 from .materials import plain
 from .model_sessions import Router as ModelRouter
-from .native_environment import prepare_lock, project_lock
+from .native_environment import frozen_environment, prepare_lock, project_lock
 from .object_history import data_label, describe_failure, metrics_of
 from .object_params import check_values
 from .project_paths import EXCLUDED, MODULE, filesystem_path, source_identity
@@ -191,7 +191,7 @@ class ObjectRuns:
                     raise ContractError("unavailable", t("The signal values of this run are no longer available.")) from error
                 signals[key] = {**material, "path": str(kept)}
             record = self.records.put(RUN, {"id": identity, "objectId": obj["id"], "objectKind": obj["kind"], "name": obj["name"], "runKind": "heldout" if held_out else "run", "number": self.next_number(obj["id"]) if obj["kind"] == "strategy" else None,
-                **lineage, **signals,
+                **lineage, **signals, **({"signalEnd": source_run["signalEnd"]} if source_run and source_run.get("signalEnd") else {}),
                 "mode": "quick" if args.get("quick") else "run", "workspaceId": self.store.workspace(), "state": "preparing", "stage": "check" if obj["kind"] == "strategy" else "code", "createdAt": int(time.time() * 1000),
                 "params": values, "overrides": args.get("params", {}), "settings": settings, "message": None, "error": None,
                 "code": code, "common": common, "data": None, "environment": None, "recipe": None, "metrics": {}, "starred": False, "note": "", "exitCode": None, "endedAt": None})
@@ -200,6 +200,23 @@ class ObjectRuns:
         # The run exists from the click (its answer is this record); a strategy's checks are its first step (design.md, run flow).
         obj = {**obj, "directory": str(directory / "source"), "settings": settings}
         check = (lambda: self.preflight(obj, saved, values, settings)) if obj["kind"] == "strategy" and (not source_run or held_out) else None
+        self.tasks[identity] = self.ctx.start(self.execute(identity, obj, check), run_record=record)
+        return record
+
+    async def retry(self, record):
+        """Run the failed operation against its captured project, parameters and data settings."""
+        identity = record["id"]
+        settings = record["settings"]
+        obj = {**self.store.read(record["objectId"]), "entry": record["code"]["entry"],
+               "directory": str(self.directory(identity) / "source"), "settings": settings}
+        check = None
+        if obj["kind"] == "strategy" and (not record.get("of") or record.get("heldOut")):
+            async def check():
+                source = await asyncio.to_thread((Path(obj["directory"]) / obj["entry"]).read_text, encoding="utf-8")
+                await self.preflight(obj, source, record["params"], settings)
+        from .runtime import call_attribution
+        record = self.update(identity, state="preparing", stage="check" if check else "code",
+                             endedAt=None, error=None, message=None, **call_attribution())
         self.tasks[identity] = self.ctx.start(self.execute(identity, obj, check), run_record=record)
         return record
 
@@ -410,11 +427,10 @@ class ObjectRuns:
             lock = directory / "execution.lock"
             if lock.resolve() != Path(recipe["lockPath"]).resolve():
                 shutil.copyfile(recipe["lockPath"], lock)
-            state = plain(self.ctx.environments.get(environment["preparationId"]))
-            if state["state"] != "completed":
-                raise ContractError("unavailable", t("The environment of the source run is no longer available."))
+            state = await frozen_environment(self.ctx, environment["preparationId"], publish)
             self.ctx.environments.hold(environment["preparationId"], "qrun:" + identity)
             self.update(identity, recipe={**recipe, "lockPath": str(lock)}, environment=environment)
+            await self.models_ready(obj, record)
             return state
         project, baseline = project_of(obj, self.packages)
         lock, origin = await project_lock(self.ctx, project, captured, directory, baseline)
@@ -432,7 +448,15 @@ class ObjectRuns:
         self.ctx.environments.hold(state["preparationId"], "qrun:" + identity)
         self.update(identity, recipe={key: recipe[key] for key in ("pythonVersion", "lockPath", "lockDigest", "engine")},
                     environment={key: state[key] for key in ("state", "preparationId", "interpreterPath", "environmentPath", "pythonVersion", "stdoutPath", "stderrPath") if key in state})
+        await self.models_ready(obj, record)
         return state
+
+    async def models_ready(self, obj, record):
+        """The environments of the frozen models a strategy calls, ready while the run says it prepares its environment: one deleted since is
+        prepared again here rather than under "Backtesting" when the backtest opens the model."""
+        if obj["kind"] == "strategy":
+            for binding in record["data"]["models"]:
+                await frozen_environment(self.ctx, binding["environment"]["preparationId"])
 
     async def execute(self, identity, obj, check=None):
         process, ending = None, {}
@@ -473,7 +497,7 @@ class ObjectRuns:
                 "state": "failed", "message": error.message, "error": self.failure(identity, error)}
         except Exception as error:  # A background run must reach a terminal state even when backend preparation itself breaks.
             logging.getLogger(__name__).exception('Quant run failed (%s)', identity)
-            failure = ContractError('internal_error', f'{type(error).__name__}: {error}', {'exceptionType': type(error).__name__})
+            failure = ContractError("internal_error", t("The run stopped unexpectedly"), {"exceptionType": type(error).__name__, "reason": str(error)})
             ending = {'state': 'failed', 'message': failure.message, 'error': self.failure(identity, failure)}
         finally:
             await self.close_models(identity)
@@ -525,11 +549,13 @@ class ObjectRuns:
         stored = settings.get("run") or {}
         held = data.get("heldOutFrom")
         first = strategy_settings.effective(kind, stored, settings["account"], held_out=held, market=strategy_settings.market_of(data))
+        definitions = self.store.parameters((directory / "source" / obj["entry"]).read_text(encoding="utf-8"))["parameters"]
+        named, versions, overrides = self.signal_inputs(obj, definitions, record["params"], signal_run=record.get("signalRun"), signal_override=record.get("signalOverride"))
         # Every run but a held-out validation stops before the held-out end; the checks never see it.
         if data.get("until") == "latest":
-            data = await object_data.resolve_until(self.ctx, data)
+            data, ended = await self.resolve_latest(data, named, versions, overrides)
             settings = {**settings, "data": data}
-            self.update(identity, settings=settings)
+            record = self.update(identity, settings=settings, **({"signalEnd": ended} if ended else {}))
         cut = dict(strategy_settings.cut_data(data, record["runKind"]))
         trigger = first["exchange"]["stopTrigger"]
         if kind == "perpetual" and trigger in {"mark", "index"} and trigger not in cut.get("referencePrices", []):
@@ -549,24 +575,23 @@ class ObjectRuns:
         kept = self.records.root / "strategy-data" / digest({"data": resolved, "account": account})[:24]
         prepared = await object_data.prepare_reusing(self.ctx, {**settings, "data": cut, "account": account}, identity, directory, kept, report=report)
         step("pricesReused" if prepared.get("reused") else "prices")
+        ended, tested_end = record.get("signalEnd"), prepared["summary"]["tested"]["end"]
+        if record["runKind"] == "heldout" and tested_end < held:
+            # No bar of the held-out period was tested: there is nothing to score. Say why: a signal input went stale, or the data end first.
+            if ended and ended["day"] == data["until"]:
+                raise ContractError("unavailable", t("The signal {name} stops updating on {day}, so the run ends that day; the held-out period starts {held}, leaving nothing in it to validate.",
+                                                     name=ended["name"], day=strategy_settings.shown_day(ended["day"]), held=strategy_settings.shown_day(held)),
+                                    {"signal": ended["name"], "signalEnd": ended["day"], "heldOutFrom": held})
+            raise ContractError("unavailable", t("The data end {end}, before the held-out period starts {held}: there is nothing in it to validate.",
+                                                 end=strategy_settings.shown_day(tested_end), held=strategy_settings.shown_day(held)),
+                                {"testedEnd": tested_end, "heldOutFrom": held})
         prepared["referencePrices"] = cut.get("referencePrices", [])
         left = object_data.left_out(prepared["index"], prepared["summary"]["skipped"])
         report("library", 0, 0, left)
-        definitions = self.store.parameters((directory / "source" / obj["entry"]).read_text(encoding="utf-8"))["parameters"]
         summary = prepared["summary"]
-        # Library items and models are read at the version the object is pinned to; the first run pins the newest (switchInput moves a pin).
         pins = obj["settings"].get("inputs") or {}
         if isinstance(pins, list):
             pins = self.store.strategy_bindings(obj, obj["settings"], {})
-        named = library_inputs.named_items(definitions, record["params"])
-        if record.get("signalRun"):
-            named = [item for item in named if item[0] != record["signalRun"]["param"]]
-        versions = {parameter: self.pinned(pins.get("library", {}), parameter, name, lambda found=name: self.library.resolve_values(found)["versionId"]) for parameter, name in named}
-        overrides = {record["signalOverride"]["param"]: record["signalOverride"]["path"]} if record.get("signalOverride") else None
-        if record.get("signalRun"):
-            sig = record["signalRun"]
-            named = [*named, (sig["param"], f"{sig['model']} #{sig['number']}")]
-            overrides = {sig["param"]: {"path": sig["path"], "from": {key: sig[key] for key in ("runId", "model", "number")}}}
         library = await library_inputs.prepare(self.library, named, prepared["sources"], summary["since"], summary["until"], summary["timeframe"],
                                                directory / "library-values.parquet", versions=versions,
                                                overrides=overrides)
@@ -654,6 +679,30 @@ class ObjectRuns:
         step("extrasAndRest")
         summary["seconds"] = clock["seconds"]
         return prepared
+
+    async def resolve_latest(self, data, named, versions, overrides):
+        """Latest close for a strategy reading these signal inputs, and {name, day} of the input whose going stale ended it there (None when
+        the last close did)."""
+        end = await asyncio.to_thread(library_inputs.signal_end, self.library, named, versions, overrides)
+        data, stopped = await object_data.resolve_through(self.ctx, data, through=end["at"] if end else None)
+        return data, ({"name": end["name"], "day": data["until"]} if stopped else None)
+
+    def signal_inputs(self, obj, definitions, values, *, signal_run=None, signal_override=None):
+        """What a strategy run reads as signals: the (parameter, name) of each library item its parameters name, the version each is read at,
+        and the tables that stand in for some (a factor or model run's values, a notebook's). Library items are read at the version the object
+        is pinned to; the first run pins the newest (switchInput moves a pin)."""
+        pins = obj["settings"].get("inputs") or {}
+        if isinstance(pins, list):
+            pins = self.store.strategy_bindings(obj, obj["settings"], {})
+        named = library_inputs.named_items(definitions, values)
+        if signal_run:
+            named = [item for item in named if item[0] != signal_run["param"]]
+        versions = {parameter: self.pinned(pins.get("library", {}), parameter, name, lambda found=name: self.library.resolve_values(found)["versionId"]) for parameter, name in named}
+        overrides = {signal_override["param"]: signal_override["path"]} if signal_override else None
+        if signal_run:
+            named = [*named, (signal_run["param"], f"{signal_run['model']} #{signal_run['number']}")]
+            overrides = {signal_run["param"]: {"path": signal_run["path"], "from": {key: signal_run[key] for key in ("runId", "model", "number")}}}
+        return named, versions, overrides
 
     @staticmethod
     def pinned(pins, key, name, newest):

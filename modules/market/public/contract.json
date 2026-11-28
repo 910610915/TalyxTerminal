@@ -467,7 +467,7 @@
    ]
   },
   "read_research": {
-   "description": "Reference data as one table: actions (splits with ratio, cash dividends with amount; exDate, recordDate and\npayDate are exchange-local dates), members of an index (code at the time, current symbol, name, start and end of\neach membership, both inclusive; index.at for one day's members, start/end for everyone who was in the index in\nthat window; weight is percent when published), classification (sector, industry; with start/end or at, where\na source keeps dated answers (A shares) each row runs from when it was known until it changed, read on the\nwindow's first day and each quarter end, so a change shows at most a quarter late; elsewhere the source's rows,\nstart empty when the source gives none), shares,\nfinancials (source concept names in metrics; FY or FQ),\nmarket_cap, earnings_dates, factors. asOf hides what was published after that time. Pages by size: follow\nnextCursor.",
+   "description": "Reference data as one table: actions (splits with ratio, cash dividends with amount; exDate, recordDate and\npayDate are exchange-local dates), members of an index (code at the time, current symbol, name, start and end of\neach membership, both inclusive; index.at for one day's members, start/end for everyone who was in the index in\nthat window; weight is percent when published), classification (sector, industry; with start/end or at, where\na source keeps dated answers (A shares) each row runs from when it was known until it changed, read on the\nwindow's first day and each quarter end, so a change shows at most a quarter late; elsewhere the source's rows,\nstart empty when the source gives none), shares,\nfinancials (source concept names in metrics; FY or FQ),\nmarket_cap, earnings_dates, factors. asOf hides what was published after that time. Each meta item has the\nrevision of what it read, which moves when the source answered differently or more was stored (as a series'\nrevision does). Pages by size: follow nextCursor.",
    "effects": [
     "read"
    ],
@@ -541,7 +541,7 @@
    ]
   },
   "read_source": {
-   "description": "view=list: data sources with state (working, not configured, rate limited until, failing and why,\nunsubscribed) and whether a key is configured (never the key), 40 per page. view=selection: which source\nMarket uses for each market and data kind, and why. view=details: one source's coverage, non-secret settings\nwith their schema, last test failures and network route. Example: {\"view\":\"details\",\"source\":\"alpaca\"}.",
+   "description": "view=list: data sources with state (working, untested: nothing has reached it yet since Market started, not\nconfigured, rate limited until, failing and why: a test, or the last real request or live stream, that did not get\nthrough, with retryAt when Market tries again, until one gets an answer; unsubscribed) and whether a key is\nconfigured (never the key), 40 per page. view=selection: which source\nMarket uses for each market and data kind, and why. view=details: one source's coverage, non-secret settings\nwith their schema, last test failures and network route. Example: {\"view\":\"details\",\"source\":\"alpaca\"}.",
    "effects": [
     "read"
    ],
@@ -6316,6 +6316,30 @@
      "title": "Message",
      "type": "string"
     },
+    "program": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Program"
+    },
+    "sourceName": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sourcename"
+    },
     "sourceId": {
      "anyOf": [
       {
@@ -8599,6 +8623,18 @@
       }
      ]
     },
+    "delayMinutes": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Delayminutes"
+    },
     "since": {
      "description": "Unix epoch nanoseconds as a decimal string",
      "pattern": "^(0|[1-9][0-9]*)$",
@@ -8918,8 +8954,10 @@
      "$ref": "#/$defs/SourceRef"
     },
     "state": {
+     "description": "untested: on and set up, but no test and no request has reached it since Market started.",
      "enum": [
       "working",
+      "untested",
       "not_configured",
       "rate_limited",
       "failing",

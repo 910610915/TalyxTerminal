@@ -26,6 +26,7 @@ import type { CheckGo } from "./validation/types";
 export interface Check { id: string; name: string; value: string; need: string; state: "pass" | "fail" | "notrun"; title: string; go: CheckGo | string | null; detail?: string }
 export interface Change { what: string; from: unknown; to: unknown }
 export interface Failure {
+  internalDetails?: Record<string, unknown>;
   file: string | null; line: number | null; error: string; stage: string; simulatedAt: number | null; instrument: string | null; cause: string; tradesBefore: number | null;
   equityBefore: number | null; function?: string | null; sourceLine?: string | null; locals: [string, string][]; withoutPrice: string[] | null; inEngine: boolean; partial: boolean;
 }

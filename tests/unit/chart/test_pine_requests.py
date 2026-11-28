@@ -169,13 +169,34 @@ def test_failures_land_on_the_indicator_and_never_hang_it(tmp_path):
             errors = {name: collector.items[0] for name, collector in collectors.items()}
             assert all(item["op"] == "error" and item["code"] == "missing_data" for item in errors.values()), errors
             assert errors["unknown"]["message"] == "request.security('OKX:NOPE', '15'): No instrument okx:NOPE"
-            assert errors["silent"]["message"] == "request.security('OKX:SILENT', '15'): Market sent no bars within 3 seconds"
+            # what the worker could not get is said as the series and why, not as the engine's call
+            assert errors["silent"]["message"] == "No 15m bars for OKX:SILENT: Market sent none within 3 seconds"
             assert errors["funding"]["message"] == "request.security('OKX:BTC/USDT_FR', '5'): No source streams funding_rate"
-            assert errors["many"]["message"].endswith("a script can request at most 40 symbol and timeframe pairs")
+            assert errors["many"]["message"] == "No 15m bars for OKX:S40: a script reads at most 40 symbol and timeframe pairs"
             assert ("OKX:S40", "15") not in asked
             await engine.close()
         finally:
             del os.environ["TALYX_PINE_NEED_SECONDS"]
+    run(main())
+
+
+def test_bars_the_disk_would_not_take_are_said_as_the_series_and_why(tmp_path, monkeypatch):
+    """A feed's history that could not be written for the scripts (a full disk) fails its readers naming the series in
+    words and the system's reason, not the engine's call."""
+    from modules.chart.backend.pine import engine as module
+
+    async def full(path, columns, count):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(module.history, "write", full)
+
+    async def main():
+        engine = PineEngine(tmp_path / "logs")
+        said = []
+        engine.secondary_failed = lambda need, message: said.append((need, message))
+        await engine.publish(("OKX:ETH/USDT", "60"), {"columns": {"time": [1]}})
+        assert said == [(("OKX:ETH/USDT", "60"), "No 1h bars for OKX:ETH/USDT: Chart could not write them to disk for the script "
+                                                  "(No space left on device)")]
+        await engine.close()
     run(main())
 
 

@@ -170,14 +170,14 @@ export interface Routes {
 
 export interface BarColumnsItem { time: number[]; closeTime: number[]; open: number[]; high: number[]; low: number[]; close: number[]; volume: (number | null)[]; sourceTime?: number[] }
 export type MarketState = "connecting" | "live" | "delayed" | "history_only" | "market_closed" | "recovering" | "failed";
-export interface MarketProblem { code: string; message: string; sourceId?: string | null; status?: number | null; retryAt?: string | null }
+export interface MarketProblem { program?: string | null; code: string; message: string; sourceId?: string | null; status?: number | null; retryAt?: string | null }
 
 export type ChartItem =
   | { type: "document"; revision: number; document: ChartDocument; drawingGroup: string; canUndo: boolean; canRedo: boolean }
   | ({ type: "bars"; op: "replace" | "append" | "splice"; replay: boolean; start?: number; priceFormat?: PriceFormat; hasMoreBefore?: boolean; limitReached?: boolean; windowRows?: number; boxSize?: number | null } & BarColumnsItem)
   | { type: "price_format"; priceFormat: PriceFormat }
   | { type: "update"; replay: boolean; bar: { time: number; closeTime: number; open: number; high: number; low: number; close: number; volume: number | null } }
-  | { type: "status"; state: MarketState; problem: MarketProblem | null; since: number }
+  | { type: "status"; state: MarketState; problem: MarketProblem | null; since: number; delayMinutes?: number | null }
   | { type: "indicator"; instanceId: string; op: "replace" | "append" | "update" | "splice"; replay: boolean; start?: number; meta?: PineMeta[]; time: number[]; values: Record<string, (number | null)[]>; colors: Record<string, unknown[]>; drawings?: PineDrawingSet & { t?: string }; drawingChanges?: PineDrawingChanges; behindChart?: boolean; noScale?: boolean }
   | { type: "indicator_error"; instanceId: string; code: string; message: string; line?: number }
   | { type: "comparison"; comparisonId: string; op: "replace" | "append" | "update"; time: number[]; value: (number | null)[]; priceFormat?: PriceFormat }

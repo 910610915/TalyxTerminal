@@ -12,7 +12,7 @@ import contextlib
 
 import pytest
 
-from modules.market.backend import common, live, network
+from modules.market.backend import common, live
 from modules.market.backend.app import Market
 from modules.market.backend.common import ns_of_date
 from tests.fixtures.market.fake_ws import FakeBinance
@@ -37,7 +37,7 @@ class Clock:
 def clock(monkeypatch):
     value = Clock(T0 + 10 * 10**9)
     common.set_clock(value)
-    monkeypatch.setattr(network, "proxy", lambda: None)
+    monkeypatch.setattr("talyx_sdk.network.request.getproxies_environment", lambda: {"no": "*"})
     yield value
     common.set_clock(None)
 

@@ -24,6 +24,7 @@ from .common import DAY_NS
 
 BAR_COLUMNS = ("time", "close_time", "open", "high", "low", "close", "volume")
 PRICE_COLUMNS = ("open", "high", "low", "close")
+RAW_PRICE_DECIMALS = 4
 Columns = dict[str, np.ndarray]
 
 
@@ -251,14 +252,19 @@ def round_adjusted(values: np.ndarray) -> np.ndarray:
     return result
 
 
-def unadjust_splits(columns: Columns, events_time: np.ndarray, split_ratio: np.ndarray, decimals: int = 4) -> Columns:
+def round_raw_prices(columns: Columns, decimals: int = RAW_PRICE_DECIMALS) -> Columns:
+    return {**columns, **{name: round_raw(columns[name], decimals) for name in PRICE_COLUMNS if name in columns}}
+
+
+def unadjust_splits(columns: Columns, events_time: np.ndarray, split_ratio: np.ndarray,
+                    decimals: int = RAW_PRICE_DECIMALS) -> Columns:
     """Undo a source's split adjustment (Yahoo): prices times, volume divided by the
     cumulative ratio of the splits after each bar."""
     if not length(columns):
         return columns
     if not len(events_time):
         # Still drop the source's float32 noise (416.8599853515625 is 416.86).
-        return {**columns, **{name: round_raw(columns[name], decimals) for name in PRICE_COLUMNS if name in columns}}
+        return round_raw_prices(columns, decimals)
     order = np.argsort(events_time)
     events_time, split_ratio = events_time[order], split_ratio[order]
     cum = np.concatenate((np.cumprod(split_ratio[::-1])[::-1], [1.0]))

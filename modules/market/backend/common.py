@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from talyx_sdk import ContractError
+from talyx_sdk.i18n import t
 
 NS = 1_000_000_000
 DAY_NS = 86_400 * NS
@@ -42,7 +43,10 @@ class MarketError(ContractError):
 
     def problem(self) -> dict[str, Any]:
         code = self.code if self.code in PROBLEM_CODES else "source_unavailable"
-        return {"code": code, "message": self.message[:300], "sourceId": self.source_id, "status": self.status,
+        presentation = {}
+        if self.details and self.details.get("reason") == "local_program_off":
+            presentation["program"] = self.details["program"]
+        return {**presentation, "code": code, "message": self.message[:300], "sourceId": self.source_id, "status": self.status,
                 "retryAt": None if self.retry_at is None else str(self.retry_at)}
 
 
@@ -59,7 +63,7 @@ def problem_of(exc: BaseException, source_id: str | None = None) -> dict[str, An
     if isinstance(exc, ContractError):
         code = exc.code if exc.code in PROBLEM_CODES else "source_unavailable"
         return {"code": code, "message": exc.message[:300], "sourceId": source_id, "status": None, "retryAt": None}
-    return {"code": "source_unavailable", "message": f"{type(exc).__name__}: {exc}"[:300], "sourceId": source_id,
+    return {"code": "source_unavailable", "message": t("That didn't go through"), "sourceId": source_id,
             "status": None, "retryAt": None}
 
 

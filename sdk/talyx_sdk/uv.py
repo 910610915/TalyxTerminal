@@ -7,7 +7,8 @@ it stops (``release``); ``prune`` deletes only environments nobody holds and nob
 a saved result was made in (say a published version) stays as long as that result does.
 
 Preparation runs in the asking process, in a job of its own (``talyx_sdk.jobs``): ``submit`` returns at once, ``get``
-reads the state (queued, running, completed, failed, cancelled).
+reads the state (queued, running, completed, failed, cancelled; interrupted when the process preparing it went away,
+missing when it was completed and its folder has since been deleted). Asking again prepares an interrupted or missing one.
 """
 from __future__ import annotations
 
@@ -20,14 +21,38 @@ import re
 import shutil
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .errors import ContractError
 from .i18n import platform_t
 from .jobs import spawn
+from .network import system_route
 
 UV_ISOLATED = ("--no-config",)
 _PYTHON_VERSION = re.compile(r"^3\.(8|9|10|11|12|13)(\.\d+)?$")
 _IMPORT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+
+_PROXY_VARIABLES = {"http_proxy", "https_proxy", "all_proxy"}
+
+
+def uv_proxy_variables(*, python_download: bool = False) -> dict[str, str]:
+    """uv takes its proxy from its environment: the system route of the host it downloads from (GitHub for a managed
+    Python, otherwise the package index). None when that host is reached directly."""
+    origin = ("https://github.com" if python_download else
+              os.environ.get("UV_DEFAULT_INDEX") or os.environ.get("UV_INDEX_URL") or "https://pypi.org/simple")
+    target = urlsplit(origin)
+    variables = {}
+    for scheme in ("http", "https"):
+        if proxy := system_route(target._replace(scheme=scheme).geturl()).remote_dns_address:
+            variables[scheme.upper() + "_PROXY"] = proxy
+    return variables
+
+
+def uv_environment(*, python_download: bool = False) -> dict[str, str]:
+    """This process's environment for a uv child, its proxy variables replaced by ``uv_proxy_variables``."""
+    env = {key: value for key, value in os.environ.items() if key.casefold() not in _PROXY_VARIABLES}
+    return {**env, **uv_proxy_variables(python_download=python_download)}
 
 
 def _now() -> int:
@@ -91,9 +116,12 @@ class Environments:
         if record["state"] in {"queued", "running"} and preparation_id not in self.running and not self._alive(record):
             record = {**record, "state": "interrupted"}   # the process preparing it went away
         folder = self.root / record["preparationId"][4:24]
+        interpreter = folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        if record["state"] == "completed" and not interpreter.is_file():
+            record = {**record, "state": "missing"}   # deleted since (by hand, or a disk clean-up)
         ready = record["state"] == "completed"
         return {**record, "environmentPath": str(folder),
-                "interpreterPath": str(folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")) if ready else None,
+                "interpreterPath": str(interpreter) if ready else None,
                 "runtimeRoots": record.get("runtimeRoots", []) if ready else [],
                 "lockPath": str(self.locks / f"{record['lockDigest']}.requirements.txt") if ready else None,
                 "stdoutPath": str(self.logs / f"{preparation_id}.stdout.log"),
@@ -138,7 +166,7 @@ class Environments:
         if path.exists():
             record = self._record(preparation_id)
             state = self.get(preparation_id)["state"]
-            if state == "interrupted":
+            if state in {"interrupted", "missing"}:
                 return {**self.retry(preparation_id), "duplicate": True}
             self._save(record)
             return {**self.get(preparation_id), "duplicate": True}
@@ -150,10 +178,10 @@ class Environments:
         return {**self.get(preparation_id), "duplicate": False}
 
     def retry(self, preparation_id: str) -> dict:
-        """Prepare a failed, cancelled or interrupted environment again."""
+        """Prepare a failed, cancelled, interrupted or missing environment again."""
         current = self.get(preparation_id)
-        if current["state"] not in {"failed", "cancelled", "interrupted"}:
-            raise ContractError("conflict", platform_t("Only a failed, cancelled or interrupted preparation is tried again"),
+        if current["state"] not in {"failed", "cancelled", "interrupted", "missing"}:
+            raise ContractError("conflict", platform_t("Only a failed, cancelled, interrupted or missing environment is prepared again"),
                                 {"state": current["state"]})
         record = self._record(preparation_id)
         record.update(state="queued", attempt=record["attempt"] + 1, error=None)
@@ -228,10 +256,10 @@ class Environments:
         self.running[preparation_id] = task
         task.add_done_callback(lambda _: self.running.pop(preparation_id, None))
 
-    async def _run(self, preparation_id: str, argv: list[str]) -> int:
+    async def _run(self, preparation_id: str, argv: list[str], env: dict[str, str] | None = None) -> int:
         with open(self.logs / f"{preparation_id}.stdout.log", "ab") as out, \
                 open(self.logs / f"{preparation_id}.stderr.log", "ab") as err:
-            process, job = await spawn(argv, stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=err, cwd=str(self.root))
+            process, job = await spawn(argv, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=err, cwd=str(self.root))
             self.jobs[preparation_id] = job
             try:
                 return await process.wait()
@@ -255,13 +283,16 @@ class Environments:
                 raise RuntimeError("uv is needed to prepare Python environments; install uv and try again")
             if folder.exists():
                 await asyncio.to_thread(shutil.rmtree, folder)
+            # A managed Python comes from GitHub, the packages from the index.
             if await self._run(preparation_id, [self.uv, *UV_ISOLATED, "venv", "--no-project", "--python",
-                                                record["pythonVersion"], "--managed-python", str(folder)]):
+                                                record["pythonVersion"], "--managed-python", str(folder)],
+                               await asyncio.to_thread(uv_environment, python_download=True)):
                 raise RuntimeError("uv venv failed; see the preparation log")
             # Each environment owns its files (no hard links into uv's cache): one environment changing a file must
             # not change another's.
             if await self._run(preparation_id, [self.uv, *UV_ISOLATED, "pip", "sync", "--python", str(interpreter),
-                                                "--link-mode", "copy", "--require-hashes", str(lock)]):
+                                                "--link-mode", "copy", "--require-hashes", str(lock)],
+                               await asyncio.to_thread(uv_environment)):
                 raise RuntimeError("uv pip sync failed; see the preparation log")
             check = ("import importlib,json;"
                      f"[importlib.import_module(n) for n in {record['verifyImports']!r}];"

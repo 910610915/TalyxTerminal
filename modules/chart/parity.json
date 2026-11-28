@@ -1,4 +1,5 @@
 {
+  "chart.retry_alert_save": {"userOnly":"状态项重试当前工作区尚未保存的警报操作，其中可能包括用户发起的其他写入。"},
   "POST /alerts/create": {"actions":["chart.write_alert"]},
   "POST /alerts/delete": {"actions":["chart.write_alert"]},
   "POST /alerts/log": {"actions":["chart.read_alert"]},

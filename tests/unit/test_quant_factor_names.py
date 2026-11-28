@@ -49,7 +49,8 @@ def test_a_run_that_breaks_inside_says_what_broke_without_folders(tmp_path, monk
                 await asyncio.sleep(.01)
         return factors.read(started["id"])
     run = asyncio.run(scenario())
-    assert run["state"] == "failed" and "OSError" in run["failure"]["message"]
+    assert run["state"] == "failed" and run["failure"]["message"] == "The run stopped unexpectedly"
+    assert run["error"]["details"]["exceptionType"] == "OSError"
     assert str(tmp_path) not in json.dumps(run["failure"]) and "c163cf" not in run["message"]
 
 

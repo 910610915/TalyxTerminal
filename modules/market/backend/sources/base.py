@@ -93,28 +93,28 @@ class Source:
         raise NotImplementedError
 
     async def search(self, source_id: str, query: str, scope: dict, limit: int) -> list[dict]:
-        raise MarketError("unsupported", t("{source_id} has no search", source_id=source_id), source_id=source_id)
+        raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.market.source_ref(source_id)["name"], kind=t("listings")), source_id=source_id)
 
     async def catalog(self, source_id: str, scope: dict, environment: str, cursor: str | None
                       ) -> tuple[list[dict], str | None]:
-        raise MarketError("unsupported", t("{source_id} has no catalog", source_id=source_id), source_id=source_id)
+        raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.market.source_ref(source_id)["name"], kind=t("listings")), source_id=source_id)
 
     async def history(self, source_id: str, target: Target, kind: str, timeframe: str | None, price_basis: str,
                       start: int, end: int,
                       archive: tuple[str, int] | None = None) -> History:
-        raise MarketError("unsupported", t("{source_id} has no history", source_id=source_id), source_id=source_id)
+        raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.market.source_ref(source_id)["name"], kind=t(kind.replace("_", " "))), source_id=source_id)
 
     async def bulk(self, source_id: str, kind: str, timeframe: str | None, scope: dict, codes: list[str],
                    start: int, end: int) -> History:
-        raise MarketError("unsupported", t("{source_id} has no bulk", source_id=source_id), source_id=source_id)
+        raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.market.source_ref(source_id)["name"], kind=t(kind.replace("_", " "))), source_id=source_id)
 
     async def bulk_artifact(self, value: dict) -> dict:
-        raise MarketError("unsupported", t("{sourceId} has no bulk files", sourceId=value['sourceId']), source_id=value["sourceId"])
+        raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.market.source_ref(value["sourceId"])["name"], kind=t(value["kind"].replace("_", " "))), source_id=value["sourceId"])
 
     def live(self, source_id: str, target: Target, kind: str, timeframe: str | None, price_basis: str = "last",
              depth: int | None = None) -> AsyncIterator[dict]:
         """Live events: subscribed, bar (row, closed), ticker (quote), gap. Market fills gaps by history."""
-        raise MarketError("unsupported", t("{source_id} has no live data", source_id=source_id), source_id=source_id)
+        raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.market.source_ref(source_id)["name"], kind=t(kind.replace("_", " "))), source_id=source_id)
 
     async def configure(self, source_id: str, values: dict) -> dict:
         """Store settings; secrets go to Market's platform secrets, never to disk."""
@@ -138,7 +138,7 @@ class Source:
 
     async def research(self, source_id: str, target: Target, kind: str) -> list[dict]:
         """Research rows of one instrument (or, for members, one index); every row carries knownAt."""
-        raise MarketError("unsupported", t("{source_id} has no {kind}", source_id=source_id, kind=kind), source_id=source_id)
+        raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=source_id)
 
     def note(self, source_id: str, kind: str) -> str | None:
         """A limitation of this source's rows in words (e.g. survivorship bias of a member list)."""
@@ -151,7 +151,7 @@ class Source:
 
     async def quotes(self, source_id: str, targets: list[Target], basis: str) -> dict[str, dict]:
         """Current quotes by instrument id: {"quote": Quote} or {"problem": Problem}."""
-        raise MarketError("unsupported", t("{source_id} has no quotes", source_id=source_id), source_id=source_id)
+        raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.market.source_ref(source_id)["name"], kind=t("quotes")), source_id=source_id)
 
     async def close(self) -> None:
         pass

@@ -88,7 +88,7 @@ TALYX 是一个桌面应用，用于行情数据、图表、量化研究和 AI �
 - **Alpaca**（免费账户）：2016 年起的美股日内 K 线，以及改名换代码记录，让改过名的公司仍是同一个品种。
 - **Sharadar (Nasdaq Data Link)**，付费：美股日线和退市股名单，标普 500 里已退市、被收购的历史成分因此有价格。
 - **Tushare Pro**，付费：A 股日线、指数月度权重、股本。
-- **Databento**，按用量付费：所选数据集的美股 K 线（**XNAS.ITCH**、**DBEQ.BASIC**、**EQUS.MINI**、**EQUS.SUMMARY**）。
+- **Databento**，按用量付费：所选数据集的美股 K 线：**XNAS.ITCH**（只含 Nasdaq，2018 年 5 月起）、**EQUS.MINI**（汇总多家交易所和 ATS，2023 年 3 月起）或 **EQUS.SUMMARY**（只有日线）。Databento 已停用 **DBEQ.BASIC**，之前选了它的，TALYX 会把设置改成接替它的 EQUS.MINI。
 
 这四家可以设置**每分钟请求数**，填你所购套餐的上限，行情模块会按它控制请求节奏。**Interactive Brokers (IB Gateway)** 和 **Futu (OpenD)** 可以通过本机运行的程序提供历史数据。
 

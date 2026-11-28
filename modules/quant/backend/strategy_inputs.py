@@ -169,7 +169,7 @@ async def extras(ctx, names, sources, since, until, directory, progress=None, no
         paths = {}
         if name == "industry":
             from .research_inputs import industries
-            histories, problems = await industries(ctx, [item["marketInstrument"] for item in sources], since, until, progress=progress)
+            histories, problems, _frozen = await industries(ctx, [item["marketInstrument"] for item in sources], since, until, progress=progress)
             first = next(((identity, problem) for identity, problem in problems.items() if problem["code"] not in {"no_data", "unsupported", "not_found"}), None)
             if first is not None:
                 from .market_capture import failure

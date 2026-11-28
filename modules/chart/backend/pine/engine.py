@@ -24,6 +24,8 @@ from pathlib import Path
 
 from talyx_sdk.i18n import t
 
+from ..derived import derived_of
+from ..marketdata import market_timeframe
 from . import history
 from .process import PineProcess
 from .visible import VIEW
@@ -41,6 +43,28 @@ def pool_size(sites: tuple[str, ...]) -> int:
 def view_index(sites: tuple[str, ...]) -> int:
     """The process of the environment for instances that read the visible range: after its pool."""
     return pool_size(sites)
+
+
+def series_unavailable(symbol: str, timeframe: str, reason: str) -> str:
+    """Why a series a script reads cannot be had, naming the series in words ("No mark price for OKX:BTCUSDT: ..."),
+    not as the script's request.security call."""
+    derived = derived_of(symbol)
+    if derived is None:
+        try:
+            timeframe = market_timeframe(timeframe)
+        except ValueError:
+            pass  # a timeframe Market has no name for: the script's own spelling
+        return t("No {timeframe} bars for {symbol}: {reason}", timeframe=timeframe, symbol=symbol, reason=reason)
+    kind = {"_MARK": t("mark price"), "_INDEX": t("index price"), "_OI": t("open interest"),
+            "_FR": t("funding rate")}[derived[1]]
+    return t("No {kind} for {symbol}: {reason}", kind=kind, symbol=derived[0], reason=reason)
+
+
+def worker_series_error(symbol: str, timeframe: str, reason: str, number: int) -> str:
+    """A worker's reason a series could not be read (worker.MissingData), in words."""
+    words = {"too_many": lambda: t("a script reads at most {limit} symbol and timeframe pairs", limit=number),
+             "no_bars": lambda: t("Market sent none within {seconds} seconds", seconds=number)}[reason]()
+    return series_unavailable(symbol, timeframe, words)
 
 
 @dataclass(frozen=True)
@@ -175,6 +199,8 @@ class Worker:
             instance.since = time.monotonic()
         if message["op"] == "error":
             instance.pending.clear()
+            if "series" in message:  # a series the script reads that the worker could not get: said in words
+                message["message"] = worker_series_error(*message.pop("series"))
         item = instance.apply(message)
         for listener in list(instance.listeners):
             listener(item)
@@ -336,8 +362,8 @@ class PineEngine:
             raise
         except OSError as error:  # the disk: the scripts reading the feed say why
             path.unlink(missing_ok=True)
-            self.secondary_failed(need, f"request.security({need[0]!r}, {need[1]!r}): the bars could not be "
-                                        f"handed to the scripts: {error}")
+            self.secondary_failed(need, series_unavailable(*need, t("Chart could not write them to disk for the script ({error})",
+                                                                    error=error.strerror or str(error))))
             return
         data["file"], data["count"] = path, count
         for worker in self.workers.values():

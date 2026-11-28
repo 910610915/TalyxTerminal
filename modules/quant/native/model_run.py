@@ -734,7 +734,7 @@ def run_code(training):
         inner = next((item for item in reversed(found["frames"]) if item["root"] in {"source", "library"}), None)
         # Windows train in order, so the one it broke in is the first not recorded yet (none before the data are made).
         window = next((item.k for item in training.data.windows if item.k not in training.recorded), None) if training.data is not None else None
-        raise RunFailure({"stage": "code", "title": f"stopped at line {inner['line']}" if inner else "stopped in the code", "message": f"{found['type']}: {found['message']}",
+        raise RunFailure({"stage": "code", "title": f"stopped at line {inner['line']}" if inner else "stopped in the code", "message": f"{found['type']}: {found['message']}",  # i18n: ignore - user script diagnostic
                           "file": inner["file"] if inner else None, "line": inner["line"] if inner else None, "traceback": found["traceback"], "window": window}) from error
     finally:
         os.chdir(previous)
@@ -1169,8 +1169,8 @@ def main():
         answer = {"ok": False, "failure": failure}
     except Exception as error:  # noqa: BLE001 - the run ends and says what broke; the traceback goes to the log
         traceback.print_exc()
-        failure = {"stage": "compute", "title": i18n.t("The model engine failed"),
-                   "message": i18n.t("The model engine hit an internal error ({error_type}: {reason}) and stopped; the details are in Quant's log.", error_type=type(error).__name__, reason=str(error)[:200])}
+        failure = {"stage": "compute", "code": "internal_error", "title": i18n.t("The run stopped unexpectedly"),
+                   "message": i18n.t("The run stopped unexpectedly"), "details": {"exceptionType": type(error).__name__, "reason": str(error)}}
         progress(output, "failed", failure=failure)
         answer = {"ok": False, "failure": failure}
     write_json(output / "answer.json", answer)

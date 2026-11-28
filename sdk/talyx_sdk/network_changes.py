@@ -6,6 +6,10 @@ import ctypes
 import sys
 import threading
 
+# Modules report only origins where Windows actually rejected a proxy script. The Host owns the settings view.
+pac_failures: set[str] = set()
+report_pac_failure = pac_failures.add
+
 
 class NetworkChanges:
     def __init__(self):

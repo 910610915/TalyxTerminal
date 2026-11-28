@@ -207,6 +207,7 @@ def routes(ctx: Context):
 module.event("research_completed", m.ResearchCompletedEvent, "research_completed")
 module.event("object_changed", m.ObjectChangedEvent, "A Quant object or folder changed.")
 module.event("object_run_changed", m.ObjectRunChangedEvent, "A Quant object run changed state or stage.")
+module.event("model_check_progress", m.ModelCheckProgressEvent, "A model's check before training is fetching its data: which step (prices or facts), how far, and which source it waits for; data null once the data is ready.")
 module.event("library_changed", m.LibraryChangedEvent, "A library item or version was added, updated, changed state, used or delisted.")
 module.event("packages_changed", m.PackagesChangedEvent, "A package installation ended: the environments notebooks and strategies run in may have changed, so a running kernel may need a restart.")
 module.event("research_lists_changed", m.ResearchListsChangedEvent, "A research list was created, changed or deleted.")
@@ -443,7 +444,8 @@ async def validate_held_out(input: i.RunId, call: Call) -> r.RunReceipt:
 async def resume_run(input: i.ResumeRun, call: Call) -> r.RunReceipt:
     """Continue a cancelled, interrupted or failed run: a model training from its finished windows (override sets params
     for the windows left, such as nn_batch; epoch continues a neural network from its saved checkpoint), a strategy sweep from the combinations that did not complete, a walk-forward from its first window
-    that did not run, or a factor that failed during data preparation. Returns runId; the result comes when it ends."""
+    that did not run, a factor that failed during data preparation, or a run stopped by an internal error using its
+    original settings. Returns runId; the result comes when it ends."""
     return await serve("resume_run", input, call)
 
 

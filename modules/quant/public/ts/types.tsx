@@ -342,6 +342,7 @@ item: {
 }
 "event:library_changed": LibraryChangedEvent
 "event:library_update_failed": LibraryUpdateFailedEvent
+"event:model_check_progress": ModelCheckProgressEvent
 "event:object_changed": ObjectChangedEvent
 "event:object_run_changed": ObjectRunChangedEvent
 "event:packages_changed": PackagesChangedEvent
@@ -1976,6 +1977,17 @@ versionId: string
 name: string
 version: number
 message: string
+}
+export interface ModelCheckProgressEvent {
+objectId: string
+workspaceId: (string | null)
+data: (ModelCheckData | null)
+}
+export interface ModelCheckData {
+stage: ("prices" | "facts")
+done: number
+total: number
+waitingFor: (string | null)
 }
 export interface ObjectChangedEvent {
 objectId: string

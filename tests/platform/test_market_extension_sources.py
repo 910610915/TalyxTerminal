@@ -16,7 +16,7 @@ def test_a_third_party_source_is_found_described_searched_read_and_followed_live
         async with running(tmp_path, official_root=root, wait=("market", "extsource")) as platform:
             market = platform.process("market").process.pid
             await until(lambda: platform.call("market.read_source", {"view": "list"}),
-                        lambda value: any(item["source"]["sourceId"] == "extx" and item["state"] == "working"
+                        lambda value: any(item["source"]["sourceId"] == "extx" and item["state"] == "untested"
                                           for item in value["sources"]))
             assert "describe" in await platform.call("extsource.asked")
             # Yahoo would be asked first and goes to the network; the third-party source is then the one asked.

@@ -45,6 +45,9 @@ def instruments(config):
             common["info"] = {"taker_fee": item["takerFee"], **({"maker_fee": item["makerFee"]} if "makerFee" in item else {})}
         if item["type"] == "equity":
             if 'stock' in item:
+                # Its tick is its session's (`strategy_costs.PriceSteps`), which the venue's trading conditions check: the instrument's own
+                # increment is only the precision, or no price would be on both (an adjusted session's tick is the exchange's times the adjustment).
+                common["price_increment"] = Price.from_str(format(Decimal(1).scaleb(-int(item["pricePrecision"])), "f"))
                 from native.stock_execution import instrument_info
                 if "sessionWindowFrom" in config:
                     item = windowed(item, config["sessionWindowFrom"])
@@ -288,12 +291,20 @@ def run_sessions(config, frame):
 
 def simulation_for(invocation, config, frame, strategy_box):
     """TALYX's cost model and fill timing for each venue, and the ledger the report reads."""
-    from native.strategy_costs import Ledger, Prices, fill_model, funding_rates, simulation_module
+    from native.strategy_costs import (
+        Ledger,
+        Prices,
+        PriceSteps,
+        fill_model,
+        funding_rates,
+        simulation_module,
+    )
     settings = invocation.get("runSettings") or {}
     costs, fill = settings.get("costs") or {}, settings.get("fill", "nextOpen")
     opens = {item["id"]: dict(zip((item["stock"]["sessions"].close_at * 1_000_000).tolist(), (item["stock"]["sessions"].open_at * 1_000_000).tolist(), strict=True))
              for item in config["instruments"] if item.get("type") == "equity" and "stock" in item}
     prices = Prices(frame, invocation.get("annualization"), opens)
+    steps = PriceSteps({item["id"]: item["stock"]["sessions"] for item in config["instruments"] if item.get("type") == "equity" and "stock" in item})
     ledger = Ledger()
     rates = {}
     funding = invocation.get("fundingRates") or {}
@@ -326,9 +337,9 @@ def simulation_for(invocation, config, frame, strategy_box):
     simulation = {}
     for venue in config["venues"]:
         simulation[venue["name"]] = {"adaptive": not invocation.get("fillBars"), "latency": 1 if fill in ("nextOpen", "nextClose") else 0,
-                                     "fill_model": fill_model(costs, fill, prices, ledger, clock, int(settings.get("limitThroughTicks") or 0), guard, settings.get("halted", "keep")),
+                                     "fill_model": fill_model(costs, fill, prices, ledger, clock, steps, int(settings.get("limitThroughTicks") or 0), guard, settings.get("halted", "keep")),
                                      "modules": [simulation_module(costs, prices, ledger, rates, kinds)]}
-    return simulation, ledger, prices
+    return simulation, ledger, prices, steps
 
 
 STREAM_NS = 365 * 86_400 * 10 ** 9
@@ -547,7 +558,7 @@ def run_one(invocation, publisher, config, title):
     config["equitySamplingMs"] = max(1000, math.ceil((int(times.max()) - int(times.min())) / 10_000 / 1_000_000)) if len(times) else None
     strategy_box = [None]
     light = invocation.get("report") == "light"
-    simulation, ledger, prices = simulation_for(invocation, config, frame, strategy_box)
+    simulation, ledger, prices, steps = simulation_for(invocation, config, frame, strategy_box)
     engine = make_engine(config, simulation=simulation)
     strategy = None
     from native.strategy_callbacks import NativeCallbackObserver
@@ -560,6 +571,7 @@ def run_one(invocation, publisher, config, title):
         strategy = load_strategy(invocation, config)
         strategy._halted = (prices, ledger.closing)  # the strategy closes a halted name at its next price ("Halted names: close")
         strategy._ledger = ledger  # its funding and borrow entries tell the strategy when to read the balance again
+        strategy._price_steps = steps  # its limit and trigger prices go onto the step the venue takes
         strategy_box[0] = strategy
         engine.add_strategy(strategy)
         bind(engine, strategy, config.get('referencePrices', []))

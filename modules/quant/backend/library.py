@@ -20,7 +20,7 @@ from talyx_sdk.i18n import t
 from . import library_figures, library_inputs, library_summary
 from .library_loop import EXPIRES_AFTER
 from .library_store import LibraryStore
-from .materials import plain
+from .native_environment import frozen_environment
 
 PAGE = 5000
 VALUES_PAGE = 50
@@ -53,12 +53,10 @@ class Library:
         if self.on_change is not None:
             self.on_change(item_id, version_id)
 
-    async def environment_state(self, environment):
-        """The frozen research environment a version or run names, if the platform still has it."""
-        state = plain(self.ctx.environments.get(environment["preparationId"]))
-        if state["state"] != "completed":
-            raise ContractError("unavailable", t("The environment this library version was made in is no longer available."), {"preparation": state})
-        return {"interpreterPath": environment["interpreterPath"]}
+    async def environment_state(self, environment, publish=None):
+        """The frozen research environment a version or run names, prepared again first when its folder has been deleted since."""
+        state = await frozen_environment(self.ctx, environment["preparationId"], publish)
+        return {"interpreterPath": state["interpreterPath"]}
 
     # --- the list ------------------------------------------------------------------------------------------------------
     def list(self, args):

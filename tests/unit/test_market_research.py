@@ -268,7 +268,8 @@ def test_export_completes_without_a_refused_instrument_and_reports_it(tmp_path):
             (failure,) = result["failures"]
             assert failure["instrumentId"] == records[STOCKS.index("IBM")]["instrumentId"]
             assert failure["problem"]["code"] == "forbidden" and failure["problem"]["status"] == 403
-            assert failure["problem"]["message"] == "yfinance refused the request (HTTP 403: access denied)"  # the source and the status, not its response
+            assert failure["problem"]["message"] == "Yahoo Finance isn't available in your region. Change your proxy, then retry."
+            assert failure["problem"]["status"] == 403
         finally:
             await market.close()
     run(scenario())
@@ -385,6 +386,31 @@ def test_sec_period_end_filters_and_displays_the_reported_exchange_date(tmp_path
             fields = [c["name"] for c in page["columns"]]
             assert ("2024-09-28", "391035000000") in [
                 (r[fields.index("periodEnd")], r[fields.index("value")]) for r in page["rows"]]
+        finally:
+            await market.close()
+    run(scenario())
+
+
+def test_a_research_documents_revision_moves_only_when_the_source_answers_differently(tmp_path):
+    """Each read gives the revision of what it read, as a series' does: asking the source again and getting the same answer keeps it (a
+    freeze of it stays good), a different answer moves it."""
+    async def scenario():
+        market = await open_market(tmp_path)
+        try:
+            aapl = await resolve(market, "AAPL")
+            page = await market.research.read({"kind": "classification", "instruments": [aapl]})
+            assert [item["revision"] for item in page["coverage"]] == [1]
+            await market.research.ensure(aapl, "classification", refresh=True)
+            assert market.research.stored(aapl["instrumentId"], "classification")["revision"] == 1
+            answered = market.registry.call
+
+            async def moved(source, method, *args):
+                rows = await answered(source, method, *args)
+                return [{**row, "name": "Hardware"} if row["level"] == "industry" else row for row in rows]
+            market.registry.call = moved
+            await market.research.ensure(aapl, "classification", refresh=True)
+            page = await market.research.read({"kind": "classification", "instruments": [aapl], "fill": "none"})
+            assert [item["revision"] for item in page["coverage"]] == [2]
         finally:
             await market.close()
     run(scenario())

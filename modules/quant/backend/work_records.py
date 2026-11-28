@@ -95,6 +95,9 @@ class WorkRecords:
         if kind == "qrun" and "callId" not in record:
             record.update(call_attribution() if previous is None else {
                 "callId": previous.get("callId"), "callOrigin": previous.get("callOrigin")})
+        if kind == "qrun" and record.get("failure") and (record.get("error") or {}).get("code") == "internal_error":
+            # Quant's own fault, not the author's code: the result card offers its details to copy and a retry.
+            record["failure"] = {**record["failure"], "internalDetails": record["error"]["details"]}
         changes.remember(db, kind, previous, record)
         db.execute("INSERT OR REPLACE INTO records VALUES (?,?,?)", (kind, record["id"], encoded(record)))
         return previous, self.triggers.record(db, kind, record, previous)

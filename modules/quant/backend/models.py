@@ -510,6 +510,25 @@ class ObjectRunChangedEvent(Model):
     state: Annotated[str, Field(min_length=1)]
 
 
+class ModelCheckData(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    stage: Literal["prices", "facts"]
+    done: int
+    total: int
+    waitingFor: str | None
+
+
+class ModelCheckProgressEvent(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    objectId: Annotated[str, Field(min_length=1)]
+    workspaceId: str | None
+    data: ModelCheckData | None
+
+
 class LibraryChangedEvent(Model):
     model_config = ConfigDict(
         extra="forbid",

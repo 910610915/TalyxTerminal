@@ -101,6 +101,27 @@ def test_same_day_new_revision_creates_new_frozen_data_and_keeps_old_prices(tmp_
     assert state["reads"] == 2 and not list((tmp_path / "data").glob(".preparing-*"))  # the unchanged one read nothing
 
 
+def test_a_freeze_is_reused_only_for_the_very_same_data_settings(tmp_path):
+    # A freeze is taken as it is when its key matches and Market's revisions did not move (above): the key has to change with every
+    # data setting, or a run would quietly read another selection's prices; and stay put for the same settings, or nothing is reused.
+    a, b, c = ({"instrumentId": name, "displaySymbol": name} for name in ("a", "b", "c"))
+    lists = {"one": [{"instrument": a}], "two": [{"instrument": a}, {"instrument": c}]}
+    data = D.FactorData(None, tmp_path, SimpleNamespace(members=lambda name: lists[name]), None)
+    base = {"symbols": [{"instrument": a}], "timeframe": "1d", "since": "2024-01-01", "until": "2024-06-28"}
+    key = data.key(base)
+    assert data.key(dict(reversed(list(base.items())))) == key
+    assert data.key({**base, "adjustment": "split_dividend"}) == key   # the default, said out loud
+    assert data.key({**base, "title": "renamed"}) == key   # not a data setting
+    assert data.key({**{k: v for k, v in base.items() if k != "symbols"}, "list": "one"}) == key   # a list is its members
+    index = {"instrument": {"instrumentId": "spx"}}
+    changed = [{**base, "timeframe": "1h"}, {**base, "since": "2024-01-02"}, {**base, "until": "2024-06-27"},
+               {**base, "adjustment": "none"}, {**base, "adjustment": "split"}, {**base, "symbols": [{"instrument": b}]},
+               {**base, "symbols": [{"instrument": a}, {"instrument": b}]}, {**base, "symbols": None, "list": "two"},
+               {**base, "index": index}, {**base, "index": {**index, "asOf": 5}}, {**base, "index": {"instrument": {"instrumentId": "ndx"}}}]
+    keys = [data.key(item) for item in changed] + [data.key(base, calendars="many"), data.key(base, facts=False)]
+    assert key not in keys and len(set(keys)) == len(keys)
+
+
 def test_shares_freeze_uses_announcement_time_instead_of_statistical_date(tmp_path, monkeypatch):
     def stamp(day):
         return pd.Timestamp(day, tz="UTC").value // 1000000
@@ -148,7 +169,7 @@ def test_a_strategy_run_on_unchanged_data_copies_the_last_freeze_instead_of_prep
         return {"barsPath": str(directory / "bars.parquet"), "pricesPath": str(directory / "prices.parquet"), "summary": {"rows": 1},
                 "stockSessions": str(directory / "stock-sessions.parquet"),
                 "instruments": [{"id": "A.US", "type": "equity", "stock": stock}], "sources": [{"nativeInstrument": "A.US", "stock": stock}],
-                "frozen": {"until": 9, "selections": [{"series": {"seriesId": "s"}}], "revisions": {"s": revision["s"]}}}
+                "frozen": {"until": 9, "selections": [{"series": {"seriesId": "s"}}], "revisions": {"s": revision["s"]}, "research": []}}
     async def revisions(ctx, selections, until):
         assert until == 9
         return {"s": {"revision": revision["s"], "source": "x"}}

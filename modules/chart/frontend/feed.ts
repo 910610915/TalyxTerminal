@@ -21,6 +21,7 @@ type IndicatorItem = Extract<ChartItem, { type: "indicator" }>;
 type ComparisonItem = Extract<ChartItem, { type: "comparison" }>;
 
 export class ChartFeed {
+  lastReceivedAt: number | null = null;
   bars: Bars = emptyBars();
   priceFormat: PriceFormat = { precision: 2, minMove: 0.01 };
   hasMoreBefore = false;
@@ -91,6 +92,7 @@ export class ChartFeed {
   }
 
   takeUpdate(item: Extract<ChartItem, { type: "update" }>): void {
+    this.lastReceivedAt = Date.now();
     putBar(this.bars, item.bar);
     this.emit({ kind: "bars", replace: false });
   }

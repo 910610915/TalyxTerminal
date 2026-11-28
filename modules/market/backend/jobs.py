@@ -303,7 +303,10 @@ class Jobs:
                 async with gate:
                     await self.run_item(job, item)
 
-            await asyncio.gather(*(one(item) for item in pending))
+            # A workspace may resume as soon as this job stops. Let every in-flight commit finish first.
+            async with asyncio.TaskGroup() as group:
+                for item in pending:
+                    group.create_task(one(item))
             record.update(state="completed", waitingFor=None, waitingUntil=None)
         except asyncio.CancelledError:
             if record["state"] != "cancelled":

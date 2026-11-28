@@ -29,7 +29,9 @@ def provider_error(error):
         if isinstance(body, dict) and isinstance(body.get("error"), dict):
             body = body["error"]
         reason = body.get("message") if isinstance(body, dict) else None
-        message = reason if isinstance(reason, str) else "No diagnostic message was supplied"
+        if not isinstance(reason, str) or not reason:
+            return {"state": "failed", "code": "provider_error", "message": t("The provider had a problem. Try again later.")}
+        message = reason
         for header in ("authorization", "x-api-key", "api-key"):
             secret = error.request.headers.get(header)
             if secret:
@@ -38,15 +40,18 @@ def provider_error(error):
                     message = message.replace(secret.split(" ", 1)[1], "[redacted]")
         message = re.sub(r"\bsk-[A-Za-z0-9_-]+", "[redacted]", message)
         return {"state": "failed", "code": "provider_request_rejected",
-                "message": t("Provider rejected the request (HTTP {status_code}): {value}", status_code=error.status_code, value=message[:2000])}
+                "message": t("The provider refused the request: {reason}", reason=message[:2000]), "details": {"reason": message[:2000]}}
     if isinstance(error, (openai.APIStatusError, anthropic.APIStatusError)) and error.status_code == 402:
         return {"state": "failed", "code": "insufficient_balance", "message": t("The provider account has run out of balance; top it up, then try again")}
     if isinstance(error, (openai.APIStatusError, anthropic.APIStatusError)):
-        return {"state": "failed", "code": "provider_error", "message": t("The provider returned an error (HTTP {status_code}); try again later", status_code=error.status_code)}
+        return {"state": "failed", "code": "provider_error", "message": t("The provider had a problem. Try again later.")}
     if isinstance(error, NetworkRouteChanged):
         return {"state": "failed", "code": "network_route_changed", "message": t("The system network route changed; test again")}
     if isinstance(error, NetworkConfigurationError):
         return {"state": "failed", "code": "network_proxy_unsupported", "message": t("The system proxy configuration is unsupported")}
+    if (isinstance(error, GoogleAPIError) and error.code >= 500
+            or isinstance(error, ollama.ResponseError) and error.status_code >= 500):
+        return {"state": "failed", "code": "provider_error", "message": t("The provider had a problem. Try again later.")}
     if isinstance(error, GoogleAPIError):
         code = "authentication_failed" if error.code in {401, 403} else "quota_exceeded" if error.code == 429 else "provider_error"
         return {"state": "failed", "code": code, "message": t("The Google provider request failed; check this connection's configuration and quota")}

@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from talyx_sdk import i18n, wire
+from talyx_sdk import i18n, network_changes, wire
 from talyx_sdk.contract import check_ready
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
@@ -197,6 +197,8 @@ class ModuleProcess:
                     self._ready(wire.decode(body))
                 elif kind == "failed":
                     self.problem = wire.decode(body)["message"]
+                elif kind == "pac_failure":
+                    network_changes.pac_failures.add(wire.decode(body))
                 elif kind == "activity":
                     self.activities[envelope["activity"]] = {"id": envelope["activity"], "workspaceId": envelope["ws"],
                                                              **wire.decode(body)}

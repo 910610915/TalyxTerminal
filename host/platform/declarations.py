@@ -3,6 +3,7 @@ all use these same ones. ``host.platform.services`` holds the running services t
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
 
@@ -578,6 +579,13 @@ async def secrets_configured(input: SecretKey, call) -> Configured:
     return {"configured": await s.HOST.secret_configured(call.caller, input.key)}
 
 
+@module.action("network.pac_problem", effects=["read"], examples=[{}])
+async def network_pac_problem(input: Empty, call) -> bool:
+    """Whether an observed proxy script error still affects a requested destination."""
+    from talyx_sdk.network import has_unsupported_pac
+    return await asyncio.to_thread(has_unsupported_pac)
+
+
 # ── settings ─────────────────────────────────────────────────────────────────
 
 class SettingsRead(Model):
@@ -848,7 +856,20 @@ async def notifications_channels(input: Empty, call) -> list[Channel]:
 @module.action("notifications.configure", effects=["write"], callers=["user"])
 async def notifications_configure(input: ChannelSave | ChannelDelete, call) -> list[Channel]:
     """Add, change or delete a push channel (the user only)."""
-    return await s.HOST.notifications.configure(input.model_dump())
+    return await s.HOST.notifications.configure(channel_args(input))
+
+
+def channel_args(input: ChannelSave | ChannelDelete) -> dict:
+    """The service's arguments: settings and credentials hold only the fields given (a Telegram save has no webhook, a
+    Discord one no chat ID), and credentials left out keep the stored ones."""
+    args = input.model_dump()
+    if isinstance(input, ChannelSave):
+        args["settings"] = input.settings.model_dump(exclude_none=True)
+        if input.credentials is None:
+            args.pop("credentials")
+        else:
+            args["credentials"] = input.credentials.model_dump(exclude_none=True)
+    return args
 
 
 @module.action("notifications.test", effects=["external"], callers=["user", "ai"], examples=[{"channelId": "my-channel"}])

@@ -1,8 +1,8 @@
 import { t } from "../i18n";
 import { Fragment, useMemo, useState } from "react";
-import { TxButton, TxField, TxIcon, TxIconButton, TxInput, TxInspector, TxSection, TxSelect, TxSplit, TxStatus, TxSwitch, TxTable, TxTag, TxTd, TxTh, TxToolbar, TxTooltip } from "@talyx/sdk";
+import { TxButton, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxInspector, TxSection, TxSelect, TxSplit, TxStatus, TxSwitch, TxTable, TxTag, TxTd, TxTh, TxToolbar } from "@talyx/sdk";
 import {
-  errorText, formatBytes, groupOf, kindLabel, libraryRows, listOf, marketCall, panelCall, testResultOf,
+  errorText, formatBytes, groupOf, heldBySource, kindLabel, listOf, marketCall, panelCall, testResultOf,
   type CoverageRow, type Library, type SelectionRow, type Source, type SourceTest, type TestResult,
 } from "./data";
 import { usePanelContext } from "./MarketPanel";
@@ -14,16 +14,16 @@ const failTone = (result: TestResult) => result.tone === "watch" ? "review" : re
 /** One status a row: while testing, the test; once tested, the round trip or why it did not get through (detail on hover);
     never tested, the connection state. */
 export function StatusCell({ source, result, testing }: { source: Source; result?: TestResult; testing: boolean }) {
-  if (testing) return <TxStatus tone="busy" label={t("Testing")} />;
-  if (!result) return !source.enabled ? <TxStatus tone="off" label={t("Off")} /> : <TxStatus tone={tone[source.status]} label={source.statusText} />;
-  if (result.ms !== undefined && !result.fail) return <TxStatus tone="done" label={t("{ms} ms", { ms: result.ms })} className="market-latency" />;
-  const status = <TxStatus tone={failTone(result)} label={result.fail ?? t("Failed")} />;
-  return result.detail ? <TxTooltip label={result.detail}>{status}</TxTooltip> : status;
+  if (testing) return <span className="tx-muted market-retry-status">{t("Testing")}</span>;
+  if (!result) return <span className={source.retrying ? "market-retry-status tx-muted" : source.needsAction ? "market-source-error" : "tx-secondary"}>
+    {source.enabled ? source.statusText : t("Off")}
+  </span>;
+  if (result.ms !== undefined && !result.fail) return <span className="market-latency" title={t("{ms} ms", {ms:result.ms})}>{t("Passed")}</span>;
+  return <span className={result.tone === "off" ? "tx-secondary" : "market-source-error"} title={result.detail}>{result.fail ?? "—"}</span>;
 }
 
 interface Held { label: string; count: number; bytes: number }
 
-const tone = { ok: "done", cooling: "review", unreachable: "failed", "needs-key": "off", "key-rejected": "failed", "app-off": "off", ended: "off" } as const;
 const keyText = { none: "—", optional: t("Optional"), required: t("Required"), local: t("Local app") } as const;
 
 type Band = "attention" | "used" | "setup" | "ended" | "off";
@@ -89,16 +89,8 @@ const usedFor = (items: SelectionRow[]) => items.map(item => `${item.market} ${c
 export function Sources({ sources, selection, library, onChanged }: { sources: Source[]; selection: SelectionRow[]; library: Library | null; onChanged: () => Promise<void> }) {
   const ctx = usePanelContext();
   const [local, held] = useMemo(() => {
-    const bytes: Record<string, number> = {}, sets: Record<string, Held[]> = {};
-    for (const row of library ? libraryRows(library) : []) {
-      if (!row.source) continue;
-      bytes[row.source] = (bytes[row.source] ?? 0) + row.bytes;
-      const list = sets[row.source] ??= [];
-      const label = `${groupOf(row.venue, null).label} · ${kindLabel(row.kind, row.timeframe)}`;
-      const item = list.find(other => other.label === label) ?? list[list.push({ label, count: 0, bytes: 0 }) - 1]!;
-      item.count += 1; item.bytes += row.bytes;
-    }
-    return [bytes, sets];
+    const sets: Record<string, Held[]> = library ? heldBySource(library) : {};
+    return [Object.fromEntries(Object.entries(sets).map(([source, items]) => [source, items.reduce((sum, item) => sum + item.bytes, 0)])), sets];
   }, [library]);
   const [open, setOpen] = useState<string>(() => sources.find(source => bandOf(source) === "attention")?.id ?? sources[0]?.id ?? "");
   const [width, setWidth] = useState(452);
@@ -177,9 +169,9 @@ export function Sources({ sources, selection, library, onChanged }: { sources: S
 /** The detail's test answer: works with the round trip, or the reason and its detail. */
 function TestLine({ result, testing }: { result?: TestResult; testing: boolean }) {
   if (testing || !result) return <div className="market-test"><TxStatus tone="busy" label={t("Testing")} /></div>;
-  if (result.ms === undefined || result.fail) return <div className="market-test"><TxStatus tone={failTone(result)} label={result.detail ? `${result.fail} · ${result.detail}` : result.fail ?? t("Failed")} /></div>;
+  if (result.ms === undefined || result.fail) return <div className="market-test" title={result.detail}><TxStatus tone={failTone(result)} label={result.fail ?? "—"} /></div>;
   return <div className="market-test">
-    <span className="market-fact-status"><TxStatus tone="done" label={t("Works")} /><span className="tx-num market-latency">{t("{ms} ms", { ms: result.ms })}</span></span>
+    <span className="market-fact-status"><TxStatus tone="done" label={t("Passed")} /><span className="tx-num market-latency">{t("{ms} ms", { ms: result.ms })}</span></span>
   </div>;
 }
 
@@ -223,6 +215,7 @@ function SourceDetail({ source, bytes, held, uses, result, testing, onTest, onUs
   const keyed = source.key === "optional" || source.key === "required";
   const live = source.coverage.some(row => row.live !== "none");
   const lastResult = result ?? (source.lastTest ? testResultOf(source.lastTest) : undefined);
+  const [deleting, setDeleting] = useState(false);
   return <TxInspector header={<>
     <span className="tx-cell-name">{source.name}</span>{source.paid && <TxTag tone="muted">{t("Paid")}</TxTag>}
     <span className="tx-spacer" />
@@ -230,7 +223,7 @@ function SourceDetail({ source, bytes, held, uses, result, testing, onTest, onUs
     <TxIconButton size="sm" icon="close" label={t("Close source")} onClick={onClose} />
   </>}>
     <TxSection>
-      <span className="market-source-status">{source.enabled ? <TxStatus tone={tone[source.status]} label={source.statusText} /> : <TxStatus tone="off" label={t("Off")} />}
+      <span className="market-source-status"><StatusCell source={source} testing={false} />
         <span className="tx-spacer" />
         {source.status === "unreachable" && <TxButton size="sm" variant="quiet" onClick={onReconnect}><TxIcon name="refresh" />{t("Reconnect")}</TxButton>}
         {!fields.length && <TxButton size="sm" loading={testing} onClick={onTest}>{t("Test")}</TxButton>}</span>
@@ -256,12 +249,20 @@ function SourceDetail({ source, bytes, held, uses, result, testing, onTest, onUs
         </tr>)}</tbody>
       </TxTable> : <span className="tx-secondary">{source.status === "needs-key" ? t("Set the key to see what it gives") : t("Nothing declared")}</span>}
     </TxSection>
-    {bytes > 0 && <TxSection title={t("Local data")} actions={<TxButton size="sm" variant={source.status === "ended" ? "default" : "quiet"} onClick={onDelete}><TxIcon name="trash" />{t("Delete {bytes}", { bytes: formatBytes(bytes) })}</TxButton>}>
+    {bytes > 0 && <TxSection title={t("Local data")} actions={<TxButton size="sm" variant={source.status === "ended" ? "default" : "quiet"} onClick={() => setDeleting(true)}><TxIcon name="trash" />{t("Delete {bytes}", { bytes: formatBytes(bytes) })}</TxButton>}>
       {held.length > 0 && <TxTable density="compact">
         <tbody>{held.map(item => <tr key={item.label}>
           <TxTd className="tx-cell-name">{item.label}</TxTd><TxTd numeric className="tx-secondary">{item.count.toLocaleString("en-US")}</TxTd><TxTd numeric className="tx-secondary">{formatBytes(item.bytes)}</TxTd>
         </tr>)}</tbody>
       </TxTable>}
     </TxSection>}
+    <TxDialog open={deleting} onOpenChange={setDeleting} title={t("Delete {name}'s local data?", { name: source.name })} footer={<>
+      <TxButton size="sm" variant="quiet" onClick={() => setDeleting(false)}>{t("Cancel")}</TxButton>
+      <TxButton size="sm" variant="primary" onClick={() => { setDeleting(false); onDelete(); }}>{t("Delete {bytes}", { bytes: formatBytes(bytes) })}</TxButton>
+    </>}>
+      {held.slice(0, 6).map(item => <div key={item.label}>{item.label} · {item.count.toLocaleString("en-US")}</div>)}
+      {held.length > 6 && <div className="tx-muted">{t("and {count} more", { count: held.length - 6 })}</div>}
+      <div className="tx-secondary">{t("The instruments stay; downloaded rows are fetched again when needed.")}</div>
+    </TxDialog>
   </TxInspector>;
 }

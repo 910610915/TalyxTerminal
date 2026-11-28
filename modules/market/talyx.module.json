@@ -546,7 +546,6 @@
               "type": "choice",
               "choices": [
                 "XNAS.ITCH",
-                "DBEQ.BASIC",
                 "EQUS.MINI",
                 "EQUS.SUMMARY"
               ],

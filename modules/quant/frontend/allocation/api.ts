@@ -10,7 +10,7 @@ export interface Change {name: string; from: unknown; to: unknown}
 export interface Check {id: string; name: string; value: string | null; need: string; state: "pass" | "fail" | "unknown"; at?: {date: string; asset?: string; fix?: string | null}}
 export interface AllocationRun {
   id: string; number: number; runKind: "backtest" | "heldout"; state: string; stage: string; createdAt: number; endedAt: number | null; seconds: number | null; metrics: Metrics | null;
-  changes: Change[]; starred: boolean; note: string; progress: {done: number; of: number | null; stage: string} | null; failure: {stage: string; title: string; message: string; fields: string[]} | null;
+  changes: Change[]; starred: boolean; note: string; progress: {done: number; of: number | null; stage: string} | null; failure: {internalDetails?: Record<string, unknown>; stage: string; title: string; message: string; fields: string[]} | null;
   message: string | null; of: string | null; sweep?: {id: string; index: number; of: number; axes: string[]; cell: Record<string, string | number>; move?: number | null} | null; objectId: string; data: {dataFrom?: string; dataTo?: string} | null; stopped: {period: number; at: number} | null; notes: string[]; queue: {position: number} | null;
 }
 export interface Row {asset: string; group: string | null; weight: number; riskShare: number; published: number | null; bound: "cap" | "zero" | "group" | "over cap" | "over group" | "under group" | null; drifted?: number | null}

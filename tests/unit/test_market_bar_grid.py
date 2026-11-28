@@ -172,6 +172,57 @@ def test_us_latest_trade_row_during_the_session_joins_its_slot():
     assert as_table(rows)[-1] == ("2026-11-16T17:30:00Z", "2026-11-16T18:30:00Z", 354.5, 355.5, 353.9, 354.9,
                                   337_084.0)
 
+def test_yahoo_live_minute_prices_have_the_same_text_as_history():
+    source = YahooSource(SimpleNamespace(egress=None))
+    stamp = utc("2026-11-13T14:30") // 1_000_000_000
+    prices = [float(np.float32(value)) for value in (358.54, 0.0123456)]
+    data = {"timestamp": [stamp, stamp + 60], "indicators": {"quote": [{
+        **{name: prices for name in bars.PRICE_COLUMNS}, "volume": [370, 18]}]}}
+    historical = bars.to_wire(source._intraday(data, "XNYS", "1m", {}))
+    live = bars.to_wire(source._live_rows(data, "XNYS", "1m"))
+    assert live == historical
+    for name in bars.PRICE_COLUMNS:
+        assert live[name] == ["358.54", "0.0123456"]
+
+
+def test_data_format_four_repairs_only_yahoo_price_parts(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from modules.market.backend.entry import module
+    from modules.market.backend.store import SeriesKey, SeriesStore
+
+    store = SeriesStore(tmp_path)
+    yahoo, other = [SeriesKey(instrument, "ohlcv", "trade", "regular", "1m") for instrument in ("aapl", "other")]
+    times = np.array([utc("2026-10-30T14:30"), utc("2026-11-13T14:30")])
+    prices = np.array([0.0123456, float(np.float32(358.54))])
+    columns = {"time": times, "close_time": times + 60_000_000_000, "volume": np.array([30.0, 41.5]),
+               **{name: prices.copy() for name in bars.PRICE_COLUMNS}}
+    columns["high"][1] = 358.54000000000004
+    repair = {"time": str(times[1]), "originalHigh": "358.53"}
+    metadata = {"fetched": [(int(times[1]), int(times[1]) + 60_000_000_000)], "repaired": [repair],
+                "unavailable": [(1, 11, 99, {"code": "forbidden"})]}
+    original = store.write(yahoo, columns, source="yfinance", **metadata)
+    other_pointer = store.write(other, columns, source="alpaca")
+    ctx = SimpleNamespace(platform=SimpleNamespace(storage=AsyncMock(return_value={"dataDir": str(tmp_path)})))
+
+    asyncio.run(module.format_steps[4](ctx))
+    reopened = SeriesStore(tmp_path)
+    pointer = reopened.pointer(yahoo)
+    assert pointer["parts"]["2026-10"] == original["parts"]["2026-10"]
+    assert pointer["parts"]["2026-11"] != original["parts"]["2026-11"]
+    assert all(pointer[name] == original[name] for name in ("spans", "source", "rows", "repaired", "unavailable"))
+    restored = reopened.read(yahoo)
+    for name in bars.PRICE_COLUMNS:
+        assert bars.to_wire(restored)[name] == ["0.0123456", "358.54"]
+    for name in ("time", "close_time", "volume"):
+        np.testing.assert_array_equal(restored[name], columns[name])
+    assert reopened.pointer(other) == other_pointer
+    np.testing.assert_array_equal(reopened.read(other)["close"], prices)
+
+    asyncio.run(module.format_steps[4](ctx))
+    assert SeriesStore(tmp_path).pointer(yahoo) == pointer
+
+
 def test_prepared_calendars_serve_their_aliases():
     """Market builds its exchanges' calendars on a worker thread at start; a code naming the same exchange (XNAS for
     XNYS, XSHE for XSHG) must find that calendar, not build another one on the loop."""

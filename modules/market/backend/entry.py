@@ -72,7 +72,43 @@ async def upgrade_member_dates(ctx):
     await asyncio.to_thread(upgrade)
 
 
-module.data_format(2, {2: upgrade_member_dates})
+async def upgrade_databento_dataset(ctx):
+    """Databento retired DBEQ.BASIC (legacy access ended 2025-03-01); EQUS.MINI succeeds it with history from the same
+    day, so a saved choice of DBEQ.BASIC becomes EQUS.MINI. Stored series are not keyed by dataset and stay as they are."""
+    from .source_settings import rename_choice
+
+    root = Path((await ctx.platform.storage())["dataDir"])
+    await asyncio.to_thread(rename_choice, root, "databento", "dataset", "DBEQ.BASIC", "EQUS.MINI")
+
+
+async def upgrade_yahoo_prices(ctx):
+    import numpy as np
+
+    from . import bars
+    from .sources.yahoo import YahooSource
+    from .store import SeriesStore, partition_bounds, partition_unit
+
+    root = Path((await ctx.platform.storage())["dataDir"])
+
+    def upgrade():
+        store = SeriesStore(root)
+        for key in store.keys(environment=None):
+            pointer = store.pointer(key)
+            if pointer["source"] != YahooSource.id:
+                continue
+            unit = partition_unit(key.timeframe)
+            for label in pointer["parts"]:
+                start, end = partition_bounds(unit, label)
+                columns = store.read(key, start, end)
+                rounded = bars.round_raw_prices(columns)
+                if any(not np.array_equal(rounded[name], columns[name], equal_nan=True)
+                       for name in bars.PRICE_COLUMNS if name in columns):
+                    repairs = [item for item in pointer.get("repaired", []) if start <= int(item["time"]) < end]
+                    store.write(key, rounded, repaired=repairs)
+    await asyncio.to_thread(upgrade)
+
+
+module.data_format(4, {2: upgrade_member_dates, 3: upgrade_databento_dataset, 4: upgrade_yahoo_prices})
 
 
 @module.changes
@@ -278,8 +314,9 @@ async def read_research(input: inputs.Research, call: Call) -> outputs.Research:
     window's first day and each quarter end, so a change shows at most a quarter late; elsewhere the source's rows,
     start empty when the source gives none), shares,
     financials (source concept names in metrics; FY or FQ),
-    market_cap, earnings_dates, factors. asOf hides what was published after that time. Pages by size: follow
-    nextCursor."""
+    market_cap, earnings_dates, factors. asOf hides what was published after that time. Each meta item has the
+    revision of what it read, which moves when the source answered differently or more was stored (as a series'
+    revision does). Pages by size: follow nextCursor."""
     return await market.public.research(_value(input))
 
 
@@ -410,8 +447,10 @@ async def scan_import(input: inputs.ScanImport, call: Call) -> outputs.MarketTab
 @module.action(effects=["read"], errors=['invalid_input', 'not_found'],
                examples=[{'view': 'details', 'source': 'alpaca'}])
 async def read_source(input: m.ReadSourceInput, call: Call) -> m.ReadSourceOutput:
-    """view=list: data sources with state (working, not configured, rate limited until, failing and why,
-    unsubscribed) and whether a key is configured (never the key), 40 per page. view=selection: which source
+    """view=list: data sources with state (working, untested: nothing has reached it yet since Market started, not
+    configured, rate limited until, failing and why: a test, or the last real request or live stream, that did not get
+    through, with retryAt when Market tries again, until one gets an answer; unsubscribed) and whether a key is
+    configured (never the key), 40 per page. view=selection: which source
     Market uses for each market and data kind, and why. view=details: one source's coverage, non-secret settings
     with their schema, last test failures and network route. Example: {"view":"details","source":"alpaca"}."""
     return await market.admin.read(_value(input))

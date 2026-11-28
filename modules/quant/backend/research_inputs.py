@@ -34,15 +34,56 @@ async def read_pages(ctx, request):
         request = {**request, 'fill': 'none'}
 
 
+REVISION_BATCH = 25  # names a revision check asks Market for in one call: their coverage items stay well inside a page
+
+
+def revisions_of(coverage):
+    """Market's revision of each research document a read gave, by instrument (``{instrumentId: [revision, ...]}``, in Market's order)."""
+    found = {}
+    for item in coverage:
+        found.setdefault(item['instrumentId'], []).append(item['revision'])
+    return found
+
+
+def frozen_read(request, coverage):
+    """What a freeze keeps of a research read to tell later whether Market still has the same: the read (without its names, cutoff or
+    page) and the revisions it gave."""
+    return {'read': {key: request[key] for key in ('data', 'index', 'start', 'end') if key in request}, 'revisions': revisions_of(coverage)}
+
+
+async def unchanged(ctx, reads, gate=8):
+    """Whether Market still has every research document of these frozen reads at the revision it had then: industry, shares and index
+    members have their own revision in Market, as a series has, so a freeze of them is reused only while none has moved."""
+    limit = asyncio.Semaphore(gate)
+
+    async def one(read, names):
+        async with limit:
+            page = plain(await ctx.call('market.read_research', {**read['read'], **({'symbols': names} if names else {}), 'limit': 1, 'fill': 'none'}))
+        distinct = [item for position, item in enumerate(page['meta']) if item not in page['meta'][:position]]  # as read_pages keeps them
+        return revisions_of(distinct)
+
+    for read in reads:
+        names = list(read['revisions'])
+        batches = [None] if 'index' in read['read'] else [names[first:first + REVISION_BATCH] for first in range(0, len(names), REVISION_BATCH)]
+        found = {}
+        for part in await asyncio.gather(*(one(read, batch) for batch in batches)):
+            found.update(part)
+        if found != read['revisions']:
+            return False
+    return True
+
+
 async def industries(ctx, instruments, since, until, *, progress=None, gate=4):
     """Each instrument's industry over [since, until] (ms) as Market knows it: ``{instrumentId: [(from, until, name), ...]}``, oldest
     first, each from and until the UTC midnight (ms) of a local date, or None where open. Where Market keeps dated answers (A shares,
     read each quarter) a name has the industry of each date; where the source has only its current classification the row has no
     start, and it is applied to the whole period (the caller says so). The sector is used where the source gives one, else the
-    industry. Also returns the problems Market gave (``{instrumentId: problem}``)."""
+    industry. Also returns the problems Market gave (``{instrumentId: problem}``) and the read as a freeze keeps it (``frozen_read``)."""
     found, problems = {}, {}
+    request = {"data": "classification", "start": timestamp(since), "end": timestamp(until)}
+    frozen = frozen_read(request, [])
     if not instruments:
-        return found, problems
+        return found, problems, frozen
     result = await run_task(ctx, "market.fetch", {"symbols": [item["instrumentId"] for item in instruments],
                                                   "data": [{"kind": "classification"}], "start": timestamp(since), "end": timestamp(until)},
                             progress=progress)
@@ -52,8 +93,8 @@ async def industries(ctx, instruments, since, until, *, progress=None, gate=4):
 
     async def one(instrument):
         async with limit:
-            page = await read_pages(ctx, {"data": "classification", "symbols": [instrument["instrumentId"]], "start": timestamp(since),
-                                          "end": timestamp(until), "asOf": timestamp(int(time.time() * 1000)), "fill": "none"})
+            page = await read_pages(ctx, {**request, "symbols": [instrument["instrumentId"]], "asOf": timestamp(int(time.time() * 1000)), "fill": "none"})
+        frozen["revisions"].update(revisions_of(page["coverage"]))
         problem = source_problem(page["coverage"])
         if problem is not None:
             problems.setdefault(instrument["instrumentId"], problem)
@@ -65,7 +106,7 @@ async def industries(ctx, instruments, since, until, *, progress=None, gate=4):
             found[instrument["instrumentId"]] = [row for row in rows if (row[1] is None or row[1] > since) and (row[0] is None or row[0] <= until)]
 
     await asyncio.gather(*(one(item) for item in instruments))
-    return {key: value for key, value in found.items() if value}, problems
+    return {key: value for key, value in found.items() if value}, problems, frozen
 
 
 def industry_at(history, moment):

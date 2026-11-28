@@ -79,7 +79,7 @@ class MarketClient:
         return await self.ctx.call("market.read_series", input, workspace=workspace)
 
     async def read_source(self, input: dict, *, workspace: str | None = None) -> Any:
-        """view=list: data sources with state (working, not configured, rate limited until, failing and why, Returns the result."""
+        """view=list: data sources with state (working, untested: nothing has reached it yet since Market started, not Returns the result."""
         return await self.ctx.call("market.read_source", input, workspace=workspace)
 
     async def scan_import(self, input: dict, *, workspace: str | None = None) -> Any:

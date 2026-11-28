@@ -370,6 +370,22 @@
     }
    ]
   },
+  "network.pac_problem": {
+   "description": "Whether an observed proxy script error still affects a requested destination.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "type": "boolean"
+   },
+   "examples": [
+    {}
+   ]
+  },
   "notifications.channels": {
    "description": "The user's push channels (Telegram, Feishu, Discord); credentials are never returned.",
    "effects": [

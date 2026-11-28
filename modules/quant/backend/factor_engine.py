@@ -25,6 +25,7 @@ from talyx_sdk.i18n import t
 
 from . import research_process
 from .materials import plain
+from .native_environment import frozen_environment
 from .project_paths import MODULE
 
 RESIDENT = MODULE / "native" / "factor_resident.py"
@@ -280,9 +281,12 @@ class FactorEngine:
         return await self.run_once(job, directory, context=context, publish=publish, script=RESULTS, prefix="qfactor-results-")
 
     async def run_once(self, job, directory, *, context, publish=None, script=RESIDENT, prefix="qfactor-once-", op="run", environment=None):
-        """One job in a process of its own; the answer comes from `answer.json` in its output folder."""
+        """One job in a process of its own; the answer comes from `answer.json` in its output folder. `environment` is a frozen one (a run's, a
+        version's) to run in instead of the research environment new work uses; deleted since, it is prepared again first."""
         if environment is None:
             environment = await self.packages.research_environment(publish)
+        else:
+            environment = await frozen_environment(self.ctx, environment["preparationId"], publish)
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         output = Path(job["output"])

@@ -124,6 +124,8 @@ Remove-Item Env:TALYX_NATIVE_SMOKE
 
 Passing checks do not replace using the change in the real app.
 
+To diagnose a connection, run `.venv\Scripts\python.exe -B scripts/net_check.py` from the repository root. It reports the target, selected route and connection result for each network service. Notification probes only check connectivity.
+
 ## Performance
 
 `scripts/perf.py` measures startup, chart loading, interval switching, source-to-screen latency and per-process CPU and memory, against a data folder with a saved workspace. It starts its own backend, frontend and headless Chromium, and stops them when done:

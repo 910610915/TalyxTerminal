@@ -427,14 +427,16 @@ def test_a_strategys_annualization_is_the_days_of_its_calendar_counted_by_market
     assert asyncio.run(daily_annualization(ctx, [selection("XNAS"), selection("24_7")], 0, year)) == 365
 
 
-def test_the_editor_moves_to_the_new_lock_when_packages_are_installed(monkeypatch):
+def test_the_editor_moves_to_the_new_lock_when_packages_are_installed(monkeypatch, tmp_path):
     from modules.quant.backend.development_support import SourceLanguage
     digest = ["one"]
     prepared = []
 
     async def prepare(self, kind, effective):
         prepared.append(effective["digest"])
-        self.ready[kind] = (effective["digest"], {"interpreterPath": "python-" + effective["digest"]})
+        interpreter = tmp_path / ("python-" + effective["digest"])
+        interpreter.touch()
+        self.ready[kind] = (effective["digest"], {"interpreterPath": str(interpreter)})
 
     monkeypatch.setattr(SourceLanguage, "prepare", prepare)
     ctx = adapt(SimpleNamespace(track=lambda release: None))
@@ -444,14 +446,19 @@ def test_the_editor_moves_to_the_new_lock_when_packages_are_installed(monkeypatc
     async def scenario():
         assert support.environment("research") is None  # preparing in the background: paths only for now
         await asyncio.sleep(0)
-        assert support.environment("research") == {"interpreterPath": "python-one"}
+        assert support.environment("research") == {"interpreterPath": str(tmp_path / "python-one")}
         support.environment("research")
         digest[0] = "two"  # packages installed: new work uses another lock
-        assert support.environment("research") == {"interpreterPath": "python-one"}  # the old one until the new is ready
+        assert support.environment("research") == {"interpreterPath": str(tmp_path / "python-one")}  # the old one until the new is ready
         await asyncio.sleep(0)
-        assert support.environment("research") == {"interpreterPath": "python-two"}
+        assert support.environment("research") == {"interpreterPath": str(tmp_path / "python-two")}
+        await asyncio.sleep(0)  # the finished preparation leaves the list of those under way
+        (tmp_path / "python-two").unlink()  # its folder deleted since: prepared again, paths only meanwhile
+        assert support.environment("research") is None
+        await asyncio.sleep(0)
+        assert support.environment("research") == {"interpreterPath": str(tmp_path / "python-two")}
     asyncio.run(scenario())
-    assert prepared == ["one", "two"]
+    assert prepared == ["one", "two", "two"]
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
@@ -683,7 +690,8 @@ def test_a_freeze_whose_revisions_market_still_has_is_used_without_fetching(tmp_
     data = FactorData(None, tmp_path / "data", None, None, clock=lambda: 100.)
     instrument = {"instrumentId": "i:A", "adjustmentEligible": True}
     adjusted = {"seriesId": "A-adj"}
-    info = {"timeframe": "1d", "until": 5, "instruments": [{"instrument": instrument, "series": adjusted}], "revisions": {"A-adj": 3, "A-raw": 7}}
+    info = {"timeframe": "1d", "until": 5, "instruments": [{"instrument": instrument, "series": adjusted}], "revisions": {"A-adj": 3, "A-raw": 7},
+            "research": []}
     monkeypatch.setattr(research_data.M, "price_series", lambda instrument, timeframe, adjusted: {"seriesId": "A-raw"})
     now = {"A-adj": 3, "A-raw": 7}
     async def revisions(ctx, selections, until):

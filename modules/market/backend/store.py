@@ -332,6 +332,19 @@ class SeriesStore:
                 self.on_commit(key, pointer)
             return pointer
 
+    def clear_region_refusals(self, keys=None) -> None:
+        """Forget 451/403 refusals (asked again at once): every series' when the route changes, one series' when it is
+        opened anew (the user's retry after switching the node inside a proxy client, which changes no route)."""
+        for key in self.keys(environment=None) if keys is None else keys:
+            with self.lock(key):
+                pointer = self.pointer(key)
+                if pointer is None:
+                    continue
+                waiting = pointer.get("unavailable", [])
+                kept = [span for span in waiting if span[3].get("status") not in (403, 451)]
+                if len(kept) != len(waiting):
+                    self._commit(key, self.directory(key), {**pointer, "unavailable": kept}, [])
+
     def switch_source(self, key: SeriesKey, columns: bars.Columns, spans: list[list], source: str) -> bool:
         """Keep the current series unless every stored timestamp has a replacement."""
         with self.lock(key):

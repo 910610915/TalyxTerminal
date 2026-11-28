@@ -226,7 +226,9 @@ class LibraryLoop:
                 else:
                     await self.fail(version_id, error.message, {"code": error.code, **({"details": error.details} if error.details else {})})
             except Exception as error:  # a background task's last boundary: whatever broke is shown on the item, never lost with the task
-                await self.fail(version_id, f"{type(error).__name__}: {error}", {"code": "internal"})
+                import logging
+                logging.getLogger(__name__).exception("Library update failed (%s)", version_id)
+                await self.fail(version_id, t("The run stopped unexpectedly"), {"code": "internal", "output": str(error)})
             finally:
                 self.attempting.pop(version_id, None)
             self.library.publish_change(item_id, version_id)

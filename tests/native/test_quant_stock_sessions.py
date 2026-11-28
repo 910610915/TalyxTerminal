@@ -32,10 +32,7 @@ def stock(symbol, first_day, days, *, ohlc=('100', '101', '99', '100'), step='.0
 
 def buy_on_first_bar(tmp_path, instruments):
     """Runs a strategy that buys 10 of each stock at its first bar; the native orders report."""
-    source, output = tmp_path / 'source', tmp_path / 'output'
-    source.mkdir()
-    output.mkdir()
-    (source / 'strategy.py').write_text('''
+    return run_stocks(tmp_path, instruments, '''
 import talyx_quant as q
 from nautilus_trader.model import OrderSide, Quantity
 class BuyOnFirstBar(q.Strategy):
@@ -50,7 +47,15 @@ class BuyOnFirstBar(q.Strategy):
         if instrument not in self.bought:
             self.bought.add(instrument)
             self.submit_order(self.order_factory.market(instrument, OrderSide.BUY, Quantity.from_str('10')))
-''', encoding='utf8')
+''')
+
+
+def run_stocks(tmp_path, instruments, code):
+    """Runs the strategy `code` on the stocks the way the Host does (no run settings); the native orders report."""
+    source, output = tmp_path / 'source', tmp_path / 'output'
+    source.mkdir()
+    output.mkdir()
+    (source / 'strategy.py').write_text(code, encoding='utf8')
     rows, kinds = [], []
     for item in instruments:
         kind = item['id'] + '-1-DAY-LAST-EXTERNAL'

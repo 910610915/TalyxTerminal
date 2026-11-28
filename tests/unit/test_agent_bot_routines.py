@@ -722,13 +722,13 @@ def test_the_chat_runs_a_bot_routine_once_in_the_bots_runs_and_reads_bots_in_a_s
 PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000")
 
 
-def test_a_group_image_goes_to_the_bots_that_read_images_and_says_which_did_not(tmp_path):
-    """Alice's model reads images, Bob's does not. The message is posted once, Alice gets it, and the answer names Bob
-    as skipped (nothing to send again). Sent to Bob alone, it is refused and nothing is posted."""
+def test_a_group_image_goes_to_every_bot_and_one_that_reads_no_images_is_told_it_came(tmp_path):
+    """Alice's model reads images, Bob's does not. The message is posted once and both get it: Alice the image, Bob
+    the text and word that an image came with it. Sent to Bob alone outside a group, it is refused as in a chat."""
     from modules.agent.backend.bots.api import dispatch
 
     async def scenario():
-        async with agent(tmp_path, [AIMessage(content="Seen.")]) as (service, _):
+        async with agent(tmp_path, [AIMessage(content="Seen."), AIMessage(content="Not seen.")]) as (service, _):
             service.catalogue.put_model({"id": "vision", "connectionId": "local", "model": "vision-model",
                                          "contextWindow": 32000, "tools": True, "images": True})
             bots = service.bots
@@ -739,23 +739,25 @@ def test_a_group_image_goes_to_the_bots_that_read_images_and_says_which_did_not(
             images = {key: [service.attach(line, WORKSPACE, "chart.png", "image/png", PNG)["id"]]
                       for key, line in lines.items()}
             answer = await dispatch(bots, WORKSPACE, "send", {"id": group, "text": "What do you see?", "attachments": images})
-            assert [(item["botId"], item["name"]) for item in answer["skipped"]] == [(bob, "Bob")]
-            assert "image" in answer["skipped"][0]["reason"]
-            await settled(service, lines[alice])
+            assert answer["skipped"] == []
+            for line in lines.values():
+                await settled(service, line)
             posted = service.store.db.execute("SELECT speaker FROM bot_messages WHERE line=? AND speaker IS NULL",
                                               (group,)).fetchall()
             assert len(posted) == 1
             woken = service.store.db.execute("SELECT bot FROM bot_wakes WHERE line=?", (group,)).fetchall()
-            assert [row[0] for row in woken] == [alice]
-            images = {bob: [service.attach(lines[bob], WORKSPACE, "chart.png", "image/png", PNG)["id"]]}
+            assert sorted(row[0] for row in woken) == sorted([alice, bob])
+            inputs = [str([message.content for message in request]) for request in service.model_runtime.chat_model.requests]
+            assert any("'type': 'image'" in text for text in inputs)
+            assert any("Attached image chart.png. Your model cannot read images" in text for text in inputs)
+            direct = bots.line(WORKSPACE, bots.entry(WORKSPACE, bob), bob)
+            attached = service.attach(direct, WORKSPACE, "chart.png", "image/png", PNG)["id"]
             try:
-                await dispatch(bots, WORKSPACE, "send", {"id": group, "text": "@Bob and you?", "attachments": images})
+                await dispatch(bots, WORKSPACE, "send", {"id": bob, "text": "And you?", "attachments": {bob: [attached]}})
             except ContractError as error:
                 assert error.code == "unsupported"
             else:
-                raise AssertionError("a message no recipient can read is refused")
-            assert service.store.db.execute("SELECT COUNT(*) FROM bot_messages WHERE line=? AND speaker IS NULL",
-                                            (group,)).fetchone()[0] == 1
+                raise AssertionError("a bot whose model reads no images is not sent one directly")
 
     asyncio.run(scenario())
 

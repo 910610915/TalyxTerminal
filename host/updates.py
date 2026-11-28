@@ -30,6 +30,7 @@ from pathlib import Path
 import httpx
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.network import system_route
 
 log = logging.getLogger("talyx.updates")
 # TALYX_UPDATE_FEED: another place that answers as GitHub's releases API does (a trial with a local fake version).
@@ -64,6 +65,23 @@ def installer_of(found: dict) -> dict | None:
         if asset.get("name") == INSTALLER and digest.startswith("sha256:"):
             return {"url": asset["browser_download_url"], "size": asset.get("size"), "sha256": digest.removeprefix("sha256:").lower()}
     return None
+
+
+class _UpdateTransport(httpx.AsyncBaseTransport):
+    """Follow the system route of each release URL, including redirects to GitHub's file hosts."""
+
+    def __init__(self):
+        self.transports = {}
+
+    async def handle_async_request(self, request):
+        route = await asyncio.to_thread(system_route, str(request.url))
+        if route.proxy not in self.transports:
+            self.transports[route.proxy] = httpx.AsyncHTTPTransport(proxy=route.proxy, trust_env=False)
+        return await self.transports[route.proxy].handle_async_request(request)
+
+    async def aclose(self):
+        for transport in self.transports.values():
+            await transport.aclose()
 
 
 class Updates:
@@ -148,7 +166,7 @@ class Updates:
     # ── checking ────────────────────────────────────────────────────────
 
     def _client(self, **options) -> httpx.AsyncClient:
-        return httpx.AsyncClient(timeout=15, transport=self.transport, headers=HEADERS, **options)
+        return httpx.AsyncClient(timeout=15, trust_env=False, transport=self.transport or _UpdateTransport(), headers=HEADERS, **options)
 
     def _set(self, **changes) -> None:
         self.state = {**self.state, **changes}
@@ -189,8 +207,9 @@ class Updates:
                       "publishedAt": found.get("published_at"), "installer": self.asset is not None} if newer else None
             changes = {"latest": latest, "problem": self.install_problem}
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            # A proxy configuration error is one of these (ValueError); the settings page names an unusable proxy script.
             log.info("Could not check for a newer TALYX: %s", exc)
-            changes = {"problem": t("Could not reach GitHub to check for a newer version ({reason}).", reason=str(exc) or type(exc).__name__)}
+            changes = {"problem": t("Can't reach {Source}. Check your network or proxy.", Source="GitHub")}
         self._set(**changes, checkedAt=int(time.time() * 1000))
 
     def open_download(self) -> None:
@@ -236,7 +255,10 @@ class Updates:
         except (httpx.HTTPError, ValueError, OSError) as exc:
             part.unlink(missing_ok=True)
             log.info("The download of %s stopped: %s", version, exc)
-            self._set(download={**progress, "state": "failed", "problem": t("The download stopped ({reason}). Try again.", reason=str(exc) or type(exc).__name__)})
+            # OSError is the file being written; the network and proxy failures are the rest.
+            problem = (t("The download stopped ({reason}). Try again.", reason=str(exc) or type(exc).__name__)
+                       if isinstance(exc, OSError) else t("Can't reach {Source}. Check your network or proxy.", Source="GitHub"))
+            self._set(download={**progress, "state": "failed", "problem": problem})
             return
         found = digest.hexdigest()
         if found != asset["sha256"]:

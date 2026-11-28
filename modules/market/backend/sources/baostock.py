@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
@@ -53,6 +54,26 @@ class _Lost(Exception):
     """The Baostock connection answered nothing."""
 
 
+def _send_message(message: str) -> str:
+    from baostock.common import contants as protocol
+    from baostock.common import context
+
+    sock = context.default_socket
+    sock.sendall((message + "\n").encode())
+    frame = bytearray()
+    while not frame.endswith(b"<![CDATA[]]>\n"):
+        chunk = sock.recv(8192)
+        if not chunk:
+            raise _Lost()
+        frame.extend(chunk)
+    header = frame[:protocol.MESSAGE_HEADER_LENGTH].decode()
+    _, kind, size = header.split(protocol.MESSAGE_SPLIT)[:3]
+    if kind in protocol.COMPRESSED_MESSAGE_TYPE_TUPLE:
+        start = protocol.MESSAGE_HEADER_LENGTH
+        return header + zlib.decompress(frame[start:start + int(size)]).decode()
+    return frame.decode()
+
+
 def _quiet(*_args, **_kwargs) -> None:
     return None
 
@@ -76,17 +97,7 @@ class BaostockClient:
         for name, module in list(sys.modules.items()):
             if name.startswith("baostock") and module is not None:
                 module.print = _quiet  # the library prints progress and errors to stdout
-        if not getattr(socketutil.send_msg, "talyx", False):
-            original = socketutil.send_msg
-
-            def send(message):
-                answer = original(message)
-                if answer is None or not answer.strip():
-                    raise _Lost()
-                return answer
-
-            send.talyx = True
-            socketutil.send_msg = send
+        socketutil.send_msg = _send_message
         return baostock
 
     def _run(self, name: str, args: tuple):
@@ -113,7 +124,7 @@ class BaostockClient:
                 self._logged_in = False
                 if attempt == 0:
                     continue
-                raise MarketError("source_unavailable", t("Baostock connection failed: {exc}", exc=exc or 'no answer'),
+                raise MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.", Source="Baostock"),
                                   source_id="baostock") from exc
         raise MarketError("source_unavailable", t("Baostock gave no answer"), source_id="baostock")
 
@@ -262,7 +273,7 @@ class BaostockSource(Source):
         if kind == "actions":
             return await self._actions(code, start, end)
         if kind != "bars" or timeframe not in _FREQUENCY:
-            raise MarketError("unsupported", f"Baostock has no {kind} {timeframe or ''}".strip(), source_id=self.id)
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
         now = now_ns()
         stop = min(end, now)
         if timeframe == "1d":

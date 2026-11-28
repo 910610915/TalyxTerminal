@@ -35,6 +35,7 @@ def services(tmp_path, monkeypatch, behave):
     async def environment(publish=None):
         return {"state": "completed", "preparationId": "research", "interpreterPath": "python", "environmentPath": "env", "pythonVersion": "3.12", "lockPath": str(lock)}
     monkeypatch.setattr(shell.packages, "research_environment", environment)
+    ctx.platform.python_env = SimpleNamespace(get=prepared_environment)
 
     async def run_once(job, directory, **kwargs):
         directory.mkdir(parents=True, exist_ok=True)
@@ -45,6 +46,11 @@ def services(tmp_path, monkeypatch, behave):
         return {}
     monkeypatch.setattr(runs.engine, "run_once", run_once)
     return ctx, shell, runs
+
+
+async def prepared_environment(args):
+    """The platform's environment as `research_environment` above prepared it."""
+    return {"preparationId": args["preparation_id"], "state": "completed", "interpreterPath": "python"}
 
 
 def finishing(job, output):
@@ -229,7 +235,7 @@ def enable_publishing(ctx, shell, runs, monkeypatch, tmp_path, column, instrumen
                 "close": [str((label // DAY * DAY + 21 * HOUR) * 1000000) for label in selected]}
     ctx.platform.execution = SimpleNamespace(cancel=nothing, status=nothing)
     ctx.platform.leases = SimpleNamespace(close=nothing)
-    ctx.platform.python_env = SimpleNamespace(get=lambda args: asyncio.sleep(0, {"state": "completed"}), acquire=nothing)
+    ctx.platform.python_env = SimpleNamespace(get=prepared_environment, acquire=nothing)
     ctx.require("market.calendar").bar_times = boundaries
     seen = []
 

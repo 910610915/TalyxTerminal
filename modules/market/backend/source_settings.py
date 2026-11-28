@@ -7,11 +7,13 @@ from talyx_sdk.i18n import t
 
 from .common import MarketError
 
+FILE = "source-settings.sqlite3"
+
 
 class SourceSettings:
     def __init__(self, root):
         root.mkdir(parents=True, exist_ok=True)
-        self.path = root / "source-settings.sqlite3"
+        self.path = root / FILE
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, settings TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS changes (
@@ -54,3 +56,30 @@ class SourceSettings:
     def forget(self, workspace):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM changes WHERE workspace=?", (workspace,))
+
+
+
+def rename_choice(root, source, name, old, new):
+    """Data format step: a choice value the source no longer offers becomes its successor, in the saved settings and
+    in the recorded changes an undo or redo would put back. Runs again without harm; no settings file, nothing to do."""
+    path = root / FILE
+    if not path.exists():
+        return
+
+    def rename(fields: dict) -> None:
+        if fields.get(name) == old:
+            fields[name] = new
+
+    with closing(sqlite3.connect(path)) as db, db:
+        for key, raw in db.execute("SELECT id, settings FROM sources WHERE id=?", (source,)).fetchall():
+            record = json.loads(raw)
+            rename(record.get("settings", {}))
+            db.execute("UPDATE sources SET settings=? WHERE id=?", (json.dumps(record), key))
+        rows = db.execute("SELECT call_id, original, changed FROM changes WHERE source=? AND section='settings'",
+                          (source,)).fetchall()
+        for call_id, *raw in rows:
+            original, changed = (json.loads(text) for text in raw)
+            rename(original)
+            rename(changed)
+            db.execute("UPDATE changes SET original=?, changed=? WHERE call_id=?",
+                       (json.dumps(original), json.dumps(changed), call_id))

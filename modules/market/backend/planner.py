@@ -21,7 +21,7 @@ from .common import DAY_NS, NS
 from .routing import depth_start, local_date, zone_offset
 
 RETRY_LATE = 6 * 3600 * NS      # a file that should be out but is not
-RETRY_REFUSED = 3600 * NS       # the source refused (HTTP 451, 403): the user may change the network
+RETRY_REFUSED = 300 * NS        # the source refused (HTTP 451, 403): the user may change the network or node
 END = 2**62
 
 

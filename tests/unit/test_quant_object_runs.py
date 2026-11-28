@@ -214,7 +214,8 @@ def test_unexpected_preparation_error_finishes_the_run_instead_of_leaving_prepar
         run = await settled(runs, record['id'])
         assert run['state'] == 'failed' and run['endedAt'] is not None
         assert run['error']['stage'] == 'data' and run['error']['code'] == 'internal_error'
-        assert type(failure).__name__ in run['message'] and str(failure) in run['message']
+        assert run["message"] == "The run stopped unexpectedly"
+        assert run["error"]["details"] == {"exceptionType": type(failure).__name__, "reason": str(failure)}
         records.close()
     asyncio.run(scenario())
 
@@ -448,7 +449,7 @@ def pipeline(runs, monkeypatch, tmp_path):
         return {"digest": "d" * 64, "files": [], "snapshotPath": str(source)}
 
     async def prepare_data(identity, obj, directory):
-        return {"summary": {"traded": 1, "rows": 1000}}
+        return {"summary": {"traded": 1, "rows": 1000, "models": []}}
 
     async def launch(identity, obj, directory, prepared, state):
         return {"leaseId": "lease"}

@@ -1,5 +1,6 @@
-"""Fixed native wheels keep their exact filenames when the repository relocates."""
+"""Fixed native wheels keep their exact filenames when the repository relocates; uv steps download through the system proxy."""
 import asyncio
+from pathlib import Path
 
 from modules.quant.backend.native_environment import project_lock
 from modules.quant.backend.project_paths import local_path
@@ -38,3 +39,54 @@ def test_repository_relative_bundled_wheel_resolves_against_runtime(tmp_path):
     uri = resolved.split(" @ ", 1)[1].split(" ", 1)[0]
     assert local_path(uri) == wheel.resolve()
     assert resolved.endswith("--hash=sha256:test\nnumpy==2.4.6\n")
+
+
+def proxied(monkeypatch):
+    """A system proxy for every host, as Windows would report it."""
+    from talyx_sdk import network
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {"ProxyEnable": 1, "ProxyServer": "socks=proxy.test:1080"})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
+
+
+def test_adding_packages_resolves_through_the_system_proxy(tmp_path, monkeypatch):
+    import shutil
+    import sys
+
+    from modules.quant.backend.packages import UserPackages
+    proxied(monkeypatch)
+    monkeypatch.setattr(shutil, "which", lambda name: sys.executable)  # stands in for uv: says the proxy it was given
+    code, said = asyncio.run(UserPackages.uv(None, ["-c", "import os,sys; sys.stderr.write(os.environ['HTTPS_PROXY'])"], tmp_path))
+    assert (code, said) == (0, "socks5h://proxy.test:1080")
+
+
+def test_an_original_project_resolves_through_the_system_proxy(tmp_path, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+    proxied(monkeypatch)
+    monkeypatch.setattr(shutil, "which", lambda name: "uv")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pyproject.toml").write_text('[project]\nname = "original"\nversion = "1"\n', encoding="utf8")
+    launched = []
+
+    class Processes:
+        async def start(self, launch):
+            launched.append(launch)
+            argv = launch["argv"]
+            Path(argv[argv.index("--output-file") + 1]).write_text("", encoding="utf8")
+            return {"lease": 1}
+
+        async def status(self, lease):
+            return {"running": False}
+
+        async def wait(self, lease):
+            return 0
+
+        async def close(self, lease):
+            pass
+
+    asyncio.run(project_lock(SimpleNamespace(processes=Processes()), {"workbench": "research"},
+                             {"snapshotPath": str(source)}, tmp_path, None))
+    launch, = launched
+    assert launch["argv"][:3] == ["uv", "pip", "compile"]
+    assert launch["env"]["HTTP_PROXY"] == launch["env"]["HTTPS_PROXY"] == "socks5h://proxy.test:1080"

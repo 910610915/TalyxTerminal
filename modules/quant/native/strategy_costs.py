@@ -15,7 +15,7 @@ import bisect
 import math
 import re
 from collections import defaultdict
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 
 import numpy as np
 from native import metrics as M
@@ -164,19 +164,51 @@ def _delisted_exit(identity):
     return getattr(quant, "_delisted_exits", {}).get(identity) if quant is not None else None
 
 
-def on_step(instrument, value):
-    """`value` at the nearest multiple of the instrument's price step. `make_price` only rounds to the step's decimal places, so with a step
-    like Hong Kong's 0.05 or 0.2 it gives 85.03 or 330.9; the venue skips a fill off the step and the order stays open for the rest of the run."""
-    step = Decimal(str(instrument.price_increment))
-    return instrument.make_price(float(max((Decimal(repr(float(value))) / step).to_integral_value(), Decimal(1)) * step))
+class PriceSteps:
+    """The price step an order on an instrument has to sit on at a moment. A stock's is its session's: the exchange's tick at that day's price
+    times the day's adjustment, so in adjusted prices it moves with the price level and with every dividend and split, and the venue checks
+    orders against it (a stock's own increment is only its price precision). Any other instrument's is its own increment."""
+
+    def __init__(self, sessions):
+        """`sessions`: {stock instrument id: its sessions (`strategy_research.Sessions`)}."""
+        self.sessions = sessions
+
+    def at(self, instrument, at_ns):
+        sessions = self.sessions.get(str(instrument.id))
+        if not sessions:
+            return Decimal(str(instrument.price_increment))
+        # The session the venue is in: the last one opened by then (a name without a bar that day is still in its last session).
+        index = max(int(np.searchsorted(sessions.open_at, at_ns // 1_000_000, "right")) - 1, 0)
+        return Decimal(sessions.table.column("priceIncrement")[index].as_py())
 
 
-def fill_model(costs, fill, prices, ledger, clock, through_ticks=0, guard=None, halted="keep"):
+def on_step(instrument, value, step, rounding=ROUND_HALF_EVEN):
+    """`value` on a multiple of `step` (at least one step), rounded the way `rounding` says; a value already on one, to the precision prices
+    are written with, stays there. `make_price` only rounds to the step's decimal places, so with a step like Hong Kong's 0.05 or 0.2 it
+    gives 85.03 or 330.9, and the venue refuses or skips a price off the step."""
+    value = Decimal(str(value))
+    units = (value / step).to_integral_value(ROUND_HALF_EVEN)
+    if abs(units * step - value) * 2 > Decimal(1).scaleb(-int(instrument.price_precision)):
+        units = (value / step).to_integral_value(rounding)
+    return instrument.make_price(float(max(units, Decimal(1)) * step))
+
+
+def order_rounding(buy, kind):
+    """Which way an order's price goes onto the step. Trades happen only on the step, so an order that acts at or below its price (a buy limit, a
+    sell stop, a buy take-profit) acts exactly when the price reaches the step at or below it, and one that acts at or above it (a sell limit,
+    a buy stop, a sell take-profit) at the step at or above it: rounded that way, the order does what the unrounded price would on the
+    exchange, never earlier or at a better price. `kind` is "stop" for a stop's trigger, anything else for a limit price or a touch trigger.
+    Nautilus' own `next_bid_price` and `next_ask_price` round a limit the same way."""
+    return ROUND_CEILING if (buy if kind == "stop" else not buy) else ROUND_FLOOR
+
+
+def fill_model(costs, fill, prices, ledger, clock, steps, through_ticks=0, guard=None, halted="keep"):
     """A Nautilus fill model for this run's cost settings; `clock()` is the simulation time in nanoseconds. A limit order fills when the bar touches
     its price, or (`through_ticks` above zero) only when the bar trades that many price steps through it; the order then stays open. `guard`
     says why an order cannot be paid for (the fee on top of the notional is more than the account has), which rejects it instead of letting
     the engine fail on a negative balance. `halted` is what happens to a position whose order finds its name halted: kept, or closed at the
-    name's next price (the strategy sends the close, whose id is in `ledger.closing`, and it fills at the first bar the name has)."""
+    name's next price (the strategy sends the close, whose id is in `ledger.closing`, and it fills at the first bar the name has). `steps` gives
+    each instrument's price step (`PriceSteps`)."""
     from nautilus_trader.execution import FillModel
     from nautilus_trader.model import BookOrder, BookType, OrderBook, OrderSide, Quantity
 
@@ -200,7 +232,7 @@ def fill_model(costs, fill, prices, ledger, clock, through_ticks=0, guard=None, 
                 name, now = str(instrument.id), clock()
                 index = prices.at(name, now)
                 bars = prices.by.get(name)
-                distance = through_ticks * float(instrument.price_increment)
+                distance = through_ticks * float(steps.at(instrument, now))
                 buy = order.side == OrderSide.BUY
                 limit = float(order.price.as_double())
                 if index is None or (bars["low"][index] > limit - distance + 1e-9 if buy else bars["high"][index] < limit + distance - 1e-9):
@@ -248,7 +280,7 @@ def fill_model(costs, fill, prices, ledger, clock, through_ticks=0, guard=None, 
             participation = quantity * base / bars["dailyValue"][index] if bars["dailyValue"][index] > 0 else 0.0
             impact = coefficient * float(bars["volatility"][index]) * math.sqrt(max(participation, 0.0))
             move = half_spread + impact
-            price = on_step(instrument, base * (1 + move) if buy else base * (1 - move))
+            price = on_step(instrument, base * (1 + move) if buy else base * (1 - move), steps.at(instrument, now))
             size = order.leaves_qty
             if guard is not None and (why := guard(instrument, order, price.as_double(), float(size.as_double()))):
                 ledger.unfilled[identity] = why

@@ -158,6 +158,31 @@ def test_read_data_gives_the_values_the_chart_shows_in_bounded_pages(tmp_path):
     asyncio.run(main())
 
 
+def test_a_cold_read_gives_the_charts_values_once_market_has_filled_the_window(tmp_path):
+    """Market fills a series it has not stored in the background (10,000 bars can take over a minute). Bars alone go out
+    once the asked rows are in; indicators wait for the whole window, so their values are those the chart shows (on the
+    first page alone an SMA over the window's start, or an EMA 200 anywhere, would differ from the chart's)."""
+    async def main():
+        market, app = opened(tmp_path)
+        indicators = asyncio.create_task(call(app, "read_data", {"symbol": "okx:BTC/USDT", "timeframe": "1m", "limit": 3,
+                                                                 "indicators": [{"name": "my_sma.py", "params": {"period": 50}}]}))
+        plain = asyncio.create_task(call(app, "read_data", {"symbol": "okx:BTC/USDT", "timeframe": "1m", "limit": 3}))
+        rows = bars(80, 3)
+        session = await market.session(BTC["instrumentId"])
+        session.replace(rows[-40:], fill="filling")  # Market's newest page first
+        page = await asyncio.wait_for(plain, timeout=30)
+        assert [row[4] for row in page["rows"]] == [row["close"] for row in rows[-3:]]
+        await asyncio.sleep(0.5)
+        assert not indicators.done()
+        session.replace(rows)  # the whole window
+        page = await asyncio.wait_for(indicators, timeout=60)
+        assert page["window"]["bars"] == 80
+        assert [row[4] for row in page["rows"]] == [row["close"] for row in rows[-3:]]
+        assert page["rows"][-1][-1] == pytest.approx(sum(row["close"] for row in rows[-50:]) / 50)
+        await app.close()
+    asyncio.run(main())
+
+
 def test_alerts_watchlists_and_screens_through_their_actions(tmp_path):
     async def main():
         market, app = opened(tmp_path)
@@ -228,7 +253,7 @@ def test_tool_definitions_stay_small():
     contract = json.loads((ROOT / "modules/chart/public/contract.json").read_text(encoding="utf-8"))
     assert set(contract["actions"]) == {"read_chart", "read_data", "write_chart", "read_indicator", "read_alert",
                                         "write_alert", "read_watchlist", "write_watchlist", "read_screen",
-                                        "write_screen", "restart_indicators", "write_indicator", "backfill_chart",
+                                        "write_screen", "restart_indicators", "retry_alert_save", "write_indicator", "backfill_chart",
                                         "export_chart", "replay_chart", "write_template"}
     assert all(len(json.dumps(spec, ensure_ascii=False)) <= 9_000 for spec in contract["actions"].values())
 

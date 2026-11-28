@@ -111,7 +111,7 @@ def _descriptor_words(value):
             yield from _descriptor_words(item)
 
 
-def python_messages(path: Path) -> dict:
+def python_messages(path: Path, contract_errors: set[str]) -> dict:
     source = path.read_text(encoding="utf-8")
     lines = source.splitlines()
     tree = ast.parse(source, filename=str(path))
@@ -127,9 +127,12 @@ def python_messages(path: Path) -> dict:
             return "".join(part.value if isinstance(part, ast.Constant) else "{…}" for part in node.values)
         return None
 
-    def report(node) -> None:
-        text = value_text(node)
-        if text is not None and PROSE.search(text) and not ignored(node):
+    def report(node, *, message=False) -> None:
+        expr = node.value if isinstance(node, ast.Subscript) else node
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "strip":
+            expr = expr.func.value
+        text = value_text(expr)
+        if text is not None and (message and isinstance(expr, ast.JoinedStr) or PROSE.search(text)) and not ignored(node):
             shown.append({"text": text.strip(), "line": node.lineno})
 
     def name(func) -> str | None:
@@ -154,15 +157,27 @@ def python_messages(path: Path) -> dict:
                     keys.append({"text": args[0].value, "context": context, "line": node.lineno})
                 else:
                     dynamic.append({"line": node.lineno})
+            elif called in contract_errors and len(node.args) >= 2:
+                report(node.args[1], message=True)
             elif called and called.endswith("Error") and len(node.args) >= 2 and isinstance(node.args[0], ast.Constant) \
                     and isinstance(node.args[0].value, str) and ERROR_CODE.match(node.args[0].value):
                 report(node.args[1])
             elif called == "activity" and len(node.args) >= 2:
                 report(node.args[1])
+            for keyword in node.keywords:
+                if keyword.arg == "message" and isinstance(keyword.value, ast.JoinedStr):
+                    report(keyword.value, message=True)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                is_message = (isinstance(target, ast.Attribute) and target.attr == "message"
+                              or isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) and target.slice.value == "message")
+                if is_message and isinstance(node.value, ast.JoinedStr):
+                    report(node.value, message=True)
         elif isinstance(node, ast.Dict):
             for key, value in zip(node.keys, node.values, strict=True):
                 if isinstance(key, ast.Constant) and key.value in NOTE_KEYS:
-                    report(value)
+                    report(value, message=key.value == "message")
     return {"keys": keys, "shown": shown, "dynamic": dynamic}
 
 
@@ -177,9 +192,12 @@ def typescript_messages(paths: list[Path]) -> dict[str, dict]:
 
 def check(owner: str, sources: list[Path]) -> dict:
     found = typescript_messages([path for path in sources if path.suffix in (".ts", ".tsx")])
-    for path in sources:
-        if path.suffix == ".py":
-            found[path.relative_to(ROOT).as_posix()] = python_messages(path)
+    python = [path for path in sources if path.suffix == ".py"]
+    contract_errors = {"ContractError"}
+    for path in python:
+        contract_errors.update(re.findall(r"^class (\w+)\(ContractError\):", path.read_text(encoding="utf-8"), re.MULTILINE))
+    for path in python:
+        found[path.relative_to(ROOT).as_posix()] = python_messages(path, contract_errors)
     used: dict[tuple[str | None, str], list[str]] = defaultdict(list)
     shown, dynamic = [], []
     for file, result in sorted(found.items()):

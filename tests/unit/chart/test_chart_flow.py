@@ -10,7 +10,14 @@ import pytest
 
 from modules.chart.backend.app import ChartApp
 from modules.chart.backend.document import COMMANDS
-from modules.chart.backend.wire import Backfill, ChartCommit, ChartCreate, ChartTarget, ExportChart
+from modules.chart.backend.wire import (
+    Backfill,
+    ChartCommit,
+    ChartCreate,
+    ChartTarget,
+    ExportChart,
+    ReplayStart,
+)
 from tests.unit.chart.fake_market import BTC, ETH, FakeMarket, series_of
 from tests.unit.chart.test_pine_engine import bars
 
@@ -685,6 +692,76 @@ def test_a_reach_back_while_market_replaces_the_window_keeps_bars_in_order(tmp_p
     asyncio.run(main())
 
 
+def test_an_older_page_market_could_not_wholly_give_is_read_again_at_its_retry_time(tmp_path):
+    """Scrolling back, Market's page can come with a span neither its files nor its API gave (unavailable, with
+    when it asks again): the window keeps what came, and at that time Chart reads the span again and puts in the
+    bars that came then."""
+    async def main():
+        from modules.chart.backend.feeds import Hub
+        from modules.chart.backend.marketdata import Market
+        market = FakeMarket()
+        rows = bars(1_000, 5)
+        market.older = rows
+        hole = (rows[400]["time"], rows[450]["time"])
+        market.unavailable = [(*hole, int(asyncio.get_running_loop().time() * 1000) + 300)]
+        hub = Hub(Market(market))
+        acquiring = asyncio.ensure_future(hub.acquire(BTC, series_of(BTC, "1m")))
+        (await market.session(BTC["instrumentId"])).replace(rows[-200:], has_more_before=True)
+        feed = await acquiring
+        replaced = asyncio.Event()
+
+        class Listener:
+            def __getattr__(self, name):
+                return lambda *_args: replaced.set() if name == "on_replaced" else None
+        feed.listeners.append(Listener())
+        await feed.ready.wait()
+        replaced.clear()
+        await feed.extend(bars=800)
+        assert len(feed.columns["time"]) == 950 and rows[420]["time"] not in feed.columns["time"]
+        await asyncio.wait_for(replaced.wait(), timeout=5)
+        assert feed.columns["time"] == [row["time"] for row in rows]
+        assert any("start" in read for read in market.reads)
+        await hub.release(feed)
+        await hub.close()
+    asyncio.run(main())
+
+
+def test_a_hole_in_the_opening_window_is_read_again_at_its_retry_time(tmp_path):
+    """Market's first window can lack a span it was refused (a node the source refuses): the chart, left open, reads
+    that span again at its retryAt and puts in the bars that came, without being reopened."""
+    async def main():
+        from modules.chart.backend.feeds import Hub
+        from modules.chart.backend.marketdata import Market
+        from tests.unit.chart.fake_market import ns
+        market = FakeMarket()
+        rows = bars(300, 5)
+        market.older = rows
+        hole = (rows[100]["time"], rows[150]["time"])
+        hub = Hub(Market(market))
+        acquiring = asyncio.ensure_future(hub.acquire(BTC, series_of(BTC, "1m")))
+        retry = FakeMarket.retry_wall(int(asyncio.get_running_loop().time() * 1000) + 300)
+        (await market.session(BTC["instrumentId"])).replace(
+            [row for row in rows if not hole[0] <= row["time"] < hole[1]],
+            gaps=[{"start": ns(hole[0]), "end": ns(hole[1]), "reason": "unavailable", "retryAt": ns(retry), "problem": None}])
+        feed = await acquiring
+        replaced = asyncio.Event()
+
+        class Listener:
+            def __getattr__(self, name):
+                return lambda *_args: replaced.set() if name == "on_replaced" else None
+        feed.listeners.append(Listener())
+        await feed.ready.wait()
+        assert rows[120]["time"] not in feed.columns["time"]
+        for _ in range(100):
+            if len(feed.columns["time"]) == len(rows):
+                break
+            await asyncio.sleep(0.05)
+        assert feed.columns["time"] == [row["time"] for row in rows] and replaced.is_set()
+        await hub.release(feed)
+        await hub.close()
+    asyncio.run(main())
+
+
 def test_box_charts_without_a_box_size_open_on_atr_14_boxes(tmp_path):
     """Renko, Kagi, P&F and Range open with TradingView's default box: ATR(14) at the window's last
     bar (Pine's ta.atr) in whole ticks; Kagi reverses by that much. Range ticks, when set, are used."""
@@ -742,6 +819,12 @@ def test_a_chart_type_that_fails_to_open_lets_the_next_switch_and_the_close_thro
         await app.commit("w1", commit(chart_id, 1, {"type": "chart_type.set", "chartType": "kagi"}))
         failed = await reader.until(lambda item: item["type"] == "status")
         assert failed["state"] == "failed" and failed["problem"]["message"] == "kagi does not open"
+        # Scrolling back or replaying meanwhile says why there are no bars.
+        for start in (app.backfill("w1", Backfill(chartId=chart_id, bars=500)),
+                      app.start_replay("w1", ReplayStart(chartId=chart_id, at=bars(300, 3)[100]["time"]))):
+            with pytest.raises(ContractError) as refused:
+                await start
+            assert refused.value.message == "The chart's bars did not open: kagi does not open"
         await app.commit("w1", commit(chart_id, 2, {"type": "chart_type.set", "chartType": "candles"}))
         (await market.session(BTC["instrumentId"])).replace(bars(300, 3))  # the series opens again
         item = await reader.until(lambda item: item["type"] in ("bars", "status") and item.get("state") != "live")

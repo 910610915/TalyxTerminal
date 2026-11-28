@@ -14,7 +14,7 @@ import { DrawingController } from "../drawings/controller";
 import type { Drawing } from "../drawings/types";
 import { positionUnits } from "../drawings/positionMetrics";
 import { post } from "../api";
-import { chartEntry, commit, focusChart, setAtStart, setAutoScale, setExchangeZone, message, reportChartError, selectDrawing, setHover, setPricePointer, store, type PanelUi } from "../store";
+import { chartAction, chartEntry, commit, focusChart, setAtStart, setAutoScale, setExchangeZone, message, reportChartError, selectDrawing, setHover, setPricePointer, store, type PanelUi } from "../store";
 import type { ChartDocument, ChartState } from "../wire";
 import { isDailyOrLonger, timeframeLabel, timeframeMs } from "./timeframes";
 import type { FeedEvent } from "../feed";
@@ -235,7 +235,7 @@ export class ChartBinding {
     this.document = document;
     this.loadResearch(document);
     const seriesChanged = !previous || previous.series.seriesId !== document.series.seriesId;
-    if (seriesChanged) this.loadCalendar(document).catch(error => reportChartError(this.chartId, message(error)));
+    if (seriesChanged) void chartAction(this.chartId, () => this.loadCalendar(document));
     if (!this.view) { if (chartEntry(this.chartId).feed.loaded && this.futureFor === document.series.seriesId) this.build(); return; }
     if (this.scaleStale()) { this.build(); return; }
     // A new main series drops what indicators hung on it (markers, price lines, bar colours): they are built again.
@@ -274,7 +274,7 @@ export class ChartBinding {
       if (this.researchRequest === key && !this.disposed) this.snapshots.set(item.version, layer);
     })).then(() => {
       if (this.researchRequest === key && !this.disposed && this.view) this.syncResearch(true);
-    }, error => { if (!this.disposed && key === this.researchRequest) reportChartError(this.chartId, message(error)); });
+    }, error => { if (!this.disposed && key === this.researchRequest) reportChartError(this.chartId, message(error), () => { this.researchRequest = ""; this.loadResearch(document); }); });
   }
 
   private syncResearch(force = false): void {
@@ -446,10 +446,7 @@ export class ChartBinding {
     if (!view || !focus || !entry.feed.loaded || (focus.seriesId && focus.seriesId !== this.barsSeries)) return;
     const feed = entry.feed, start = "at" in focus ? focus.at : focus.from;
     if (feed.bars.time.length && start < feed.bars.time[0] && feed.hasMoreBefore && !feed.limitReached) {
-      if (this.backfilling) return;
-      this.backfilling = true;
-      post(this.ctx, "/charts/backfill", { chartId: this.chartId, to: start })
-        .catch(error => { this.backfilling = false; focusChart(this.chartId, null); reportChartError(this.chartId, message(error)); });
+      this.fetchOlder({ to: start });
       return;
     }
     focusChart(this.chartId, null);
@@ -480,17 +477,30 @@ export class ChartBinding {
     const key = JSON.stringify(view);
     if (key === this.viewSent) return;
     this.viewPosting = true;
-    post(this.ctx, "/charts/view", { chartId: this.chartId, ...view })
-      .then(() => { this.viewSent = key; }, error => reportChartError(this.chartId, message(error)))
+    void chartAction(this.chartId, () => post(this.ctx, "/charts/view", { chartId: this.chartId, ...view }).then(() => { this.viewSent = key; }))
       .finally(() => { this.viewPosting = false; this.postView(); });
   }
 
   /** Scrolled near the oldest bar: Market's older bars come back as a replace of a longer window. */
   private backfill(): void {
     const feed = chartEntry(this.chartId).feed;
-    if (this.backfilling || !feed.hasMoreBefore || feed.limitReached) return;
+    if (!feed.hasMoreBefore || feed.limitReached) return;
+    this.fetchOlder({ bars: BACKFILL_BARS });
+  }
+
+  private fetchOlder(range: {to: number} | {bars: number}): void {
+    if (this.backfilling) return;
     this.backfilling = true;
-    post(this.ctx, "/charts/backfill", { chartId: this.chartId, bars: BACKFILL_BARS })
-      .catch(error => { this.backfilling = false; reportChartError(this.chartId, message(error)); });
+    const feed = chartEntry(this.chartId).feed;
+    post(this.ctx, "/charts/backfill", { chartId: this.chartId, ...range }).then(result => {
+      if (this.disposed || feed !== chartEntry(this.chartId)?.feed) return;
+      if (!result.loaded) {
+        feed.hasMoreBefore = !result.reachedStart;
+        feed.limitReached = result.limitReached;
+        if ("to" in range) focusChart(this.chartId, null);
+      }
+    }).catch(error => {
+      if (!this.disposed) reportChartError(this.chartId, message(error), () => this.fetchOlder(range));
+    }).finally(() => { this.backfilling = false; });
   }
 }

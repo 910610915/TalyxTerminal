@@ -152,7 +152,8 @@ class UsageLedger:
 
     def _spent(self, month, currency, *, group_id=None):
         """A month's settled spending as a limit in `currency` counts it: every billing currency, the others converted at
-        the latest exchange rates. Also the currencies without a rate; then the amount is unknown (None)."""
+        the latest exchange rates. Also the currencies without a rate; then the amount is unknown (None): before the
+        first fetch, or a currency the ECB does not publish."""
         amounts = {}
         sql = ("SELECT r.started,r.currency,r.amount FROM requests r LEFT JOIN request_context c ON r.id=c.request_id "
                "WHERE r.state='final' AND r.amount IS NOT NULL")
@@ -171,17 +172,17 @@ class UsageLedger:
             if row is None:
                 raise ContractError("target_gone", t("Group budget is not configured"))
             month = self._month(time.time())
-            spent, missing = self._spent(month, row["currency"], group_id=group_id)
+            spent, _ = self._spent(month, row["currency"], group_id=group_id)
             return {"groupId": group_id, "workspaceId": row["workspace_id"], "version": row["version"],
                     "month": month, "currency": row["currency"], "monthlyLimit": None if row["monthly_limit"] == UNLIMITED else row["monthly_limit"],
-                    "spent": str(spent) if spent is not None else None, "missingRates": missing,
+                    "spent": str(spent) if spent is not None else None,
                     "paused": row["paused_month"] == month, "reason": row["reason"] if row["paused_month"] == month else None}
 
     def month_spent(self):
-        """This month's priced spend in the Usage currency, the figure the overall limit is checked against, and the
-        currencies without an exchange rate (then the spend is None)."""
+        """This month's priced spend in the Usage currency, the figure the overall limit is checked against (None
+        before the first exchange rates)."""
         with self.lock:
-            return self._spent(self._month(time.time()), self.settings()["currency"])
+            return self._spent(self._month(time.time()), self.settings()["currency"])[0]
 
     def claim_limit_notification(self):
         with self.lock, self.db:
@@ -237,7 +238,7 @@ class UsageLedger:
             if priced and group is not None and group["paused_month"] == month:
                 failure = ContractError("budget_exceeded", t("This group's monthly budget is paused"), self.group_status(context.group_id))
             # Each limit is in its own currency: the overall one in Usage's, a bot's in the one it was set in. It counts
-            # the spending in every currency, converted; one it cannot convert refuses the request rather than not count.
+            # the spending in every currency, converted (admit fetches rates it needs and has not got yet).
             limits = [(None, settings["monthlyLimit"], settings["currency"])] if settings["monthlyLimit"] is not None else []
             if group is not None and group["monthly_limit"] != UNLIMITED:
                 limits.append((context.group_id, group["monthly_limit"], group["currency"]))
@@ -245,9 +246,8 @@ class UsageLedger:
                 spent, missing = self._spent(month, currency, group_id=group_id)
                 if missing:
                     failure = ContractError("exchange_rate_missing", t(
-                        "The monthly limit can't be checked: there is no exchange rate for {currencies} yet. TALYX fetches "
-                        "the daily reference rates online; check the network connection.", currencies=", ".join(missing)),
-                        {"groupId": group_id, "month": month, "currency": currency, "missingRates": missing})
+                        "The European Central Bank publishes no exchange rate for {currencies}", currencies=", ".join(missing)),
+                        {"groupId": group_id, "currency": currency, "missingRates": missing})
                     break
                 if spent >= Decimal(limit):
                     failure = ContractError("budget_exceeded", t("Monthly budget cannot admit the next request"),
@@ -265,6 +265,17 @@ class UsageLedger:
         if failure is not None:
             raise failure
         return True
+
+    async def admit(self, request_id, connection_id, model_id, **options):
+        """start, after fetching the exchange rates when a limit needs them and none are fetched yet (a new install's
+        first paid request can come before the start's fetch lands)."""
+        try:
+            return self.start(request_id, connection_id, model_id, **options)
+        except ContractError as error:
+            if error.code != "exchange_rate_missing" or self.rates.latest is not None:
+                raise
+        await self.rates.refresh()
+        return self.start(request_id, connection_id, model_id, **options)
 
     def finish(self, request_id, usage, *, search_units=None):
         with self.lock, self.db:
@@ -381,8 +392,8 @@ class UsageCallback(AsyncCallbackHandler):
     async def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
         if self.before_request is not None:
             self.before_request()
-        self.ledger.start(str(run_id), self.connection_id, self.model_id, price=self.price,
-                          search_units=self.search_units, context=self.context)
+        await self.ledger.admit(str(run_id), self.connection_id, self.model_id, price=self.price,
+                                search_units=self.search_units, context=self.context)
         self.active.add(str(run_id))
 
     async def on_llm_end(self, response, *, run_id, **kwargs):

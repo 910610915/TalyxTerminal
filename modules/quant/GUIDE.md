@@ -23,7 +23,7 @@ start_run returns its result.
 Pin inputs with libraryInputs {name:versionId}. A name alone binds on first use. read_object gives saved pins, read_run {runId, part:"inputVersions"} the frozen versions, read_library_item the version number.
 
 Numbers
-- start and end are inclusive; no end = latest close. A result's tested.start/end are the days actually tested; symbols gives set, used and dropped.
+- start and end are inclusive; no end = latest close, or for a strategy the earlier day a signal input went stale (its next value was due but missing). A result's tested.start/end are the days tested; symbols: set, used, dropped.
 - Fractions unless the name ends in Pct or Bps; declared params show their unit in options.
 - Factor group returns are demeaned by default; turnover = share of names replaced.
 - list_objects numbers are the representative run's.

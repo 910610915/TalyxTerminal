@@ -22,7 +22,7 @@ from ..derived import PRICE_SUFFIXES, PointsFeed, derived_of
 from ..feeds import Feed, Hub, ProjectedFeed
 from ..marketdata import market_timeframe
 from . import visible
-from .engine import Definition, Instance, PineEngine
+from .engine import Definition, Instance, PineEngine, series_unavailable
 from .history import FIELDS as PINE_FIELDS
 
 BUILTIN = Path(__file__).parents[1] / "builtin"
@@ -270,10 +270,10 @@ class Indicators:
         go back that far, up to ``INTRABARS``."""
         need = (symbol, timeframe)
         market = self.hub.market
+        derived = derived_of(symbol)
 
         def failed(message: str) -> None:
-            self.engine.secondary_failed(need, f"request.security({symbol!r}, {timeframe!r}): {message}")
-        derived = derived_of(symbol)
+            self.engine.secondary_failed(need, series_unavailable(symbol, timeframe, message))
         points = derived is not None and derived[1] not in PRICE_SUFFIXES
         feed = None
         try:
@@ -282,7 +282,7 @@ class Indicators:
                 instrument, = await market.records([f"{venue.lower()}:{code}"])
                 series_timeframe = market_timeframe(timeframe)
                 if derived and derived[1] in PRICE_SUFFIXES and instrument["marketType"] not in ("swap", "future"):
-                    raise ContractError("unsupported", t("mark and index prices are for futures and perpetual contracts"))
+                    raise ContractError("unsupported", t("Market has mark and index prices for futures and perpetual contracts only"))
                 if points:  # Market's open interest or funding as bars (derived.py); it fails through ``failed``
                     feed = PointsFeed(market, instrument, derived[1], series_timeframe, failed)
                     await feed.open()
@@ -295,8 +295,8 @@ class Indicators:
             except ContractError as error:
                 failed(error.message)
                 return
-            except ValueError as error:  # a timeframe Market has no name for
-                failed(str(error))
+            except ValueError:  # a timeframe Market has no name for
+                failed(t("Market has no period {period}", period=timeframe))
                 return
             link = SecondaryLink(self.engine, need, feed)
             try:

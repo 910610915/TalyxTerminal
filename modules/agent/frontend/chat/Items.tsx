@@ -28,7 +28,7 @@ export interface ItemActions {
   /** Plan mode's question: carry the plan out, or not. */
   plan?(id: string, accepted: boolean, reason?: string): void;
   retry?(id: string): void;
-  /** Rewind, after Claude Code: the message being edited in place, and how to start, send (text) or cancel (null) the edit. */
+  /** Rewind: the message being edited in place, and how to start, send (text) or cancel (null) the edit. */
   editing?: string | null;
   editFrom?(id: string): void;
   resend?(id: string, text: string | null): void;
@@ -59,6 +59,13 @@ export function ItemView({ item, actions, owner }: { item: Item; actions: ItemAc
   return <>{render(item, actions, owner)}</>;
 }
 
+export function subagentSummary(agents: SubAgent[]) {
+  return t("{total} subagents · {running} running · {failed} failed", {
+    total: agents.length, running: agents.filter(agent => agent.state === "running").length,
+    failed: agents.filter(agent => agent.state === "failed").length,
+  });
+}
+
 function render(item: Item, actions: ItemActions, owner: Owner): ReactNode {
   switch (item.kind) {
     case "user": return <div className="chat-user">
@@ -79,9 +86,8 @@ function render(item: Item, actions: ItemActions, owner: Owner): ReactNode {
     case "work": return <Work seconds={item.seconds} running={item.running} interrupted={item.interrupted} steps={item.steps} />;
     case "todo": return <Todo items={item.items} />;
     case "agents": {
-      const count = (state: SubAgent["state"]) => item.agents.filter(agent => agent.state === state).length;
-      const parts = [`${item.agents.length} subagents`, count("running") && `${count("running")} running`, count("failed") && `${count("failed")} failed`].filter(Boolean);
-      return <TxButton variant="quiet" size="sm" className="chat-group" onClick={() => actions.pane("agents")}><TxIcon name="workflow" />{parts.join(" · ")}<TxIcon name="chevron" /></TxButton>;
+      const summary = subagentSummary(item.agents);
+      return <TxButton variant="quiet" size="sm" className="chat-group" onClick={() => actions.pane("agents")}><TxIcon name="workflow" />{summary}<TxIcon name="chevron" /></TxButton>;
     }
     case "approval": return item.state === "waiting" ? <Ask item={item} actions={actions} owner={owner} />
       : <div className="chat-line">{item.state === "allowed" ? t("Allowed") : item.state === "denied" ? t("Denied") : t("Expired, not done")} · {item.action}</div>;

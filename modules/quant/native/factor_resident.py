@@ -123,7 +123,7 @@ def code_values(code, panel, roots):
     except Exception as error:  # the author's code: where it broke is the result
         found = failure(error, roots)
         inner = next((item for item in reversed(found["frames"]) if item["root"] in {"source", "library"}), None)
-        raise JobError({"stage": "code", "title": f"stopped at line {inner['line']}" if inner else "stopped in the code", "message": f"{found['type']}: {found['message']}",
+        raise JobError({"stage": "code", "title": f"stopped at line {inner['line']}" if inner else "stopped in the code", "message": f"{found['type']}: {found['message']}",  # i18n: ignore - user script diagnostic
                         "file": inner["file"] if inner else None, "line": inner["line"] if inner else None,
                         "traceback": found["traceback"], "frames": found["frames"]}) from error
     finally:
@@ -406,8 +406,8 @@ def held_out(job, panel, raw, settings, start, output):
 
 def engine_failure(error):
     """What a run shows when the engine itself breaks: what broke, not the folders or ids in the error (the traceback goes to the log)."""
-    return {"stage": "compute", "title": i18n.t("The factor engine failed"),
-            "message": i18n.t("The factor engine hit an internal error ({error_type}) and stopped; the details are in Quant's log.", error_type=type(error).__name__)}
+    return {"stage": "compute", "code": "internal_error", "title": i18n.t("The run stopped unexpectedly"),
+            "message": i18n.t("The run stopped unexpectedly"), "details": {"exceptionType": type(error).__name__, "reason": str(error)}}
 
 
 def handle(message):

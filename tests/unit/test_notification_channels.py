@@ -73,7 +73,7 @@ def test_three_channel_payloads_round_trip_and_dedup(tmp_path, monkeypatch):
         async def sender(url, payload):
             assert url.startswith("https://")
             return await send_http(f"http://127.0.0.1:{port}/send", payload)
-        monkeypatch.setattr("host.notifications.system_http_proxy_url", lambda: None)
+        monkeypatch.setattr("talyx_sdk.network.request.getproxies_environment", lambda: {"no": "127.0.0.1"})
         monkeypatch.setattr("host.notifications.await_network_route", lambda operation, proxy: operation())
         secrets = FakeLocalSecretStore()
         service = NotificationService(tmp_path, secrets, sender=sender)
@@ -173,8 +173,8 @@ def test_rate_limit_retries_in_same_delivery_and_crashed_claim_is_unknown(tmp_pa
 
 
 def test_provider_business_errors_and_official_destinations(tmp_path):
-    assert response_status("feishu", 200, {"code": 19024})[0] == "failed"
-    assert response_status("discord", 200, {})[0] == "unknown"
+    assert response_status("feishu", 200, {"code": 19024}) == ("failed", "refused")
+    assert response_status("discord", 200, {}) == ("unknown", "unconfirmed")
     assert response_status("telegram", 200, {"ok": False, "error_code": 403})[0] == "failed"
     assert response_status("telegram", 502, {})[0] == "unknown"
     service = NotificationService(tmp_path, FakeLocalSecretStore())
@@ -205,3 +205,58 @@ def test_stopping_a_sending_delivery_records_unknown_without_resending(tmp_path)
         assert (await restarted.read_delivery("agent", "sending"))["deliveries"][0]["status"] == "unknown"
         await restarted.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind, settings, credentials", [
+    ("telegram", {"chatId": "123456"}, {"token": "123:fixture_token"}),
+    ("discord", {}, {"webhook": "https://discord.com/api/webhooks/123/fixture-token"}),
+    ("feishu", {}, {"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/fixture-id"}),
+])
+def test_a_channel_saved_through_the_declared_action_is_stored(tmp_path, kind, settings, credentials, monkeypatch):
+    # The settings window saves through platform.notifications.configure: the declared model fills every optional
+    # field with None, which the service must not see as a webhook on a Telegram channel or a chat ID on Discord.
+    from host.platform import declarations
+    from host.platform.declarations import ChannelSave
+
+    async def run():
+        service = NotificationService(tmp_path, FakeLocalSecretStore())
+        try:
+            from types import SimpleNamespace
+            monkeypatch.setattr(declarations.s, "HOST", SimpleNamespace(notifications=service))
+            saved = ChannelSave.model_validate({"operation": "save", "channelId": None, "expectedRevision": None, "kind": kind,
+                                                "name": kind, "enabled": True, "settings": settings, "credentials": credentials})
+            [channel] = await declarations.notifications_configure(saved, None)
+            assert channel["kind"] == kind and channel["configured"] and channel["settings"] == settings
+            # Saving again without credentials keeps the stored ones.
+            renamed = ChannelSave.model_validate({"operation": "save", "channelId": channel["id"], "expectedRevision": channel["revision"],
+                                                  "kind": kind, "name": "renamed", "enabled": True, "settings": settings})
+            [channel] = await declarations.notifications_configure(renamed, None)
+            assert channel["name"] == "renamed" and channel["configured"]
+        finally:
+            await service.close()
+    asyncio.run(run())
+
+
+def test_delivery_failures_are_stored_as_codes_and_shown_in_the_current_language(tmp_path):
+    from talyx_sdk import i18n
+
+    async def scenario():
+        folder = tmp_path / "platform" / "notifications"
+        secrets = FakeLocalSecretStore()
+        service = NotificationService(folder, secrets)
+        channel, = await configure(service, "telegram")
+        await service.send("agent", {"notificationId": "n1", "channelIds": [channel["id"]], "title": "Title", "body": "Body"})
+        with service.db:
+            service.db.execute("UPDATE deliveries SET status='unknown',error='unconfirmed'")
+        try:
+            i18n.configure({"zh-CN": Path(__file__).resolve().parents[2] / "host/locales/zh-CN.json"}, "zh-CN")
+            assert (await service.channels())[0]["lastDelivery"]["error"] == "可能已送达，没收到确认"
+            i18n.set_language("en")
+            assert (await service.read_delivery("agent", "n1"))["deliveries"][0]["error"] == "May have been delivered; no confirmation"
+            with service.db:  # a failure recorded by an earlier version, in its words: not shown
+                service.db.execute("UPDATE deliveries SET error='Host stopped before a delivery receipt was recorded'")
+            assert (await service.channels())[0]["lastDelivery"]["error"] is None
+        finally:
+            i18n.configure({}, "en")
+            await service.close()
+    asyncio.run(scenario())

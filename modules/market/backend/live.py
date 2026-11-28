@@ -253,7 +253,13 @@ class SeriesSession:
             consumer.push(item)
 
     def status_item(self) -> dict:
-        return {"type": "status", "state": self.state, "problem": self.problem, "since": str(self.since)}
+        problem = self.problem
+        if problem and problem.get("sourceId"):
+            problem = {**problem, "sourceName": self.market.source_ref(problem["sourceId"])["name"]}
+        status = {"type": "status", "state": self.state, "problem": problem, "since": str(self.since)}
+        if self.state == "delayed" and self.upstream is not None:
+            status["delayMinutes"] = self.upstream.delay_minutes
+        return status
 
     def set_status(self, state: str, problem: dict | None = None) -> None:
         if state in ("live", "delayed") and self._market_closed():
@@ -474,6 +480,7 @@ class Upstream:
         self.unwritten: bars.Columns = bars.empty()
         self.provisional: bars.Columns = bars.empty()  # rows sent before the source's publish cutoff
         self.state, self.problem = "connecting", None
+        self.delay_minutes = None
         self.mode = "live"
         self.task: asyncio.Task | None = None
         self.writer: asyncio.Task | None = None
@@ -538,6 +545,8 @@ class Upstream:
                     kind = event["type"]
                     if kind == "subscribed":
                         attempt = 0
+                        registry.reached(self.source_id)
+                        self.delay_minutes = event.get("delayMinutes")
                         self.mode = "delayed" if event.get("mode") == "delayed" else "live"
                         await self.catch_up()
                         self.subscribed = True
@@ -551,14 +560,15 @@ class Upstream:
                         self.set_state("recovering", problem)
                     elif kind == "bar":
                         self.on_bar(event["row"], event["closed"])
-                raise MarketError("source_unavailable", t("{source_id} ended the live stream", source_id=self.source_id),
+                raise MarketError("source_unavailable", t("Reconnecting…"),
                                   source_id=self.source_id)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - a live stream never dies of an unexpected error
                 if not isinstance(exc, MarketError):
                     log.exception("Live stream %s failed", self.key)
-                    exc = MarketError("source_unavailable", f"{type(exc).__name__}: {exc}"[:300],
+                    exc = MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.",
+                                          Source=self.market.source_ref(self.source_id)["name"]),
                                       source_id=self.source_id)
                 self.subscribed = False
                 if exc.code in FATAL:
@@ -568,6 +578,7 @@ class Upstream:
                 delay = BACKOFF[min(attempt, len(BACKOFF) - 1)]
                 if exc.retry_at:
                     delay = max(delay, (exc.retry_at - now_ns()) / 1e9)
+                registry.unreached(self.source_id, exc, now_ns() + int(delay * 1e9))
                 attempt += 1
                 await asyncio.sleep(delay)
 
@@ -627,13 +638,18 @@ class Upstream:
         # Rows not yet past the publish cutoff are stored but not counted as fetched: once past it, the next read
         # fetches them from history and the final values replace them.
         cutoff = self.market.data.published_through(self.plan, now_ns())
-        spans = [(int(a), int(b)) for a, b in zip(rows["time"], rows["close_time"], strict=True) if b <= cutoff]
+        # Coinbase's WebSocket supplies trades, and a subscription can begin partway into a minute.
+        # Only REST can declare that minute final, even when the next trade arrives after its close.
+        provisional = rows["close_time"] > cutoff
+        if self.source_id == "coinbase" and self.plan.base == "1m":
+            provisional[:] = True
+        spans = [(int(a), int(b)) for a, b in zip(rows["time"][~provisional], rows["close_time"][~provisional], strict=True)]
         def write():  # the revision lists the instrument's stored series (a directory): in the worker too
             revision = self.market.next_revision(self.instrument["instrumentId"])
             self.market.store.write(self.plan.key, rows, fetched=spans, none=[], source=self.source_id,
                                     revision=revision)
         await in_worker(write)
-        self.provisional = bars.merge(self.provisional, bars.take(rows, rows["close_time"] > cutoff))
+        self.provisional = bars.merge(self.provisional, bars.take(rows, provisional))
         written = rows["time"]
         if bars.length(self.unwritten):
             self.unwritten = bars.take(self.unwritten, ~np.isin(self.unwritten["time"], written))
@@ -721,6 +737,7 @@ class Sessions:
             return session
         start = int(params["start"]) if params.get("start") else None
         plan = await in_worker(data.plan, instrument, series, start, environment=environment)
+        await in_worker(self.market.store.clear_region_refusals, [plan.key])
         session = self.sessions.get(key)  # another subscriber may have opened it meanwhile
         if session is not None:
             return session
@@ -777,6 +794,20 @@ class Sessions:
             upstream = Upstream(self, key, plan.source_id, session.instrument, live_plan, session.environment)
             self.upstreams[key] = upstream
         return upstream
+
+    def retry_region_refusals(self) -> None:
+        from .live_aux import AuxSession
+
+        streams = [*self.upstreams.values(), *(s for s in self.sessions.values() if isinstance(s, AuxSession))]
+        for stream in streams:
+            if stream.state == "failed" and stream.problem and stream.problem.get("status") in (403, 451):
+                if isinstance(stream, AuxSession):
+                    stream.set_status("recovering")
+                else:
+                    stream.set_state("recovering")
+                    if stream.writer.done():
+                        stream.writer = asyncio.create_task(stream.write_loop())
+                stream.task = asyncio.create_task(stream.run())
 
     def forming(self, series: MarketSeries, environment: str) -> dict | None:
         # Keys start with the series id: (series, environment) for bars, plus the book depth for observations.

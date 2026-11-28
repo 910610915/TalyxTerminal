@@ -75,3 +75,16 @@ def test_a_module_with_a_broken_or_outside_dictionary_does_not_load(tmp_path):
         locale_files(module, {"locales": {"zh-CN": "locales/zh-CN.json"}})
     with pytest.raises(ContractError, match="inside the module"):
         locale_files(module, {"locales": {"zh-CN": "../elsewhere.json"}})
+
+
+def test_checker_reports_interpolated_messages_even_if_only_values_are_shown(tmp_path):
+    from scripts.checks.check_i18n import python_messages
+
+    source = tmp_path / "messages.py"
+    source.write_text("""err = ContractError(code, f"{type(exc).__name__}: {exc}"[:300])
+raise MarketError(code, f"{venue} has no {kind}".strip())
+payload = {"message": f"{exc}"}
+payload["message"] = f"{venue}"
+send(message=f"{code}")
+""", encoding="utf-8")
+    assert [item["line"] for item in sorted(python_messages(source, {"ContractError", "MarketError"})["shown"], key=lambda item: item["line"])] == [1, 2, 3, 4, 5]

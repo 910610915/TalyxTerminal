@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import time
 from collections.abc import Callable
 from typing import Any
@@ -29,6 +30,7 @@ from talyx_sdk.i18n import t
 from ..common import MarketError
 
 BACKOFF = (0.5, 1, 2, 5, 10, 30)
+PING = 6.0
 
 
 class _Connection:
@@ -43,7 +45,9 @@ class _Connection:
         self.retiring = False
 
     async def open(self) -> None:
-        self.ws = await self.pool.egress.websocket(self.pool.source_id, self.pool.url)
+        # WebSocket pings: a connection whose path went dead without closing (a proxy node switched away) is
+        # noticed within about PING * 1.5 s, not after the venue's silence limit.
+        self.ws = await self.pool.egress.websocket(self.pool.source_id, self.pool.url, heartbeat=PING)
         self.opened = time.monotonic()
         if self.streams:
             await self.send_subscribe(sorted(self.streams))
@@ -69,8 +73,9 @@ class _Connection:
                 try:
                     message = await asyncio.wait_for(self.ws.receive(), self.pool.heartbeat)
                 except TimeoutError:
-                    problem = {"code": "source_unavailable", "message": t("{source_id} sent nothing for {heartbeat} s", source_id=self.pool.source_id, heartbeat=f'{self.pool.heartbeat:g}'), "sourceId": self.pool.source_id, "status": None,
-                               "retryAt": None}
+                    logging.getLogger(__name__).info("%s sent nothing for %g s", self.pool.source_id, self.pool.heartbeat)
+                    problem = {"code": "source_unavailable", "message": t("Reconnecting…"), "sourceId": self.pool.source_id,
+                               "status": None, "retryAt": None}
                     break
                 kind = getattr(message.type, "name", str(message.type))
                 if kind in ("CLOSE", "CLOSING", "CLOSED", "ERROR"):
@@ -95,14 +100,15 @@ class _Connection:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - any transport failure ends this connection
-            problem = {"code": "source_unavailable", "message": f"{type(exc).__name__}: {exc}"[:300],
+            logging.getLogger(__name__).warning("%s stream closed: %s", self.pool.source_id, exc)
+            problem = {"code": "source_unavailable", "message": t("Reconnecting…"),
                        "sourceId": self.pool.source_id, "status": None, "retryAt": None}
         finally:
             if pinger:
                 pinger.cancel()
         if not self.retiring:
             await self.pool.lost(self, problem or {"code": "source_unavailable",
-                                                   "message": t("{source_id} closed the connection", source_id=self.pool.source_id),
+                                                   "message": t("Reconnecting…"),
                                                    "sourceId": self.pool.source_id, "status": None,
                                                    "retryAt": None})
 

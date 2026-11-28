@@ -41,7 +41,7 @@ export interface Series {
 }
 
 export interface Group { id: string; label: string }
-export interface Task { id: string; title: string; done: number; total: number; rows?: number; bytes?: number; state: "running" | "waiting" | "failed" | "interrupted"; text: string; detail: string }
+export interface Task { id: string; title: string; done: number; total: number; rows?: number; bytes?: number; state: "running" | "waiting" | "failed" | "interrupted" | "done" | "cancelled"; text: string; detail: string }
 
 const MARKETS: Record<string, string> = { US: t("US stocks"), CN: t("China A shares"), HK: t("Hong Kong") };
 const VENUES: Record<string, string> = {
@@ -81,20 +81,42 @@ export interface LibraryRow {
   delistedAt: string | null; importId: string | null; former: { code: string; until: string | null }[] | null;
 }
 export interface ImportRecord { importId: string; name: string; createdAt: string; rows: number }
-/** The panel's library answer: series as columns and rows (no key repeated per row; the bridge carries 2 MB a frame). */
-export interface Library { series: { columns: (keyof LibraryRow)[]; rows: unknown[][] }; imports: ImportRecord[]; now: string }
+/** One dataset as Market's library counts it: one market or venue × stored kind × period, or one import. `held` is
+    [source, instruments, bytes] per source; `density` the share of its instruments with rows in each slice of the
+    overview's axis (axisFrom the earliest dataset's first day). */
+export interface DatasetRow {
+  id: string; dataset: string; kind: string; timeframe: string | null; importId: string | null; instruments: number; rows: number;
+  bytes: number; fillableGaps: number; first: string; last: string; sources: string[]; statuses: Partial<Record<LibraryRow["status"], number>>;
+  held: [string, number, number][]; density: number[];
+}
+/** The panel's library: one row a dataset. A dataset's series are read when it is opened, a page at a time
+    (`SeriesPage`): all series at once passed the bridge's 2 MB frame at about ten thousand. */
+export interface Library { datasets: DatasetRow[]; imports: ImportRecord[]; now: string }
+/** Series as columns and rows (no key repeated per row); `next` is the offset of the next page, null after the last. */
+export interface SeriesPage { series: { columns: (keyof LibraryRow)[]; rows: unknown[][] }; next: number | null }
 
-export function libraryRows(library: Library): LibraryRow[] {
-  const { columns, rows } = library.series;
+export function libraryRows(page: SeriesPage): LibraryRow[] {
+  const { columns, rows } = page.series;
   return rows.map(values => Object.fromEntries(columns.map((name, index) => [name, values[index]])) as unknown as LibraryRow);
+}
+
+/** Every page of one dataset's series, or of the series matching a search across the library. */
+export async function readSeries(ctx: ModuleContext, scope: { dataset: string } | { query: string }): Promise<LibraryRow[]> {
+  const rows: LibraryRow[] = [];
+  for (let offset: number | null = 0; offset !== null;) {
+    const page: SeriesPage = await panelCall<SeriesPage>(ctx, "library", { ...scope, offset });
+    rows.push(...libraryRows(page));
+    offset = page.next;
+  }
+  return rows;
 }
 
 const day = (text: string | null | undefined) => (text ?? "").slice(0, 10);
 export const dateOfNs = (ns: string | null | undefined) => ns ? new Date(Number(BigInt(ns) / 1_000_000n)).toISOString().slice(0, 10) : "";
 
-export function seriesOf(library: Library, sourceNames: Record<string, string>, updating: Set<string>): Series[] {
+export function seriesOf(rows: LibraryRow[], library: Library, sourceNames: Record<string, string>, updating: Set<string>): Series[] {
   const imports = new Map(library.imports.map(item => [item.importId, item]));
-  return libraryRows(library).map(row => {
+  return rows.map(row => {
     const capability = row.importId ? "ohlcv" : row.kind;
     const group = groupOf(row.venue, row.importId);
     const id = `${row.instrumentId}:${row.kind}:${row.timeframe ?? ""}:${row.priceBasis}`;
@@ -122,15 +144,19 @@ const targetText = (target: Json) => {
   return (value.instrument as { symbol?: string } | undefined)?.symbol ?? "?";
 };
 
-export function tasksOf(jobs: JobRow[]): Task[] {
-  return jobs.filter(job => ["running", "waiting", "queued", "interrupted", "failed"].includes(job.state)).map(job => {
+/** The jobs to list: those still going or stopped, and the finished ones in `finished` (an Update the user started here,
+    until dismissed) with what they added. */
+export function tasksOf(jobs: JobRow[], finished: Set<string> = new Set()): Task[] {
+  return jobs.filter(job => ["running", "waiting", "queued", "interrupted", "failed"].includes(job.state) || (["completed", "cancelled"].includes(job.state) && finished.has(job.jobId))).map(job => {
     // The job list names the first target and counts the rest.
     const first = job.request.targets[0] === undefined ? "" : targetText(job.request.targets[0]), count = job.request.targetCount;
     const names = count > 1 ? `${first} +${count - 1}` : first;
     const kinds = job.request.kinds.map(kind => kind.kind === "bars" ? kindLabel("ohlcv", kind.timeframe ?? "1d") : kind.kind).join(", ");
-    const state: Task["state"] = job.state === "waiting" ? "waiting" : job.state === "interrupted" ? "interrupted" : job.state === "failed" ? "failed" : "running";
-    const text = state === "waiting" ? job.waitingFor ? t("Waiting for {source}", { source: job.waitingFor }) : t("Waiting for the source") : state === "interrupted"
-      ? (job.interruption === "workspace_closed" ? t("Paused when the workspace closed") : t("Paused")) : state === "failed" ? t("{failed} failed", { failed: job.failed }) : t("Fetching");
+    const state: Task["state"] = job.state === "waiting" ? "waiting" : job.state === "interrupted" ? "interrupted" : job.state === "failed" || (job.state === "completed" && job.failed) ? "failed"
+      : job.state === "completed" ? "done" : job.state === "cancelled" ? "cancelled" : "running";
+    const text = state === "waiting" ? "" : state === "interrupted" ? t("Interrupted")
+      : state === "failed" ? t("Failed ({n} items)", {n: job.failed}) : state === "done" ? t("Done")
+      : state === "cancelled" ? t("Cancelled") : t("Fetching");
     return { id: job.jobId, title: `${names} · ${kinds}${job.request.start ? t(" · from {date}", { date: day(job.request.start) }) : ""}`, done: job.done, total: Math.max(1, job.total),
       rows: job.rows, bytes: job.bytes, state, text, detail: (job.failed ? t("{done} of {total} done, {failed} failed", { done: job.done, total: job.total, failed: job.failed }) : t("{done} of {total} done", { done: job.done, total: job.total })) };
   });
@@ -141,40 +167,36 @@ export function tasksOf(jobs: JobRow[]): Task[] {
 const KIND_ORDER = [t("Daily"), t("1 hour"), t("1 minute"), t("Funding"), t("Open interest")];
 
 export interface Dataset {
-  id: string; group: string; market: string; kind: string; series: Series[]; from: string; to: string; bytes: number; rows: number; gaps: number;
-  sources: string[]; count: Record<SeriesStatus, number>;
+  id: string; group: string; market: string; kind: string; instruments: number; from: string; to: string; bytes: number; rows: number; gaps: number;
+  sources: string[]; count: Record<SeriesStatus, number>; density: number[];
 }
 
-export function datasetKey(series: Series): string {
-  return series.group === "imported" ? `imported:${series.importId}` : `${series.group}:${series.kind}`;
-}
-
-export function datasetsFor(all: Series[]): Dataset[] {
-  const map = new Map<string, Dataset>();
-  for (const series of all) {
-    const id = datasetKey(series);
-    let set = map.get(id);
-    if (!set) {
-      const market = series.group === "imported" ? t("Imported") : groupOf(series.market, null).label;
-      const kind = series.group === "imported" ? series.source : series.kind;
-      set = { id, group: series.group, market, kind, series: [], from: series.from, to: series.to, bytes: 0, rows: 0, gaps: 0, sources: [],
-        count: { current: 0, behind: 0, updating: 0, failed: 0, delisted: 0, ended: 0 } };
-      map.set(id, set);
-    }
-    set.series.push(series);
-    if (series.from < set.from) set.from = series.from;
-    if (series.to > set.to) set.to = series.to;
-    set.bytes += series.bytes;
-    set.rows += series.rows;
-    set.gaps += series.gapCount;
-    if (!set.sources.includes(series.source)) set.sources.push(series.source);
-    set.count[series.status] += 1;
-  }
+export function datasetsOf(library: Library, sourceNames: Record<string, string>): Dataset[] {
+  const imports = new Map(library.imports.map(item => [item.importId, item]));
+  const sets = library.datasets.map((row): Dataset => {
+    const group = groupOf(row.dataset, row.importId);
+    const imported = row.importId ? imports.get(row.importId)?.name ?? row.importId : null;
+    return { id: row.id, group: group.id, market: group.label, kind: imported ?? kindLabel(row.kind, row.timeframe), instruments: row.instruments,
+      from: day(row.first), to: day(row.last), bytes: row.bytes, rows: row.rows, gaps: row.fillableGaps,
+      sources: imported !== null ? [imported] : row.sources.map(source => sourceNames[source] ?? source),
+      count: { current: 0, behind: 0, updating: 0, failed: 0, delisted: 0, ended: 0, ...row.statuses }, density: row.density };
+  });
   const rank = (set: Dataset) => {
     const group = ORDER.indexOf(set.group);
     return (group < 0 ? ORDER.length : group) * 100 + Math.max(0, KIND_ORDER.indexOf(set.kind));
   };
-  return [...map.values()].sort((a, b) => rank(a) - rank(b));
+  return sets.sort((a, b) => rank(a) - rank(b));
+}
+
+/** What each source holds locally, by dataset: the Sources page's sizes and "Local data" rows. */
+export function heldBySource(library: Library): Record<string, { label: string; count: number; bytes: number }[]> {
+  const held: Record<string, { label: string; count: number; bytes: number }[]> = {};
+  for (const row of library.datasets) {
+    for (const [source, count, bytes] of row.held) {
+      (held[source] ??= []).push({ label: `${groupOf(row.dataset, null).label} · ${kindLabel(row.kind, row.timeframe)}`, count, bytes });
+    }
+  }
+  return held;
 }
 
 /** What Market says about a dataset: stored raw, adjusted when read. */
@@ -186,10 +208,10 @@ export function datasetFacts(set: Dataset): { adjustment?: string; bias?: string
 
 /* ── sources ─────────────────────────────────────────────────────────────── */
 
-export type SourceStatus = "ok" | "cooling" | "unreachable" | "needs-key" | "key-rejected" | "app-off" | "ended";
+export type SourceStatus = "ok" | "untested" | "cooling" | "unreachable" | "needs-key" | "key-rejected" | "app-off" | "ended";
 
 export interface Source {
-  id: string; name: string; status: SourceStatus; statusText: string; key: "none" | "optional" | "required" | "local";
+  id: string; name: string; status: SourceStatus; statusText: string; retrying?: boolean; needsAction?: boolean; key: "none" | "optional" | "required" | "local";
   keySet?: boolean; enabled: boolean; paid: boolean; coverage: CoverageRow[]; settings: { schema: SettingSpec[]; values: Record<string, Json> };
   lastTest: SourceTest | null;
 }
@@ -198,7 +220,7 @@ export interface CoverageRow { scope: { markets?: string[]; venues?: string[]; a
 export interface SettingSpec { name: string; label: string; type: string; secret: boolean; required: boolean; choices?: string[] }
 
 export interface SourceRow {
-  source: { sourceId: string; name: string }; state: string; problem: { code: string; message: string; status?: number | null } | null;
+  source: { sourceId: string; name: string }; state: string; problem: { code: string; message: string; status?: number | null; retryAt?: string | null } | null;
   keyConfigured: boolean | null; paid: boolean; enabled: boolean; credentials: "none" | "optional" | "required"; localGateway: boolean;
   coverage: CoverageRow[]; settings: Source["settings"];
   /** The last test, as write_source answered it. */
@@ -210,12 +232,17 @@ export interface SourcesAnswer { sources: SourceRow[]; selection: SelectionRow[]
 export function sourceOf(row: SourceRow): Source {
   const local = row.localGateway;
   const key: Source["key"] = local ? "local" : row.credentials;
-  const status: SourceStatus = row.state === "working" || row.state === "off" ? "ok" : row.state === "rate_limited" ? "cooling"
+  const status: SourceStatus = row.state === "working" || row.state === "off" ? "ok" : row.state === "untested" ? "untested" : row.state === "rate_limited" ? "cooling"
     : row.state === "not_configured" ? "needs-key" : row.state === "unsubscribed" ? "ended" : row.problem?.code === "unauthorized" ? "key-rejected"
     : local ? "app-off" : "unreachable";
-  const statusText = status === "ok" ? t("Connected") : status === "needs-key" ? t("Needs key") : status === "ended" ? t("Plan does not cover this")
-    : row.problem?.message ?? (status === "app-off" ? t("Program not running") : t("Not reachable"));
-  return { id: row.source.sourceId, name: t(row.source.name), status, statusText, key, keySet: row.keyConfigured ?? undefined, enabled: row.enabled,
+  const statusText = status === "ok" ? t("Connected") : status === "untested" ? t("Not tested") : status === "needs-key" ? t("Needs key") : status === "ended" ? t("Plan does not cover this")
+    : row.problem?.status === 403 || row.problem?.status === 451 ? t("Blocked in your region. Change your proxy.")
+    : status === "cooling" ? "" : row.problem?.retryAt ? t("Unreachable, retrying at {time}", {
+      time: new Date(Number(BigInt(row.problem.retryAt) / 1_000_000n)).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", hour12:false}),
+    }) : row.problem?.code === "source_unavailable" && !local ? t("Can't reach {Source}. Check your network or proxy.", {Source: row.source.name})
+      : row.problem?.message ?? t("Unreachable");
+  return { id: row.source.sourceId, name: t(row.source.name), status, statusText, retrying: Boolean(row.problem?.retryAt && status === "unreachable"),
+    needsAction: row.problem?.status === 403 || row.problem?.status === 451 || status === "key-rejected", key, keySet: row.keyConfigured ?? undefined, enabled: row.enabled,
     paid: row.paid, coverage: row.coverage, settings: row.settings, lastTest: row.lastTest?.tests[0] ?? null };
 }
 
@@ -225,18 +252,19 @@ export interface TestResult { ms?: number; fail?: string; detail?: string; tone?
 export interface SourceTest { source: string; latencyMs: number | null; unreachable: string | null; httpStatus: number | null; passed: number; failed: { check: string; detail: string }[] }
 
 export function testResultOf(test: SourceTest): TestResult {
+  const detail = [test.httpStatus && `HTTP ${test.httpStatus}`, ...test.failed.map(item => [item.check, item.detail].join(": "))].filter(Boolean).join("\n") || undefined;
   if (test.latencyMs !== null && !test.unreachable) {
-    return test.failed.length ? { ms: test.latencyMs, fail: t("{count} checks failed", { count: test.failed.length }), detail: test.failed.map(item => `${item.check}: ${item.detail}`).join("\n") } : { ms: test.latencyMs };
+    return test.failed.length ? { ms: test.latencyMs, fail: t("{count} checks failed", { count: test.failed.length }), detail, tone: "watch" } : { ms: test.latencyMs };
   }
+  if (test.httpStatus === 403 || test.httpStatus === 451) return { fail: t("Blocked in your region"), detail };
   switch (test.unreachable) {
-    case "timeout": return { fail: t("Timeout"), detail: t("No answer within 10 s") };
-    case "http_error": return { fail: `HTTP ${test.httpStatus}`, detail: test.httpStatus === 451 || test.httpStatus === 403 ? t("Blocked from your region; change your proxy node") : undefined };
     case "key_missing": return { fail: t("Needs key"), tone: "off" };
-    case "key_rejected": return { fail: t("Key rejected") };
+    case "key_rejected": return { fail: t("Key rejected"), detail };
     case "local_program_off": return { fail: t("Program not running"), tone: "off" };
-    case "rate_limited": return { fail: t("Rate limited"), tone: "watch" };
+    case "rate_limited": return { fail: t("Rate limited"), detail, tone: "watch" };
     case "network_unreachable": return { fail: t("No network") };
-    default: return { fail: t("Failed"), detail: test.failed.map(item => item.detail).join("\n") || undefined };
+    case "http_error": return { fail: t("Refused"), detail };
+    default: return { fail: t("Unreachable"), detail };
   }
 }
 

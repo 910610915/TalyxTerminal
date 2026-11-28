@@ -9,6 +9,7 @@ import { DeepEnvironment } from "./DeepEnvironment";
 import { DayInput, dayShown } from "../shared/DayInput";
 import { dayYear } from "./format";
 import { CheckBand } from "./CheckBand";
+import type { ModelCheckData } from "../../public/ts/types";
 import { FormulaBox } from "../factor/FormulaBox";
 import type { FactorFields, FormulaError } from "../factor/api";
 import { Plot, type PlotFigure } from "../chart/Plot";
@@ -32,7 +33,7 @@ const DAYS = [1, 5, 10, 20], FORMS = [["raw", t.c("label", "Raw")], ["demean", t
 const SOURCES: Record<string, string> = {library: t("Library factor"), value: "Library value", run: t("Factor run"), builtin: t("Built-in set"), market: t("Market series"), code: t("Own code")};
 
 export interface PrepProps {
-  prep: ModelPrep; values: Record<string, ParamValue>; base: Record<string, ParamValue> | null; baseNumber: number | null; width: Width; check: CheckAnswer | null; checking: boolean;
+  prep: ModelPrep; values: Record<string, ParamValue>; base: Record<string, ParamValue> | null; baseNumber: number | null; width: Width; check: CheckAnswer | null; checking: boolean; fetching?: ModelCheckData | null;
   vary: Vary[]; onVary(next: Vary[]): void; onChange(name: string, value: ParamValue): void; onRevert(name: string, value: ParamValue): void; baseRun: ModelPrep["run"] | null; onRun(next: {cost?: number; topN?: number}): void; onHeldOut(day: string | null): void;
   dataBasics?: ReactNode; deep?: Deep | null; onInstallDeep?(variant?: string): void; onCancelDeep?(): void;
   onReset(): void; onWidth(next: Width): void; onWriteCode(): void; onGo(group: string): void; fields: FactorFields | null; inspect(input: string, feature?: string): Promise<Inspected>;
@@ -208,7 +209,7 @@ export function Prep(props: PrepProps) {
       <button type="button" className="mx-icon" title={width === "full" ? t("Back to the experiments") : t("Fill the panel")} aria-label={width === "full" ? t("Back to the experiments") : t("Fill the panel")}
         onClick={() => props.onWidth(width === "full" ? "narrow" : "full")}><TxIcon name={width === "full" ? "restore" : "maximize"} /></button></div>
     <div className="mx-pscroll">
-      <CheckBand check={check} checking={props.checking} width={width} onGo={props.onGo} />
+      <CheckBand check={check} checking={props.checking} fetching={props.fetching} width={width} onGo={props.onGo} />
       <div className="mx-layer"><b>{t("Code settings")}</b><span className="mx-t3" title={t("TALYX's standard model pipeline; improvements arrive by themselves")}>{t("standard pipeline")}</span><span className="tx-spacer" />
         <button type="button" className="mx-link" onClick={props.onWriteCode}>{t("Write as code")}</button></div>
       <div className="mx-groups" data-columns={columns.length}>{columns.map((ids, index) => <div key={index}>{ids.map(id => <Fragment key={id}>{G[id]}</Fragment>)}</div>)}</div>

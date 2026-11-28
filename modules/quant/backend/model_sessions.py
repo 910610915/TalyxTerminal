@@ -11,6 +11,7 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from .materials import plain
+from .native_environment import frozen_environment
 from .project_paths import MODULE
 from .research_process import environment
 from .teardown import cleanup, failures
@@ -41,9 +42,7 @@ class Session:
         self.directory.mkdir(parents=True)
         output = self.directory / 'output'
         output.mkdir()
-        state = plain(self.ctx.environments.get(self.binding['environment']['preparationId']))
-        if state['state'] != 'completed':
-            raise ContractError('unavailable', t("The frozen model environment is no longer available."))
+        state = await frozen_environment(self.ctx, self.binding['environment']['preparationId'])
         self.environment_owner = f"qmodel:{self.run_id}:{self.generation}:{self.binding['versionId']}"
         self.ctx.environments.hold(self.binding['environment']['preparationId'], self.environment_owner)
         config = {'runId': self.run_id, 'generation': self.generation, 'versionId': self.binding['versionId'], 'model': self.binding['model'],

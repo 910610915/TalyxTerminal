@@ -50,25 +50,25 @@ function useDesktop(): TalyxDesktop | undefined {
 
 /** Something a module reports that the user should see: a broken module or a status item at warn or error.
     Modules that couldn't start light the logo and are handled in Community, Installed. */
-type Attention = { key: string; title: string; text: string; error: boolean; action?: { run: () => Promise<unknown>; label: string } };
+type Attention = { key: string; title: string; text: string; diagnostic?: string; error: boolean; action?: { run: () => Promise<unknown>; label: string } };
 
 export function attentionItems(): Attention[] {
   const runtime = platformRuntime(), kernel = runtime.kernel;
   const names = new Map([...kernel.definitions.values()].map(item => [item.id, item.name]));
   const broken: Attention[] = [...kernel.definitions.values(), ...runtime.unreadable]
     .filter(item => item.id !== "platform" && item.enabled && (item.state === "failed" || runtime.faults.has(item.id) && !kernel.modules.get(item.id)?.ready))
-    .map(item => ({ key: `module:${item.id}`, title: translator(item.id)(item.name), text: item.problem ?? runtime.faults.get(item.id) ?? t("This module couldn't start."),
+    .map(item => ({ key: `module:${item.id}`, title: "", diagnostic: item.problem ?? runtime.faults.get(item.id), text: t("{Module} can't start", { Module: translator(item.id)(item.name) }),
       error: true, action: { label: t("Retry"), run: () => runtime.retry(item.id) } }));
   const platformFaults: Attention[] = [...runtime.faults.entries()]
     .filter(([owner]) => !names.has(owner))
-    .map(([owner, text]) => ({ key: `fault:${owner}`, title: "TALYX", text, error: true }));
+    .map(([owner, text]) => ({ key: `fault:${owner}`, title: "", text: t("That didn't go through"), diagnostic: text, error: true }));
   const reported: Attention[] = kernel.contributions<PlatformTypes["point:status_item"]>("platform.status_item").flatMap(item => {
     const key = `${item.moduleId}.${item.id}`;
     const value = kernel.statusValues.get(key);
     if (!value || value.visible === false || (value.level !== "warn" && value.level !== "error")) return [];
     const { title, action } = item.descriptor;
     // A status item's tooltip starts with what its action does ("Retry cleanup", "Data sources").
-    return [{ key, title: translator(item.moduleId)(title), text: value.text || t("Needs attention"), error: value.level === "error",
+    return [{ key, title: translator(item.moduleId)(title), text: value.text || t("Needs attention"), diagnostic: value.tooltip?.split("\n").slice(1).join("\n"), error: value.level === "error",
       action: action ? { run: () => kernel.call("platform", action, {}), label: value.tooltip?.split("\n")[0] || t("Retry") } : undefined }];
   });
   return [...broken, ...platformFaults, ...reported];
@@ -81,10 +81,12 @@ type NavGroup = { key: string; label: string | null; items: NavItem[] };
 function AttentionGroup({ items }: { items: Attention[] }) {
   const [pending, setPending] = useState<string | null>(null);
   const [failed, setFailed] = useState<{ key: string; message: string } | null>(null);
+  const [expanded, setExpanded] = useState(false);
   if (!items.length) return null;
+  const ordered = [...items].sort((a,b) => Number(b.error) - Number(a.error));
   return <TxSettingsGroup title={t("Needs attention")} className="talyx-settings-attention" aria-label={t("Needs attention")}>
-    {items.map(item => <TxRow key={item.key} tone={item.error ? "failed" : "default"} title={item.title}
-      detail={failed?.key === item.key ? <span role="alert">{failed.message}</span> : item.text}>
+    {(expanded ? ordered : ordered.slice(0, 1)).map((item, i) => <TxRow key={item.key} tone={item.error ? "failed" : "default"}
+      title={<span title={failed?.key === item.key ? failed.message : item.diagnostic ?? item.title}>{item.text}</span>}>
       {item.action && <TxButton size="sm" disabled={pending !== null} aria-busy={pending === item.key || undefined}
         onClick={async () => {
           setPending(item.key); setFailed(null);
@@ -92,6 +94,8 @@ function AttentionGroup({ items }: { items: Attention[] }) {
           catch (reason) { setFailed({ key: item.key, message: reason instanceof Error ? reason.message : String(reason) }); }
           finally { setPending(null); }
         }}>{item.action.label}</TxButton>}
+      {i === 0 && items.length > 1 && <TxButton variant="quiet" size="sm" aria-expanded={expanded}
+        onClick={() => setExpanded(value => !value)}>+{items.length - 1}</TxButton>}
     </TxRow>)}
   </TxSettingsGroup>;
 }
@@ -99,8 +103,21 @@ function AttentionGroup({ items }: { items: Attention[] }) {
 /** General: what needs attention, then the platform's declared settings (up color, sign-in startup,
     keep-awake), in the global layer or one workspace's. */
 function GeneralSection({ attention, workspaceId }: { attention: Attention[]; workspaceId: string }) {
+  const [pacProblem, setPacProblem] = useState(false);
+  useEffect(() => {
+    if (workspaceId !== "global") return;
+    let live = true;
+    const read = () => void platformRuntime().platform["network.pac_problem"]({}).then(problem => {
+      if (live) setPacProblem(problem);
+    });
+    read();
+    window.addEventListener("focus", read);
+    return () => { live = false; window.removeEventListener("focus", read); };
+  }, [workspaceId]);
+  const items = pacProblem ? [{key: "pac", title: "",
+    text: t("TALYX can't use this proxy script. Use a system proxy or TUN instead."), error: true}, ...attention] : attention;
   return <TxSettingsPage>
-    {workspaceId === "global" && <AttentionGroup items={attention} />}
+    {workspaceId === "global" && <AttentionGroup items={items} />}
     <DeclaredSettings moduleId="platform" workspaceId={workspaceId} />
     {workspaceId === "global" && <VersionGroup />}
   </TxSettingsPage>;

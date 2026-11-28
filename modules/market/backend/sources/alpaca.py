@@ -67,7 +67,7 @@ class AlpacaSource(MeteredSource):
                       start: int, end: int,
                       archive: tuple[str, int] | None = None) -> History:
         if kind != "bars" or timeframe not in _TIMEFRAME:
-            raise MarketError("unsupported", f"Alpaca has no {kind} {timeframe or ''}".strip(), source_id=self.id)
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
         first = int(calendars.local_midnight("XNYS", np.asarray([np.datetime64(FIRST, "D")]))[0])
         stop = min(end, now_ns() - DELAY)
         begin = max(start, first)

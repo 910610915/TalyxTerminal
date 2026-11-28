@@ -4,7 +4,7 @@ import { t } from "../i18n";
 import { useState } from "react";
 import { TxButton, TxPopover, TxSwitch, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import { ARRANGEMENTS, type Arrangement } from "../chart/layouts";
-import { closeChart, createChart, reportChartError, message, setLayout, store, useStore, type SyncOptions } from "../store";
+import { closeChart, createChart, chartAction, setLayout, store, useStore, type SyncOptions } from "../store";
 import { ChartGlyph } from "../chart/icons";
 
 const SYNC: [keyof SyncOptions, string][] = [["symbol", t("Symbol")], ["interval", t("Interval")], ["crosshair", t("Crosshair")], ["time", t("Time")], ["dateRange", t("Date range")]];
@@ -36,7 +36,7 @@ export function LayoutMenu({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
         <span className="chart-layouts-count">{count}</span>
         {ARRANGEMENTS.filter(item => item.count === count).map(item => <TxTooltip key={item.id} label={count === 1 ? t("1 chart") : t("{count} charts", { count })}>
           <TxButton variant="tool" size="sm" aria-label={t("Layout {id}", { id: item.id })} aria-pressed={item.id === layout.arrangement}
-            onClick={() => { setOpen(false); arrange(ctx, panelId, item).catch(error => reportChartError(layout.active, message(error))); }}><Picture item={item} /></TxButton>
+            onClick={() => { setOpen(false); void chartAction(layout.active, () => arrange(ctx, panelId, item)); }}><Picture item={item} /></TxButton>
         </TxTooltip>)}
       </div>)}
       {layout.charts.length > 1 && <div className="chart-layouts-sync">

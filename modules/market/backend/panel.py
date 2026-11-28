@@ -22,6 +22,33 @@ from .store import SeriesKey, Spans
 
 LIBRARY_COLUMNS = ("instrumentId", "symbol", "venue", "kind", "timeframe", "priceBasis", "rows", "first", "last", "gaps", "bytes",
                    "source", "status", "name", "delistedAt", "importId", "former")
+LIBRARY_PAGE = 2_000  # series a page: about 0.9 MB of rows, within the bridge's 2 MB frame
+DENSITY_BINS = 120
+
+
+def dataset_of(row: dict) -> str:
+    """The dataset a library row belongs to: one market or venue × stored kind × period, or one import."""
+    if row["kind"].startswith("import:"):
+        return row["kind"]
+    return f"{row['venue']}|{row['kind']}|{row['timeframe'] or ''}"
+
+
+def _day(text: str) -> str:
+    return text[:10]
+
+
+def _today() -> str:
+    return iso_of_ns(now_ns())[:10]
+
+
+def density(spans: list[tuple[str, str]], axis: tuple) -> list[float]:
+    """The share of ``spans`` (first and last day) holding each of ``DENSITY_BINS`` slices of ``axis``, at its middle."""
+    start, end = (value.astype("datetime64[ms]").astype(np.int64) for value in axis)
+    firsts = np.sort(np.asarray([np.datetime64(first, "D") for first, _last in spans]).astype("datetime64[ms]").astype(np.int64))
+    lasts = np.sort(np.asarray([np.datetime64(last, "D") for _first, last in spans]).astype("datetime64[ms]").astype(np.int64))
+    middles = start + (end - start) / DENSITY_BINS * (np.arange(DENSITY_BINS) + .5)
+    holding = np.searchsorted(firsts, middles, side="right") - np.searchsorted(lasts, middles, side="left")
+    return [round(float(share), 3) for share in holding / len(spans)]
 
 
 class Panel:
@@ -38,35 +65,90 @@ class Panel:
     # ── library ─────────────────────────────────────────────────────────────
 
     async def _library(self, value: dict, _ctx) -> dict:
-        query = {key: value[key] for key in ("market", "venue", "kind", "query", "status") if value.get(key)}
         # Thousands of rows each read their identity record and codes: off the event loop (the panel asks every
         # 2 s while a fetch runs, and on the loop that stalled live charts by up to half a second).
-        return await in_worker(self.library_view, query)
+        if value.get("dataset") or value.get("query"):
+            return await in_worker(self.library_rows, value.get("dataset"), value.get("query") or "",
+                                   int(value.get("offset") or 0))
+        return await in_worker(self.library_view)
 
-    def library_view(self, query: dict) -> dict:
-        """Every stored series as one row of LIBRARY_COLUMNS: what the list shows and filters on, nothing more.
-
-        The answer goes over the bridge (2 MB a frame) every 2 s while a fetch runs; rows carrying whole identity
-        records made 1,800 series 2.4 MB. Records and series ids for fetch and export come from ``selections``.
-        """
-        series = library.series_rows(self.market, query)
-        identity = self.market.identity
-        rows = []
+    def library_view(self) -> dict:
+        """One row a dataset (``dataset_of``): what All data shows, the counts its drill-down and the Sources page
+        read, and how many of its instruments have rows across the overview's time axis (``DENSITY_BINS`` slices
+        from 1 January of the earliest year to today). A dataset's series come from ``library_rows``: the answer
+        goes over the bridge (2 MB a frame) every 10 s while a fetch runs, and all series at once reached that
+        frame at about ten thousand."""
+        series = library.series_rows(self.market, {})
+        groups: dict[str, list[dict]] = {}
         for row in series:
+            groups.setdefault(dataset_of(row), []).append(row)
+        days = {id(row): (_day(row["first"]), _day(row["last"])) for row in series}
+        start = np.datetime64(f"{min((first for first, _last in days.values()), default=_today())[:4]}-01-01")
+        axis = (start, np.datetime64(_today()))
+        datasets = []
+        for dataset_id, rows in groups.items():
+            first, last = min(rows, key=lambda r: r["_first"]), max(rows, key=lambda r: r["_last"])
+            statuses, held = {}, {}
+            for row in rows:
+                statuses[row["status"]] = statuses.get(row["status"], 0) + 1
+                if row["source"]:
+                    count, size = held.get(row["source"], (0, 0))
+                    held[row["source"]] = (count + 1, size + row["bytes"])
+            datasets.append({
+                "id": dataset_id, "dataset": first["venue"], "kind": first["kind"], "timeframe": first["timeframe"],
+                "importId": first["kind"][len("import:"):] if first["kind"].startswith("import:") else None,
+                "instruments": len(rows), "rows": sum(row["rows"] for row in rows),
+                "bytes": sum(row["bytes"] for row in rows), "fillableGaps": sum(row["gaps"] for row in rows),
+                "first": first["first"], "last": last["last"],
+                "sources": list(dict.fromkeys(row["source"] for row in rows if row["source"])),
+                "statuses": statuses, "held": [[source, count, size] for source, (count, size) in held.items()],
+                "density": density([days[id(row)] for row in rows], axis)})
+        imports = [self.market.write_data.imports.read(i) for i in self.market.write_data.imports.ids()]
+        return {"datasets": datasets, "imports": [i for i in imports if i], "now": str(now_ns())}
+
+    def library_rows(self, dataset: str | None, query: str, offset: int) -> dict:
+        """One dataset's series (or, without one, those whose code, former code or name holds every word of
+        ``query``) as rows of LIBRARY_COLUMNS, ``LIBRARY_PAGE`` at a time from ``offset``; ``next`` is where the
+        next page starts. Records and series ids for fetch and export come from ``selections``."""
+        identity = self.market.identity
+        words = query.upper().split()
+        rows = []
+        for row in library.series_rows(self.market, {}):
+            if dataset and dataset_of(row) != dataset:
+                continue
             record = row["_record"]
             former = [item for item in identity.codes(row["instrumentId"]) if item["code"] != row["symbol"]] \
                 if record.get("identityVersion") == 2 else []
+            text = " ".join([row["symbol"], record.get("name") or "", *(item["code"] for item in former)]).upper()
+            if not all(word in text for word in words):
+                continue
             values = {**row, "name": record.get("name"), "delistedAt": record.get("delistedAt"),
                       "importId": row["kind"][len("import:"):] if row["kind"].startswith("import:") else None,
                       "former": [{"code": item["code"], "until": item.get("until")} for item in former] or None}
             rows.append([values[name] for name in LIBRARY_COLUMNS])
-        datasets = library.dataset_rows(series)
-        for item in datasets:
-            item.pop("_first", None)
-            item.pop("_last", None)
-        imports = [self.market.write_data.imports.read(i) for i in self.market.write_data.imports.ids()]
-        return {"series": {"columns": list(LIBRARY_COLUMNS), "rows": rows}, "datasets": datasets,
-                "imports": [i for i in imports if i], "now": str(now_ns())}
+        page = rows[offset:offset + LIBRARY_PAGE]
+        return {"series": {"columns": list(LIBRARY_COLUMNS), "rows": page},
+                "next": offset + LIBRARY_PAGE if offset + LIBRARY_PAGE < len(rows) else None}
+
+    async def _updates(self, value: dict, _ctx) -> dict:
+        """What Update fetches for whole datasets (all of them when none is named): per stored kind, the
+        instruments and the start, the latest first day among them, so the fetch brings each series up to now
+        without reaching back before where any of them starts."""
+        def build():
+            wanted = set(value.get("datasets") or [])
+            groups: dict[tuple, dict] = {}
+            for row in library.series_rows(self.market, {}):
+                if row["kind"].startswith("import:") or (wanted and dataset_of(row) not in wanted):
+                    continue
+                group = groups.setdefault((row["kind"], row["timeframe"]), {"ids": [], "start": row["first"]})
+                group["ids"].append(row["instrumentId"])
+                group["start"] = max(group["start"], row["first"])
+            # fetch takes at most 10,000 symbols a call
+            return [{"symbols": ids[at:at + 10_000],
+                     "data": [{"kind": "bars", "timeframe": timeframe or "1d"} if kind == "ohlcv" else {"kind": kind}],
+                     "start": group["start"][:10]} for (kind, timeframe), group in groups.items()
+                    for ids in [list(dict.fromkeys(group["ids"]))] for at in range(0, len(ids), 10_000)]
+        return {"requests": await in_worker(build)}
 
     async def _selections(self, value: dict, _ctx) -> dict:
         """The instrument records and series ids of library rows the user chose, as fetch and export take them."""
@@ -95,10 +177,18 @@ class Panel:
             raise MarketError("not_found", t("Nothing stored for this series"))
         calendar = record.get("calendarId", "24_7")
         first, last = pointer["first"], pointer["last"]
-        gaps = [{"from": time_text(calendar, key.timeframe, int(start)), "to": time_text(calendar, key.timeframe,
-                                                                                       int(end) - 1),
-                 "fillable": True} for start, end in Spans.missing(pointer["spans"], int(first), int(last) + 1)] \
-            if first is not None else []
+        gaps = []
+        if first is not None:
+            end = int(last) + 1
+            waiting = pointer.get("unavailable", [])
+            held = pointer["spans"] + [[a, b, "waiting"] for a, b, _, _ in waiting]
+            spans = [(a, b, "missing") for a, b in Spans.missing(sorted(held), int(first), end)]
+            spans += [(a, b, "none") for a, b, state in pointer["spans"] if state == "none"]
+            spans += [(a, b, "waiting") for a, b, _, _ in waiting]
+            gaps = [{"from": time_text(calendar, key.timeframe, max(int(first), a)),
+                     "to": time_text(calendar, key.timeframe, min(end, b) - 1),
+                     "fillable": reason == "missing", "reason": reason}
+                    for a, b, reason in sorted(spans) if b > int(first) and a < end]
         rows = []
         if key.capability == "ohlcv":
             model = MarketInstrument.from_wire(record)

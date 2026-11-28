@@ -1,13 +1,12 @@
 """WebSocket dial, connection and message limits, separate from REST weight."""
 import asyncio
-from contextlib import asynccontextmanager
 
 from . import rest_queue
 from .rest_profiles import profiles
 
 
-def _profiles(api, url, proxy, connection=None):
-    return profiles().websocket(api, url, proxy, connection)
+def _profiles(api, url, connection=None):
+    return profiles().websocket(api, url, connection)
 
 
 async def _admit(items):
@@ -21,22 +20,12 @@ async def _admit(items):
         rest_queue.PRIORITY.reset(token)
 
 
-@asynccontextmanager
-async def socket_budget(api, url, proxy=None):
-    tickets = await _admit(_profiles(api, url, proxy))
-    try:
-        yield
-    finally:
-        for ticket in tickets:
-            rest_queue.owner().finished(ticket)
-
-
-async def message_budget(api, url, proxy, connection):
-    for ticket in await _admit(_profiles(api, url, proxy, connection)):
+async def message_budget(api, url, connection):
+    for ticket in await _admit(await asyncio.to_thread(_profiles, api, url, connection)):
         rest_queue.owner().finished(ticket)
 
 
-def guard_client(client, api, proxy):
+def guard_client(client, api):
     """Keep the client's own WebSocket lifecycle and throttler, adding the shared dial limit."""
     connect, close, send = client.connect, client.close, client.send
     pending, tickets = None, []
@@ -47,7 +36,7 @@ def guard_client(client, api, proxy):
         tickets.clear()
 
     async def connect_once(session, delay):
-        tickets.extend(await _admit(_profiles(api, client.url, proxy)))
+        tickets.extend(await _admit(await asyncio.to_thread(_profiles, api, client.url)))
         try:
             return await connect(session, delay)
         except (asyncio.CancelledError, OSError, profiles().network):
@@ -70,7 +59,7 @@ def guard_client(client, api, proxy):
             release()
 
     async def guarded_send(message):
-        await message_budget(api, client.url, proxy, id(client))
+        await message_budget(api, client.url, id(client))
         return await send(message)
 
     client.connect, client.close, client.send = guarded_connect, guarded_close, guarded_send

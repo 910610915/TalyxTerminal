@@ -131,6 +131,8 @@ export const chartStyles = `
 .chart-style-row { display: flex; align-items: center; gap: var(--tx-space-2); flex-wrap: wrap; }
 .chart-levels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--tx-space-1) var(--tx-space-3); }
 .chart-condition { display: flex; flex-direction: column; gap: var(--tx-space-1); }
+.chart-alert-recovering { animation: chart-alert-delay 3s step-end; }
+@keyframes chart-alert-delay { from { visibility: hidden; } to { visibility: visible; } }
 .chart-alert-error { flex: 1 1 auto; color: var(--tx-state-fix); font-size: var(--tx-size-sm); }
 .chart-muted { color: var(--tx-text-3); font-size: var(--tx-size-sm); }
 
@@ -160,11 +162,8 @@ export const chartStyles = `
 .chart-legend-values[data-direction="up"] { color: var(--tx-up); }
 .chart-legend-values[data-direction="down"] { color: var(--tx-down); }
 .chart-legend-key { margin-right: 2px; color: var(--tx-text-3); }
-.chart-state-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--tx-state-ok-mark); }
-.chart-state-dot[data-state="delayed"], .chart-state-dot[data-state="recovering"] { background: var(--tx-state-watch); }
-.chart-state-dot[data-state="market_closed"], .chart-state-dot[data-state="history_only"] { background: var(--tx-state-off-mark); }
-.chart-state-dot[data-state="failed"] { background: var(--tx-state-fix-mark); }
 .chart-data-state { color: var(--tx-text-3); }
+.chart-data-stale { color: var(--tx-state-fix); font-size: var(--tx-size-sm); }
 .chart-data-state[data-state="failed"] { color: var(--tx-state-fix); }
 /* A row with hover actions takes the pointer over its whole width, gaps included: otherwise the pointer leaves the row
    between the name and the actions that appear after it, and they go before it gets there (a row without values). */

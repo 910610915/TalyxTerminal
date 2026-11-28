@@ -39,8 +39,9 @@ def test_venues_declare_only_the_periods_they_give_on_the_utc_grid(tmp_path):
 
 def test_bars_off_the_utc_grid_are_refused():
     four_hours = [[(ns_of_date("2026-11-10") + 2 * HOUR) // 10**6, 1, 2, 0.5, 1.5, 10]]
-    with pytest.raises(MarketError, match="not cut on the UTC grid"):
+    with pytest.raises(MarketError, match="Deribit sent data TALYX can't read") as raised:
         _ohlcv_columns(four_hours, 4 * HOUR, "deribit", "4h")
+    assert raised.value.details["reason"] == "4h bars are not cut on the UTC grid"
     on_grid = [[(ns_of_date("2026-11-10") + 4 * HOUR) // 10**6, 1, 2, 0.5, 1.5, 10]]
     assert bars.length(_ohlcv_columns(on_grid, 4 * HOUR, "okx", "4h")) == 1
 

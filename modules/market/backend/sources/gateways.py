@@ -31,8 +31,8 @@ LOCAL_OFF = {"reason": "local_program_off"}
 
 
 def local_off(source_id: str, program: str, exc: BaseException) -> MarketError:
-    return MarketError("source_unavailable", t("{program} is not running on this computer ({exc})", program=program, exc=exc),
-                       source_id=source_id, details=LOCAL_OFF)
+    return MarketError("source_unavailable", t("{Program} isn't running. It reconnects once you open it.", Program=program),
+                       source_id=source_id, details={**LOCAL_OFF, "program": program, "diagnostic": str(exc)})
 
 
 def _stamp(value) -> int:
@@ -106,7 +106,7 @@ class IbSource(Source):
                       start: int, end: int,
                       archive: tuple[str, int] | None = None) -> History:
         if kind != "bars" or timeframe not in _IB_BAR:
-            raise MarketError("unsupported", f"IB has no {kind} {timeframe or ''}".strip(), source_id=self.id)
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
         from ib_async import Stock
         ib = await self._connected()
         code = target.code_at()
@@ -166,17 +166,14 @@ class FutuSource(Source):
 
     def context(self):
         """A quote context on OpenD (futu-api); the tests hand in the documented answers here."""
-        try:
-            from futu import OpenQuoteContext
-        except ImportError as exc:
-            raise local_off(self.id, "Futu OpenD (futu-api is not installed)", exc) from exc
+        from futu import OpenQuoteContext
         return OpenQuoteContext(host="127.0.0.1", port=int(self.settings.get("port") or 11111))
 
     async def history(self, source_id: str, target, kind: str, timeframe: str | None, price_basis: str,
                       start: int, end: int,
                       archive: tuple[str, int] | None = None) -> History:
         if kind != "bars" or timeframe not in _FUTU_K:
-            raise MarketError("unsupported", f"Futu has no {kind} {timeframe or ''}".strip(), source_id=self.id)
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
         calendar = target.instrument["calendarId"]
         code = futu_code(target.market, target.code_at())
         first = str(calendars.trading_day(calendar, np.asarray([start], dtype=np.int64))[0])
@@ -188,7 +185,7 @@ class FutuSource(Source):
             except MarketError:
                 raise
             except Exception as exc:  # noqa: BLE001 - OpenD refusing the connection
-                raise local_off(self.id, "Futu OpenD", exc) from exc
+                raise local_off(self.id, t("Futu OpenD"), exc) from exc
             try:
                 frames, key = [], None
                 while True:

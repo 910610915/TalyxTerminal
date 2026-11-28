@@ -183,7 +183,6 @@ class CryptoSource(Source):
         if client is None:
             client = network.ccxt_client(venue, environment=environment)
             self._clients[key] = client
-        network.ccxt_configure(client)
         return client
 
     async def markets(self, venue: str, environment: str = "production") -> dict:
@@ -198,15 +197,19 @@ class CryptoSource(Source):
         return client.markets
 
     async def _load(self, venue: str, client, environment: str) -> None:
-        if venue != "binance" or environment != "production":
-            await self._call(venue, client.load_markets)
-            return
-        official = {name: client.urls["api"][name] for name in network.BINANCE_FUTURES_CATALOG}
-        client.urls["api"].update(network.BINANCE_FUTURES_CATALOG)
-        try:
-            await self._call(venue, client.load_markets)
-        finally:
-            client.urls["api"].update(official)
+        """The venue's market list, fetched and parsed by a synchronous client in a worker thread, then handed to
+        ``client`` as it is (CCXT's ``set_markets_from_exchange``): parsing it on the event loop stalled every chart
+        and quote 0.4-0.75 s on Binance."""
+        def load():
+            loader = network.ccxt_client(venue, environment=environment, sync=True)
+            if venue == "binance" and environment == "production":
+                loader.urls["api"].update(network.BINANCE_FUTURES_CATALOG)
+            loader.load_markets()
+            return loader
+
+        async def in_thread():
+            return await asyncio.to_thread(load)
+        client.set_markets_from_exchange(await self._call(venue, in_thread))
 
     async def catalog(self, source_id: str, scope: dict, environment: str, cursor: str | None
                       ) -> tuple[list[dict], str | None]:
@@ -260,7 +263,7 @@ class CryptoSource(Source):
         if kind == "open_interest" and source_id in OPEN_INTEREST_HISTORY:
             return await self._open_interest(source_id, target, start, end)
         if kind != "bars":
-            raise MarketError("unsupported", t("{source_id} history has no {kind}", source_id=source_id, kind=kind), source_id=source_id)
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=network.source_name(source_id), kind=t(kind.replace("_", " "))), source_id=source_id)
         _api_basis(source_id, price_basis)
         client = self.client(source_id, target.environment)
         markets = await self.markets(source_id, target.environment)
@@ -371,26 +374,25 @@ class CryptoSource(Source):
             if status in (403, 451) and not (venue == "bybit" and "10006" in str(exc)):
                 raise network.status_error(venue, status, "") from exc
             retry_at = getattr(exc, "retry_at", None)
-            raise MarketError("rate_limited", t("{venue} is rate limiting requests", venue=venue), source_id=venue, status=429,
+            raise MarketError("rate_limited", t("Rate limited"), source_id=venue, status=429,
                               retry_at=int(retry_at * 1e9) if retry_at else now_ns() + 30 * 10**9) from exc
         except ccxt.AuthenticationError as exc:
-            raise MarketError("unauthorized", t("{venue} rejected the key", venue=venue), source_id=venue) from exc
+            raise MarketError("unauthorized", t("{Source} rejected the key", Source=VENUES[venue]["name"]), source_id=venue) from exc
         except ccxt.PermissionDenied as exc:
-            raise MarketError("forbidden", t("{venue} refused the request", venue=venue), source_id=venue, status=_status(exc)) from exc
+            if _status(exc) in network.REFUSED:
+                raise network.status_error(venue, _status(exc), "") from exc
+            raise MarketError("forbidden", t("Refused"), source_id=venue, status=_status(exc)) from exc
         except ccxt.BadSymbol as exc:
-            raise MarketError("not_found", t("{venue} has no such symbol", venue=venue), source_id=venue) from exc
+            raise MarketError("not_found", t("{Source} has no data for this symbol", Source=VENUES[venue]["name"]), source_id=venue) from exc
         except (ccxt.NetworkError, ccxt.ExchangeNotAvailable) as exc:
             status = _status(exc)
-            if status in network.REFUSED:
+            if status is not None:
                 raise network.status_error(venue, status, "") from exc
-            if status is not None and 400 <= status < 500:
-                raise MarketError("source_unavailable", t("{venue} answered HTTP {status}", venue=venue, status=status), source_id=venue, status=status) from exc
-            url = (client_url := getattr(exc, "url", None)) or f"https://{venue}.invalid/"
-            raise await self.egress.transport_failure(venue, client_url or url, exc) from exc
+            url = getattr(exc, "url", None) or f"https://{venue}.invalid/"
+            raise await self.egress.transport_failure(venue, url, exc) from exc
         except ccxt.BaseError as exc:
             status = _status(exc)
-            raise MarketError("source_unavailable", (t("{venue} failed the request (HTTP {status})", venue=venue, status=status)
-                    if status else t("{venue} failed the request", venue=venue)), source_id=venue,
+            raise MarketError("source_unavailable", t("{Source} sent data TALYX can't read", Source=VENUES[venue]["name"]), source_id=venue,
                               status=status) from exc
 
     # ── live ────────────────────────────────────────────────────────────────
@@ -421,7 +423,7 @@ class CryptoSource(Source):
         markets = await self.markets(source_id, target.environment)
         symbol = target.instrument["symbol"]
         if symbol not in markets:
-            raise MarketError("not_found", t("{source_id} has no {symbol}", source_id=source_id, symbol=symbol), source_id=source_id)
+            raise MarketError("not_found", t("{Source} has no data for this symbol", Source=VENUES[source_id]["name"]), source_id=source_id)
         client = self.pro_client(source_id, target.environment)
         try:
             async for event in crypto_live.ccxt_observations(client, symbol, kind, depth):
@@ -454,7 +456,7 @@ class CryptoSource(Source):
                            ) -> tuple[dict, dict, int]:
         """Gate's options contracts (quotes, mark, open interest) and tickers (IV, greeks) for an underlying."""
         if source_id != "gate":
-            raise MarketError("unsupported", t("{source_id} has no option chain in Market", source_id=source_id), source_id=source_id)
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=VENUES[source_id]["name"], kind=t("option chain")), source_id=source_id)
         client = self.client(source_id, environment)
         await self.markets(source_id, environment)
         query = {"underlying": f"{underlying}_USDT"}
@@ -476,10 +478,10 @@ class CryptoSource(Source):
         symbol = target.instrument["symbol"]
         market = markets.get(symbol)
         if market is None:
-            raise MarketError("not_found", t("{source_id} has no {symbol}", source_id=source_id, symbol=symbol), source_id=source_id)
+            raise MarketError("not_found", t("{Source} has no data for this symbol", Source=VENUES[source_id]["name"]), source_id=source_id)
         native = market["id"]
         if kind not in ("bars", "quotes"):
-            raise MarketError("unsupported", t("{source_id} live {kind} is not available", source_id=source_id, kind=kind), source_id=source_id)
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=VENUES[source_id]["name"], kind=t(kind.replace("_", " "))), source_id=source_id)
         if kind == "bars":
             _api_basis(source_id, price_basis)
         if source_id == "okx" and target.environment == "production":
@@ -502,7 +504,9 @@ class CryptoSource(Source):
                 yield event
             return
         client = self.pro_client(source_id, target.environment)
-        if kind == "bars":
+        if kind == "bars" and source_id == "coinbase" and timeframe == "1m":
+            iterator = crypto_live.coinbase_minutes(client, symbol)
+        elif kind == "bars":
             params = {"price": price_basis} if price_basis != "last" else {}
             iterator = crypto_live.ccxt_bars(client, symbol, timeframe, params)
         else:
@@ -521,7 +525,10 @@ class CryptoSource(Source):
         if client is None:
             client = network.ccxt_client(venue, environment=environment, pro=True)
             self._pro[key] = client
-        network.ccxt_configure(client)
+            # The REST client's market list (loaded off the event loop): the live one would load and parse it again.
+            rest = self._clients.get(key)
+            if rest is not None and rest.markets:
+                client.set_markets_from_exchange(rest)
         return client
 
     async def _mapped(self, venue: str, exc: BaseException) -> MarketError:
@@ -531,7 +538,8 @@ class CryptoSource(Source):
             await self._call(venue, fail)
         except MarketError as mapped:
             return mapped
-        return MarketError("source_unavailable", f"{venue}: {exc}"[:500], source_id=venue)
+        return MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.", Source=VENUES[venue]["name"]),
+                           source_id=venue, details={"reason": str(exc)})
 
     # ── trading terms ───────────────────────────────────────────────────────
 
@@ -593,7 +601,7 @@ class CryptoSource(Source):
             symbol = target.instrument["symbol"]
             if symbol not in markets:
                 out[target.instrument["instrumentId"]] = {"problem": MarketError(
-                    "not_found", t("{source_id} has no {symbol}", source_id=source_id, symbol=symbol), source_id=source_id).problem()}
+                    "not_found", t("{Source} has no data for this symbol", Source=VENUES[source_id]["name"]), source_id=source_id).problem()}
             else:
                 symbols[symbol] = target.instrument["instrumentId"]
         if not symbols:
@@ -621,7 +629,7 @@ class CryptoSource(Source):
                 continue
             ticker = tickers.get(symbol)
             out[instrument_id] = {"quote": crypto_live.quote_of_ticker(ticker)} if ticker else {
-                "problem": MarketError("no_data", t("{source_id} gave no ticker for {symbol}", source_id=source_id, symbol=symbol),
+                "problem": MarketError("no_data", t("{Source} has no data for this symbol", Source=VENUES[source_id]["name"]),
                                        source_id=source_id).problem()}
         return out
 
@@ -651,8 +659,8 @@ def _api_basis(source_id: str, price_basis: str) -> None:
     """Venue APIs give last, mark and index bars; premium index bars are only in Binance's files."""
     if price_basis not in ("last", "mark", "index"):
         raise MarketError("unsupported", (t("{source_id} publishes no {price_basis} bars through its API (premium index bars come only from Binance's files)",
-                    source_id=source_id, price_basis=price_basis)
-                if price_basis == 'premium' else t("{source_id} publishes no {price_basis} bars through its API", source_id=source_id, price_basis=price_basis)),
+                    source_id=VENUES[source_id]["name"], price_basis=price_basis)
+                if price_basis == 'premium' else t("{source_id} publishes no {price_basis} bars through its API", source_id=VENUES[source_id]["name"], price_basis=price_basis)),
                           source_id=source_id)
 
 
@@ -667,7 +675,8 @@ def _ohlcv_columns(raw: list, step: int, venue: str, timeframe: str) -> bars.Col
     times = array[:, 0].astype(np.int64) * MS
     grid = min(step, DAY_NS)
     if DAY_NS % grid == 0 and np.any(times % grid):
-        raise MarketError("source_unavailable", t("{venue} {timeframe} bars are not cut on the UTC grid", venue=venue, timeframe=timeframe), source_id=venue)
+        raise MarketError("source_unavailable", t("{Source} sent data TALYX can't read", Source=VENUES[venue]["name"]), source_id=venue,
+                          details={"reason": f"{timeframe} bars are not cut on the UTC grid"})
     columns = {"time": times, "close_time": times + step, "open": array[:, 1], "high": array[:, 2],
                "low": array[:, 3], "close": array[:, 4], "volume": array[:, 5]}
     return bars.sort_unique(columns)

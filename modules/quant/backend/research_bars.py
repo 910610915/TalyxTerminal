@@ -51,7 +51,7 @@ class ResearchBars:
         """The folder of these bars frozen: the one frozen before for the same request while Market has every series at the revision frozen (one
         batch of revision reads; the same rule as a factor's data), otherwise frozen again. The same quarter of the S&P 500 asked twice went
         through Market and arranged its 483 names each time."""
-        key = digest({"data": data})[:24]
+        key = digest({"data": data, "format": 2})[:24]  # format 2: the index's members are checked for reuse too (freezes before it are made again)
         folder = self.root / "frozen" / key
         async with self.locks.setdefault(key, asyncio.Lock()):
             info_path = folder / "info.json"

@@ -399,7 +399,7 @@ export function AllocationPage({ctx, api, detail, onDetail, state, update, title
           <div className="fx-main qx-wmain">
             {selected === null && !trial.trial && !trial.busy && !trial.error ? firstLines === null ? <div className="fx-pad"><TxSkeleton width="40%" /></div> : <FirstRun lines={firstLines} /> : <>
               {strip}
-              <Work lead={selected?.sweep && <SweepGrid runs={list} selected={selected.id} onSelect={id => update({runId: id})} onUse={id => void useVersion(id).catch(fail)} />} run={selected ? run ?? selected : null} metrics={work?.metrics ?? selected?.metrics ?? undefined} checks={work?.checks} runs={list} compared={compared} review={review} period={periodSection} notes={runView?.old && runView.run.id === selected?.id ? [runView.old] : []}
+              <Work onRetry={id => void api.retryRun(id).then(() => loadRuns(), fail)} lead={selected?.sweep && <SweepGrid runs={list} selected={selected.id} onSelect={id => update({runId: id})} onUse={id => void useVersion(id).catch(fail)} />} run={selected ? run ?? selected : null} metrics={work?.metrics ?? selected?.metrics ?? undefined} checks={work?.checks} runs={list} compared={compared} review={review} period={periodSection} notes={runView?.old && runView.run.id === selected?.id ? [runView.old] : []}
                 held={selected?.runKind === "heldout" && work?.holdout ? <HeldView run={selected} work={work} base={list.find(item => item.id === selected.of) ?? null} baseWork={baseView?.id === selected.of ? baseView.work : null} onGo={goTo} /> : undefined}
                 onRow={id => update({runId: id})} onStar={item => void aapi.annotate(item.id, {starred: !item.starred}).then(() => loadRuns(), fail)} onGo={goTo} write={write} /></>}
           </div></>}

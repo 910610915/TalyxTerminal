@@ -528,3 +528,46 @@ def test_a_refreshed_classification_keeps_what_was_known_before():
     history = classification_history([("10", {**row, "knownAt": "10"}), ("20", {**row, "knownAt": "20"}), ("30", None),
                                       ("40", {**row, "code": "C16", "name": "Tobacco", "knownAt": "40"})])
     assert [(item["code"], item["from"], item["until"]) for item in history] == [("C15", "10", "30"), ("C16", "40", None)]
+
+
+def test_baostock_eof_leaves_the_read_loop_and_reconnects(monkeypatch):
+    from types import SimpleNamespace
+
+    import baostock
+    from baostock.common import context
+    from baostock.util import socketutil
+
+    from modules.market.backend.sources.baostock import BaostockClient
+
+    reads, logins = [], []
+
+    class Peer:
+        def sendall(self, _message):
+            pass
+
+        def send(self, _message):
+            pass
+
+        def recv(self, _size):
+            reads.append(None)
+            assert len(reads) == 1, "read again after EOF"
+            return b""
+
+    def login():
+        logins.append(None)
+        return SimpleNamespace(error_code="0")
+
+    def query():
+        if len(logins) == 1:
+            socketutil.send_msg("query")
+        return SimpleNamespace(error_code="0", fields=["code"], next=lambda: False)
+
+    monkeypatch.setattr(context, "default_socket", Peer(), raising=False)
+    monkeypatch.setattr(baostock, "login", login)
+    monkeypatch.setattr(baostock, "query_stock_basic", query)
+    client = BaostockClient()
+    try:
+        assert client._run("query_stock_basic", ()) == (["code"], [])
+        assert len(logins) == 2 and len(reads) == 1
+    finally:
+        client.close()

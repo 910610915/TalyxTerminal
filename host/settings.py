@@ -80,7 +80,7 @@ class Settings:
             try:
                 validator(orjson.dumps({**spec["schema"], "$defs": definitions})).validate(value)
             except ValidationError as exc:
-                raise ContractError("invalid_input", f"{key}: {exc.message}") from exc
+                raise ContractError("invalid_input", exc.message, {"key": key}) from exc
         if workspace_id == GLOBAL:
             self.values["global"].setdefault(module, {}).update(values)
         else:

@@ -15,6 +15,13 @@ const GB = 1024 ** 3;
 /** The tiers of "at a time" this machine's memory budget holds, each with what it would use: only these are offered. */
 const STEP: Record<string, string> = {check: t("Checking"), data: t("Preparing the data"), compute: t("Starting")};
 
+/** How far the data of a check has come (" · 120 of 585 · waiting for Yahoo"), after "Preparing the data". */
+export function dataCount(progress: {stage?: string; done?: number; total?: number; waitingFor?: string | null}): string {
+  const done = progress.done ?? 0, total = progress.total ?? 0;
+  if (progress.stage === "facts") return progress.waitingFor ? t(" · facts {done} of {total} · waiting for {waitingFor}", { done, total, waitingFor: progress.waitingFor }) : t(" · facts {done} of {total}", { done, total });
+  return progress.waitingFor ? t(" · {done} of {total} · waiting for {waitingFor}", { done, total, waitingFor: progress.waitingFor }) : t(" · {done} of {total}", { done, total });
+}
+
 export function tiers(running: Running, perRun: number): {count: number; label: string}[] {
   const each = Math.max(perRun, 0.25 * GB), room = running.budget * GB;
   const fit = Math.max(1, Math.min(running.cpus, Math.floor(room / each)));
@@ -63,7 +70,7 @@ export function Experiments({list, runs, selectedId, compareId, ticked, filter, 
     const extra = Object.fromEntries(varied.map(key => [`v:${key}`, run.values && key in run.values ? <b className="mx-num">{String(run.values[key])}</b> : ""]));
     if (run.status !== "completed") {
       // Before its first window a run says the step it is on ("Window … of 27" while it checked or read its data).
-      const text = run.status === "running" && (run.state === "preparing" || !run.progress?.window) ? <><span className="tx-spin" /> {run.resumedAfterClose ? t("Resumed after Quant closed · ") : ""}{STEP[run.stage] ?? t("Starting")}{run.stage === "data" && run.progress?.total ? (run.progress.stage === "facts" ? (run.progress.waitingFor ? t(" · facts {done} of {total} · waiting for {waitingFor}", { done: run.progress.done ?? 0, total: run.progress.total, waitingFor: run.progress.waitingFor }) : t(" · facts {done} of {total}", { done: run.progress.done ?? 0, total: run.progress.total })) : (run.progress.waitingFor ? t(" · {done} of {total} · waiting for {waitingFor}", { done: run.progress.done ?? 0, total: run.progress.total, waitingFor: run.progress.waitingFor }) : t(" · {done} of {total}", { done: run.progress.done ?? 0, total: run.progress.total }))) : ""}</>
+      const text = run.status === "running" && (run.state === "preparing" || !run.progress?.window) ? <><span className="tx-spin" /> {run.resumedAfterClose ? t("Resumed after Quant closed · ") : ""}{STEP[run.stage] ?? t("Starting")}{run.stage === "data" && run.progress?.total ? dataCount(run.progress) : ""}</>
         : run.status === "running" ? <><span className="tx-spin" /> {run.resumedAfterClose && t("Resumed after Quant closed · ")}
           {run.windowsTotal ? t("Window {window} of {total}", { window: run.progress?.window ?? "", total: run.windowsTotal }) : t("Window {window}", { window: run.progress?.window ?? "" })}
           {run.progress?.epochs ? t(" · epoch {epoch}/{total}", { epoch: run.progress.epoch ?? 0, total: run.progress.epochs }) : ""}

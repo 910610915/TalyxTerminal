@@ -395,6 +395,19 @@ class Alerts:
         self.publish(workspace, {"type": "alert", "value": alert})
         return alert
 
+    def retry_saves(self, workspace: str) -> None:
+        """Chart's health item's Retry: write the workspace's alerts as Chart holds them again (a failed write left them
+        only in memory), and watch the active ones a failed save left unwatched."""
+        self.load(workspace)
+        alerts = [alert for owner, alert in self.records.values() if owner == workspace]
+        with self.store.transaction():
+            self.store.write("DELETE FROM objects WHERE 0", ())  # goes through even with no alerts: clears the item
+            for alert in alerts:
+                self.store.put_object("alert", {"id": alert["id"], "value": alert}, workspace)
+        for alert in alerts:
+            self.publish(workspace, {"type": "alert", "value": alert})
+            self.follow(workspace, alert)
+
     def checked_revision(self, workspace: str, alert_id: str, revision: int) -> dict:
         alert = self.get(workspace, alert_id)
         if revision != alert["revision"]:
@@ -667,7 +680,7 @@ class Alerts:
         if failed is not None:
             self.stop(alert_id)
             problem = failed["problem"] or {}
-            self.pause(workspace, alert_id, "source_failed", problem.get("message") or "The market data source failed")
+            self.pause(workspace, alert_id, "source_failed", problem.get("message") or t("That didn't go through"))
             return
         recovering = next((status for status in statuses if status["state"] == "recovering"), None)
         source = None if recovering is None else {

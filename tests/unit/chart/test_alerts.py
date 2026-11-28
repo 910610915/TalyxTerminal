@@ -2,6 +2,7 @@
 fire, a replace rebuilds silently, frequencies, a fired bar stays fired across restarts,
 watchlist alerts per member, indicator conditions, Market's failed state pauses."""
 import asyncio
+import sqlite3
 
 import pytest
 from talyx_sdk import ContractError
@@ -541,3 +542,22 @@ def test_an_alert_keeps_the_indicator_code_it_was_made_with_and_says_it_is_outda
         await settle(lambda: app.alerts.notifier.sent)
         await app.close()
     asyncio.run(main())
+
+
+def test_retry_writes_an_alert_a_failed_save_left_in_memory_and_watches_it(tmp_path):
+    async def scenario():
+        app = make(tmp_path, FakeMarket())
+        app.workspace_opened("w1")
+        app.store.db.execute("CREATE TRIGGER full BEFORE INSERT ON objects WHEN NEW.kind = 'alert' "
+                             "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        with pytest.raises(sqlite3.Error):
+            await app.create_alert("w1", series_alert(BTC))
+        assert app.health()["alertStore"]["state"] == "failing" and app.store.objects("alert", "w1") == []
+        app.store.db.execute("DROP TRIGGER full")
+        app.alerts.retry_saves("w1")
+        assert app.health()["alertStore"]["state"] == "ok"
+        [alert] = app.alerts.all("w1")
+        assert [record["value"] for record in app.store.objects("alert", "w1")] == [alert]
+        await settle(lambda: alert["id"] in app.alerts.running)
+        await app.close()
+    asyncio.run(scenario())

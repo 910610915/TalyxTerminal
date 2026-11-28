@@ -298,7 +298,7 @@ class FixedTools(AgentMiddleware):
         except Exception as error:
             # A tool's own failure goes back to the model to take another way; the turn goes on.
             log.exception("Tool %s failed", call["name"])
-            return self.failed(call, {"code": "tool_failed", "message": f"{type(error).__name__}: {error}"})
+            return self.failed(call, {"code": "tool_failed", "message": t("This step failed"), "details": {"reason": str(error)}})
         finally:
             TOOL_CALL.reset(token)
 

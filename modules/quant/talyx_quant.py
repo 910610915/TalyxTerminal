@@ -1299,6 +1299,50 @@ def feature(function=None, *, ready="close"):
     return mark(function) if function is not None else mark
 
 
+class _StepOrders:
+    """A strategy's order factory that puts each limit and trigger price on the price step the venue takes (`Strategy.on_step`): code and
+    presets work out prices from bars (`make_price` only rounds to the decimal places), and a price off the step is refused by the venue.
+    Everything else is Nautilus' factory as it is."""
+
+    def __init__(self, strategy, native):
+        self._strategy, self._native = strategy, native
+
+    def __getattr__(self, name):
+        return getattr(self._native, name)
+
+    def _put(self, instrument_id, side, price, kind):
+        from nautilus_trader.model import OrderSide
+        return self._strategy.on_step(instrument_id, price, side == OrderSide.BUY, kind)
+
+    def limit(self, instrument_id, order_side, quantity, price, *args, **kwargs):
+        return self._native.limit(instrument_id, order_side, quantity, self._put(instrument_id, order_side, price, "limit"), *args, **kwargs)
+
+    def stop_market(self, instrument_id, order_side, quantity, trigger_price, *args, **kwargs):
+        return self._native.stop_market(instrument_id, order_side, quantity, self._put(instrument_id, order_side, trigger_price, "stop"), *args, **kwargs)
+
+    def stop_limit(self, instrument_id, order_side, quantity, price, trigger_price, *args, **kwargs):
+        return self._native.stop_limit(instrument_id, order_side, quantity, self._put(instrument_id, order_side, price, "limit"),
+                                       self._put(instrument_id, order_side, trigger_price, "stop"), *args, **kwargs)
+
+    def market_if_touched(self, instrument_id, order_side, quantity, trigger_price, *args, **kwargs):
+        return self._native.market_if_touched(instrument_id, order_side, quantity, self._put(instrument_id, order_side, trigger_price, "touch"), *args, **kwargs)
+
+    def limit_if_touched(self, instrument_id, order_side, quantity, price, trigger_price, *args, **kwargs):
+        return self._native.limit_if_touched(instrument_id, order_side, quantity, self._put(instrument_id, order_side, price, "limit"),
+                                             self._put(instrument_id, order_side, trigger_price, "touch"), *args, **kwargs)
+
+    def bracket(self, instrument_id, order_side, quantity, *args, **kwargs):
+        """The entry on the entry's side; the take-profit and the stop-loss on the other side."""
+        from nautilus_trader.model import OrderSide, OrderType
+        exit_side = OrderSide.SELL if order_side == OrderSide.BUY else OrderSide.BUY
+        entry = str(kwargs.get("entry_order_type", OrderType.MARKET)).rsplit(".", 1)[-1]
+        for key, side, kind in (("entry_price", order_side, "limit"), ("entry_trigger_price", order_side, "touch" if entry.endswith("IF_TOUCHED") else "stop"),
+                                ("tp_price", exit_side, "limit"), ("tp_trigger_price", exit_side, "touch"), ("sl_trigger_price", exit_side, "stop")):
+            if kwargs.get(key) is not None:
+                kwargs[key] = self._put(instrument_id, side, kwargs[key], kind)
+        return self._native.bracket(instrument_id, order_side, quantity, *args, **kwargs)
+
+
 def __getattr__(name):
     if name != "Strategy":
         raise AttributeError(name)
@@ -1331,6 +1375,7 @@ def __getattr__(name):
             self._liquidation_seen = None  # what the liquidation stops were last set from
             self._perpetual_ids = (None, [])
             self._crowded = False  # a venue holds more than one instrument
+            self._price_steps = None  # the run's price steps (`strategy_costs.PriceSteps`), bound when it runs
 
         def subscribe_bars(self, bar_type, *args, **kwargs):
             """Nautilus' own subscription, noting a bar type built from smaller bars so the run can say which periods it built."""
@@ -1354,6 +1399,30 @@ def __getattr__(name):
             if self.warming_up():
                 return None
             return super().submit_order(order, *args, **kwargs)
+
+        @property
+        def order_factory(self):
+            """Nautilus' order factory, with every limit and trigger price put on the price step the venue takes then (`on_step`)."""
+            return _StepOrders(self, super().order_factory)
+
+        def modify_order(self, client_order_id, quantity=None, price=None, trigger_price=None, *args, **kwargs):
+            """Nautilus' own, with the new limit and trigger prices put on the price step the venue takes then (`on_step`)."""
+            from nautilus_trader.model import OrderSide
+            order = self.cache.order(client_order_id)
+            buy, kind = order.side == OrderSide.BUY, str(order.order_type).rsplit(".", 1)[-1]
+            return super().modify_order(client_order_id, quantity, self.on_step(order.instrument_id, price, buy, "limit"),
+                                        self.on_step(order.instrument_id, trigger_price, buy, "touch" if kind.endswith("IF_TOUCHED") else "stop"),
+                                        *args, **kwargs)
+
+        def on_step(self, instrument_id, price, buy, kind):
+            """`price` (a number or Price; None stays None) on the price step the venue takes for this instrument now: a stock's session tick in
+            the run's adjusted prices, any other instrument's own increment. `kind` is "limit", "stop" or "touch" (a take-profit's trigger);
+            rounded the way `strategy_costs.order_rounding` explains, so the order acts exactly as the unrounded price would on the exchange."""
+            if price is None:
+                return None
+            from native.strategy_costs import on_step, order_rounding
+            instrument = self.cache.instrument(instrument_id)
+            return on_step(instrument, price, self._price_steps.at(instrument, self.clock.timestamp_ns()), order_rounding(buy, kind))
 
         @property
         def instrument_id(self):
@@ -1668,7 +1737,7 @@ def __getattr__(name):
                         self.cancel_order(order.client_order_id)
                     continue
                 held = self.position_size(instrument_id)
-                target, quantity = instrument.make_price(price), instrument.make_qty(abs(held))
+                target, quantity = self.on_step(instrument_id, price, held < 0, "stop"), instrument.make_qty(abs(held))
                 if mine:
                     current = mine[0]
                     if abs(float(current.trigger_price) - float(target)) < float(instrument.price_increment) / 2 and float(current.quantity) == float(quantity):

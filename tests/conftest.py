@@ -81,11 +81,14 @@ def _offline_market(network):
     def offline_client(exchange_id, **options):
         value = real["ccxt_client"](exchange_id, **options)
 
-        async def fetch(url, *_args, **_kwargs):
+        def refuse(url):
             import ccxt
             raise ccxt.NetworkError(f"The network is off in tests ({url})")
 
-        value.fetch = fetch
+        async def fetch(url, *_args, **_kwargs):
+            refuse(url)
+
+        value.fetch = (lambda url, *_args, **_kwargs: refuse(url)) if options.get("sync") else fetch
         return value
 
     network.Egress.request = offline_request

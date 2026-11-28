@@ -124,8 +124,10 @@ async def read_data(input: m.ReadDataInput, call: Call) -> Answer:
     """Bars and indicator values, as columns: of a chart (chartId: its series and every indicator on it, the values
     it shows), or of a symbol and timeframe with indicators computed without a chart (indicators: [{name,
     params}], names from read_indicator). Rows are closed bars, oldest first, the latest `limit` (default 100, max
-    500) of the window Chart computes on (the latest 10,000 bars, the same window charts and alerts use); nextCursor
-    pages back through it. Columns: time (bar open, ISO-8601 UTC), open, high, low, close, volume, then
+    500) of the window Chart computes on (the latest 10,000 bars, the same window charts and alerts use, so the values
+    are the chart's; for a series Market has not stored yet, a read with indicators answers once Market has filled
+    that window, which can take a minute or more, and bars alone as soon as the asked rows are in); nextCursor pages
+    back through the whole window. Columns: time (bar open, ISO-8601 UTC), open, high, low, close, volume, then
     <indicatorId>.<output> (null where the indicator has no value); `columns` picks some. indicators[].outputs names
     each output column; an indicator that cannot compute says why in its error and the others still come. status is
     Market's state of the series (connecting, live, delayed, history_only, market_closed, recovering, failed);
@@ -334,4 +336,11 @@ async def restart_indicators(input: m.RestartIndicatorsInput, call: Call) -> m.R
     if app is None:
         raise ContractError("unavailable", t("Chart is starting"))
     app.engine.restart_pool()
+    return {}
+
+
+@module.action(effects=["write"], callers=["user"], examples=[{}])
+async def retry_alert_save(input: w.Empty, call: Call) -> w.Empty:
+    """Retry pending alert saves from the storage status item."""
+    app.alerts.retry_saves(actions.workspace_of(call))
     return {}

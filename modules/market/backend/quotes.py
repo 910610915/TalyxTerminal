@@ -82,10 +82,11 @@ class Feed:
                     async for event in entry.source.live(source_id, target, "quotes", None):
                         if event["type"] == "ticker":
                             attempt = 0
+                            market.registry.reached(source_id)
                             self.set(event["quote"], None)
                         elif event["type"] == "gap" and event.get("problem"):
                             self.problem = event["problem"]
-                    raise MarketError("source_unavailable", t("{source_id} ended the quote stream", source_id=source_id),
+                    raise MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.", Source=market.source_ref(source_id)["name"]),
                                       source_id=source_id)
                 result = await market.registry.call(source_id, "quotes", [target], "rolling_24h")
                 item = result.get(self.instrument["instrumentId"], {})
@@ -100,6 +101,7 @@ class Feed:
                 delay = BACKOFF[min(attempt, len(BACKOFF) - 1)]
                 if exc.retry_at:
                     delay = max(delay, (exc.retry_at - now_ns()) / 1e9)
+                market.registry.unreached(source_id, exc, now_ns() + int(delay * 1e9))
                 attempt += 1
                 await asyncio.sleep(delay)
 
@@ -138,6 +140,11 @@ class Quotes:
         if feed is None:
             feed = self.feeds[key] = Feed(self, key, instrument, environment)
         return feed
+
+    def retry_region_refusals(self) -> None:
+        for feed in self.feeds.values():
+            if feed.listeners and feed.problem and feed.problem.get("status") in (403, 451) and feed.task.done():
+                feed.task = asyncio.create_task(feed.run())
 
     def open(self, params: dict):
         return self._items(params)
@@ -246,7 +253,7 @@ class Quotes:
         entry = self.market.registry.entries.get(venue)
         chain = getattr(entry.source, "option_chain", None) if entry else None
         if chain is None:
-            raise MarketError("unsupported", t("{venue} has no option chain in Market", venue=venue))
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.market.source_ref(venue)["name"], kind=t("option chain")))
         if environment != "production":
             records = await self.market.instruments.environment_catalog(venue, environment)
         else:

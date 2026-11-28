@@ -3,7 +3,7 @@
 Every outbound connection Market makes starts here: aiohttp requests and
 WebSockets, ``requests`` sessions handed to libraries, CCXT clients and raw TCP
 (Baostock). Each connection reads the user's system proxy at connect time
-(``system_http_proxy_url``: the Windows switch decides, a stale ProxyServer with
+(``system_route(url)``: the Windows switch decides, a stale ProxyServer with
 ProxyEnable=0 is ignored); TUN mode needs nothing. Source failures are mapped to
 Market's codes here, so no library exception escapes as ``handler_error``.
 """
@@ -11,7 +11,6 @@ Market's codes here, so no library exception escapes as ``handler_error``.
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import json
 import socket
@@ -24,8 +23,9 @@ from urllib.parse import urlsplit
 
 import aiohttp
 import requests
+import socks
 from talyx_sdk.i18n import t
-from talyx_sdk.network import system_client_session, system_http_proxy_url
+from talyx_sdk.network import system_client_session, system_route
 
 from .common import NS, MarketError, now_ns
 
@@ -35,10 +35,6 @@ BROWSER_HEADERS = {
     "Accept": "*/*",
 }
 DEFAULT_TIMEOUT = 20.0
-
-
-def proxy() -> str | None:
-    return system_http_proxy_url()
 
 
 def retry_at_of(headers, default_seconds: float = 60.0) -> int:
@@ -54,24 +50,33 @@ def retry_at_of(headers, default_seconds: float = 60.0) -> int:
     return now_ns() + int(default_seconds * NS)
 
 
-# what a refusal means, in words; the request's address and the source's own response stay out of the message.
-REFUSED = {402: "it needs a paid plan", 403: "access denied", 451: "not available from this region"}
+# What a refusal means, in words; the request's address and the source's own response stay out of the message.
+REFUSED = (402, 403, 451)
+
+
+def source_name(source_id: str) -> str:
+    from .display import place_name
+    return {"yfinance": "Yahoo Finance", "coingecko": "CoinGecko", "ib": "IB Gateway", "futu": "OpenD",
+            "mt5": "MT5", "baostock": "Baostock", "alpaca": "Alpaca", "databento": "Databento",
+            "tushare": "Tushare Pro", "hkex": "HKEX", "sec": "SEC EDGAR", "sharadar": "Sharadar",
+            "nasdaqtrader": "Nasdaq Trader"}.get(source_id, place_name(source_id))
 
 
 def status_error(source_id: str, status: int, body: str, headers=None, url: str | None = None) -> MarketError:
-    if status == 429 or status == 418:
-        return MarketError("rate_limited", t("{source_id} is rate limiting requests (HTTP {status})", source_id=source_id, status=status), source_id=source_id,
-                           status=status, retry_at=retry_at_of(headers))
+    source = source_name(source_id)
+    if status in (418, 429):
+        return MarketError("rate_limited", t("Rate limited"), source_id=source_id, status=status, retry_at=retry_at_of(headers))
     if status == 401:
-        return MarketError("unauthorized", t("{source_id} rejected the key (HTTP 401)", source_id=source_id), source_id=source_id, status=status)
-    if status in REFUSED:
-        return MarketError("forbidden", t("{source_id} refused the request (HTTP {status}: {REFUSED})", source_id=source_id, status=status, REFUSED=REFUSED[status]),
-                           source_id=source_id, status=status)
-    if status == 404:
-        return MarketError("not_found", t("{source_id} has no such data (HTTP 404)", source_id=source_id), source_id=source_id,
-                           status=status)
-    return MarketError("source_unavailable", t("{source_id} answered HTTP {status}", source_id=source_id, status=status), source_id=source_id,
-                       status=status)
+        code, message = "unauthorized", t("{Source} rejected the key", Source=source)
+    elif status == 402:
+        code, message = "forbidden", t("{Source} needs a paid plan", Source=source)
+    elif status in (403, 451):
+        code, message = "forbidden", t("{Source} isn't available in your region. Change your proxy, then retry.", Source=source)
+    elif status == 404:
+        code, message = "not_found", t("{Source} has no data for this symbol", Source=source)
+    else:
+        code, message = "source_unavailable", t("Can't reach {Source}. Check your network or proxy.", Source=source)
+    return MarketError(code, message, source_id=source_id, status=status)
 
 
 def handshake_status(error) -> int | None:
@@ -128,7 +133,7 @@ class Egress:
     async def probe(self, url: str) -> bool:
         """Whether ``url`` answers at all (any HTTP status counts)."""
         try:
-            async with self.session().get(url, proxy=proxy(), timeout=aiohttp.ClientTimeout(total=4),
+            async with self.session().get(url, timeout=aiohttp.ClientTimeout(total=4),
                                           allow_redirects=False) as response:
                 await response.read()
                 return True
@@ -138,8 +143,8 @@ class Egress:
     async def transport_failure(self, source_id: str, url: str, exc: BaseException) -> MarketError:
         words = f"{type(exc).__name__}: {exc}".strip()[:280]
         if await self.reachability.network_up(self, url):
-            return MarketError("source_unavailable", t("Cannot reach {source_id}: {words}", source_id=source_id, words=words), source_id=source_id)
-        return MarketError("network_unreachable", t("The network is unreachable ({words})", words=words), source_id=source_id)
+            return MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.", Source=source_name(source_id)), source_id=source_id, details={"reason": words})
+        return MarketError("network_unreachable", t("No network"), source_id=source_id, details={"reason": words})
 
     async def request(self, source_id: str, url: str, *, method: str = "GET", params=None, headers=None,
                       data=None, json_body=None, timeout: float = DEFAULT_TIMEOUT, cookies=None,
@@ -148,7 +153,7 @@ class Egress:
         try:
             async with self.session().request(
                 method, url, params=params, headers={**BROWSER_HEADERS, **(headers or {})}, data=data,
-                json=json_body, cookies=cookies, proxy=proxy(), timeout=aiohttp.ClientTimeout(total=timeout),
+                json=json_body, cookies=cookies, timeout=aiohttp.ClientTimeout(total=timeout),
             ) as response:
                 body = await response.read()
                 status, response_headers = response.status, response.headers
@@ -164,7 +169,7 @@ class Egress:
         try:
             return json.loads(body)
         except ValueError as exc:
-            raise MarketError("source_unavailable", t("{source_id} returned malformed JSON: {body}", source_id=source_id, body=repr(body[:200])),
+            raise MarketError("source_unavailable", t("{Source} sent data TALYX can't read", Source=source_name(source_id)),
                               source_id=source_id) from exc
 
     async def bytes(self, source_id: str, url: str, **options) -> bytes:
@@ -173,7 +178,7 @@ class Egress:
     async def websocket(self, source_id: str, url: str, *, heartbeat: float | None = None,
                         headers=None) -> aiohttp.ClientWebSocketResponse:
         try:
-            return await self.session().ws_connect(url, proxy=proxy(), heartbeat=heartbeat,
+            return await self.session().ws_connect(url, heartbeat=heartbeat,
                                                    headers={**BROWSER_HEADERS, **(headers or {})},
                                                    timeout=aiohttp.ClientWSTimeout(ws_close=5),
                                                    max_msg_size=64 * 1024 * 1024)
@@ -183,28 +188,13 @@ class Egress:
             raise await self.transport_failure(source_id, url, exc) from exc
 
 
-def requests_session() -> requests.Session:
-    """A ``requests`` session for libraries that call requests themselves (AKShare)."""
-    session = requests.Session()
-    session.trust_env = False
-    current = proxy()
-    if current:
-        session.proxies = {"http": current, "https": current}
-    session.headers.update(BROWSER_HEADERS)
-    return session
+class _CcxtSession(requests.Session):
+    """Choose the synchronous REST route on send, including a redirect to a different host."""
 
-
-def requests_proxies() -> dict[str, str] | None:
-    current = proxy()
-    return {"http": current, "https": current} if current else None
-
-
-def ccxt_configure(client) -> None:
-    """Point a CCXT client at the current system proxy (REST and WebSocket)."""
-    current = proxy()
-    client.httpsProxy = current
-    client.wssProxy = current
-    client.aiohttp_trust_env = False
+    def send(self, request, **options):
+        route = system_route(request.url)
+        options["proxies"] = {"all": route.remote_dns_address} if route.proxy else {}
+        return super().send(request, **options)
 
 
 BINANCE_SPOT_DATA_API = "https://data-api.binance.vision/api/v3"
@@ -212,19 +202,33 @@ BINANCE_SPOT_DATA_API = "https://data-api.binance.vision/api/v3"
 BINANCE_FUTURES_CATALOG = {"fapiPublic": "https://www.binance.com/fapi/v1", "dapiPublic": "https://www.binance.com/dapi/v1"}
 
 
-def ccxt_client(exchange_id: str, *, environment: str = "production", pro: bool = False):
-    """A CCXT async (or CCXT Pro) client whose REST goes through the platform exchange queue."""
+def ccxt_client(exchange_id: str, *, environment: str = "production", pro: bool = False, sync: bool = False):
+    """A CCXT async (or CCXT Pro) client whose REST goes through the platform exchange queue. ``sync``: a synchronous
+    one, for work that runs in a worker thread (loading a venue's market list), through the same queue, fuse and
+    proxy (CCXT's synchronous client ignores the system's proxy variables, as ``aiohttp_trust_env`` does here)."""
+    import ccxt
     import ccxt.async_support
     import ccxt.pro
     from talyx_sdk import rest_fuse
 
-    module = ccxt.pro if pro else ccxt.async_support
-    client = rest_fuse.fused(getattr(module, exchange_id))({"timeout": 20000, "enableRateLimit": False})
+    module = ccxt if sync else ccxt.pro if pro else ccxt.async_support
+    exchange = getattr(module, exchange_id)
+    if pro and exchange_id in ("gate", "bitfinex", "mexc"):
+        from .sources.ccxt_live import PRO_EXCHANGES
+        exchange = PRO_EXCHANGES[exchange_id]
+    options = {"timeout": 20000, "enableRateLimit": False}
+    if sync:
+        session = _CcxtSession()
+        session.trust_env = False
+        options["session"] = session
+    client = rest_fuse.fused(exchange)(options)
     if exchange_id == "binance":
         # The spot market-data domains answer where api.binance.com and stream.binance.com are region-blocked.
         client.urls["api"]["public"] = BINANCE_SPOT_DATA_API
         if pro and isinstance(client.urls["api"].get("ws"), dict) and "spot" in client.urls["api"]["ws"]:
             client.urls["api"]["ws"]["spot"] = "wss://data-stream.binance.vision/ws"
+            original_is_spot = client.is_spot_url
+            client.is_spot_url = lambda ws: urlsplit(ws.url).hostname == "data-stream.binance.vision" or original_is_spot(ws)
     if exchange_id == "okx" and "ws" in client.urls["api"]:
         client.urls["api"]["ws"] = client.urls["api"]["ws"].replace(":8443/", "/")
     if environment != "production":
@@ -235,7 +239,13 @@ def ccxt_client(exchange_id: str, *, environment: str = "production", pro: bool 
         else:
             raise MarketError("unsupported", t("{exchange_id} has no {environment} market data", exchange_id=exchange_id, environment=environment), source_id=exchange_id)
         client.options["fetchCurrencies"] = False
-    ccxt_configure(client)
+    if not sync:
+        # Open before Market copies the REST market list: KuCoin needs a running loop even with markets loaded.
+        # CCXT owns and closes the routed session built with its TLS context.
+        client.own_session = False
+        client.open()
+        client.session = system_client_session(ssl=client.ssl_context)
+        client.own_session = True
     return client
 
 
@@ -245,16 +255,17 @@ def open_tcp(host: str, port: int, timeout: float = 15.0) -> socket.socket:
     Used for libraries speaking raw TCP (Baostock's port 10030): with an HTTP proxy
     the socket is an HTTP CONNECT tunnel; without one it is a direct connection.
     """
-    current = proxy()
+    authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    current = system_route(f"https://{authority}").proxy
     if current is None:
         return socket.create_connection((host, port), timeout=timeout)
     parts = urlsplit(current)
-    tunnel = socket.create_connection((parts.hostname, parts.port or 80), timeout=timeout)
+    if parts.scheme == "socks5":
+        return socks.create_connection((host, port), timeout, proxy_type=socks.SOCKS5,
+                                       proxy_addr=parts.hostname, proxy_port=parts.port, proxy_rdns=True)
+    tunnel = socket.create_connection((parts.hostname, parts.port or 80), timeout)
     try:
-        request = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
-        if parts.username:
-            token = base64.b64encode(f"{parts.username}:{parts.password or ''}".encode()).decode()
-            request += f"Proxy-Authorization: Basic {token}\r\n"
+        request = f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n"
         tunnel.sendall((request + "\r\n").encode())
         reply = b""
         while b"\r\n\r\n" not in reply:

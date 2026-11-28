@@ -17,7 +17,7 @@ from modules.agent.backend.search.web import MAX_BYTES, public_target
 from modules.agent.backend.usage import UsageLedger
 
 
-def test_public_targets_reject_private_mixed_dns_and_unverifiable_tun(monkeypatch):
+def test_public_targets_reject_private_and_mixed_dns_and_pass_a_tun_by_name(monkeypatch):
     async def scenario():
         for url in ("file:///C:/secret", "http://localhost/", "http://127.0.0.1/", "http://[::1]/", "https://example.com:8000/", "https://user:password@example.com/"):
             with pytest.raises(ContractError):
@@ -29,10 +29,14 @@ def test_public_targets_reject_private_mixed_dns_and_unverifiable_tun(monkeypatc
         monkeypatch.setattr(loop, "getaddrinfo", resolve)
         with pytest.raises(ContractError):
             await public_target("https://public.example/")
-        addresses[:] = ["198.18.1.7"]
-        with pytest.raises(ContractError) as tun:
+        addresses[:] = ["198.18.1.7"]  # a TUN's fake IP: asked by name, the TUN resolves it
+        assert await public_target("https://public.example/article") == ("https://public.example/article", "public.example", "public.example")
+        addresses[:] = ["198.18.1.7", "10.0.0.2"]
+        with pytest.raises(ContractError):
             await public_target("https://public.example/")
-        assert tun.value.code == "network_dns_unverifiable"
+        addresses[:] = ["198.18.1.7"]
+        with pytest.raises(ContractError):
+            await public_target("http://198.18.1.7/")
         addresses[:] = ["8.8.8.8"]
         pinned, hostname, host = await public_target("https://public.example/article")
         assert pinned == "https://8.8.8.8/article" and hostname == host == "public.example"
@@ -43,8 +47,8 @@ def test_page_body_extraction_limits_and_redirect_targets(tmp_path, monkeypatch)
     import talyx_sdk.network as network
 
     import modules.agent.backend.search.web as web
-    monkeypatch.setattr(web, "system_http_proxy_url", lambda: None)
-    monkeypatch.setattr(network, "system_http_proxy_url", lambda: None)
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
     text = "This article explains reproducible market research, data quality and the decisions behind reliable results. " * 30
     page = ("<html><head><title>Market research</title></head><body><article><h1>Market research</h1><p>" + text + "</p></article></body></html>").encode()
     class Handler(BaseHTTPRequestHandler):

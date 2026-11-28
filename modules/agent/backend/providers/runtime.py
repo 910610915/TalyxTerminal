@@ -22,7 +22,8 @@ from talyx_sdk.i18n import t
 from talyx_sdk.network import (
     NetworkRouteChanged,
     await_network_route,
-    system_http_proxy_url,
+    proxy_fingerprint,
+    system_route,
     system_route_epoch,
 )
 
@@ -47,14 +48,14 @@ def is_loopback(url):
 class RouteCallback(AsyncCallbackHandler):
     raise_error = True
 
-    def __init__(self, proxy, epoch, loopback=False):
-        self.proxy, self.epoch, self.loopback = proxy, epoch, loopback
+    def __init__(self, fingerprint, epoch, loopback=False):
+        self.fingerprint, self.epoch, self.loopback = fingerprint, epoch, loopback
 
     def check(self):
         # A model server on this computer is reached the same way whatever the system route is.
         if self.loopback:
             return
-        if system_http_proxy_url() != self.proxy or system_route_epoch() != self.epoch:
+        if proxy_fingerprint() != self.fingerprint or system_route_epoch() != self.epoch:
             raise NetworkRouteChanged("The model transport's route changed; start a new request")
 
     async def on_chat_model_start(self, serialized, messages, **kwargs):
@@ -73,10 +74,10 @@ class ModelLease:
         try:
             if self.route.loopback:
                 return await operation()
-            return await await_network_route(operation, self.route.proxy, route_epoch=self.route.epoch)
+            return await await_network_route(operation, self.route.fingerprint, route_epoch=self.route.epoch)
         except TRANSPORT_ERRORS as error:
             failure = provider_error(error)
-            raise ContractError(failure["code"], failure["message"], execution="unknown", effects="may_have_occurred") from None
+            raise ContractError(failure["code"], failure["message"], failure.get("details"), execution="unknown", effects="may_have_occurred") from None
 
     async def invoke(self, messages, *, tools=None, config=None, **kwargs):
         model = self.model.bind_tools(tools) if tools is not None else self.model
@@ -117,12 +118,12 @@ class ProviderRuntime:
         key = await self.get_secret(connection.secretRef) if connection.secretRef is not None else "local"
         if not key:
             raise ContractError("credential_missing", t("Configure the model connection's API key"))
-        proxy = system_http_proxy_url()
+        fingerprint = proxy_fingerprint()
         epoch = system_route_epoch()
         local = connection.kind == "local"
         # Explicit user-configured local servers are reached directly, without a remote proxy.
-        transport_proxy = None if local else proxy
-        route = RouteCallback(proxy, epoch, loopback=local and is_loopback(connection.baseUrl))
+        transport_proxy = None if local else (await asyncio.to_thread(system_route, connection.baseUrl)).proxy
+        route = RouteCallback(fingerprint, epoch, loopback=local and is_loopback(connection.baseUrl))
         price = Price(**resolved["price"]) if resolved["price"] is not None else None
         usage = UsageCallback(self.ledger, connection.id, model_id, price=price,
                               search_units=search_units, before_request=route.check,

@@ -238,6 +238,8 @@ class Problem(Model):
         "cancelled",
     ]
     message: Annotated[str, Field(max_length=300)]
+    program: str | None = None
+    sourceName: str | None = None
     sourceId: str | None
     status: int | None
     """
@@ -355,6 +357,7 @@ class SessionItem4(Model):
         "connecting", "live", "delayed", "history_only", "market_closed", "recovering", "failed"
     ]
     problem: Problem | None
+    delayMinutes: int | None = None
     since: Annotated[str, Field(pattern="^(0|[1-9][0-9]*)$")]
     """
     Unix epoch nanoseconds as a decimal string
@@ -791,7 +794,10 @@ class Source(Model):
         extra="forbid",
     )
     source: SourceRef
-    state: Literal["working", "not_configured", "rate_limited", "failing", "unsubscribed", "off"]
+    state: Literal["working", "untested", "not_configured", "rate_limited", "failing", "unsubscribed", "off"]
+    """
+    untested: on and set up, but no test and no request has reached it since Market started.
+    """
     problem: Problem | None
     keyConfigured: bool | None
     paid: bool

@@ -306,7 +306,7 @@ class Instruments:
                     break
         if not exact:
             self._directory_failed(venue)
-            raise MarketError("not_found", t("{venue} has no {symbol}", venue=venue, symbol=symbol))
+            raise MarketError("not_found", t("Symbol {symbol} not found", symbol=symbol))
         return {"instrument": exact[0], "matched": "contract"}
 
     async def _resolve_base(self, base: str, value: dict) -> dict:

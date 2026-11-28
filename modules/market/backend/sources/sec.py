@@ -59,7 +59,7 @@ class SecFilings(Source):
 
     async def research(self, source_id: str, target: Target, kind: str) -> list[dict]:
         if kind != "financials":
-            raise MarketError("unsupported", t("{source_id} gives financials only", source_id=source_id), source_id=source_id)
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=source_id)
         headers = self._agent(source_id)
         cik = await self._cik(source_id, target.code_at(), headers)
         if cik is None:

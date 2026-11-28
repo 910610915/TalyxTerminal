@@ -60,7 +60,7 @@ def fake_winreg(values: dict) -> types.ModuleType:
             pass
 
     def open_key(parent, path, *args):
-        if isinstance(parent, Key) or path.endswith("Connections"):
+        if path == "Connections" and "DefaultConnectionSettings" not in values:
             raise FileNotFoundError(path)
         return Key(path)
 
@@ -89,9 +89,27 @@ def test_a_switched_off_proxy_is_not_used(system_proxy):
     if not hasattr(__import__("urllib.request").request, "getproxies_registry"):
         pytest.skip("urllib reads the registry on Windows only")
     system_proxy({"ProxyEnable": 0, "ProxyServer": "127.0.0.1:7897"})
-    assert network.proxy() is None
+    assert network.system_route("https://quotes.test").proxy is None
     system_proxy({"ProxyEnable": 1, "ProxyServer": "127.0.0.1:7897"})
-    assert network.proxy() == "http://127.0.0.1:7897"
+    assert network.system_route("https://quotes.test").proxy == "http://127.0.0.1:7897"
+
+
+def test_pac_enabled_flag_keeps_the_script_url_and_disabled_flag_ignores_stale_values(system_proxy, monkeypatch):
+    from talyx_sdk import network as sdk_network
+
+    values = {"AutoConfigURL": "http://local/rules.pac", "ProxyEnable": 1, "ProxyServer": "stale:80",
+              "DefaultConnectionSettings": bytes(8) + (4 | 8).to_bytes(4, "little")}
+    calls = []
+    def resolve(script, origin, generation):
+        calls.append(script)
+        return sdk_network.ProxyRoute("http://chosen:80", pac=True) if script else None
+    system_proxy(values)
+    monkeypatch.setattr(sdk_network, "_pac_route", resolve)
+    assert network.system_route("wss://prices.test").proxy == "http://chosen:80"
+    assert calls == [None, "http://local/rules.pac"]
+    values["DefaultConnectionSettings"] = bytes(12)
+    assert network.system_route("wss://prices.test").proxy is None
+    assert len(calls) == 2
 
 
 class RecordingProxy:

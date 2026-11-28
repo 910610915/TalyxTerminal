@@ -2,7 +2,7 @@ import { indicatorLabel } from "../indicatorText";
 import { t } from "../i18n";
 /* TradingView's status line: symbol, timeframe and exchange with the market state, OHLC and the change under the pointer;
    one row per indicator (name, inputs, values) with show/hide, settings, source code and remove on hover. Data state only when not live. */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useFeedVersion } from "./feedVersion";
 import { TxButton, TxIconButton, TxMenu, type ModuleContext } from "@talyx/sdk";
 import { formatCompact, formatPrice, formatValue, shownFormat } from "../engine/precision";
@@ -12,13 +12,38 @@ import { PRICE_PANE, type CatalogEntry, type Comparison, type Indicator } from "
 import { comparisonColor } from "../engine/theme";
 import { timeframeLabel } from "./timeframes";
 
-const STATE_TEXT: Record<string, string> = { connecting: t("Connecting"), delayed: t("Delayed"), history_only: t("History only"), market_closed: t("Market closed"), recovering: t("Reconnecting"), failed: t("Disconnected") };
+function quietLabel(state: string | undefined, delayMinutes?: number | null) {
+  switch (state) {
+    case "connecting": return t("Connecting…");
+    case "recovering": return t("Reconnecting…");
+    case "history_only": return t("History only");
+    case "market_closed": return t("Closed");
+    case "delayed": return delayMinutes ? t("Delayed {n} min", { n: delayMinutes }) : "";
+    default: return "";
+  }
+}
 
 export function Legend({ ctx, panelId, chartId, onIndicatorSettings, tops }: { ctx: ModuleContext; panelId: string; chartId: string; onIndicatorSettings(id: string): void; tops: Map<string, number> }) {
   const entry = useStore(state => state.charts[chartId]);
   const catalog = useStore(state => state.catalog);
+  const [expanded, setExpanded] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const version = useFeedVersion(entry);
+  const status = entry?.status;
+  const quiet = quietLabel(status?.state, status?.delayMinutes);
+  const [shown, show] = useState("");
+  const [stalled, stall] = useState(false);
+  const connecting = status?.state === "connecting" || status?.state === "recovering";
+  useEffect(() => {
+    show("");
+    stall(false);
+    if (!quiet) return;
+    const age = Date.now() - status!.since;
+    const timers = [setTimeout(() => show(quiet), Math.max(0, 3000 - age))];
+    // Still not live after 30 s: most likely the network or proxy, which the user can act on.
+    if (connecting) timers.push(setTimeout(() => stall(true), Math.max(0, 30_000 - age)));
+    return () => timers.forEach(clearTimeout);
+  }, [quiet, status?.since]);
   if (!entry?.chart) return null;
   const { document } = entry.chart, feed = entry.feed, bars = feed.bars;
   const count = bars.time.length;
@@ -29,7 +54,17 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, tops }: { c
   const up = index >= 0 && bars.close[index] >= bars.open[index];
   const previous = index > 0 ? bars.close[index - 1] : null;
   const change = index >= 0 && previous !== null ? bars.close[index] - previous : null;
-  const status = entry.status;
+  const problem = status?.problem;
+  // A series that stopped always says why; a live one only for what the user can act on (a program to open, the network).
+  const sourceFailure = problem && (status?.state === "failed" || problem.program || problem.code === "network_unreachable") ? problem : null;
+  const unreachable = stalled && connecting ? t("Can't reach {Source}. Check your network or proxy.", { Source: document.instrument.venueName ?? document.instrument.venueId }) : "";
+  const issue = sourceFailure?.message || unreachable || (entry.error ? t("That didn't go through") : "");
+  const details = [...new Set([sourceFailure?.message, entry.error && t("That didn't go through"), shown === quiet && quiet].filter(Boolean))];
+  const more = details.length > 1 ? <TxButton variant="quiet" size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>+{details.length - 1}</TxButton> : null;
+  const lastUpdate = feed.lastReceivedAt;
+  const hover = status?.state === "recovering" && lastUpdate
+    ? t.c("last update", "{time}", { time: new Date(lastUpdate).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", hour12:false}) })
+    : undefined;
   const row = (indicator: Indicator) => <IndicatorRow key={indicator.id} ctx={ctx} panelId={panelId} chartId={chartId} entry={entry} indicator={indicator} index={index} precision={precision}
     arguments={shows.indicatorArguments} values={shows.indicatorValues}
     definition={catalog?.find(item => item.source === indicator.definition.source && item.id === indicator.definition.id)} onSettings={() => onIndicatorSettings(indicator.id)} />;
@@ -42,7 +77,8 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, tops }: { c
     <div className="chart-legend-row chart-legend-main chart-legend-fit">
       <span className="chart-legend-head">
         {shows.title && <span className="chart-legend-title">{(document.instrument.name ?? document.instrument.displaySymbol)} · {timeframeLabel(document.series.timeframe!)} · {(document.instrument.venueName ?? document.instrument.venueId)}</span>}
-        {status && status.state !== "connecting" && <span className="chart-state-dot" data-state={status.state} title={STATE_TEXT[status.state] ?? t("Live")} />}
+        {/* Not live while it looks live (connecting, delayed): orange; a closed market or history only: grey. */}
+        {!issue && shown && shown === quiet && <span className={status?.state === "market_closed" || status?.state === "history_only" ? "chart-muted" : "chart-data-stale"} title={hover}>{quiet}</span>}
       </span>
       {shows.ohlc && index >= 0 && <span className="chart-legend-values" data-direction={up ? "up" : "down"}>
         {([t("O"), t("H"), t("L"), t("C")] as const).map((key, at) => <span key={key}><span className="chart-legend-key">{key}</span>{formatPrice([bars.open, bars.high, bars.low, bars.close][at][index], precision)}</span>)}
@@ -50,13 +86,16 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, tops }: { c
       {shows.change && index >= 0 && change !== null && <span className="chart-legend-values" data-direction={up ? "up" : "down"}>{change >= 0 ? "+" : ""}{formatPrice(change, precision)} ({change >= 0 ? "+" : ""}{(change / previous! * 100).toFixed(2)}%)</span>}
       {shows.volume && index >= 0 && bars.volume[index] !== null && <span className="chart-legend-values"><span className="chart-legend-key">{t("Vol")}</span>{formatCompact(bars.volume[index]!)}</span>}
     </div>
-    {/* Connecting (before the first live) shows nothing unless an attempt failed. */}
-    {status && status.state !== "live" && (status.state !== "connecting" || status.problem) && <div className="chart-legend-row chart-data-state" data-state={status.state}>
-      <span>{STATE_TEXT[status.state]}{status.problem ? ` · ${status.problem.message}` : ""}</span>
-      {status.state === "failed" && <TxButton variant="quiet" size="sm" onClick={() => retryChart(ctx, chartId)}>{t("Retry")}</TxButton>}
+    {issue && <div className="chart-legend-row chart-data-state" data-state="failed" role="alert" title={[sourceFailure?.status && ("HTTP " + sourceFailure.status), entry.error].filter(Boolean).join("\n") || undefined}>
+      <span>{issue}</span>
+      {sourceFailure && (sourceFailure.code === "unauthorized" || sourceFailure.status === 402)
+        ? <TxButton variant="quiet" size="sm" onClick={() => ctx.platform.settings.open("market.sources")}>{t("Data sources")}</TxButton>
+        : !sourceFailure?.program && !["not_found", "unsupported", "network_unreachable"].includes(sourceFailure?.code ?? "") &&
+          <TxButton variant="quiet" size="sm" onClick={() => !sourceFailure && !unreachable && entry.retryOperation ? entry.retryOperation() : retryChart(ctx, chartId)}>{t("Retry")}</TxButton>}
+      {more}
     </div>}
+    {expanded && more && <div className="chart-data-state">{details.slice(1).map((text, i) => <div key={i}>{text}</div>)}</div>}
     {entry.atStart && feed.limitReached && <div className="chart-legend-row chart-data-state" title={t("Use a longer timeframe to see further back")}>{t("30,000 bar limit reached")}</div>}
-    {entry.error && <div className="chart-legend-row chart-data-state" data-state="failed" role="alert">{entry.error}</div>}
     {document.comparisons.map((comparison, at) => <ComparisonRow key={comparison.id} ctx={ctx} chartId={chartId} entry={entry} comparison={comparison} color={comparison.color ?? comparisonColor(at)} index={index} />)}
     {!collapsed && document.indicators.filter(indicator => indicator.paneId === PRICE_PANE).map(row)}
     {document.indicators.some(indicator => indicator.paneId === PRICE_PANE) && <TxIconButton size="sm" className="chart-legend-toggle" label={collapsed ? t("Show indicator legend") : t("Hide indicator legend")}

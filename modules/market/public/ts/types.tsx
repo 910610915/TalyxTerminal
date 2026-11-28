@@ -462,6 +462,8 @@ problem: Problem
 export interface Problem {
 code: ("not_found" | "no_data" | "unsupported" | "source_unavailable" | "network_unreachable" | "rate_limited" | "unauthorized" | "forbidden" | "fill_too_large" | "disk_full" | "cancelled")
 message: string
+program?: (string | null)
+sourceName?: (string | null)
 sourceId: (string | null)
 /**
  * Source HTTP status when there was one (e.g. 451).
@@ -1431,7 +1433,10 @@ nextCursor: (string | null)
 }
 export interface Source {
 source: SourceRef
-state: ("working" | "not_configured" | "rate_limited" | "failing" | "unsubscribed" | "off")
+/**
+ * untested: on and set up, but no test and no request has reached it since Market started.
+ */
+state: ("working" | "untested" | "not_configured" | "rate_limited" | "failing" | "unsubscribed" | "off")
 problem: (Problem | null)
 keyConfigured: (boolean | null)
 paid: boolean
@@ -1852,6 +1857,7 @@ export interface SessionItem4 {
 type: "status"
 state: ("connecting" | "live" | "delayed" | "history_only" | "market_closed" | "recovering" | "failed")
 problem: (Problem | null)
+delayMinutes?: (number | null)
 /**
  * Unix epoch nanoseconds as a decimal string
  */

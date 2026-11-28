@@ -54,6 +54,10 @@ class ChartClient:
         """Start Chart's indicator processes anew; the indicators on charts, alerts and screens start again (the health Returns the result."""
         return await self.ctx.call("chart.restart_indicators", input, workspace=workspace)
 
+    async def retry_alert_save(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Retry pending alert saves from the storage status item. Returns the result."""
+        return await self.ctx.call("chart.retry_alert_save", input, workspace=workspace)
+
     async def write_alert(self, input: dict, *, workspace: str | None = None) -> Any:
         """Create and manage alerts. They watch while the workspace is open, on realtime bars only. op=create {target, Returns the result."""
         return await self.ctx.call("chart.write_alert", input, workspace=workspace)

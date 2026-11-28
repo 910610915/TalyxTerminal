@@ -108,7 +108,8 @@
         "id": "alert_store",
         "descriptor": {
           "title": "Chart alerts",
-          "icon": "bell"
+          "icon": "bell",
+          "action": "chart.retry_alert_save"
         }
       }
     ]

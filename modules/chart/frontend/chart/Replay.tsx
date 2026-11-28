@@ -5,7 +5,7 @@ import { t } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { TxButton, TxIconButton, TxMenu, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import { post } from "../api";
-import { message, reportChartError, setUi, useStore } from "../store";
+import { chartAction, setUi, useStore } from "../store";
 import { ChartGlyph } from "./icons";
 import type { ChartBinding } from "./binding";
 
@@ -18,7 +18,7 @@ export function ReplayPicker({ ctx, panelId, chartId, binding }: { ctx: ModuleCo
     const at = binding()?.view?.timeAtX(offsetX) ?? null;
     if (at === null) return;
     setUi(panelId, { replayPick: null });
-    post(ctx, "/replay/start", { chartId, at }).catch(error => reportChartError(chartId, message(error)));
+    void chartAction(chartId, () => post(ctx, "/replay/start", { chartId, at }));
   };
   return <div className="chart-replay-pick" role="button" aria-label={t("Pick the bar replay starts from")} tabIndex={-1}
     onMouseMove={event => setX(event.nativeEvent.offsetX)} onMouseLeave={() => setX(null)} onClick={event => pick(event.nativeEvent.offsetX)}
@@ -31,8 +31,7 @@ export function ReplayBar({ ctx, panelId, chartId }: { ctx: ModuleContext; panel
   const replay = useStore(state => state.charts[chartId]?.replay);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
-  const fail = (error: unknown) => { setPlaying(false); reportChartError(chartId, message(error)); };
-  const step = (bars: number) => post(ctx, "/replay/step", { chartId, bars });
+  const step = (bars: number) => chartAction(chartId, () => post(ctx, "/replay/step", { chartId, bars }));
   // One step at a time: the next waits for the previous one's answer, so a slow step never piles up requests.
   const busy = useRef(false);
   useEffect(() => {
@@ -40,7 +39,7 @@ export function ReplayBar({ ctx, panelId, chartId }: { ctx: ModuleContext; panel
     const timer = setInterval(() => {
       if (busy.current) return;
       busy.current = true;
-      step(1).then(() => { busy.current = false; }, error => { busy.current = false; fail(error); });
+      step(1).then(ok => { busy.current = false; if (!ok) setPlaying(false); });
     }, 1000 / speed);
     return () => clearInterval(timer);
   // The step and fail helpers only close over the chart, which keys this bar.
@@ -52,11 +51,11 @@ export function ReplayBar({ ctx, panelId, chartId }: { ctx: ModuleContext; panel
     <TxTooltip label={t("Select bar")}><TxButton variant="tool" size="sm" aria-label={t("Select bar")} onClick={() => { setPlaying(false); setUi(panelId, { replayPick: chartId }); }}><ChartGlyph name="replay" /></TxButton></TxTooltip>
     <span className="chart-tb-divider" />
     <TxIconButton variant="tool" size="sm" icon={playing ? "pause" : "play"} label={playing ? t("Pause") : t("Play")} disabled={replay.end} onClick={() => setPlaying(value => !value)} />
-    <TxTooltip label={t("Forward")}><TxButton variant="tool" size="sm" aria-label={t("Forward")} disabled={replay.end || playing} onClick={() => void step(1).catch(fail)}><ChartGlyph name="step-forward" /></TxButton></TxTooltip>
+    <TxTooltip label={t("Forward")}><TxButton variant="tool" size="sm" aria-label={t("Forward")} disabled={replay.end || playing} onClick={() => void step(1)}><ChartGlyph name="step-forward" /></TxButton></TxTooltip>
     <TxMenu label={t("Replay speed")} items={SPEEDS.map(value => ({ id: String(value), label: value === 1 ? t("1 bar a second") : t("{value} bars a second", { value }), checked: value === speed, onSelect: () => setSpeed(value) }))}
       trigger={<TxButton variant="tool" size="sm" aria-label={t("Replay speed")}>{speed}×</TxButton>} />
     {replay.end && <span className="chart-muted">{t("No more bars")}</span>}
     <span className="chart-tb-divider" />
-    <TxButton variant="tool" size="sm" onClick={() => { setPlaying(false); post(ctx, "/replay/stop", { chartId }).catch(fail); }}><ChartGlyph name="return-live" />{t("Jump to real time")}</TxButton>
+    <TxButton variant="tool" size="sm" onClick={() => { setPlaying(false); void chartAction(chartId, () => post(ctx, "/replay/stop", { chartId })); }}><ChartGlyph name="return-live" />{t("Jump to real time")}</TxButton>
   </div>;
 }

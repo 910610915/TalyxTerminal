@@ -64,7 +64,7 @@ class Sp500History(Source):
 
     async def research(self, source_id: str, target: Target, kind: str) -> list[dict]:
         if kind != "members" or target.instrument["symbol"] != INDEX:
-            raise MarketError("unsupported", t("{source_id} gives S&P 500 ({INDEX}) members only", source_id=source_id, INDEX=INDEX), source_id=source_id)
+            raise MarketError("unsupported", t("{source_id} gives S&P 500 ({INDEX}) members only", source_id=self.descriptor["name"], INDEX=INDEX), source_id=source_id)
         text = (await self.egress.bytes(self.id, URL, timeout=60)).decode("utf-8", "replace")
         rows = []
         for item in csv.DictReader(io.StringIO(text)):
@@ -76,7 +76,7 @@ class Sp500History(Source):
             rows.append({"code": code, "from": str(begin), "until": str(ns_of_date(end)) if end else None,
                          "knownAt": str(begin)})
         if not rows:
-            raise MarketError("source_unavailable", t("{source_id} returned no members", source_id=source_id), source_id=source_id)
+            raise MarketError("source_unavailable", t("{Source} has no data for this symbol", Source=self.descriptor["name"]), source_id=source_id)
         localize_sp500_dates(rows)
         return rows
 

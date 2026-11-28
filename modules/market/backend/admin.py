@@ -123,9 +123,17 @@ class SourceAdmin:
             message = t(message)
             status = last["httpStatus"]
             if status in (403, 451):
-                code, message = "forbidden", t("Blocked from your region")
-            return "failing", {"code": code, "message": t("{message} (HTTP {status})", message=message, status=status) if status else message,
+                code, message = "forbidden", t("Blocked in your region. Change your proxy.")
+            if last["unreachable"] == "local_program_off":
+                message = t("{Program} isn't running. It reconnects once you open it.", Program=t("Futu OpenD") if source_id == "futu" else "IB Gateway")
+            return "failing", {"code": code, "message": message,
                                "sourceId": source_id, "status": status, "retryAt": None}
+        # A real request or live stream that did not get through, until one does (a test that gets through counts).
+        if entry.failed is not None:
+            return "failing", entry.failed
+        # Working only once it answered: a test that got through, or a real request or live stream since Market started.
+        if last.get("latencyMs") is None and entry.reached is None:
+            return "untested", None
         return "working", None
 
     def row(self, source_id: str) -> dict:
@@ -245,7 +253,7 @@ class SourceAdmin:
         for name, item in values.items():
             spec = declared.get(name)
             if spec is None:
-                raise MarketError("invalid_input", t("{source_id} has no setting {name}", source_id=source_id, name=name))
+                raise MarketError("invalid_input", t("{source_id} has no setting {name}", source_id=self.market.source_ref(source_id)["name"], name=name))
             if spec["secret"] and not allow_secrets:
                 raise MarketError("invalid_input", t("{name} is secret: enter it in the Market panel", name=name))
             kind = spec["type"]
@@ -253,7 +261,7 @@ class SourceAdmin:
                                      or (kind == "boolean" and not isinstance(item, bool))
                                      or (kind in ("string", "choice") and not isinstance(item, str))
                                      or (kind == "choice" and item not in spec.get("choices", []))):
-                raise MarketError("invalid_input", t("{source_id}.{name} must be a {kind}", source_id=source_id, name=name, kind=kind))
+                raise MarketError("invalid_input", t("{source_id}.{name} must be a {kind}", source_id=self.market.source_ref(source_id)["name"], name=name, kind=kind))
         result = await entry.source.configure(source_id, values)
         plain = {k: v for k, v in values.items() if not declared[k]["secret"]}
         if plain:
@@ -303,6 +311,7 @@ class SourceAdmin:
             else:
                 result["latencyMs"] = None
             return result
+        self.registry.reached(source_id)
         result["latencyMs"] = int((time.perf_counter() - started) * 1000)
         result["passed"] = 1
         return result

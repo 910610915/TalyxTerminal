@@ -33,14 +33,13 @@ const kindLabel = (instrument: Instrument) => instrument.identityVersion === 2 ?
 function CatalogFeedback({ states, onRetry }: { states: CatalogState[]; onRetry: () => void }) {
   const failed = states.filter(item => item.state === "failed"), loading = states.filter(item => item.state === "loading");
   const name = (item: CatalogState) => `${item.venueName} ${families[item.family] ?? item.family}`;
-  // A region block is answered the same way every time: say so in a few words, not the source's whole reply.
-  const why = (item: CatalogState) => item.problem?.code === "forbidden" && item.problem.status
-    ? t("blocked from your region, HTTP {status}", { status: item.problem.status }) : item.problem?.message ?? t("failed");
-  const failures = failed.slice(0, 3).map(item => `${name(item)} (${why(item)})`).join("; ");
+  const failures = [...new Set(failed.map(item => [403, 451].includes(item.problem?.status ?? 0)
+    ? t("{Source} isn't available in your region. Change your proxy, then retry.", {Source: item.venueName})
+    : item.problem?.message || t("Couldn't load")))];
   return <>
     {!!loading.length && <p role="status" className="tx-hint">{t("Still loading: {loading}", { loading: loading.map(name).join(", ") })}</p>}
     {!!failed.length && <div role="alert" className="market-search-source-error tx-hint">
-      <span>{failed.length > 3 ? t("Could not load {failures} and {count} more", { failures, count: failed.length - 3 }) : t("Could not load {failures}", { failures })}</span>
+      <span>{failures[0]} {failures.length > 1 && <span tabIndex={0} title={failures.join("\n")}>+{failures.length - 1}</span>}</span>
       <TxButton size="sm" variant="quiet" onClick={onRetry}>{t("Retry")}</TxButton>
     </div>}
   </>;

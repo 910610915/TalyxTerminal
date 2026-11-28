@@ -129,22 +129,6 @@ def ended(record):
     return out
 
 
-def signal_gaps(record):
-    """A library input whose values stop well before the run ends: the strategy kept its last picks from then on, which the numbers do not show.
-    Values arrive when they became known; ones a library version made later (it was not producing then, or caught up afterwards) arrive after this period."""
-    data = record.get("data") or {}
-    until = data.get("until")
-    out = []
-    for item in data.get("library") or []:
-        last = item.get("lastAvailableAt")
-        if until is None or last is None or until - last <= 7 * 86_400_000:
-            continue
-        day = datetime.fromtimestamp(last / 1000, tz=UTC)
-        out.append(f"{item['name']}{' v' + str(item['version']) if item.get('version') else ''} has values only up to {day:%b} {day.day}, {day.year} in this period; "
-                   "later ones became known after it ends, so from then on the strategy held its last picks")
-    return out
-
-
 def signal_coverage(record):
     """A library input that has values for fewer names a day than the run's data holds (a factor scored on part of an index): said with
     both numbers, since the names without a value that day have none of it to act on."""
@@ -339,7 +323,7 @@ class StrategyViews:
         own = record["runKind"] not in ("sweep", "walk") or shown is not record  # a walk-forward, or a sweep with nothing picked, has no report of its own
         if work is None and record["state"] == "completed" and own:
             notes.append(OLD.format(number=number))
-        gaps = left_out(record) + price_gaps(record) + ended(record) + list((record.get("data") or {}).get("dataNotes") or []) + signal_gaps(record) + signal_coverage(record) + funding_gaps(work)
+        gaps = left_out(record) + price_gaps(record) + ended(record) + list((record.get("data") or {}).get("dataNotes") or []) + signal_coverage(record) + funding_gaps(work)
         notes += gaps
         inputs = record.get("inputs")
         if inputs is None:
@@ -466,7 +450,8 @@ class StrategyViews:
         if record["state"] != "failed" or not error:
             return None
         context = record.get("failureContext") or {}
-        return {"file": error.get("file"), "line": context.get("line") or error.get("line"), "error": error.get("message"), "stage": error.get("stage"),
+        return {**({"internalDetails": error["details"]} if error["code"] == "internal_error" else {}),
+                "file": error.get("file"), "line": context.get("line") or error.get("line"), "error": error.get("message"), "stage": error.get("stage"),
                 "simulatedAt": context.get("simulatedAt"), "instrument": context.get("instrument"), "cause": context.get("traceback") or error.get("message"),
                 "tradesBefore": context.get("tradesBefore"), "equityBefore": context.get("equityBefore"), "locals": context.get("locals") or [],
                 "withoutPrice": context.get("withoutPrice"), "function": context.get("function"), "sourceLine": context.get("sourceLine"), "inEngine": bool(context.get("inEngine")), "partial": bool(work and work.get("partial"))}

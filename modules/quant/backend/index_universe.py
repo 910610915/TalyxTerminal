@@ -7,7 +7,7 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from .public_settings import milliseconds, timestamp
-from .research_inputs import instruments_by_id, read_pages, source_problem
+from .research_inputs import frozen_read, instruments_by_id, read_pages, source_problem
 
 MISSING_PRICE = 'The free source has no prices for this past member'
 MISSING_SERIES = {'not_found', 'no_data', 'unsupported', 'history_unavailable', 'market_identity_mismatch'}
@@ -110,15 +110,17 @@ async def freeze(ctx, selection, since, until, *, progress=None, timeframe="1d")
         problem = identity_failure['problem']
         raise ContractError(problem['code'], problem['message'], problem)
     # Individual price failures remain Market's missing members/prices; the Quant freeze records their exclusions.
-    found = await read_pages(ctx, {'data': 'members', 'index': {'symbol': selection['instrument']['instrumentId'], **({'at': selection['at']} if selection.get('at') else {})},
-        'start': timestamp(since), 'end': timestamp(until),
-        'asOf': timestamp(selection.get('asOf', until)), 'fill': 'none'})
+    request = {'data': 'members', 'index': {'symbol': selection['instrument']['instrumentId'], **({'at': selection['at']} if selection.get('at') else {})},
+               'start': timestamp(since), 'end': timestamp(until)}
+    found = await read_pages(ctx, {**request, 'asOf': timestamp(selection.get('asOf', until)), 'fill': 'none'})
     problem = source_problem(found['coverage'])
     if problem is not None:
         raise ContractError(problem['code'], problem['message'], problem)
     rows = found['rows']
     identities = await instruments_by_id(ctx, [row['instrumentId'] for row in rows if row['instrumentId'] is not None])
-    return await asyncio.to_thread(freeze_rows, selection, since, until, rows, identities, unmapped=found['unmapped'], note=found['note'])
+    index = await asyncio.to_thread(freeze_rows, selection, since, until, rows, identities, unmapped=found['unmapped'], note=found['note'])
+    index['research'] = frozen_read(request, found['coverage'])  # a freeze of these members is reused only while Market's are the same
+    return index
 
 
 def freeze_rows(selection, since, until, rows, identities, *, unmapped, note=None):

@@ -183,7 +183,8 @@ def test_index_stock_preparation_uses_the_available_settlement_currency(tmp_path
 
     instrument = stock("ABC", currency_field=currency_field)
     index = {"selection": {"instrument": INDEX}, "since": 0, "until": 86_399_999,
-             "instruments": [instrument], "exclusions": [], "intervals": [], "unmappedCount": 0, "limitation": "Free source"}
+             "instruments": [instrument], "exclusions": [], "intervals": [], "unmappedCount": 0, "limitation": "Free source",
+             "research": {"read": {"data": "members", "index": {"symbol": "index"}}, "revisions": {}}}
     monkeypatch.setattr(index_universe, "freeze", AsyncMock(return_value=index))
     ctx = prepared_context(tmp_path, [instrument])
     settings = {"data": {"index": index["selection"], "timeframe": "1d", "since": "1970-01-01", "until": "1970-01-01"}, "account": {"capital": 1234}}
@@ -413,14 +414,6 @@ def test_a_strategy_run_says_which_names_its_data_left_out():
     many = {'data': {'traded': 1, 'skipped': [{'symbol': name, 'reason': 'no prices'} for name in 'ABCDEFG']}}
     assert left_out(many) == ['7 of 8 names have no prices: A: no prices; B: no prices; C: no prices; D: no prices; E: no prices; and 2 more']
     assert left_out({'data': {}}) == []
-
-
-def test_a_strategy_run_says_when_its_library_signal_stops_long_before_the_period_ends():
-    from modules.quant.backend.strategy_views import signal_gaps
-    record = {'data': {'until': 1793750399999, 'library': [{'name': 'Reversal, LightGBM', 'version': 2, 'lastAvailableAt': 1725048000000}]}}
-    assert signal_gaps(record) == ['Reversal, LightGBM v2 has values only up to Aug 30, 2024 in this period; later ones became known after it ends, '
-                                   'so from then on the strategy held its last picks']
-    assert signal_gaps({'data': {'until': 1793750399999, 'library': [{'name': 'X', 'version': 1, 'lastAvailableAt': 1793700000000}]}}) == []
 
 
 def test_a_listed_symbol_missing_a_session_runs_through_it_and_the_data_names_the_symbol_and_day(tmp_path):

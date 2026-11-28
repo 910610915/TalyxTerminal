@@ -140,7 +140,6 @@ def project_bot(bots, ws, bot):
         "allowed": sorted(rules),
         "spend": {
             "month": float(budget["spent"]) if budget["spent"] is not None else None,
-            "missingRates": budget["missingRates"],
             "currency": budget["currency"],
             "amounts": {k: str(v) for k, v in sorted(totals.items())},
             "unpriced": any(v["unpriced"] for v in month.values()),

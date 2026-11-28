@@ -73,7 +73,17 @@ def test_the_same_or_an_older_version_offers_nothing(tmp_path):
 
 def test_a_failed_check_says_why_and_keeps_what_was_known(tmp_path):
     state = asyncio.run(updates(tmp_path, server(None)).check())
-    assert state["latest"] is None and "HTTP 403" in state["problem"]
+    assert state["latest"] is None and state["problem"] == "Can't reach GitHub. Check your network or proxy."
+
+
+def test_a_download_the_network_cuts_says_to_check_the_network(tmp_path):
+    release_json = latest(newer())
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/latest"):
+            return httpx.Response(200, json=release_json)
+        raise httpx.ConnectError("connection refused by 203.0.113.9")
+    last = asyncio.run(downloaded(updates(tmp_path, httpx.MockTransport(answer))))[-1]
+    assert last["state"] == "failed" and last["problem"] == "Can't reach GitHub. Check your network or proxy."
 
 
 def test_versions_compare_as_numbers():

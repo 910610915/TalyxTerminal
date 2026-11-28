@@ -1,7 +1,9 @@
 """Research data: corporate actions and factors, index member history, classification, shares, financials.
 
 Rows are stored per (instrument, kind) as small documents and read with their
-``knownAt``: ``asOf`` keeps only what was knowable by then. A refreshed classification
+``knownAt``: ``asOf`` keeps only what was knowable by then. Each document has a ``revision`` that moves when its
+rows change (the source answered differently, or more was stored), as a series' does; a read gives it in each
+coverage item, so a caller that froze what it read can tell whether Market still has the same. A refreshed classification
 keeps the rows known before (a changed one ends where the new one starts), so what was
 known at a time is not lost. Where a source answers a whole market's classification on a
 date (Baostock's CSRC industries), one document per date is kept and an instrument's
@@ -96,8 +98,9 @@ class Research:
             rows = await self.market.registry.call(source, "research", target, kind)
             if kind == "classification" and doc is not None and doc["source"] == source:
                 rows = merged_classification(doc["rows"], rows)
+            same = doc is not None and doc["source"] == source and doc["rows"] == rows
             doc = {"source": source, "fetchedAt": now_ns(), "rows": rows,
-                   "revision": (doc["revision"] + 1) if doc else 1}
+                   "revision": doc["revision"] if same else (doc["revision"] + 1) if doc else 1}
             await self._commit(instrument_id, kind, doc)
             return doc
 
@@ -118,8 +121,8 @@ class Research:
                                   key=lambda row: (row.get("date") or row.get("periodEnd") or "", dumps(row)))
             done.add(part)
             # A new document each time: the stored one is shared with readers (DocumentStore).
-            doc = {**doc, "rows": combined,
-                   "parts": sorted(done), "fetchedAt": now_ns(), "revision": doc["revision"] + 1}
+            doc = {**doc, "rows": combined, "parts": sorted(done), "fetchedAt": now_ns(),
+                   "revision": doc["revision"] + (combined != doc["rows"])}
             await self._commit(instrument_id, kind, doc)
         return doc
 
@@ -304,7 +307,8 @@ class Research:
             problem = exc.problem()
         coverage.append({"instrumentId": f"market:{market}", "start": str(at) if doc else None,
                          "end": str(at) if doc else None,
-                         "source": self.market.source_ref(doc["source"]) if doc else None, "problem": problem})
+                         "source": self.market.source_ref(doc["source"]) if doc else None, "problem": problem,
+                         "revision": doc["revision"] if doc else 0})
         rows, unmapped = [], 0
         for row in (doc or {}).get("rows", []):
             if as_of is not None and int(row["knownAt"]) > as_of:
@@ -347,9 +351,11 @@ class Research:
                 docs.append((day, None))
         have = [day for day, doc in docs if doc is not None]
         source = next((doc["source"] for _day_, doc in docs if doc is not None), None)
+        # The history is made of the dated answers, each kept as it came: a date answered since moves its revision.
         coverage.append({"instrumentId": instrument["instrumentId"], "start": str(have[0]) if have else None,
                          "end": str(have[-1]) if have else None,
-                         "source": self.market.source_ref(source) if source else None, "problem": problem})
+                         "source": self.market.source_ref(source) if source else None, "problem": problem,
+                         "revision": sum(doc["revision"] for _day_, doc in docs if doc is not None)})
         codes = await in_worker(self.market.identity.codes, instrument["instrumentId"])
         snapshots = [(day, code_at(codes, day), doc) for day, doc in docs if doc is not None]
         rows = classification_history([(_snapshot_known(doc), (_snapshot_index(doc).get(code) if code else None))
@@ -379,7 +385,8 @@ class Research:
                         times.append(int(row[name]))
                         break
         coverage.append({"instrumentId": instrument["instrumentId"], "start": str(min(times)) if times else None,
-                         "end": str(max(times)) if times else None, "source": source, "problem": problem})
+                         "end": str(max(times)) if times else None, "source": source, "problem": problem,
+                         "revision": doc["revision"] if doc else 0})
         return doc
 
     async def _rows(self, instrument, kind, value, fill, environment, coverage, as_of, start, end, at) -> list[dict]:
@@ -388,11 +395,15 @@ class Research:
             if fill and instrument["identityVersion"] == 2:
                 await self.fetch(instrument, {"kind": kind}, start, end, environment)
             doc = self.market.actions.read(instrument_id)
+            revision = doc["revision"]
+            if kind == "factors":  # worked out from the daily closes too
+                pointer = await in_worker(self.market.store.pointer, self._daily_key(instrument))
+                revision = max(revision, pointer["revision"] if pointer else 0)
             coverage.append({"instrumentId": instrument_id,
                              "start": str(doc["spans"][0][0]) if doc["spans"] else None,
                              "end": str(doc["spans"][-1][1]) if doc["spans"] else None,
                              "source": self.market.source_ref(doc["source"]) if doc["source"] else None,
-                             "problem": None})
+                             "problem": None, "revision": revision})
             out = []
             for row in doc["rows"]:
                 ex = int(row["exDate"])

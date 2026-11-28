@@ -8,6 +8,7 @@ from dataclasses import replace
 from hashlib import sha256
 from urllib.parse import urlsplit
 
+from talyx_sdk.network import system_route
 from talyx_sdk.rest_profiles import Profiles, RequestProfile
 
 _order_limits = {}
@@ -62,7 +63,7 @@ def request_profile(client, path, api, method, params, config):
         scope = '/'.join((*parts, method, path))
         if parts[0] == 'private':
             scope += ':' + account
-    proxy = client.httpsProxy or client.httpProxy or ''
+    proxy = urlsplit(system_route(url).proxy or '').netloc
     identity = '|'.join((host, proxy, scope))
     return RequestProfile(client.id, identity, url, capacity, window, cost,
                           client.id.startswith('binance'), scale, 'x-mbx-used-weight-1m')
@@ -98,11 +99,12 @@ def order_profiles(client, profile, path, api, method, params):
         for row in _order_limits.get(profile.scope, ()))
 
 
-def websocket_profiles(exchange, url, proxy, connection=None):
+def websocket_profiles(exchange, url, connection=None):
     """WebSocket dial and message limits, separate from REST weight. WS handshakes have no usage feedback, so the
     queue divides these among the processes using the same domain."""
     host = urlsplit(url).hostname
-    scope = f'ws:{exchange}:{host}:{proxy or ""}'
+    proxy_host = urlsplit(system_route(url).proxy or '').netloc
+    scope = f'ws:{exchange}:{host}:{proxy_host}'
     if exchange.startswith('binance'):
         if connection is None:
             # 300 attempts / 5 minutes per IP.
@@ -190,5 +192,5 @@ class ExchangeProfiles(Profiles):
             return float(headers['x-gate-ratelimit-limit']), float(headers['x-gate-ratelimit-requests-remain'])
         return None
 
-    def websocket(self, exchange, url, proxy, connection=None):
-        return websocket_profiles(exchange, url, proxy, connection)
+    def websocket(self, exchange, url, connection=None):
+        return websocket_profiles(exchange, url, connection)

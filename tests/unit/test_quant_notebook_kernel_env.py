@@ -16,7 +16,7 @@ def bare(deep=None):
     if True:
         item.deep_status = lambda: deep
 
-        async def deep_environment():
+        async def deep_environment(publish=None):
             return {"interpreterPath": "deep.exe"}
         item.deep_environment = deep_environment
     return item

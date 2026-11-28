@@ -152,6 +152,7 @@ export const active = (run: {state: RunState}) => !TERMINAL.includes(run.state);
 
 
 export const api = (ctx: ModuleContext) => ({
+  retryRun: (runId: string) => createQuantClient(ctx).resume_run({runId}),
   list: (input: {kind?: Kind; all?: boolean; query?: string}) => route<ObjectList>(ctx, "GET", "/objects", input),
   // Folders and deleting an object go through Quant's public actions, the same ones an AI calls (a deletion by an AI asks the user first).
   createFolder: (kind: Kind, name: string) => createQuantClient(ctx).create_object_folder({kind, name}) as Promise<{kind: Kind; name: string}>,

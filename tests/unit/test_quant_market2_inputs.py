@@ -251,7 +251,8 @@ def test_export_failure_is_fatal_for_a_list_and_retained_for_index_exclusion(tmp
     else:
         with pytest.raises(ContractError) as error:
             asyncio.run(C.capture(ctx, request, "run"))
-        assert error.value.code == problem["code"] and error.value.message == "MSFT: source says unavailable"
+        assert error.value.code == problem["code"] and error.value.message == problem["message"]
+        assert error.value.details == {"instrumentId": b["instrumentId"], "displaySymbol": "MSFT", "problem": problem}
     assert kept(ctx) == []                             # let go once the run is done or failed
     assert requests[0]["fill"] == "none"
 

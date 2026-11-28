@@ -47,8 +47,7 @@ class Profiles:
         url = next(iter(url.values())) if isinstance(url, dict) else url
         url = next(iter(url.values())) if isinstance(url, dict) else url
         window = (client.tokenBucket.get("windowSize") or 1000) / 1000
-        proxy = client.httpsProxy or client.httpProxy or ""
-        return RequestProfile(client.id, "|".join((urlsplit(url).hostname or "", proxy, str(api))), url,
+        return RequestProfile(client.id, "|".join((urlsplit(url).hostname or "", str(api))), url,
                               window * 1000 / client.rateLimit, window,
                               client.calculate_rate_limiter_cost(api, method, path, params, config))
 
@@ -71,8 +70,7 @@ class Profiles:
         """``(limit, remaining)`` when the server reports an endpoint's capacity in headers."""
         return None
 
-    def websocket(self, api: str, url: str, proxy: str | None,
-                  connection: int | None = None) -> tuple[RequestProfile, ...]:
+    def websocket(self, api: str, url: str, connection: int | None = None) -> tuple[RequestProfile, ...]:
         """Dial (``connection`` None) or per-connection message domains of a WebSocket."""
         return ()
 

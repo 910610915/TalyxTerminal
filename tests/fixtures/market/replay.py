@@ -10,6 +10,7 @@ was recorded).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import math
@@ -142,17 +143,22 @@ class CcxtReplay:
                     rows[int(item[0])] = item
         original = network.ccxt_client
 
-        def client(exchange_id, *, environment="production", pro=False):
-            value = original(exchange_id, environment=environment, pro=pro)
+        def client(exchange_id, *, environment="production", pro=False, sync=False):
+            value = original(exchange_id, environment=environment, pro=pro, sync=sync)
 
-            async def fetch(url, method="GET", headers=None, body=None):
-                result = await self._fetch(url, method, headers, body)
+            def answered(url, method, headers, body, result):
                 # Let the platform's REST ledger see a response as it would on the wire.
                 answer = {"Date": formatdate(usegmt=True), "x-mbx-used-weight-1m": "1", "x-mbx-used-weight": "1"}
                 value.on_rest_response(200, "OK", url, method, answer, json.dumps(result), headers or {}, body)
                 return result
 
-            value.fetch = fetch
+            async def fetch(url, method="GET", headers=None, body=None):
+                return answered(url, method, headers, body, await self._fetch(url, method, headers, body))
+
+            def fetch_sync(url, method="GET", headers=None, body=None):  # a worker thread's client: no loop there
+                return answered(url, method, headers, body, asyncio.run(self._fetch(url, method, headers, body)))
+
+            value.fetch = fetch_sync if sync else fetch
             return value
 
         monkeypatch.setattr(network, "ccxt_client", client)
@@ -269,7 +275,7 @@ class BaostockReplay:
     """Answers the Baostock library from recordings at its one boundary (``socketutil.send_msg``)."""
 
     def __init__(self, monkeypatch, *names: str):
-        import baostock.util.socketutil as socketutil
+        from modules.market.backend.sources import baostock as baostock_source
 
         self.answers: dict[str, str] = {}
         self.open_ended: dict[str, str] = {}
@@ -283,7 +289,7 @@ class BaostockReplay:
         self.requests: list[str] = []
         self.before = None  # called (in the Baostock thread) with each request before it is answered
         monkeypatch.setattr(network, "open_tcp", lambda host, port, timeout=15.0: _NoSocket())
-        monkeypatch.setattr(socketutil, "send_msg", self._send)
+        monkeypatch.setattr(baostock_source, "_send_message", self._send)
 
     def _send(self, message: str) -> str:
         key = baostock_key(message)

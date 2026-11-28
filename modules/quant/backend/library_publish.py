@@ -415,7 +415,13 @@ class Publisher:
             directory.mkdir(parents=True)
             self.runs.update(identity, state="running")
             prepared = await self.history(identity, source, result, chosen)
-            await self.check(identity, source, prepared, directory)
+
+            def preparing(state):
+                if state["state"] != "completed":
+                    self.progress(identity, "environment")
+            # The checks run in the run's frozen environment and the version holds it: one deleted since is prepared again here, as a first one is.
+            environment = await self.library.environment_state(source["environment"], preparing)
+            await self.check(identity, source, prepared, directory, environment)
             self.progress(identity, "commit")
             versions = await self.commit(identity, source, result, prepared)
             ending = {"state": "completed", "message": None, "metrics": prepared["metrics"]}
@@ -448,7 +454,7 @@ class Publisher:
         bars = await asyncio.to_thread(pd.read_parquet, research["barsPath"])
         return {"publications": publications, "info": info, "invocation": invocation, "bars": bars, "zone": zone, "found": found, "instruments": instruments, "metrics": {}}
 
-    async def check(self, identity, source, prepared, directory):
+    async def check(self, identity, source, prepared, directory, environment):
         """Cut the data at a few points and run the frozen code again: every value up to each cut must come out the same."""
         valued = [item for item in prepared["publications"] if item["values"] is not None]
         if not valued:
@@ -473,8 +479,7 @@ class Publisher:
         invocation = {**prepared["invocation"], "mode": "values", "cutoffs": cutoffs, "output": str(directory / "output"), "source": str(directory / "source"),
                       "common": str(directory / "common") if (directory / "common").is_dir() else None, "support": str(support), "runId": identity}
         research_process.write_invocation(directory, invocation)
-        state = await self.library.environment_state(source["environment"])
-        lease = await research_process.start(self.ctx, key=identity, directory=directory, invocation=invocation, state=state,
+        lease = await research_process.start(self.ctx, key=identity, directory=directory, invocation=invocation, state=environment,
                                              context={"objectId": source["objectId"], "runId": identity})
         self.runs.processes[identity] = lease
         output = directory / "output"

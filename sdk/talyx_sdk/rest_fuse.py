@@ -246,7 +246,7 @@ class AsyncRestFuse(RestFuse):
         from . import rest_queue
         api = ['public'] if api is None else api
         params, config = {} if params is None else params, {} if config is None else config
-        profile = profiles().request(self, path, api, method, params, config)
+        profile = await asyncio.to_thread(profiles().request, self, path, api, method, params, config)
         ticket = await rest_queue.acquire((profile, *profiles().companions(self, profile, path, api, method, params)))
         token = _request.set(ticket)
         try:
@@ -267,7 +267,7 @@ class AsyncRestFuse(RestFuse):
         created = not self.clients or url not in self.clients
         client = super().client(url)
         if created:
-            guard_client(client, self.id, self.httpsProxy)
+            guard_client(client, self.id)
         return client
 
     async def fetch(self, url, method="GET", headers=None, body=None):

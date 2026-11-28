@@ -10,6 +10,7 @@ import { ChartPanel } from "./panel/ChartPanel";
 import { chartStyles } from "./styles";
 import { reportHealth } from "./health";
 import { LayerChart, type LayerProps } from "./chart/LayerChart";
+import { ChartStart } from "./panel/ChartStart";
 
 interface PanelState { version: 1; layout: Layout; revisions: Record<string, number> }
 
@@ -68,7 +69,7 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
   stops.push(watchWorkspace(ctx, (chartId, saved) => {
     if (!saved && store.getState().layouts[panelId]?.charts.includes(chartId)) ctx.panel?.stateChanged();
   }));
-  void initialLayout(ctx).then(layout => {
+  const show = (layout: Layout) => {
     if (disposed) return;
     const ui = newPanelUi();
     const object = objectTarget(ctx.initialState);
@@ -87,7 +88,15 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
       ctx.panel?.stateChanged(onlyActive ? { derived: true } : undefined);
     }));
     render(<ChartPanel ctx={ctx} panelId={panelId} />);
-  }, error => { if (!disposed) render(<p role="alert" className="chart-loading">{error instanceof Error ? error.message : String(error)}</p>); });
+  };
+  // A chart that cannot open leaves the panel its symbol search: another symbol opens the chart on it.
+  void initialLayout(ctx).then(show, error => {
+    if (disposed) return;
+    render(<ChartStart ctx={ctx} problem={error instanceof Error ? error.message : String((error as { message?: unknown })?.message ?? error)} onPick={async instrument => {
+      const chartId = await createChart(ctx, { instrumentId: instrument.instrumentId });
+      show({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES });
+    }} />);
+  });
 
   return {
     captureState: (): Json => {

@@ -83,6 +83,42 @@ async def prepare(library, items, sources, since, until, timeframe, path, *, ver
     return {"path": str(path), "items": summary}
 
 
+def signal_end(library, items, versions, overrides=None):
+    """When a strategy's signal inputs stop being current (ms) and which input that is: {"name", "at"}, the earliest across them; None when it
+    reads none. An input is current until its next value is due: the moment its newest value became known plus its usual interval, the median,
+    over every name it has values for, of the time from one of that name's values becoming known to its next (names report on their own days,
+    so the gaps are taken name by name; one interval serves the whole input). With no name holding two values there is no interval, and it is
+    current until its newest value became known. A library item counts at the version it is read at; a table standing in for one (a factor or
+    model run's values, a notebook's) by its own rows, each known at its `availableAt` when given, else at the bar it is about. One with no
+    values counts for nothing: reading it says so."""
+    found = []
+    for parameter, name in items:
+        if overrides and parameter in overrides:
+            override = overrides[parameter]
+            table = pd.read_parquet(override["path"] if isinstance(override, dict) else override)
+            moments = milliseconds(table["datetime"])
+            if "availableAt" in table:
+                given = table["availableAt"].notna()
+                moments[given] = milliseconds(table.loc[given, "availableAt"])
+            table = pd.DataFrame({"instrument": table["instrument"].astype(str), "availableAt": moments})
+            shown = name
+        else:
+            item = library.read_version(versions[parameter])
+            table = library.store.frame(versions[parameter], columns=["instrument", "availableAt"])
+            shown = f"{name} v{item['version']}"
+        if len(table):
+            found.append({"name": shown, "at": due(table)})
+    return min(found, key=lambda item: item["at"], default=None)
+
+
+def due(table):
+    """When an input's next value is due (ms): its newest moment plus the median gap between each name's successive moments; its newest moment
+    when no name has two."""
+    moments = table[["instrument", "availableAt"]].drop_duplicates().sort_values(["instrument", "availableAt"])
+    gaps = moments.groupby("instrument")["availableAt"].diff().dropna()
+    return int(moments["availableAt"].max()) + (int(gaps.median()) if len(gaps) else 0)
+
+
 def project_values(rows, known, sources, item, parameter, name, since, until, period, available_until):
     table = pd.DataFrame(rows, columns=["datetime", "instrument", "field", "value", "availableAt", "recordedAt", "mode"])
     table = table.assign(native=table["instrument"].map(known))

@@ -31,7 +31,7 @@ from .pine.indicators import ALERT_CONDITION
 
 READ_LIMIT = 20_000
 DATA_LIMIT = 18_000
-READY_SECONDS = 60.0  # the series' whole window from Market
+READY_SECONDS = 60.0  # the asked rows of a read of bars alone from Market
 COMPUTE_SECONDS = 120.0  # an indicator's first output on it
 
 
@@ -213,13 +213,18 @@ async def first_output(app, feed, ref: dict, params: dict) -> dict:
 
 async def window_of(app, instrument: dict, series: dict, chart_type: str, projection: dict | None, latest_rows=None,
                     chart_window=None):
-    """Raw recent reads can finish as soon as the requested page arrives."""
+    """Raw recent reads finish as soon as the requested page arrives. A read with indicators waits for the whole window,
+    the one the chart computes on, for as long as Market fills it: Market ends a fill (done, partial, or failed with its
+    problem, raised here), so a cold series of 10,000 bars answers late but with the chart's values, not early with
+    others."""
+    acquiring = app.hub.acquire(instrument, series, chart_type=chart_type, projection=projection,
+                                whole=latest_rows is None, latest_rows=latest_rows, window_of=chart_window)
+    if latest_rows is None:
+        return await acquiring
     try:
-        return await asyncio.wait_for(app.hub.acquire(instrument, series, chart_type=chart_type, projection=projection,
-                                                      whole=latest_rows is None, latest_rows=latest_rows,
-                                                      window_of=chart_window), READY_SECONDS)
+        return await asyncio.wait_for(acquiring, READY_SECONDS)
     except TimeoutError:
-        raise ContractError("unavailable", t("Market sent no whole window for this series within {READY_SECONDS} seconds", READY_SECONDS=f'{READY_SECONDS:.0f}'), execution="failed") from None
+        raise ContractError("unavailable", t("Market sent no bars for this series within {READY_SECONDS} seconds", READY_SECONDS=f'{READY_SECONDS:.0f}'), execution="failed") from None
 
 
 def indicator_failure(error: ContractError) -> dict:
@@ -257,6 +262,9 @@ async def read_data(app, value: dict, call_ctx) -> dict:
         outputs[indicator_id] = (ref, params, None)
     needs_history = any(message is None for _, _, message in outputs.values())
     limit = min(int(value.get("limit", 100)), 500)
+    # Bars alone go out as soon as the window holds the asked rows. Indicators are computed on the whole window, as the
+    # chart computes them: on fewer bars a long one (an EMA 200) gives other values than the chart shows. Paging back
+    # with a cursor reads the whole window; brick types count bricks, not bars.
     recent = limit if not needs_history and chart_type not in PROJECTED and not value.get("cursor") else None
     flows = app.flows.get((workspace, value.get("chartId")))
     flow = flows[-1] if flows and flows[-1].current else None

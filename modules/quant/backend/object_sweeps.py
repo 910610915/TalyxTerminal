@@ -327,9 +327,10 @@ class Sweeps:
             except ValueError as error:
                 raise ContractError("invalid_input", str(error)) from error
         settings = copy.deepcopy(obj["settings"]) if source else await runs.settings_for(obj)
+        ended = None
         if settings["data"].get("until") == "latest":
-            from .object_data import resolve_until as resolve
-            settings["data"] = await resolve(runs.ctx, settings["data"])  # the record says which day "latest" was when it started
+            named, versions, overrides = runs.signal_inputs(obj, definitions, values, signal_run=signal_run)
+            settings["data"], ended = await runs.resolve_latest(settings["data"], named, versions, overrides)  # the record says which day "latest" was when it started
         for combination in combinations:
             runs.store.check_short(obj, {**values, **split(combination)[0]}, settings["data"])
         walk = None
@@ -341,7 +342,7 @@ class Sweeps:
         seconds = self.seconds_of(newest)
         total = len(combinations) + (len(walk["spans"]) if walk else 0)
         at_once = concurrency(machine, per_case)
-        return {"signalRun": signal_run, "obj": obj, "metric": metric, "axes": axes, "combinations": combinations, "values": values, "settings": settings, "walk": walk, "source": source,
+        return {"signalRun": signal_run, "signalEnd": ended or (source or {}).get("signalEnd"), "obj": obj, "metric": metric, "axes": axes, "combinations": combinations, "values": values, "settings": settings, "walk": walk, "source": source,
                 "perCase": per_case, "total": total, "estimate": {"seconds": duration(len(combinations), seconds, at_once["atOnce"]) + (len(walk["spans"]) * seconds if walk else 0),
                                                                   "perCase": seconds, **at_once, "combinations": len(combinations)},
                 "machine": {"memory": machine.total, "budget": machine.budget, "cores": machine.cpus}}
@@ -409,7 +410,7 @@ class Sweeps:
                 "number": runs.next_number(obj["id"]), "workspaceId": runs.store.workspace(), "state": "preparing", "stage": "code", "createdAt": int(time.time() * 1000), "params": plan["values"],
                 "overrides": {}, "settings": plan["settings"], "message": None, "error": None, "code": code, "common": common, "data": None, "environment": None,
                 "recipe": None, "metrics": {}, "starred": False, "note": "", "exitCode": None, "endedAt": None, "sweep": sweep, **({"walk": walk} if walk else {}),
-                **({"of": plan["source"]["id"]} if plan["source"] else {}), **({"signalRun": plan["signalRun"]} if plan["signalRun"] else {}),
+                **({"of": plan["source"]["id"]} if plan["source"] else {}), **({"signalRun": plan["signalRun"]} if plan["signalRun"] else {}), **({"signalEnd": plan["signalEnd"]} if plan["signalEnd"] else {}),
                 **({"signalOverride": plan["source"]["signalOverride"]} if (plan["source"] or {}).get("signalOverride") else {})})
         runs.ctx.publish("object_run_changed", {"runId": identity, "objectId": obj["id"], "workspaceId": record["workspaceId"], "state": "preparing"})
         runs.tasks[identity] = runs.ctx.start(self.execute(identity, obj), run_record=record)
@@ -463,7 +464,7 @@ class Sweeps:
             ending = {"state": "interrupted" if runs.closed else "cancelled", "message": t("Stopped before every combination had run.")} if error.code == "cancelled" else {
                 "state": "failed", "message": error.message, "error": runs.failure(identity, error)}
         except Exception as error:  # a sweep must reach an end state whatever breaks
-            failure = ContractError("internal_error", f"{type(error).__name__}: {error}", {"exceptionType": type(error).__name__})
+            failure = ContractError("internal_error", t("The run stopped unexpectedly"), {"exceptionType": type(error).__name__, "reason": str(error)})
             ending = {"state": "failed", "message": failure.message, "error": runs.failure(identity, failure)}
         finally:
             runs.tasks.pop(identity, None)
@@ -685,9 +686,10 @@ class Sweeps:
         if runs.closed:
             raise ContractError("unavailable", t("Quant is closing."))
         window = record["runKind"] == "walk" and record["state"] == "failed" and ((record.get("error") or {}).get("details") or {}).get("window")
-        if identity in runs.tasks or (record["state"] not in ("cancelled", "interrupted") and not window):
+        internal = record["state"] == "failed" and (record.get("error") or {}).get("code") == "internal_error"
+        if identity in runs.tasks or (record["state"] not in ("cancelled", "interrupted") and not window and not internal):
             raise ContractError("conflict", t("Only a stopped sweep, or a walk-forward a window of which failed, can be resumed."), {"state": record["state"]})
-        if record["runKind"] != "walk" and not any(case["state"] in ("cancelled", "interrupted", "queued", "running", "failed") for case in record["sweep"]["cases"]):
+        if not internal and record["runKind"] != "walk" and not any(case["state"] in ("cancelled", "interrupted", "queued", "running", "failed") for case in record["sweep"]["cases"]):
             raise ContractError("conflict", t("Every combination of this sweep already ran."))
         obj = {**runs.store.read(record["objectId"]), "settings": record["settings"], "entry": record["code"]["entry"]}
         from .runtime import call_attribution

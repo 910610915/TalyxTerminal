@@ -1,6 +1,7 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { ModuleContext } from "@talyx/sdk";
 import { ChartFeed } from "./feed";
+import { reportHealth } from "./health";
 import { chartEntry, commit, store, type ChartEntry } from "./store";
 import type { ChartState, Command } from "./wire";
 
@@ -31,4 +32,30 @@ it("folds a typed field's keystrokes that wait behind another change into its ne
   expect(await Promise.all([first, ...typed, other])).toEqual(Array(7).fill(true));
   expect(sent.map(item => item.baseRevision)).toEqual([1, 2, 3]);
   expect(chartEntry("chart").chart!.revision).toBe(4);
+});
+
+it("reports an indicator restart only after 30 seconds and keeps the storage reason in the tooltip", () => {
+  vi.useFakeTimers();
+  const set = vi.fn();
+  const unsubscribe = reportHealth({ status: { set } } as unknown as ModuleContext);
+  try {
+    store.setState({ health: { pine: { state: "restarting", reason: "worker exited" },
+      alertStore: { state: "failing", reason: "disk full" } } });
+    expect(set).toHaveBeenCalledWith("alert_store", {
+      level: "error", text: "Alerts couldn't be saved", tooltip: "Retry\ndisk full",
+    });
+    vi.advanceTimersByTime(29_999);
+    expect(set).not.toHaveBeenCalledWith("indicators", expect.objectContaining({ level: "error" }));
+    vi.advanceTimersByTime(1);
+    expect(set).toHaveBeenCalledWith("indicators", {
+      level: "error", text: "Indicators can't run", tooltip: "Restart\nworker exited",
+    });
+    store.setState({ health: { pine: { state: "ok", reason: null }, alertStore: { state: "ok", reason: null } } });
+    expect(set).toHaveBeenLastCalledWith("alert_store", { level: "ok", visible: false });
+    expect(set).toHaveBeenCalledWith("indicators", { level: "ok", visible: false });
+  } finally {
+    unsubscribe();
+    store.setState({ health: null });
+    vi.useRealTimers();
+  }
 });

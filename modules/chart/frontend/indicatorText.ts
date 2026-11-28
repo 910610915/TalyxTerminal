@@ -222,3 +222,19 @@ export function displayIndicator(entry: CatalogEntry): CatalogEntry {
     inputs: entry.inputs.map(input => ({ ...input, title: indicatorLabel(entry.source, input.title),
       tooltip: input.tooltip && indicatorLabel(entry.source, input.tooltip) })) };
 }
+
+/** A data window row of one indicator output at a bar: a plot's value, or one of a plotcandle's or plotbar's open,
+    high, low and close (TradingView lists each of the four). */
+export interface DataWindowRow { key: string; label: string; value: number | null; meta: { format?: string; precision?: number } }
+
+const CANDLE_PARTS = [["open", t("Open")], ["high", t("High")], ["low", t("Low")], ["close", t.c("price", "Close")]] as const;
+
+export function dataWindowRows(source: string, meta: { id: string; kind: string; title?: string; display?: string; format?: string; precision?: number }[],
+  values: Record<string, (number | null)[]>, index: number): DataWindowRow[] {
+  const shown = meta.filter(item => (item.kind === "plot" || item.kind === "candle" || item.kind === "bar") && item.display !== "none");
+  const candles = shown.filter(item => item.kind !== "plot").length;
+  return shown.flatMap(item => item.kind === "plot"
+    ? [{ key: item.id, label: indicatorLabel(source, item.title ?? item.id), value: values[item.id]?.[index] ?? null, meta: item }]
+    : CANDLE_PARTS.map(([part, name]) => ({ key: `${item.id} (${part})`, value: values[`${item.id} (${part})`]?.[index] ?? null, meta: item,
+      label: candles > 1 && item.title ? `${indicatorLabel(source, item.title)} ${name}` : name })));
+}

@@ -4,7 +4,7 @@ import { t } from "../i18n";
 import { ModuleView, TxDialog, type Json, type ModuleContext } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
 import type { ContractTypes } from "../../../market/public/ts/types";
-import { commit, message, openOverlay, reportChartError, store, switchSymbol, useStore } from "../store";
+import { chartAction, commit, openOverlay, store, switchSymbol, useStore } from "../store";
 import { addToWatchlist } from "../rail/watchlists";
 import { comparisonColor, newComparisonColor } from "../engine/theme";
 
@@ -14,7 +14,7 @@ export function SymbolSearch({ ctx, panelId, mode, query, watchlistId }: { ctx: 
   const picked = (instrument: Instrument) => {
     close();
     const layout = store.getState().layouts[panelId];
-    if (mode === "watchlist") { void addToWatchlist(ctx, watchlistId!, instrument).catch(error => reportChartError(layout.active, message(error))); return; }
+    if (mode === "watchlist") { void chartAction(layout.active, () => addToWatchlist(ctx, watchlistId!, instrument)); return; }
     if (mode === "compare") {
       // TradingView turns the price scale to percent when a symbol is compared.
       const document = store.getState().charts[layout.active].chart!.document, scale = document.display.scale ?? {};

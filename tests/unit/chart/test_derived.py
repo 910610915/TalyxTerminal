@@ -278,7 +278,7 @@ def test_mark_and_index_read_price_basis_bars_and_a_venue_without_them_fails_the
         sessions["mark"].status("failed", {"code": "unsupported", "message": "okx publishes no mark price for BTC/USDT"})
         await collector.wait(1)
         assert collector.items[0]["op"] == "error" and collector.items[0]["code"] == "missing_data"
-        assert collector.items[0]["message"] == ("request.security('OKX:BTC/USDT:USDT_MARK', '1'): "
+        assert collector.items[0]["message"] == ("No mark price for OKX:BTC/USDT:USDT: "
                                                  "okx publishes no mark price for BTC/USDT")
         await engine.close()
         await hub.close()
@@ -299,8 +299,9 @@ def test_mark_and_index_on_a_spot_pair_are_refused(tmp_path):
         await indicators.attach(feed, {"source": "builtin", "id": "derivatives_basis"}, {}, collector)
         await collector.wait(1)
         assert collector.items[0]["op"] == "error" and collector.items[0]["code"] == "missing_data"
-        assert collector.items[0]["message"] == ("request.security('OKX:BTC/USDT_MARK', '1'): mark and index prices "
-                                                 "are for futures and perpetual contracts")
+        # Derivatives Basis on a spot pair: which series cannot be had and why, not the engine's request.security call.
+        assert collector.items[0]["message"] == ("No mark price for OKX:BTC/USDT: Market has mark and index prices "
+                                                 "for futures and perpetual contracts only")
         assert [item.params["series"]["priceBasis"] for item in fake.sessions] == ["last"]  # nothing subscribed
         await engine.close()
         await hub.close()

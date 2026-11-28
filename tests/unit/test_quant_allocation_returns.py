@@ -1,5 +1,6 @@
 """The pool's daily returns have one definition: the backtest worker and `q.allocate` (the frozen run a publication cuts and runs again) read the same
 returns, also when closes are missing, so a cut-point re-run is bit-identical to the original backtest."""
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -238,3 +239,44 @@ def test_a_frozen_run_finds_its_proxy_and_rate_columns_from_the_pool_rows():
     derived, info = A.daily_returns(bars, ["IEF", "SAP"], {"pool": pool, "currency": "USD"})
     given, _ = A.daily_returns(bars, ["IEF", "SAP"], {"proxyColumns": {"IEF": "VFITX"}, "fxColumns": {"SAP": {"column": "EURUSD=X", "invert": False}}})
     assert np.array_equal(derived.to_numpy(), given.to_numpy()) and "IEF" in info["spliced"]
+
+
+def test_the_library_reads_a_rebalance_days_return_into_the_allocation_net_value(tmp_path, monkeypatch):
+    """Quant R09: the library's net value of a published allocation dropped the return of each rebalance day after the first (100 → 110 → 121
+    → 133.1 held at 100% and rebalanced on the third day read 1.00 → 1.10 → 1.10 → 1.21). The library now reads the backtest's own daily net
+    value (`library_equity` reads the run's equity.parquet), so the run below writes it as a backtest does and the library reads it back."""
+    from modules.quant.backend.allocation_runs import AllocationRuns
+
+    # Weeks of a flat price (the lookback and the twelve periods a backtest needs), then the four days: the week with 100 and 110 ends on
+    # the 110 close, so the holding is set again at the 121 close (the third day) and held through 133.1.
+    days = list(pd.bdate_range("2024-01-01", "2024-04-05")) + [pd.Timestamp(day) for day in ("2024-04-08", "2024-04-09", "2024-04-15", "2024-04-16")]
+    prices = [100.0] * (len(days) - 3) + [110.0, 121.0, 133.1]
+    pd.DataFrame({"label": [int(day.value // 10**6) for day in days], "column": "SPY", "close": prices}).to_parquet(tmp_path / "bars.parquet")
+
+    def fully_in(window, previous):
+        weights = pd.Series(1.0, index=window.columns)
+        return {"weights": weights, "riskShare": weights, "status": "optimal", "note": "", "bound": {}, "seconds": 0.0}
+
+    class Written(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Written   # the net value is written; the numbers and reports after it are not this rule's
+
+    backtest = A.W.backtest
+    monkeypatch.setattr(A.W, "backtest", lambda returns, settings, **kwargs: backtest(returns, settings, fitter=fully_in, **kwargs))
+    monkeypatch.setattr(A.W, "check_feasible", lambda settings, pool: None)
+    monkeypatch.setattr(A.W, "check_settings", lambda settings, pool, benchmark=None: None)   # builds the skfolio estimator, which this environment has not
+    monkeypatch.setattr(A, "benchmark_returns", stop)
+    job = {"output": str(tmp_path / "run" / "output"), "kind": "backtest", "heldOutFrom": None, "riskFree": {"basis": "zero"},
+           "data": {"barsPath": str(tmp_path / "bars.parquet"), "info": {"annualization": 252}},
+           "settings": {"pool": [{"ticker": "SPY", "group": "Stocks"}], "lookback": 5, "frequency": "weekly", "benchmarkColumns": {}}}
+    with pytest.raises(Written):
+        A.run(job)
+    periods = [json.loads(line) for line in (tmp_path / "run" / "output" / "periods.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [period["heldFrom"] for period in periods[-2:]] == ["2024-04-08", "2024-04-15"]   # held from the first day, set again on the third
+
+    runs =SimpleNamespace(directory=lambda run_id: tmp_path / run_id)
+    equity = AllocationRuns.library_equity(runs, "run")
+    assert [pd.Timestamp(label, unit="ms") for label, _ in equity[-4:]] == days[-4:]
+    assert [value for _, value in equity[-4:]] == pytest.approx([1.0, 1.1, 1.21, 1.331], abs=1e-12)

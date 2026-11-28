@@ -1,3 +1,4 @@
+import { UnexpectedRun } from "../shared/UnexpectedRun";
 /* The selected run on a factor's Work: its key numbers, the groups chart, IC by holding days and the checks; or, in its place,
    the run in progress, a run that stopped, a sweep or a held-out validation. */
 import { t } from "../i18n";
@@ -271,6 +272,7 @@ export function FailedBlock({run, rows, universe: universeOf, last, handlers, be
   const lead = <div className="fx-lhead"><b>#{run.number}</b><span>{when(run.createdAt)}</span>
     {run.endedAt && <span className="fx-t3">{t("stopped after {endedAt}", { endedAt: elapsed((run.endedAt - run.createdAt) / 1000) })}</span>}<span className="fx-t3">{dataLabel(run, universe)}</span>
     <span className="tx-spacer" />{last && <TxButton size="sm" variant="quiet" onClick={() => handlers.select(last.id)}>{t("Show #{number}", { number: last.number })}</TxButton>}</div>;
+  if (failure.internalDetails) return <>{lead}<UnexpectedRun details={failure.internalDetails} onRetry={() => handlers.retry(run)} /></>;
   if (failure.stage === "data") {
     const retry = failure.retry ?? rows.filter(row => row.result === "failed" || row.result === "waiting").length;
     return <>{lead}

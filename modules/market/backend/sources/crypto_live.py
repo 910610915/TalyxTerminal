@@ -25,7 +25,9 @@ MS = 1_000_000
 OKX_BUSINESS = "wss://ws.okx.com/ws/v5/business"
 OKX_PUBLIC = "wss://ws.okx.com/ws/v5/public"
 BINANCE_SPOT = "wss://data-stream.binance.vision/stream"
-BINANCE_USDM = "wss://fstream.binance.com/stream"
+# USD-M klines and tickers are "market" streams: Binance retired the legacy fstream /stream path on 2026-04-23 (it still
+# accepts the connection but sends nothing).
+BINANCE_USDM = "wss://fstream.binance.com/market/stream"
 BINANCE_COINM = "wss://dstream.binance.com/stream"
 BINANCE_ROTATE = 23.5 * 3600
 
@@ -146,6 +148,39 @@ def binance_pool(egress, url: str, rotate_after: float = BINANCE_ROTATE, heartbe
 
 
 # ── CCXT Pro (other venues) ────────────────────────────────────────────────
+
+
+async def coinbase_minutes(client, symbol: str):
+    """CCXT returns new trades at each watch. Keep the forming UTC minute between batches."""
+    row = None
+    seen = set()
+    while True:
+        batch = await client.watch_trades(symbol)
+        for trade in sorted(batch, key=lambda trade: (trade["timestamp"], int(trade["id"]))):
+            start = trade["timestamp"] // 60_000 * 60_000 * MS
+            price = trade["price"]
+            order = trade["timestamp"], int(trade["id"])
+            if row is None or row["time"] < start:
+                if row is None:
+                    yield {"type": "subscribed", "mode": "live"}
+                else:
+                    yield {"type": "bar", "closed": True, "row": row}
+                row = {"time": start, "close_time": start + 60_000 * MS, "open": price, "high": price,
+                       "low": price, "close": price, "volume": 0.0}
+                first = last = order
+                seen.clear()
+            if row["time"] != start or trade["id"] in seen:
+                continue
+            seen.add(trade["id"])
+            if order < first:
+                first, row["open"] = order, price
+            if order >= last:
+                last, row["close"] = order, price
+            row["high"] = max(row["high"], price)
+            row["low"] = min(row["low"], price)
+            row["volume"] += trade["amount"]
+        if batch:
+            yield {"type": "bar", "closed": False, "row": row.copy()}
 
 
 async def ccxt_bars(client, symbol: str, timeframe: str, params: dict):

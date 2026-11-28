@@ -4,7 +4,7 @@ Not part of the daily suite: it runs the compiled Nautilus runtime. On this mach
 
     $env:TALYX_NATIVE_SMOKE = "1"; .venv\\Scripts\\python.exe -B -m pytest tests/native/test_nautilus_fees.py -s
 
-The environment is installed from `strategy.lock` with uv into %LOCALAPPDATA%\\TALYX\\native-smoke (reused while
+The environment is installed from `strategy.lock` with uv into the repository's output\\native-smoke (reused while
 the lock is unchanged); TALYX_NATIVE_PYTHON points at an interpreter that already has the wheel instead.
 """
 from __future__ import annotations
@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.native.environments import SMOKE
+
 pytestmark = pytest.mark.skipif(not os.environ.get("TALYX_NATIVE_SMOKE"), reason="Set TALYX_NATIVE_SMOKE=1 to run native engines")
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,7 +33,7 @@ def interpreter():
         return Path(os.environ["TALYX_NATIVE_PYTHON"])
     lock = (RUNTIME / "strategy.lock").read_text(encoding="utf-8").replace("file:./modules/quant/runtime/", (RUNTIME.as_uri() + "/"))
     key = hashlib.sha256(("3.13.13" + lock).encode()).hexdigest()[:16]
-    target = Path(os.environ["LOCALAPPDATA"]) / "TALYX" / "native-smoke" / f"fees-{key}"
+    target = SMOKE / f"fees-{key}"
     python = target / "Scripts" / "python.exe"
     if not (target / "ready").is_file():
         shutil.rmtree(target, ignore_errors=True)

@@ -23,10 +23,11 @@ from bisect import bisect_left
 from operator import itemgetter
 
 from talyx_sdk import ContractError
+from talyx_sdk.i18n import t
 
 from . import bars as wire_bars
 from .bars import price_format
-from .marketdata import Market, now_ms, pine_period
+from .marketdata import Market, now_ms, pine_period, retry_of
 from .projection import (
     CLOSE,
     CLOSE_TIME,
@@ -76,6 +77,7 @@ class Feed:
         self.terms: asyncio.Task | None = None
         self.whole = asyncio.Event()  # Market's replace no longer says "filling", and the window reached back
         self.news = asyncio.Event()  # set (and renewed) at each replace and status: ``wait_whole`` looks again
+        self.refills: set[asyncio.Task] = set()  # older spans Market could not give yet, asked again at its retryAt
 
     @property
     def raw(self) -> Feed:
@@ -118,7 +120,7 @@ class Feed:
             raise
         except Exception as error:  # noqa: BLE001 -- the chart shows why the series stopped
             LOG.exception("Series %s stopped", self.key)
-            problem = {"code": getattr(error, "code", "unavailable"), "message": str(error)}
+            problem = {"code": getattr(error, "code", "unavailable"), "message": error.message if isinstance(error, ContractError) else t("That didn't go through")}
             await self.take({"type": "status", "state": "failed", "problem": problem, "since": str(now_ms() * 1_000_000)})
 
     async def take(self, item: dict) -> None:
@@ -132,7 +134,7 @@ class Feed:
             self.notify("on_forming")
         else:
             self.status = {"type": "status", "state": item["state"], "problem": item["problem"],
-                           "since": int(item["since"]) // 1_000_000}
+                           "since": int(item["since"]) // 1_000_000, "delayMinutes": item.get("delayMinutes")}
             self.realtime = item["state"] in ("live", "delayed")
             self.renew()
             self.notify("on_status")
@@ -147,7 +149,7 @@ class Feed:
             if self.status is not None and self.status["state"] == "failed":
                 problem = self.status["problem"] or {}
                 raise ContractError(problem.get("code", "unavailable"),
-                                    problem.get("message", "Market stopped the series"), execution="failed")
+                                    problem.get("message") or t("That didn't go through"), execution="failed")
             if latest_rows is not None and len(self.columns["time"]) >= latest_rows:
                 return
             await self.news.wait()
@@ -179,6 +181,12 @@ class Feed:
         self.ready.set()
         self.renew()
         self.notify("on_replaced")
+        if whole and self.columns["time"]:
+            # What Market could not give inside the window (a refusal before the user changed node) is read again
+            # at its retryAt, like a span reached back to; a newer replace supersedes the earlier ones.
+            for task in self.refills:
+                task.cancel()
+            self.refill_later(page, None, self.columns["time"][-1])
         # A request.security window (a long chart's intrabars) goes out with what Market's window holds,
         # so the newest sessions draw at once, then once more reaching back to the chart's first bar (a
         # cold symbol's months of minutes take Market half a minute).
@@ -234,6 +242,7 @@ class Feed:
             older = await asyncio.to_thread(wire_bars.columns, page["columns"])
             if not self.columns["time"] or self.columns["time"][0] != first:
                 continue  # a replace (Market's whole window) or another reach came meanwhile: ask from its first bar
+            self.refill_later(page, older["time"][0] if older["time"] else None, first)
             if not older["time"]:
                 self.has_more_before = False
                 break
@@ -245,6 +254,46 @@ class Feed:
         self.start = self.columns["time"][0] if self.columns["time"] else self.start
         return {"loaded": loaded, "reachedStart": not self.has_more_before, "limitReached": self.limit_reached}
 
+    def refill_later(self, page: dict, start: int | None, end: int) -> None:
+        """A page Market could not wholly give (a span neither its files nor its API gave): at Market's retryAt,
+        that span [the page's first bar or first missing bar, ``end``) is read again and what came is put in."""
+        at = retry_of(page)
+        starts = [start] if start is not None else []
+        starts += [int(gap["start"]) // 1_000_000 for gap in page["gaps"] if gap["reason"] in ("unavailable", "not_fetched")]
+        if at is None or not starts:
+            return
+        task = asyncio.create_task(self.refill(min(starts), end, at))
+        self.refills.add(task)
+        task.add_done_callback(self.refills.discard)
+
+    async def refill(self, start: int, end: int, at: int) -> None:
+        await asyncio.sleep(max(0.0, (at - now_ms()) / 1000))
+        try:
+            page = await self.hub.market.span(self.instrument, self.series, start, end)
+        except ContractError as error:
+            LOG.warning("Could not read %s again from %d to %d: %s", self.key, start, end, error.message)
+            return
+        found = await asyncio.to_thread(wire_bars.columns, page["columns"])
+        times = self.columns["time"]
+        if times and times[0] <= end:  # the window still reaches the span (Market's replace may have moved it on)
+            low, high = bisect_left(times, start), bisect_left(times, end)
+            rows = {times[index]: tuple(self.columns[name][index] for name in COLUMNS) for index in range(low, high)}
+            rows.update((time, tuple(found[name][index] for name in COLUMNS)) for index, time in enumerate(found["time"])
+                        if start <= time < end)
+            if len(rows) > high - low:
+                merged = [rows[time] for time in sorted(rows)]
+                for position, name in enumerate(COLUMNS):
+                    self.columns[name][low:high] = [row[position] for row in merged]
+                drop = len(self.columns["time"]) - self.cap
+                if drop > 0:
+                    for name in COLUMNS:
+                        del self.columns[name][:drop]
+                if not low:
+                    self.has_more_before = page["hasMoreBefore"]
+                    self.start = self.columns["time"][0]
+                self.notify("on_replaced")
+        self.refill_later(page, start, end)
+
     async def backfill(self, *, to: int | None, bars: int | None) -> dict:
         result = await self.extend(to=to, bars=bars)
         if result["loaded"]:
@@ -252,8 +301,10 @@ class Feed:
         return result
 
     async def retry(self) -> None:
-        """Market stops a failed series; the user's retry subscribes again."""
-        if self.status is not None and self.status["state"] == "failed":
+        """Market stops a failed series; the user's retry subscribes again, as it does one still not live after 30 s
+        (the chart then offers Retry: a connection through a proxy node switched away)."""
+        state = self.status["state"] if self.status is not None else None
+        if state == "failed" or state in ("connecting", "recovering") and now_ms() - self.status["since"] >= 30_000:
             await self.close_subscription()
             self.status = None
             await self.subscribe()
@@ -271,6 +322,8 @@ class Feed:
     async def close(self) -> None:
         if self.terms is not None:
             self.terms.cancel()
+        for task in self.refills:
+            task.cancel()
         await self.close_subscription()
 
 

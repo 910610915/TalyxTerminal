@@ -84,7 +84,7 @@ export function LibraryItem({ctx, api, itemId, versionId, tab, refresh, handlers
   return <div className="lb-care">
     <div className="lb-chd">
       <div className="lb-t1"><h3 title={row.name}>{row.name}</h3><span className="lb-sp" />
-        {fixes && retry && <TxButton size="sm" variant="primary" onClick={retry}><TxIcon name="refresh" />{t("Retry now")}</TxButton>}
+        {fixes && retry && <TxButton size="sm" variant="primary" onClick={retry}><TxIcon name="refresh" />{version.failure?.code === "internal" ? t("Retry") : t("Retry now")}</TxButton>}
         {issue?.kind === "up" && row.inputs[0] && <TxButton size="sm" variant="primary" onClick={() => handlers.onOpenVersion(row.inputs[0].versionId)}>{t("Go to the input")}</TxButton>}
         {kind !== "data" && version.state === "producing" && <TxButton size="sm" onClick={() => setSheet("stop")}><TxIcon name="stop" />{t("Stop v{version}", { version: version.version })}</TxButton>}
         {kind !== "data" && version.state === "stopped" && <TxButton size="sm" onClick={resume}><TxIcon name="refresh" />{t("Produce v{version} again", { version: version.version })}</TxButton>}

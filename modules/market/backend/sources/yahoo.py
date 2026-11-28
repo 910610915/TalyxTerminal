@@ -148,7 +148,7 @@ class YahooSource(Source):
         if kind == "actions":
             return await self._actions(symbol, calendar, start, end)
         if kind != "bars":
-            raise MarketError("unsupported", t("Yahoo has no {kind}", kind=kind), source_id=self.id)
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
         interval = _INTERVAL.get(timeframe)
         if interval is None:
             raise MarketError("unsupported", t("Yahoo has no {timeframe} bars", timeframe=timeframe), source_id=self.id)
@@ -277,7 +277,7 @@ class YahooSource(Source):
             return rows
         if kind == "shares":
             return await self.shares(code, market, 0, now_ns())
-        raise MarketError("unsupported", t("{source_id} has no {kind}", source_id=source_id, kind=kind), source_id=source_id)
+        raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=source_id)
 
     # ── live (polled) and quotes ────────────────────────────────────────────
 
@@ -296,12 +296,12 @@ class YahooSource(Source):
                 data = await self._chart(symbol, {"range": "1d", "interval": "1d"})
                 if not announced:
                     announced = True
-                    yield {"type": "subscribed", "mode": "delayed"}
+                    yield {"type": "subscribed", "mode": "delayed", "delayMinutes": data["meta"].get("exchangeDataDelayedBy")}
                 yield {"type": "ticker", "quote": _quote_of_meta(data.get("meta") or {})}
                 await asyncio.sleep(self._pause(calendar))
             return
         if kind != "bars" or timeframe not in _INTERVAL:
-            raise MarketError("unsupported", f"Yahoo has no live {kind} {timeframe or ''}".strip(), source_id=self.id)
+            raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
         intraday = timeframe != "1d"
         announced = False
         while True:
@@ -309,7 +309,7 @@ class YahooSource(Source):
             columns = self._live_rows(data, calendar, timeframe)
             if not announced:
                 announced = True
-                yield {"type": "subscribed", "mode": "delayed"}
+                yield {"type": "subscribed", "mode": "delayed", "delayMinutes": data["meta"].get("exchangeDataDelayedBy")}
             now = now_ns()
             for i in range(bars.length(columns)):
                 row_value = {name: (int(values[i]) if name in ("time", "close_time") else float(values[i]))
@@ -330,7 +330,7 @@ class YahooSource(Source):
         parsed = self._quote_columns(data)
         if parsed is None:
             return bars.empty()
-        return _on_slots(*parsed, calendar, timeframe)
+        return bars.round_raw_prices(_on_slots(*parsed, calendar, timeframe))
 
     async def quotes(self, source_id: str, targets: list[Target], basis: str) -> dict[str, dict]:
         async def one(target: Target):

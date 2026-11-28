@@ -13,8 +13,8 @@ from .materials import acquire, release, run_task
 
 def failure(problem, instrument):
     """Keep Market's code and original text, and identify the affected instrument."""
-    return ContractError(problem["code"], f"{instrument['displaySymbol']}: {problem['message']}",
-                         {"instrumentId": instrument["instrumentId"], "problem": problem}, execution="failed")
+    return ContractError(problem["code"], problem["message"],
+                         {"instrumentId": instrument["instrumentId"], "displaySymbol": instrument["displaySymbol"], "problem": problem}, execution="failed")
 
 
 async def fetch(ctx, selections, since, until, progress):

@@ -55,11 +55,23 @@ intrabars.quiet_empty_periods()  # at import, not in main(): the security childr
 
 
 def color_param(value) -> str:
-    """A colour param as PyneCore's ``Color(text)`` reads it, ``#RRGGBBAA``: #RGB, #RGBA and #RRGGBB are spelled out
-    as the settings do (``Color`` reads three or four digits as a number: #F00 became nearly black)."""
-    digits = value.removeprefix("#") if isinstance(value, str) else ""
+    """A colour param as PyneCore's ``Color(text)`` reads it, ``#RRGGBBAA``, from what an AI or a setting may write:
+    hex with 3, 4, 6 or 8 digits (``Color`` reads #F00 as a number, nearly black), a Pine colour (``red``,
+    ``color.red``) or CSS ``rgb(...)``/``rgba(...)``."""
+    text = value.strip() if isinstance(value, str) else ""
+    named = getattr(lib.color, text.removeprefix("color."), None) if text.isidentifier() or text.startswith("color.") else None
+    if isinstance(named, Color):
+        return f"#{named.r:02X}{named.g:02X}{named.b:02X}{named.a:02X}"
+    if text.lower().startswith(("rgb(", "rgba(")) and text.endswith(")"):
+        parts = [part.strip() for part in text[text.index("(") + 1:-1].split(",")]
+        if len(parts) in (3, 4):
+            red, green, blue = (round(float(part)) for part in parts[:3])
+            alpha = round(float(parts[3]) * 255) if len(parts) == 4 else 255
+            if all(0 <= channel <= 255 for channel in (red, green, blue, alpha)):
+                return f"#{red:02X}{green:02X}{blue:02X}{alpha:02X}"
+    digits = text.removeprefix("#")
     if len(digits) not in (3, 4, 6, 8) or any(digit not in "0123456789abcdefABCDEF" for digit in digits):
-        raise ValueError(f"{value!r} is not a colour; give it as #RRGGBB or #RRGGBBAA")
+        raise ValueError(f"{value!r} is not a colour")
     if len(digits) <= 4:
         digits = "".join(digit * 2 for digit in digits)
     return "#" + digits.upper().ljust(8, "F")
@@ -104,7 +116,13 @@ NEED_SECONDS = float(os.environ.get("TALYX_PINE_NEED_SECONDS", "60"))  # tests s
 
 
 class MissingData(Exception):
-    """A feed a script requests cannot be had; the message says which and why."""
+    """A feed a script requests cannot be had; the message says which and why. ``series`` ([symbol, timeframe, reason,
+    number]) is for Chart to say it in the user's words: "too_many" pairs past the limit (number), "no_bars" within
+    the time (number of seconds); a reason Chart gave (``feed_failed``) is in its words already."""
+
+    def __init__(self, message: str, series: list | None = None):
+        super().__init__(message)
+        self.series = series
 
 
 @contextmanager
@@ -406,7 +424,8 @@ class Instance(threading.Thread):
                   "code": "missing_data" if isinstance(error, MissingData) else "script_error",
                   "message": str(error)[:2000] if isinstance(error, MissingData)
                   else f"{type(error).__name__}: {error}"[:2000],
-                  "line": script_line(error, self.path, self.root)}, self)
+                  "line": script_line(error, self.path, self.root),
+                  **({"series": error.series} if isinstance(error, MissingData) and error.series else {})}, self)
         finally:
             bars.close()  # here, not when the collector gets to it in another thread: a run that stopped holds no lock
             LIVE.discard(self)
@@ -431,7 +450,7 @@ class Instance(threading.Thread):
         key = f"{symbol}@{timeframe}"
         if key not in self.needs and len(self.needs) >= MAX_CONTEXTS:
             raise MissingData(f"request.security({symbol!r}, {timeframe!r}): a script can request at most "
-                              f"{MAX_CONTEXTS} symbol and timeframe pairs")
+                              f"{MAX_CONTEXTS} symbol and timeframe pairs", [symbol, timeframe, "too_many", MAX_CONTEXTS])
         self.needs.add(key)
         with _feeds:
             FAILED.pop(key, None)
@@ -445,7 +464,7 @@ class Instance(threading.Thread):
                     raise MissingData(FAILED[key])
                 if time.monotonic() >= deadline:
                     raise MissingData(f"request.security({symbol!r}, {timeframe!r}): Market sent no bars within "
-                                      f"{NEED_SECONDS:.0f} seconds")
+                                      f"{NEED_SECONDS:.0f} seconds", [symbol, timeframe, "no_bars", round(NEED_SECONDS)])
                 _feeds.wait(deadline - time.monotonic())
 
     def stop(self):

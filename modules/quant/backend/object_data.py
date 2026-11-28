@@ -22,6 +22,7 @@ from talyx_sdk.i18n import t
 from vocabulary.instruments import MarketInstrument
 
 from . import market_inputs as M
+from . import research_inputs
 from .materials import ExportFiles, Materials, plain, read_selection, release
 from .teardown import cleanup
 
@@ -100,19 +101,27 @@ async def pending_daily_close(ctx, instrument, previous, latest):
         gap["reason"] == "not_fetched" and int(gap["start"]) <= opened * M.MS < int(gap["end"]) for gap in page["gaps"])
 
 
-async def resolve_until(ctx, data, *, instruments=None):
+async def resolve_until(ctx, data, *, instruments=None, through=None):
     """Freeze Latest close on the selected calendars at Market's publication cutoffs.
-    An explicit daily pool also waits for any late final bar. Fixed dates keep their requested range."""
+    An explicit daily pool also waits for any late final bar. Fixed dates keep their requested range.
+    `through` (ms) is when a strategy's signal inputs stop being current (library_inputs.signal_end): Latest close stops on that day (each
+    calendar's own) when it is earlier, since after it the strategy has nothing new to act on. One before the start leaves the range as it
+    is, and reading the signal then says it has no values in the period."""
+    return (await resolve_through(ctx, data, instruments=instruments, through=through))[0]
+
+
+async def resolve_through(ctx, data, *, instruments=None, through=None):
+    """resolve_until, and whether the signal's day is the end it resolved to."""
     check_range(data)
     if data.get("until") != "latest":
-        return data
+        return data, False
     from zoneinfo import ZoneInfo
 
     from .research_calendar import boundaries
     items = instruments if instruments else [symbol["instrument"] for symbol in data.get("symbols") or []]
     timeframe = data.get("timeframe") or "1d"
     coverage = await asyncio.gather(*(bar_coverage(ctx, item, timeframe) for item in items))
-    days, pending = [], []
+    days, signal_days, pending = [], [], []
     # Historical index members have individual membership windows; they need not all trade on the last day.
     daily_pool = timeframe == "1d" and not data.get("index")
     for calendar_id in sorted({item["calendarId"] for item in items}):
@@ -121,6 +130,11 @@ async def resolve_until(ctx, data, *, instruments=None):
         scope = "continuous" if calendar_id == "24_7" else "regular"
         zone, found = await boundaries(ctx, calendar_id, timeframe, scope, cutoff - 20 * 86_400_000, cutoff)
         closed = [(opened, closes) for opened, closes in found if closes <= cutoff]
+        if through is not None:
+            # The signal's day is that of the last bar opened by then: a value due on Saturday ends a weekday strategy on Friday.
+            _, before = await boundaries(ctx, calendar_id, timeframe, scope, through - 20 * 86_400_000, through)
+            opened = [start for start, _ in before if start <= through]
+            signal_days.append(datetime.fromtimestamp((opened[-1] if opened else through) / 1000, ZoneInfo(zone)).date().isoformat())
         if closed:
             local_zone = ZoneInfo(zone)
             days.append(datetime.fromtimestamp(closed[-1][0] / 1000, local_zone).date().isoformat())
@@ -130,8 +144,13 @@ async def resolve_until(ctx, data, *, instruments=None):
                     if row["status"] in {"not_stored", "behind", "updating"} and await pending_daily_close(ctx, item, previous, closed[-1]):
                         pending.append(datetime.fromtimestamp(previous / 1000, local_zone).date().isoformat())
                         break
-    until = max(days) if days else yesterday()
-    return {**data, "until": min([until, *pending]), "untilLatest": True}
+    until = min([max(days) if days else yesterday(), *pending])
+    if through is None:
+        return {**data, "until": until, "untilLatest": True}, False
+    # Settings that name no calendar yet (an index before its members are frozen) take the UTC day, as `yesterday` does.
+    stop = max(signal_days) if signal_days else datetime.fromtimestamp(through / 1000, UTC).date().isoformat()
+    stopped = stop < until and not (data.get("since") and stop < data["since"])
+    return {**data, "until": stop if stopped else until, "untilLatest": True}, stopped
 
 
 async def frozen_data(ctx, data, *, progress=None):
@@ -701,8 +720,10 @@ async def prepare(ctx, settings, params_run_id, directory, *, report=None):
                 "stockSessions": str(directory / "stock-sessions.parquet") if "stock-sessions" in writers else None,
                 "instruments": terms, "venues": venues, "barTypes": bar_types, "annualization": annualization,
                 "summary": summary, "sources": sources, "index": index,
-                # what the freeze is of: every series at the revision it was exported at (prepare_reusing checks these)
-                "frozen": {"until": until, "selections": list(wanted.values()), "revisions": {item["series"]["seriesId"]: item["version"] for item in manifest["selections"]}}}
+                # what the freeze is of: every series at the revision it was exported at, and the index's members at theirs (prepare_reusing
+                # checks these)
+                "frozen": {"until": until, "selections": list(wanted.values()), "revisions": {item["series"]["seriesId"]: item["version"] for item in manifest["selections"]},
+                           "research": [index["research"]] if index is not None else []}}
     finally:
         await release(ctx, captured["references"], params_run_id)
 
@@ -722,13 +743,15 @@ async def _prepare_reusing(ctx, settings, params_run_id, directory, kept, *, rep
     import pickle
     import shutil
     files = ("bars.parquet", "prices.parquet", "stock-sessions.parquet")
-    # Earlier freezes inferred the trading tick from observed prices (v1), or wrote times as text and sessions as JSON (v2): prepared again.
-    stored = kept / "prepared-v3.pickle"
+    # Earlier freezes inferred the trading tick from observed prices (v1), wrote times as text and sessions as JSON (v2), or kept no
+    # revision of the index's members (v3): prepared again.
+    stored = kept / "prepared-v4.pickle"
     found = await asyncio.to_thread(lambda: pickle.loads(stored.read_bytes())) if stored.is_file() else None
     if found is not None:
         frozen = found["frozen"]
         current = await M.revisions(ctx, frozen["selections"], frozen["until"])
-        if all(current[key]["revision"] == version for key, version in frozen["revisions"].items()):
+        if all(current[key]["revision"] == version for key, version in frozen["revisions"].items()) \
+                and await research_inputs.unchanged(ctx, frozen["research"]):
             directory.mkdir(parents=True, exist_ok=True)
             for name in files:
                 if (kept / name).is_file():

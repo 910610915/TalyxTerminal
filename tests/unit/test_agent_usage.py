@@ -26,7 +26,7 @@ def test_run_costs_keep_currencies_separate(tmp_path):
     ledger.configure(timezone_name="UTC", monthly_limit=None, currency="CNY")
     updated = ledger.configure_group("g", "w", monthly_limit="5", expected_version=budget["version"])
     # The limit stays in USD; without rates its spending is unknown, with them CNY counts converted (7 CNY = 1 USD).
-    assert updated["currency"] == "USD" and updated["spent"] is None and updated["missingRates"] == ["CNY", "USD"]
+    assert updated["currency"] == "USD" and updated["spent"] is None
     ledger.rates.store("2026-11-25", {"EUR": "1", "USD": "1", "CNY": "7"}, 0)
     assert ledger.group_status("g")["spent"] == "2"
     ledger.close()
@@ -55,18 +55,31 @@ def test_a_limit_counts_spending_in_every_currency_converted(tmp_path):
     ledger.close()
 
 
-def test_a_limit_without_an_exchange_rate_refuses_rather_than_not_count(tmp_path):
-    ledger = UsageLedger(tmp_path / "usage.sqlite")
-    ledger.configure_group("g", "w", monthly_limit="10")
-    context = UsageContext(workspace_id="w", group_id="g", work_run_id="run")
-    ledger.start("cny", "c", "m", price=Price("1", "0", "v", "CNY"), context=context)
-    ledger.finish("cny", {"input_tokens": 1_000_000, "output_tokens": 0})
-    with pytest.raises(ContractError) as refused:
-        ledger.start("next", "c", "m", price=Price("1", "0", "v", "USD"), context=context)
-    assert refused.value.code == "exchange_rate_missing" and refused.value.details["missingRates"] == ["CNY", "USD"]
-    ledger.rates.store("2026-11-25", {"EUR": "1", "USD": "1", "CNY": "7"}, 0)
-    assert ledger.start("next", "c", "m", price=Price("1", "0", "v", "USD"), context=context)
-    ledger.close()
+def test_a_limit_without_exchange_rates_yet_fetches_them_before_the_request(tmp_path):
+    """A new install's first paid request can come before the start's fetch lands: it fetches the rates and goes on."""
+    async def scenario():
+        ledger = UsageLedger(tmp_path / "usage.sqlite")
+        ledger.configure_group("g", "w", monthly_limit="10")
+        context = UsageContext(workspace_id="w", group_id="g", work_run_id="run")
+        ledger.start("cny", "c", "m", price=Price("1", "0", "v", "CNY"), context=context)
+        ledger.finish("cny", {"input_tokens": 1_000_000, "output_tokens": 0})
+        fetched = []
+
+        async def refresh():
+            fetched.append(True)
+            ledger.rates.store("2026-11-25", {"EUR": "1", "USD": "1", "CNY": "7"}, 0)
+        ledger.rates.refresh = refresh
+        assert await ledger.admit("next", "c", "m", price=Price("1", "0", "v", "USD"), context=context)
+        assert fetched == [True] and ledger.group_status("g")["spent"] == str(Decimal(1) / 7)
+        # A currency the ECB does not publish cannot be counted against the limit.
+        ledger.start("xyz", "c", "m", price=Price("1", "0", "v", "XYZ"), context=context)
+        ledger.finish("xyz", {"input_tokens": 1_000_000, "output_tokens": 0})
+        with pytest.raises(ContractError) as refused:
+            await ledger.admit("after", "c", "m", price=Price("1", "0", "v", "USD"), context=context)
+        assert refused.value.code == "exchange_rate_missing" and refused.value.details["missingRates"] == ["XYZ"]
+        assert fetched == [True]  # the rates are there; fetching them again would not add XYZ
+        ledger.close()
+    asyncio.run(scenario())
 
 
 def test_price_cache_reasoning_search_and_unknown_prices(tmp_path):
@@ -217,17 +230,17 @@ def test_dollar_cap_counts_inflight_replies_and_notifies_once_across_restart(tmp
     for identity in ("first","inflight"):
         ledger.start(identity, "c", "m", price=price)
     ledger.finish("first", {"input_tokens":800_000, "output_tokens":100_000})
-    assert ledger.month_spent() == (Decimal("1.00"), [])
+    assert ledger.month_spent() == Decimal("1.00")
     with pytest.raises(ContractError, match="Monthly budget"):
         ledger.start("next", "c", "m", price=price)
     assert ledger.claim_limit_notification()
     ledger.finish("inflight", {"input_tokens":1000,"output_tokens":0})
-    assert ledger.month_spent() == (Decimal("1.001"), [])
+    assert ledger.month_spent() == Decimal("1.001")
     ledger.close()
     ledger = UsageLedger(path)
     assert not ledger.claim_limit_notification()
     assert ledger.start("no_price", "c", "other", price=None)
     ledger.finish("no_price", {"input_tokens":10,"output_tokens":3})
-    assert ledger.month_spent() == (Decimal("1.001"), [])
+    assert ledger.month_spent() == Decimal("1.001")
     ledger.close()
 

@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from talyx_sdk import ContractError
+from talyx_sdk.i18n import t
 
 from modules.market.public.python.client import MarketClient
 from vocabulary.instruments import MarketInstrument, ohlcv_series
@@ -59,7 +60,9 @@ class Market:
         result = []
         for match in await self.matches(symbols):
             if match["status"] not in ("found", "redirect"):
-                raise ContractError(match["status"], f"Could not resolve {match['symbol']}",
+                message = (t("Symbol {symbol} not found", symbol=match["symbol"])
+                           if match["status"] == "not_found" else t("That didn't go through"))
+                raise ContractError(match["status"], message,
                                     {"candidates": match.get("candidates") or []})
             result.append(match["instrument"])
         return result
@@ -118,6 +121,22 @@ class Market:
         """One page of closed bars before a time (Market fetches from its source when needed)."""
         return await self.client.read_series({"instrumentId": instrument["instrumentId"], "series": series, "before": str(before_ms * 1_000_000),
                                      "limit": limit, "fill": "await"})
+
+    async def span(self, instrument: dict, series: dict, start_ms: int, end_ms: int) -> dict:
+        """The closed bars in [start, end) (Market fetches from its source what it still misses)."""
+        return await self.client.read_series({"instrumentId": instrument["instrumentId"], "series": series,
+                                              "start": str(start_ms * 1_000_000), "before": str(end_ms * 1_000_000),
+                                              "limit": 10_000, "fill": "await"})
+
+
+def retry_of(page: dict) -> int | None:
+    """When Market asks its source again for what a page could not give (ms), or None: it gave everything, or no
+    layer of the source reaches what is missing."""
+    times = [int(gap["retryAt"]) for gap in page["gaps"] if gap["reason"] == "unavailable" and gap.get("retryAt")]
+    problem = page["fill"]["problem"]
+    if page["fill"]["state"] in ("partial", "failed") and problem and problem.get("retryAt"):
+        times.append(int(problem["retryAt"]))
+    return min(times) // 1_000_000 if times else None
 
 
 def now_ms() -> int:

@@ -14,7 +14,7 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from . import market_inputs as M
-from . import research_calendar
+from . import research_calendar, research_inputs
 from .materials import ExportFiles, Materials, read_selection, release
 from .object_data import day_ms, frozen_data, none_left, preflight, required_settings
 
@@ -88,7 +88,8 @@ def write_bars(selections, raw_by_id, columns, path, timeframe, zone, index, fil
 
 
 async def unchanged(ctx, info):
-    """Whether Market still has every series of a freeze at the revision it was frozen at (one batch of revision reads)."""
+    """Whether Market still has every series of a freeze at the revision it was frozen at (one batch of revision reads), and the research
+    data frozen with it (the index's members, and the industry and shares a factor's data reads) at theirs."""
     selections = {}
     for item in info["instruments"]:
         for series in (item["series"], M.price_series(item["instrument"], info["timeframe"], False)):
@@ -96,7 +97,9 @@ async def unchanged(ctx, info):
     if set(info["revisions"]) - set(selections):
         return False
     found = await M.revisions(ctx, [selections[key] for key in info["revisions"]], info["until"])
-    return all(found[key]["revision"] == version for key, version in info["revisions"].items())
+    if not all(found[key]["revision"] == version for key, version in info["revisions"].items()):
+        return False
+    return await research_inputs.unchanged(ctx, [*([info["index"]["research"]] if "index" in info else []), *info["research"]])
 
 
 def shared_calendar(schedules, timeframe, calendars="one"):
@@ -200,7 +203,8 @@ async def prepare(ctx, data, owner, directory, *, progress=None, calendars="one"
         info = {"timeframe": timeframe, "annualization": research_calendar.annualization(shared, since, until),
                 "calendarId": calendar_id, "sessionScope": scope, "timezone": zone, "since": since, "until": until,
                 "adjusted": adjusted, "instruments": instruments,
-                "revisions": {item["series"]["seriesId"]: item["version"] for item in captured["manifest"]["selections"]}}
+                "revisions": {item["series"]["seriesId"]: item["version"] for item in captured["manifest"]["selections"]},
+                "research": []}  # research reads frozen with the prices (a factor's industry and shares), besides the index's members
         if calendars == "many" and not timeframe.endswith("d"):
             info["sessionZones"] = {item["column"]: zone_of[item["instrumentId"]] for item in instruments}
         if index is not None:

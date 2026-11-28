@@ -3,7 +3,7 @@ import { t } from "../i18n";
    right rail, the bottom bar; separators are 1px lines. The one overlay a panel has open is rendered here. */
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { ModuleContext } from "@talyx/sdk";
-import { chartEntry, openOverlay, setLayout, setUi, store, undo, useStore, message, reportChartError } from "../store";
+import { chartEntry, openOverlay, setLayout, setUi, store, undo, useStore, chartAction } from "../store";
 import { ChartCell } from "../chart/ChartCell";
 import type { ChartBinding, BindingEvents } from "../chart/binding";
 import { arrangement } from "../chart/layouts";
@@ -81,7 +81,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
     const keys = `${event.altKey ? "alt+" : ""}${event.shiftKey ? "shift+" : ""}${event.key.toLowerCase()}`;
     if ((event.ctrlKey || event.metaKey) && (event.key === "z" || event.key === "y")) {
       event.preventDefault();
-      void undo(ctx, active, event.key === "y" || event.shiftKey).catch(error => reportChartError(active, message(error)));
+      void chartAction(active, () => undo(ctx, active, event.key === "y" || event.shiftKey));
     } else if (SHORTCUT_TOOLS[keys]) {
       event.preventDefault();
       setUi(panelId, { tool: SHORTCUT_TOOLS[keys] });

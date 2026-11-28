@@ -86,8 +86,7 @@ export function NotificationsSection() {
       const result = await call<Deliveries>("test", { channelId: channel.id });
       const delivery = result.deliveries[0];
       note(channel.id, delivery.status === "sent" ? { tone: "muted", text: t("Test sent. Check your phone.") }
-        : delivery.status === "failed" ? { tone: "error", text: delivery.error ? t("Test failed: {error}", { error: delivery.error }) : t("Test failed.") }
-        : { tone: "error", text: t("{value}: the service didn't confirm the test{value2}.", { value: statusLabels()[delivery.status], value2: delivery.error ? ` (${delivery.error})` : "" }) });
+        : delivery.error ? { tone: "error", text: delivery.error } : null);
       await refresh();
     } catch (reason) { note(channel.id, { tone: "error", text: errorText(reason) }); }
     finally { setBusy(null); setTesting(null); }
@@ -104,8 +103,8 @@ export function NotificationsSection() {
       {channels?.length === 0 && <TxEmpty title={t("No phone channels")} />}
       {channels?.map(channel => <div key={channel.id}>
         <TxRow title={channel.name} tone={channel.enabled ? "default" : "off"}
-          // A test's own result shows under the row, so the last failure isn't repeated beside it.
-          detail={channel.lastDelivery?.status === "failed" && !notes[channel.id] ? <>{channelDetail(channel)} · <span className="tx-error">{channel.lastDelivery.error}</span></> : channelDetail(channel)}>
+          detail={notes[channel.id] ? <span className={notes[channel.id].tone === "error" ? "tx-error" : "tx-muted"}>{notes[channel.id].text}</span>
+            : channel.lastDelivery?.error ? <span className="tx-error">{channel.lastDelivery.error}</span> : channelDetail(channel)}>
           <div className="tx-row tx-nowrap">
             <TxButton size="sm" disabled={busy !== null || !channel.enabled} onClick={() => void test(channel)}>{testing === channel.id ? t("Sending…") : t("Send test")}</TxButton>
             <TxSwitch hideLabel label={t("{name} on", { name: channel.name })} checked={channel.enabled} disabled={busy !== null} onCheckedChange={next => void save(channel, next)} />
@@ -115,7 +114,6 @@ export function NotificationsSection() {
             ]} />
           </div>
         </TxRow>
-        {notes[channel.id] && <TxSettingsNote tone={notes[channel.id].tone}>{notes[channel.id].text}</TxSettingsNote>}
       </div>)}
     </TxSettingsGroup>
     {sections.map(section => {

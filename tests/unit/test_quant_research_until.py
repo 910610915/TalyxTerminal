@@ -224,7 +224,7 @@ EXEMPT = {("object_store.py","checked_settings"):"checks that an existing held-o
           ("model_runs.py", "named"): "names a run's recorded settings, resolved when it started",
           ("run_materials.py", "read"): "a run's recorded data, resolved when it started",
           ("strategy_views.py", "data_of"): "shows a run's settings; 'latest' falls back to the day the run read to",
-          ("strategy_views.py", "signal_gaps"): "a run's prepared data summary (record['data']), whose until is the day it read to in ms"}
+          ("strategy_settings.py", "cut_data"): "takes data settings already resolved (object_runs.prepare_data, object_sweeps.plan)"}
 
 
 def test_every_place_that_reads_a_data_settings_until_goes_through_resolve_until():
@@ -233,7 +233,7 @@ def test_every_place_that_reads_a_data_settings_until_goes_through_resolve_until
         body = ast.unparse(function) if function is not None else ""
         if (name, getattr(function, "name", None)) in EXEMPT:
             continue
-        if "resolve_until" not in body and "frozen_data" not in body and "resolved" not in text:
+        if not any(word in body for word in ("resolve_until", "resolve_through", "resolve_latest", "frozen_data")) and "resolved" not in text:
             unresolved.append(f"{name}:{line} {text}['until']")
     assert not unresolved, "reads of a data setting's until that do not resolve 'latest' first:\n" + "\n".join(unresolved)
 

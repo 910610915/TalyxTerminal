@@ -61,15 +61,10 @@ async def summary(services, record):
                 store.lists.members(data["list"]) if data.get("list") else data.get("symbols") or []
             )
         ]
-        traded = (
-            "stock"
-            if data.get("index")
-            else strategy_settings.traded(instruments)
-            if instruments
-            else "perpetual"
-        )
+        traded = "stock" if data.get("index") else strategy_settings.traded(instruments) if instruments else None
         account = saved.get("account") or {}
-        effective["run"] = strategy_settings.effective(
+        # The defaults follow what is traded: before any data is chosen there are none (not a crypto account), only what was set.
+        effective["run"] = effective["run"] if traded is None else strategy_settings.effective(
             traded,
             saved.get("run"),
             account,

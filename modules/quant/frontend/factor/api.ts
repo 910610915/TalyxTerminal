@@ -43,6 +43,7 @@ export interface FactorStep { name: string; state: "running" | "done" | "failed"
   /** The data step's count now (each has its own total): names checked, prices fetched, series exported, prices checked; and when it began. */
   phase?: "names" | "prices" | "export" | "checking"; phaseStartedAt?: number }
 export interface FactorFailure {
+  internalDetails?: Record<string, unknown>;
   stage: "data" | "code" | "compute"; title: string; message: string; retry?: number; kept?: number;
   file?: string | null; line?: number | null; traceback?: string; formula?: FormulaError;
 }

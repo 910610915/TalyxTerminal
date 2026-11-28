@@ -36,6 +36,10 @@ class SourceLanguage:
         While it is being prepared in the background the editor gets paths only (or the previous environment's, until the new one is ready)."""
         effective = self.packages.effective(kind)
         ready = self.ready.get(kind)
+        if ready is not None and not Path(ready[1]["interpreterPath"]).is_file():
+            # Its folder was deleted since: it is prepared again, and the editor gets paths only meanwhile.
+            del self.ready[kind]
+            ready = None
         if (ready is None or ready[0] != effective["digest"]) and self.preparing.get((kind, effective["digest"])) is None:
             key = (kind, effective["digest"])
             task = asyncio.get_running_loop().create_task(self.prepare(kind, effective))   # for every workspace's editor

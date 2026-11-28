@@ -68,6 +68,7 @@ class FactorData:
         self.ctx, self.root, self.lists, self.library, self.clock = ctx, Path(root), lists, library, clock
         self.root.mkdir(parents=True, exist_ok=True)
         self.locks = {}
+        self.listening = {}  # key -> the reports of every caller asking for that freeze: one preparation, everyone hears where it is
         self.in_use = {}
         self.renamed = None
         self.pruned_at = 0
@@ -85,8 +86,9 @@ class FactorData:
 
     def key(self, data, calendars="one", facts=True):
         """The freeze these settings share; one made without industry and shares (`facts=False`) is its own."""
-        # format 2: index members are kept once and named by place in each interval (freezes before it are made again)
-        return digest({"selection": self.selection(data), "calendars": calendars, "format": 2, **({} if facts else {"facts": False})})[:24]
+        # format 2: index members are kept once and named by place in each interval; format 3: the revisions of the research data read
+        # (members, industry, shares) are kept to check reuse by (freezes before either are made again)
+        return digest({"selection": self.selection(data), "calendars": calendars, "format": 3, **({} if facts else {"facts": False})})[:24]
 
     async def calendar_items(self, data):
         if data.get("until") != "latest":
@@ -121,13 +123,26 @@ class FactorData:
         shares) freezes the prices alone."""
         resolved = await self.resolve(data)
         key = self.key(resolved, calendars, facts)
+        # A caller waiting while another prepares the same freeze (a model's check behind a run's, or the library's) hears that preparation.
+        listening = self.listening.setdefault(key, [])
+        if report is not None:
+            listening.append(report)
+        try:
+            return await self._prepared(key, resolved, lambda *args, **kwargs: [heard(*args, **kwargs) for heard in list(listening)], calendars, facts)
+        finally:
+            if report is not None:
+                listening.remove(report)
+            if not listening:
+                self.listening.pop(key, None)
+
+    async def _prepared(self, key, resolved, report, calendars, facts):
         async with self.locks.setdefault(key, asyncio.Lock()):
             previous = await asyncio.to_thread(self.ready, key)
             if previous is not None and await self.unchanged(previous):
                 return {**previous, "how": "unchanged"}
             staging = self.root / f".preparing-{key}-{uuid4().hex}"
             try:
-                candidate = await self._prepare(key, resolved, report or (lambda rows, stage, done=None, progress=None: None), staging, calendars, facts)
+                candidate = await self._prepare(key, resolved, report, staging, calendars, facts)
                 if previous is not None and previous["fingerprint"] == candidate["fingerprint"]:
                     return {**previous, "how": "unchanged"}
                 if previous is not None:
@@ -189,7 +204,9 @@ class FactorData:
                 extras = await self._facts(instruments, priced, rows, directory, info["since"], info["until"],
                                            info["adjusted"], info["timeframe"], report)
             else:
-                extras = {"industry": None, "shares": None, "describe": await research_inputs.describe(self.ctx, instruments), "kinds": [], "notes": []}
+                extras = {"industry": None, "shares": None, "describe": await research_inputs.describe(self.ctx, instruments), "kinds": [], "notes": [],
+                          "reads": []}
+            info["research"] = extras["reads"]
             notes = [*extras["notes"], *fact_notes(rows, extras["kinds"])]
             stopped = await asyncio.to_thread(ended_names, prepared["research"]["barsPath"])
             if stopped:
@@ -205,7 +222,7 @@ class FactorData:
             extras_value = {"industry": extras["industry"], "shares": extras["shares"], "notes": notes}
             await asyncio.to_thread(_write_json, directory / "extras.json", extras_value)
             first, last, bars = await asyncio.to_thread(_bar_range, prepared["research"]["barsPath"])
-            fingerprint = digest({"revisions": info["revisions"], "index": info.get("index"), "facts": extras_value,
+            fingerprint = digest({"revisions": info["revisions"], "index": info.get("index"), "facts": extras_value, "research": info["research"],
                                   "instruments": [item["instrumentId"] for item in info["instruments"]]})
             info["fingerprint"] = fingerprint
             await asyncio.to_thread(_write_json, directory / "info.json", info)
@@ -241,15 +258,16 @@ class FactorData:
         times in ms, None where open) and each name's share counts by announcement."""
         described = await research_inputs.describe(self.ctx, instruments)
         fields = {item["key"]: item for item in described["fields"]}
-        industry, shares, notes = {}, {}, []
+        industry, shares, notes, reads = {}, {}, [], []
         eligible = [(instrument, row) for instrument, row in zip(instruments, priced_rows, strict=True)
                     if instrument["assetClass"] in INDUSTRY_CLASSES]
         kinds = [kind for field, kind in (("industry", "classification"), ("shares", "shares")) if fields[field]["basis"] is not None] if eligible else []
         ticker_of = {instrument["instrumentId"]: row for instrument, row in eligible}
         if "classification" in kinds:
             # Market reads A shares' industry on each quarter's date (one request a date for the whole market) and keeps what it read.
-            found, problems = await research_inputs.industries(self.ctx, [instrument for instrument, _ in eligible], since, until,
-                                                              progress=lambda value: report(rows, "facts", 0, value))
+            found, problems, frozen = await research_inputs.industries(self.ctx, [instrument for instrument, _ in eligible], since, until,
+                                                                      progress=lambda value: report(rows, "facts", 0, value))
+            reads.append(frozen)
             for identity, problem in problems.items():
                 if problem["code"] not in {"unsupported", "no_data", "not_found"}:
                     raise ContractError(problem["code"], problem["message"], problem)
@@ -271,11 +289,14 @@ class FactorData:
                 _fact_note(ticker_of[failure["instrumentId"]], problem["message"])
         gate = asyncio.Semaphore(FETCHING)
         finished = 0
+        request = {"data": "shares", "end": research_inputs.timestamp(until)}
+        frozen_shares = research_inputs.frozen_read(request, [])
         async def one(instrument, row):
             nonlocal finished
             async with gate:
-                found = await research_inputs.read_pages(self.ctx, {"data": "shares", "symbols": [instrument["instrumentId"]],
-                    "end": research_inputs.timestamp(until), "asOf": research_inputs.timestamp(until), "fill": "none"})
+                found = await research_inputs.read_pages(self.ctx, {**request, "symbols": [instrument["instrumentId"]],
+                    "asOf": research_inputs.timestamp(until), "fill": "none"})
+                frozen_shares["revisions"].update(research_inputs.revisions_of(found["coverage"]))
                 self._fact_problem(found, row)
                 counts = [(research_inputs.milliseconds(entry["knownAt"]), float(entry["shares"]))
                           for entry in found["rows"] if entry["kind"] == "outstanding"]
@@ -291,7 +312,9 @@ class FactorData:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
-        return {"industry": industry or None, "shares": shares or None, "describe": described, "kinds": kinds, "notes": notes}
+        if "shares" in kinds:
+            reads.append(frozen_shares)
+        return {"industry": industry or None, "shares": shares or None, "describe": described, "kinds": kinds, "notes": notes, "reads": reads}
 
     @staticmethod
     def _fact_problem(found, row):

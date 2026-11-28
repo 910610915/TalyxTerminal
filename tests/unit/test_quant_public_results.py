@@ -307,6 +307,22 @@ def test_explicit_first_strategy_pin_uses_the_declared_parameter_and_version(tmp
     asyncio.run(scenario())
 
 
+def test_a_strategy_with_no_data_yet_has_no_market_defaults(tmp_path, monkeypatch):
+    # "Top N by signal" comes without data: what it will trade decides its account, exchange and costs, so it shows none of them yet (it showed a crypto account).
+    from tests.unit.test_quant_factor_runs import services
+
+    async def scenario():
+        ctx, shell, _ = services(tmp_path, monkeypatch, [])
+        act = public_actions(ctx, shell, monkeypatch)
+        try:
+            obj = await act("create_object", {"kind": "strategy", "preset": "ranked"})
+            assert obj["effective"]["run"] == {}
+        finally:
+            shell.store.records.close()
+
+    asyncio.run(scenario())
+
+
 def test_factor_run_receipts_and_library_versions(tmp_path, monkeypatch):
     from tests.unit.quant_library_fakes import factor_spec
     from tests.unit.test_quant_factor_runs import services, settled

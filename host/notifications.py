@@ -25,8 +25,8 @@ from talyx_sdk.network import (
     NetworkConfigurationError,
     NetworkRouteChanged,
     await_network_route,
+    proxy_fingerprint,
     system_client_session,
-    system_http_proxy_url,
 )
 
 __all__ = ["ChannelSecrets", "Toasts", "NotificationService"]
@@ -97,12 +97,12 @@ def request_body(kind, settings, credentials, title, body):
 
 
 async def send_http(url, payload):
-    proxy = system_http_proxy_url()
+    fingerprint = proxy_fingerprint()
 
     async def post():
         async with system_client_session(timeout=aiohttp.ClientTimeout(total=20)) as session:
             async with session.post(url, data=encoded(payload).encode("utf-8"),
-                                    headers={"Content-Type": "application/json"}, proxy=proxy,
+                                    headers={"Content-Type": "application/json"},
                                     allow_redirects=False) as response:
                 try:
                     await response.content.readexactly(65_537)
@@ -116,33 +116,43 @@ async def send_http(url, payload):
                     result = None
                 return response.status, result
 
-    return await await_network_route(post, proxy)
+    return await await_network_route(post, fingerprint)
+
+
+def delivery_error(code):
+    if code == "unreachable":
+        return t("Couldn't reach the channel. Check your network or proxy.")
+    if code == "unconfirmed":
+        return t("May have been delivered; no confirmation")
+    if code == "refused":
+        return t("The channel refused the message. Check its settings.")
+    return None
 
 
 def response_status(kind, status, result):
     if status == 429:
-        return "retry", t("The channel rate limit was reached")
+        return "retry", "refused"
     if not 200 <= status < 300:
-        return ("unknown" if status >= 500 else "failed"), t("Channel returned HTTP {status}", status=status)
+        return ("unknown" if status >= 500 else "failed"), ("unconfirmed" if status >= 500 else "refused")
     if not isinstance(result, dict):
-        return "unknown", t("The channel returned no verifiable delivery receipt")
+        return "unknown", "unconfirmed"
     if kind == "telegram":
         if result.get("ok") is True and isinstance(result.get("result"), dict) and "message_id" in result["result"]:
             return "sent", None
         code = result.get("error_code")
         if type(code) is not int:
-            return "unknown", t("Telegram did not return a message receipt")
-        return ("retry" if code == 429 else "failed"), t("Telegram rejected the message (code {code})", code=code)
+            return "unknown", "unconfirmed"
+        return ("retry" if code == 429 else "failed"), "refused"
     if kind == "feishu":
         code = result.get("code")
         if type(code) is not int:
-            return "unknown", t("Feishu did not return a message receipt")
+            return "unknown", "unconfirmed"
         if code == 0:
             return "sent", None
-        return ("retry" if code == 11232 else "failed"), t("Feishu rejected the message (code {code})", code=code)
+        return ("retry" if code == 11232 else "failed"), "refused"
     if isinstance(result.get("id"), str):
         return "sent", None
-    return "unknown", t("Discord did not return a message receipt")
+    return "unknown", "unconfirmed"
 
 
 class Toasts:
@@ -253,7 +263,7 @@ class NotificationService:
                            "revision": row["revision"], "settings": json.loads(row["settings"]),
                            "configured": configured, "credentialMask": "••••" if configured else None,
                            "lastDelivery": {"producer": last["producer"], "notificationId": last["notification_id"],
-                                            "status": last["status"], "error": last["error"], "updatedAt": last["updated_at"]} if last else None})
+                                            "status": last["status"], "error": delivery_error(last["error"]), "updatedAt": last["updated_at"]} if last else None})
         return result
 
     def _configure(self, args):
@@ -297,7 +307,7 @@ class NotificationService:
 
     def _cancel_pending(self, channel_id):
         self.db.execute("UPDATE deliveries SET status='cancelled',updated_at=?,error=? WHERE channel_id=? AND status='pending'",
-                        (now(), "Channel configuration changed", channel_id))
+                        (now(), None, channel_id))
 
     def _send(self, producer, args):
         if set(args) - {"notificationId", "channelIds", "title", "body", "navigation"}:
@@ -332,7 +342,7 @@ class NotificationService:
             raise ContractError("not_found", t("Notification does not belong to this producer"))
         return {"producer": producer, "notificationId": notification_id, "deliveries": [
             {"channelId": row["channel_id"], "status": row["status"], "attempts": row["attempts"],
-             "createdAt": row["created_at"], "updatedAt": row["updated_at"], "error": row["error"],
+             "createdAt": row["created_at"], "updatedAt": row["updated_at"], "error": delivery_error(row["error"]),
              "truncated": bool(row["truncated"])} for row in rows]}
 
     async def test(self, channel_id):
@@ -356,7 +366,7 @@ class NotificationService:
         def unknown():
             with self.db:
                 self.db.execute("UPDATE deliveries SET status='unknown',updated_at=?,error=? WHERE status='sending'",
-                                (now(), "Host stopped before a delivery receipt was recorded"))
+                                (now(), "unconfirmed"))
         await self._io(unknown)
         self.worker = asyncio.create_task(self._run(), name="notification-delivery")
 
@@ -410,23 +420,23 @@ class NotificationService:
             for attempt in range(row["attempts"] + 1, 4):
                 prepared = await self._io(self._prepare, key, row, attempt)
                 if prepared is None:
-                    await self._status(key, "cancelled", "Channel configuration changed")
+                    await self._status(key, "cancelled", None)
                     return
                 kind, url, payload, truncated = prepared
                 try:
                     status, result = await self.sender(url, payload)
                     state, error = response_status(kind, status, result)
                 except aiohttp.ClientConnectorError:
-                    state, error = "retry", "The channel could not be reached before sending"
+                    state, error = "retry", "unreachable"
                 except (TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, NetworkRouteChanged):
-                    state, error = "unknown", "Delivery may have reached the channel; no receipt was confirmed"
+                    state, error = "unknown", "unconfirmed"
                 if state != "retry" or attempt == 3:
                     await self._status(key, "failed" if state == "retry" else state, error, truncated=truncated)
                     return
                 await self._status(key, "pending", error, truncated=truncated)
                 await asyncio.sleep(attempt)
         except (ContractError, NetworkConfigurationError) as error:
-            await self._status(key, "failed", error.message if isinstance(error, ContractError) else "System network route is unavailable", truncated=truncated)
+            await self._status(key, "failed", "refused" if isinstance(error, ContractError) else "unreachable", truncated=truncated)
         except asyncio.CancelledError:
             # Stopping: what was being sent may have reached the channel, so it is recorded as unknown, never resent.
             def stopped():
@@ -434,6 +444,6 @@ class NotificationService:
                 if status == "sending":
                     with self.db:
                         self.db.execute("UPDATE deliveries SET status='unknown',updated_at=?,error=?,truncated=? WHERE producer=? AND notification_id=? AND channel_id=?",
-                                        (now(), "Host stopped before a delivery receipt was recorded", int(truncated), *key))
+                                        (now(), "unconfirmed", int(truncated), *key))
             self.thread.submit(stopped).result()
             raise

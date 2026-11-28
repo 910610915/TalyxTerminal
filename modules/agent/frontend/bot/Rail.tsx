@@ -111,7 +111,6 @@ function Overview({ bot, onPage, onBot, onPrefill }: { bot: Bot; onPage: (page: 
         {bot.spend.limit !== null && <span className="bot-line-sub">{t("of {amount} limit", { amount: money(bot.spend.limit, bot.spend.currency) })}</span>}
       </div>
       {bot.spend.limit !== null && bot.spend.month !== null && <TxProgress value={bot.spend.limit ? bot.spend.month / bot.spend.limit * 100 : 100} className="bot-meter" />}
-      {bot.spend.limit !== null && bot.spend.month === null && <span className="bot-line-sub">{t("No exchange rate for {currencies} yet", { currencies: bot.spend.missingRates.join(", ") })}</span>}
       <div className="bot-spend-parts">{bot.spend.parts.map(part => <div key={part.label} className="bot-spend-part">
         <span className="bot-line-title">{part.label}</span><span className="bot-line-sub">{part.runs === 1 ? t("1 run") : t("{count} runs", { count: part.runs })}</span><span className="bot-spend-amount">{byCurrency(part) || "—"}</span>
       </div>)}</div>

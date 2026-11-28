@@ -451,7 +451,8 @@ class FactorRuns:
     async def retry(self, identity):
         """Run a run again that stopped while fetching prices: the names fetched are kept, only the rest are asked for."""
         record = self.read(identity)
-        if record["state"] != "failed" or (record.get("failure") or {}).get("stage") != "data":
+        if record["state"] != "failed" or ((record.get("failure") or {}).get("stage") != "data"
+                and (record.get("error") or {}).get("code") != "internal_error"):
             raise ContractError("invalid_input", t("Only a run that stopped while fetching prices can be retried."))
         if identity in self.tasks:
             raise ContractError("conflict", t("This run is already running."))
@@ -550,9 +551,9 @@ class FactorRuns:
             import logging
             logging.getLogger(__name__).exception("Factor run failed (%s)", identity)
             # The message names what broke, never a folder or an internal id: those stay in Quant's log.
-            message = f"Quant hit an internal error ({type(error).__name__}) and stopped this run; the details are in Quant's log."
+            message = t("The run stopped unexpectedly")
             ending = {"state": "failed", "message": message, "failure": {"stage": "compute", "title": t("stopped"), "message": message},
-                      "error": {"stage": "compute", "code": "internal_error", "message": message}}
+                      "error": {"stage": "compute", "code": "internal_error", "message": message, "details": {"reason": str(error), "exceptionType": type(error).__name__}}}
         finally:
             self.tasks.pop(identity, None)
             if ending:
@@ -692,6 +693,8 @@ class FactorRuns:
             self.data.in_use[held] = self.data.in_use.get(held, 1) - 1
         if not answer.get("ok"):
             failure = answer.get("failure") or {"stage": "compute", "title": t("stopped"), "message": t("The run failed.")}
+            if failure.get("code") == "internal_error":
+                raise ContractError("internal_error", failure["message"], failure["details"])
             raise ContractError("invalid_input" if failure.get("stage") == "code" else "unavailable", failure["message"], {"failure": failure})
         return answer
 
