@@ -668,6 +668,8 @@ class Release(Model):
     notes: str = Field(description="What changed, as the release says (Markdown)")
     publishedAt: str | None
     installer: bool = Field(description="Whether the release has a Windows installer with a published SHA-256, so TALYX can download and install it itself")
+    size: int | None = Field(description="How many bytes updating downloads: the update package (the program alone) when the "
+                                         "dependencies installed here are the ones it was built for, else the full installer; null without one")
 
 
 class UpdateDownload(Model):

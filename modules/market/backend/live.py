@@ -14,9 +14,16 @@ unsent appends pass 500 rows or 1 MB they collapse into one ``replace`` built wh
 sent. Until the source first goes live a session is ``connecting`` (failed attempts keep
 it there, with the problem). Recovery is Market's: a lost connection is ``recovering``; after the source
 resubscribes, the gap is filled through ``history`` and the rows go out as append
-(or replace when many), then ``live``. A closed row sent before the source's publish
-cutoff is provisional: once past it, the upstream fetches it from history and sends a
-replace when the final values differ.
+(or replace when many), then ``live``. What such a catch-up or the opening window could not
+get (the source refusing it, a failed request) is a hole the session asks for again, at the
+span's retry time or after a backoff, and every consumer gets a replace once it came. A
+closed row sent before the source's publish cutoff is provisional: once past it, the
+upstream fetches it from history and sends a replace when the final values differ.
+
+A series stored on another period than the live one (five-minute bars from the one-minute
+stream) sends the bars it built as appends; they are not stored as its bars, so the session
+keeps them and puts them in every later replace where its store does not hold the bar: a
+subscriber joining a running session gets what one open all along holds.
 """
 
 from __future__ import annotations
@@ -66,6 +73,16 @@ def live_periods(row: dict | None) -> list[str]:
     if "livePeriods" in row:
         return list(row["livePeriods"])
     return [period["timeframe"] for period in row.get("periods", [])]
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
 
 
 # ── consumer ───────────────────────────────────────────────────────────────
@@ -153,28 +170,32 @@ class WindowFill:
     leaves the files). Replaces after that are what is stored; the tail is the live catch-up's.
     """
 
-    def __init__(self, session):
+    def __init__(self, session, missed=None):
         self.session = session
+        self.missed = missed  # called with the span of the window the fill could not get
         self.task: asyncio.Task | None = None
         self.done = asyncio.Event()  # the window is filled (or needed no filling)
         self.opening = asyncio.Lock()  # consumers opening together: one fill
 
-    async def page(self, extra=None) -> dict:
+    async def page(self, extra=None, sent=None) -> dict:
         session = self.session
         data = session.market.data
         start = getattr(session, "start", None)
         async with self.opening:
             if self.done.is_set():
                 return await data.page(session.instrument, session.series, start=start, limit=session.warmup,
-                                       fill="none", environment=session.environment, extra=extra)
+                                       fill="none", environment=session.environment, extra=extra, sent=sent)
             try:
                 page = await data.page(session.instrument, session.series, start=start, limit=session.warmup,
-                                       fill="filling", environment=session.environment, extra=extra)
+                                       fill="filling", environment=session.environment, extra=extra, sent=sent)
             except MarketError:
                 self.done.set()  # no plan for the series: replaces read what is stored
                 raise
             if page["fill"]["state"] != "filling":
                 self.done.set()
+                if page["fill"]["problem"] is not None and self.missed is not None:
+                    w_start, w_end, _ = data.window(session.instrument, session.series, start, None, None, session.warmup)
+                    self.missed(w_start, data.reach_end(session.plan, w_end, now_ns()))
             elif self.task is None:
                 self.task = asyncio.ensure_future(self._fill(start))
                 session.market.track_task(self.task)
@@ -187,6 +208,7 @@ class WindowFill:
         plan = await in_worker(data.plan, session.instrument, session.series, start, environment=session.environment)
         # The newest page first, at the opening's priority: the chart waits for its newest bars. What it does not give
         # (the source failing or refusing it) the window fill asks for again and reports.
+        newest = Fill("not_needed")
         with contextlib.suppress(MarketError):
             newest = await data.fill_newest(plan, start, end, session.environment)
             if newest.state in ("done", "partial") and (await in_worker(data.held, plan, start, end))[0].state == "filling":
@@ -201,6 +223,9 @@ class WindowFill:
                 result = Fill("failed", exc.problem())
         finally:
             PRIORITY.reset(token)
+        if ((result.problem or newest.problem) is not None or
+                await in_worker(data.waiting_problem, plan, start, end) is not None) and self.missed is not None:
+            self.missed(start, data.reach_end(plan, end, now_ns()))
         self.done.set()
         session.broadcast({"type": "_replace", "fill": result.wire()})
 
@@ -232,11 +257,19 @@ class SeriesSession:
         self.revision: int | None = None
         self.state, self.problem, self.since = "connecting", None, now_ns()
         self._poller: asyncio.Task | None = None
-        self.window = WindowFill(self)
+        self.window = WindowFill(self, self.missed)
+        self.sent: bars.Columns = bars.empty()  # bars built from another base's live rows and sent (see the module)
+        self.holes: list[tuple[int, int]] = []  # spans of the window the source did not give, asked for again
+        self._mender: asyncio.Task | None = None
+        self._mend_wake = asyncio.Event()
+        self.closer: asyncio.Task | None = None
 
     # consumers
 
     def add(self) -> Consumer:
+        if self.closer is not None:
+            self.closer.cancel()
+            self.closer = None
         consumer = Consumer(self)
         consumer.push({"type": "_replace"})
         consumer.push(self.status_item())
@@ -245,7 +278,13 @@ class SeriesSession:
 
     def remove(self, consumer: Consumer) -> None:
         self.consumers.discard(consumer)
+        if not self.consumers and self.closer is None:
+            self.closer = asyncio.ensure_future(self._close_later())
+
+    async def _close_later(self) -> None:
+        await asyncio.sleep(self.live.grace)
         if not self.consumers:
+            self.closer = None
             self.live.session_idle(self)
 
     def broadcast(self, item: dict) -> None:
@@ -290,10 +329,11 @@ class SeriesSession:
         await upstream.attach(self)
 
     async def end(self) -> None:
-        if self._poller:
-            self._poller.cancel()
-            with contextlib.suppress(BaseException):
-                await self._poller
+        for task in (self._poller, self._mender, self.closer):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
         await self.window.stop()
         if self.upstream is not None:
             self.upstream.detach(self)
@@ -318,12 +358,14 @@ class SeriesSession:
         return None
 
     async def build_replace(self) -> dict:
+        sent = None if self.same_base() else self.sent
         try:
-            page = await self.window.page(extra=self._unwritten)
+            page = await self.window.page(extra=self._unwritten, sent=sent)
         except MarketError as exc:  # the stored rows go out with the source's reason on the status
             self.set_status("failed" if exc.code in FATAL else self.state, exc.problem())
             page = await self.market.data.page(self.instrument, self.series, start=self.start, limit=self.warmup,
-                                               fill="none", environment=self.environment, extra=self._unwritten)
+                                               fill="none", environment=self.environment, extra=self._unwritten,
+                                               sent=sent)
         times = page["columns"]["time"]
         if times:
             last = int(times[-1])
@@ -390,6 +432,9 @@ class SeriesSession:
         if not bars.length(rows):
             return
         self.last_closed = int(rows["time"][-1])
+        if not self.same_base():
+            sent = bars.merge(self.sent, rows)
+            self.sent = bars.take(sent, slice(max(bars.length(sent) - self.warmup, 0), None))
         self.broadcast({"type": "append", "columns": bars.to_wire(rows),
                         "revision": self.market.data.revision(self.plan)})
 
@@ -435,9 +480,11 @@ class SeriesSession:
         end = data.closed_until(self.instrument, self.target, data.published_through(self.plan, now))
         if (fill_self or not self.same_base()) and self.plan.source_id is not None and start < end:
             try:
-                await data.fill(self.plan, start, end, limit=CATCH_UP_REQUESTS)
+                result = await data.fill(self.plan, start, end, limit=CATCH_UP_REQUESTS)
             except MarketError as exc:
-                self.problem = exc.problem()
+                result = Fill("failed", exc.problem())
+            if result.problem is not None:
+                self.missed(start, end)
         revision = data.revision(self.plan)
         if self.revision is not None and revision != self.revision and self._adjusted():
             self.revision = revision
@@ -464,6 +511,73 @@ class SeriesSession:
 
     def _adjusted(self) -> bool:
         return self.series.adjustment in ("split", "split_dividend")
+
+    # holes
+
+    def missed(self, start: int, end: int) -> None:
+        """[start, end) of the window was asked for and not all given (refused, a failed request): it is asked for
+        again until held, and every consumer gets a replace each time more of it came. On another base than the live
+        one a hole is whole bars of the series."""
+        if start >= end:
+            return
+        if not self.same_base():
+            start, end = self.period_of(start)[0], self.period_of(end - 1)[1]
+        start = max(start, self.window_start(now_ns()))
+        if start >= end:
+            return
+        holes = _merge_spans([*self.holes, (start, end)])
+        changed = holes != self.holes
+        self.holes = holes
+        if self._mender is None or self._mender.done():
+            self._mender = asyncio.ensure_future(self._mend())
+            self.market.track_task(self._mender)
+        elif changed:
+            self._mend_wake.set()
+
+    async def _mend(self) -> None:
+        data = self.market.data
+        attempt = 0
+        while True:
+            self._mend_wake.clear()
+            asked = list(self.holes)
+            left, retry_at = await in_worker(self._lacking, asked)
+            self.holes = _merge_spans([*left, *(hole for hole in self.holes if hole not in asked)])  # and those missed meanwhile
+            if not self.holes:
+                return
+            wait = BACKOFF[min(attempt, len(BACKOFF) - 1)] if retry_at is None else (retry_at - now_ns()) / 1e9
+            if wait > 0:
+                try:
+                    await asyncio.wait_for(self._mend_wake.wait(), wait)
+                    attempt = 0
+                    continue
+                except TimeoutError:
+                    pass
+            token = PRIORITY.set(LIVE)
+            try:
+                results = [await data.fill(self.plan, start, end, limit=None) for start, end in list(self.holes)]
+            finally:
+                PRIORITY.reset(token)
+            if any(result.state in ("done", "partial") for result in results):  # the source answered some of it
+                attempt = 0
+                self.broadcast({"type": "_replace"})
+            else:
+                attempt += 1
+
+    def _lacking(self, holes: list[tuple[int, int]]) -> tuple[list[tuple[int, int]], int | None]:
+        """The holes not wholly held yet, and when to ask again: the earliest retry time of the spans the source
+        refused, or None (after a backoff) when a part can be asked again now or has not closed yet."""
+        data, now = self.market.data, now_ns()
+        pointer = self.market.store.pointer(self.plan.key)
+        waiting = pointer.get("unavailable", []) if pointer else []
+        left, retries, due = [], [], False
+        for start, end in holes:
+            closed = end <= data.reach_end(self.plan, end, now)
+            if closed and not data.missing(self.plan, start, end, retry_unavailable=True, now=now):
+                continue
+            left.append((start, end))
+            due = due or not closed or bool(data.missing(self.plan, start, end, now=now))
+            retries += [int(retry) for a, b, retry, _problem in waiting if a < end and start < b and int(retry) > now]
+        return left, None if due or not retries else min(retries)
 
 
 # ── upstream (one source live stream) ──────────────────────────────────────
@@ -611,9 +725,13 @@ class Upstream:
                 if rows:
                     start = max(start, end - CATCH_UP_REQUESTS * rows * step)
                 try:
-                    await data.fill(self.plan, start, end, limit=None)
+                    result = await data.fill(self.plan, start, end, limit=None)
                 except MarketError as exc:
                     self.problem = exc.problem()
+                    result = Fill("failed", self.problem)
+                if result.problem is not None:  # every session reading these rows has a hole
+                    for session in tuple(self.sessions):
+                        session.missed(start, end)
                 pointer = self.market.store.pointer(self.plan.key)
                 if pointer and pointer.get("last") is not None:
                     last = int(pointer["last"])
@@ -808,6 +926,9 @@ class Sessions:
                     if stream.writer.done():
                         stream.writer = asyncio.create_task(stream.write_loop())
                 stream.task = asyncio.create_task(stream.run())
+        for session in self.sessions.values():
+            if isinstance(session, SeriesSession) and session.holes:
+                session._mend_wake.set()
 
     def forming(self, series: MarketSeries, environment: str) -> dict | None:
         # Keys start with the series id: (series, environment) for bars, plus the book depth for observations.

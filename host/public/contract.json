@@ -3463,6 +3463,18 @@
      "description": "Whether the release has a Windows installer with a published SHA-256, so TALYX can download and install it itself",
      "title": "Installer",
      "type": "boolean"
+    },
+    "size": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "How many bytes updating downloads: the update package (the program alone) when the dependencies installed here are the ones it was built for, else the full installer; null without one",
+     "title": "Size"
     }
    },
    "required": [
@@ -3470,7 +3482,8 @@
     "url",
     "notes",
     "publishedAt",
-    "installer"
+    "installer",
+    "size"
    ],
    "title": "Release",
    "type": "object"

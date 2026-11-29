@@ -834,6 +834,10 @@ publishedAt: (string | null)
  * Whether the release has a Windows installer with a published SHA-256, so TALYX can download and install it itself
  */
 installer: boolean
+/**
+ * How many bytes updating downloads: the update package (the program alone) when the dependencies installed here are the ones it was built for, else the full installer; null without one
+ */
+size: (number | null)
 }
 export interface UpdateDownload {
 version: string

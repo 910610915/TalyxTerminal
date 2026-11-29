@@ -170,6 +170,11 @@ class Feed:
         self.set_format(price_format(self.increment, market["close"][-500:]))
         self.has_more_before = page["hasMoreBefore"]
         self.limit_reached = False
+        if whole:
+            # The older spans read again were read for the window this replace supersedes (reaching back below
+            # asks again what it still lacks). What Market's own window lacks, Market asks for again and replaces.
+            for task in list(self.refills):
+                task.cancel()
         # A scrolled-back window reaches back to its start before it goes out; Market's newest page goes
         # out as it is.
         if whole and self.start is not None:
@@ -181,12 +186,6 @@ class Feed:
         self.ready.set()
         self.renew()
         self.notify("on_replaced")
-        if whole and self.columns["time"]:
-            # What Market could not give inside the window (a refusal before the user changed node) is read again
-            # at its retryAt, like a span reached back to; a newer replace supersedes the earlier ones.
-            for task in self.refills:
-                task.cancel()
-            self.refill_later(page, None, self.columns["time"][-1])
         # A request.security window (a long chart's intrabars) goes out with what Market's window holds,
         # so the newest sessions draw at once, then once more reaching back to the chart's first bar (a
         # cold symbol's months of minutes take Market half a minute).

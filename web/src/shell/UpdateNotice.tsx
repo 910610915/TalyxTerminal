@@ -1,8 +1,9 @@
 /* A newer TALYX: a quiet mark in the top bar while one is published, its notes and getting it; the version and
    "Check now" in Settings, General. The Host asks GitHub and downloads (host/updates.py). In the desktop app, when the
-   release has an installer with a published checksum, Update downloads it with progress, checks it, then quits, installs
-   (the installer's own progress) and opens TALYX again (host/desktop/install.py); otherwise the release page has the
-   installer. After a new version is installed, its notes are shown once. */
+   release has an installer with a published checksum, Update downloads it with progress (the update package when it fits
+   this installation, else the full installer: its size is shown), checks it, then quits, installs (the installer's own
+   progress) and opens TALYX again (host/desktop/install.py); otherwise the release page has the installer. After a new
+   version is installed, its notes are shown once. */
 import { useCallback, useEffect, useRef, useState } from "react";
 import MarkdownIt from "markdown-it";
 import { TxButton, TxDialog, TxIcon, TxProgress, TxRow, TxSettingsGroup, TxTooltip, type Platform } from "@talyx/sdk";
@@ -33,6 +34,8 @@ function Notes({ text }: { text: string }) {
 }
 
 const percent = (download: NonNullable<UpdateState["download"]>) => download.total ? download.received / download.total * 100 : null;
+/** What updating downloads, in whole megabytes as File Explorer counts them. */
+const megabytes = (bytes: number) => Math.max(1, Math.round(bytes / 1024 ** 2));
 
 function ReleaseDialog({ state, open, onOpenChange }: { state: UpdateState; open: boolean; onOpenChange: (open: boolean) => void }) {
   const desktop = useDesktop();
@@ -67,7 +70,8 @@ function ReleaseDialog({ state, open, onOpenChange }: { state: UpdateState; open
       {inApp && download?.state === "failed" && <TxButton size="sm" onClick={() => void page()}>{t("Release page")}</TxButton>}
       {inApp
         ? <TxButton size="sm" variant="primary" disabled={busy} aria-busy={busy || undefined} onClick={() => void update()}>
-          {download?.state === "ready" ? t("Restart and install") : download?.state === "failed" ? t("Try again") : t("Update")}</TxButton>
+          {download?.state === "ready" ? t("Restart and install") : download?.state === "failed" ? t("Try again")
+            : t("Update (about {size} MB)", { size: megabytes(latest.size!) })}</TxButton>
         : <TxButton size="sm" variant="primary" onClick={() => void page()}>{t("Download")}</TxButton>}
     </>}>
     <p className="talyx-update-lead">{inApp
@@ -104,7 +108,9 @@ export function UpdateNotice() {
         <button type="button" className="talyx-update-mark" onClick={() => setOpen(true)}>
           <TxIcon name="arrow-up-right" />
           {download?.state === "downloading" ? t("Downloading {percent}%", { percent: Math.round(percent(download) ?? 0) })
-            : download?.state === "ready" ? t("Restart to update") : t("Update {version}", { version: state.latest.version })}
+            : download?.state === "ready" ? t("Restart to update")
+              : state.latest.size ? t("Update {version} (about {size} MB)", { version: state.latest.version, size: megabytes(state.latest.size) })
+                : t("Update {version}", { version: state.latest.version })}
         </button>
       </TxTooltip>
       <ReleaseDialog state={state} open={open} onOpenChange={setOpen} />

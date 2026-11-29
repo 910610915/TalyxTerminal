@@ -1,6 +1,6 @@
 [project]
 name = "talyx"
-version = "0.2.2"
+version = "0.2.25"
 description = "TALYX — local-first modular workspace (new-era repository)"
 requires-python = ">=3.11"
 dependencies = [

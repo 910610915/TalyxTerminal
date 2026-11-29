@@ -516,9 +516,9 @@ class Data:
 
     async def page(self, instrument: dict, series: MarketSeries, *, start=None, end=None, before=None, limit=1000,
                    fill="await", environment="production", request_limit=READ_REQUEST_LIMIT, extra=None,
-                   encoded=False) -> dict:
+                   sent=None, encoded=False) -> dict:
         return await self._page(instrument, series, start, end, before, limit, fill, environment, request_limit,
-                                extra, encoded)
+                                extra, sent, encoded)
 
     def window(self, instrument: dict, series: MarketSeries, start, end, before, limit) -> tuple[int, int, bool]:
         """[start, end) a page reads and whether it is the latest page (no start given)."""
@@ -529,10 +529,12 @@ class Data:
         return self.window_start(instrument, series.timeframe or "1d", min(window_end, now), limit), window_end, True
 
     async def _page(self, instrument, series, start, end, before, limit, fill_mode, environment, request_limit,
-                    extra=None, encoded=False):
+                    extra=None, sent=None, encoded=False):
         """``fill_mode``: "await" fills the window first; "none" reads what is stored; "filling" (a live session's
         replaces until its window is filled) answers the newest rows held without a break without asking the source,
-        with ``fill.state`` "filling" when anything of the window is missing (the session fills it in the background)."""
+        with ``fill.state`` "filling" when anything of the window is missing (the session fills it in the background).
+        ``extra``: a live session's unwritten rows of the plan's base; ``sent``: the closed rows a live session built
+        from another base's live rows and sent, put in where the store does not hold the bar."""
         target_tf = series.timeframe
         start, window_end, latest = self.window(instrument, series, start, end, before, limit)
         # Planning lists the instrument's stored series and reads their pointers: in a worker.
@@ -573,6 +575,8 @@ class Data:
                     last = bars.to_wire(bars.take(columns, slice(-1, None)))
                     forming = {key: values[0] for key, values in last.items()}
                     columns = bars.take(columns, closed)
+            if sent is not None and bars.length(sent):
+                columns = bars.merge(bars.window(sent, start, window_end), columns)
             has_rows = bool(columns) and bars.length(columns) > 0
             if result.problem is None and result.state != "filling" and \
                     (waiting := self.waiting_problem(plan, start, window_end)) is not None:

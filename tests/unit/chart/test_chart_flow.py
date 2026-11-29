@@ -726,37 +726,38 @@ def test_an_older_page_market_could_not_wholly_give_is_read_again_at_its_retry_t
     asyncio.run(main())
 
 
-def test_a_hole_in_the_opening_window_is_read_again_at_its_retry_time(tmp_path):
-    """Market's first window can lack a span it was refused (a node the source refuses): the chart, left open, reads
-    that span again at its retryAt and puts in the bars that came, without being reopened."""
+def test_a_replace_on_a_scrolled_back_feed_keeps_refill_tasks_created_while_reaching_back(tmp_path):
+    """When Market sends a whole replace for a scrolled-back feed (self.start set), reach_back schedules refill tasks
+    for any unavailable older spans; replace must cancel earlier refills before reaching back, not the new ones."""
     async def main():
         from modules.chart.backend.feeds import Hub
         from modules.chart.backend.marketdata import Market
-        from tests.unit.chart.fake_market import ns
         market = FakeMarket()
-        rows = bars(300, 5)
+        rows = bars(1_000, 5)
         market.older = rows
-        hole = (rows[100]["time"], rows[150]["time"])
+        hole = (rows[400]["time"], rows[450]["time"])
         hub = Hub(Market(market))
         acquiring = asyncio.ensure_future(hub.acquire(BTC, series_of(BTC, "1m")))
-        retry = FakeMarket.retry_wall(int(asyncio.get_running_loop().time() * 1000) + 300)
-        (await market.session(BTC["instrumentId"])).replace(
-            [row for row in rows if not hole[0] <= row["time"] < hole[1]],
-            gaps=[{"start": ns(hole[0]), "end": ns(hole[1]), "reason": "unavailable", "retryAt": ns(retry), "problem": None}])
+        session = await market.session(BTC["instrumentId"])
+        session.replace(rows[-200:], has_more_before=True)
         feed = await acquiring
+        await feed.ready.wait()
+        await feed.extend(bars=800)
+        assert feed.start == rows[0]["time"]
         replaced = asyncio.Event()
 
         class Listener:
             def __getattr__(self, name):
                 return lambda *_args: replaced.set() if name == "on_replaced" else None
         feed.listeners.append(Listener())
-        await feed.ready.wait()
-        assert rows[120]["time"] not in feed.columns["time"]
-        for _ in range(100):
-            if len(feed.columns["time"]) == len(rows):
-                break
-            await asyncio.sleep(0.05)
-        assert feed.columns["time"] == [row["time"] for row in rows] and replaced.is_set()
+        market.unavailable = [(*hole, int(asyncio.get_running_loop().time() * 1000) + 300)]
+        revised = [*rows[-200:-1], {**rows[-1], "close": rows[-1]["close"] + 1}]
+        session.replace(revised, has_more_before=True)
+        await asyncio.wait_for(replaced.wait(), timeout=5)
+        assert rows[420]["time"] not in feed.columns["time"] and feed.refills
+        replaced.clear()
+        await asyncio.wait_for(replaced.wait(), timeout=5)
+        assert feed.columns["time"] == [row["time"] for row in rows]
         await hub.release(feed)
         await hub.close()
     asyncio.run(main())

@@ -186,7 +186,7 @@ class CcxtReplay:
     def _candles(self, url: str) -> dict:
         query = dict(parse_qsl(urlsplit(url).query))
         bar = query["bar"]
-        step = {"1m": 60_000, "1Dutc": 86_400_000, "4H": 14_400_000, "1H": 3_600_000}[bar]
+        step = {"1m": 60_000, "5m": 300_000, "1Dutc": 86_400_000, "4H": 14_400_000, "1H": 3_600_000}[bar]
         after = int(query.get("after", 2**62))
         before = int(query.get("before", -1))
         limit = int(query.get("limit", 100))

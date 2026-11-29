@@ -40,7 +40,7 @@ from .records import CallLog, Runs, Tasks
 from .secrets import Secrets
 from .settings import GLOBAL, Settings
 from .supervisor import ModuleProcess, Supervisor
-from .updates import Updates, update_folder
+from .updates import Updates, installed_dependencies, update_folder
 from .workspaces import Workspaces, panel_modules
 
 log = logging.getLogger("talyx.host")
@@ -247,7 +247,7 @@ class Host:
         services.HOST = self
         i18n.configure(platform_locale_files(), self.language())
         self.updates = Updates(lambda: self.settings.read("platform", GLOBAL, ["checkForUpdates"])["values"]["checkForUpdates"]["value"],
-                               update_folder(data), fresh=fresh)
+                               update_folder(data), fresh=fresh, dependencies=installed_dependencies())
         self.update_checks: asyncio.Task | None = None
         self.settings.observers.append(self.settings_changed)
 

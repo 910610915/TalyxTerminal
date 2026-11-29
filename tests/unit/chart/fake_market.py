@@ -64,12 +64,11 @@ class Session:
             await asyncio.sleep(0)
 
     # what Market sends
-    def replace(self, rows: list[dict], forming: dict | None = None, has_more_before: bool = False, fill: str = "done",
-                gaps: list[dict] = ()):
+    def replace(self, rows: list[dict], forming: dict | None = None, has_more_before: bool = False, fill: str = "done"):
         self.queue.put_nowait({"type": "replace", "page": {
             "instrumentId": self.params["instrument"]["instrumentId"], "seriesId": self.params["series"]["seriesId"],
             "columns": market_columns(rows), "forming": market_row(forming) if forming else None, "range": None,
-            "gaps": list(gaps), "hasMoreBefore": has_more_before, "nextBefore": None, "source": None,
+            "gaps": [], "hasMoreBefore": has_more_before, "nextBefore": None, "source": None,
             "fill": {"state": fill, "problem": None}, "revision": 1}})
 
     def append(self, rows: list[dict]):

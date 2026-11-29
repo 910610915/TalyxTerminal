@@ -3,8 +3,9 @@
 The installer replaces the program's own Python and files (installer/setup.iss) and will not run while TALYX holds its
 mutex, so neither it nor what waits for it can be part of TALYX: a hidden Windows PowerShell, started as the desktop
 ends, waits for this process to exit, runs the installer silently (Inno Setup still shows its progress window), writes
-the installer's exit code for the next start (``install.json``, read by host/updates.py) and opens TALYX the way it
-was opened: the installed launcher, or in a checkout the same command line.
+the installer's name and exit code for the next start (``install.json``, read by host/updates.py: an update package
+that refused this installation is followed by the full installer) and opens TALYX the way it was opened: the installed
+launcher, or in a checkout the same command line.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ def script(pid: int, installer: Path, version: str, result: Path, command: list[
         f"try {{ (Get-Process -Id {pid} -ErrorAction Stop).WaitForExit({WAIT_MS}) | Out-Null }} catch {{}}",
         "$code = -1",
         f"try {{ $code = (Start-Process -FilePath {quoted(str(installer))} -ArgumentList '/SILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait).ExitCode }} catch {{}}",
-        f"[IO.File]::WriteAllText({quoted(str(result))}, '{{\"version\": \"{version}\", \"code\": ' + $code + '}}')",
+        f"[IO.File]::WriteAllText({quoted(str(result))}, '{{\"version\": \"{version}\", \"installer\": \"{installer.name}\", \"code\": ' + $code + '}}')",
         f"Start-Process -FilePath {quoted(command[0])} -ArgumentList {quoted(subprocess.list2cmdline(command[1:]))} -WorkingDirectory {quoted(folder)}",
     ])
 

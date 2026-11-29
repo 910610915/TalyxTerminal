@@ -1,5 +1,6 @@
-"""A newer TALYX: what GitHub's latest release says against this installation's version, downloading its installer
-against the published checksum, and this version's notes once (no network)."""
+"""A newer TALYX: what GitHub's latest release says against this installation's version, which of its installers fits
+this installation (the update package only over the dependencies it was built for), downloading it against the published
+checksum and going on after a break, and this version's notes once (no network)."""
 
 from __future__ import annotations
 
@@ -12,9 +13,11 @@ import pytest
 from talyx_sdk.errors import ContractError
 
 from host.desktop import install
-from host.updates import INSTALLER, Updates, current_version, release
+from host.updates import INSTALLER, REFUSED, Updates, current_version, release
 
 SETUP = b"MZ" + bytes(range(256)) * 9000   # about 2.3 MB: several chunks, so progress is reported along the way
+UPDATE = b"MZ" + bytes(range(255, -1, -1)) * 2000   # the update package: the program alone, smaller
+INSTALLED = "0123456789abcdef" + "f" * 48   # the fingerprint of the dependencies installed here
 
 
 def newer() -> str:
@@ -22,9 +25,14 @@ def newer() -> str:
     return f"{major}.{minor}.{patch + 1}"
 
 
-def latest(version: str, digest: str | None = "sha256:" + hashlib.sha256(SETUP).hexdigest(), body: str = "Fixes") -> dict:
+def latest(version: str, digest: str | None = "sha256:" + hashlib.sha256(SETUP).hexdigest(), body: str = "Fixes",
+           built_for: str | None = None) -> dict:
+    """The release, with its update package when `built_for` names the dependencies it was built for."""
     assets = [{"name": INSTALLER, "browser_download_url": "https://github.com/download/setup.exe", "size": len(SETUP),
                **({"digest": digest} if digest else {})}]
+    if built_for:
+        assets.append({"name": f"TALYX-Update-x64-{built_for[:16]}.exe", "browser_download_url": "https://github.com/download/update.exe",
+                       "size": len(UPDATE), "digest": "sha256:" + hashlib.sha256(UPDATE).hexdigest()})
     return {"tag_name": f"v{version}", "html_url": f"https://github.com/TalyxTerminal/TalyxTerminal/releases/tag/v{version}",
             "body": body, "published_at": "2026-12-01T00:00:00Z", "assets": assets}
 
@@ -35,12 +43,13 @@ def server(release_json: dict | None = None, setup: bytes = SETUP, tag: dict | N
             return httpx.Response(200, json=release_json) if release_json is not None else httpx.Response(403, json={})
         if "/tags/" in request.url.path:
             return httpx.Response(200, json=tag) if tag is not None else httpx.Response(404, json={})
-        return httpx.Response(200, content=setup, headers={"content-length": str(len(setup))})
+        body = UPDATE if request.url.path.endswith("/update.exe") else setup
+        return httpx.Response(200, content=body, headers={"content-length": str(len(body))})
     return httpx.MockTransport(answer)
 
 
-def updates(folder, transport, fresh=False) -> Updates:
-    return Updates(lambda: True, folder, fresh=fresh, transport=transport)
+def updates(folder, transport, fresh=False, dependencies=None) -> Updates:
+    return Updates(lambda: True, folder, fresh=fresh, dependencies=dependencies, transport=transport)
 
 
 async def downloaded(found: Updates) -> list[dict]:
@@ -61,7 +70,7 @@ async def downloaded(found: Updates) -> list[dict]:
 def test_a_newer_published_version_is_offered_with_its_page_notes_and_installer(tmp_path):
     state = asyncio.run(updates(tmp_path, server(latest(newer()))).check())
     assert state["latest"] == {"version": newer(), "url": f"https://github.com/TalyxTerminal/TalyxTerminal/releases/tag/v{newer()}",
-                               "notes": "Fixes", "publishedAt": "2026-12-01T00:00:00Z", "installer": True}
+                               "notes": "Fixes", "publishedAt": "2026-12-01T00:00:00Z", "installer": True, "size": len(SETUP)}
     assert state["problem"] is None and state["checkedAt"] is not None
 
 
@@ -165,9 +174,172 @@ def test_the_install_helper_waits_for_the_desktop_installs_silently_and_reopens_
     monkeypatch.setenv("TALYX_RELEASE_LAUNCHER", r"C:\Users\o'brien\TALYX\launch.py")
     command, folder = install.relaunch()
     assert command[0].lower().endswith("pythonw.exe") and command[-1] == r"C:\Users\o'brien\TALYX\launch.py" and folder == r"C:\Users\o'brien\TALYX"
-    text = install.script(4242, tmp_path / "TALYX-Setup-9.9.9.exe", "9.9.9", tmp_path / "install.json", command, folder)
+    text = install.script(4242, tmp_path / "TALYX-Update-9.9.9.exe", "9.9.9", tmp_path / "install.json", command, folder)
     lines = text.splitlines()
+    assert '"installer": "TALYX-Update-9.9.9.exe", "code": \' + $code' in lines[4], "the result names the installer"
     assert "Get-Process -Id 4242" in lines[1] and "WaitForExit" in lines[1]
     assert "/SILENT /SUPPRESSMSGBOXES /NORESTART" in lines[3] and "-Wait" in lines[3]
     assert r"o''brien" in lines[-1], "a quote in a path is escaped for PowerShell"
     assert lines.index(lines[3]) < len(lines) - 2, "the result is written after the installer ends, before reopening"
+
+
+# ── which installer: the update package only over the dependencies it was built for ──
+
+def test_the_same_dependencies_take_the_update_package_and_say_its_size(tmp_path):
+    found = updates(tmp_path, server(latest(newer(), built_for=INSTALLED)), dependencies=INSTALLED)
+    last = asyncio.run(downloaded(found))[-1]
+    assert found.state["latest"]["size"] == len(UPDATE)
+    assert last["state"] == "ready" and last["total"] == len(UPDATE)
+    assert (tmp_path / f"TALYX-Update-{newer()}.exe").read_bytes() == UPDATE and last["path"].endswith(f"TALYX-Update-{newer()}.exe")
+
+
+def test_other_or_unknown_dependencies_take_the_full_installer(tmp_path):
+    other = "0123456789abcdee" + "f" * 48   # one digit apart
+    for installed in (other, None):   # None: a checkout, or an installation from before update packages
+        found = updates(tmp_path, server(latest(newer(), built_for=INSTALLED)), dependencies=installed)
+        last = asyncio.run(downloaded(found))[-1]
+        assert found.state["latest"]["size"] == len(SETUP)
+        assert last["state"] == "ready" and (tmp_path / f"TALYX-Setup-{newer()}.exe").read_bytes() == SETUP
+
+
+def test_a_release_with_an_update_package_but_no_full_installer_is_installed_by_hand_elsewhere(tmp_path):
+    release_json = latest(newer(), built_for=INSTALLED)
+    release_json["assets"] = [asset for asset in release_json["assets"] if asset["name"] != INSTALLER]
+    assert asyncio.run(updates(tmp_path, server(release_json), dependencies=INSTALLED).check())["latest"]["size"] == len(UPDATE)
+    state = asyncio.run(updates(tmp_path, server(release_json), dependencies="f" * 64).check())
+    assert state["latest"]["installer"] is False and state["latest"]["size"] is None
+
+
+def refused(folder) -> None:
+    """What the install helper leaves when the update package found other dependencies here and changed nothing."""
+    (folder / "install.json").write_text(json.dumps({"version": newer(), "installer": f"TALYX-Update-{newer()}.exe", "code": REFUSED}))
+
+
+def test_an_update_package_that_refused_this_installation_is_followed_by_the_full_installer_without_asking(tmp_path):
+    refused(tmp_path)
+    found = updates(tmp_path, server(latest(newer(), built_for=INSTALLED)), dependencies=INSTALLED)
+    assert found.state["problem"] is None, "nothing failed that the user has to do something about"
+    assert found.get_full
+
+    async def follow() -> dict:
+        running = asyncio.create_task(found.run())
+        try:
+            while not (found.state["download"] and found.state["download"]["state"] == "ready"):
+                await asyncio.sleep(0.01)
+        finally:
+            running.cancel()
+        return found.state
+    state = asyncio.run(asyncio.wait_for(follow(), 10))
+    assert state["latest"]["size"] == len(SETUP) and (tmp_path / f"TALYX-Setup-{newer()}.exe").read_bytes() == SETUP
+    again = updates(tmp_path, server(latest(newer(), built_for=INSTALLED)), dependencies=INSTALLED)
+    assert not again.get_full and asyncio.run(again.check())["latest"]["size"] == len(SETUP), "and at the next starts too"
+
+
+def test_a_refusal_is_forgotten_once_that_version_is_installed(tmp_path):
+    (tmp_path / "refused.json").write_text(json.dumps({"version": current_version()}))
+    assert updates(tmp_path, server()).refused is None and not (tmp_path / "refused.json").exists()
+
+
+def test_a_full_installer_that_stopped_before_installing_is_a_failure_not_a_refusal(tmp_path):
+    (tmp_path / "install.json").write_text(json.dumps({"version": newer(), "installer": f"TALYX-Setup-{newer()}.exe", "code": REFUSED}))
+    found = updates(tmp_path, server(), dependencies=INSTALLED)
+    assert "did not install" in found.state["problem"] and not found.get_full and found.refused is None
+
+
+def test_an_installer_result_written_by_an_earlier_version_is_still_read(tmp_path):
+    (tmp_path / "install.json").write_text(json.dumps({"version": newer(), "code": 2}))   # 0.2.2's helper names no installer
+    assert "did not install (its installer ended with code 2)" in updates(tmp_path, server()).state["problem"]
+
+
+# ── going on after a break ──
+
+class Broken(httpx.AsyncByteStream):
+    """A body the connection drops after `keep` bytes."""
+
+    def __init__(self, body: bytes, keep: int):
+        self.body, self.keep = body, keep
+
+    async def __aiter__(self):
+        yield self.body[:self.keep]
+        raise httpx.ReadError("connection reset by peer")
+
+
+def ranged(release_json: dict, body: bytes, cut: int | None = None, honour_range: bool = True):
+    """A server that answers byte ranges; the first full download breaks after `cut` bytes. Records the ranges asked."""
+    asked: list[str | None] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/latest"):
+            return httpx.Response(200, json=release_json)
+        asked.append(request.headers.get("range"))
+        start = int(request.headers["range"].removeprefix("bytes=").removesuffix("-")) if request.headers.get("range") and honour_range else 0
+        rest = body[start:]
+        headers = {"content-length": str(len(rest)), **({"content-range": f"bytes {start}-{len(body) - 1}/{len(body)}"} if start else {})}
+        if cut is not None and len(asked) == 1:
+            return httpx.Response(200, headers=headers, stream=Broken(rest, cut))
+        return httpx.Response(206 if start else 200, headers=headers, content=rest)
+    return httpx.MockTransport(answer), asked
+
+
+async def retried(found: Updates) -> list[dict]:
+    """Download again after a download that stopped; every state on the way."""
+    seen: list[dict] = []
+    stream = found.changes()
+    await anext(stream)
+    await found.download()
+    while True:
+        state = await asyncio.wait_for(anext(stream), 10)
+        if state["download"] is not None:
+            seen.append(state["download"])
+            if state["download"]["state"] != "downloading":
+                return seen
+
+
+KEPT = 1 << 20   # what a download writes at a time: a break loses less than that
+
+
+def test_a_download_the_connection_breaks_goes_on_from_where_it_stopped(tmp_path):
+    transport, asked = ranged(latest(newer()), SETUP, cut=KEPT + 500_000)
+    found = updates(tmp_path, transport)
+    first = asyncio.run(downloaded(found))[-1]
+    assert first["state"] == "failed" and first["problem"] == "Can't reach GitHub. Check your network or proxy."
+    assert [part.stat().st_size for part in tmp_path.glob("*.part")] == [KEPT], "what arrived is kept"
+    steps = asyncio.run(retried(found))
+    assert asked == [None, f"bytes={KEPT}-"], "only the rest is asked for"
+    assert steps[1]["received"] == KEPT and not any(0 < step["received"] < KEPT for step in steps), "counted from what was kept"
+    assert steps[-1]["state"] == "ready" and steps[-1]["received"] == len(SETUP)
+    assert (tmp_path / f"TALYX-Setup-{newer()}.exe").read_bytes() == SETUP and not list(tmp_path.glob("*.part"))
+
+
+def test_a_stopped_download_goes_on_after_a_restart_and_older_ones_are_cleared(tmp_path):
+    cut = 700_000
+    sha = hashlib.sha256(SETUP).hexdigest()
+    (tmp_path / f"TALYX-Setup-{newer()}.exe.{sha[:16]}.part").write_bytes(SETUP[:cut])
+    (tmp_path / f"TALYX-Setup-{current_version()}.exe.{sha[:16]}.part").write_bytes(b"MZ")   # of what is installed now
+    (tmp_path / f"TALYX-Setup-{current_version()}.exe.part").write_bytes(b"MZ")   # named as 0.2.2 did
+    transport, asked = ranged(latest(newer()), SETUP)
+    found = updates(tmp_path, transport)
+    assert [item.name for item in tmp_path.glob("TALYX-*")] == [f"TALYX-Setup-{newer()}.exe.{sha[:16]}.part"]
+    asyncio.run(found.check())
+    assert asyncio.run(retried(found))[-1]["state"] == "ready" and asked == [f"bytes={cut}-"]
+    assert (tmp_path / f"TALYX-Setup-{newer()}.exe").read_bytes() == SETUP
+
+
+def test_a_resumed_download_that_does_not_match_its_sha256_is_deleted_and_never_ready(tmp_path):
+    cut = 700_000
+    sha = hashlib.sha256(SETUP).hexdigest()
+    (tmp_path / f"TALYX-Setup-{newer()}.exe.{sha[:16]}.part").write_bytes(b"X" * cut)   # not the start of this file
+    transport, _ = ranged(latest(newer()), SETUP)
+    found = updates(tmp_path, transport)
+    asyncio.run(found.check())
+    last = asyncio.run(retried(found))[-1]
+    assert last["state"] == "failed" and "does not match the SHA-256 checksum" in last["problem"]
+    assert not list(tmp_path.glob("TALYX-*")), "nothing that failed the check is kept, so the next try starts over"
+
+
+def test_a_server_that_sends_the_whole_file_again_starts_it_over(tmp_path):
+    transport, asked = ranged(latest(newer()), SETUP, cut=KEPT + 500_000, honour_range=False)
+    found = updates(tmp_path, transport)
+    assert asyncio.run(downloaded(found))[-1]["state"] == "failed"
+    assert asyncio.run(retried(found))[-1]["state"] == "ready" and asked[1] == f"bytes={KEPT}-"
+    assert (tmp_path / f"TALYX-Setup-{newer()}.exe").read_bytes() == SETUP
