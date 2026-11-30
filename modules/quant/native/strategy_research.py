@@ -25,6 +25,14 @@ def read_inputs(invocation, config):
     return frame.sort_values("ts_init", kind="stable", ignore_index=True)
 
 
+def stock_allows_short(config, item):
+    if "allowShort" in item:
+        return bool(item["allowShort"])
+    venue_name = item["id"].rsplit(".", 1)[-1]
+    venue = next((v for v in config.get("venues", []) if v.get("name") == venue_name), None)
+    return bool(venue and venue.get("accountType") == "MARGIN")
+
+
 def instruments(config):
     from nautilus_trader.model import (
         CryptoPerpetual,
@@ -49,9 +57,10 @@ def instruments(config):
                 # increment is only the precision, or no price would be on both (an adjusted session's tick is the exchange's times the adjustment).
                 common["price_increment"] = Price.from_str(format(Decimal(1).scaleb(-int(item["pricePrecision"])), "f"))
                 from native.stock_execution import instrument_info
+                allow_short = stock_allows_short(config, item)
                 if "sessionWindowFrom" in config:
                     item = windowed(item, config["sessionWindowFrom"])
-                common['info'] = instrument_info(item, raw=True, state=item['executionState'], rebuild_orders=item['rebuildOrders']) if 'executionRaw' in item and item['executionRaw'] else instrument_info(item)
+                common['info'] = instrument_info(item, raw=True, state=item['executionState'], rebuild_orders=item['rebuildOrders'], allow_short=allow_short) if 'executionRaw' in item and item['executionRaw'] else instrument_info(item, allow_short=allow_short)
             native = Equity(currency=currency, lot_size=Quantity.from_str(item.get("sizeIncrement", "1")), **common)
         else:
             common.update(base_currency=Currency.from_str(item["baseCurrency"]), quote_currency=currency, size_precision=int(item["sizePrecision"]), size_increment=Quantity.from_str(item["sizeIncrement"]))
@@ -260,7 +269,7 @@ def session_windows(engine, config, strategy_box):
                 return
             self.next = now + WINDOW_REFRESH_MS
             for item in stocks:
-                rules = conditions(windowed(item, now), raw=bool(item.get("executionRaw")))["rules"]
+                rules = conditions(windowed(item, now), raw=bool(item.get("executionRaw")), allow_short=stock_allows_short(config, item))["rules"]
                 self.cache.add("trading-conditions/rules/" + item["id"], _json.dumps(rules, allow_nan=False).encode())
 
     actor = SessionWindows()
@@ -420,12 +429,32 @@ def progress_actor(engine, output, frame, strategy_box):
     return actor
 
 
-def failure_context(engine, strategy, error, source):
+def _sanitize_error_text(text, source=None):
+    """Strip raw filesystem paths and internal run UUID directories from user-facing error text and tracebacks."""
+    import re
+    from pathlib import Path
+    if not text:
+        return ""
+    cleaned = str(text)
+    if source:
+        root = str(Path(source).resolve())
+        for prefix in (root + "\\", root + "/", root):
+            cleaned = cleaned.replace(prefix, "")
+    cleaned = re.sub(r'[A-Za-z]:\\[^\s"\'<>|]*?\\qruns\\run-[0-9a-f-]+\\source\\', '', cleaned)
+    cleaned = re.sub(r'/[^\s"\'<>|]*?/qruns/run-[0-9a-f-]+/source/', '', cleaned)
+    cleaned = re.sub(r'[A-Za-z]:\\[^\s"\'<>|]*?\\modules\\quant\\', 'quant/', cleaned)
+    cleaned = re.sub(r'/[^\s"\'<>|]*?/modules/quant/', 'quant/', cleaned)
+    cleaned = re.sub(r'\brun-[0-9a-f]{8,}\b', 'run', cleaned)
+    return cleaned
+
+
+def failure_context(engine, strategy, error, source, display=None):
     """Where a failing run was: the simulation time, the instrument the code was handling, the local values of the author's frame that
     raised, and what had run before it."""
     import traceback as _traceback
     from pathlib import Path
     root = Path(source).resolve()
+    display = display or {}
     context = {}
     try:
         at = strategy.clock.timestamp_ns()
@@ -452,7 +481,7 @@ def failure_context(engine, strategy, error, source):
                 text = repr(value)
             except Exception:
                 text = f"<{type(value).__name__}>"
-            values.append([name, text[:200]])
+            values.append([name, _sanitize_error_text(text[:200], source)])
         context["locals"] = values
         for value in found.f_locals.values():
             identity = getattr(getattr(value, "bar_type", None), "instrument_id", None) or getattr(value, "instrument_id", None)
@@ -464,7 +493,7 @@ def failure_context(engine, strategy, error, source):
         import linecache
         context["sourceLine"] = linecache.getline(found.f_code.co_filename, found.f_lineno).strip()[:300]
     try:
-        context["tradesBefore"] = len(engine.cache.positions_closed())
+        context["tradesBefore"] = len(engine.cache.positions_closed()) + len(getattr(engine.cache, "position_snapshots", lambda: [])())
         context["equityBefore"] = float(strategy.equity())
     except Exception:
         pass
@@ -478,7 +507,8 @@ def failure_context(engine, strategy, error, source):
         current = current.__cause__ or current.__context__
     if found is None:
         context.update(inEngine=True, locals=[], line=None)
-    context["traceback"] = "".join(_traceback.format_exception_only(type(error), error)).strip()[:400]
+    raw_tb = "".join(_traceback.format_exception_only(type(error), error)).strip()
+    context["traceback"] = _sanitize_error_text(raw_tb, source)[:1200]
     return context
 
 
@@ -641,7 +671,8 @@ def run_one(invocation, publisher, config, title):
         mark("write")
         return output.result
     except Exception as run_error:
-        publisher.index["failureContext"] = failure_context(engine, strategy, run_error, invocation["source"]) if strategy is not None else {}
+        root_error = callbacks.first_error if callbacks.first_error is not None and not isinstance(run_error, RunStopped) else run_error
+        publisher.index["failureContext"] = failure_context(engine, strategy, root_error, invocation["source"], display=display) if strategy is not None else {}
         try:
             partial = NativeBacktestOutput.from_engine(engine, equity_sampling)
             if strategy:
@@ -653,7 +684,8 @@ def run_one(invocation, publisher, config, title):
                 # Measured up to the moment it stopped, by the same definitions as a finished run.
                 work, results, trades = report.build(context.get("simulatedAt"))
                 work["partial"] = True
-                line = None if isinstance(run_error, RunStopped) else {"instrument": context.get("instrument"), "text": f"{type(run_error).__name__}: {str(run_error)[:200]}" + (f" at line {context['line']}" if context.get("line") else "")}
+                clean_msg = _sanitize_error_text(str(root_error), invocation["source"])[:200]
+                line = None if isinstance(run_error, RunStopped) else {"instrument": context.get("instrument"), "text": f"{type(root_error).__name__}: {clean_msg}" + (f" at line {context['line']}" if context.get("line") else "")}
                 trades = trim_work(work, context.get("simulatedAt"), report.extra, trades, line)
                 if isinstance(run_error, RunStopped):
                     work["stoppedAt"] = publisher.index["failureContext"].get("simulatedAt")
@@ -665,12 +697,14 @@ def run_one(invocation, publisher, config, title):
                 publisher.index["partialReportError"] = str(report_error)
             collect(NativeCollector(invocation, publisher), title + " · completed events before failure", partial)
             publisher.index["units"][-1]["state"] = "partial"
-            publisher.index["units"][-1]["error"] = str(run_error)
+            publisher.index["units"][-1]["error"] = _sanitize_error_text(str(root_error), invocation["source"])
             publisher.index["units"][-1]["effectiveConfig"] = effective_config
             publisher.write()
         except Exception as report_error:
             publisher.index["partialReportError"] = str(report_error)
             publisher.write()
+        if root_error is not run_error:
+            raise root_error from run_error
         raise
     finally:
         marks.pop("last", None)

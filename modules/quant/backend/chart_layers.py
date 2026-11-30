@@ -129,21 +129,25 @@ def strategy(services, record, requested, around, compare):
     prices = pd.read_parquet(
         directory / "prices.parquet", columns=["time", "instrument", "knownAt", "label"]
     ).sort_values("time")
-    opens = prices.loc[prices.instrument == item["key"], "time"].to_numpy()
+    selected_prices = prices.loc[prices.instrument == item["key"]]
+    opens = selected_prices["time"].to_numpy()
+    if not len(opens):
+        raise ContractError("not_found", t("No price bars recorded for {symbol}.", symbol=item["symbol"]))
     # An inclusive window must end before the next bar opens, including on a continuous market.
     duration = timeframe_nanoseconds(timeframe) // 1_000_000
-    ends = np.minimum(prices.time + duration - 1, prices.knownAt)
-    end = int(ends[prices.instrument == item["key"]].max())
+    selected_ends = np.minimum(selected_prices.time + duration - 1, selected_prices.knownAt)
+    end = int(selected_ends.max())
     limits = window(opens, end, around)
     if multi and len(opens) <= BAR_LIMIT:
-        limits = (int(prices.time.iloc[0]), int(ends.max()))
+        all_ends = np.minimum(prices.time + duration - 1, prices.knownAt)
+        limits = (int(prices.time.iloc[0]), int(all_ends.max()))
     panes = [pane("equity", "Equity", "above")]
     # Work dates are the trading day's close. On an Asian daily chart its local open can be the preceding UTC day.
     if timeframe.endswith("d"):
-        trading_days = prices.label.to_numpy()
+        trading_days = selected_prices.label.to_numpy()
     else:
-        trading_days = (prices.time.to_numpy() + duration - 1) // DAY * DAY
-    last_of_day = dict(zip(trading_days, prices.time, strict=True))
+        trading_days = (selected_prices.time.to_numpy() + duration - 1) // DAY * DAY
+    last_of_day = dict(zip(trading_days, selected_prices.time, strict=True))
 
     def equity_pairs(rows):
         return ((last_of_day.get(t, t + DAY - 1), v) for t, v in rows)

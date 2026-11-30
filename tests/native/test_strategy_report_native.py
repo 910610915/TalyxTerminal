@@ -839,7 +839,17 @@ class Broken(q.Strategy):
     index = run(tmp_path)
     assert index["status"] == "failed"
     context = index["failureContext"]
-    assert context.get("inEngine") is True and context["locals"] == [] and context.get("line") in (None, 0)
+    # User errors inside on_start now preserve the author's line number for Go-to-line (Q-P0-04).
+    assert context.get("line") == 9 and context.get("function") == "on_start" and not context.get("inEngine")
+
+    # An error with no user stack frame still sets inEngine=True and line=None.
+    import sys
+    quant_dir = str(Path("modules/quant").resolve())
+    if quant_dir not in sys.path:
+        sys.path.insert(0, quant_dir)
+    from modules.quant.native.strategy_research import failure_context
+    eng_ctx = failure_context(None, None, RuntimeError("internal engine error"), tmp_path / "source")
+    assert eng_ctx.get("inEngine") is True and eng_ctx["locals"] == [] and eng_ctx.get("line") is None
 
 
 def test_cancelled_keeps_partial(tmp_path):

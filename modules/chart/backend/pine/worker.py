@@ -42,6 +42,7 @@ from pynecore.core.syminfo import SymInfo  # noqa: E402
 from pynecore.types.color import Color  # noqa: E402
 from pynecore.types.na import NA  # noqa: E402
 from pynecore.types.ohlcv import OHLCV  # noqa: E402
+from talyx_sdk.atomic import write_text_atomic  # noqa: E402
 
 from modules.chart.backend.pine import intrabars, visible  # noqa: E402
 from modules.chart.backend.pine.feed import (  # noqa: E402
@@ -230,8 +231,9 @@ def script_line(error: BaseException, path: Path, root: Path | None) -> int | No
 
 
 class Series:
-    def __init__(self, syminfo: dict, bars: dict):
+    def __init__(self, syminfo: dict, bars: dict, replay: bool = False):
         self.syminfo = syminfo
+        self.replay = replay
         keys = ("time", "closeTime", "open", "high", "low", "close", "volume")
         self.bars = [dict(zip(keys, values)) for values in zip(*(bars[key] for key in keys))]
         self.forming: dict | None = None
@@ -355,7 +357,7 @@ class Instance(threading.Thread):
             item = self.queue.get()
             if item is _STOP:
                 return
-            bar, closed = item
+            bar, closed, seq = item
             if self.range is not None:
                 self.range.bar(bar["time"])
             intrabars.closing(bar["time"], bar["closeTime"])
@@ -365,6 +367,8 @@ class Instance(threading.Thread):
                     self.times.append(bar["time"])
                     self.read_row(lib._plot_data)
                 message = self.columns("append" if closed else "update")
+                if not closed and seq is not None:
+                    message["seq"] = seq
             emit(message, self)
             self.done += 1
 
@@ -385,7 +389,8 @@ class Instance(threading.Thread):
                               pointvalue=1, mincontract=1, opening_hours=[], session_starts=[], session_ends=[],
                               timezone=info["timezone"])
             history_through = self.history[-1]["closeTime"] if self.history else 0
-            provider = TalyxFeed(config=TalyxFeedConfig(directory=str(FEEDS), history_through=history_through))
+            provider = TalyxFeed(config=TalyxFeedConfig(
+                directory=str(FEEDS), history_through=history_through, replay=self.series.replay))
             provider.history_ends_dataset = self.forming is None  # a closed market: its last bar is islast
             # Pine's last_bar_index and last_bar_time on historical bars: the dataset's last bar (the real-time
             # one when the market is open); PyneCore's live run would report each bar as its own last.
@@ -550,7 +555,7 @@ def main() -> None:
             for instance in old.instances.values() if old else ():
                 instance.stop()
                 instances.pop(instance.instance_id, None)
-            series[message["series"]] = Series(message["syminfo"], message["bars"])
+            series[message["series"]] = Series(message["syminfo"], message["bars"], bool(message.get("replay", False)))
         elif op == "start":  # a new instance, or one starting again (the old run stops)
             old = instances.pop(message["id"], None)
             if old is not None:
@@ -563,7 +568,7 @@ def main() -> None:
             instance.start()
         elif op == "bar":
             target = series[message["series"]]
-            bar, closed = message["bar"], message["closed"]
+            bar, closed, seq = message["bar"], message["closed"], message.get("seq")
             if closed:
                 target.bars.append(bar)
                 target.forming = None
@@ -571,7 +576,7 @@ def main() -> None:
                 target.forming = bar
             for instance in target.instances.values():
                 instance.queued += 1
-                instance.queue.put((bar, closed))
+                instance.queue.put((bar, closed, seq))
         elif op == "stop":
             instance = instances.pop(message["id"])
             instance.series.instances.pop(instance.instance_id)
@@ -589,9 +594,7 @@ def main() -> None:
                 lines = [["h", message["file"], message["count"]], *(row_line("c", bar) for bar in message["tail"])]
                 if message["forming"] is not None:
                     lines.append(row_line("f", message["forming"]))
-                temporary = path.with_suffix(".tmp")
-                temporary.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
-                temporary.replace(path)  # instances reading a replaced history are started again by the Host
+                write_text_atomic(path, "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
                 with _feeds:
                     ready.add(key)
                     _feeds.notify_all()

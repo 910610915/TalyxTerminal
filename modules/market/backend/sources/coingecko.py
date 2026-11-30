@@ -90,8 +90,12 @@ class CoinGecko(Source):
 
 
 def _decimal(value) -> str:
+    from decimal import Decimal
     number = float(value)
-    return str(int(number)) if number.is_integer() else repr(number)
+    if number.is_integer():
+        return str(int(number))
+    text = format(Decimal(str(number)), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def _slug(name: str) -> str:

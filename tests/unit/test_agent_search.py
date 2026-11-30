@@ -29,8 +29,9 @@ def test_public_targets_reject_private_and_mixed_dns_and_pass_a_tun_by_name(monk
         monkeypatch.setattr(loop, "getaddrinfo", resolve)
         with pytest.raises(ContractError):
             await public_target("https://public.example/")
-        addresses[:] = ["198.18.1.7"]  # a TUN's fake IP: asked by name, the TUN resolves it
-        assert await public_target("https://public.example/article") == ("https://public.example/article", "public.example", "public.example")
+        addresses[:] = ["198.18.1.7"]  # RFC 2544 / TUN fake-IP range must be rejected (SSRF protection)
+        with pytest.raises(ContractError):
+            await public_target("https://public.example/article")
         addresses[:] = ["198.18.1.7", "10.0.0.2"]
         with pytest.raises(ContractError):
             await public_target("https://public.example/")
@@ -49,6 +50,8 @@ def test_page_body_extraction_limits_and_redirect_targets(tmp_path, monkeypatch)
     import modules.agent.backend.search.web as web
     monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
     monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
+    real_session = web.system_client_session
+    monkeypatch.setattr(web, "system_client_session", lambda **kwargs: real_session(**{**kwargs, "public_only": False}))
     text = "This article explains reproducible market research, data quality and the decisions behind reliable results. " * 30
     page = ("<html><head><title>Market research</title></head><body><article><h1>Market research</h1><p>" + text + "</p></article></body></html>").encode()
     class Handler(BaseHTTPRequestHandler):

@@ -31,7 +31,16 @@ from .wire import DEFAULT_WINDOW
 SUFFIXES = {"_OI": ("open_interest", "value", True), "_FR": ("funding_rate", "rate", False)}
 PRICE_SUFFIXES = {"_MARK": "mark", "_INDEX": "index"}  # suffix: the bars' price basis
 DAY = 86_400_000
+MAX_POINT_PAGES = 10  # backfill up to 10 pages (~100k points) for coarse timeframes
 LOG = logging.getLogger(__name__)
+
+
+def _capability_label(capability: str) -> str:
+    if capability == "open_interest":
+        return t("open interest")
+    if capability == "funding_rate":
+        return t("funding rate")
+    return capability
 
 
 def derived_of(symbol: str) -> tuple[str, str] | None:
@@ -95,7 +104,7 @@ class PointsFeed:
 
     async def take(self, item: dict) -> None:
         if item["type"] == "status" and item["state"] == "failed":
-            self.failed(item["problem"]["message"] if item["problem"] else "Market stopped the series")
+            self.failed(item["problem"]["message"] if item["problem"] else t("Market stopped the series"))
         elif item["type"] == "replace":
             page = item["page"]
             self.times, self.values = [], []
@@ -104,8 +113,10 @@ class PointsFeed:
                 problem = page["fill"]["problem"]
                 self.failed(problem["message"] if problem else t(
                     "Market returned no historical {series} points for {symbol}",
-                    series=self.series["capability"], symbol=self.instrument["displaySymbol"]))
+                    series=_capability_label(self.series["capability"]), symbol=self.instrument["displaySymbol"]))
                 return
+            if self.times and page.get("hasMoreBefore") and self.length >= 3_600_000:
+                await self._backfill_points()
             await self.rebuild()
         elif item["type"] == "append":
             self.add(item["columns"])
@@ -114,6 +125,35 @@ class PointsFeed:
             if self.observes and item["row"].get(self.column) is not None:
                 self.observed = (int(item["row"]["time"]) // 1_000_000, float(item["row"][self.column]))
             await self.advance()
+
+    async def _backfill_points(self) -> None:
+        """Extend dense point series (e.g. 5m OI) further back for hourly/daily/weekly charts."""
+        target_start = now_ms() - min(365 * DAY, DEFAULT_WINDOW * self.length)
+        for _ in range(MAX_POINT_PAGES):
+            if not self.times or self.times[0] <= target_start:
+                break
+            try:
+                page = await self.market.older(self.instrument, self.series, self.times[0], DEFAULT_WINDOW)
+            except ContractError:
+                break
+            cols = page.get("columns") or {}
+            raw_times = cols.get("time") or []
+            if not raw_times:
+                break
+            older_times: list[int] = []
+            older_values: list[float] = []
+            first = self.times[0]
+            for raw_time, raw_val in zip(raw_times, cols.get(self.column) or [], strict=True):
+                ms = int(raw_time) // 1_000_000
+                if raw_val is not None and ms < first and (not older_times or ms > older_times[-1]):
+                    older_times.append(ms)
+                    older_values.append(float(raw_val))
+            if not older_times:
+                break
+            self.times[:0] = older_times
+            self.values[:0] = older_values
+            if not page.get("hasMoreBefore"):
+                break
 
     def add(self, columns: dict) -> None:
         if not columns["time"]:

@@ -1,4 +1,5 @@
-import { thinkingLabel } from "../settings/modelInfo";
+import { compact, thinkingLabel } from "../settings/modelInfo";
+export { compact };
 import { t } from "../i18n";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { TxButton, TxIcon, TxIconButton, TxMenu, TxPopover, TxSegmented, TxSwitch, TxTooltip, useTxToast } from "@talyx/sdk";
@@ -191,10 +192,15 @@ export function ModelButton({ models, choices, onChoices, onManageModels, subage
   subagents?: boolean; align?: "start" | "end";
 }) {
   const [open, setOpen] = useState(false);
+  const missing = Boolean(choices.model) && !models.some(item => item.id === choices.model);
   const model = models.find(item => item.id === choices.model) ?? models[0];
-  if (!model) return <TxButton size="sm" variant="tool" className="chat-tool chat-model" onClick={onManageModels}>{t("Connect a model")}</TxButton>;
+  if (!model && !missing) return <TxButton size="sm" variant="tool" className="chat-tool chat-model" onClick={onManageModels}>{t("Connect a model")}</TxButton>;
   return <TxPopover open={open} onOpenChange={setOpen} label={t("Model and thinking")} align={align} className="chat-model-pop"
-    trigger={<TxButton size="sm" variant="tool" className="chat-tool chat-model"><span className="chat-model-name">{model.name}</span><span className="chat-model-level">{thinkingLabel(choices.thinking)}</span><TxIcon name="chevron-down" /></TxButton>}>
+    trigger={<TxButton size="sm" variant="tool" className="chat-tool chat-model" data-tone={missing ? "warn" : undefined}>
+      <span className="chat-model-name">{missing ? t("Model unavailable") : model.name}</span>
+      {!missing && <span className="chat-model-level">{thinkingLabel(choices.thinking)}</span>}
+      <TxIcon name="chevron-down" />
+    </TxButton>}>
     <div className="chat-pop-label">{t("Model")}</div>
     <div className="chat-pop-models">{models.map((item, index) => <div key={item.id} className="chat-pop-model">
       {(index === 0 || models[index - 1].connection !== item.connection) && <div className="chat-pop-group">{item.connection}</div>}
@@ -204,10 +210,10 @@ export function ModelButton({ models, choices, onChoices, onManageModels, subage
         {item.id === choices.model ? <TxIcon name="check" /> : <span className="chat-check-gap" />}
       </TxButton>
     </div>)}</div>
-    <div className="chat-pop-section">
+    {!missing && model && model.levels.length > 0 && <div className="chat-pop-section">
       <div className="chat-pop-label">{t("Thinking")}</div>
       <TxSegmented label={t("Thinking")} size="sm" value={choices.thinking} onChange={thinking => onChoices({ thinking })} options={model.levels.map(level => ({ value: level, label: thinkingLabel(level) }))} />
-    </div>
+    </div>}
     {subagents && <div className="chat-pop-section chat-pop-switch"><TxSwitch label={t("Subagents")} checked={choices.subagents} onCheckedChange={value => onChoices({ subagents: value })} /></div>}
     <div className="chat-pop-section"><TxButton variant="row" size="sm" className="chat-level" onClick={() => { setOpen(false); onManageModels(); }}>
       <span className="chat-level-label">{t("Add or manage models…")}</span></TxButton></div>
@@ -216,7 +222,7 @@ export function ModelButton({ models, choices, onChoices, onManageModels, subage
 
 /** How full the context is, as the ring chat clients put in the message box; the numbers on hover. */
 function ContextRing({ used, window }: { used: number; window: number }) {
-  const share = Math.min(used / window, 1), circumference = 2 * Math.PI * 7;
+  const share = window > 0 ? Math.min(used / window, 1) : 0, circumference = 2 * Math.PI * 7;
   const label = t("{percent}% of context used · {used} of {window}", { percent: Math.max(1, Math.round(share * 100)), used: compact(used), window: compact(window) });
   return <TxTooltip label={label}>
     <TxButton size="sm" variant="tool" className="chat-ring" data-level={share > 0.8 ? "high" : undefined} aria-label={label}>
@@ -226,9 +232,5 @@ function ContextRing({ used, window }: { used: number; window: number }) {
       </svg>
     </TxButton>
   </TxTooltip>;
-}
-
-export function compact(tokens: number): string {
-  return tokens >= 1_000_000 ? `${tokens / 1_000_000}M` : `${Math.round(tokens / 1000)}k`;
 }
 

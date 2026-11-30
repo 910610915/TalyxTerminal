@@ -9,9 +9,12 @@ import type { Failure, StrategyRun } from "./api";
 /** The values the code held where it broke, beside the part of the chart that ran. */
 export function FailureLocals({run, onNotebook}: {run: StrategyRun; onNotebook?(): void}) {
   const failure = run.failure as Failure;
-  return <div className="qx-locals">{failure.locals.length === 0
+  const inEngine = failure.inEngine || failure.line === null;
+  return <div className="qx-locals">{inEngine
     ? <p className="fx-empty">{t("No frame of your code on the stack")}</p>
-    : <><TxRegionHead title={t("At the failure")} sub={failure.function ? t("{function}, local values", { function: failure.function }) : t("local values")} /><table className="fx-g"><tbody>{failure.locals.map(([name, value]) => <tr key={name}><td className="l">{name}</td><td className="fx-vcell" title={value}>{value}</td></tr>)}</tbody></table></>}
+    : failure.locals.length === 0
+      ? <p className="fx-empty">{t("No local variables in this frame")}</p>
+      : <><TxRegionHead title={t("At the failure")} sub={failure.function ? t("{function}, local values", { function: failure.function }) : t("local values")} /><table className="fx-g"><tbody>{failure.locals.map(([name, value]) => <tr key={name}><td className="l">{name}</td><td className="fx-vcell" title={value}>{value}</td></tr>)}</tbody></table></>}
     {onNotebook && <button type="button" className="tx-btn qx-locals-nb" data-variant="quiet" data-size="sm" onClick={onNotebook}><TxIcon name="book" />{t("Open in a notebook")}</button>}</div>;
 }
 

@@ -3,6 +3,7 @@ import { useState } from "react";
 import { TxSegmented, type ModuleContext } from "@talyx/sdk";
 import { ChatPanel } from "../chat/ChatPanel";
 import { BotPanel } from "../bot/BotPanel";
+import { useAgentModeNavigation } from "../navigation";
 
 /* Chats and bots in one panel, switched like Claude's desktop app switches
    Chat and Code: two separate lists, never mixed. Two Agent panels side by
@@ -18,10 +19,18 @@ export function ModeSwitch({ mode, onMode }: { mode: Mode; onMode: (mode: Mode) 
 
 export interface PanelState { mode?: Mode; conversationId?: string; objectId?: string; botLineId?: string }
 export function AgentMode({ctx,initial,onState}: {ctx:ModuleContext;initial:PanelState;onState(next:PanelState):void}) {
-  const [mode,setMode] = useState<Mode>(initial.mode ?? "chats");
+  const [mode,setMode] = useState<Mode>(initial.mode ?? (initial.botLineId ? "bots" : "chats"));
   const [selected,setSelected] = useState(initial.conversationId ?? initial.objectId);
-  const control = <ModeSwitch mode={mode} onMode={next => {setMode(next);onState({mode:next,conversationId:selected});}} />;
+  const [botLine,setBotLine] = useState(initial.botLineId);
+  useAgentModeNavigation(ctx, state => {
+    const nextMode: Mode = state.mode ?? (state.botLineId ? "bots" : "chats");
+    setMode(nextMode);
+    if (state.conversationId) setSelected(state.conversationId);
+    if (state.botLineId) setBotLine(state.botLineId);
+    onState({ mode: nextMode, conversationId: state.conversationId ?? selected, botLineId: state.botLineId ?? botLine });
+  });
+  const control = <ModeSwitch mode={mode} onMode={next => {setMode(next);onState({mode:next,conversationId:selected,botLineId:botLine});}} />;
   return mode === "chats" ? <ChatPanel ctx={ctx} initial={selected} mode={control} onSelect={id => {
-    setSelected(id ?? undefined);onState({mode,conversationId:id ?? undefined});
-  }} /> : <BotPanel ctx={ctx} mode={control} initialLine={initial.botLineId} />;
+    setSelected(id ?? undefined);onState({mode,conversationId:id ?? undefined,botLineId:botLine});
+  }} /> : <BotPanel ctx={ctx} mode={control} initialLine={botLine} />;
 }

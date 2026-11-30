@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from talyx_sdk import ContractError
+from talyx_sdk.atomic import write_text_atomic
 from talyx_sdk.i18n import mark, t
 from talyx_sdk.uv import uv_environment
 
@@ -32,10 +33,11 @@ BASE_LOCKS = {"research": RUNTIME / "research.lock", "strategy": RUNTIME / "stra
 RESOLVE_FOR = {"research": "3.12", "strategy": "3.13"}
 PYTHON = {"research": "3.12", "strategy": "3.13.13", "deep": "3.12"}
 DEEP_VARIANTS = {"cpu": {"lock": "deep-cpu.lock", "torch": "2.15.0+cpu", "size": "about 1.5 GB", "label": mark("PyTorch 2.15 (CPU)")},
-                 "cuda": {"lock": "deep-cuda.lock", "torch": "2.15.0+cu132", "size": "about 3.4 GB", "label": mark("PyTorch 2.15 (CUDA 13.2)")},
-                 "xpu": {"lock": "deep-xpu.lock", "torch": "2.15.0+xpu", "size": "about 4 GB", "label": mark("PyTorch 2.15 (Intel XPU)")}}
+                 "cuda": {"lock": "deep-cuda.lock", "torch": "2.15.0+cu132", "size": "about 3.4 GB", "label": mark("PyTorch 2.15 (CUDA 13.2)")}}
 CUDA_NEEDED = (13, 2)
 MIN_COMPUTE = 7.5
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_CUDA_VERSION_RE = re.compile(r"CUDA\s+(?:UMD\s+)?Version:\s*([\d.]+)")
 
 
 def _cuda_tuple(text):
@@ -43,44 +45,81 @@ def _cuda_tuple(text):
     return (int(found.group(1)), int(found.group(2))) if found else (0, 0)
 
 
+def _card_usable(card):
+    return _cuda_tuple(card.get("cudaMax", "")) >= CUDA_NEEDED and (card.get("compute") is None or card["compute"] >= MIN_COMPUTE)
+
+
+def _parse_nvidia(table, header):
+    found = _CUDA_VERSION_RE.search(header or "")
+    newest = found.group(1) if found else ""
+    nvidia = []
+    for line in (table or "").splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) >= 5 and parts[0].isdigit():
+            nvidia.append({"index": int(parts[0]), "name": parts[1], "memoryTotal": float(parts[2]) * 2**20, "memoryFree": float(parts[3]) * 2**20, "driver": parts[4],
+                           "cudaMax": newest, "compute": float(parts[5]) if len(parts) > 5 and re.fullmatch(r"[\d.]+", parts[5]) else None})
+    return nvidia
+
+
 def detect_devices(run=subprocess.run):
-    """What this machine has, before any environment exists: the CPU, each NVIDIA card (name, memory, driver, the newest CUDA the driver supports,
-    compute capability) from `nvidia-smi`, and Intel Arc graphics from the video controller list. `run` is replaceable (tests feed recorded output)."""
+    """What this machine has, before any environment exists: the CPU and each NVIDIA card (name, memory, driver, the newest CUDA the driver supports,
+    compute capability) from `nvidia-smi`. `run` is replaceable (tests feed recorded output)."""
     def ask(command):
         try:
-            done = run(command, capture_output=True, text=True, timeout=20)
+            kwargs = {"capture_output": True, "text": True, "timeout": 15}
+            if run is subprocess.run:
+                kwargs.update(stdin=subprocess.DEVNULL, close_fds=True)
+                if _NO_WINDOW:
+                    kwargs["creationflags"] = _NO_WINDOW
+            done = run(command, **kwargs)
         except (OSError, subprocess.SubprocessError):
             return ""
         return done.stdout if getattr(done, "returncode", 1) == 0 else ""
-    nvidia = []
     table = ask(["nvidia-smi", "--query-gpu=index,name,memory.total,memory.free,driver_version,compute_cap", "--format=csv,noheader,nounits"])
-    header = ask(["nvidia-smi"])
-    found = re.search(r"CUDA Version:\s*([\d.]+)", header)
-    newest = found.group(1) if found else ""
-    for line in table.splitlines():
-        parts = [part.strip() for part in line.split(",")]
-        if len(parts) >= 5:
-            nvidia.append({"index": int(parts[0]), "name": parts[1], "memoryTotal": float(parts[2]) * 2**20, "memoryFree": float(parts[3]) * 2**20, "driver": parts[4],
-                           "cudaMax": newest, "compute": float(parts[5]) if len(parts) > 5 and re.fullmatch(r"[\d.]+", parts[5]) else None})
-    listing = ask(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name"])
-    intel = [{"name": line.strip()} for line in listing.splitlines() if "intel" in line.lower() and "arc" in line.lower()]
+    header = ask(["nvidia-smi"]) if table else ""
+    nvidia = _parse_nvidia(table, header)
     from .run_queue import physical_memory
-    return {"cpu": {"cores": os.cpu_count() or 1, "memory": physical_memory()}, "nvidia": nvidia, "intel": intel}
+    return {"cpu": {"cores": os.cpu_count() or 1, "memory": physical_memory()}, "nvidia": nvidia, "intel": []}
+
+
+async def detect_devices_async():
+    """Async device probe using non-inheritable FDs and bounded timeouts so it never blocks or deadlocks the event loop."""
+    async def ask(command):
+        process = None
+        try:
+            kwargs = {"stdin": asyncio.subprocess.DEVNULL, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE, "close_fds": True}
+            if _NO_WINDOW:
+                kwargs["creationflags"] = _NO_WINDOW
+            process = await asyncio.create_subprocess_exec(*command, **kwargs)
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=15)
+        except (OSError, TimeoutError, subprocess.SubprocessError):
+            if process is not None and process.returncode is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    process.kill()
+                with contextlib.suppress(OSError, TimeoutError):
+                    await asyncio.wait_for(process.wait(), timeout=5)
+            return ""
+        return stdout.decode("utf-8", errors="replace") if process.returncode == 0 else ""
+    table = await ask(["nvidia-smi", "--query-gpu=index,name,memory.total,memory.free,driver_version,compute_cap", "--format=csv,noheader,nounits"])
+    header = await ask(["nvidia-smi"]) if table else ""
+    nvidia = _parse_nvidia(table, header)
+    from .run_queue import physical_memory
+    return {"cpu": {"cores": os.cpu_count() or 1, "memory": physical_memory()}, "nvidia": nvidia, "intel": []}
 
 
 def deep_offer(devices):
-    """Which PyTorch build to offer for these devices, and why not a better one: {variant, size, label, choices?, reason?}."""
-    card = devices["nvidia"][0] if devices["nvidia"] else None
-    if card is not None:
-        if _cuda_tuple(card["cudaMax"]) < CUDA_NEEDED:
-            reason = f"{card['name']}: the driver supports CUDA {card['cudaMax'] or 'none'}; PyTorch 2.15 needs 13.2. Update the driver to train on it."
+    """Which PyTorch build to offer for these devices, and why not a better one: {variant, size, label, gpu?, reason?}."""
+    nvidia = devices.get("nvidia") or []
+    if nvidia:
+        usable = [card for card in nvidia if _card_usable(card)]
+        if usable:
+            return {"variant": "cuda", **DEEP_VARIANTS["cuda"], "gpu": usable[0]["name"]}
+        card = nvidia[0]
+        if _cuda_tuple(card.get("cudaMax", "")) < CUDA_NEEDED:
+            reason = f"{card['name']}: the driver supports CUDA {card.get('cudaMax') or 'none'}; PyTorch 2.15 needs 13.2. Update the driver to train on it."
             return {"variant": "cpu", **DEEP_VARIANTS["cpu"], "reason": reason}
-        if card.get("compute") is not None and card["compute"] < MIN_COMPUTE:
-            reason = f"{card['name']}: compute capability {card['compute']} is below what PyTorch 2.15 CUDA 13.2 supports; training runs on the CPU."
-            return {"variant": "cpu", **DEEP_VARIANTS["cpu"], "reason": reason}
-        return {"variant": "cuda", **DEEP_VARIANTS["cuda"]}
-    if devices["intel"]:
-        return {"variant": "cpu", **DEEP_VARIANTS["cpu"], "choices": ["cpu", "xpu"]}
+        reason = f"{card['name']}: compute capability {card['compute']} is below what PyTorch 2.15 CUDA 13.2 supports; training runs on the CPU."
+        return {"variant": "cpu", **DEEP_VARIANTS["cpu"], "reason": reason}
     return {"variant": "cpu", **DEEP_VARIANTS["cpu"]}
 OWNER = "quant-vscode"
 REQUIREMENTS = "requirements.txt"
@@ -151,8 +190,10 @@ class UserPackages:
         self.deep_task = None
         self.deep_job = None
         self.deep_devices = None
+        self._device_refresh = None
         self.preparations = {}
         self.kernels = None  # set by the services: environments of the kernels now running, to say which need a restart
+        self.engine = None   # set by FactorRuns: resident research process to restart when packages change
 
     @property
     def requirements_path(self):
@@ -165,9 +206,7 @@ class UserPackages:
         return path.read_text(encoding="utf-8")
 
     def save_state(self):
-        temporary = self.state_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.state, indent=1), encoding="utf-8")
-        temporary.replace(self.state_path)
+        write_text_atomic(self.state_path, json.dumps(self.state, indent=1))
 
     # what new work uses
     def effective(self, environment):
@@ -183,68 +222,124 @@ class UserPackages:
         return {**await prepare_lock(self.ctx, bundled_wheels(effective["lock"], RUNTIME), effective["origin"], publish), "lockDigest": effective["digest"], "lockPath": effective["lockPath"]}
 
     # which environment a notebook's kernel runs in
-    def kernel_environments(self):
-        """The environments a kernel can run in: the research one, and the deep-learning one once the platform has it (D adds `deep_status` and `deep_environment`)."""
+    def kernel_environments(self, status=None):
+        """The environments a kernel can run in: the research one and the deep-learning one."""
         found = [{"id": "research", "label": t("Research, Python {research}", research=PYTHON['research']), "python": PYTHON["research"], "installed": True}]
-        if True:
-            status = self.deep_status()
-            devices = status["devices"] if "devices" in status else []
-            found.append({"id": "deep", "label": t("Deep learning, Python 3.12, PyTorch"), "python": "3.12", "installed": bool(status["installed"]),
-                          **({"device": devices[0]["label"]} if devices else {})})
+        status = self.deep_status() if status is None else status
+        devices = status["devices"] if "devices" in status else []
+        found.append({"id": "deep", "label": t("Deep learning, Python 3.12, PyTorch"), "python": "3.12", "installed": bool(status["installed"]),
+                      **({"device": devices[0]["label"]} if devices else {})})
         return found
+
+    async def kernel_environments_async(self):
+        return self.kernel_environments(await self.deep_status_async())
 
     async def kernel_environment(self, environment, publish=None):
         """The prepared environment a kernel starts in. The deep-learning one is D's: it is installed through D's own action, never from here."""
         if environment == "research":
             return await self.research_environment(publish)
         if environment == "deep":
-            if not self.deep_status()["installed"]:
-                raise ContractError("deep_not_installed", t("The deep-learning environment is not installed."), {"offer": self.deep_status().get("offer")})
+            status = await self.deep_status_async()
+            if not status["installed"]:
+                raise ContractError("deep_not_installed", t("The deep-learning environment is not installed."), {"offer": status.get("offer")})
             return await self.deep_environment(publish)
-        raise ContractError("invalid_input", t("There is no kernel environment named {environment}.", environment=environment), {"environments": [item["id"] for item in self.kernel_environments()]})
+        envs = await self.kernel_environments_async()
+        raise ContractError("invalid_input", t("There is no kernel environment named {environment}.", environment=environment), {"environments": [item["id"] for item in envs]})
 
     # the deep learning environment: the research packages plus one PyTorch build, installed once for every neural network
-    def devices(self, run=subprocess.run):
-        """The machine's devices, looked at again after a minute."""
-        if self.deep_devices is None or time.time() - self.deep_devices[0] > 60:
+    def _deep_installing(self):
+        task = getattr(self, "deep_task", None)
+        return task is not None and not task.done()
+
+    @staticmethod
+    def _default_devices():
+        return {"cpu": {"cores": os.cpu_count() or 1, "memory": 0}, "nvidia": [], "intel": []}
+
+    async def _probe_devices(self):
+        found = await detect_devices_async()
+        self.deep_devices = (time.time(), found)
+        return found
+
+    async def refresh_devices(self, *, force=False):
+        """Refresh hardware device list asynchronously, keeping the cache frozen while a deep install runs."""
+        if self._deep_installing() and self.deep_devices is not None:
+            return self.deep_devices[1]
+        if not force and self.deep_devices is not None and time.time() - self.deep_devices[0] <= 60:
+            return self.deep_devices[1]
+        if self._device_refresh is None or self._device_refresh.done():
+            self._device_refresh = asyncio.create_task(self._probe_devices())
+        return await asyncio.shield(self._device_refresh)
+
+    def devices(self, run=subprocess.run, *, refresh=True):
+        """The machine's devices, looked at again after a minute (never re-probed synchronously on a running event loop or during install)."""
+        if not refresh:
+            return self.deep_devices[1] if self.deep_devices is not None else self._default_devices()
+        if run is subprocess.run:
+            if self.deep_devices is not None and (self._deep_installing() or time.time() - self.deep_devices[0] <= 60):
+                return self.deep_devices[1]
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                if not self._deep_installing() and (self._device_refresh is None or self._device_refresh.done()):
+                    self._device_refresh = loop.create_task(self._probe_devices())
+                return self.deep_devices[1] if self.deep_devices is not None else self._default_devices()
+        if self.deep_devices is None or time.time() - self.deep_devices[0] > 60 or run is not subprocess.run:
             self.deep_devices = (time.time(), detect_devices(run))
         return self.deep_devices[1]
 
     def deep_lock(self, variant):
+        if variant not in DEEP_VARIANTS:
+            raise ContractError("invalid_input", t("This machine cannot use the {variant} build.", variant=variant))
         text = (RUNTIME / DEEP_VARIANTS[variant]["lock"]).read_text(encoding="utf-8")
         return {"lock": text, "digest": hashlib.sha256(text.encode()).hexdigest(),
                 "origin": {"kind": "bundled-research", "pythonVersion": PYTHON["deep"], "engine": "deep"}}
 
-    def deep_status(self):
+    def deep_status(self, devices=None):
         installed = self.state.get("deep")
-        devices = self.devices()
+        devices = self.devices() if devices is None else devices
         offer = deep_offer(devices)
         listing = [{"id": "cpu", "kind": "cpu", "label": t("CPU · {cores} cores", cores=devices['cpu']['cores'])}]
         if installed and installed["variant"] == "cuda":
+            usable = [card for card in devices.get("nvidia") or [] if _card_usable(card)]
             listing = [{"id": f"cuda:{card['index']}", "kind": "cuda", "label": t("{name} · {memoryTotal} GB", name=card['name'], memoryTotal=f"{card['memoryTotal'] / 2 ** 30:.0f}"),
-                        "memoryTotal": card["memoryTotal"], "memoryFree": card["memoryFree"]} for card in devices["nvidia"]] + listing
+                        "memoryTotal": card["memoryTotal"], "memoryFree": card["memoryFree"]} for card in usable] + listing
         job = self.deep_job
         mismatch = bool(installed) and installed["variant"] != offer["variant"] and offer["variant"] == "cuda"
         return {"installed": bool(installed), "variant": installed["variant"] if installed else None,
-                "offer": {key: offer[key] for key in ("variant", "size", "label", "choices", "reason") if key in offer and offer[key] is not None},
+                "offer": {key: offer[key] for key in ("variant", "size", "label", "gpu", "reason") if key in offer and offer[key] is not None},
                 # What is being installed and how much it downloads: the platform's preparation reports no bytes, so the size is the build's own.
                 "installing": {"state": job["state"], "fraction": job.get("fraction"), "label": DEEP_VARIANTS[job["variant"]]["label"], "size": DEEP_VARIANTS[job["variant"]]["size"],
                                "startedAt": job["startedAt"]} if job and job["state"] in ("running", "failed") else None,
                 "failure": job["message"] if job and job["state"] == "failed" else None, "devices": listing, "newCard": mismatch}
 
-    async def deep_environment(self, publish=None):
-        """The installed deep learning environment (the same one when it was already prepared)."""
-        installed = self.state.get("deep")
-        if not installed:
-            raise ContractError("unavailable", t("The deep learning environment is not installed; install it from a model's Algorithm settings."))
-        effective = self.deep_lock(installed["variant"])
-        return {**await prepare_lock(self.ctx, bundled_wheels(effective["lock"], RUNTIME), effective["origin"], publish),
-                "lockDigest": effective["digest"], "lockPath": str(RUNTIME / DEEP_VARIANTS[installed["variant"]]["lock"])}
+    async def deep_status_async(self):
+        if "deep_status" in self.__dict__ or not hasattr(self, "deep_devices"):
+            return self.deep_status()
+        return self.deep_status(await self.refresh_devices())
 
-    def install_deep(self, variant=None):
+    async def deep_environment(self, publish=None):
+        """The installed deep learning environment (with user packages merged when present)."""
+        installed = self.state.get("deep")
+        if not installed or installed["variant"] not in DEEP_VARIANTS:
+            raise ContractError("unavailable", t("The deep learning environment is not installed; install it from a model's Algorithm settings."))
+        if installed.get("lockPath") and Path(installed["lockPath"]).is_file():
+            lock_text = Path(installed["lockPath"]).read_text(encoding="utf-8")
+            effective = {"lock": lock_text, "digest": hashlib.sha256(lock_text.encode()).hexdigest(),
+                         "origin": {"kind": "bundled-research", "pythonVersion": PYTHON["deep"], "engine": "deep"}}
+            lock_path = installed["lockPath"]
+        else:
+            effective = self.deep_lock(installed["variant"])
+            lock_path = str(RUNTIME / DEEP_VARIANTS[installed["variant"]]["lock"])
+        return {**await prepare_lock(self.ctx, bundled_wheels(effective["lock"], RUNTIME), effective["origin"], publish),
+                "lockDigest": effective["digest"], "lockPath": lock_path}
+
+    def install_deep(self, variant=None, *, devices=None):
         if self.deep_task is not None and not self.deep_task.done():
             raise ContractError("conflict", t("The deep learning environment is already being installed."))
-        offer = deep_offer(self.devices())
+        devices = self.devices() if devices is None else devices
+        offer = deep_offer(devices)
         variant = variant or offer["variant"]
         if variant not in DEEP_VARIANTS or (variant != offer["variant"] and variant not in offer.get("choices", ["cpu"])):
             raise ContractError("invalid_input", t("This machine cannot use the {variant} build.", variant=variant))
@@ -273,7 +368,11 @@ class UserPackages:
             self.deep_job.update(state="completed")
 
         self.deep_task = self.ctx.start(run())
-        return self.deep_status()
+        return self.deep_status() if "deep_status" in self.__dict__ else self.deep_status(devices)
+
+    async def install_deep_async(self, variant=None):
+        devices = await self.refresh_devices()
+        return self.install_deep(variant, devices=devices)
 
     async def cancel_deep(self):
         if self.deep_task is None or self.deep_task.done():
@@ -310,16 +409,17 @@ class UserPackages:
             raise
         return process.returncode, stderr.decode("utf-8", errors="replace")
 
-    async def resolve(self, environment, requested):
+    async def resolve(self, environment, requested, *, base_lock=None):
         """The environment's lock with the requested packages added, or why it cannot be."""
-        base = BASE_LOCKS[environment].read_text(encoding="utf-8")
+        base = base_lock if base_lock is not None else BASE_LOCKS[environment].read_text(encoding="utf-8")
         directory = self.root / "resolve" / environment
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "constraints.txt").write_text(bundled_wheels(base, RUNTIME), encoding="utf-8")
         (directory / "requested.in").write_text("\n".join(requested) + "\n", encoding="utf-8")
         output = directory / "resolved.lock"
         output.unlink(missing_ok=True)
-        code, message = await self.uv(["pip", "compile", "requested.in", "-c", "constraints.txt", "--python-version", RESOLVE_FOR[environment], "--python-platform", "windows",
+        python_ver = RESOLVE_FOR.get(environment, PYTHON["deep"])
+        code, message = await self.uv(["pip", "compile", "requested.in", "-c", "constraints.txt", "--python-version", python_ver, "--python-platform", "windows",
                                        "--generate-hashes", "--no-header", "-o", "resolved.lock"], directory)
         if code != 0:
             cause = next((line.strip() for line in message.splitlines() if line.strip().startswith("cause:")), message.strip()[-1500:]).removeprefix("cause:").strip()
@@ -333,7 +433,8 @@ class UserPackages:
         path = self.root / "locks" / f"{environment}-{digest[:16]}.lock"
         path.parent.mkdir(exist_ok=True)
         path.write_text(lock, encoding="utf-8")
-        origin = {"kind": "bundled-research", "pythonVersion": PYTHON[environment], "engine": "research" if environment == "research" else "strategy"}
+        engine = "deep" if environment == "deep" else ("research" if environment == "research" else "strategy")
+        origin = {"kind": "bundled-research", "pythonVersion": PYTHON[environment], "engine": engine}
 
         def publish(state):
             self.job["environments"][environment] = {"state": state["state"], "message": state["message"] if "message" in state else None}
@@ -344,15 +445,31 @@ class UserPackages:
                 "installedAt": int(time.time() * 1000), "packages": requested}
 
     async def install(self):
-        """Resolve and prepare both environments; each reports on its own, and a failed one keeps its previous lock."""
+        """Resolve and prepare research, strategy, and (when installed) deep environments; each reports on its own, and a failed one keeps its previous lock."""
         requested = requested_names(self.requirements())
         failures = {}
-        for environment in ("research", "strategy"):
+        targets = ["research", "strategy"]
+        deep_installed = self.state.get("deep")
+        if deep_installed and deep_installed.get("variant") in DEEP_VARIANTS:
+            targets.append("deep")
+        for environment in targets:
             self.job["stage"] = f"{environment}: resolving"
             self.job["environments"][environment] = {"state": "resolving", "message": None}
             installed = None
             try:
-                if requested:
+                if environment == "deep":
+                    variant = deep_installed["variant"]
+                    base = self.deep_lock(variant)["lock"]
+                    if requested:
+                        lock = await self.resolve("deep", requested, base_lock=base)
+                        self.job["stage"] = "deep: installing"
+                        installed = {**(await self.environment_for("deep", lock, requested)), "variant": variant}
+                    else:
+                        self.job["stage"] = "deep: installing"
+                        eff = self.deep_lock(variant)
+                        prepared = await prepare_lock(self.ctx, bundled_wheels(eff["lock"], RUNTIME), eff["origin"])
+                        installed = {"preparationId": prepared["preparationId"], "lockDigest": eff["digest"], "variant": variant}
+                elif requested:
                     lock = await self.resolve(environment, requested)
                     self.job["stage"] = f"{environment}: installing"
                     installed = await self.environment_for(environment, lock, requested)
@@ -370,6 +487,8 @@ class UserPackages:
                 self.ctx.environments.release(previous["preparationId"], owner)
         if "research" not in failures:
             await self.point_vscode(await self.research_environment())
+            if self.engine is not None:
+                await self.engine.restart()
         return failures
 
     def start_install(self):

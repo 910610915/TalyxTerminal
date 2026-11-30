@@ -163,8 +163,13 @@
 .tx-seg.talyx-ws-row button.talyx-ws-add { display: grid; place-items: center; flex: none; margin-left: var(--tx-space-half); padding: 0 var(--tx-space-2); }
 .tx-seg.talyx-ws-row button.talyx-ws-add svg { width: var(--tx-icon-sm); height: var(--tx-icon-sm); }
 
-/* After a workspace's name while something runs there: a spinner. */
+/* After a workspace's name: a spinner while something runs, or an unsaved dot when changes are pending. */
 .talyx-ws-mark { flex: none; display: block; border-radius: var(--tx-radius-pill); }
+.talyx-ws-mark[data-status="dirty"] {
+  width: var(--tx-space-1-half);
+  height: var(--tx-space-1-half);
+  background: var(--tx-ember);
+}
 .talyx-ws-mark[data-status="running"] {
   box-sizing: border-box;
   width: var(--tx-space-2-half);
@@ -260,3 +265,48 @@
 }
 .talyx-update-mark:hover { background: var(--tx-ember-20); }
 .talyx-update-mark svg { width: var(--tx-icon-sm); height: var(--tx-icon-sm); }
+
+/* Module status items contributed via platform.status_item. */
+.talyx-status-strip { display: flex; align-items: center; gap: var(--tx-space-1-half); margin-right: var(--tx-space-2); min-width: 0; }
+.talyx-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--tx-space-1-half);
+  height: var(--tx-button-sm);
+  max-width: 160px;
+  padding: 0 var(--tx-space-2);
+  border: var(--tx-hairline) solid var(--tx-line-2);
+  border-radius: var(--tx-radius-pill);
+  background: var(--tx-white-04);
+  color: var(--tx-text-2);
+  font: inherit;
+  font-size: var(--tx-size-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.talyx-status-chip:hover { background: var(--tx-white-07); color: var(--tx-text); }
+.talyx-status-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.talyx-status-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--tx-state-ok-mark); }
+.talyx-status-chip[data-level="warn"] .talyx-status-dot { background: var(--tx-state-watch); }
+.talyx-status-chip[data-level="error"] { border-color: var(--tx-ember-30); color: var(--tx-ember-text); }
+.talyx-status-chip[data-level="error"] .talyx-status-dot { background: var(--tx-state-fix-mark); }
+.talyx-status-chip[data-level="busy"] .talyx-status-dot {
+  box-sizing: border-box;
+  width: 9px;
+  height: 9px;
+  background: none;
+  border: var(--tx-stroke) solid var(--tx-white-14);
+  border-top-color: var(--tx-text-2);
+  animation: talyx-ws-spin var(--tx-spin-time) linear infinite;
+}
+
+@media (max-width: 680px) {
+  .talyx-topbar { --talyx-ws-tab-max: 140px; padding-left: var(--tx-space-1-half); }
+  .talyx-topbar[data-place="home"] { grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--tx-space-1-half); }
+  .talyx-wordmark { display: none; }
+  .talyx-places { justify-self: center; }
+  .talyx-topbar-workspaces { margin-left: var(--tx-space-1-half); }
+  .talyx-topbar-drag { min-width: var(--tx-space-2); }
+  .talyx-status-chip-text { display: none; }
+  .talyx-status-chip { padding: 0 var(--tx-space-1-half); }
+}

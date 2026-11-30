@@ -5,11 +5,41 @@ import json
 import shutil
 from uuid import uuid4
 
+from langchain_core.messages import AIMessage, ToolMessage
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from . import checkpoints
 from .store import encode
+
+
+def _has_unanswered_tool_calls(messages) -> bool:
+    """Return True when any AIMessage tool call has no subsequent ToolMessage."""
+    if not messages:
+        return False
+    answered = {
+        getattr(msg, "tool_call_id", None)
+        for msg in messages
+        if isinstance(msg, ToolMessage) and getattr(msg, "tool_call_id", None)
+    }
+    for msg in messages:
+        if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
+            for call in msg.tool_calls:
+                call_id = call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+                if call_id and call_id not in answered:
+                    return True
+    return False
+
+
+def _checkpoint_is_dirty(item) -> bool:
+    """Return True when a LangGraph checkpoint has dangling interrupts or unanswered tool calls."""
+    if item is None:
+        return False
+    for write in item.pending_writes or []:
+        if len(write) >= 2 and write[1] == "__interrupt__":
+            return True
+    values = item.checkpoint.get("channel_values") or {}
+    return _has_unanswered_tool_calls(values.get("messages"))
 
 
 class History:
@@ -26,6 +56,39 @@ class History:
     async def checkpoint(self, conversation):
         point = await self.service.engine.checkpointer.aget_tuple(checkpoints.config(self.thread(conversation)))
         return point.checkpoint["id"] if point else None
+
+    async def rewind_to_checkpoint(self, cid, checkpoint_id):
+        """Switch a conversation onto a fresh graph branch at ``checkpoint_id`` (or empty if None)."""
+        dest = uuid4().hex
+        saver = self.service.engine.checkpointer
+        if checkpoint_id is not None:
+            try:
+                await checkpoints.copy_thread(saver, self.thread(cid), dest, checkpoint_id)
+            except ContractError as error:
+                if error.code != "not_found":
+                    raise
+        with self.store.transaction():
+            self.db.execute("INSERT INTO graph_branches VALUES (?,?)", (dest, cid))
+        return dest
+
+    async def ensure_clean_head(self, cid):
+        """Rewind away any dangling tool calls or unresolved interrupts left by a stopped/failed turn."""
+        saver = self.service.engine.checkpointer
+        head = await saver.aget_tuple(checkpoints.config(self.thread(cid)))
+        if not _checkpoint_is_dirty(head):
+            return False
+        cursor = head
+        clean_id = None
+        while cursor is not None and cursor.parent_config:
+            parent = await saver.aget_tuple(cursor.parent_config)
+            if parent is None:
+                break
+            if not _checkpoint_is_dirty(parent):
+                clean_id = parent.checkpoint["id"]
+                break
+            cursor = parent
+        await self.rewind_to_checkpoint(cid, clean_id)
+        return True
 
     def boundary(self, cid, workspace, item, role):
         conversation = self.store.conversation(cid, workspace)

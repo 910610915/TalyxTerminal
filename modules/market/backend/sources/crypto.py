@@ -56,6 +56,29 @@ OPEN_INTEREST_LIVE = ("binance", "okx", "bybit", "bitget", "htx", "kucoin", "hyp
 OPEN_INTEREST_HISTORY = {"binance": (500, "P30D"), "okx": (100, "P5D"), "bybit": (200, "P30D"),
                          "gate": (100, "P30D"), "kucoin": (200, "P6D")}
 OPEN_INTEREST_STEP = 300 * 10**9
+# Venues whose CCXT derivative OHLCV (REST and WebSocket) returns raw contract counts instead of base currency.
+# OKX returns volCcy (base), Binance/Bybit/Bitget/HTX return base currency directly.
+CONTRACT_VOLUME_VENUES = frozenset({"gate", "kucoin", "mexc", "coinbase"})
+
+
+def _volume_conversion(source_id: str, instrument: dict, price_basis: str) -> tuple[float, bool]:
+    """Return (contract_size_scale, is_inverse) to convert raw CCXT candle volume to base currency."""
+    if price_basis != "last" or source_id not in CONTRACT_VOLUME_VENUES:
+        return 1.0, False
+    if instrument.get("marketType") not in ("swap", "future"):
+        return 1.0, False
+    raw_size = instrument.get("contractSize")
+    if raw_size in (None, ""):
+        return 1.0, False
+    size = float(raw_size)
+    if size <= 0:
+        return 1.0, False
+    orientation = instrument.get("contractOrientation")
+    if orientation == "inverse":
+        return size, True
+    if orientation == "linear" and size != 1.0:
+        return size, False
+    return 1.0, False
 
 
 def record_of(exchange_id: str, market: dict, categories: dict) -> dict:
@@ -279,13 +302,32 @@ class CryptoSource(Source):
         stop = min(end, now_ns())
         if start >= stop:
             return empty_history("source_has_none")
+        none = []
+        if "bars_back" in venue:
+            # Guard against strict rolling depth limits (e.g. Gate 10,000-bar REST limit with clock skew).
+            margin = min(10, max(1, venue["bars_back"] // 100))
+            cutoff = now_ns() - max(1, venue["bars_back"] - margin) * step
+            if stop <= cutoff:
+                return empty_history("source_has_none")
+            if start < cutoff:
+                none.append((start, cutoff))
+                start = cutoff
         count = min(limit, max(1, -(-(stop - start) // step)))
 
         async def fetch(at: int) -> list:
-            return await self._call(source_id, client.fetch_ohlcv, symbol, _ccxt_timeframe(timeframe), at // MS,
-                                    count, params)
+            # Bitget treats startTime as exclusive (> startTime), dropping the boundary bar.
+            req_since = max(0, at // MS - 1) if source_id == "bitget" else at // MS
+            req_count = min(limit, count + 1) if source_id == "bitget" else count
+            try:
+                return await self._call(source_id, client.fetch_ohlcv, symbol, _ccxt_timeframe(timeframe), req_since,
+                                        req_count, params)
+            except MarketError as exc:
+                cause = str(exc.__cause__ or "")
+                if source_id == "gate" and ("too long ago" in cause.lower() or "10000" in cause):
+                    return []
+                raise
+
         raw = await fetch(start)
-        none = []
         if not raw and start + count * step < stop:
             # Nothing in this window: before the listing (a contract listed after the source's depth) or after a
             # delisting. The first window with bars is found by doubling then halving the distance (a few requests
@@ -309,11 +351,18 @@ class CryptoSource(Source):
                 else:
                     empty = middle
             begin = start + found[0] * span
-            none, start, raw = [(start, begin)], begin, found[1]
-        # CCXT gives OKX derivative volume in base units (volCcy), not contracts.
+            none, start, raw = none + [(start, begin)], begin, found[1]
         columns = _ohlcv_columns(raw, step, source_id, timeframe)
         if price_basis in ("mark", "index") and bars.length(columns):
             columns["volume"] = np.full(bars.length(columns), np.nan)  # CCXT reads the confirm flag as volume
+        elif bars.length(columns):
+            scale, is_inverse = _volume_conversion(source_id, target.instrument, price_basis)
+            if is_inverse or scale != 1.0:
+                if is_inverse:
+                    close = columns["close"]
+                    columns["volume"] = np.where(close > 0, columns["volume"] * scale / close, columns["volume"])
+                else:
+                    columns["volume"] = columns["volume"] * scale
         columns = bars.window(columns, start, stop)
         columns = bars.take(columns, columns["close_time"] <= now_ns())
         last = int(columns["time"][-1]) if bars.length(columns) else None
@@ -328,16 +377,53 @@ class CryptoSource(Source):
     async def _funding(self, source_id: str, target: Target, start: int, end: int) -> History:
         client = self.client(source_id, target.environment)
         await self.markets(source_id, target.environment)
-        raw = await self._call(source_id, client.fetch_funding_rate_history, target.instrument["symbol"],
-                               start // MS, 100)
-        times = np.asarray([int(item["timestamp"]) * MS for item in raw], dtype=np.int64)
-        rates = np.asarray([float(item["fundingRate"]) for item in raw], dtype=np.float64)
-        intervals = np.diff(times, prepend=times[:1] - 8 * 3600 * 10**9) / (3600 * 10**9) if len(times) else times
-        columns = {"time": times, "rate": rates, "intervalHours": np.asarray(intervals, dtype=np.float64)}
-        columns = bars.window(bars.sort_unique(columns), start, end)
-        last = int(columns["time"][-1]) if bars.length(columns) else None
-        return History(columns, None if last is None or len(raw) < 100 else last + 1,
-                       "source_has_none" if last is None else None)
+        symbol = target.instrument["symbol"]
+        page_limit = 100
+        collected: list[dict] = []
+        if source_id == "bitget":
+            # Bitget paginates newest-first via pageNo and ignores since/until.
+            for page_no in range(1, 51):
+                raw = await self._call(source_id, client.fetch_funding_rate_history, symbol, None, page_limit,
+                                       {"pageNo": page_no})
+                if not raw:
+                    break
+                collected.extend(raw)
+                oldest = min(int(item["timestamp"]) * MS for item in raw)
+                if oldest < start or len(raw) < page_limit:
+                    break
+            next_start = None
+        elif source_id in ("okx", "bybit"):
+            # OKX and Bybit return newest rows up to `until`; walk backward from `end` down to `start`.
+            until_ms = end // MS if source_id == "okx" else (end - 1) // MS
+            for _ in range(50):
+                raw = await self._call(source_id, client.fetch_funding_rate_history, symbol, start // MS, page_limit,
+                                       {"until": until_ms})
+                if not raw:
+                    break
+                collected.extend(raw)
+                oldest_ms = min(int(item["timestamp"]) for item in raw)
+                if oldest_ms * MS <= start or len(raw) < page_limit:
+                    break
+                next_until = oldest_ms if source_id == "okx" else oldest_ms - 1
+                if next_until >= until_ms:
+                    break
+                until_ms = next_until
+            next_start = None
+        else:
+            raw = await self._call(source_id, client.fetch_funding_rate_history, symbol, start // MS, page_limit)
+            collected.extend(raw)
+            last_raw = max((int(item["timestamp"]) * MS for item in raw), default=None)
+            next_start = None if last_raw is None or len(raw) < page_limit or last_raw + MS >= end else last_raw + MS
+        if not collected:
+            return History(bars.empty(bars.FUNDING_COLUMNS), None, "source_has_none")
+        times = np.asarray([int(item["timestamp"]) * MS for item in collected], dtype=np.int64)
+        rates = np.asarray([float(item["fundingRate"]) for item in collected], dtype=np.float64)
+        ordered = bars.sort_unique({"time": times, "rate": rates})
+        ordered["intervalHours"] = bars.funding_intervals(ordered["time"])
+        columns = bars.window(ordered, start, end)
+        if not bars.length(columns):
+            return History(columns, None, "source_has_none")
+        return History(columns, next_start)
 
     async def _open_interest(self, source_id: str, target: Target, start: int, end: int) -> History:
         """The contract's open interest every 5 minutes (CCXT's fetchOpenInterestHistory). Each request names a window
@@ -360,7 +446,8 @@ class CryptoSource(Source):
         values = [crypto_live.open_interest_values(item, target.instrument) for item in raw]
         columns = {"time": np.asarray([int(item["timestamp"]) * MS for item in raw], dtype=np.int64),
                    "value": float_column([b for b, _q in values]), "valueQuote": float_column([q for _b, q in values])}
-        columns = bars.window(bars.sort_unique(columns), start, stop)
+        valid = ~(np.isnan(columns["value"]) & np.isnan(columns["valueQuote"]))
+        columns = bars.window(bars.sort_unique(bars.take(columns, valid)), start, stop)
         return History(columns, stop if stop < end else None,
                        None if bars.length(columns) else "source_has_none")
 
@@ -405,6 +492,7 @@ class CryptoSource(Source):
                 pool = crypto_live.okx_pool(self.egress, url, {})
             else:
                 pool = crypto_live.binance_pool(self.egress, url, self.binance_rotate,
+                                                inverse=(name == "binance:coinm"),
                                                 **({"heartbeat": self.heartbeat} if self.heartbeat else {}))
             if self.heartbeat and name.startswith("okx"):
                 pool.heartbeat = self.heartbeat
@@ -505,10 +593,13 @@ class CryptoSource(Source):
             return
         client = self.pro_client(source_id, target.environment)
         if kind == "bars" and source_id == "coinbase" and timeframe == "1m":
-            iterator = crypto_live.coinbase_minutes(client, symbol)
+            scale, is_inverse = _volume_conversion(source_id, target.instrument, price_basis)
+            iterator = crypto_live.coinbase_minutes(client, symbol, volume_scale=scale, inverse_volume=is_inverse)
         elif kind == "bars":
             params = {"price": price_basis} if price_basis != "last" else {}
-            iterator = crypto_live.ccxt_bars(client, symbol, timeframe, params)
+            scale, is_inverse = _volume_conversion(source_id, target.instrument, price_basis)
+            iterator = crypto_live.ccxt_bars(client, symbol, timeframe, params,
+                                             volume_scale=scale, inverse_volume=is_inverse)
         else:
             iterator = crypto_live.ccxt_ticker(client, symbol)
         try:
@@ -628,10 +719,40 @@ class CryptoSource(Source):
             if instrument_id in out:
                 continue
             ticker = tickers.get(symbol)
+            if ticker and source_id == "binance" and markets.get(symbol, {}).get("contract"):
+                ticker = await self._enrich_binance_contract_ticker(client, symbol, ticker)
             out[instrument_id] = {"quote": crypto_live.quote_of_ticker(ticker)} if ticker else {
                 "problem": MarketError("no_data", t("{Source} has no data for this symbol", Source=VENUES[source_id]["name"]),
                                        source_id=source_id).problem()}
         return out
+
+    async def _enrich_binance_contract_ticker(self, client, symbol: str, ticker: dict) -> dict:
+        """Populate bid/ask/mark/index on Binance futures tickers when /ticker/24hr omits them."""
+        enriched = dict(ticker)
+        info = dict(ticker.get("info") or {}) if isinstance(ticker.get("info"), dict) else {}
+        enriched["info"] = info
+        if enriched.get("bid") is None or enriched.get("ask") is None:
+            try:
+                book = await self._call("binance", client.fetch_bids_asks, [symbol])
+                quote = book.get(symbol) if isinstance(book, dict) else None
+                if quote:
+                    if enriched.get("bid") is None:
+                        enriched["bid"] = quote.get("bid")
+                    if enriched.get("ask") is None:
+                        enriched["ask"] = quote.get("ask")
+            except MarketError:
+                pass
+        if info.get("markPrice") is None or info.get("indexPrice") is None:
+            try:
+                funding = await self._call("binance", client.fetch_funding_rate, symbol)
+                if isinstance(funding, dict):
+                    if funding.get("markPrice") is not None:
+                        enriched["markPrice"] = funding["markPrice"]
+                    if funding.get("indexPrice") is not None:
+                        enriched["indexPrice"] = funding["indexPrice"]
+            except MarketError:
+                pass
+        return enriched
 
     async def close(self) -> None:
         for pool in self._pools.values():

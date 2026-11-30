@@ -10,6 +10,7 @@ import { Markdown, inline } from "../cards/markdown";
 
 import type { ModelChoice } from "../chat/model";
 import { AgentClient } from "../data/client";
+import { subscribeAndLoad } from "../data/useAgent";
 import type { AgentMemory } from "../data/types";
 import { chatFromSnapshot, chatModelChoices } from "../chat/live";
 import { Avatar, GroupAvatar, type Dot } from "./Avatar";
@@ -120,15 +121,26 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
       .catch(fail);
   }, [client, fail]);
   useEffect(() => {
-    void client
-      .readSettings()
-      .then((data) => setModels(chatModelChoices(data)))
-      .catch(fail);
-  }, [client, fail]);
+    const loadModels = async () => {
+      const data = await client.readSettings();
+      setModels(chatModelChoices(data));
+      await refresh();
+    };
+    return subscribeAndLoad(
+      () => ctx.events.subscribe("agent.settings_changed", () => void loadModels().catch(fail), { onReopen: () => void loadModels().catch(fail) }),
+      loadModels,
+      fail,
+    );
+  }, [client, ctx, fail, refresh]);
+  useEffect(() => {
+    if (initialLine) setView({ kind: "chat", id: initialLine });
+  }, [initialLine]);
   useEffect(() => {
     let active = true,
-      timer: number | undefined;
-    const socket = ctx.routes.websocket("bot-events");
+      timer: number | undefined,
+      reconnectTimer: number | undefined,
+      attempt = 0,
+      socket: WebSocket | null = null;
     const load = () => {
       if (!active) return;
       window.clearTimeout(timer);
@@ -136,13 +148,32 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
         void refresh().catch(fail);
       }, 40);
     };
-    socket.addEventListener("message", load);
+    const connect = () => {
+      if (!active) return;
+      socket = ctx.routes.websocket("bot-events");
+      socket.addEventListener("open", () => {
+        attempt = 0;
+        load();
+      });
+      socket.addEventListener("message", load);
+      const scheduleReconnect = () => {
+        if (!active) return;
+        const delay = Math.min(15000, 500 * 2 ** attempt);
+        attempt += 1;
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = window.setTimeout(connect, delay);
+      };
+      socket.addEventListener("close", scheduleReconnect);
+      socket.addEventListener("error", () => socket?.close());
+    };
+    connect();
     void refresh().catch(fail);
     return () => {
       active = false;
       version.current++;
       window.clearTimeout(timer);
-      socket.close();
+      window.clearTimeout(reconnectTimer);
+      socket?.close();
     };
   }, [ctx, refresh, fail]);
   useEffect(() => {
@@ -273,7 +304,7 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
   const pinned = entries.filter(entry => facts(entry).pinned && !facts(entry).hidden && match(entry));
   const listed = entries.filter(entry => !facts(entry).pinned && !facts(entry).hidden && match(entry)).sort((a, b) => Date.parse(facts(b).last.at) - Date.parse(facts(a).last.at));
   const hidden = entries.filter(entry => facts(entry).hidden && match(entry));
-  const looks = (members: string[]) => members.map(id => byId.get(id)!.look);
+  const looks = (members: string[]) => members.flatMap(id => { const item = byId.get(id); return item ? [item.look] : []; });
   const dotOf = (entry: Entry): Dot => entry.kind === "bot" && entry.bot.state === "approval" ? "act" : facts(entry).unread ? "unread" : undefined;
   const allHidden = !search && entries.length > 0 && entries.every(entry => facts(entry).hidden);
 
@@ -351,7 +382,8 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
     setRenaming(`section:${name}`);
   };
   const entryMenu = (id: string): TxMenuItem[] => {
-    const entry = entries.find(item => facts(item).id === id)!;
+    const entry = entries.find(item => facts(item).id === id);
+    if (!entry) return [];
     const value = facts(entry);
     return [
       ...entry.kind === "bot" ? [{ id: "settings", label: t("Settings"), icon: "settings" as const, onSelect: () => { setView({ kind: "chat", id }); setRail({ open: true, page: { kind: "settings", bot: id } }); } }] : [],
@@ -422,7 +454,10 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
   const head = bot ?? group;
   const running = thread?.running ?? false;
   const memberMentions: Mention[] = group ? [
-    ...group.members.map(id => byId.get(id)!).map(member => ({ id: member.id, name: member.name, detail: member.intro, lead: <Avatar look={member.look} size="xs" /> })),
+    ...group.members.flatMap(id => {
+      const member = byId.get(id);
+      return member ? [{ id: member.id, name: member.name, detail: member.intro, lead: <Avatar look={member.look} size="xs" /> }] : [];
+    }),
     { id: "everyone", name: "everyone", detail: t("Every bot in this group"), lead: <GroupAvatar looks={looks(group.members)} size="sm" /> },
   ] : [];
   const unsectioned = listed.filter(entry => !facts(entry).section || !sections.includes(facts(entry).section!));
@@ -511,6 +546,7 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
               <GroupAvatar looks={looks(group!.members)} size="sm" /><span className="bot-title-name">{head.name}</span>
             </TxButton>}
           {bot?.state === "paused" && <span className="bot-head-state">{t("Paused")}</span>}
+          {bot?.state === "unavailable" && <span className="bot-head-state" data-tone="unavailable" title={bot.unavailableReason ?? undefined}>{t("Unavailable")}</span>}
           <span className="bot-spacer" />
           {/* Stop lives in the message box, as in the chat panel; the head keeps Pause, which also holds the routines */}
           {bot && (bot.state === "paused"
@@ -523,6 +559,11 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
           <TxIconButton size="sm" icon="columns" label={rail.open ? t("Hide details") : t("Show details")} tone={rail.open ? "active" : "default"}
             onClick={() => setRail({ open: !rail.open, page: { kind: "overview" } })} />
         </div>
+        {bot?.state === "unavailable" && <div className="bot-unavailable-banner" role="status">
+          <TxIcon name="alert" />
+          <span>{bot.unavailableReason || t("The model assigned to this bot is unavailable.")}</span>
+          <TxButton size="sm" variant="quiet" onClick={() => setRail({ open: true, page: { kind: "settings", bot: bot.id } })}>{t("Open settings")}</TxButton>
+        </div>}
         <div className="bot-body">
           <div className="bot-center">
             <div className="bot-stream" ref={stream}>
@@ -578,12 +619,15 @@ function below(list: HTMLElement, bottom: number): HTMLElement[] {
 function BlockView({ block, previous, bots, self, inGroup, actions, onReply }: {
   block: Block; previous?: Block; bots: Map<string, Bot>; self?: string; inGroup: boolean; actions: ItemActions; onReply(bot: string, text: string): void;
 }) {
-  const speaker = block.bot ? bots.get(block.bot)! : null;
+  const speaker = block.bot ? (bots.get(block.bot) ?? null) : null;
   const sameDay = previous && new Date(previous.at).toDateString() === new Date(block.at).toDateString();
   const showTime = !previous || !sameDay || block.wake && block.wake.kind !== "you";
-  const mention = (id: string, key: string) => bots.has(id)
-    ? <span key={key} className="bot-mention"><Avatar look={bots.get(id)!.look} size="xs" />{bots.get(id)!.name}</span>
-    : <span key={key}>{id}</span>;
+  const mention = (id: string, key: string) => {
+    const target = bots.get(id);
+    return target
+      ? <span key={key} className="bot-mention"><Avatar look={target.look} size="xs" />{target.name}</span>
+      : <span key={key}>{id}</span>;
+  };
   const own = block.items.filter(item => item.kind !== "user");
   return <>
     {showTime && <div className="bot-mark">
@@ -593,7 +637,7 @@ function BlockView({ block, previous, bots, self, inGroup, actions, onReply }: {
     {block.items.filter(item => item.kind === "user").map(item => item.kind === "user" && <div key={item.id} className="chat-user">
       {block.reply && <div className="bot-quote"><TxIcon name="message" /><span className="bot-quote-name">{bots.get(block.reply.bot)?.name}</span><span className="bot-quote-text">{block.reply.text}</span></div>}
       {item.view && <div className="chat-user-context"><span className="chat-chip"><TxIcon name="chart" /><span>{item.view}</span></span></div>}
-      <div className="chat-bubble">{inline(item.text, { reference: mention, link: (label, url, key) => <a key={key} className="chat-link" href={url}>{label}</a> })}</div>
+      <div className="chat-bubble">{inline(item.text, { reference: mention, link: (label, url, key) => <a key={key} className="chat-link" href={url} target="_blank" rel="noreferrer">{label}</a> })}</div>
     </div>)}
     {own.length > 0 && <div className="bot-said" data-group={inGroup || undefined}>
       {inGroup && speaker && <Avatar look={speaker.look} size="sm" className="bot-said-avatar" />}

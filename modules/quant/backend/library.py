@@ -473,7 +473,7 @@ class Library:
             days = self.days(version["versionId"])
             if not days or version["archivedAt"] is not None:
                 return {}
-            frame = self.store.frame(version["versionId"], datetime=days[-1], columns=["instrument", "value"])
+            frame = self.store.frame(version["versionId"], field="weight", datetime=days[-1], columns=["instrument", "value"])
             return dict(zip(frame["instrument"], frame["value"].astype(float), strict=True))
         first, second = latest(older), latest(newer)
         return [{"instrumentId": asset, "a": first.get(asset), "b": second.get(asset), "change": None if first.get(asset) is None or second.get(asset) is None
@@ -577,8 +577,8 @@ class Library:
         def day(stamp):
             moment = datetime.fromtimestamp(stamp / 1000, UTC)
             return f"{moment:%b} {moment.day}"
-        if read["state"] == "stopped":
-            ends = max((row[0] for row in read["rows"]), default=None)
+        if read["state"] in ("stopped", "delisted"):
+            ends = max((row["datetime"] if isinstance(row, dict) else row[0] for row in read["rows"]), default=None)
             return f"v{read['version']} is retired (stopped {day(read['stoppedAt'])})" + (f"; values end {day(ends)}" if ends is not None else "")
         return None if chosen else f"v{read['version']}, the newest live version"
 

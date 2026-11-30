@@ -7,12 +7,14 @@ import hashlib
 import json
 import os
 import threading
+import traceback
 from ctypes import wintypes
 from pathlib import Path
 
 from ..files import write_json
 
 HELD = set()
+DESKTOP_HELD = set()
 
 
 def identity(root):
@@ -113,6 +115,43 @@ class HostInstance:
             kernel.CloseHandle(handle)
 
 
+class DesktopInstance:
+    """Single-instance mutex for the desktop process of one canonical data root."""
+
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self.name = "Local\\TALYX.Desktop.Lock." + identity(root)
+        self.kernel = api()
+        self.handle = None
+
+    def acquire(self) -> bool:
+        if self.name in DESKTOP_HELD:
+            return False
+        ctypes.set_last_error(0)
+        handle = self.kernel.CreateMutexW(None, True, self.name)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if ctypes.get_last_error() == 183:
+            state = self.kernel.WaitForSingleObject(handle, 0)
+            if state not in {0, 128}:
+                self.kernel.CloseHandle(handle)
+                if state == 258:
+                    return False
+                raise ctypes.WinError(ctypes.get_last_error())
+        self.handle = handle
+        DESKTOP_HELD.add(self.name)
+        return True
+
+    def close(self):
+        if self.handle is not None:
+            try:
+                self.kernel.ReleaseMutex(self.handle)
+            finally:
+                self.kernel.CloseHandle(self.handle)
+                self.handle = None
+                DESKTOP_HELD.discard(self.name)
+
+
 class DesktopActivation:
     def __init__(self, root, callback):
         self.kernel = api()
@@ -128,7 +167,10 @@ class DesktopActivation:
         while not self.closing:
             result = self.kernel.WaitForSingleObject(self.handle, 1000)
             if result == 0 and not self.closing:
-                self.callback()
+                try:
+                    self.callback()
+                except Exception:
+                    traceback.print_exc()
             elif result not in {0, 258}:
                 raise ctypes.WinError(ctypes.get_last_error())
 
@@ -158,6 +200,10 @@ class DesktopActivation:
                 return False
             raise ctypes.WinError(ctypes.get_last_error())
         try:
+            try:
+                ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)
+            except Exception:
+                pass
             if not kernel.SetEvent(handle):
                 raise ctypes.WinError(ctypes.get_last_error())
             return True

@@ -22,23 +22,37 @@ function Control({ name, spec, words, value, disabled, onChange }: {
   const schema = spec.schema;
   const [draft, setDraft] = useState(String(value ?? ""));
   useEffect(() => setDraft(String(value ?? "")), [value]);
-  const options = Array.isArray(schema.enum) ? schema.enum as string[] : null;
+  const options = Array.isArray(schema.enum) ? schema.enum as Json[] : null;
   // What a value reads as: the declaration's words for it, else the value in words; in the declaring module's language.
-  const optionLabel = (option: string) => words(spec.options?.[option] ?? label(option));
+  const optionLabel = (option: Json) => {
+    const key = String(option);
+    return words(spec.options?.[key] ?? label(key));
+  };
+  const decodeOption = (raw: string): Json => options?.find(option => String(option) === raw) ?? raw;
   if (schema.type === "boolean") return <TxSwitch hideLabel label={name} checked={value === true} disabled={disabled} onCheckedChange={onChange} />;
   if (options && options.length <= 4) {
-    return <TxSegmented label={name} value={String(value)} onChange={next => { if (!disabled) onChange(next); }}
-      options={options.map(option => ({ value: option, label: optionLabel(option), disabled: disabled && option !== value }))} />;
+    return <TxSegmented label={name} value={String(value)} onChange={next => { if (!disabled) onChange(decodeOption(next)); }}
+      options={options.map(option => ({ value: String(option), label: optionLabel(option), disabled: disabled && String(option) !== String(value) }))} />;
   }
   if (options) {
-    return <TxSelect aria-label={name} value={String(value)} disabled={disabled} onChange={event => onChange(event.target.value)}>
-      {options.map(option => <option key={option} value={option}>{optionLabel(option)}</option>)}
+    return <TxSelect aria-label={name} value={String(value)} disabled={disabled} onChange={event => onChange(decodeOption(event.target.value))}>
+      {options.map(option => <option key={String(option)} value={String(option)}>{optionLabel(option)}</option>)}
     </TxSelect>;
   }
   const numeric = schema.type === "integer" || schema.type === "number";
   const commit = () => {
     if (draft === String(value ?? "")) return;
-    onChange(numeric ? Number(draft) : draft);
+    if (numeric) {
+      const trimmed = draft.trim();
+      const parsed = Number(trimmed);
+      if (!trimmed || !Number.isFinite(parsed) || (schema.type === "integer" && !Number.isInteger(parsed))) {
+        setDraft(String(value ?? ""));
+        return;
+      }
+      onChange(parsed);
+      return;
+    }
+    onChange(draft);
   };
   return <TxInput aria-label={name} type={numeric ? "number" : "text"} value={draft} disabled={disabled}
     onChange={event => setDraft(event.target.value)} onBlur={commit} onKeyDown={event => { if (event.key === "Enter") commit(); }} />;
@@ -51,17 +65,20 @@ export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; 
   const declared = declaredSettings(moduleId);
   const words = translator(moduleId);   // the declaration is the module's English, translated with its dictionary
   const [values, setValues] = useState<Record<string, Value> | null>(null);
+  const [loadedKey, setLoadedKey] = useState<string>("");
+  const scopeKey = `${moduleId}:${workspaceId}`;
   const [error, setError] = useState<string | null>(null);
   const reason = (failure: unknown) => failure instanceof Error ? failure.message : String(failure);
 
   const read = useCallback(async () => {
     try {
       const result = await runtime.bridge.call("platform.settings.read", { module: moduleId, workspaceId }) as { values: Record<string, Value> };
-      setValues(result.values); setError(null);
+      setValues(result.values); setLoadedKey(`${moduleId}:${workspaceId}`); setError(null);
     } catch (failure) { setError(reason(failure)); }
   }, [runtime, moduleId, workspaceId]);
 
   useEffect(() => {
+    setValues(null);
     void read();
     let closed = false, close: (() => Promise<void>) | null = null;
     void runtime.bridge.subscribe("platform.settings.changes", {}, item => {
@@ -88,7 +105,8 @@ export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; 
   const groups = new Map<string, [string, SettingDeclaration][]>();
   for (const entry of declared) groups.set(entry[1].group, [...groups.get(entry[1].group) ?? [], entry]);
   const row = ([key, spec]: [string, SettingDeclaration]) => {
-    const current = values![key];
+    const current = values?.[key];
+    if (!current) return null;
     const own = inWorkspace && current.source === "workspace";
     const title = words(spec.title);
     const name = spec.description
@@ -101,7 +119,7 @@ export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; 
       </div>
     </TxRow>;
   };
-  if (!values) return <TxSettingsGroup>{error ? <TxSettingsNote tone="error">{error}</TxSettingsNote> : <TxSettingsNote>{t("Loading…")}</TxSettingsNote>}</TxSettingsGroup>;
+  if (!values || loadedKey !== scopeKey) return <TxSettingsGroup>{error ? <TxSettingsNote tone="error">{error}</TxSettingsNote> : <TxSettingsNote>{t("Loading…")}</TxSettingsNote>}</TxSettingsGroup>;
   return <>
     {error && <TxSettingsNote tone="error">{error}</TxSettingsNote>}
     {[...groups].map(([group, entries]) => <TxSettingsGroup key={group} title={group ? words(group) : undefined}>{entries.map(row)}</TxSettingsGroup>)}

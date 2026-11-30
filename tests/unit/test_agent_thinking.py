@@ -28,25 +28,24 @@ def effort(*values):
 
 
 MODELS_DEV = {
-    "openai": {"models": {"gpt-6-sol": info(True, [effort("none", "low", "medium", "high", "xhigh", "max")],
-                                            limit={"context": 1050000, "input": 922000, "output": 128000}),
-                          "gpt-5.4": info(True, [effort("none", "low", "medium", "high", "xhigh")]),
+    "openai": {"models": {"gpt-5": info(True, [effort("none", "low", "medium", "high", "xhigh", "max")],
+                                        limit={"context": 1050000, "input": 922000, "output": 128000}),
+                          "gpt-5.2": info(True, [effort("none", "low", "medium", "high", "xhigh")]),
                           "gpt-4.1": info(False)}},
-    "anthropic": {"models": {"claude-opus-5-5": info(True, [effort("low", "medium", "high", "xhigh", "max")]),
-                             "claude-sonnet-5-5": info(True, [effort("low", "medium", "high", "xhigh", "max")]),
-                             "claude-opus-4-7": info(True, [effort("low", "medium", "high", "xhigh", "max")]),
+    "anthropic": {"models": {"claude-opus-4-7": info(True, [effort("low", "medium", "high", "xhigh", "max")]),
+                             "claude-sonnet-4-6": info(True, [effort("low", "medium", "high", "xhigh", "max")]),
                              "claude-haiku-4-5": info(True, [{"type": "budget_tokens", "min": 1024}])}},
-    "google": {"models": {"gemini-3.5-flash": info(True, [effort("minimal", "low", "medium", "high")]),
+    "google": {"models": {"gemini-3-flash": info(True, [effort("minimal", "low", "medium", "high")]),
                           "gemini-2.5-pro": info(True, [{"type": "budget_tokens", "min": 128, "max": 32768}])}},
-    "xai": {"models": {"grok-4.7": info(True, [effort("low", "medium", "high", "xhigh")])}},
-    "deepseek": {"models": {"deepseek-v4-pro": info(True, [{"type": "toggle"}, effort("low", "high", "max")])}},
-    "moonshotai": {"models": {"kimi-k3": info(True, [effort("low", "high", "max")]), "kimi-k2.6": info(True, [{"type": "toggle"}])}},
-    "moonshotai-cn": {"models": {"kimi-k3": info(True, [effort("low", "high", "max")], name="Kimi K3 China"),
-                                 "kimi-k2.6": info(True, [{"type": "toggle"}])}},
-    "zhipuai": {"models": {"glm-5.3": info(True, [effort("low", "high", "max")]), "glm-4.7": info(True, [{"type": "toggle"}])}},
-    "zai": {"models": {"glm-5.3": info(True, [effort("low", "high", "max")]), "glm-4.7": info(True, [{"type": "toggle"}])}},
-    "openrouter": {"models": {"anthropic/claude-opus-5-5": info(True, [], name="Aggregated copy"),
-                              "claude-opus-5-5": info(True, [], name="Aggregated copy")}},
+    "xai": {"models": {"grok-4": info(True, [effort("low", "medium", "high", "xhigh")])}},
+    "deepseek": {"models": {"deepseek-reasoner": info(True, [{"type": "toggle"}, effort("low", "high", "max")])}},
+    "moonshotai": {"models": {"kimi-k2-thinking": info(True, [effort("low", "high", "max")]), "kimi-k2.5": info(True, [{"type": "toggle"}])}},
+    "moonshotai-cn": {"models": {"kimi-k2-thinking": info(True, [effort("low", "high", "max")], name="Kimi China"),
+                                 "kimi-k2.5": info(True, [{"type": "toggle"}])}},
+    "zhipuai": {"models": {"glm-4.5": info(True, [effort("low", "high", "max")]), "glm-4.7": info(True, [{"type": "toggle"}])}},
+    "zai": {"models": {"glm-4.5": info(True, [effort("low", "high", "max")]), "glm-4.7": info(True, [{"type": "toggle"}])}},
+    "openrouter": {"models": {"anthropic/claude-opus-4-7": info(True, [], name="Aggregated copy"),
+                              "claude-opus-4-7": info(True, [], name="Aggregated copy")}},
 }
 
 
@@ -67,22 +66,21 @@ def test_models_dev_levels_defaults_and_matching(tmp_path):
                             "baseUrl": "https://relay.example/v1", "secretRef": "key"})
     claude = ["low", "medium", "high", "xhigh", "max"]
     expected = {
-        ("openai", "gpt-6-sol"): (["off", "low", "medium", "high", "xhigh", "max"], "medium"),
-        ("openai", "gpt-5.4"): (["off", "low", "medium", "high", "xhigh"], "off"),
+        ("openai", "gpt-5"): (["off", "low", "medium", "high", "xhigh", "max"], "medium"),
+        ("openai", "gpt-5.2"): (["off", "low", "medium", "high", "xhigh"], "off"),
         ("openai", "gpt-4.1"): (None, None),
-        ("anthropic", "claude-opus-5-5"): (claude, "medium"),
-        ("anthropic", "claude-sonnet-5-5"): (["off", *claude], "high"),
         ("anthropic", "claude-opus-4-7"): (["off", *claude], "off"),
+        ("anthropic", "claude-sonnet-4-6"): (["off", *claude], "off"),
         ("anthropic", "claude-haiku-4-5"): (["off", "low", "medium", "high"], "off"),
-        ("google", "gemini-3.5-flash"): (["minimal", "low", "medium", "high"], "high"),
+        ("google", "gemini-3-flash"): (["minimal", "low", "medium", "high"], "high"),
         ("google", "gemini-2.5-pro"): (["low", "medium", "high"], "high"),
-        ("xai", "grok-4.7"): (["low", "medium", "high", "xhigh"], "high"),
-        ("deepseek", "deepseek-v4-pro"): (["off", "low", "high", "max"], "high"),
-        ("kimi", "kimi-k3"): (["low", "high", "max"], "max"),
-        ("kimi", "kimi-k2.6"): (["off", "on"], "on"),
+        ("xai", "grok-4"): (["low", "medium", "high", "xhigh"], "high"),
+        ("deepseek", "deepseek-reasoner"): (["off", "low", "high", "max"], "high"),
+        ("kimi", "kimi-k2-thinking"): (["low", "high", "max"], "max"),
+        ("kimi", "kimi-k2.5"): (["off", "on"], "on"),
         ("zhipu", "glm-4.7"): (["off", "on"], "on"),
-        ("relay", "anthropic/claude-opus-5-5"): (claude, "medium"),
-        ("relay", "claude-opus-5-5"): (claude, "medium"),
+        ("relay", "anthropic/claude-opus-4-7"): (["off", *claude], "off"),
+        ("relay", "claude-opus-4-7"): (["off", *claude], "off"),
     }
     for (connection, name), (levels, default) in expected.items():
         catalog.put_model({"id": connection + "/" + name, "connectionId": connection, "model": name})
@@ -92,10 +90,10 @@ def test_models_dev_levels_defaults_and_matching(tmp_path):
         assert (schema["properties"]["effort"]["enum"] if levels else schema["properties"]) == (levels or {}), name
         assert resolved["thinkingDefault"] == default, name
     # Official sites read their own entry; relays take the original maker's entry over aggregated copies.
-    assert catalog.resolve("kimi/kimi-k3")["profile"]["name"] == "Kimi K3 China"
-    assert catalog.resolve("relay/anthropic/claude-opus-5-5")["profileProvider"] == "anthropic"
-    assert catalog.resolve("relay/claude-opus-5-5")["profileProvider"] == "anthropic"
-    sol = catalog.resolve("openai/gpt-6-sol")
+    assert catalog.resolve("kimi/kimi-k2-thinking")["profile"]["name"] == "Kimi China"
+    assert catalog.resolve("relay/anthropic/claude-opus-4-7")["profileProvider"] == "anthropic"
+    assert catalog.resolve("relay/claude-opus-4-7")["profileProvider"] == "anthropic"
+    sol = catalog.resolve("openai/gpt-5")
     assert sol["contextWindow"] == 922000 and sol["profile"]["context_window"] == 1050000 and sol["images"] is True
     assert sol["price"]["input"] == "1"
     with pytest.raises(ContractError, match="Invalid Agent settings"):
@@ -105,30 +103,28 @@ def test_models_dev_levels_defaults_and_matching(tmp_path):
 
 # connection kind, provider, protocol, model, local thinking report, level, endpoint, what the provider receives
 CASES = [
-    ("official", "openai", "openai", "gpt-6-sol", None, "xhigh", "/v1/responses", lambda body: body["reasoning"] == {"effort": "xhigh"}),
-    ("official", "openai", "openai", "gpt-5.4", None, "off", "/v1/responses", lambda body: body["reasoning"] == {"effort": "none"}),
-    ("official", "xai", "openai", "grok-4.7", None, "medium", "/v1/responses", lambda body: body["reasoning"] == {"effort": "medium"}),
-    ("official", "deepseek", "openai", "deepseek-v4-pro", None, "max", "/v1/chat/completions",
+    ("official", "openai", "openai", "gpt-5", None, "xhigh", "/v1/responses", lambda body: body["reasoning"] == {"effort": "xhigh"}),
+    ("official", "openai", "openai", "gpt-5.2", None, "off", "/v1/responses", lambda body: body["reasoning"] == {"effort": "none"}),
+    ("official", "xai", "openai", "grok-4", None, "medium", "/v1/responses", lambda body: body["reasoning"] == {"effort": "medium"}),
+    ("official", "deepseek", "openai", "deepseek-reasoner", None, "max", "/v1/chat/completions",
      lambda body: body["thinking"] == {"type": "enabled"} and body["reasoning_effort"] == "max"),
-    ("official", "deepseek", "openai", "deepseek-v4-pro", None, "off", "/v1/chat/completions",
+    ("official", "deepseek", "openai", "deepseek-reasoner", None, "off", "/v1/chat/completions",
      lambda body: body["thinking"] == {"type": "disabled"} and "reasoning_effort" not in body),
-    ("official", "moonshotai", "openai", "kimi-k3", None, "low", "/v1/chat/completions",
+    ("official", "moonshotai", "openai", "kimi-k2-thinking", None, "low", "/v1/chat/completions",
      lambda body: body["reasoning_effort"] == "low" and "thinking" not in body),
-    ("official", "moonshotai", "openai", "kimi-k2.6", None, "off", "/v1/chat/completions", lambda body: body["thinking"] == {"type": "disabled"}),
-    ("official", "zhipuai", "openai", "glm-5.3", None, "high", "/v1/chat/completions",
+    ("official", "moonshotai", "openai", "kimi-k2.5", None, "off", "/v1/chat/completions", lambda body: body["thinking"] == {"type": "disabled"}),
+    ("official", "zhipuai", "openai", "glm-4.5", None, "high", "/v1/chat/completions",
      lambda body: body["reasoning_effort"] == "high" and "thinking" not in body),
     ("official", "zhipuai", "openai", "glm-4.7", None, "on", "/v1/chat/completions",
      lambda body: body["thinking"] == {"type": "enabled"} and "reasoning_effort" not in body),
-    ("relay", "openai", "openai", "gpt-5.4", None, "off", "/v1/chat/completions", lambda body: body["reasoning_effort"] == "none"),
-    ("official", "anthropic", "anthropic", "claude-opus-5-5", None, "xhigh", "/v1/messages",
+    ("relay", "openai", "openai", "gpt-5.2", None, "off", "/v1/chat/completions", lambda body: body["reasoning_effort"] == "none"),
+    ("official", "anthropic", "anthropic", "claude-opus-4-7", None, "xhigh", "/v1/messages",
      lambda body: body["thinking"] == {"type": "adaptive", "display": "summarized"} and body["output_config"] == {"effort": "xhigh"}),
-    ("official", "anthropic", "anthropic", "claude-sonnet-5-5", None, "off", "/v1/messages",
-     lambda body: body["thinking"] == {"type": "between_tools"} and "output_config" not in body),
     ("official", "anthropic", "anthropic", "claude-opus-4-7", None, "off", "/v1/messages", lambda body: "thinking" not in body),
     ("official", "anthropic", "anthropic", "claude-haiku-4-5", None, "medium", "/v1/messages",
      lambda body: body["thinking"] == {"type": "enabled", "budget_tokens": 2047} and body["max_tokens"] == 2048
      and "output_config" not in body),
-    ("official", "google", "google", "gemini-3.5-flash", None, "minimal", ":generateContent",
+    ("official", "google", "google", "gemini-3-flash", None, "minimal", ":generateContent",
      lambda body: body["generationConfig"]["thinkingConfig"] == {"thinking_level": "MINIMAL", "include_thoughts": True}),
     ("official", "google", "google", "gemini-2.5-pro", None, "low", ":generateContent",
      lambda body: body["generationConfig"]["thinkingConfig"] == {"thinking_budget": 1024, "include_thoughts": True}),

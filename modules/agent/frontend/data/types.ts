@@ -13,7 +13,7 @@ export interface Turn { id: string; conversationId: string; workspaceId: string;
   wake: { kind: "user" } | Wake;
   /** Messages added while it ran that it has not read yet. */
   inbox: { messageId: string }[] }
-export interface Source { id: string; url: string; title: string }
+export interface Source { id: string; url: string; title: string; published?: string | null; publishedAt?: string | null; publishedRaw?: string | null }
 export type Reference = { id: string; workspaceId: string; label: string } & (
   | { kind: "source"; target: { url: string } }
   | { kind: "object"; target: { module: string; panelType: string; objectId: string } }

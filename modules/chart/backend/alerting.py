@@ -23,6 +23,7 @@ from talyx_sdk.i18n import t
 from .alert_drawings import ALERT_TOOLS, CHANNEL_TOOLS, furthest, geometry, prices
 from .alert_rules import CHANNEL_OPS, MOVING_OPS, Rule, Values
 from .charts import Charts
+from .document import BRICK_TYPES, drawing_group
 from .feeds import Feed, Hub
 from .pine.indicators import ALERT_CONDITION, Indicators, Pins
 from .store import Store
@@ -124,6 +125,7 @@ class Tap:
         self.times: list[int] = []
         self.values: dict[str, list] = {}
         self.forming: tuple[int, dict] | None = None
+        self.forming_seq: int | None = None
         self.instance = None
         self.definition = None  # the pinned code it runs
         self.ready = False
@@ -136,30 +138,35 @@ class Tap:
         if op == "replace":
             self.times = list(message["time"])
             self.values = {key: list(value) for key, value in message["values"].items()}
-            self.forming, self.ready = None, True
+            self.forming, self.forming_seq, self.ready = None, None, True
             self.watching.rebase()
             return
         if not self.ready:
             return
         if op == "update":
             self.forming = (message["time"][0], {key: value[0] for key, value in message["values"].items()})
-            self.watching.observe(message["time"][0], False)
+            self.forming_seq = message.get("seq")
+            self.watching.observe(message["time"][0], False, seq=self.forming_seq)
             return
         count = len(self.times)
         self.times.extend(message["time"])
         for key in self.values.keys() | message["values"].keys():
             self.values.setdefault(key, [None] * count).extend(message["values"].get(key, [None] * len(message["time"])))
-        self.forming = None
+        self.forming, self.forming_seq = None, None
         for bar_time in message["time"]:
             self.watching.observe(bar_time, True)
 
-    def value(self, output: str, bar_time: int, closed: bool) -> float | None | bool:
+    def value(self, output: str, bar_time: int, closed: bool, seq: int | None = None) -> float | None | bool:
         """The output at this bar; False when this instance has no row for it yet."""
         if closed:
             index = bisect_left(self.times, bar_time)
-            return self.values.get(output, [])[index] if index < len(self.times) and self.times[index] == bar_time \
-                else False
+            if index >= len(self.times) or self.times[index] != bar_time:
+                return False
+            column = self.values.get(output)
+            return column[index] if column is not None and index < len(column) else None
         if self.forming is None or self.forming[0] != bar_time:
+            return False
+        if seq is not None and self.forming_seq is not None and self.forming_seq != seq:
             return False
         return self.forming[1].get(output)
 
@@ -180,7 +187,7 @@ class Watching:
                 if operand["kind"] in ("indicator", "alertcondition") and tap_key(operand) not in self.taps:
                     self.taps[tap_key(operand)] = Tap(self, operand)
 
-    def operand_value(self, operand: dict, bar: dict | None, bar_time: int, closed: bool):
+    def operand_value(self, operand: dict, bar: dict | None, bar_time: int, closed: bool, seq: int | None = None):
         kind = operand["kind"]
         if kind == "value":
             return operand["value"]
@@ -189,15 +196,15 @@ class Watching:
         if kind == "drawing":
             return prices(self.shapes[drawing_key(operand)], self.watch.timemap(), bar_time)
         if kind == "alertcondition":
-            return self.taps[tap_key(operand)].value(ALERT_CONDITION + operand["condition"], bar_time, closed)
-        return self.taps[tap_key(operand)].value(operand["output"], bar_time, closed)
+            return self.taps[tap_key(operand)].value(ALERT_CONDITION + operand["condition"], bar_time, closed, seq)
+        return self.taps[tap_key(operand)].value(operand["output"], bar_time, closed, seq)
 
-    def values(self, bar_time: int, closed: bool) -> list[Values] | None:
+    def values(self, bar_time: int, closed: bool, seq: int | None = None) -> list[Values] | None:
         """Every condition's operands at this bar; None while one has no value there yet."""
-        bar = self.watch.bar(bar_time, closed)
+        bar = self.watch.bar(bar_time, closed, seq=seq)
         values = []
         for condition in self.conditions:
-            found = [self.operand_value(condition[side], bar, bar_time, closed) if condition.get(side) else None
+            found = [self.operand_value(condition[side], bar, bar_time, closed, seq) if condition.get(side) else None
                      for side in ("left", "right", "right2")]
             if any(value is False for value in found):
                 return None
@@ -210,10 +217,10 @@ class Watching:
     def furthest(self) -> int | None:
         return max((furthest(shape) for shape in self.shapes.values()), default=None)
 
-    def observe(self, bar_time: int, closed: bool) -> None:
+    def observe(self, bar_time: int, closed: bool, seq: int | None = None) -> None:
         if any(not tap.ready for tap in self.taps.values()):
             return
-        values = self.values(bar_time, closed)
+        values = self.values(bar_time, closed, seq=seq)
         if values is None:
             return  # an operand's row for this bar comes next
         if self.rule.observe(bar_time, closed, values, self.watch.feed.realtime, now_ms()):
@@ -250,15 +257,20 @@ class SeriesWatch:
         self.watchings: list[Watching] = []
         self.future: tuple[list[int], list[int]] = ([], [])  # Market's bar times past the window (drawings)
         self.covered: int | None = None
+        self.forming_by_seq: dict[int, dict] = {}
         feed.listeners.append(self)
 
-    async def ensure_future(self, until: int) -> None:
+    async def ensure_future(self, until: int | None) -> None:
         """Bar times up to ``until`` past the last closed bar, from Market's calendar."""
+        if until is None:
+            return
         await self.feed.ready.wait()
         if self.future[0] and self.future[0][-1] >= until:
             return
         closes = self.feed.columns["closeTime"]
         start = closes[-1] if closes else now_ms()
+        if until < start:
+            return
         opens, ends, self.covered = await self.alerts.hub.market.bar_times(
             self.feed.instrument, self.feed.series, start, until + 1)
         self.future = (opens, ends)
@@ -274,8 +286,11 @@ class SeriesWatch:
             future, future_close = [forming["time"], *future], [forming["closeTime"], *future_close]
         return TimeMap(columns["time"], columns["closeTime"], future, future_close, self.covered)
 
-    def bar(self, bar_time: int, closed: bool) -> dict | None:
+    def bar(self, bar_time: int, closed: bool, seq: int | None = None) -> dict | None:
         if not closed:
+            if seq is not None and seq in self.forming_by_seq:
+                snapshot = self.forming_by_seq[seq]
+                return snapshot if snapshot["time"] == bar_time else None
             forming = self.feed.forming
             return forming if forming is not None and forming["time"] == bar_time else None
         times = self.feed.columns["time"]
@@ -285,6 +300,9 @@ class SeriesWatch:
         return {name: self.feed.columns[name][index] for name in ("time", "open", "high", "low", "close", "volume")}
 
     def on_replaced(self, feed) -> None:
+        self.forming_by_seq.clear()
+        if feed.forming is not None and getattr(feed, "forming_seq", 0):
+            self.forming_by_seq[feed.forming_seq] = dict(feed.forming)
         for watching in list(self.watchings):
             if watching.from_bars():
                 watching.rebase()
@@ -298,9 +316,14 @@ class SeriesWatch:
 
     def on_forming(self, feed) -> None:
         if feed.forming is not None:
+            seq = getattr(feed, "forming_seq", 0)
+            if seq:
+                self.forming_by_seq[seq] = dict(feed.forming)
+                if len(self.forming_by_seq) > 16:
+                    del self.forming_by_seq[next(iter(self.forming_by_seq))]
             for watching in list(self.watchings):
                 if watching.from_bars():
-                    watching.observe(feed.forming["time"], False)
+                    watching.observe(feed.forming["time"], False, seq=seq or None)
 
     def on_spliced(self, feed, start: int) -> None:
         pass
@@ -444,6 +467,17 @@ class Alerts:
 
     def set_state(self, workspace: str, alert_id: str, revision: int, state: str) -> dict:
         current = self.checked_revision(workspace, alert_id, revision)
+        if state == "active":
+            stored = self.store.object("alert_drawings", alert_id) or {"shapes": {}}
+            needed = [drawing_key(operand) for condition in current["conditions"]
+                      for operand in operands(condition) if operand["kind"] == "drawing"]
+            if (current.get("reason") or {}).get("code") == "drawing_deleted" or any(
+                key not in stored.get("shapes", {}) for key in needed
+            ):
+                raise ContractError(
+                    "invalid_input",
+                    t("The drawing was deleted; edit the alert to pick another"),
+                )
         self.stop(alert_id)
         alert = self.put(workspace, {**current, "revision": revision + 1, "state": state, "reason": None,
                                      "source": None})
@@ -538,15 +572,16 @@ class Alerts:
                 if watching.from_bars() and watch.feed.ready.is_set():
                     watching.rebase()  # otherwise the feed's replace does it
             pins = self.store.object("alert_pins", alert_id)["pins"]
+            unattached = [(watching, key, tap) for watching in watchings
+                          for key, tap in watching.taps.items() if tap.instance is None]
             codes = {key: self.pins.definition(tap.operand["definition"], pins[key])
-                     for watching in added for key, tap in watching.taps.items()}
-            for watching in added:
-                for key, tap in watching.taps.items():
-                    tap.definition = codes[key][0]
+                     for _watching, key, tap in unattached}
+            for _watching, key, tap in unattached:
+                tap.definition = codes[key][0]
             outdated = any(changed for _definition, changed in codes.values())
             if codes and outdated != self.records[alert_id][1]["outdated"]:
                 self.put(workspace, {**self.records[alert_id][1], "outdated": outdated})
-            await asyncio.gather(*(self.attach(tap) for watching in added for tap in watching.taps.values()),
+            await asyncio.gather(*(self.attach(tap) for _watching, _key, tap in unattached),
                                  *(watching.watch.ensure_future(watching.furthest()) for watching in added
                                    if watching.shapes))
             self.source_changed_for(alert_id)
@@ -554,7 +589,8 @@ class Alerts:
             self.stop(alert_id)
             self.pause(workspace, alert_id, error.code, error.message)
         finally:
-            self.starting.pop(alert_id, None)
+            if self.starting.get(alert_id) is asyncio.current_task():
+                self.starting.pop(alert_id, None)
 
     async def attach(self, tap: Tap) -> None:
         """The instance starts once Market's window is whole (an indicator on its newest page alone
@@ -605,8 +641,8 @@ class Alerts:
                     and alert["state"] == "active":
                 if not any(item["id"] == watchlist_id for item in self.watchlists.all(workspace)):
                     self.stop(alert["id"])
-                    self.pause(workspace, alert["id"], "watchlist_deleted", "The watchlist was deleted")
-                elif alert["id"] in self.running:
+                    self.pause(workspace, alert["id"], "watchlist_deleted", t("The watchlist was deleted"))
+                elif alert["id"] in self.running or alert["id"] in self.starting:
                     task = self.starting.pop(alert["id"], None)
                     if task is not None:
                         task.cancel()
@@ -622,23 +658,37 @@ class Alerts:
     def capture(self, workspace: str, spec: dict) -> dict[str, dict]:
         """Copies of the drawings the conditions use, by "chartId/drawingId"."""
         shapes = {}
+        target = spec["target"]
         for condition in spec["conditions"]:
             for side in ("left", "right", "right2"):
                 operand = condition.get(side)
                 if not operand or operand["kind"] != "drawing":
                     continue
                 document = self.charts.entry(workspace, operand["chartId"]).document
-                drawing = next((item for items in document.drawings.values() for item in items
-                                if item.id == operand["drawingId"]), None)
+                if document.chartType in BRICK_TYPES:
+                    raise ContractError("invalid_input", t("Drawing alerts are not offered on brick chart types"))
+                if target["kind"] == "series":
+                    target_inst = target["instrument"].get("instrumentId")
+                    if target_inst and target_inst != document.instrument.get("instrumentId"):
+                        raise ContractError("invalid_input", t("The drawing belongs to a different symbol than the alert"))
+                    target_basis = target["series"].get("priceBasis")
+                    doc_basis = document.series.get("priceBasis")
+                    if target_basis and doc_basis and target_basis != doc_basis:
+                        raise ContractError("invalid_input", t("The drawing belongs to a different price basis than the alert"))
+                active_drawings = document.drawings.get(drawing_group(document), [])
+                drawing = next((item for item in active_drawings if item.id == operand["drawingId"]), None)
                 if drawing is None:
                     raise ContractError("not_found", t("No drawing {drawingId} on chart {chartId}", drawingId=operand['drawingId'], chartId=operand['chartId']))
                 if drawing.tool not in ALERT_TOOLS:
                     raise ContractError("invalid_input", t("Alerts are not offered on a {tool} drawing", tool=drawing.tool))
                 channel = condition["op"] in CHANNEL_OPS and side == "right" and not condition.get("right2")
                 if channel != (drawing.tool in CHANNEL_TOOLS):
-                    raise ContractError("invalid_input", "Channel conditions take a channel drawing; other "
-                                                         "conditions take a line" if channel else
-                                        "A channel drawing goes with channel conditions")
+                    raise ContractError(
+                        "invalid_input",
+                        t("Channel conditions take a channel drawing; other conditions take a line")
+                        if channel
+                        else t("A channel drawing goes with channel conditions"),
+                    )
                 shapes[drawing_key(operand)] = geometry(drawing.model_dump(by_alias=True))
         return shapes
 
@@ -648,14 +698,21 @@ class Alerts:
         drawings = {item.id: item for items in document.drawings.values() for item in items} if document else {}
         for alert in self.all(workspace):
             stored = self.store.object("alert_drawings", alert["id"])
+            if not stored:
+                continue
             keys = [key for key in stored["shapes"] if key.startswith(chart_id + "/")]
             if not keys:
                 continue
             missing = [key for key in keys if key.split("/", 1)[1] not in drawings]
             if missing:
+                for key in missing:
+                    stored["shapes"].pop(key, None)
+                self.store.put_object("alert_drawings", stored, workspace)
                 if alert["state"] == "active":
                     self.stop(alert["id"])
-                    self.pause(workspace, alert["id"], "drawing_deleted", "The drawing was deleted")
+                    self.pause(workspace, alert["id"], "drawing_deleted", t("The drawing was deleted"))
+                elif alert["state"] == "paused" and (alert.get("reason") or {}).get("code") != "drawing_deleted":
+                    self.pause(workspace, alert["id"], "drawing_deleted", t("The drawing was deleted"))
                 continue
             for key in keys:
                 stored["shapes"][key] = geometry(drawings[key.split("/", 1)[1]].model_dump(by_alias=True))
@@ -684,7 +741,7 @@ class Alerts:
             return
         recovering = next((status for status in statuses if status["state"] == "recovering"), None)
         source = None if recovering is None else {
-            "code": "recovering", "message": (recovering["problem"] or {}).get("message") or "Market is recovering the data"}
+            "code": "recovering", "message": (recovering["problem"] or {}).get("message") or t("Market is recovering the data")}
         if source != alert["source"]:
             self.put(workspace, {**alert, "source": source})
 

@@ -6,6 +6,7 @@ export const chartStyles = `
 .chart-tree-layer-owner { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--tx-text-3); font-size: var(--tx-size-xs); }
 .chart-panel { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; background: var(--tx-panel); }
 .chart-loading { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--tx-text-3); font-size: var(--tx-size-sm); }
+.chart-cell > .chart-loading { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
 
 /* A narrow chart scrolls its bars sideways (wheel or touchpad; no resident scrollbar) instead of cutting them off. */
 .chart-topbar, .chart-bottombar { flex: none; display: flex; align-items: center; gap: var(--tx-space-half); height: 38px; padding: 0 var(--tx-space-1-half); overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; }
@@ -85,7 +86,7 @@ export const chartStyles = `
 .chart-tree-row:hover > .chart-tree-actions { display: inline-flex; flex: none; }
 .chart-data-row { display: flex; justify-content: space-between; gap: var(--tx-space-2); padding: 2px var(--tx-space-2) 2px var(--tx-space-4); font-variant-numeric: tabular-nums; }
 .chart-data-row > span:first-child { color: var(--tx-text-2); }
-.chart-drawbar { flex: none; display: flex; flex-direction: column; align-items: center; gap: 2px; width: 46px; padding: var(--tx-space-1) 0; border-right: var(--tx-hairline) solid var(--tx-line); overflow: hidden; }
+.chart-drawbar { flex: none; display: flex; flex-direction: column; align-items: center; gap: 2px; width: 46px; padding: var(--tx-space-1) 0; border-right: var(--tx-hairline) solid var(--tx-line); overflow-y: auto; overflow-x: hidden; }
 .chart-dt-group { position: relative; display: flex; }
 .chart-dt-more { position: absolute; right: -6px; bottom: 0; width: 10px; min-width: 0; height: 14px; padding: 0; opacity: 0; }
 .chart-dt-group:hover .chart-dt-more, .chart-dt-more[data-state="open"] { opacity: 1; }
@@ -145,11 +146,18 @@ export const chartStyles = `
 .chart-replay-shade { position: absolute; top: 0; bottom: 0; right: 0; background: var(--tx-black-25); pointer-events: none; }
 .chart-replay-bar { position: absolute; bottom: var(--tx-space-8); left: 50%; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: var(--tx-space-1); padding: var(--tx-space-1); border-radius: var(--tx-radius-menu); white-space: nowrap; }
 .chart-panel-note { margin: 0; padding: var(--tx-space-1) var(--tx-space-3); }
-.chart-drawing-bar { position: absolute; top: var(--tx-space-2); left: 50%; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: var(--tx-space-1); padding: var(--tx-space-1); border-radius: var(--tx-radius-menu); }
+.chart-drawing-bar { position: absolute; bottom: var(--tx-space-2); left: 50%; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: var(--tx-space-1); padding: var(--tx-space-1); border-radius: var(--tx-radius-menu); }
 .chart-cell[data-active="true"]::after { content: ""; position: absolute; inset: 0; border: var(--tx-hairline) solid var(--tx-ember); pointer-events: none; z-index: 3; }
 .chart-canvas { position: absolute; inset: 0; outline: none; }
 
-.chart-legend { position: absolute; top: var(--tx-space-1-half); left: calc(var(--tx-space-2) + var(--chart-scale-left, 0px)); z-index: 2; display: flex; flex-direction: column; gap: 2px; max-width: calc(100% - 96px); font-size: var(--tx-size-sm); color: var(--tx-text-2); pointer-events: none; }
+.chart-legend { position: absolute; top: var(--tx-space-1-half); left: calc(var(--tx-space-2) + var(--chart-scale-left, 0px)); z-index: 2; display: flex; flex-direction: column; gap: 2px; max-width: calc(100% - 96px); overflow-y: auto; overflow-x: hidden; font-size: var(--tx-size-sm); color: var(--tx-text-2); pointer-events: none; }
+.chart-legend-title-btn { padding: 0; min-height: 0; height: auto; font-weight: var(--tx-weight-medium); color: var(--tx-text); text-align: left; }
+.chart-legend-title-btn:hover { text-decoration: underline; }
+.chart-conn-pop { display: flex; flex-direction: column; gap: var(--tx-space-1); min-width: 240px; padding: var(--tx-space-2); font-size: var(--tx-size-sm); }
+.chart-conn-row { display: flex; justify-content: space-between; gap: var(--tx-space-3); font-variant-numeric: tabular-nums; }
+.chart-conn-row > span:first-child { color: var(--tx-text-3); }
+.chart-conn-issue { color: var(--tx-state-fix); padding-top: var(--tx-space-1); border-top: var(--tx-hairline) solid var(--tx-line); }
+.chart-conn-actions { display: flex; justify-content: flex-end; padding-top: var(--tx-space-1); }
 .chart-legend-row { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; white-space: nowrap; }
 .chart-legend-row > * { pointer-events: auto; }
 /* A legend line that keeps to its pane: parts that don't fit wrap onto a second line that is cut off. */

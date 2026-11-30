@@ -1,7 +1,7 @@
 import { intlLocale } from "@talyx/sdk";
 import { t } from "../i18n";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { TxAlert, TxButton, TxEmpty, TxField, TxPanel, TxRow, TxSelect, type ModuleContext } from "@talyx/sdk";
+import { TxAlert, TxButton, TxEmpty, TxField, TxRow, TxSelect, type ModuleContext } from "@talyx/sdk";
 import { createClient } from "../../public/ts/types";
 import { documents, type DocumentSnapshot } from "../documents/service";
 import type { CompareRequest } from "../documents/Compare";
@@ -38,11 +38,14 @@ export function FileHistory({ ctx, compare }: { ctx: ModuleContext; compare(requ
     } catch (reason) { setError(message(reason)); }
     finally { setWorking(false); }
   };
-  return <TxPanel title={t("File history")} actions={<TxButton disabled={!file || working} onClick={() => void load().catch(reason => setError(message(reason)))}>{t("Refresh")}</TxButton>}>
+  return <div className="developer-sheet-body">
+    <div className="developer-sheet-actions">
+      <TxButton size="sm" disabled={!file || working} onClick={() => void load().catch(reason => setError(message(reason)))}>{t("Refresh")}</TxButton>
+    </div>
     {error && <TxAlert title={t("File history needs attention")}>{error}</TxAlert>}
     {files.length ? <TxField label={t("Open file")}><TxSelect value={documentId} disabled={working} onChange={event => setDocumentId(event.target.value)}>{files.map(item => <option key={item.documentId} value={item.documentId}>{documents.projects.get(item.context.projectId!)?.name}: {documentPath(item)}</option>)}</TxSelect></TxField> : <TxEmpty title={t("Open a project file to view its history")} />}
     {result?.warnings.map((warning, index) => <TxAlert key={index} title={t("Some history is unavailable")}>{warning}</TxAlert>)}
     {result && !result.revisions.length && <TxEmpty title={t("No recorded revisions")} />}
     {result?.revisions.map(revision => <TxRow key={revision.revisionId} title={new Date(revision.createdAt).toLocaleString(intlLocale())} detail={t(revision.reason)}><TxButton disabled={working} onClick={() => void perform(revision, "compare")}>{t("Compare")}</TxButton><TxButton disabled={working} onClick={() => void perform(revision, "restore")}>{t("Restore revision")}</TxButton></TxRow>)}
-  </TxPanel>;
+  </div>;
 }

@@ -92,6 +92,7 @@ class HostConfig:
     only: set[str] | None = field(default=None)   # start only these modules (tests)
     desktop_token: str | None = field(default=None, repr=False)
     desktop: bool = False                         # run for the desktop app: apply the machine's General settings
+    web_dist: Path | None = None                  # compiled frontend directory served directly in non-dev mode
 
 
 class PlatformEndpoint(Endpoint):
@@ -126,14 +127,21 @@ class PlatformEndpoint(Endpoint):
     async def _call(self, envelope: dict, body: bytes) -> None:
         name = envelope["cap"].removeprefix("platform.")
         spec = platform.module.actions[name]
+        ran = False
         try:
             value = self.codec(spec.input).parse(body)
+            ran = True
             result = await spec.handler(value, HostCall(envelope["from"]))
-            data = self.codec(spec.output).check(result)
+            try:
+                data = self.codec(spec.output).check(result)
+            except ContractError as exc:
+                exc.effects = "may_have_occurred"
+                raise
             self.host.router.answer(self, {"t": "result", "id": envelope["id"]}, data)
         except asyncio.CancelledError:
             self.host.router.answer(self, {"t": "error", "id": envelope["id"], "err": ContractError(
-                "cancelled", t("Cancelled"), execution="unknown").to_dict()}, b"")
+                "cancelled", t("Cancelled"), execution="unknown" if ran else "not_started",
+                effects="may_have_occurred" if ran else "none").to_dict()}, b"")
         except Exception as exc:  # noqa: BLE001 - every failure answers in the one error format
             self.host.router.answer(self, {"t": "error", "id": envelope["id"], "err": error_value(exc, invalid_input=True)},
                                     b"")
@@ -195,6 +203,10 @@ class InternalEndpoint(Endpoint):
                               host_id=host_id)
         try:
             return await future
+        except asyncio.CancelledError:
+            if request_id in self.pending:
+                self.host.router.receive(self, {"t": "cancel", "id": request_id}, b"")
+            raise
         finally:
             self.pending.pop(request_id, None)
 
@@ -223,7 +235,7 @@ class Host:
         self.workspaces = Workspaces(data / "platform", config.user_dir / "workspaces",
                                      (data.resolve(), self.catalog.installed_root.resolve()))
         self.settings = Settings(data / "platform" / "settings.json", self.setting_declarations,
-                                 self.workspaces.is_open)
+                                 self.workspaces.knows)
         self.tasks = Tasks(self.cancel_task)
         self.runs = Runs(lambda: f"http://127.0.0.1:{self.config.port}/api/runs/call", self.calls)
         self.secrets = Secrets(data, config.secrets_store)
@@ -279,10 +291,21 @@ class Host:
         await self.supervisor.listen()
         for item in self.catalog.modules.values():
             if item.enabled and (self.config.only is None or item.id in self.config.only):
+                try:
+                    self.catalog.check_dependencies(item.id, item.requires, require_enabled=self.config.only is None)
+                except ContractError as exc:
+                    process = ModuleProcess(self.supervisor, item.id, item.directory, item.package,
+                                            item.manifest["entries"]["backend"], item.contract, item.python)
+                    process.state, process.problem = "failed", exc.message
+                    self.supervisor.add(process)
+                    log.error("Module %s cannot start: %s", item.id, exc.message)
+                    continue
                 await self.start_module(item)
         self.collector = memory.settle(lambda: bool(self.router.calls))
 
     async def start_module(self, item: catalog_module.Installed) -> ModuleProcess:
+        if not item.manifest.get("entries", {}).get("backend"):
+            return None
         if item.manifest.get("python", {}).get("requirements"):
             await self.prepare_environment(item)
         process = ModuleProcess(self.supervisor, item.id, item.directory, item.package,
@@ -303,20 +326,22 @@ class Host:
         item.environment_problem = None
         if not python.exists():
             done = await asyncio.to_thread(subprocess.run, ["uv", "venv", "--python", sys.executable, str(folder)],
-                                           env=await asyncio.to_thread(uv_environment), capture_output=True, text=True)
+                                           env=await asyncio.to_thread(uv_environment), capture_output=True, text=True,
+                                           encoding="utf-8", errors="replace")
             if done.returncode != 0:
                 item.environment_problem = f"Its Python environment could not be created:\n{done.stderr[-3000:]}"
                 return
             # TALYX's own packages come after the module's: what it installs wins, the rest is shared.
-            found = await asyncio.to_thread(subprocess.run, [str(python), "-c", "import sysconfig; "
+            found = await asyncio.to_thread(subprocess.run, [str(python), "-X", "utf8", "-c", "import sysconfig; "
                                                              "print(sysconfig.get_path('purelib'))"],
-                                            capture_output=True, text=True, check=True)
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
             shared = [sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
             await asyncio.to_thread((Path(found.stdout.strip()) / "talyx-platform.pth").write_text,
                                     "".join(f"import site; site.addsitedir({path!r})\n"
                                             for path in dict.fromkeys(shared)), encoding="utf-8")
         done = await asyncio.to_thread(subprocess.run, ["uv", "pip", "install", "--python", str(python),
-                                                        *requirements], env=await asyncio.to_thread(uv_environment), capture_output=True, text=True)
+                                                        *requirements], env=await asyncio.to_thread(uv_environment),
+                                       capture_output=True, text=True, encoding="utf-8", errors="replace")
         if done.returncode != 0:
             item.environment_problem = ("Its packages could not be installed (" + ", ".join(requirements) + "):\n"
                                         + done.stderr[-3000:])
@@ -406,6 +431,22 @@ class Host:
         if call is not None:
             call.on_end = ended
 
+    def authorize_settings_write(self, caller: dict, module: str, workspace_id: str) -> None:
+        """Enforce caller scope on settings writes/resets: non-user callers cannot write global settings or cross workspaces."""
+        if caller["origin"] == "user":
+            return
+        if workspace_id == GLOBAL:
+            raise ContractError("permission_denied", t("Only the user can change global settings"))
+        if workspace_id != caller.get("workspaceId"):
+            raise ContractError("permission_denied", t("Settings can only be changed in the calling workspace"))
+        if caller["origin"] == "module":
+            owner = caller.get("module")
+            if module != owner:
+                installed = self.catalog.modules.get(owner) if owner else None
+                if installed is None or module not in installed.requires:
+                    raise ContractError("permission_denied", t("{module} does not list {owner} in its requires",
+                                                               module=owner or "module", owner=module))
+
     def check_workspace(self, workspace_id: str) -> None:
         if not self.workspaces.is_open(workspace_id):
             raise ContractError("permission_denied", t("Workspace {workspace_id} is not open", workspace_id=workspace_id))
@@ -455,10 +496,7 @@ class Host:
 
     async def enable(self, module_id: str) -> dict:
         item = self.catalog.get(module_id)
-        missing = [name for name, spec in item.requires.items() if not spec.get("optional") and not (
-            name in self.catalog.modules and self.catalog.modules[name].enabled)]
-        if missing:
-            raise ContractError("unavailable", t("{module_id} requires {value}", module_id=module_id, value=', '.join(missing)))
+        self.catalog.check_dependencies(module_id, item.requires, require_enabled=True)
         if "ai" in item.manifest:
             guide = await asyncio.to_thread(read_guide, item.directory, item.manifest["ai"]["guide"])
             item.docs = await asyncio.to_thread(read_docs, item.directory, item.manifest["ai"].get("docs", []))
@@ -518,20 +556,41 @@ class Host:
         item = self.catalog.get(module_id)
         staged = dataclasses.replace(item, manifest=catalog_module.read_manifest(item.directory), python=sys.executable,
                                      environment_problem=None)
-        if staged.manifest.get("python", {}).get("requirements"):
-            staged.python = str(self.catalog.environment_python(staged))
-            await self.prepare_environment(staged)
-            if staged.environment_problem:
-                raise ContractError("invalid_module", staged.environment_problem)
-        done = await asyncio.create_subprocess_exec(
-            staged.python, "-B", str(self.config.platform_root / "scripts/contracts/generate.py"), "--module-dir",
-            str(item.directory), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            env=self._child_env(item))
-        output, _ = await done.communicate()
-        if done.returncode != 0:
-            raise ContractError("invalid_module", "Its contract could not be generated:\n" + output.decode()[-3000:])
-        fresh = self.catalog.load(item.directory, item.source)
-        await self.stop_module(module_id, "reload")
+        self.catalog.check_dependencies(module_id, staged.manifest.get("requires", {}), require_enabled=item.enabled)
+        stopped_early = False
+        try:
+            if staged.manifest.get("python", {}).get("requirements"):
+                # Stop the running process first so Windows releases any loaded .pyd/.dll locks before uv installs.
+                await self.stop_module(module_id, "reload")
+                stopped_early = True
+                staged.python = str(self.catalog.environment_python(staged))
+                await self.prepare_environment(staged)
+                if staged.environment_problem:
+                    raise ContractError("invalid_module", staged.environment_problem)
+            done = await asyncio.create_subprocess_exec(
+                staged.python, "-B", "-X", "utf8", str(self.config.platform_root / "scripts/contracts/generate.py"), "--module-dir",
+                str(item.directory), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                env=self._child_env(item))
+            output, _ = await done.communicate()
+            if done.returncode != 0:
+                raw = output.decode("utf-8", "replace")[-3000:].strip()
+                lines = [line.strip() for line in raw.splitlines() if line.strip()]
+                summary = lines[-1] if lines else "contract generation failed"
+                raise ContractError("invalid_module", t("Its contract could not be generated: {summary}", summary=summary), {"output": raw})
+            fresh = self.catalog.load(item.directory, item.source)
+        except ContractError as exc:
+            if stopped_early and item.enabled:
+                backend_entry = item.manifest.get("entries", {}).get("backend")
+                if backend_entry:
+                    failed_proc = ModuleProcess(
+                        self.supervisor, item.id, item.directory, item.package, backend_entry, item.contract, staged.python
+                    )
+                    failed_proc.state, failed_proc.problem = "failed", exc.message
+                    self.supervisor.add(failed_proc)
+                self.modules_changed()
+            raise
+        if not stopped_early:
+            await self.stop_module(module_id, "reload")
         self.catalog.modules[module_id] = fresh
         if fresh.enabled:
             await self.start_module(fresh)
@@ -773,7 +832,8 @@ class Host:
                 try:
                     owners = [p for p in attempted if self.catalog.get(p.module_id).contract.get("deleteWorkspace")]
                     await asyncio.gather(*(self._ask_module(p, {"t": "delete_workspace", "ws": copy_id,
-                                                                "preview": False}, COPY_SECONDS) for p in owners))
+                                                                "preview": False}, COPY_SECONDS) for p in owners),
+                                         return_exceptions=True)
                 finally:
                     try:
                         await self.settings.delete_workspace(copy_id)

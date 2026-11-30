@@ -33,6 +33,7 @@ from .wire import DEFAULT_WINDOW
 
 LOG = logging.getLogger(__name__)
 PARALLEL = 4  # members computed at once
+COMPUTE_SECONDS = 120.0
 
 
 def check_screen(spec: dict) -> None:
@@ -192,6 +193,15 @@ class Screens:
         if closed < 2:
             raise ContractError("unavailable", t("Not enough closed bars"))
         outputs = await self.indicators(screen, instrument, series, columns, decimals, pins)
+        for condition in screen["conditions"]:
+            for operand in operands(condition):
+                if operand["kind"] == "indicator":
+                    key = tap_key(operand)
+                    if operand["output"] not in outputs[key]["values"]:
+                        raise ContractError(
+                            "invalid_input",
+                            t("Indicator {id} has no output {output}", id=operand["definition"]["id"], output=operand["output"]),
+                        )
         rule = Rule([{key: item.get(key) for key in ("op", "amount", "bars")} for item in screen["conditions"]],
                     "once_per_bar_close")
 
@@ -249,11 +259,18 @@ class Screens:
                 done = asyncio.get_running_loop().create_future()
 
                 def listener(message, done=done):
-                    if not done.done() and message["op"] in ("replace", "error"):
+                    if done.done():
+                        return
+                    if message["op"] == "error" and message.get("code") == "worker_restarted":
+                        return  # wait for the replacement worker's replace or terminal error
+                    if message["op"] in ("replace", "error"):
                         done.set_result(message)
                 instance = await self.engine.attach(key, definition, operand["params"], listener)
                 attached.append((instance, listener))
-                message = await done
+                try:
+                    message = await asyncio.wait_for(done, COMPUTE_SECONDS)
+                except TimeoutError as error:
+                    raise ContractError("timeout", t("Indicator computation timed out")) from error
                 if message["op"] == "error":
                     raise ContractError("script_error", f"{operand['definition']['id']}: {message['message']}")  # i18n: ignore - user script diagnostic
                 outputs[name] = {"values": message["values"],  # and the outputs' titles (Pine's plot titles)

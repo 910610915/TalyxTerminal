@@ -79,18 +79,42 @@ async def delete_workspace(workspace_id: str, *, preview: bool) -> list[str]:
     return await service.delete_workspace(workspace_id, preview=preview)
 
 
+async def _bounded_search_result(value: dict[str, Any]) -> dict[str, Any]:
+    """Keep search_web responses within Host's answer budget, offloading oversized payloads to a file."""
+    from .result_files import publish_result
+    from .store import encode
+    raw = encode(value)
+    if len(raw.encode("utf-8")) <= 18000:
+        return value
+    file_ref = await asyncio.to_thread(publish_result, service.root, raw)
+    slim: dict[str, Any] = {"truncated": True, "file": file_ref}
+    for key in ("url", "title", "provider", "site", "query", "observedAt", "characters", "billingUnits"):
+        if key in value:
+            slim[key] = value[key]
+    if isinstance(value.get("sources"), list):
+        slim["sources"] = value["sources"][:10]
+    if isinstance(value.get("summary"), str):
+        slim["summary"] = value["summary"][:1600]
+    if isinstance(value.get("text"), str):
+        slim["text"] = value["text"][:4000]
+    while len(encode(slim).encode("utf-8")) > 18000 and isinstance(slim.get("text"), str) and len(slim["text"]) > 400:
+        slim["text"] = slim["text"][: len(slim["text"]) // 2]
+    return slim
+
+
 @module.action(effects=["read", "external"], examples=[{"mode": "search", "query": "BTC market news"}],
                errors=["invalid_input"])
 async def search_web(input: SearchWebInput, call: Call) -> dict[str, Any]:
     """Search current sources or read an exact HTTP(S) page. mode=search requires query and optionally objective;
     mode=page requires url. Uses the configured search source or supported provider search and records its actual
-    usage; errors never switch sources. Cite observed URLs directly as Markdown links. Examples:
-    {"mode":"search","query":"BTC market news"}; {"mode":"page","url":"https://example.org/report"}."""
+    usage; errors never switch sources. Cite observed URLs directly as Markdown links. Oversized results include a
+    file reference for the full payload. Examples: {"mode":"search","query":"BTC market news"};
+    {"mode":"page","url":"https://example.org/report"}."""
     value = input.model_dump(exclude_none=True)
     if value["mode"] == "page":
         if "url" not in value or {"query", "objective"} & value.keys():
             raise ContractError("invalid_input", t("Page mode requires only an exact URL"))
-        return await service.search.read_page(value["url"])
+        return await _bounded_search_result(await service.search.read_page(value["url"]))
     if "query" not in value or "url" in value:
         raise ContractError("invalid_input", t("Search mode requires query and optional objective"))
     model_id, usage = None, None
@@ -99,10 +123,10 @@ async def search_web(input: SearchWebInput, call: Call) -> dict[str, Any]:
         usage = service.usage_context(turn)
         model_id = service.execution_conversation(turn)["modelId"]
         if service.catalogue.resolve(model_id)["searchMode"] == "provider":
-            return await service.providers.provider_search(model_id, value["query"], value.get("objective", ""),
-                                                           usage_context=usage)
-    return await service.search.search(value["query"], value.get("objective", ""), model_id=model_id,
-                                       usage_context=usage)
+            return await _bounded_search_result(await service.providers.provider_search(
+                model_id, value["query"], value.get("objective", ""), usage_context=usage))
+    return await _bounded_search_result(await service.search.search(
+        value["query"], value.get("objective", ""), model_id=model_id, usage_context=usage))
 
 
 # ── the panel's and the settings pages' own requests ───────────────────────────────────────────────────────────────
@@ -224,7 +248,8 @@ async def settings(operation: str, args: dict, workspace: str | None):
         search["credential"] = await service.credential(search["secretRef"])
         skill_folder = Path(await ctx.platform.workspace_folder(workspace)) / "skills" if workspace else None
         skills = await asyncio.to_thread(service.skills.snapshot, skill_folder)
-        return {"connections": connections, "models": service.catalogue.list_models(), "search": search,
+        models = await asyncio.to_thread(service.catalogue.list_models)
+        return {"connections": connections, "models": models, "search": search,
                 "skills": skills,
                 "defaults": service.store.defaults(workspace), "usage": service.usage.settings()}
     if operation == "put_connection":
@@ -254,13 +279,21 @@ async def settings(operation: str, args: dict, workspace: str | None):
         await service.providers.first_info()
         return service.catalogue.profiles(args["provider"], offset=args.get("offset", 0))
     if operation == "discover_models":
-        return await service.providers.discover(args["kind"], base_url=args.get("baseUrl"))
+        return await service.providers.discover(
+            args["kind"],
+            base_url=args.get("baseUrl"),
+            allow_unconfigured_remote=args.get("_allowUnconfiguredRemote", True),
+        )
     if operation == "search":
         return service.search.configure(provider=args["provider"], secret_ref=args.get("secretRef"), mode=args["mode"],
                                         connection_id=args.get("connectionId"), prices=args.get("prices"))
     if operation == "usage":
-        return service.usage.configure(timezone_name=args["timezone"], monthly_limit=args["monthlyLimit"],
-                                       currency=args.get("currency", "USD"))
+        result = service.usage.configure(timezone_name=args["timezone"], monthly_limit=args["monthlyLimit"],
+                                         currency=args.get("currency", "USD"))
+        for ws in list(service.bots.worker.open):
+            service.bots.worker.ensure(ws)
+            service.bots.changed(ws)
+        return result
     if operation == "read_usage":
         group_by = args.get("groupBy", "day")
         result = await asyncio.to_thread(service.usage.summary, group_by=group_by, month=args.get("month"), group_id=args.get("groupId"))
@@ -403,6 +436,8 @@ async def configure(input: SettingsInput, call: Call) -> OperationResult | Resul
             args["secretRef"] = previous["secretRef"] if same_endpoint else "model." + uuid4().hex
     elif name == "search":
         args["secretRef"] = "search.tavily" if op.provider == "tavily" else None
+    elif name == "discover_models":
+        args["_allowUnconfiguredRemote"] = False
     value = await change_settings(name, args, call.workspace_id)
     if op.op == "write_instructions":
         return {"result": {"scope": op.scope, "saved": True}}

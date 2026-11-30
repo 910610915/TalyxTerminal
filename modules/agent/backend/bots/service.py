@@ -224,7 +224,7 @@ class Bots:
         bots = [self.entry(ws, m, "bot") for m in members]
         group = {
             "id": key or identity(),
-            "name": "、".join(m["name"] for m in bots),
+            "name": t(", ").join(m["name"] for m in bots),
             "members": members,
             "rounds": 0,
             "limitNotified": False,
@@ -321,9 +321,30 @@ class Bots:
                 entry.update(rounds=0, limitNotified=False)
                 self.put(ws, "group", entry)
             self.message(ws, line, None, text, mentions=mentions, reply=reply)
+            busy_bots = {
+                r[0]
+                for r in self.db.execute(
+                    "SELECT DISTINCT w.bot FROM bot_wakes w JOIN turns t ON w.turn_id=t.id "
+                    "WHERE w.workspace=? AND w.bot IS NOT NULL AND t.state IN ('queued','running','stopping')",
+                    (ws,),
+                )
+            }
             # The user's own message is answered by a paused bot too; pausing holds only what wakes it by itself.
             for bot_id, conversation, selected in accepted:
-                turn = self.agent.send_admitted(conversation, ws, text, view, selected)
+                active = self.store.active(conversation)
+                same_interactive = active is not None and not active.get("unattended") and active["state"] != "stopping"
+                if bot_id in busy_bots and not same_interactive:
+                    # Serialize across DM/group lines and never merge interactive messages into unattended runs.
+                    cause = {
+                        "kind": "you",
+                        "view": view,
+                        "attachments": [item["id"] for item in selected],
+                    }
+                    self.worker.queue(ws, bot_id, line, conversation, cause, text, time.time())
+                    continue
+                turn = self.agent.send_admitted(
+                    conversation, ws, text, view, selected, supplemental=same_interactive
+                )
                 if self.db.execute(
                     "SELECT 1 FROM bot_wakes WHERE turn_id=?", (turn["id"],)
                 ).fetchone():
@@ -342,6 +363,7 @@ class Bots:
                         turn["id"],
                     ),
                 )
+                busy_bots.add(bot_id)
         self.worker.ensure(ws)
         return {"skipped": skipped}
 
@@ -451,8 +473,12 @@ class Bots:
             )
             if errors:
                 raise ContractError("invalid_input", errors[0].message)
+            changed_source = original.get("source") != value["source"] or original.get("params") != params
             rule.update(
-                kind="event", source=value["source"], params=params, cursor=original.get("cursor")
+                kind="event",
+                source=value["source"],
+                params=params,
+                cursor=None if changed_source else original.get("cursor"),
             )
         else:
             rule.update(
@@ -521,10 +547,19 @@ class Bots:
             )
         ):
             due = (
-                datetime.fromtimestamp(r["nextDue"], ZoneInfo(r["zone"])).strftime("%a %H:%M")
+                datetime.fromtimestamp(r["nextDue"], ZoneInfo(r["zone"])).strftime("%Y-%m-%d %H:%M") + " " + r["zone"]
                 if r["nextDue"]
                 else "—"
             )
+            unavailable_reason = None
+            try:
+                conv = self.store.conversation(r["conversationId"], ws)
+                if not conv.get("modelId"):
+                    unavailable_reason = t("No model selected for this chat.")
+                else:
+                    self.agent.catalogue.model(conv["modelId"])
+            except ContractError:
+                unavailable_reason = t("The selected model is no longer available.")
             result.append(
                 {
                     "id": r["id"],
@@ -533,6 +568,8 @@ class Bots:
                     "on": r["active"],
                     "when": r["when"] if r["zone"] in r["when"] else r["when"] + " · " + r["zone"],
                     "next": due,
+                    "unavailable": unavailable_reason is not None,
+                    "unavailableReason": unavailable_reason,
                 }
             )
         return result
@@ -706,13 +743,16 @@ class Bots:
                     for rule in self.agent.permissions.list(row[0]):
                         if rule["action"] not in remaining:
                             self.agent.permissions.revoke(row[0], rule["id"])
-            if change.get("paused") is False and data["paused"]:
-                data["failures"] = 0
-                for routine in decode_rows(
-                    self.db.execute("SELECT value FROM bot_routines WHERE bot=?", (key,))
-                ):
-                    if routine["active"]:
-                        self.write_routine(ws, self.resume_routine(ws, routine))
+            if change.get("paused") is False:
+                if not group:
+                    self.agent.usage.resume_group(key)
+                if data["paused"]:
+                    data["failures"] = 0
+                    for routine in decode_rows(
+                        self.db.execute("SELECT value FROM bot_routines WHERE bot=?", (key,))
+                    ):
+                        if routine["active"]:
+                            self.write_routine(ws, self.resume_routine(ws, routine))
             data.update(change)
             self.put(ws, "group" if group else "bot", data)
             if group:
@@ -824,7 +864,12 @@ class Bots:
                         (ws, row["object_id"]),
                     )
                 else:
-                    self.write_routine(ws, value)
+                    restored = dict(value)
+                    if restored.get("kind") == "schedule" and restored.get("rrule") and restored.get("zone"):
+                        now = time.time()
+                        if restored.get("nextDue") is None or restored["nextDue"] <= now:
+                            restored["nextDue"] = next_due(restored["rrule"], restored["zone"], restored["start"], now)
+                    self.write_routine(ws, restored)
             self.worker.ensure(ws)
             self.changed(ws)
             return
@@ -835,3 +880,4 @@ class Bots:
             bot[row["field"]] = value
         with self.store.transaction():
             self.put(ws, "bot", bot)
+        self.changed(ws)

@@ -6,12 +6,13 @@ import { platformRuntime } from "../kernel/runtime";
 import { useWorkspaceActivities, type Activity } from "./workspaceActivityData";
 import type { TalyxDesktop } from "../../../host/desktop/preload";
 
-/** One open workspace as the top bar shows it: its name, whether its modules report something running, and how much
-    of that AI asked for (what "Stop AI work" stops). */
+/** One open workspace as the top bar shows it: its name, whether its modules report something running, whether it has
+    unsaved changes, and how much of that AI asked for (what "Stop AI work" stops). */
 export interface ShellWorkspaceTab {
   id: string;
   name: string;
   running: boolean;
+  dirty?: boolean;
   aiWork: number;
 }
 
@@ -25,11 +26,17 @@ export interface ShellModuleChoice { kind: string; name: string; failed: boolean
 export const aiWorkCount = (items: readonly Activity[]): number => items.filter(item => item.origin === "ai").length;
 
 /** The open workspaces, each marked from what its modules report. */
-export function useWorkspaceTabs(open: readonly { id: string; name: string | null }[]): ShellWorkspaceTab[] {
+export function useWorkspaceTabs(open: readonly { id: string; name: string | null; dirty?: boolean }[]): ShellWorkspaceTab[] {
   const activity = useWorkspaceActivities();
   return useMemo(() => open.map(record => {
     const activities = activity.find(entry => entry.workspace.workspaceId === record.id)?.activities ?? [];
-    return { id: record.id, name: record.name ?? t("Untitled"), running: activities.length > 0, aiWork: aiWorkCount(activities) };
+    return {
+      id: record.id,
+      name: record.name ?? t("Untitled"),
+      running: activities.length > 0,
+      dirty: record.dirty === true,
+      aiWork: aiWorkCount(activities),
+    };
   }), [open, activity]);
 }
 

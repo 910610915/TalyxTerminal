@@ -23,7 +23,17 @@
             "state": {
               "type": "object",
               "properties": {
+                "mode": {
+                  "enum": [
+                    "chats",
+                    "bots"
+                  ]
+                },
                 "conversationId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "botLineId": {
                   "type": "string",
                   "minLength": 1
                 },
@@ -32,9 +42,6 @@
                   "minLength": 1
                 }
               },
-              "required": [
-                "conversationId"
-              ],
               "additionalProperties": false
             }
           },

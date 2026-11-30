@@ -377,17 +377,18 @@ def _back(node, source):
 
 def reach(tree, source=""):
     """What a label formula reads: `ahead` bars after its own, `back` bars before the first one (the warm-up it needs), and `start`, the earliest
-    moment it reads that is not yet known at today's open (`$open` is the open, any other field the close). Raises when it reads no later bar."""
+    moment it reads from bar 0 onward (`$open` is the open, any other field the close). Raises when it reads no later bar."""
     reads = _reads(tree, source)
     ahead = int(max([high for _field, _low, high in reads] + [0]))
     if ahead <= 0:
         raise FormulaError("future", tree.at, tree.length, "A label must read a later bar, such as Ref($open, -6)")
     moments = []
     for read, low, high in reads:
+        if high < 0:
+            continue
         first = max(int(low) if low != float("-inf") else 0, 0)
         for bar in range(first, int(high) + 1):
-            if bar >= 1 or read != "$open":
-                moments.append((bar, 0 if read == "$open" else 1))
+            moments.append((bar, 0 if read == "$open" else 1))
     bar, at = min(moments)
     return {"ahead": ahead, "back": int(_back(tree, source)), "start": {"bar": bar, "at": "open" if at == 0 else "close"}}
 
@@ -454,44 +455,44 @@ _PYTHON = {"&": "&", "|": "|", "==": "==", "!=": "!=", ">": ">", "<": "<", ">=":
 _PRECEDENCE = {"|": 1, "&": 2, ">": 3, "<": 3, ">=": 3, "<=": 3, "==": 3, "!=": 3, "+": 4, "-": 4, "*": 5, "/": 5}
 
 
-def _field_code(name):
+def _field_code(name, library_names=None):
     if name in _PANDAS_FIELDS:
         return _PANDAS_FIELDS[name]
     if name.startswith("$lib."):
-        return f"data.library({name[5:]!r})"
-    if name.startswith("$fact."):
-        return f"data.fact({name[6:]!r})"
-    return f"data.field({name[1:]!r})"
+        raw = name[5:]
+        item = (library_names or {}).get(raw, raw)
+        return f"data.library({item!r})"
+    return f"data._field({name[1:]!r})"
 
 
-def _code(node, source, parent=0):
+def _code(node, source, parent=0, library_names=None):
     if node.kind == "num":
         value = node.value
         return repr(int(value)) if value == int(value) and abs(value) < 1e15 else repr(value)
     if node.kind == "str":
         return repr(node.value)
     if node.kind == "field":
-        return _field_code(node.value)
+        return _field_code(node.value, library_names)
     if node.kind == "neg":
-        return f"-{_code(node.args[0], source, 6)}"
+        return f"-{_code(node.args[0], source, 6, library_names)}"
     if node.kind == "bin":
         level = _PRECEDENCE[node.value]
-        text = f"{_code(node.args[0], source, level)} {_PYTHON[node.value]} {_code(node.args[1], source, level + 1)}"
+        text = f"{_code(node.args[0], source, level, library_names)} {_PYTHON[node.value]} {_code(node.args[1], source, level + 1, library_names)}"
         if node.value in {">", "<", ">=", "<=", "==", "!="}:
             text = f"({text}).astype(float)"
         return f"({text})" if level < parent else text
-    return f"ops.{node.value}({', '.join(_code(arg, source) for arg in node.args)})"
+    return f"ops.{node.value}({', '.join(_code(arg, source, 0, library_names) for arg in node.args)})"
 
 
-def to_code(source, name="Factor"):
+def to_code(source, name="Factor", library_names=None):
     """The formula as a factor written in Python: the same values, through the same operators, in code that can grow."""
     tree = parse(source)
     used = leaves(tree)
-    inputs_text = ", ".join(f"{field[1:]!r}: {_field_code(field)}" for field in used if field not in CLASSIFICATION)
+    inputs_text = ", ".join(f"{field[1:]!r}: {_field_code(field, library_names)}" for field in used if field not in CLASSIFICATION)
     return (f'"""{name}, written from the formula\n\n    {source.strip()}\n"""\n'
             "import talyx_quant as q\nfrom talyx_quant import ops\n\n"
             "data = q.data()\n\n"
-            f"factor = {_code(tree, source)}\n"
+            f"factor = {_code(tree, source, 0, library_names)}\n"
             f"q.report.factor(factor, inputs={{{inputs_text}}})\n")
 
 
@@ -652,16 +653,22 @@ def neutralize(values, industry=None, size=None):
 
 
 def _resample(frame, period):
-    """Each instrument's last value of each calendar period, from the period's last bar until the next period's last bar.
+    """Each instrument's last value of each completed calendar period, carried forward once the next period starts.
 
-    Qlib's own TResample gives every bar of a period the period's value, which reads later days; this one only looks back."""
+    Strictly causal: the completed period's final value is emitted on the first bar of the following period, so an
+    incomplete trailing bar is never treated as closed and truncating at any cutoff leaves all prior bars unchanged."""
     import numpy as np
     import pandas as pd
-    keys = pd.DatetimeIndex(frame.index).to_period(RESAMPLE[period][0])
+    idx = pd.DatetimeIndex(frame.index)
+    if idx.tz is not None:
+        idx = idx.tz_convert("UTC").tz_localize(None)
+    keys = idx.to_period("W-FRI" if period == "1w" else "M")
     filled = frame.groupby(keys).ffill()
     order = pd.Series(keys)
-    closed = (order != order.shift(-1)).to_numpy()
-    return filled.where(np.broadcast_to(closed[:, None], frame.shape)).ffill()
+    started = (order != order.shift(1)).to_numpy(copy=True)
+    if len(started):
+        started[0] = False
+    return filled.shift(1).where(np.broadcast_to(started[:, None], frame.shape)).ffill()
 
 
 class _Builder:

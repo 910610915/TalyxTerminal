@@ -9,6 +9,7 @@
   "GET /projects/{project_id}/history": {"actions":["developer.projects.file_history"]},
   "GET /projects/{project_id}/history/{revision_id}": {"actions":["developer.projects.file_history"]},
   "GET /projects/{project_id}/module": {"actions":["developer.projects.module_status"]},
+  "POST /documents/{document_id}/discard": {"userOnly":"Discards a single orphaned recovery draft from the Recovery view on explicit user action."},
   "POST /documents/{document_id}/resolve": {"actions":["developer.documents.resolve"]},
   "POST /language/resolve": {"userOnly":"The editor starts and drives a Python language service session using the cursor position as the user types."},
   "POST /modules": {"actions":["developer.projects.create_module"]},

@@ -31,6 +31,10 @@ _entry_bar_stops = {}
 # Sales of what is held in a name whose prices stopped before the run's (delisted, or the source has none after): client order id -> that
 # name's last bar's ts_event in ns. The fill model prices each at that bar's close (see Strategy._close_delisted).
 _delisted_exits = {}
+# Staged increasing legs of a same-bar rebalance submitted after reducing legs settle on D+1:
+# client order id -> (origin rebalance ts_ns, D+1 bar ts_ns).
+_rebalance_continuations = {}
+_rebalance_origins = {}
 _plots = {}
 _built = {}  # bar types the code asked Nautilus to build from smaller bars: "4 hours" -> "1 hour"
 _stats = {}
@@ -47,6 +51,7 @@ def _bind_strategy(strategy, settings=None, trade_from=None, accounts=None):
     global _strategy, _run_settings, _trade_from, _accounts
     _strategy, _run_settings, _trade_from, _accounts = strategy, dict(settings or {}), trade_from, dict(accounts or {})
     _rates.clear()
+    _rebalance_continuations.clear(), _rebalance_origins.clear()
     _plots.clear(), _stats.clear(), _log.clear(), _rebalances.clear(), _built.clear(), _skipped.clear()
 
 
@@ -294,27 +299,41 @@ def library_param(name, default="", *, label=None):
     return value
 
 
-_lot_rules = {}  # instrument id -> (step, least) of a stock's whole lots, or None: read once from its execution terms
+_lot_rules = {}  # instrument id -> (step, least, odd_lot_sell_all) of a stock's whole lots, or None: read once from its execution terms
 
 
-def _lots(instrument):
+def _effective_step(value, share_scale):
+    from decimal import ROUND_HALF_UP, Decimal
+    if value <= 1 or share_scale == 1:
+        return value
+    return max(Decimal(1), (value / share_scale).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
+def _lots(instrument, share_scale=None):
     from decimal import Decimal
     key = str(instrument.id)
     if key not in _lot_rules:
         info = getattr(instrument, "info", None) or {}
         terms = info.get("execution_conditions") if hasattr(info, "get") else None
         rules = json.loads(terms)["rules"] if terms else None
-        _lot_rules[key] = (Decimal(str(rules["increment"])), Decimal(str(rules["minimum"]))) if rules else None
-    return _lot_rules[key]
+        _lot_rules[key] = (Decimal(str(rules["increment"])), Decimal(str(rules["minimum"])), bool(rules.get("oddLotSellAll", True))) if rules else None
+    found = _lot_rules[key]
+    if found is None:
+        return None
+    step, least, odd_all = found
+    scale = Decimal(str(share_scale)) if share_scale is not None else Decimal(1)
+    return _effective_step(step, scale), _effective_step(least, scale), odd_all
 
 
-def tradable_quantity(instrument, amount):
+def tradable_quantity(instrument, amount, *, held=0.0, share_scale=None):
     """The most of `amount` an order for this instrument may carry, as its Quantity, or None when that is less than it allows. A stock trades in whole lots (China A shares: at
     least 100, in steps of 100), which the instrument carries in its execution terms; other instruments step by their size increment."""
     from decimal import ROUND_FLOOR, Decimal
-    lots = _lots(instrument)
+    lots = _lots(instrument, share_scale=share_scale)
     if lots:
-        step, least = lots
+        step, least, odd_all = lots
+        if held and odd_all and amount >= abs(held) - 1e-9:
+            return instrument.make_qty(abs(held), round_down=True) if abs(held) > 0 else None
         units = (Decimal(str(amount)) / step).to_integral_value(rounding=ROUND_FLOOR) * step
         return instrument.make_qty(float(units), round_down=True) if units >= least and units > 0 else None
     if amount < instrument.size_increment.as_double():
@@ -322,17 +341,21 @@ def tradable_quantity(instrument, amount):
     return instrument.make_qty(amount, round_down=True)
 
 
-def _order_quantity(instrument, change, held=0.0):
+def _order_quantity(instrument, change, held=0.0, *, share_scale=None):
     """The Quantity of a market order changing what is held (`held`, base units, negative is short) by `change`, or None when there is nothing to
     send. A stock with whole lots (China A shares: buy in steps of 100) is rounded down to them, as brokers and backtesters do (JoinQuant, RiceQuant):
-    what is added is whole lots of at least the minimum; what is taken off is whole lots, or all that is held once less than a lot would be left
+    what is added is whole lots of at least the minimum; what is taken off is whole lots, or all that is held once less than the minimum would be left
     (odd shares are sold together). Other instruments step by their size increment."""
     from decimal import ROUND_FLOOR, Decimal
-    lots = _lots(instrument)
+    lots = _lots(instrument, share_scale=share_scale)
     if not lots:
-        quantity = instrument.make_qty(abs(change))
-        return quantity if quantity.as_double() > 0 else None
-    step, least = (float(value) for value in lots)
+        step_size = instrument.size_increment.as_double() if hasattr(instrument, "size_increment") else 0.0
+        if step_size > 0 and abs(change) < step_size:
+            return None
+        quantity = instrument.make_qty(abs(change), round_down=True)
+        size = quantity.as_double() if hasattr(quantity, "as_double") else float(quantity)
+        return quantity if size > 0 else None
+    step, least, odd_all = float(lots[0]), float(lots[1]), lots[2]
 
     def whole(amount, minimum):
         units = float((Decimal(str(amount)) / Decimal(str(step))).to_integral_value(rounding=ROUND_FLOOR)) * step
@@ -343,7 +366,10 @@ def _order_quantity(instrument, change, held=0.0):
         amount = whole(abs(change), least)
     else:
         taken = min(abs(change), abs(held))
-        amount = abs(held) if abs(held) - taken < step - 1e-9 else whole(taken, 0)
+        if odd_all and (abs(held) - taken < least - 1e-9 or abs(held) < least - 1e-9):
+            amount = abs(held)
+        else:
+            amount = whole(taken, least)
         if abs(change) > abs(held) and amount == abs(held):
             amount += whole(abs(change) - abs(held), least)  # through to the other side: whole lots there too
     return instrument.make_qty(amount, round_down=True) if amount > 0 else None
@@ -406,6 +432,7 @@ class ResearchData:
         self.bars, self.info = bars, info
         self._wide = {}
         self._extras = extras or {}
+        self._library = {}
 
     @classmethod
     def from_panel(cls, panel):
@@ -413,14 +440,37 @@ class ResearchData:
         day is decided by the run settings afterwards."""
         import pandas as pd
         data = cls(None, panel.info)
-        for name in ("open", "high", "low", "close", "volume"):
-            data._wide[name] = cls._named(pd.DataFrame(panel.fields[name], index=panel.dates, columns=panel.columns))
+        for name, values in panel.fields.items():
+            data._wide[name] = cls._named(pd.DataFrame(values, index=panel.dates, columns=panel.columns))
         for name in ("vwap", "amount", "size"):
             data._wide[name] = cls._named(pd.DataFrame(panel.derived(name), index=panel.dates, columns=panel.columns))
         if panel.shares is not None:
             data._wide["shares"] = cls._named(pd.DataFrame(panel.shares, index=panel.dates, columns=panel.columns))
         data._extras["industry"] = None if panel.industry is None else cls._named(panel.industry.copy())
+        for name, entry in (getattr(panel, "library", None) or {}).items():
+            table = cls._named(pd.DataFrame(entry["values"], index=panel.dates, columns=panel.columns))
+            data._library[name] = table
+            safe = name.replace(" ", "_")
+            if safe != name:
+                data._library[safe] = table
         return data
+
+    def library(self, name):
+        """A library item aligned to this data's dates and instruments; panel-backed runs read the cutoff-safe panel copy."""
+        if name in self._library:
+            return self._library[name]
+        safe = name.replace(" ", "_")
+        if safe in self._library:
+            return self._library[safe]
+        if self.bars is None:
+            raise RuntimeError(f"Library item {name!r} is not in this run's data.")
+        frame = library.read(name)
+        if frame.empty:
+            import pandas as pd
+            return pd.DataFrame(index=self.close.index, columns=self.close.columns, dtype=float)
+        idx = "date" if "date" in frame.columns else "datetime"
+        col = "symbol" if "symbol" in frame.columns else "instrument"
+        return frame.pivot_table(index=idx, columns=col, values="value", aggfunc="last").reindex_like(self.close)
 
     @staticmethod
     def _named(table):
@@ -439,9 +489,26 @@ class ResearchData:
     def _extra(self, name):
         if name not in self._wide:
             if name == "amount":
-                self._wide[name] = self._field("rawClose") * self._field("rawVolume")
+                if self.bars is not None and "rawClose" in self.bars and "rawVolume" in self.bars:
+                    self._wide[name] = self._field("rawClose") * self._field("rawVolume")
+                else:
+                    self._wide[name] = self.close * self.volume
             elif name == "vwap":
                 self._wide[name] = (self.high + self.low + self.close) / 3
+            elif name == "shares":
+                found = self._extras.get("shares")
+                if found is None:
+                    raise RuntimeError("These data settings have no shares: Market gives none for these instruments.")
+                self._wide[name] = found
+            elif name == "size":
+                fallback = self.amount.rolling(30, min_periods=1).mean()
+                shares = self._extras.get("shares")
+                if shares is not None:
+                    base_close = self._field("rawClose") if (self.bars is not None and "rawClose" in self.bars) else self.close
+                    market_cap = base_close * shares.reindex_like(base_close)
+                    self._wide[name] = market_cap.where(market_cap.notna(), fallback)
+                else:
+                    self._wide[name] = fallback
             else:
                 raise RuntimeError(f"These data settings have no {name}: Market gives none for these instruments.")
         return self._wide[name]
@@ -466,6 +533,8 @@ class ResearchData:
 
     def _field(self, field):
         if field not in self._wide:
+            if self.bars is None:
+                raise RuntimeError(f"These data settings have no {field}: Market gives none for these instruments.")
             import pandas as pd
             table = self.bars.pivot(index="label", columns="column", values=field).sort_index()
             if 'isMember' in self.bars:
@@ -491,12 +560,54 @@ class ResearchData:
     volume = property(lambda self: self._field("volume"))
 
 
-def _load(path, info, cutoff):
+def _load_extras(bars, info, extras_path):
+    """Load industry and shares tables from extras.json beside bars.parquet when present."""
+    from pathlib import Path
+
+    import pandas as pd
+    if not extras_path:
+        return {}
+    path = Path(extras_path)
+    if not path.is_file() or not len(bars):
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    labels = sorted(bars["label"].unique().tolist())
+    columns = [item["column"] for item in info.get("instruments", []) if item["column"] in set(bars["column"].unique())]
+    if not labels or not columns:
+        return {}
+    dates = pd.DatetimeIndex(pd.to_datetime(labels, unit="ms", utc=True), name="date")
+    result = {}
+    try:
+        from native import factor_work as W
+        if raw.get("industry"):
+            ind = W.industry_table(labels, columns, raw["industry"])
+            if ind is not None:
+                frame = pd.DataFrame(ind, index=dates, columns=columns)
+                frame.columns.name = "asset"
+                result["industry"] = frame
+        if raw.get("shares"):
+            clocks = {col: bars.loc[bars["column"] == col, ["label", "knownAt"]].set_index("label")["knownAt"].to_dict() for col in columns}
+            sh = W.shares_table(labels, columns, raw["shares"], clocks=clocks)
+            if sh is not None:
+                result["shares"] = ResearchData._named(pd.DataFrame(sh, index=dates, columns=columns))
+    except Exception:
+        pass
+    return result
+
+
+def _load(path, info, cutoff, extras_path=None):
+    from pathlib import Path
+
     import pandas as pd
     bars = pd.read_parquet(path)
     if cutoff is not None:
         bars = bars[bars["label"] <= cutoff]
-    return ResearchData(bars, info)
+    resolved_extras = extras_path or str(Path(path).with_name("extras.json"))
+    extras = _load_extras(bars, info, resolved_extras)
+    return ResearchData(bars, info, extras=extras)
 
 
 def data(symbols=None, timeframe=None, start=None, end=None, *, index=None, list=None, adjustment="split_dividend"):  # noqa: A002 - `list` is the argument's name in notebooks
@@ -508,7 +619,7 @@ def data(symbols=None, timeframe=None, start=None, end=None, *, index=None, list
             raise RuntimeError("These data settings give no bars: choose symbols or a research list in the data settings, or ask for bars with q.data(symbols, timeframe, start, end).")
         if _Run.data is None:
             research = _Run.invocation["research"]
-            _Run.data = _load(research["barsPath"], research["info"], _Run.cutoff)
+            _Run.data = _load(research["barsPath"], research["info"], _Run.cutoff, extras_path=research.get("extrasPath"))
         return _Run.data
     if len(asked) > 1:
         raise TypeError("q.data takes symbols, index or list, one of them.")
@@ -643,11 +754,11 @@ def _iso(value):
     return moment.isoformat()
 
 
-def bars(symbol, timeframe, start, end=None):
+def bars(symbol, timeframe, start, end=None, *, adjustment="split_dividend"):
     """Market OHLCV for one symbol, from start through end inclusive."""
     import pandas as pd
     result = _channel()("market.read_data", {"symbols":[symbol], "timeframe":timeframe, "start":_iso(start),
-                        **({"end":_iso(end)} if end else {}), "format":"file"}, timeout=None)
+                        **({"end":_iso(end)} if end else {}), "adjustment":adjustment, "format":"file"}, timeout=None)
     frame = pd.read_parquet(result["file"]["path"])
     frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("time"), format="mixed", utc=True),name="time")
     values = frame[["open","high","low","close","volume"]].astype("float64")
@@ -753,9 +864,15 @@ class _Library:
             if value is not None:
                 args[key] = _iso(value)
         result = _channel()("quant.read_library_values", args, timeout=None)
-        frame = _library_values_class()(pd.read_parquet(result["file"]["path"]))
+        raw_frame = pd.read_parquet(result["file"]["path"])
         for key in ("date","availableAt","recordedAt"):
-            frame[key] = pd.to_datetime(frame[key],utc=True)
+            if key in raw_frame.columns:
+                raw_frame[key] = pd.to_datetime(raw_frame[key],utc=True)
+        if len(raw_frame) and {"date", "symbol", "field"}.issubset(raw_frame.columns):
+            if "recordedAt" in raw_frame.columns:
+                raw_frame = raw_frame.sort_values("recordedAt", kind="stable")
+            raw_frame = raw_frame.drop_duplicates(subset=["date", "symbol", "field"], keep="last").sort_values(["date", "symbol", "field"], kind="stable").reset_index(drop=True)
+        frame = _library_values_class()(raw_frame)
         meta = result["meta"]
         frame.library_item = {"name":name,"version":meta["version"],"state":meta["state"],"run_id":meta["producedByRun"],
                               "published":meta["publishedAt"]}
@@ -814,7 +931,8 @@ class Run:
             import json as _json
             with open(self._frozen["infoPath"], encoding="utf-8") as stream:   # by file: an index's information runs to tens of MB
                 info = _json.load(stream)
-            self._data = _load(self._frozen["barsPath"], info, None)
+            extras = self._frozen.get("extrasPath")
+            self._data = _load(self._frozen["barsPath"], info, None, extras_path=extras) if extras else _load(self._frozen["barsPath"], info, None)
         return self._data
 
     def __getitem__(self, name):
@@ -883,7 +1001,13 @@ class Run:
         headline = self._headline()
         if headline:
             rows.append({"name": "Headline", "code": "", "text": headline})
-        bundle = {"title": f"#{self.number} of {self.object}" if self.number is not None else f"of {self.object}", "meta": f"{self.kind} · {self.state}" + (f" · data to {_day_text(self.data_to)}" if self.data_to else ""),
+        meta_parts = []
+        if self.kind and not str(self.object).strip().lower().endswith(" " + str(self.kind).strip().lower()):
+            meta_parts.append(self.kind)
+        meta_parts.append(self.state)
+        if self.data_to:
+            meta_parts.append(f"data to {_day_text(self.data_to)}")
+        bundle = {"title": f"#{self.number} of {self.object}" if self.number is not None else f"of {self.object}", "meta": " · ".join(meta_parts),
                   "rows": rows, **({"failure": self.failure if isinstance(self.failure, str) else str(self.failure)} if self.failure else {})}
         return {"application/vnd.talyx.runsummary+json": bundle, "text/plain": repr(self)}
 
@@ -1343,6 +1467,100 @@ class _StepOrders:
         return self._native.bracket(instrument_id, order_side, quantity, *args, **kwargs)
 
 
+def _step_size(instrument):
+    increment = getattr(instrument, "size_increment", None)
+    if increment is None:
+        return 0.0
+    return float(increment.as_double() if hasattr(increment, "as_double") else increment)
+
+
+def _submit_trade(strategy, instrument_id, change, tags, *, reduce_only=False):
+    from decimal import Decimal
+
+    from nautilus_trader.model import OrderSide
+    instrument = strategy.cache.instrument(instrument_id)
+    scale = strategy._scale_of(instrument) if hasattr(strategy, "_scale_of") else Decimal(1)
+    step = _step_size(instrument)
+    if (_run_settings.get("exchange") or {}).get("positionMode") != "hedge":
+        quantity = _order_quantity(instrument, change, strategy.position_size(instrument_id), share_scale=scale)
+        if quantity is None:
+            return []
+        order = strategy.order_factory.market(instrument_id, OrderSide.BUY if change > 0 else OrderSide.SELL, quantity, reduce_only=reduce_only, tags=tags)
+        strategy.submit_order(order)
+        return [order]
+    positions = [(position, float(str(position.signed_qty))) for position in strategy.cache.positions_open(instrument_id=instrument_id)]
+    target = sum(size for _, size in positions) + change
+    orders = []
+
+    def send(size, position=None, reduce=False):
+        quantity = _order_quantity(instrument, size, float(str(position.signed_qty)) if reduce and position is not None else 0.0, share_scale=scale)
+        if quantity is None:
+            return 0.0
+        order = strategy.order_factory.market(instrument_id, OrderSide.BUY if size > 0 else OrderSide.SELL, quantity, reduce_only=reduce, tags=tags)
+        strategy.submit_order(order, **({"position_id": position.id} if position is not None else {}))
+        orders.append(order)
+        qty_value = quantity.as_double() if hasattr(quantity, "as_double") else float(quantity)
+        return qty_value * (1 if size > 0 else -1)
+
+    kept = []
+    for position, size in positions:
+        if abs(target) < step or (size > 0) != (target > 0):
+            send(-size, position, reduce=True)
+        else:
+            kept.append([position, size])
+    rest = target - sum(size for _, size in kept)
+    for item in kept:
+        if abs(rest) < step or (rest > 0) == (target > 0):
+            break
+        part = -min(abs(item[1]), abs(rest)) if item[1] > 0 else min(abs(item[1]), abs(rest))
+        rest -= send(part, item[0], reduce=True)
+    if abs(rest) >= step and abs(target) >= step and not reduce_only:
+        send(rest, kept[0][0] if kept else None)
+    return orders
+
+
+def _rebalance_to(strategy, weights, *, tag="rebalance"):
+    if hasattr(strategy, "warming_up") and strategy.warming_up():
+        return []
+    equity = strategy.equity()
+    if _strategy is not None:
+        _rebalances.append({"t": _now_ms(), "targets": {str(key): float(weight) for key, weight in weights.items()}})
+    reducing, increasing = [], []
+    for key, weight in weights.items():
+        instrument_id = next((item for item in strategy.instrument_ids if str(item) == str(key)), None)
+        if instrument_id is None:
+            raise ValueError(f"{key} is not one of this strategy's instruments.")
+        close = strategy.last_close(instrument_id)
+        if close is None or close <= 0:
+            continue
+        held = strategy.position_size(instrument_id)
+        change = float(weight) * equity / close - held
+        instrument = strategy.cache.instrument(instrument_id)
+        step = _step_size(instrument)
+        if step > 0 and abs(change) < step:
+            continue
+        if held != 0 and (change > 0) != (held > 0):
+            if abs(change) - abs(held) >= step and abs(change) > abs(held):
+                # Flipping side: close existing exposure in the reducing stage, open the opposite side in the increasing stage.
+                reducing.append((instrument_id, -held, True))
+                increasing.append((instrument_id, change + held, False))
+            else:
+                reducing.append((instrument_id, change, True))
+        else:
+            increasing.append((instrument_id, change, False))
+    orders = []
+    tags = ["entry:" + str(tag)]
+    trade_fn = strategy._trade if hasattr(strategy, "_trade") else lambda iid, chg, tgs, *, reduce_only=False: _submit_trade(strategy, iid, chg, tgs, reduce_only=reduce_only)
+    if reducing and increasing and hasattr(strategy, "_stage_rebalance"):
+        for instrument_id, change, reduce_only in reducing:
+            orders.extend(trade_fn(instrument_id, change, tags, reduce_only=reduce_only))
+        strategy._stage_rebalance(increasing, tags, strategy.clock.timestamp_ns())
+        return orders
+    for instrument_id, change, reduce_only in (*reducing, *increasing):
+        orders.extend(trade_fn(instrument_id, change, tags, reduce_only=reduce_only))
+    return orders
+
+
 def __getattr__(name):
     if name != "Strategy":
         raise AttributeError(name)
@@ -1359,6 +1577,10 @@ def __getattr__(name):
             self.failure = None
             self._universe_key = None
             self._universe_ids = ()
+            self._staged_rebalance = None
+            self._rebalance_inflight = set()
+            self._rebalance_flushing = False
+            self._deferred_events = []
             self._liquidation_orders = {}  # instrument id -> the liquidation stop this strategy keeps there
             self._recent_bars = {}  # instrument id -> the last two bars seen: [(ts_event, high, low)]
             self._stops_checked = set()  # positions whose opening bar was checked against their stop
@@ -1505,9 +1727,10 @@ def __getattr__(name):
 
         def __init_subclass__(cls, **kwargs):
             """After the author's `on_bar` and `on_order_filled`, the liquidation stop is brought in line with the position and the balance, and a
-            name an order found halted is closed at its next price when the run says so."""
+            name an order found halted is closed at its next price when the run says so. During a staged D+1 rebalance continuation, `on_bar` and
+            `on_data` for that bar are deferred until the D+1 increasing legs have settled."""
             super().__init_subclass__(**kwargs)
-            for name in ("on_bar", "on_order_filled"):
+            for name in ("on_bar", "on_data", "on_order_filled"):
                 original = cls.__dict__.get(name)
                 if original is None:
                     continue
@@ -1515,14 +1738,17 @@ def __getattr__(name):
                 def make(original, name=name):
                     @functools.wraps(original)
                     def wrapped(self, *args, **kw):
+                        if name in ("on_bar", "on_data") and self._defer_rebalance_event(name, args, kw):
+                            return None
                         if name == "on_order_filled":
                             self._filled()
                         result = original(self, *args, **kw)
                         if name == "on_bar" and args:
                             self._stop_in_entry_bar(args[0])
-                        self._sync_liquidation()
-                        self._close_delisted()
-                        self._close_halted()
+                        if name in ("on_bar", "on_order_filled"):
+                            self._sync_liquidation()
+                            self._close_delisted()
+                            self._close_halted()
                         return result
                     return wrapped
                 setattr(cls, name, make(original))
@@ -1531,9 +1757,17 @@ def __getattr__(name):
             self._filled()
             self._sync_liquidation()
 
+        def on_data(self, data):
+            if self._defer_rebalance_event("on_data", (data,), {}):
+                return
+
         def on_bar(self, bar):
-            """A strategy without its own `on_bar` (one that trades on library values) still has the run's upkeep after each bar: a name
-            whose prices stopped is sold at its last close, and a halted name is closed at its next price when the run says so."""
+            """A strategy without its own `on_bar` (one that trades on library values) still has the run's upkeep after each bar: entry-bar
+            stops, liquidation checks, delisted closes and halted closes."""
+            if self._defer_rebalance_event("on_bar", (bar,), {}):
+                return
+            self._stop_in_entry_bar(bar)
+            self._sync_liquidation()
             self._close_delisted()
             self._close_halted()
 
@@ -1731,6 +1965,17 @@ def __getattr__(name):
                     continue
                 if mine and str(mine[0].order_type).rsplit(".", 1)[-1] == "MARKET":
                     continue
+                closing_inflight = any(
+                    getattr(o, "is_reduce_only", False)
+                    and str(o.order_type).rsplit(".", 1)[-1] == "MARKET"
+                    and "exit:liquidation" not in [str(tag) for tag in o.tags or []]
+                    for o in (self.cache.orders_inflight(instrument_id=instrument_id, strategy_id=self.strategy_id)
+                              + self.cache.orders_open(instrument_id=instrument_id, strategy_id=self.strategy_id))
+                )
+                if closing_inflight:
+                    for order in mine:
+                        self.cancel_order(order.client_order_id)
+                    continue
                 price = self.liquidation_price(instrument_id) if exchange.get("positionMode") != "hedge" else None
                 if price is None:
                     for order in mine:
@@ -1783,73 +2028,108 @@ def __getattr__(name):
             orders = self._trade(instrument_id, change, ["entry:" + str(reason)])
             return orders[-1] if orders else None
 
-        def _trade(self, instrument_id, change, tags):
+        def _scale_of(self, instrument):
+            from decimal import Decimal
+            if self._price_steps is not None:
+                return self._price_steps.share_scale(instrument, self.clock.timestamp_ns())
+            return Decimal(1)
+
+        def _trade(self, instrument_id, change, tags, *, reduce_only=False):
             """Market orders that change what is held of one instrument by `change` (base units). One order in One-way mode. In Hedge mode an order
             without a position opens a new one beside the old, so a position on the side away from the target is closed, and the rest is taken
             from, or added to, the positions on the target's side: the gross held is never more than the target asks."""
-            from nautilus_trader.model import OrderSide
-            instrument = self.cache.instrument(instrument_id)
-            step = float(instrument.size_increment) / 2
-            if (_run_settings.get("exchange") or {}).get("positionMode") != "hedge":
-                quantity = _order_quantity(instrument, change, self.position_size(instrument_id))
-                if quantity is None:
-                    return []
-                order = self.order_factory.market(instrument_id, OrderSide.BUY if change > 0 else OrderSide.SELL, quantity, tags=tags)
-                self.submit_order(order)
-                return [order]
-            positions = [(position, float(str(position.signed_qty))) for position in self.cache.positions_open(instrument_id=instrument_id)]
-            target = sum(size for _, size in positions) + change
-            orders = []
+            return _submit_trade(self, instrument_id, change, tags, reduce_only=reduce_only)
 
-            def send(size, position=None, reduce=False):
-                quantity = _order_quantity(instrument, size, float(str(position.signed_qty)) if reduce and position is not None else 0.0)
-                if quantity is None:
-                    return 0.0
-                order = self.order_factory.market(instrument_id, OrderSide.BUY if size > 0 else OrderSide.SELL, quantity, reduce_only=reduce, tags=tags)
-                self.submit_order(order, **({"position_id": position.id} if position is not None else {}))
-                orders.append(order)
-                return quantity.as_double() * (1 if size > 0 else -1)
+        def _stage_rebalance(self, increasing, tags, submitted_at):
+            """Stage increasing rebalance legs until D+1 bars run TradingConditions::observe and reducing sells credit cash/margin."""
+            self._staged_rebalance = {
+                "increasing": list(increasing),
+                "tags": list(tags),
+                "submitted_at": int(submitted_at),
+                "bar_ts": None,
+            }
 
-            kept = []
-            for position, size in positions:
-                if abs(target) < step or (size > 0) != (target > 0):
-                    send(-size, position, reduce=True)  # the side away from the target: closed
-                else:
-                    kept.append([position, size])
-            rest = target - sum(size for _, size in kept)
-            for item in kept:  # the target's side holds more than asked: take it off these positions
-                if abs(rest) < step or (rest > 0) == (target > 0):
-                    break
-                part = -min(abs(item[1]), abs(rest)) if item[1] > 0 else min(abs(item[1]), abs(rest))
-                rest -= send(part, item[0], reduce=True)
-            if abs(rest) >= step and abs(target) >= step:
-                send(rest, kept[0][0] if kept else None)  # added to the position on the target's side, or a new one
-            return orders
+        def _defer_rebalance_event(self, kind, args, kw):
+            staged = self._staged_rebalance
+            if staged is None and not self._rebalance_flushing:
+                return False
+            now = self.clock.timestamp_ns()
+            if staged is not None and now <= staged["submitted_at"]:
+                return False
+            self._deferred_events.append((kind, args, kw))
+            if staged is not None and staged["bar_ts"] is None:
+                staged["bar_ts"] = now
+                self._schedule_rebalance_timers(now)
+            return True
 
-        def rebalance_to(self, weights, *, tag="rebalance"):
-            """Trade to target weights of the account's equity, `{instrument id: weight}` (negative is short; instruments left out are not touched).
-            Sells go first, then buys; a name with no price now (halted) is refused by the venue and stays as it is. Returns the orders."""
-            if self.warming_up():
-                return []
-            equity = self.equity()
-            _rebalances.append({"t": _now_ms(), "targets": {str(key): float(weight) for key, weight in weights.items()}})
-            plan = []
-            for key, weight in weights.items():
-                instrument_id = next((item for item in self.instrument_ids if str(item) == str(key)), None)
-                if instrument_id is None:
-                    raise ValueError(f"{key} is not one of this strategy's instruments.")
+        def _schedule_rebalance_timers(self, now):
+            timers = self.clock.timer_names()
+            open_name = f"talyx-rebalance-open-{now}"
+            if open_name not in timers:
+                self.clock.set_time_alert_ns(open_name, now, callback=self._flush_staged_increasing, allow_past=True)
+            settle_name = f"talyx-rebalance-settle-{now + 1}"
+            if settle_name not in timers:
+                self.clock.set_time_alert_ns(settle_name, now + 1, callback=lambda _event: None, allow_past=False)
+            resume_name = f"talyx-rebalance-resume-{now + 2}"
+            if resume_name not in timers:
+                self.clock.set_time_alert_ns(resume_name, now + 2, callback=self._resume_deferred_events, allow_past=False)
+
+        def _flush_staged_increasing(self, _event=None):
+            staged = self._staged_rebalance
+            if staged is None:
+                return
+            self._staged_rebalance = None
+            self._rebalance_flushing = True
+            origin_ns = staged["submitted_at"]
+            bar_ts = staged["bar_ts"] if staged["bar_ts"] is not None else self.clock.timestamp_ns()
+            by_venue = {}
+            for idx, (instrument_id, change, _reduce_only) in enumerate(staged["increasing"]):
+                if change <= 0:
+                    continue
+                instrument = self.cache.instrument(instrument_id)
+                account = self.cache.account_for_venue(instrument.id.venue)
+                if not str(account.account_type).endswith("CASH"):
+                    continue
                 close = self.last_close(instrument_id)
                 if close is None or close <= 0:
                     continue
-                change = float(weight) * equity / close - self.position_size(instrument_id)
-                instrument = self.cache.instrument(instrument_id)
-                if abs(change) < float(instrument.size_increment) / 2:
-                    continue  # less than one step of size: nothing to trade
-                plan.append((instrument_id, change))
-            orders = []
-            for instrument_id, change in sorted(plan, key=lambda item: item[1] > 0):
-                orders.extend(self._trade(instrument_id, change, ["entry:" + str(tag)]))
-            return orders
+                currency = getattr(instrument, "settlement_currency", None) or instrument.quote_currency
+                by_venue.setdefault((instrument.id.venue, currency), []).append((idx, instrument, close, change))
+            scales = {}
+            for (venue, currency), items in by_venue.items():
+                account = self.cache.account_for_venue(venue)
+                free = float(account.balance_free(currency).as_double())
+                fee_pct = (_run_settings.get("costs") or {}).get("feePct")
+                comm_bps = (_run_settings.get("costs") or {}).get("commissionBps")
+                fee_rate = float(fee_pct) / 100.0 if fee_pct is not None else (float(comm_bps) / 1e4 if comm_bps is not None else 0.001)
+                needed = sum(change * close * (1.0 + max(fee_rate, 0.001) + 0.002) for _, _, close, change in items)
+                if needed > free and free > 0:
+                    ratio = free / needed
+                    for idx, *_ in items:
+                        scales[idx] = ratio
+            for idx, (instrument_id, change, _reduce_only) in enumerate(staged["increasing"]):
+                adjusted = change * scales.get(idx, 1.0)
+                for order in self._trade(instrument_id, adjusted, staged["tags"], reduce_only=False):
+                    cid = str(order.client_order_id)
+                    _rebalance_continuations[cid] = (origin_ns, bar_ts)
+                    _rebalance_origins[cid] = origin_ns
+                    self._rebalance_inflight.add(cid)
+
+        def _resume_deferred_events(self, _event=None):
+            self._rebalance_flushing = False
+            for cid in self._rebalance_inflight:
+                _rebalance_continuations.pop(cid, None)
+            self._rebalance_inflight.clear()
+            events = list(self._deferred_events)
+            self._deferred_events.clear()
+            for kind, args, kw in events:
+                getattr(self, kind)(*args, **kw)
+
+        def rebalance_to(self, weights, *, tag="rebalance"):
+            """Trade to target weights of the account's equity, `{instrument id: weight}` (negative is short; instruments left out are not touched).
+            Position-reducing orders (long sells and short covers) are submitted before position-increasing orders so freed cash and margin are
+            available on the same next bar regardless of symbol order. Returns the orders."""
+            return _rebalance_to(self, weights, tag=tag)
 
         def universe(self, at=None):
             """Members with prices at this UTC millisecond; explicit symbol lists retain every symbol."""

@@ -88,10 +88,9 @@ class OkxFiles:
                 return History(bars.empty(), missing=True)
             times = np.asarray([int(line[2]) * MS for line in rows], dtype=np.int64)
             rates = np.asarray([float(line[1]) for line in rows], dtype=np.float64)
-            intervals = np.diff(times, prepend=times[:1] - 8 * 3600 * NS) / (3600 * NS) if len(times) else times
-            columns = bars.sort_unique({"time": times, "rate": rates,
-                                        "intervalHours": np.asarray(intervals, dtype=np.float64)})
-            return History(bars.window(columns, start, end))
+            ordered = bars.sort_unique({"time": times, "rate": rates})
+            ordered["intervalHours"] = bars.funding_intervals(ordered["time"])
+            return History(bars.window(ordered, start, end))
         name = f"monthly/{local:%Y%m}/{inst}-candlesticks-{local:%Y-%m}" if unit == "month" else \
             f"daily/{local:%Y%m%d}/{inst}-candlesticks-{local:%Y-%m-%d}"
         rows = await self._file(f"{FILES}/candlesticks/{name}.zip")

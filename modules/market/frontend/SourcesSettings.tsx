@@ -3,7 +3,7 @@
 import { t } from "./i18n";
 import { useCallback, useEffect, useState } from "react";
 import { TxButton, TxDialog, TxRow, TxSettingsGroup, TxSettingsNote, TxSettingsPage, TxSwitch, TxTag, type ModuleContext } from "@talyx/sdk";
-import { errorText, listOf, marketCall, panelCall, sourceOf, testResultOf, type Source, type SourcesAnswer, type TestResult } from "./panel/data";
+import { errorText, listOf, marketCall, panelCall, sourceOf, testResultOf, type Source, type SourceTest, type SourcesAnswer, type TestResult } from "./panel/data";
 import { groupsOf, SourceFields, StatusCell } from "./panel/Sources";
 
 export function SourcesSettings({ ctx }: { ctx: ModuleContext }) {
@@ -39,8 +39,28 @@ export function SourcesSettings({ ctx }: { ctx: ModuleContext }) {
   };
   const configure = async (id: string, settings: Record<string, unknown>) => {
     setProblem(null);
-    try { await panelCall(ctx, "configure", { source: id, settings }); }
-    catch (error) { setProblem(errorText(error)); await refresh(); return; }
+    const clearing = Object.values(settings).length > 0 && Object.values(settings).every(value => value === null);
+    if (!clearing) setTesting(previous => new Set([...previous, id]));
+    let answer: { changed: boolean; test?: SourceTest };
+    try {
+      answer = (await panelCall(ctx, "configure", { source: id, settings })) as { changed: boolean; test?: SourceTest };
+    } catch (error) {
+      setTesting(previous => { const next = new Set(previous); next.delete(id); return next; });
+      setProblem(errorText(error));
+      await refresh();
+      return;
+    }
+    if (clearing) {
+      setResults(previous => { const next = { ...previous }; delete next[id]; return next; });
+      await refresh();
+      return;
+    }
+    if (answer.test) {
+      setResults(previous => ({ ...previous, [id]: testResultOf(answer.test!) }));
+      setTesting(previous => { const next = new Set(previous); next.delete(id); return next; });
+      await refresh();
+      return;
+    }
     await test([id]);
   };
 

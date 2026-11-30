@@ -19,6 +19,9 @@ from talyx_sdk.i18n import t
 PLATFORM = Path(__file__).resolve().parents[3]
 
 
+MODULE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
 def module_id(name: str) -> str:
     """A module id from its name: lowercase letters, digits and underscores, starting with a letter."""
     value = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
@@ -28,18 +31,30 @@ def module_id(name: str) -> str:
     return value
 
 
+def _safe_py_doc(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"""', '\\"\\"\\"').replace("\r", " ").replace("\n", " ")
+
+
+def _safe_js_comment(text: str) -> str:
+    return re.sub(r"[\r\n\u2028\u2029]+", " ", text)
+
+
 def files(identifier: str, name: str) -> dict[str, str]:
     manifest = {"manifestVersion": 5, "id": identifier, "name": name, "version": "0.1.0",
                 "description": f"{name}, written in Developer.",
                 "entries": {"backend": "backend.entry", "frontend": "frontend/module.js"},
                 "panels": {"main": {"title": name, "icon": "module", "launcher": True,
                                     "description": f"{name}'s panel."}}}
-    backend = f'''"""{name}: what the module offers. Its contract (public/contract.json) and clients are generated from this
+    py_doc = _safe_py_doc(name)
+    js_comment = _safe_js_comment(name)
+    id_json = json.dumps(identifier)
+    greet_action = json.dumps(f"{identifier}.greet")
+    backend = f'''"""{py_doc}: what the module offers. Its contract (public/contract.json) and clients are generated from this
 file each time the module is reloaded in Developer."""
 from talyx_sdk.declare import Model, Module
 from talyx_sdk.process import Call
 
-module = Module("{identifier}")
+module = Module({id_json})
 
 
 class GreetInput(Model):
@@ -56,7 +71,7 @@ async def greet(input: GreetInput, call: Call) -> Greeting:
     """Greet someone by name. Example: {{"name": "Ada"}}."""
     return Greeting(message=f"Hello, {{input.name}}!")
 '''
-    frontend = f'''// {name}'s panel. Plain JavaScript: TALYX loads this file as it is (React and @talyx/sdk come from the window).
+    frontend = f'''// {js_comment}'s panel. Plain JavaScript: TALYX loads this file as it is (React and @talyx/sdk come from the window).
 import React, {{ useState }} from "react";
 import {{ createRoot }} from "react-dom/client";
 import {{ TxButton, TxInput, TxRoot }} from "@talyx/sdk";
@@ -69,8 +84,11 @@ function Greeting({{ ctx }}) {{
   const [problem, setProblem] = useState("");
   const greet = async () => {{
     setProblem("");
-    try {{ setMessage((await ctx.actions.call("{identifier}.greet", {{ name }})).message); }}
-    catch (error) {{ setProblem(error.message); }}
+    try {{ setMessage((await ctx.actions.call({greet_action}, {{ name }})).message); }}
+    catch (error) {{
+      const reason = error?.details?.reason;
+      setProblem(reason ? `${{error.message}}: ${{reason}}` : error.message);
+    }}
   }};
   return h("section", {{ style: {{ padding: 16, display: "grid", gap: 8, maxWidth: 360 }} }},
     h(TxInput, {{ "aria-label": "Name", value: name, onChange: event => setName(event.target.value) }}),
@@ -108,21 +126,28 @@ After saving changes, click Reload. Read the TALYX SDK references in Developer's
 async def generate_contract(directory: Path) -> None:
     """Write the module's contract and clients from its declarations (what reloading it does too)."""
     done = await asyncio.create_subprocess_exec(
-        sys.executable, "-B", str(PLATFORM / "scripts" / "contracts" / "generate.py"), "--module-dir", str(directory),
+        sys.executable, "-B", "-X", "utf8", str(PLATFORM / "scripts" / "contracts" / "generate.py"), "--module-dir", str(directory),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, cwd=str(PLATFORM))
     output, _ = await done.communicate()
     if done.returncode != 0:
-        raise ContractError("invalid_module", "Its contract could not be generated:\n" + output.decode(errors="replace")[-3000:])
+        raise ContractError("invalid_module", "Its contract could not be generated:\n" + output.decode("utf-8", errors="replace")[-3000:])
 
 
 async def create_module(modules_dir: Path, name: str, identifier: str | None) -> tuple[str, Path]:
     """Write a new module into ``modules_dir/<id>``, contract included; only into a folder that does not exist."""
     name = name.strip()
+    if not name:
+        raise ContractError("invalid_input", t("Name the module with at least one letter, or give its id."))
     identifier = identifier or module_id(name)
-    directory = Path(modules_dir) / identifier
+    if not MODULE_ID_RE.fullmatch(identifier):
+        raise ContractError("invalid_input", t("Use lowercase letters, numbers and underscores; start with a letter."))
+    root = Path(modules_dir).resolve()
+    directory = (root / identifier).resolve()
+    if directory.parent != root:
+        raise ContractError("invalid_input", t("Use lowercase letters, numbers and underscores; start with a letter."))
     if directory.exists():
         raise ContractError("conflict", t("{directory} already exists. Choose another name or id.", directory=directory))
-    staging = Path(modules_dir) / f".new-{uuid4().hex}"
+    staging = root / f".new-{uuid4().hex}"
     try:
         for relative, content in files(identifier, name).items():
             target = staging / relative

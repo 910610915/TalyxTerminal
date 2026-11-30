@@ -224,24 +224,22 @@ async def test_requests_of_a_window_are_numbered_apart_and_a_cancel_reaches_the_
 
 
 @pytest.mark.anyio
-async def test_a_window_taking_over_closes_the_documents_of_the_one_it_replaces(tmp_path, fake):
+async def test_multiple_windows_share_the_same_language_server_without_kicking_each_other(tmp_path, fake):
     server = make_server(tmp_path, fake)
     await server.set_root(ROOT_A, SETTINGS)
     await server.start()
-    old, new = Connection(Socket()), Connection(Socket())
-    await server.attach(old)
+    first, second = Connection(Socket()), Connection(Socket())
+    await server.attach(first)
     uri = ROOT_A + "/factor.py"
-    await server.from_client(old, {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": "x"}}})
-    await server.attach(new)
-    await until(lambda: any(item.get("method") == "textDocument/didClose" for item in logged(fake[1])))
-    assert old.socket.closed and old.socket.closed[0] == 4001 and new.socket.closed is None
-    await server.detach(old)  # the replaced window's handler ends: it does not release the new window
-    assert server.connection is new and server.state == "ready"
-    # The new window opens the same file: one open document on the server.
-    await server.from_client(new, {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": "x"}}})
-    documents = lambda: [item["method"] for item in logged(fake[1]) if item.get("method", "").startswith("textDocument/did")]
-    await until(lambda: len(documents()) == 3)
-    assert documents() == ["textDocument/didOpen", "textDocument/didClose", "textDocument/didOpen"]
+    await server.from_client(first, {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": "x"}}})
+    await server.attach(second)
+    assert first.socket.closed is None and second.socket.closed is None
+    await server.from_client(second, {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": "x"}}})
+    await server.detach(first)
+    assert server.state == "ready" and second in server.connections
+    # Second window still holds the file open, so detaching the first does not close it on the server.
+    await server.detach(second)
+    await until(lambda: [item["method"] for item in logged(fake[1]) if item.get("method", "").startswith("textDocument/did")] == ["textDocument/didOpen", "textDocument/didClose", "textDocument/didOpen", "textDocument/didClose"])
     await server.stop()
 
 

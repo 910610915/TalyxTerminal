@@ -201,10 +201,40 @@ class Registry:
     def set_settings(self, source_id: str, values: dict, call=None) -> None:
         self.preferences.write(source_id, "settings", values.keys(), values, call)
 
+    def set_rejected(self, source_id: str, reason: str | None, problem: dict | None = None) -> None:
+        """Set or clear a source's auth/plan rejection and persist it keyed by the current secret digest."""
+        entry = self.entry(source_id)
+        entry.rejected = reason
+        if reason is not None and problem is not None:
+            entry.problem = problem
+        elif reason is None and entry.problem and entry.problem.get("code") in ("unauthorized", "forbidden"):
+            entry.problem = None
+        digest = getattr(entry.source, "secret_digest", None)
+        if reason is not None and digest:
+            record = {"reason": reason, "digest": digest, "problem": problem}
+            self.preferences.write(source_id, "rejected", {"rejected"}, {"rejected": record})
+        elif self.saved.get(source_id, {}).get("rejected") is not None:
+            self.preferences.write(source_id, "rejected", {"rejected"}, {})
+
+    def restore_rejected(self, source_id: str) -> None:
+        """Restore a persisted rejection if the same secret digest is still configured; otherwise clear it."""
+        entry = self.entry(source_id)
+        stored = self.saved.get(source_id, {}).get("rejected")
+        if not isinstance(stored, dict):
+            return
+        digest = getattr(entry.source, "secret_digest", None)
+        if entry.source.key_configured and digest and stored.get("digest") == digest and stored.get("reason"):
+            entry.rejected = stored["reason"]
+            entry.problem = stored.get("problem")
+        else:
+            self.set_rejected(source_id, None)
+
     def reached(self, source_id: str) -> None:
         """The source answered a real request or a live subscription: it is known to be reachable."""
         entry = self.entry(source_id)
         entry.reached, entry.failed = now_ns(), None
+        if entry.rejected is not None or self.saved.get(source_id, {}).get("rejected") is not None:
+            self.set_rejected(source_id, None)
 
     def unreached(self, source_id: str, error: MarketError, retry_at: int | None = None) -> None:
         """A real request or live stream did not get through: the source is failing for this reason (and is tried again at
@@ -214,12 +244,26 @@ class Registry:
             problem = error.problem()
             entry.failed = {**problem, "sourceId": source_id, "retryAt": str(retry_at) if retry_at is not None else problem["retryAt"]}
 
+    def configured(self, entry: SourceEntry) -> bool:
+        """Whether all required credentials and required non-secret settings without defaults are present."""
+        if entry.descriptor["credentials"] == "required" and not entry.source.key_configured:
+            return False
+        if entry.descriptor.get("localGateway"):
+            return True
+        values = getattr(entry.source, "settings", {})
+        for spec in entry.descriptor.get("settings") or ():
+            if spec.get("required") and not spec.get("secret"):
+                if spec.get("type") == "choice" and spec.get("choices"):
+                    continue
+                value = values.get(spec["name"])
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    return False
+        return True
+
     def usable(self, entry: SourceEntry) -> bool:
         if not self.enabled(entry.source_id) or entry.rejected or entry.coverage is None:
             return False
-        if entry.descriptor["credentials"] == "required" and not entry.source.key_configured:
-            return False
-        return True
+        return self.configured(entry)
 
     async def refresh(self, source_id: str) -> None:
         entry = self.entry(source_id)
@@ -229,7 +273,7 @@ class Registry:
         except MarketError as exc:
             entry.coverage, entry.problem = None, exc.problem()
             if exc.code == "unauthorized":
-                entry.rejected = "unauthorized"
+                self.set_rejected(source_id, "unauthorized", exc.problem())
             return
         entry.gate.configure(entry.coverage["concurrency"], entry.coverage["requestsPerMinute"])
 
@@ -310,13 +354,13 @@ class Registry:
             if exc.code == "rate_limited":
                 entry.gate.cool(exc.retry_at or now_ns() + 60 * 10**9, exc.message)
             if exc.code == "unauthorized":
-                entry.rejected = "unauthorized"
-            if exc.code == "forbidden" and exc.status not in (403, 451) and entry.descriptor["credentials"] == "required":
+                self.set_rejected(source_id, "unauthorized", exc.problem())
+            if exc.code == "forbidden" and exc.status != 451 and entry.descriptor["credentials"] == "required":
                 denied = (exc.details or {}).get("dataKind")
                 if denied:
                     entry.denied_kinds.add(denied)
                 else:
-                    entry.rejected = "unsubscribed"
+                    self.set_rejected(source_id, "unsubscribed", exc.problem())
             self.unreached(source_id, exc)
             raise
         finally:

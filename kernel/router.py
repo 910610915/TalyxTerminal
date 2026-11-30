@@ -113,6 +113,16 @@ class Router:
             else:
                 self.waiting.append(item)
 
+    def provider_failed(self, module: str, error: ContractError) -> None:
+        """Fail callers waiting for a module that gave up starting instead of stalling until QUEUE_SECONDS."""
+        keep = []
+        for item in self.waiting:
+            if item.module == module:
+                item.fail(error)
+            else:
+                keep.append(item)
+        self.waiting = keep
+
     def provider_gone(self, module: str, endpoint: Endpoint, *, stopped: bool = False) -> None:
         """A module's process ended: its callers get ``provider_restarted`` (or ``unavailable`` when stopped on
         purpose), its streams end so subscribers' SDKs open them again, and its own calls and streams go away."""
@@ -173,7 +183,8 @@ class Router:
         elif kind == "end":
             self.end(endpoint, envelope)
         elif kind == "unsub":
-            self._unwait(endpoint, envelope["sub"], "sub")
+            for item in self._unwait(endpoint, envelope["sub"], "sub"):
+                item.fail(ContractError("cancelled", t("Cancelled before it was sent"), execution="not_started"))
             for host_id, subscription in list(self.subscriptions.items()):
                 if subscription.origin is endpoint and subscription.origin_id == envelope["sub"]:
                     self._drop_subscription(host_id)

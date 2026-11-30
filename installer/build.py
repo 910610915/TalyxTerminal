@@ -41,15 +41,14 @@ FULL = "TALYX-Setup-x64.exe"
 UPDATE = "TALYX-Update-x64-{}.exe"   # the first 16 digits of the dependencies' fingerprint (host/updates.py)
 # The installed folders the update package leaves as they are. The project itself is installed into the environment
 # too (the talyx wheel, for its entry points): those entries are the program's (`PROJECT`).
-DEPENDENCIES = ("python", ".venv", "web/node_modules", "modules/quant/runtime/wheels", "modules/quant/runtime/upstream")
+DEPENDENCIES = ("python", ".venv", "modules/quant/runtime/wheels", "modules/quant/runtime/upstream")
 SITE = ".venv/Lib/site-packages"
 PROJECT = ("host", "talyx_sdk", "talyx-*.dist-info")
 # Written by the installers about the files, differing between two builds of the same dependencies and not read when
 # TALYX runs: each package's file list with hashes, uv's cache stamp (the wheel's time) and where a local wheel was
-# installed from (the build folder), the environment's configuration (rewritten by the installer; the runtime's version
-# is in its files), npm's copy of the lock (it names the frontend's own version).
-UNREAD = ("*.dist-info/RECORD", "*.dist-info/uv_cache.json", "*.dist-info/direct_url.json", ".venv/pyvenv.cfg",
-          "web/node_modules/.package-lock.json")
+# installed from (the build folder), and the environment's configuration (rewritten by the installer; the runtime's
+# version is in its files).
+UNREAD = ("*.dist-info/RECORD", "*.dist-info/uv_cache.json", "*.dist-info/direct_url.json", ".venv/pyvenv.cfg")
 
 
 def run(*args, **kwargs):
@@ -145,7 +144,9 @@ def stage(work: Path) -> Path:
     shutil.copy2(ROOT / "installer/frontend.mjs", web)
     run(node, "--max-old-space-size=4096", "frontend.mjs", cwd=web)
     (web / "frontend.mjs").unlink()
-    shutil.copy2(ROOT / "installer/preview.mjs", web)
+    # Installed builds serve compiled web/dist directly from the Host; drop build-only node_modules
+    # so neither the full installer nor the compact update package ships it.
+    shutil.rmtree(web / "node_modules")
     shutil.copy2(ROOT / "installer/launch.py", app)
     return app
 

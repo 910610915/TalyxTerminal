@@ -253,7 +253,9 @@ def fit_network(algorithm, train, valid, params, *, d_feat, lookback, seed=42, r
         model.train_optimizer = type(model.train_optimizer)(model.tabnet_model.parameters(), lr=float(params.get("lr", 0.01)))
     net = network_of(holder, algorithm)
     epochs, stop = int(params.get("epochs", 100)), int(params.get("stop", 20))
-    state = {"epoch": 0, "best_score": -np.inf, "best_epoch": 0, "stale": 0, "best": copy.deepcopy(net.state_dict()), "train": [], "valid": []}
+    def cpu_state(module):
+        return {k: v.detach().cpu().clone() for k, v in module.state_dict().items()}
+    state = {"epoch": 0, "best_score": -np.inf, "best_epoch": 0, "stale": 0, "best": cpu_state(net), "train": [], "valid": []}
     if checkpoint is not None and os.path.isfile(checkpoint):
         saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
         if saved.get("digest") == digest:
@@ -284,12 +286,12 @@ def fit_network(algorithm, train, valid, params, *, d_feat, lookback, seed=42, r
         state["train"].append(float(train_loss))
         state["valid"].append(float(valid_loss))
         if score > state["best_score"]:
-            state.update(best_score=float(score), best_epoch=state["epoch"], stale=0, best=copy.deepcopy(net.state_dict()))
+            state.update(best_score=float(score), best_epoch=state["epoch"], stale=0, best=cpu_state(net))
         else:
             state["stale"] += 1
         if checkpoint is not None:
             tmp = f"{checkpoint}.tmp"
-            torch.save({"digest": digest, "net": net.state_dict(), "opt": holder.train_optimizer.state_dict(), **_states(),
+            torch.save({"digest": digest, "net": cpu_state(net), "opt": holder.train_optimizer.state_dict(), **_states(),
                         **{key: state[key] for key in ("epoch", "best_score", "best_epoch", "stale", "best", "train", "valid")}}, tmp)
             os.replace(tmp, checkpoint)
         if on_epoch is not None:
@@ -300,6 +302,37 @@ def fit_network(algorithm, train, valid, params, *, d_feat, lookback, seed=42, r
     if checkpoint is not None and os.path.isfile(checkpoint) and (state["epoch"] >= epochs or (stop > 0 and state["stale"] >= stop)):
         os.remove(checkpoint)
     return holder if not isinstance(model, _MLP) else model, {"train": state["train"], "valid": state["valid"], "unit": "epoch"}, state["best_epoch"]
+
+
+def release_device(fitted):
+    """Move a recorded window's neural network off GPU and release cached CUDA blocks before the next window trains."""
+    if not torch.cuda.is_available():
+        return
+    try:
+        model = getattr(fitted, "model", None)
+        if model is None:
+            return
+        if getattr(fitted, "qlib_fit", False):
+            for value in vars(model).values():
+                if isinstance(value, torch.nn.Module):
+                    value.to("cpu")
+            opt = getattr(model, "train_optimizer", None)
+            if opt is not None:
+                opt.state.clear()
+        else:
+            holder = model.model if isinstance(model, _MLP) else model
+            net = network_of(holder, fitted.algorithm)
+            net.to("cpu")
+            holder.device = torch.device("cpu")
+            if isinstance(model, _MLP):
+                model.device = torch.device("cpu")
+            opt = getattr(holder, "train_optimizer", None)
+            if opt is not None:
+                opt.state.clear()
+    except Exception:
+        pass
+    with contextlib.suppress(Exception):
+        torch.cuda.empty_cache()
 
 
 # ---------------------------------------------------------------------------------------------------------------- predicting and keeping
@@ -319,6 +352,10 @@ def predict(model, algorithm, x, chunk=20_000, days=None):
     net = network_of(holder, "gats" if algorithm == "gats-day" else algorithm)
     net.eval()
     device = next(net.parameters()).device
+    if device.type != "cpu" and algorithm != "gats-day":
+        model_batch = int(getattr(holder, "batch_size", 0) or getattr(model, "batch", 0) or 0)
+        if model_batch > 0:
+            chunk = min(chunk, max(model_batch, 256))
     out = []
     with torch.no_grad():
         for start in range(0, len(x), chunk):
@@ -452,6 +489,22 @@ def permutation_importance(fitted, limit=40_000):
     return out
 
 
+def _gats_forward(net, x, fixed=None):
+    """Qlib's GATModel.forward with the day's cross-stock attention message held fixed so each row k depends
+    only on its own input x[k], avoiding cross-stock gradient mixing and O(N^2 * 2H) memory allocation."""
+    seq = x.reshape(len(x), net.d_feat, -1).permute(0, 2, 1)
+    hidden = net.rnn(seq)[0][:, -1, :]
+    if fixed is None:
+        tx = net.transformation(hidden)
+        h = tx.shape[1]
+        # Equivalent to cal_attention(hidden, hidden) without materializing (N, N, 2H).
+        score = (tx @ net.a[h:]) + (tx @ net.a[:h]).t()
+        att_weight = net.softmax(net.leaky_relu(score))
+        fixed = {"context": att_weight.mm(hidden).detach()}
+    combined = fixed["context"] + hidden
+    return net.fc_out(net.leaky_relu(net.fc(combined))).reshape(-1), fixed
+
+
 def integrated_gradients(fitted, x, steps=64, chunk=2000):
     """Each input's share of `f(x) - f(baseline)`: the baseline is the day's average name (each column's mean over the rows given, which are one day's),
     the midpoint rule over `steps`, `x` in blocks of `chunk` rows. A row's values add up to the prediction's gap to the baseline."""
@@ -463,19 +516,35 @@ def integrated_gradients(fitted, x, steps=64, chunk=2000):
     device = next(net.parameters()).device
     width, features = fitted.width, len(fitted.features)
     out = np.zeros((len(x), features + 1))
+    gats_fixed = None
+    if fitted.algorithm == "gats":
+        with torch.no_grad():
+            full = torch.from_numpy(x.astype(np.float32)).to(device)
+            gats_fixed = _gats_forward(net, full)[1]
     with torch.backends.cudnn.flags(enabled=False):
         for start in range(0, len(x), chunk):
             block = torch.from_numpy(x[start:start + chunk]).to(device)
             origin = torch.from_numpy(np.repeat(base, len(block), axis=0)).to(device)
             total = torch.zeros_like(block)
+            part_fixed = None if gats_fixed is None else {"context": gats_fixed["context"][start:start + len(block)]}
             for step in range(steps):
                 point = (origin + (block - origin) * ((step + 0.5) / steps)).float().requires_grad_(True)
-                result = net(point, torch.ones(len(point), point.shape[1], device=device)) if fitted.algorithm == "tabnet" else net(point)
+                if fitted.algorithm == "gats":
+                    result = _gats_forward(net, point, part_fixed)[0]
+                elif fitted.algorithm == "tabnet":
+                    result = net(point, torch.ones(len(point), point.shape[1], device=device))
+                else:
+                    result = net(point)
                 result.reshape(-1).sum().backward()
                 total += point.grad.double()
             attribution = ((block - origin) * total / steps).cpu().numpy()
             out[start:start + len(block), :features] = attribution.reshape(len(block), features, width).sum(axis=2)
-    out[:, features] = predict(fitted.model, fitted.algorithm, np.repeat(base, len(x), axis=0).astype(np.float32), days=np.zeros(len(x)))  # the rows are one day's
+    if fitted.algorithm == "gats":
+        with torch.no_grad():
+            base_tensor = torch.from_numpy(np.repeat(base, len(x), axis=0).astype(np.float32)).to(device)
+            out[:, features] = _gats_forward(net, base_tensor, gats_fixed)[0].detach().cpu().numpy()
+    else:
+        out[:, features] = predict(fitted.model, fitted.algorithm, np.repeat(base, len(x), axis=0).astype(np.float32), days=np.zeros(len(x)))  # the rows are one day's
     return out
 
 
@@ -502,16 +571,28 @@ def integrated_gradients_of(forward, x, width, features, steps=64, chunk=2000):
 def save(fitted, path):
     if getattr(fitted, "qlib_fit", False):
         return save_qlib(fitted, path)
+    params = dict(fitted.params or {})
+    extra = {}
+    if fitted.algorithm == "own":
+        import cloudpickle
+        module = fitted.model.net
+        cpu_module = copy.deepcopy(module).to("cpu")
+        params.pop("_module", None)
+        extra["ownModule"] = cloudpickle.dumps(cpu_module)
     torch.save({"algorithm": fitted.algorithm, "state": state_of(fitted.model, fitted.algorithm), "features": fitted.features, "curve": fitted.curve, "best": fitted.best,
-                "params": fitted.params, "d_feat": fitted.d_feat, "lookback": fitted.lookback, "seed": fitted.seed, "engine": fitted.engine, "objective": fitted.objective}, path)
+                "params": params, "d_feat": fitted.d_feat, "lookback": fitted.lookback, "seed": fitted.seed, "engine": fitted.engine, "objective": fitted.objective, **extra}, path)
 
 
 def load(path):
     found = torch.load(path, map_location="cpu", weights_only=False)
     if found.get("kind") == "qlib":
         return load_qlib(found)
-    model = rebuild(found["algorithm"], found["params"], found["d_feat"], found["lookback"], found["seed"], found["state"], found.get("engine"))
-    return NeuralFitted(found["algorithm"], model, found["features"], found["curve"], found["best"], params=found["params"], d_feat=found["d_feat"], lookback=found["lookback"],
+    params = dict(found.get("params") or {})
+    if found["algorithm"] == "own" and "ownModule" in found:
+        import cloudpickle
+        params["_module"] = cloudpickle.loads(found["ownModule"])
+    model = rebuild(found["algorithm"], params, found["d_feat"], found["lookback"], found["seed"], found["state"], found.get("engine"))
+    return NeuralFitted(found["algorithm"], model, found["features"], found["curve"], found["best"], params=params, d_feat=found["d_feat"], lookback=found["lookback"],
                         seed=found["seed"], engine=found.get("engine"), objective=found.get("objective", "l2"))
 
 
@@ -616,22 +697,29 @@ def _qlib_frame(parts, names, aux=None, daily=None):
     return frame.sort_index()
 
 
-def _dataset(algorithm, frame, segments, *, lookback=20, horizon=2, states=3, batch=256, d_feat=6):
+def _dataset(algorithm, frame, segments, *, lookback=20, horizon=2, states=3, batch=256, d_feat=6, device="cpu"):
     from qlib.data.dataset import DatasetH
     from qlib.data.dataset.handler import DataHandlerLP
     from qlib.data.dataset.loader import StaticDataLoader
     handler = DataHandlerLP(data_loader=StaticDataLoader(config=frame))
     if algorithm == "tra":
         from qlib.contrib.data.dataset import MTSDatasetH
-        return MTSDatasetH(handler, segments, seq_len=int(lookback), horizon=int(horizon), num_states=int(states), batch_size=int(batch), memory_mode="sample", drop_last=False)
+        return MTSDatasetH(handler, segments, seq_len=int(lookback), horizon=int(horizon), num_states=int(states), batch_size=int(batch), memory_mode="sample", drop_last=False, device=torch.device(device))
     return DatasetH(handler, segments)
 
 
+def _metric_of(algorithm, params):
+    """The validation metric tracked by Qlib's fit: 'loss' (lower is better) or 'ic'/'ric' (higher is better)."""
+    if algorithm in ("igmtf", "hist", "tra"):
+        return "ic"
+    if algorithm == "tcts":
+        return "loss"
+    return params.get("metric") or ("ic" if algorithm == "add" else "loss")
+
+
 def _score_direction(algorithm, params):
-    """Whether a higher validation score is better for what the network's Qlib fit tracks."""
-    if algorithm in ("igmtf", "hist", "tra", "add"):
-        return True
-    return params.get("metric", "ic" if algorithm == "add" else "loss") in ("ic", "ric")
+    """Whether a higher validation score is better for the normalized score TALYX records."""
+    return _metric_of(algorithm, params) in ("ic", "ric")
 
 
 def build_qlib(algorithm, params, d_feat, lookback, seed, *, workdir, device="cpu", engine=None, concepts=None, n_aux=0, folder=None):
@@ -670,17 +758,11 @@ def build_qlib(algorithm, params, d_feat, lookback, seed, *, workdir, device="cp
         kwargs = {"model_config": dict(input_size=d_feat, hidden_size=width, num_layers=layers if "layers" in params else 2, rnn_arch="LSTM", use_attn=True, dropout=dropout),
                   "tra_config": dict(num_states=states, rnn_arch="LSTM", hidden_size=max(8, width // 2), num_layers=1, dropout=dropout, tau=1.0, src_info="LR_TPE"),
                   "model_type": "RNN", "lr": lr, "n_epochs": epochs, "early_stop": stop, "logdir": os.path.join(workdir, "tra"), "seed": int(seed), "memory_mode": "sample",
-                  "eval_train": False, "eval_test": False, "pretrain": True}
+                  "eval_train": False, "eval_test": False, "pretrain": True, "GPU": gpu}
     else:
         raise ValueError(algorithm)
     kwargs.update(extra)
-    if algorithm == "adarnn" and gpu < 0:
-        os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
-    model = cls(**kwargs)
-    if algorithm == "tcts" and gpu < 0:
-        model.device = torch.device("cpu")
-        model.use_gpu = False
-    return model
+    return cls(**kwargs)
 
 
 def _market_state(model, market):
@@ -733,16 +815,23 @@ def fit_qlib(algorithm, train, valid, params, *, d_feat, lookback, seed=42, repr
     first, last = int(min(train["t"])), int(max(train["t"]))
     v_first, v_last = int(min(valid["t"])), int(max(valid["t"]))
     segments = {"train": (_stamps([first])[0], _stamps([last])[0]), "valid": (_stamps([v_first])[0], _stamps([v_last])[0]), "test": (_stamps([v_first])[0], _stamps([v_last])[0])}
-    dataset = _dataset(algorithm, frame, segments, lookback=lookback, horizon=horizon, states=params.get("states", 3), batch=params.get("batch", 800), d_feat=d_feat)
+    dataset = _dataset(algorithm, frame, segments, lookback=lookback, horizon=horizon, states=params.get("states", 3), batch=params.get("batch", 800), d_feat=d_feat, device=device)
     epochs = int(params.get("epochs", 100)) * (2 if algorithm == "tra" else 1)  # TRA pretrains for as many epochs first
+    metric = _metric_of(algorithm, params)
     higher = _score_direction(algorithm, params)
+    # Qlib's ADARNN and ADD store -MSE for loss/mse so their internal max-score early stop minimizes MSE; negate back to positive MSE.
+    negated_loss = algorithm in ("adarnn", "add") and metric in ("loss", "mse")
     seen = {"train": [], "valid": [], "best": None, "best_epoch": 0}
 
-    def heard(count, score):
+    def _normalize(score):
         if isinstance(score, dict):  # TRA reports a dict of measures; it stops on the IC
             score = score["IC"]
-        seen["valid"].append(float(score))
-        mine = float(score)
+        value = float(score)
+        return -value if negated_loss else value
+
+    def heard(count, score):
+        mine = _normalize(score)
+        seen["valid"].append(mine)
         if not math.isfinite(mine):
             raise DeepFailure({"stage": "compute", "title": i18n.t("the validation score became NaN at epoch {epoch}", epoch=count), "message": i18n.t("the validation score became NaN at epoch {epoch}; lower the learning rate", epoch=count), "epoch": count})
         if seen["best"] is None or (mine > seen["best"] if higher else mine < seen["best"]):
@@ -763,7 +852,7 @@ def fit_qlib(algorithm, train, valid, params, *, d_feat, lookback, seed=42, repr
             calls["n"] += 1
             score = value[model.metric] if isinstance(value, dict) else value
             if calls["n"] % 2 == 1:
-                seen["train"].append(float(score))
+                seen["train"].append(_normalize(score))
             else:
                 heard(calls["n"] // 2, score)
             return value
@@ -777,8 +866,8 @@ def fit_qlib(algorithm, train, valid, params, *, d_feat, lookback, seed=42, repr
     else:
         model.fit(dataset, evals_result=evals)
         trained = evals.get("train", [])
-        seen["train"] = [float(v) for v in trained]
-    curve = {"train": seen["train"], "valid": seen["valid"], "unit": "epoch"}
+        seen["train"] = [_normalize(v) for v in trained]
+    curve = {"train": seen["train"], "valid": seen["valid"], "unit": "epoch", "metric": metric, "higher": higher}
     return model, curve, int(seen["best_epoch"] or len(seen["valid"]))
 
 
@@ -827,7 +916,7 @@ class QlibFitted:
         if tail is not None:
             segments["train"] = (_stamps([int(min(tail["t"]))])[0], _stamps([int(max(tail["t"]))])[0])
             segments["valid"] = segments["train"]
-        dataset = _dataset(self.algorithm, frame, segments, lookback=self.lookback, horizon=self.horizon, states=self.params.get("states", 3), batch=self.params.get("batch", 800))
+        dataset = _dataset(self.algorithm, frame, segments, lookback=self.lookback, horizon=self.horizon, states=self.params.get("states", 3), batch=self.params.get("batch", 800), device=getattr(self.model, "device", "cpu"))
         with torch.no_grad():
             pred = self.model.predict(dataset) if self.algorithm == "tcts" else self.model.predict(dataset, "test")
         pred = pred.iloc[:, 0] if isinstance(pred, pd.DataFrame) else pred
@@ -912,10 +1001,45 @@ def _igmtf_forward(net, x, memory, fixed=None, k_day=10, n_neighbor=10):
     return net.fc_out_pred(torch.cat([mini, aggregated], dim=1)).reshape(-1), fixed
 
 
+def _qlib_submodules(algorithm, model):
+    if algorithm == "tcts":
+        return [model.fore_model]
+    if algorithm == "add":
+        return [model.ADD_model]
+    if algorithm == "adarnn":
+        return [model.model]
+    if algorithm == "tra":
+        return [model.model, model.tra]
+    if algorithm == "hist":
+        return [model.HIST_model]
+    if algorithm == "igmtf":
+        return [model.igmtf_model]
+    return []
+
+
+def _cpu_copy(algorithm, model):
+    """Return a CPU copy of a Qlib model without mutating the caller's live (potentially CUDA) instance."""
+    import io
+    on_gpu = str(getattr(model, "device", "cpu")) != "cpu" or any(
+        param.device.type != "cpu" for mod in _qlib_submodules(algorithm, model) for param in mod.parameters()
+    )
+    if not on_gpu:
+        return model
+    buf = io.BytesIO()
+    torch.save(model, buf)
+    cloned = torch.load(io.BytesIO(buf.getvalue()), map_location="cpu", weights_only=False)
+    if hasattr(cloned, "device"):
+        cloned.device = torch.device("cpu")
+    if algorithm == "tra" and not hasattr(cloned, "_writer"):
+        cloned._writer = None
+    return cloned
+
+
 def qlib_forward(fitted, x, t, i):
     """The prediction of a network Qlib's own fit trains, as a function `tensor [N, F x width] -> tensor [N]` of one day's inputs, with what the network reads
     besides them held at the day's actual values."""
-    algorithm, model = fitted.algorithm, fitted.model
+    algorithm = fitted.algorithm
+    model = _cpu_copy(algorithm, fitted.model)
     flat = lambda point: point.reshape(len(point), fitted.d_feat, -1).permute(0, 2, 1)  # noqa: E731
     if algorithm == "tcts":
         net = model.fore_model
@@ -982,16 +1106,28 @@ def qlib_forward(fitted, x, t, i):
 
 
 def save_qlib(fitted, path):
-    import pickle
+    import io
     tail = fitted._context(keep_days=120)
-    torch.save({"kind": "qlib", "algorithm": fitted.algorithm, "model": pickle.dumps(fitted.model, protocol=5), "features": fitted.features, "curve": fitted.curve,
+    buf = io.BytesIO()
+    torch.save(fitted.model, buf)
+    torch.save({"kind": "qlib", "algorithm": fitted.algorithm, "model": buf.getvalue(), "model_format": "torch", "features": fitted.features, "curve": fitted.curve,
                 "best": fitted.best, "params": fitted.params, "d_feat": fitted.d_feat, "lookback": fitted.lookback, "seed": fitted.seed, "engine": fitted.engine,
                 "objective": fitted.objective, "names": fitted.names, "horizon": fitted.horizon, "tail": tail}, path)
 
 
 def load_qlib(found):
+    import io
     import pickle
-    model = pickle.loads(found["model"])  # noqa: S301
+    raw = found["model"]
+    if found.get("model_format") == "torch":
+        model = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
+    else:
+        try:
+            model = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
+        except Exception:  # noqa: BLE001 - fall back to legacy pickle checkpoints saved before torch.save format
+            model = pickle.loads(raw)  # noqa: S301
+    if hasattr(model, "device"):
+        model.device = torch.device("cpu")
     if found["algorithm"] == "tra" and not hasattr(model, "_writer"):
         model._writer = None
     return QlibFitted(found["algorithm"], model, found["features"], found["curve"], found["best"], params=found["params"], d_feat=found["d_feat"],  # noqa: S301 - the run's own window cache

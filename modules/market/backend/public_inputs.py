@@ -237,15 +237,6 @@ class Export(Targets, Window):
     destination: m.Destination | None = None
 
 
-class Professional(Page):
-    materialId: str | None = None
-    version: str | None = None
-    kind: str | None = None
-    sourceId: str | None = None
-    symbol: Symbol | None = None
-    quoteType: str | None = None
-
-
 class ListDownloads(Page):
     op: Literal["list"]
 

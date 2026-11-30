@@ -195,6 +195,7 @@ def test_a_name_halted_past_five_bars_carries_the_move_over_the_halt_into_its_fi
     opens = p.fields["open"]
     opens[:, 3] = 10.0
     opens[1, 3], opens[2:9, 3], opens[9:, 3] = 11.0, np.nan, 12.1  # halted bars 2-8 (seven), back at 12.1 on bar 9
+    p.fields["close"][1, 3] = 11.0  # bar 1 closed at 11 before the halt
     opens[30:, 4] = np.nan  # name 4's last open is bar 29
     label = D.label_of(p, 1)  # bar t: open t+2 over open t+1
     assert label[7, 3] == pytest.approx(12.1 / 11 - 1)  # open 8 is the price held over the halt, 11; open 9 is 12.1

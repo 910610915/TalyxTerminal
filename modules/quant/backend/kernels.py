@@ -164,11 +164,9 @@ class KernelSession:
         self.ready = asyncio.Event()
         self.set_state("preparing")
         ctx = self.manager.ctx
-        # The workspace owns the reusable kernel. A cell's caller waits for the cell, not the kernel's lifetime.
-        activity = ctx.sdk.activity(self.workspace_id, t("Notebook kernel · {name}", name=self.name), call_id=None,
-                                    open_target={"module": "quant", "panelType": "workspace",
-                                                 "objectId": "object:" + self.object_id})
-        self.task = ctx.start(self.run(), activity=activity)
+        # The workspace owns the reusable kernel. Do not hold an open workspace activity while idle (otherwise the workspace tab
+        # spinner runs indefinitely); Kernels.activities() still reports active kernels for workspace teardown.
+        self.task = ctx.start(self.run())
 
     async def run(self):
         try:
@@ -682,7 +680,8 @@ class Kernels:
     def stale(self, lock_digest):
         """Kernels running an environment older than the lock new work would use: they need a restart to see the new packages."""
         return [{"objectId": item.object_id, "name": item.name, "workspaceId": item.workspace_id} for item in self.sessions.values()
-                if item.state not in {"dead", "preparing"} and item.environment is not None and item.environment["lockDigest"] != lock_digest]
+                if item.state not in {"dead", "preparing"} and getattr(item, "environment_id", "research") == "research"
+                and item.environment is not None and item.environment["lockDigest"] != lock_digest]
 
     # the workspace's close list
     def activities(self, workspace_id):

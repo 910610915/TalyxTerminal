@@ -12,7 +12,7 @@ export function reportHealth(ctx: ModuleContext): () => void {
     const down = () => ctx.status.set("indicators", { level: "error", text: t("Indicators can't run"), tooltip: [t("Restart"), pine?.reason].filter(Boolean).join("\n") });
     if (pine?.state === "restarting") {
       if (!restarting) {
-        ctx.status.set("indicators", { level: "ok", visible: false });
+        ctx.status.set("indicators", { level: "warn", text: t("Indicators restarting…"), tooltip: [t("Restart"), pine?.reason].filter(Boolean).join("\n") });
         deadline = setTimeout(down, 30_000);
       }
       restarting = true;

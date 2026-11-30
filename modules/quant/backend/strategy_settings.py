@@ -179,8 +179,10 @@ def benchmark_options(kind, names):
 
 
 def benchmark_default(kind, market):
-    """Crypto holds what it trades; stocks are measured against their market's index."""
-    return {"kind": "symbol", "symbol": MARKET_BENCHMARK[market]} if kind == "stock" else {"kind": "hold"}
+    """Crypto holds what it trades; stocks are measured against their market's index when known, else buy-and-hold."""
+    if kind == "stock" and market in MARKET_BENCHMARK:
+        return {"kind": "symbol", "symbol": MARKET_BENCHMARK[market]}
+    return {"kind": "hold"}
 
 
 def defaults(kind, account, fee=None, fee_source=None, commission=None, market=None):
@@ -188,7 +190,8 @@ def defaults(kind, account, fee=None, fee_source=None, commission=None, market=N
     commission, `market` the stock market traded (`market_of`): a stock strategy's benchmark and risk-free rate follow it."""
     base_kind = "perpetual" if kind == "mixed" else kind
     leverage = account.get("leverage", 1)
-    base = {"capital": account.get("capital", CAPITAL_BY[base_kind]), "currency": MARKET_CURRENCY[market] if base_kind == "stock" and market else CURRENCY[base_kind], "maxPosition": 1, "fill": "nextOpen",
+    stock_currency = MARKET_CURRENCY.get(market) or account.get("currency") or CURRENCY[base_kind]
+    base = {"capital": account.get("capital", CAPITAL_BY[base_kind]), "currency": stock_currency if base_kind == "stock" and market else CURRENCY[base_kind], "maxPosition": 1, "fill": "nextOpen",
             "benchmark": benchmark_default(base_kind, market), "heldOutFrom": None, "limitThroughTicks": 0}
     if base_kind == "perpetual":
         return {**base, "exchange": {"leverage": leverage, "maxLeverage": None, "marginModel": "leveraged", "liquidation": True, "maintenancePct": 0.5,
@@ -207,7 +210,7 @@ def defaults(kind, account, fee=None, fee_source=None, commission=None, market=N
                                  "stopTrigger": "last", "positionMode": "oneway"},
             "costs": {"commissionBps": rate, "feeSource": fee_source or "from Market", "halfSpreadBps": 2.0, "impact": M.IMPACT_COEFFICIENT,
                       "volumeCapPct": None, "borrowPct": M.DEFAULT_BORROW_PCT},
-            "shorting": "allowed", "halted": "keep", "riskFree": dict(MARKET_RISK_FREE[market])}
+            "shorting": "off" if market == "CN" else "allowed", "halted": "keep", "riskFree": dict(MARKET_RISK_FREE.get(market, {"basis": "zero"}))}
 
 
 def pct(fee, side):

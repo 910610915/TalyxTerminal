@@ -139,11 +139,14 @@ function when(iso: string): string {
   return date.toDateString() === now.toDateString() ? time : `${date.toLocaleDateString(intlLocale(), { month: "short", day: "numeric" })} ${time}`;
 }
 
-/** An action, in its declaration's words: the first line of its description. */
+/** An action, in its declaration's words: its first paragraph collapsed onto one line. */
 function actionTitle(action: string): string {
   const [owner, ...rest] = action.split(".");
   const description = platformRuntime().kernel.definitions.get(owner)?.contract.actions[rest.join(".")]?.description;
-  return description?.split("\n")[0].replace(/\.$/, "") || action;
+  if (!description) return action;
+  const firstParagraph = description.split(/\r?\n\s*\r?\n/, 1)[0] ?? description;
+  const normalized = firstParagraph.replace(/\s*\r?\n\s*/g, " ").trim().replace(/\.$/, "");
+  return normalized ? translator(owner)(normalized) : action;
 }
 
 /** External AI: what AI apps connected over MCP did, newest first, by app. The platform keeps a
@@ -360,6 +363,33 @@ function SettingsDialog({ open, onOpenChange, selection, onSelectionChange }: {
       <TxIconButton className="talyx-settings-close" label={t("Close settings")} icon="close" onClick={() => onOpenChange(false)} />
     </div>
   </TxDialog>;
+}
+
+/** Visible module status items declared via `platform.status_item`, rendered in the top bar. */
+export function ShellStatusStrip() {
+  const kernel = useKernelChange();
+  const items = kernel.contributions<PlatformTypes["point:status_item"]>("platform.status_item").flatMap(item => {
+    const key = `${item.moduleId}.${item.id}`;
+    const value = kernel.statusValues.get(key);
+    if (!value || value.visible === false) return [];
+    const title = translator(item.moduleId)(item.descriptor.title);
+    const label = value.text?.trim() || title;
+    const tooltip = value.tooltip ? `${title}: ${value.tooltip}` : title;
+    return [{ key, level: value.level, label, tooltip, action: item.descriptor.action }];
+  });
+  if (!items.length) return null;
+  return <div className="talyx-status-strip" role="status" aria-label={t("Module status")}>
+    {items.map(item => <TxTooltip key={item.key} label={item.tooltip}>
+      <button type="button" className="talyx-status-chip" data-level={item.level} aria-label={item.tooltip}
+        onClick={() => {
+          if (item.action) void kernel.call("platform", item.action, {}).catch(() => undefined);
+          else openPlatformSettings();
+        }}>
+        <span className="talyx-status-dot" aria-hidden="true" />
+        <span className="talyx-status-chip-text">{item.label}</span>
+      </button>
+    </TxTooltip>)}
+  </div>;
 }
 
 export function PlatformControls() {

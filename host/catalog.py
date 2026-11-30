@@ -247,6 +247,35 @@ class Catalog:
         return sorted(other.id for other in self.modules.values() if other.enabled and other.id != module_id
                       and module_id in other.requires and not other.requires[module_id].get("optional"))
 
+    def check_dependencies(self, module_id: str, requires: dict, *, require_enabled: bool = True) -> None:
+        """Verify required dependencies exist/are enabled and no dependency cycle is introduced."""
+        if require_enabled:
+            missing = [
+                name for name, spec in requires.items()
+                if not spec.get("optional") and not (name in self.modules and self.modules[name].enabled)
+            ]
+            if missing:
+                raise ContractError("unavailable", t("{module_id} requires {value}", module_id=module_id, value=", ".join(missing)))
+        # Detect any cycle reachable from module_id using the proposed requires map.
+        graph = {mid: set(item.requires) for mid, item in self.modules.items()}
+        graph[module_id] = set(requires)
+        visiting: set[str] = set()
+        visited: set[str] = set()
+
+        def dfs(node: str) -> None:
+            if node in visited:
+                return
+            visiting.add(node)
+            for dep in sorted(graph.get(node, ())):
+                if dep == node or dep in visiting:
+                    raise ContractError("conflict", t("{module_id} has a circular dependency on {dep}", module_id=module_id, dep=dep))
+                if dep in graph:
+                    dfs(dep)
+            visiting.discard(node)
+            visited.add(node)
+
+        dfs(module_id)
+
     def implementations(self, point: str) -> list[dict]:
         """``{moduleId, id, descriptor}`` of every enabled module's implementation of ``point``."""
         return [{"moduleId": item.id, "id": entry["id"], "descriptor": entry["descriptor"]}
@@ -264,6 +293,7 @@ class Catalog:
                 raise ContractError("conflict", t("{id} is already installed; uninstall it first", id=item.id))
             if item.id != source.name:
                 raise ContractError("invalid_module", t("The folder of module {id} must be named {id}", id=item.id))
+            self.check_dependencies(item.id, item.requires, require_enabled=item.enabled)
             self.register(item)
             return item
         staging = self.installed_root / f".install-{uuid4().hex}"
@@ -288,7 +318,14 @@ class Catalog:
             item = self.load(root, "installed")
             if item.id in self.modules:
                 raise ContractError("conflict", t("{id} is already installed; uninstall it first", id=item.id))
+            self.check_dependencies(item.id, item.requires, require_enabled=item.enabled)
             target = self.installed_root / item.id
+            skipped_key = f"installed:{target.name}"
+            if target.exists() and skipped_key in self.skipped:
+                remove_code(target, self.skipped[skipped_key].name)
+                self.skipped.pop(skipped_key, None)
+            elif target.exists():
+                raise ContractError("conflict", t("{id} is already installed; uninstall it first", id=item.id))
             root.rename(target)
         finally:
             shutil.rmtree(staging, ignore_errors=True)

@@ -126,10 +126,12 @@ def neighbour_ratio(axes, cases, index):
 def deflated(inputs, sharpes, tries, annualization):
     """The deflated Sharpe of a run's own per-period Sharpe, skew and kurtosis (`work.sharpeInputs`) after `tries` runs: the spread of the Sharpes the
     runs got (their annualized Sharpe over the square root of the bars a year, as a variance) sets how lucky the best of them is expected to be;
-    with fewer than two Sharpes it is 1 / observations, one estimate's own variance."""
+    with fewer than two Sharpes it is 1 / observations, one estimate's own variance. Zero-trade cells (None Sharpe) contribute 0.0 so the
+    cross-trial variance is not artificially collapsed."""
     if not inputs or inputs.get("perPeriod") is None:
         return None
-    each = [number / math.sqrt(annualization) for number in sharpes if number is not None and math.isfinite(number)]
+    root_a = math.sqrt(annualization)
+    each = [(number / root_a) if (number is not None and math.isfinite(number)) else 0.0 for number in sharpes]
     variance = float(np.var(each, ddof=1)) if len(each) >= 2 else None
     return M.deflated_sharpe(inputs["perPeriod"], inputs["observations"], inputs["skew"], inputs["kurtosis"], tries, variance)
 
@@ -172,8 +174,13 @@ class StrategyChecks:
 
         def tried(record, params, sharpe):
             data = record.get("data") or {}
-            key = json.dumps([(record.get("code") or {}).get("digest"), params, {name: data.get(name) for name in ("symbols", "index", "list", "timeframe", "since", "until")}],
-                             sort_keys=True, default=str)
+            run_cfg = record.get("runSettings") or {}
+            key = json.dumps([
+                (record.get("code") or {}).get("digest"),
+                params,
+                {name: data.get(name) for name in ("symbols", "index", "list", "timeframe", "since", "until")},
+                {name: run_cfg.get(name) for name in ("exchange", "fill", "shorting", "costs", "capital", "maxPosition")},
+            ], sort_keys=True, default=str)
             if key not in seen:
                 seen.add(key)
                 sharpes.append(sharpe)

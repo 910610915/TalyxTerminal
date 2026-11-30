@@ -37,8 +37,8 @@ function marketOf(instrument: Instrument): Market {
 /** Per kind of data and market: what Market fetches it as. A kind no picked market has is not offered. */
 const plan: Record<string, { label: string; kind: FetchKind; markets: Partial<Record<Market, string>> }> = {
   Daily: { label: t("Daily"), kind: { kind: "bars", timeframe: "1d" }, markets: { us: t("Yahoo, or a keyed source"), cn: t("Baostock, or Tushare with a token"), hk: "Yahoo", crypto: t("The exchange") } },
-  "1 hour": { label: t("1 hour"), kind: { kind: "bars", timeframe: "1h" }, markets: { us: t("Yahoo (2 years), Alpaca (from 2016)"), crypto: t("The exchange") } },
-  "1 minute": { label: t("1 minute"), kind: { kind: "bars", timeframe: "1m" }, markets: { us: t("Yahoo (30 days), Alpaca (from 2016)"), crypto: t("The exchange's archives") } },
+  "1 hour": { label: t("1 hour"), kind: { kind: "bars", timeframe: "1h" }, markets: { us: t("Yahoo (2 years), Alpaca (from 2016)"), hk: "Yahoo", crypto: t("The exchange") } },
+  "1 minute": { label: t("1 minute"), kind: { kind: "bars", timeframe: "1m" }, markets: { us: t("Yahoo (30 days), Alpaca (from 2016)"), hk: "Yahoo", crypto: t("The exchange's archives") } },
   "Corporate actions": { label: t("Corporate actions"), kind: { kind: "actions" }, markets: { us: "Yahoo", cn: "Baostock", hk: "Yahoo" } },
   Funding: { label: t("Funding"), kind: { kind: "funding_rate" }, markets: { crypto: t("The exchange") } },
   "Open interest": { label: t("Open interest"), kind: { kind: "open_interest" }, markets: { crypto: t("The exchange") } },
@@ -48,8 +48,8 @@ const plan: Record<string, { label: string; kind: FetchKind; markets: Partial<Re
  *  US intraday reaches back to 2016 with an Alpaca key; without one Yahoo gives two years of hours and 30 days of minutes. */
 const perYear = (alpaca: boolean): Record<string, Partial<Record<Market, [number, number]>>> => ({
   Daily: { us: [252, 64], cn: [242, 36], hk: [247, 26], crypto: [365, 7] },
-  "1 hour": { us: [1_638, alpaca ? 10.8 : 2], crypto: [8_760, 7] },
-  "1 minute": { us: [98_280, alpaca ? 10.8 : 30 / 365], crypto: [525_600, 7] },
+  "1 hour": { us: [1_638, alpaca ? 10.8 : 2], hk: [1_360, 60 / 365], crypto: [8_760, 7] },
+  "1 minute": { us: [98_280, alpaca ? 10.8 : 30 / 365], hk: [81_510, 7 / 365], crypto: [525_600, 7] },
   "Corporate actions": { us: [5, 64], cn: [2, 36], hk: [2, 26] },
   Funding: { crypto: [1_095, 7] },
   "Open interest": { crypto: [105_120, 7] },
@@ -127,9 +127,12 @@ export function GetDataDialog({ initial, alpaca, onClose, onGet }: { initial?: P
         {picked.length > 0 && <div className="market-get-list market-get-picked">{picked.map(item => <PickRow key={item.id} item={item}>
           <TxIconButton size="sm" icon="close" label={t("Remove {label}", { label: item.label })} onClick={() => setPicked(picked.filter(other => other !== item))} />
         </PickRow>)}</div>}
-        <div className="market-get-list market-get-offered">{offered.map(item => <TxButton key={item.id} variant="row" onClick={() => { setPicked([...picked, item]); setQuery(""); }}>
-          <PickRow item={item} />
-        </TxButton>)}</div>
+        <div className="market-get-list market-get-offered">
+          {offered.map(item => <TxButton key={item.id} variant="row" onClick={() => { setPicked([...picked, item]); setQuery(""); }}>
+            <PickRow item={item} />
+          </TxButton>)}
+          {query.trim() && found?.query === query.trim() && offered.length === 0 && <div className="tx-muted market-get-empty">{t("No matches")}</div>}
+        </div>
       </div>
       <div className="market-get-col">
         <TxField label={t("Data")}>
@@ -137,7 +140,7 @@ export function GetDataDialog({ initial, alpaca, onClose, onGet }: { initial?: P
             const from = markets.flatMap(market => plan[kind]!.markets[market] ? [`${markets.length > 1 ? `${marketName[market]} · ` : ""}${plan[kind]!.markets[market]}`] : []);
             return <div key={kind} className="market-kind">
               <TxCheckbox label={plan[kind]!.label} checked={kinds.includes(kind)} onCheckedChange={on => setKinds(on ? [...kinds, kind] : kinds.filter(item => item !== kind))} />
-              <span className="market-kind-from">{from.map(line => <span key={line} className="tx-secondary market-clip" title={line}>{line}</span>)}</span>
+              <span className="market-kind-from">{from.map(line => <span key={line} className="tx-secondary" title={line}>{line}</span>)}</span>
             </div>;
           })}</div>
         </TxField>

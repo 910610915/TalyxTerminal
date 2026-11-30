@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { ModuleContextProvider, TxRoot, TxToastProvider, failure, type Json, type ModuleContext } from "@talyx/sdk";
 import { post } from "./api";
-import { DEFAULT_FAVORITES, createChart, closeChart, focusChart, newPanelUi, openChart, opensChart, openOverlay, store, watchWorkspace, type Layout } from "./store";
+import { DEFAULT_FAVORITES, MAX_WORKSPACE_CHARTS, createChart, closeChart, focusChart, newPanelUi, openChart, opensChart, openOverlay, store, watchWorkspace, workspaceChartCount, type Layout } from "./store";
 import { ChartPanel } from "./panel/ChartPanel";
 import { chartStyles } from "./styles";
 import { reportHealth } from "./health";
@@ -15,6 +15,7 @@ import { ChartStart } from "./panel/ChartStart";
 interface PanelState { version: 1; layout: Layout; revisions: Record<string, number> }
 
 const NO_SYNC = { symbol: false, interval: false, crosshair: true, time: false, dateRange: false };
+const adoptedOriginals = new Map<string, string>();
 
 /** Market's open target: `instrument:<id>[/<timeframe>][@YYYY-MM-DD][;import=<set>]`. */
 function parseTarget(objectId: unknown): { instrumentId: string; timeframe?: string; date?: string; importId?: string } | null {
@@ -32,11 +33,12 @@ function objectTarget(input: Json) {
   return /^(chart|watchlist|alert|screen):(.+)$/.exec(input.objectId);
 }
 
-async function initialLayout(ctx: ModuleContext): Promise<Layout> {
+export async function initialLayout(ctx: ModuleContext): Promise<Layout> {
   const input = ctx.initialState;
   if (isPanelState(input)) {
     // A copied workspace's panels name the original's charts; its own copies stand for them.
     const { charts } = await post(ctx, "/charts/adopt", { chartIds: input.layout.charts });
+    for (const [originalId, adoptedId] of Object.entries(charts)) adoptedOriginals.set(adoptedId, originalId);
     const layout = { ...input.layout, charts: input.layout.charts.map(chartId => charts[chartId]), active: charts[input.layout.active] ?? input.layout.active };
     for (const chartId of layout.charts) openChart(ctx, chartId);
     return layout;
@@ -44,8 +46,14 @@ async function initialLayout(ctx: ModuleContext): Promise<Layout> {
   const object = objectTarget(input);
   if (object?.[1] === "chart") {
     const chartId = object[2];
+    if (!store.getState().charts[chartId] && workspaceChartCount() >= MAX_WORKSPACE_CHARTS) {
+      throw failure("invalid_input", t("Workspace limit is 8 charts. Close a chart in another panel first."));
+    }
     openChart(ctx, chartId);
     return { arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES };
+  }
+  if (workspaceChartCount() >= MAX_WORKSPACE_CHARTS) {
+    throw failure("invalid_input", t("Workspace limit is 8 charts. Close a chart in another panel first."));
   }
   const target = parseTarget(typeof input === "object" && input !== null && !Array.isArray(input) ? input.objectId : null);
   const chartId = await createChart(ctx, target ? { instrumentId: target.instrumentId, timeframe: target.timeframe, importId: target.importId } : {});
@@ -93,6 +101,9 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
   void initialLayout(ctx).then(show, error => {
     if (disposed) return;
     render(<ChartStart ctx={ctx} problem={error instanceof Error ? error.message : String((error as { message?: unknown })?.message ?? error)} onPick={async instrument => {
+      if (workspaceChartCount(panelId) >= MAX_WORKSPACE_CHARTS) {
+        throw failure("invalid_input", t("Workspace limit is 8 charts. Close a chart in another panel first."));
+      }
       const chartId = await createChart(ctx, { instrumentId: instrument.instrumentId });
       show({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES });
     }} />);
@@ -102,9 +113,12 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
     captureState: (): Json => {
       const state = store.getState(), layout = state.layouts[panelId];
       if (!layout) return ctx.initialState;
-      // A chart still opening keeps the revision it was saved with.
+      // A chart still opening keeps the revision it was saved with (resolving copied-workspace adopted ids).
       const saved = isPanelState(ctx.initialState) ? ctx.initialState.revisions : {};
-      const revisions = Object.fromEntries(layout.charts.map(chartId => [chartId, state.charts[chartId]?.chart?.revision ?? saved[chartId]]));
+      const revisions = Object.fromEntries(layout.charts.map(chartId => {
+        const originalId = adoptedOriginals.get(chartId) ?? chartId;
+        return [chartId, state.charts[chartId]?.chart?.revision ?? saved[chartId] ?? saved[originalId]];
+      }));
       return { version: 1, layout, revisions } as unknown as Json;
     },
     dispose: () => {
@@ -137,8 +151,19 @@ export async function activate(ctx: ModuleContext): Promise<void> {
     return { update: props => render(props as unknown as LayerProps), dispose: () => root.unmount() };
   });
   // A verified Save keeps the charts its panels name, at the captured revisions; the backend drops the rest.
+  // Adopt any unmounted background-tab chart IDs from a copied workspace before saving, and deduplicate.
   ctx.onDispose(ctx.workspace.onSaved(async saved => {
-    const charts = saved.panels.filter(isPanelState).flatMap(panel => Object.entries(panel.revisions).map(([chartId, revision]) => ({ chartId, revision })));
+    const rawEntries = saved.panels.filter(isPanelState).flatMap(panel =>
+      Object.entries(panel.revisions).filter(([, revision]) => typeof revision === "number")
+        .map(([chartId, revision]) => ({ chartId, revision })));
+    const ids = [...new Set(rawEntries.map(item => item.chartId))];
+    const adopted = ids.length ? (await post(ctx, "/charts/adopt", { chartIds: ids })).charts : {};
+    const byId = new Map<string, number>();
+    for (const item of rawEntries) {
+      const chartId = adopted[item.chartId] ?? item.chartId;
+      byId.set(chartId, item.revision);
+    }
+    const charts = [...byId.entries()].map(([chartId, revision]) => ({ chartId, revision }));
     await post(ctx, "/charts/save", { charts });
   }));
   ctx.panels.provide("main", mountPanel);

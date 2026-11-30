@@ -144,10 +144,10 @@ const targetText = (target: Json) => {
   return (value.instrument as { symbol?: string } | undefined)?.symbol ?? "?";
 };
 
-/** The jobs to list: those still going or stopped, and the finished ones in `finished` (an Update the user started here,
-    until dismissed) with what they added. */
-export function tasksOf(jobs: JobRow[], finished: Set<string> = new Set()): Task[] {
-  return jobs.filter(job => ["running", "waiting", "queued", "interrupted", "failed"].includes(job.state) || (["completed", "cancelled"].includes(job.state) && finished.has(job.jobId))).map(job => {
+/** The jobs to list: those still going or stopped (including cancelled until dismissed), and the finished ones in `finished`
+    (an Update the user started here, until dismissed) with what they added. */
+export function tasksOf(jobs: JobRow[], finished: Set<string> = new Set(), dismissed: Set<string> = new Set()): Task[] {
+  return jobs.filter(job => !dismissed.has(job.jobId) && (["running", "waiting", "queued", "interrupted", "failed", "cancelled"].includes(job.state) || (job.state === "completed" && finished.has(job.jobId)))).map(job => {
     // The job list names the first target and counts the rest.
     const first = job.request.targets[0] === undefined ? "" : targetText(job.request.targets[0]), count = job.request.targetCount;
     const names = count > 1 ? `${first} +${count - 1}` : first;
@@ -236,13 +236,14 @@ export function sourceOf(row: SourceRow): Source {
     : row.state === "not_configured" ? "needs-key" : row.state === "unsubscribed" ? "ended" : row.problem?.code === "unauthorized" ? "key-rejected"
     : local ? "app-off" : "unreachable";
   const statusText = status === "ok" ? t("Connected") : status === "untested" ? t("Not tested") : status === "needs-key" ? t("Needs key") : status === "ended" ? t("Plan does not cover this")
+    : status === "key-rejected" ? row.problem?.message ?? t("Key rejected")
     : row.problem?.status === 403 || row.problem?.status === 451 ? t("Blocked in your region. Change your proxy.")
     : status === "cooling" ? "" : row.problem?.retryAt ? t("Unreachable, retrying at {time}", {
       time: new Date(Number(BigInt(row.problem.retryAt) / 1_000_000n)).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", hour12:false}),
     }) : row.problem?.code === "source_unavailable" && !local ? t("Can't reach {Source}. Check your network or proxy.", {Source: row.source.name})
       : row.problem?.message ?? t("Unreachable");
   return { id: row.source.sourceId, name: t(row.source.name), status, statusText, retrying: Boolean(row.problem?.retryAt && status === "unreachable"),
-    needsAction: row.problem?.status === 403 || row.problem?.status === 451 || status === "key-rejected", key, keySet: row.keyConfigured ?? undefined, enabled: row.enabled,
+    needsAction: status === "key-rejected" || status === "ended" || row.problem?.status === 403 || row.problem?.status === 451, key, keySet: row.keyConfigured ?? undefined, enabled: row.enabled,
     paid: row.paid, coverage: row.coverage, settings: row.settings, lastTest: row.lastTest?.tests[0] ?? null };
 }
 
@@ -256,10 +257,11 @@ export function testResultOf(test: SourceTest): TestResult {
   if (test.latencyMs !== null && !test.unreachable) {
     return test.failed.length ? { ms: test.latencyMs, fail: t("{count} checks failed", { count: test.failed.length }), detail, tone: "watch" } : { ms: test.latencyMs };
   }
+  if (test.unreachable === "key_rejected") return { fail: t("Key rejected"), detail };
+  if (test.unreachable === "unsubscribed") return { fail: t("Needs a paid plan"), detail };
   if (test.httpStatus === 403 || test.httpStatus === 451) return { fail: t("Blocked in your region"), detail };
   switch (test.unreachable) {
     case "key_missing": return { fail: t("Needs key"), tone: "off" };
-    case "key_rejected": return { fail: t("Key rejected"), detail };
     case "local_program_off": return { fail: t("Program not running"), tone: "off" };
     case "rate_limited": return { fail: t("Rate limited"), detail, tone: "watch" };
     case "network_unreachable": return { fail: t("No network") };
@@ -302,14 +304,20 @@ export async function selectionsOf(ctx: ModuleContext, rows: Series[]): Promise<
 
 /** Market's public actions the panel calls run as platform tasks: the generated client answers the task's reference,
  *  and the panel waits for the task's own answer (platform.tasks.get), which is that action's output. */
-export async function marketCall<K extends TaskAction>(ctx: ModuleContext, name: K, input: ContractTypes[K]["input"]): Promise<ContractTypes[K]["output"]> {
+export async function marketCall<K extends TaskAction>(ctx: ModuleContext, name: K, input: ContractTypes[K]["input"], signal?: AbortSignal): Promise<ContractTypes[K]["output"]> {
   const start = createClient(ctx)[name] as (value: ContractTypes[K]["input"]) => Promise<TaskRef>;
   const reference = await start(input);
   for (;;) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const task = await Platform.createClient(ctx)["tasks.get"]({ taskId: reference.taskId });
     if (task.state === "completed") return task.result as ContractTypes[K]["output"];
     if (task.state !== "running") throw task.error ?? { code: task.state, message: t("The {name} task was {state}", { name, state: task.state }) };
-    await new Promise<void>(resolve => setTimeout(resolve, 250));
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) { reject(new DOMException("Aborted", "AbortError")); return; }
+      const onAbort = () => { clearTimeout(timer); reject(new DOMException("Aborted", "AbortError")); };
+      const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, 250);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 }
 

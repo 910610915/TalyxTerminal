@@ -608,6 +608,7 @@ class Upstream:
             self.closer = None
         self.sessions.add(session)
         if self.task is None or self.task.done():
+            self.state, self.problem, self.subscribed = "connecting", None, False
             session.set_status(self.state, self.problem)
             self.task = asyncio.ensure_future(self.run())
             self.writer = asyncio.ensure_future(self.write_loop())
@@ -669,6 +670,8 @@ class Upstream:
                         self.subscribed = False
                         problem = event.get("problem")
                         if problem is not None and problem["code"] in FATAL:  # a reconnect the source refused
+                            if self.writer is not None and not self.writer.done():
+                                self.writer.cancel()
                             self.set_state("failed", problem)
                             return
                         self.set_state("recovering", problem)
@@ -686,6 +689,8 @@ class Upstream:
                                       source_id=self.source_id)
                 self.subscribed = False
                 if exc.code in FATAL:
+                    if self.writer is not None and not self.writer.done():
+                        self.writer.cancel()
                     self.set_state("failed", exc.problem())
                     return
                 self.set_state("connecting" if self.state == "connecting" else "recovering", exc.problem())
@@ -843,16 +848,41 @@ class Sessions:
             depth = int(params.get("depth") or 0)
             key = (series.seriesId, environment, depth)
             session = self.sessions.get(key)
+            if session is not None and session.state == "failed":
+                self.sessions.pop(key, None)
+                await session.end()
+                if session.source_id in self.market.registry.entries:
+                    self.market.registry.entry(session.source_id).failed = None
+                if instrument["identityVersion"] == 1 and instrument["venueId"] in self.market.registry.entries:
+                    self.market.registry.entry(instrument["venueId"]).failed = None
+                if series.capability in live_aux.STORED:
+                    from .store import SeriesKey
+                    aux_key = SeriesKey(instrument["instrumentId"], series.capability, series.priceBasis,
+                                        series.sessionScope, series.timeframe, series.importId, environment)
+                    await in_worker(self.market.store.clear_region_refusals, [aux_key])
+                session = None
             if session is None:
                 source_id = live_aux.source_for(self.market, instrument, series.capability)
                 session = live_aux.AuxSession(self, key, instrument, series, environment, warmup, depth, source_id)
                 self.sessions[key] = session
-                await session.begin()
+                try:
+                    await session.begin()
+                except BaseException:
+                    if self.sessions.get(key) is session:
+                        del self.sessions[key]
+                    await session.end()
+                    raise
             return session
         key = (series.seriesId, environment)
         session = self.sessions.get(key)
         if session is not None:
-            return session
+            failed = session.state == "failed" or (session.upstream is not None and session.upstream.state == "failed")
+            if not failed:
+                return session
+            self.sessions.pop(key, None)
+            if session.upstream is not None and session.upstream.source_id in self.market.registry.entries:
+                self.market.registry.entry(session.upstream.source_id).failed = None
+            await session.end()
         start = int(params["start"]) if params.get("start") else None
         plan = await in_worker(data.plan, instrument, series, start, environment=environment)
         await in_worker(self.market.store.clear_region_refusals, [plan.key])
@@ -861,16 +891,31 @@ class Sessions:
             return session
         session = SeriesSession(self, key, instrument, series, plan, environment, warmup, start)
         self.sessions[key] = session
-        await session.begin()
+        try:
+            await session.begin()
+        except BaseException:
+            if self.sessions.get(key) is session:
+                del self.sessions[key]
+            await session.end()
+            raise
         return session
 
     def series_replaced(self, key) -> None:
-        """A stored series was swapped whole (another source): its sessions re-plan and resend a replace."""
+        """A stored series was swapped whole (another source): its sessions re-plan, rebind upstream and resend a replace."""
         for session in list(self.sessions.values()):
             plan = getattr(session, "plan", None)
             if plan is None or plan.key != key:
                 continue
+            old_source = plan.source_id
             session.plan = self.market.data.plan(session.instrument, session.series, session.start, environment=session.environment)
+            if session.plan.source_id != old_source:
+                if session.upstream is not None:
+                    session.upstream.detach(session)
+                    session.upstream = None
+                fresh = self.upstream_for(session)
+                if fresh is not None:
+                    session.upstream = fresh
+                    fresh.attach(session)
             session.revision = None
             session.broadcast({"type": "_replace"})
 
@@ -919,11 +964,15 @@ class Sessions:
         streams = [*self.upstreams.values(), *(s for s in self.sessions.values() if isinstance(s, AuxSession))]
         for stream in streams:
             if stream.state == "failed" and stream.problem and stream.problem.get("status") in (403, 451):
+                if stream.task is not None and not stream.task.done():
+                    stream.task.cancel()
                 if isinstance(stream, AuxSession):
                     stream.set_status("recovering")
+                    if stream.follower is not None and stream.follower.done():
+                        stream.follower = asyncio.create_task(stream._follow_stored())
                 else:
                     stream.set_state("recovering")
-                    if stream.writer.done():
+                    if stream.writer is None or stream.writer.done():
                         stream.writer = asyncio.create_task(stream.write_loop())
                 stream.task = asyncio.create_task(stream.run())
         for session in self.sessions.values():

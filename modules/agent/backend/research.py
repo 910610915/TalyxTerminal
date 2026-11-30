@@ -86,25 +86,26 @@ def research_tools(service, turn, filesystem):
         try:
             outputs.mkdir(parents=True)
             # Files the script writes in the workspace folder are this turn's changes, like the file tools' writes.
-            before = await service.changes.scan(workspace, root)
-            try:
-                if script is not None and code is not None:
-                    script.parent.mkdir(parents=True, exist_ok=True)
-                    await asyncio.to_thread(script.write_text, code, encoding="utf-8")
-                with (outputs / "stdout.txt").open("wb") as out, (outputs / "stderr.txt").open("wb") as err:
-                    process, job = await spawn(argv, env=env, cwd=str(root),
-                                               stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
-                                               stdout=out, stderr=err)
-                    try:
-                        await process.communicate(input=stdin)
-                        status = process.returncode
-                    finally:
-                        job.terminate()
-                        await job.ended()
-                        job.close()
-            finally:
-                service.changes.record_run(turn, TOOL_CALL.get(), root, before, await service.changes.scan(workspace, root))
-                await service.changes.collect_run(turn, token["runId"])
+            async with service.changes.run_lock(workspace):
+                before = await service.changes.scan(workspace, root)
+                try:
+                    if script is not None and code is not None:
+                        script.parent.mkdir(parents=True, exist_ok=True)
+                        await asyncio.to_thread(script.write_text, code, encoding="utf-8")
+                    with (outputs / "stdout.txt").open("wb") as out, (outputs / "stderr.txt").open("wb") as err:
+                        process, job = await spawn(argv, env=env, cwd=str(root),
+                                                   stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
+                                                   stdout=out, stderr=err)
+                        try:
+                            await process.communicate(input=stdin)
+                            status = process.returncode
+                        finally:
+                            job.terminate()
+                            await job.ended()
+                            job.close()
+                finally:
+                    service.changes.record_run(turn, TOOL_CALL.get(), root, before, await service.changes.scan(workspace, root))
+                    await service.changes.collect_run(turn, token["runId"])
         finally:
             await service.ctx.call("platform.runs.end", {"runId": token["runId"]})
         def preview(name):
@@ -113,7 +114,8 @@ def research_tools(service, turn, filesystem):
         report = {"exitCode": status, "stdout": preview("stdout.txt"), "stderr": preview("stderr.txt"),
                   "outputFolder": "/.agent/runs/" + token["runId"]}
         if status:
-            raise ContractError("execution_failed", t("The research script exited with status {status}", status=status), report)
+            raise ContractError("execution_failed", t("The research script exited with status {status}", status=status),
+                                report, execution="failed", effects="may_have_occurred")
         return json.dumps(report, ensure_ascii=False)
 
     async def read_pdf(attachment_id: str, page: int) -> str:

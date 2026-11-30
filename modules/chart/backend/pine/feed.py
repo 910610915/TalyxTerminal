@@ -25,6 +25,7 @@ from pathlib import Path
 from pynecore.core.plugin.live_provider import LiveProviderConfig, LiveProviderPlugin
 from pynecore.core.syminfo import SymInfo
 from pynecore.types.ohlcv import OHLCV
+from talyx_sdk.atomic import open_shared_read
 
 from modules.chart.backend.pine import history
 
@@ -43,6 +44,7 @@ def row_line(kind: str, bar: dict) -> list:
 class TalyxFeedConfig(LiveProviderConfig):
     directory: str = ""
     history_through: int = 0  # close of the chart's last historical bar, ms
+    replay: bool = False  # replay mode never leaks future closed or live developing bars
 
 
 class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
@@ -66,7 +68,7 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
 
     def read(self) -> None:
         path = feed_file(self.config.directory, self.symbol, self.timeframe)
-        with path.open("rb") as stream:
+        with open_shared_read(path, "rb") as stream:
             stream.seek(0, 2)
             if stream.tell() < self.offset:
                 self.closed, self.forming, self.offset, self.sent = [], None, 0, 0
@@ -103,8 +105,9 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
         not handed over yet (the child keeps what it was given), and the forming bar while the
         chart is live. The chart asks once per bar, so this stays proportional to what is new."""
         cutoff = int(round_tick) if round_tick else self.config.history_through
+        replay = bool(self.config.replay)
         historical = cutoff <= self.config.history_through
-        if not historical:  # the whole history was in the file before the child started
+        if not historical:  # live updates append to the file; read before checking closeTime <= cutoff
             self.read()
         start = self.warmup_start or 0
         closed = []
@@ -114,6 +117,9 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
             if start <= row[1]:
                 closed.append(self.candle(row, True))
         developing = None
+        if replay:
+            # Replay never exposes a future closed HTF bar or live market forming bar as developing.
+            return closed, None, historical
         if not historical:
             following = self.closed[self.sent] if self.sent < len(self.closed) else None  # closes after cutoff
             open_now = following if following is not None and following[1] < cutoff else None

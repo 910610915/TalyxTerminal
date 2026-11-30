@@ -323,11 +323,11 @@ export function NotebookPage({ctx, host, api, detail, title, menu, panelKey, onP
     });
     focusCell(cell.id);
   };
-  const openExtract = (kind = t("Factor")) => {
+  const openExtract = (kind = "factor") => {
     if (ticked.length === 0) {setError(t("Select the cells to take: tick them in the left margin")); return;}
     setExtract({kind, preview: null, failure: null});
     // The sheet is read from the saved file, so cells typed a moment ago are saved first.
-    (docRef.current !== null && docRef.current.dirty ? save() : Promise.resolve()).then(() => nb.previewExtract(detail.id, ticked, kind.toLowerCase())).then(preview => setExtract(current => current === null ? null : {...current, preview}),
+    (docRef.current !== null && docRef.current.dirty ? save() : Promise.resolve()).then(() => nb.previewExtract(detail.id, ticked, kind)).then(preview => setExtract(current => current === null ? null : {...current, preview}),
       reason => setExtract(current => current === null ? null : {...current, failure: reason instanceof Error ? reason.message : String(reason)}));
   };
   const mapCell = (id: string, update: (cell: Cell) => Cell) => change(current => ({...current, dirty: true, cells: current.cells.map(cell => cell.id === id ? update(cell) : cell)}));
@@ -427,7 +427,7 @@ export function NotebookPage({ctx, host, api, detail, title, menu, panelKey, onP
     </TxDialog>}
     {extract !== null && <ExtractSheet open count={ticked.length} total={doc.cells.filter(cell => cell.type === "code").length} kind={extract.kind} preview={extract.preview} failure={extract.failure}
       onKind={kind => openExtract(kind)} onClose={() => setExtract(null)}
-      onCreate={name => void nb.createFromNotebook(detail.id, ticked, extract.kind.toLowerCase(), name).then(made => {
+      onCreate={name => void nb.createFromNotebook(detail.id, ticked, extract.kind, name).then(made => {
         setExtract(null); setTicked([]);
         onOpenObject(made.id);
       }, reason => setExtract(current => current === null ? null : {...current, failure: reason instanceof Error ? reason.message : String(reason)}))} />}

@@ -34,8 +34,10 @@ def test_public_quant_change_restores_its_documents_and_workspace_copy_has_its_o
             assert written != original and generated["result"]["mode"] == "code"
             changed = (await ai("platform.changes.list", {"callIds":[generated["callId"]]}))["result"]
             assert any(i["openTarget"]["module"] == "developer" for i in changed if i["openTarget"])
-            source.write_bytes(b"manually edited after the AI call\r\n")
-            for direction, text, mode in (("undo",original,"standard"),("redo",written,"code")):
+            manual = b"manually edited after the AI call\r\n"
+            source.write_bytes(manual)
+            # Undo restores original and preserves the user's post-AI edit as the redo target (and in File History).
+            for direction, text, mode in (("undo", original, "standard"), ("redo", manual, "code")):
                 await ai("platform.changes.revert", {"callId":generated["callId"], "direction":direction})
                 assert source.read_bytes() == text
                 detail = (await ai("quant.read_object", {"objectId":key}))["result"]
@@ -51,12 +53,12 @@ def test_public_quant_change_restores_its_documents_and_workspace_copy_has_its_o
             assert key != new
             clone = await platform.call("quant.read_object", {"objectId":new}, workspace=copy)
             copied_path = Path(url2pathname(urlsplit(clone["entryUri"]).path))
-            assert copied_path != source and copied_path.read_bytes() == written
+            assert copied_path != source and copied_path.read_bytes() == manual
             await ai("quant.update_object", {"objectId":new,"name":"Copy only"}, copy)
             assert (await ai("quant.read_object", {"objectId":key}))["result"]["name"] == "Value forecast"
             assert any("Copy only" in row for row in await platform.call("platform.workspace.delete_preview", {"workspaceId":copy}))
             await platform.call("platform.workspace.delete", {"snapshotId":copied["snapshotId"],"expectedRevision":copied["revision"]})
-            assert not copied_path.exists() and source.read_bytes() == written
+            assert not copied_path.exists() and source.read_bytes() == manual
 
             specimen = await ai("quant.create_object", {"kind":"model","name":"Temporary model"})
             old = specimen["result"]["objectId"]

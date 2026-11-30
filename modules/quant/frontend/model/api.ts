@@ -19,9 +19,9 @@ export interface ModelPrep {
   errors: {message: string; line: number | null}[]; algorithms: Algorithm[]; offers: Offer[]; run: RunSettings; data: DataSettings & {heldOutFrom?: string | null};
   running: Running; version: number; concepts?: {id: string; label: string; kind: "market" | "library"}[]; baseRuns?: {id: string; number: number; label: string; algorithm: string; inputs?: unknown; lookback: number; width: number; layers: number}[];
 }
-export interface DeepDevice {id: string; kind: "cpu" | "cuda" | "xpu"; label: string; memoryTotal?: number; memoryFree?: number}
+export interface DeepDevice {id: string; kind: "cpu" | "cuda"; label: string; memoryTotal?: number; memoryFree?: number}
 export interface DeepEnvironment {
-  installed: boolean; variant: "cpu" | "cuda" | "xpu" | null; offer: {variant: "cpu" | "cuda" | "xpu"; size: string; label: string; choices?: ("cpu" | "xpu")[]; reason?: string};
+  installed: boolean; variant: "cpu" | "cuda" | null; offer: {variant: "cpu" | "cuda"; size: string; label: string; gpu?: string; reason?: string};
   installing: {state: string; fraction: number | null; label: string; size: string; startedAt: number} | null; failure: string | null; devices: DeepDevice[]; newCard: boolean;
 }
 export interface Vary {name: string; values: ParamValue[]}

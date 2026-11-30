@@ -153,6 +153,10 @@ export class PriceLabels {
   }
 
   /** The value as the scale shows it: a price, or in percent or indexed to 100 from the series' first value on screen. */
+  formatValue(series: Series, price: number): string {
+    return this.format(series, price);
+  }
+
   private format(series: Series, price: number): string {
     const mode = series.priceScale().options().mode;
     if (mode !== PriceScaleMode.Percentage && mode !== PriceScaleMode.IndexedTo100) return series.priceFormatter().format(price);

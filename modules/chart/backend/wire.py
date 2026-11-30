@@ -517,6 +517,7 @@ ROUTES = {
     "/replay/step": (ReplayStep, Empty),
     "/replay/stop": (ChartTarget, Empty),
     "/indicators/catalog": (Empty, Catalog),
+    "/indicators/reload": (Empty, Empty),
     "/alerts/create": (AlertCreate, Alert),
     "/alerts/update": (AlertUpdate, Alert),
     "/alerts/state": (AlertState, Alert),

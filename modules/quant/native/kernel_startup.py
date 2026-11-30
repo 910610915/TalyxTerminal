@@ -152,9 +152,13 @@ def _install():
     try:
         import talyx_quant as q
         shell.user_ns["q"] = q
+        import atexit
+        import shutil
         import tempfile
         # Qlib keeps its provider and experiment store under the run's output; a notebook has no run, so it gets a folder of its own.
-        q._Run.invocation = {"output": tempfile.mkdtemp(prefix="talyx-notebook-")}
+        notebook_dir = tempfile.mkdtemp(prefix="talyx-notebook-")
+        atexit.register(shutil.rmtree, notebook_dir, ignore_errors=True)
+        q._Run.invocation = {"output": notebook_dir}
     except ImportError:
         pass
     shell.input_transformers_cleanup.append(_refuse_pip)

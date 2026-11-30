@@ -15,9 +15,11 @@ export type OpenWorkspace = Omit<OpenRecord, "presentation"> & { presentation?: 
 /** Where a notification leads: a panel of its sender, in a workspace. */
 export interface PanelNavigation { workspaceId: string; panel: string; state: Json }
 /** What the home window asks of a frame. */
-export type FrameRequest = { workspaceAction?: "status" | "save"; notificationNavigation?: PanelNavigation; stash?: boolean };
+export type FrameRequest = { workspaceAction?: "status" | "save"; name?: string; notificationNavigation?: PanelNavigation; stash?: boolean; flush?: boolean };
 export type Command = { kind: "open"; snapshotId: string | null; name: string; presentation: WorkspaceState | null }
-  | { kind: "select" | "new-window" | "close" | "ready"; id: string } | { kind: "home" | "list" | "changed" };
+  | { kind: "select" | "new-window" | "close" | "ready" | "detach"; id: string }
+  | { kind: "dirty"; id: string; dirty: boolean }
+  | { kind: "home" | "list" | "changed" };
 export const workspaceWindowChannel = "talyx-workspace-window";
 export const workspaceFrameId = () => new URL(location.href).searchParams.get("workspaceFrame") === "1"
   ? new URL(location.href).searchParams.get("workspaceId") : null;
@@ -53,7 +55,7 @@ function WorkspaceWindowsBody({ home }: { home: ReactNode }) {
   useEffect(() => controller.start(), [controller]);
   return <>
     <WorkspaceCloseFlow ref={closeFlow} onClosing={id => controller.removeFrame(id)} onClosed={() => controller.refresh().then(() => undefined)}
-      onError={reason => controller.fail(reason)} onWorkspaceAction={(id, action) => controller.request(id, { workspaceAction: action })} />
+      onError={reason => controller.fail(reason)} onWorkspaceAction={(id, action, name) => controller.request(id, { workspaceAction: action, ...(name ? { name } : {}) })} />
     <div hidden={view.active !== null}>{home}</div>
     {view.owned.map(id => {
       const url = new URL(location.href); url.searchParams.set("workspaceId", id); url.searchParams.set("workspaceFrame", "1"); url.hash = "";

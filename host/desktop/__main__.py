@@ -16,7 +16,7 @@ from talyx_sdk.jobs import Job
 from host.files import default_data_dir
 
 from .app import ROOT, Desktop
-from .instance import DesktopActivation, HostAlreadyRunning, HostInstance
+from .instance import DesktopActivation, DesktopInstance, HostAlreadyRunning, HostInstance
 
 
 def main():
@@ -34,58 +34,80 @@ def main():
     gc.collect()
     gc.freeze()
     atexit.register(gc.unfreeze)
-    existing = HostInstance.running(default_data_dir())
-    if existing is not None:
-        if DesktopActivation.activate(default_data_dir()):
+    data_root = default_data_dir()
+    desktop_lock = DesktopInstance(data_root)
+    if not desktop_lock.acquire():
+        # Another desktop process already owns this data root (running or starting up).
+        # Wait briefly for its activation event and wake it instead of racing its profile.
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if DesktopActivation.activate(data_root):
+                return
+            if desktop_lock.acquire():
+                break
+            time.sleep(0.1)
+        else:
+            if DesktopActivation.activate(data_root):
+                return
             return
-        if existing["port"] is None:
-            raise HostAlreadyRunning("The existing Host has no desktop connection address")
-        desktop = Desktop(existing["uiUrl"], existing["port"], profile=args.profile,
-                          start_in_tray=args.start_in_tray, attach=True, data_root=default_data_dir())
-        raise SystemExit(desktop.run(args.workspace_id))
     frontend = job = None
     try:
+        existing = HostInstance.running(data_root)
+        if existing is not None:
+            if DesktopActivation.activate(data_root):
+                return
+            if existing["port"] is None:
+                raise HostAlreadyRunning("The existing Host has no desktop connection address")
+            desktop = Desktop(existing["uiUrl"], existing["port"], profile=args.profile,
+                              start_in_tray=args.start_in_tray, attach=True, data_root=data_root)
+            raise SystemExit(desktop.run(args.workspace_id))
         ui_url = args.ui_url
         if ui_url is None:
-            if args.node is None:
-                raise RuntimeError("Node.js is not installed")
-            ui_url = f"http://127.0.0.1:{args.frontend_port}/"
-            frontend = subprocess.Popen(
-                [
-                    str(Path(args.node).resolve()),
-                    str(ROOT / "web/node_modules/vite/bin/vite.js"),
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(args.frontend_port),
-                    "--strictPort",
-                ],
-                cwd=ROOT / "web",
-                env={**os.environ, "TALYX_DEV_BACKEND": f"http://127.0.0.1:{args.backend_port}"},
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            job = Job(frontend)
-            deadline = time.monotonic() + 60
-            while True:
-                if frontend.poll() is not None:
-                    raise RuntimeError(f"Desktop frontend exit code: {frontend.returncode}")
-                try:
-                    with urlopen(ui_url, timeout=2) as response:
-                        if response.status != 200:
-                            raise RuntimeError(f"Desktop frontend HTTP status: {response.status}")
-                    break
-                except URLError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("Desktop frontend did not listen") from None
-                    time.sleep(0.1)
+            if (ROOT / "web/dist/index.html").is_file() and (
+                args.node is None or os.environ.get("TALYX_RELEASE_LAUNCHER")
+            ):
+                ui_url = f"http://127.0.0.1:{args.backend_port}/"
+            else:
+                if args.node is None:
+                    raise RuntimeError("Node.js is not installed")
+                ui_url = f"http://127.0.0.1:{args.frontend_port}/"
+                frontend = subprocess.Popen(
+                    [
+                        str(Path(args.node).resolve()),
+                        str(ROOT / "web/node_modules/vite/bin/vite.js"),
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(args.frontend_port),
+                        "--strictPort",
+                    ],
+                    cwd=ROOT / "web",
+                    env={**os.environ, "TALYX_DEV_BACKEND": f"http://127.0.0.1:{args.backend_port}"},
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                job = Job(frontend)
+                deadline = time.monotonic() + 60
+                while True:
+                    if frontend.poll() is not None:
+                        raise RuntimeError(f"Desktop frontend exit code: {frontend.returncode}")
+                    try:
+                        with urlopen(ui_url, timeout=2) as response:
+                            if response.status != 200:
+                                raise RuntimeError(f"Desktop frontend HTTP status: {response.status}")
+                        break
+                    except URLError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Desktop frontend did not listen") from None
+                        time.sleep(0.1)
         desktop = Desktop(ui_url, args.backend_port, args.profile, start_in_tray=args.start_in_tray,
-                          data_root=default_data_dir())
+                          data_root=data_root)
         raise SystemExit(desktop.run(args.workspace_id))
     finally:
         if job:
             job.close()
         if frontend:
             frontend.wait(timeout=30)
+        desktop_lock.close()
 
 
 if __name__ == "__main__":

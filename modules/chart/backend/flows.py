@@ -31,9 +31,10 @@ LOG = logging.getLogger(__name__)
 
 
 def series_spec(document: ChartDocument) -> tuple:
-    """What the chart's feed is: its series, chart type and projection."""
-    return (document.series["seriesId"], document.chartType,
-            document.projection.model_dump_json() if document.chartType in PROJECTED else None)
+    """What the chart's feed is: its series, projected chart type (if any) and projection."""
+    projected = document.chartType in PROJECTED
+    return (document.series["seriesId"], document.chartType if projected else "standard",
+            document.projection.model_dump_json() if projected else None)
 
 
 def bars_item(feed, op: str, start: int, end: int | None = None, replay: bool = False) -> dict:
@@ -48,7 +49,7 @@ def bars_item(feed, op: str, start: int, end: int | None = None, replay: bool = 
     if op == "replace":
         item.update(priceFormat=feed.price_format, hasMoreBefore=feed.has_more_before,
                     limitReached=feed.limit_reached)
-        if feed.projected:
+        if feed.projected and feed.spec is not None:
             item["boxSize"] = feed.spec.box_size
     return item
 
@@ -58,6 +59,7 @@ class IndicatorBinding:
         self.flow, self.id, self.ref, self.params, self.replay = flow, indicator_id, ref, params, replay
         self.instance = None
         self.feed = None
+        self.digest: str | None = None
         self.view: dict | None = None  # the visible range it runs on, for a script that reads it
 
     def __call__(self, message: dict) -> None:
@@ -92,10 +94,12 @@ class IndicatorBinding:
     async def bind(self, feed) -> None:
         self.feed = feed
         indicators, params = self.flow.indicators, self.params
-        self.view = self.flow.view if indicators.catalog.reads_view(indicators.catalog.definition(self.ref)) else None
+        definition = indicators.catalog.definition(self.ref)
+        self.digest = definition.digest
+        self.view = self.flow.view if indicators.catalog.reads_view(definition) else None
         if self.view is not None:
             params = {**params, visible.VIEW: self.view}
-        self.instance = await indicators.attach(feed, self.ref, params, self)
+        self.instance = await indicators.attach(feed, self.ref, params, self, definition=definition)
 
     def unbind(self) -> None:
         if self.instance is not None:
@@ -103,10 +107,17 @@ class IndicatorBinding:
             self.instance = None
 
     def resend(self) -> None:
-        """The instance's current output again (after a replay)."""
+        """The instance's current output again (after a replay), including any forming bar."""
         instance = self.instance
-        if instance is not None and (instance.output is not None or instance.error is not None):
-            self(instance.replace() if instance.output is not None else instance.error)
+        if instance is None:
+            return
+        if instance.output is not None:
+            self(instance.replace())
+            forming = instance.output.get("forming")
+            if forming is not None:
+                self(forming)
+        elif instance.error is not None:
+            self(instance.error)
 
 
 class ComparisonBinding:
@@ -125,6 +136,8 @@ class ComparisonBinding:
         return result
 
     def forming_value(self, time: int) -> float | None:
+        if self.flow.replay is not None:
+            return self.values([time])[0]
         forming = self.feed.forming
         if forming is not None and forming["time"] <= time:
             return forming["close"]
@@ -145,7 +158,7 @@ class ComparisonBinding:
                            "value": self.values(times)})
 
     def latest(self) -> None:
-        if not self.flow.current:
+        if not self.flow.current or self.flow.replay is not None:
             return
         main = self.flow.shown
         time = main.forming["time"] if not main.projected and main.forming else \
@@ -156,13 +169,16 @@ class ComparisonBinding:
 
     # listener on the comparison's own feed
     def on_replaced(self, feed) -> None:
-        self.replace()
+        if self.flow.replay is None:
+            self.replace()
 
     def on_appended(self, feed, count: int) -> None:
-        self.replace()
+        if self.flow.replay is None:
+            self.replace()
 
     def on_forming(self, feed) -> None:
-        self.latest()
+        if self.flow.replay is None:
+            self.latest()
 
     def on_spliced(self, feed, start: int) -> None:
         pass
@@ -201,6 +217,8 @@ class ChartFlow:
         self.lock = asyncio.Lock()
         self.unlisten = None
         self.document: ChartDocument | None = None
+        self._closed = False
+        self._tasks: set[asyncio.Task] = set()
         self.following: asyncio.Task | None = None
         self.replay: Replay | None = None
         self.replay_bindings: dict[str, IndicatorBinding] = {}
@@ -236,6 +254,11 @@ class ChartFlow:
         self.out.put(self.document_item(entry))
         self.following = self.spawn(self.follow(entry.document))
 
+    def reload_indicators(self) -> None:
+        """Re-check user indicator code digests and rebind any changed indicator instances."""
+        if self.document is not None and not self._closed:
+            self.following = self.spawn(self.follow(self.document))
+
     def spawn(self, work) -> asyncio.Task:
         """Following runs beside the stream; a failure shows as the series' ``failed`` status."""
         async def run():
@@ -246,7 +269,10 @@ class ChartFlow:
             except Exception as error:  # noqa: BLE001 -- the reader must hear why nothing comes
                 LOG.exception("Chart %s could not follow its document", self.chart_id)
                 self.failed("unavailable", str(error))
-        return asyncio.create_task(run())
+        task = asyncio.create_task(run())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     def failed(self, code: str, message: str) -> None:
         if self.feed is None:
@@ -263,6 +289,8 @@ class ChartFlow:
 
     async def follow(self, document: ChartDocument) -> None:
         async with self.lock:
+            if self._closed:
+                return
             self.document = document
             spec = series_spec(document)
             if spec != self.feed_spec:
@@ -302,11 +330,20 @@ class ChartFlow:
         base = self.feed.raw
         await base.retry()  # opening a chart on a failed series is the user's retry
 
+    def _current_digest(self, ref: dict) -> str | None:
+        try:
+            return self.indicators.catalog.definition(ref).digest
+        except ContractError:
+            return None
+
     async def follow_indicators(self, document: ChartDocument, replay: bool = False) -> None:
         bindings, feed = (self.replay_bindings, self.replay.feed) if replay else (self.bindings, self.feed)
         wanted = {item.id: (item.definition.model_dump(), item.params) for item in document.indicators}
-        for indicator_id in [key for key, binding in bindings.items()
-                             if wanted.get(key) != (binding.ref, binding.params)]:
+        for indicator_id in [
+            key for key, binding in bindings.items()
+            if wanted.get(key) != (binding.ref, binding.params)
+            or (binding.ref.get("source") == "user" and binding.digest != self._current_digest(binding.ref))
+        ]:
             bindings.pop(indicator_id).unbind()
         for indicator_id, (ref, params) in wanted.items():
             if indicator_id not in bindings:
@@ -403,7 +440,11 @@ class ChartFlow:
                 for binding in [*self.bindings.values(), *self.replay_bindings.values()]:
                     if binding.view is not None and binding.view != view and binding.instance is not None:
                         binding.unbind()
-                        await binding.bind(binding.feed)
+                        try:
+                            await binding.bind(binding.feed)
+                        except ContractError as error:
+                            self.out.put({"type": "indicator_error", "instanceId": binding.id, "code": error.code,
+                                          "message": error.message})
                 if self.view == view:
                     return
 
@@ -460,8 +501,12 @@ class ChartFlow:
             self.out.put({"type": "price_format", "priceFormat": feed.price_format})
 
     async def close(self) -> None:
-        if self.following is not None:
-            self.following.cancel()
+        self._closed = True
+        tasks = [task for task in (*self._tasks, self.viewing) if task is not None and not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         async with self.lock:
             if self.unlisten is not None:
                 self.unlisten()

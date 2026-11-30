@@ -21,9 +21,9 @@ export function calendarYears(since: string, until: string): {since: string; unt
   return out;
 }
 
-export function useValidation({ctx, objectId, parameters, ranges, selected, usable, backtestId, walkSettings, sweepSource, update, reload, fail, showResults}: {
-  ctx: ModuleContext; objectId: string; parameters: Parameter[]; ranges: Record<string, string>; selected: RunLike | null; usable: boolean; backtestId?: string | null; walkSettings?: WalkSettings; sweepSource?: string | null;
-  update(patch: Record<string, unknown>): void; reload(): Promise<void>; fail(reason: unknown): void; showResults(section: string): void;
+export function useValidation({ctx, objectId, parameters, ranges, selected, usable, stale = false, currentData, backtestId, walkSettings, sweepSource, update, reload, fail, onClearError, showResults}: {
+  ctx: ModuleContext; objectId: string; parameters: Parameter[]; ranges: Record<string, string>; selected: RunLike | null; usable: boolean; stale?: boolean; currentData?: {since?: string; until?: string}; backtestId?: string | null; walkSettings?: WalkSettings; sweepSource?: string | null;
+  update(patch: Record<string, unknown>): void; reload(): Promise<void>; fail(reason: unknown): void; onClearError?(): void; showResults(section: string): void;
 }): {plan: RangePlan; label: string; kinds: TxRunKind[]; heldMissing: boolean; run(start: () => void): void; onKind(id: string): void; onCheck(go: CheckGo | string): void; confirms: ReactNode} {
   const api = useMemo(() => validationApi(ctx), [ctx]);
   const plan = useMemo(() => planRanges(parameters, ranges), [parameters, ranges]);
@@ -31,16 +31,18 @@ export function useValidation({ctx, objectId, parameters, ranges, selected, usab
   const [held, setHeld] = useState<HeldStatus | null>(null);
   const [heldMissing, setHeldMissing] = useState(false);
   const opened = (row: unknown) => {const id = (row as {id?: string} | null)?.id; if (id) update({runId: id, strategyView: undefined, strategyTab: undefined});};
-  const sent = (go: () => Promise<unknown>) => go().then(row => {opened(row); return reload();}, fail);
-  const of = usable && selected ? selected.id : sweepSource ?? undefined;
+  const sent = (go: () => Promise<unknown>) => { onClearError?.(); return go().then(row => {opened(row); return reload();}, fail); };
+  const of = stale ? undefined : (usable && selected ? selected.id : sweepSource ?? undefined);
   const withOf = <T extends SweepRequest>(body: T): T => (of ? {...body, of} : body);
 
   const sweep = async (body: SweepRequest, label = t("Sweep")) => {
+    onClearError?.();
     const estimate = await api.estimateSweep(objectId, body);
     const go = () => api.startSweep(objectId, body);
     if (isSlow(estimate)) setPending({label, estimate, go}); else await sent(go);
   };
   const walk = async () => {
+    onClearError?.();
     if (plan.total < 2) {fail(new Error(t("Give a code setting a range to pick from, like 24, 48, 96"))); return;}
     const body: WalkRequest = withOf({axes: plan.axes, ...(walkSettings ?? WALK_DEFAULT)});
     const estimate = await api.estimateWalk(objectId, body);
@@ -48,18 +50,22 @@ export function useValidation({ctx, objectId, parameters, ranges, selected, usab
     if (isSlow(estimate)) setPending({label: t("Walk-forward"), estimate, go}); else await sent(go);
   };
   const years = async () => {
-    if (!selected) {fail(new Error(t("Run a backtest first"))); return;}
-    const {since, until} = selected.settings.data;
-    if (!since || !until) {fail(new Error(t("This run has no period"))); return;}
-    await sweep(withOf({axes: [{name: "@period", values: calendarYears(since, until)}]}), t("Each year separately"));
+    onClearError?.();
+    const since = (stale ? currentData?.since : undefined) ?? selected?.settings.data.since;
+    const until = (stale ? currentData?.until : undefined) ?? selected?.settings.data.until;
+    if (!since || !until) {fail(new Error(selected ? t("This run has no period") : t("Run a backtest first"))); return;}
+    const resolvedUntil = until === "latest" ? new Date().toISOString().slice(0, 10) : until;
+    await sweep(withOf({axes: [{name: "@period", values: calendarYears(since, resolvedUntil)}]}), t("Each year separately"));
   };
   const costs = async (only?: "cost") => {
-    if (!selected || !of) {fail(new Error(t("Run a backtest first"))); return;}
+    onClearError?.();
+    if (!selected || !of) {fail(new Error(stale ? t("Run a backtest with the latest settings first") : t("Run a backtest first"))); return;}
     const bodies = only ? [{axes: [{name: "@costMultiple", values: [0, 1, 2]}], of}] : costRequests(of, selected.settings.run.capital);
     for (const body of bodies) await api.startSweep(objectId, body);
     await reload();
   };
   const validate = async () => {
+    onClearError?.();
     const id = usable && selected ? selected.id : backtestId;
     if (!id) {fail(new Error(t("Run a backtest first"))); return;}
     try {setHeld(await api.heldStatus(id)); setHeldMissing(false);}
@@ -68,6 +74,7 @@ export function useValidation({ctx, objectId, parameters, ranges, selected, usab
     }
   };
   const swept = async () => {
+    onClearError?.();
     if (plan.total < 2) {fail(new Error(t("Give a code setting a range to sweep, like 24, 48, 96"))); return;}
     await sweep(withOf({axes: plan.axes}), t("Sweep"));
   };

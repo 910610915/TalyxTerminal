@@ -12,21 +12,35 @@ class ResponseUsage:
         self.responses = {}
 
     def parser(self, response):
-        streaming = "text/event-stream" in response.headers.get("content-type", "")
+        ok = 200 <= response.status_code < 300
+        content_type = response.headers.get("content-type", "")
+        streaming = "text/event-stream" in content_type
+        json_body = "application/json" in content_type or not content_type
         pending = bytearray()
 
         def receive(chunk, *, final=False):
+            if not ok:
+                return
             pending.extend(chunk)
             if streaming:
                 while b"\n" in pending:
                     line, _, rest = pending.partition(b"\n")
                     pending[:] = rest
                     if line.startswith(b"data:") and line[5:].strip() not in (b"[DONE]", b""):
-                        value = json.loads(line[5:].lstrip())
-                        if value["type"] in {"response.completed", "response.incomplete"}:
-                            self.remember(value["response"])
-            elif final:
-                self.remember(json.loads(pending))
+                        try:
+                            value = json.loads(line[5:].lstrip())
+                        except ValueError:
+                            continue
+                        if isinstance(value, dict) and value.get("type") in {"response.completed", "response.incomplete"}:
+                            if isinstance(value.get("response"), dict):
+                                self.remember(value["response"])
+            elif final and json_body and pending.strip():
+                try:
+                    value = json.loads(pending)
+                except ValueError:
+                    return
+                if isinstance(value, dict):
+                    self.remember(value)
         return receive
 
     def remember(self, response):

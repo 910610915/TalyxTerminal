@@ -74,6 +74,8 @@ class Cooldowns:
     @contextmanager
     def _connect(self):
         with closing(sqlite3.connect(self.path, timeout=10)) as database, database:
+            database.execute('PRAGMA journal_mode=WAL')
+            database.execute('PRAGMA busy_timeout=5000')
             yield database
 
     def state(self, scope):

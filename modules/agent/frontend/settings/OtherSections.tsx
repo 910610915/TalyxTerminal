@@ -44,8 +44,7 @@ function Search({ settings, client, refresh }: { settings: AgentSettings; client
     if (nextSource !== "tavily" || search.credential.configured && search.secretRef === "search.tavily") void apply(nextMode, nextSource);
   };
   const tavilyReady = search.provider === "tavily" || search.secretRef === "search.tavily" && search.credential.configured;
-  return <TxSettingsPage data-settings-section="agent-search"
-    lede={t("Which web search the AI uses. If a search fails or runs out, the AI tells you why; it never switches to another source on its own. Reading a web page needs no key.")}>
+  return <TxSettingsPage data-settings-section="agent-search">
     <TxSettingsGroup title={t("Source")}>
       <TxRow title={t("How the AI searches")} detail={mode === "auto"
         ? t("Anthropic, OpenAI, Google and xAI models search by themselves. DeepSeek, Kimi and Zhipu models use their own search API with the same key. Other models use the source below.")
@@ -116,8 +115,7 @@ export function SkillsSection({ ctx }: { ctx: ModuleContext }) {
     const yours = settings.skills.items.filter(skill => skill.path.startsWith("/skills/user/"));
     const workspace = settings.skills.items.filter(skill => !skill.path.startsWith("/skills/user/"));
     const row = (skill: typeof yours[number]) => <TxRow key={skill.name} title={<span className="agent-settings-mono">/{skill.name}</span>} detail={skill.description} />;
-    return <TxSettingsPage data-settings-section="agent-skills"
-      lede={t("A skill is a written way of doing something, with optional scripts. Agent reads only names and descriptions until a skill is needed. Type /name in a chat to use one directly.")}>
+    return <TxSettingsPage data-settings-section="agent-skills">
       <TxSettingsGroup title={t("Your skills")} detail={<>{t.rich("Add one as {path}, then reload.", { path: <code>{skillPath}</code> })}</>}
         action={<TxButton size="sm" onClick={() => void refresh()}>{t("Reload")}</TxButton>}>
         {yours.length ? yours.map(row) : <TxSettingsNote>{t("No skills of your own yet.")}</TxSettingsNote>}

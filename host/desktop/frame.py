@@ -27,14 +27,19 @@ user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, w
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
 user32.IsZoomed.argtypes = [wintypes.HWND]
 user32.IsIconic.argtypes = [wintypes.HWND]
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.GetDpiForWindow.argtypes = [wintypes.HWND]
 user32.GetSystemMetricsForDpi.argtypes = [ctypes.c_int, wintypes.UINT]
 
 GWLP_WNDPROC = -4
+WM_SIZE = 0x0005
 WM_NCCALCSIZE = 0x0083
 WM_NCLBUTTONDOWN = 0x00A1
+WM_EXITSIZEMOVE = 0x0232
+SIZE_RESTORED, SIZE_MAXIMIZED = 0, 2
 HTCAPTION, HTTOP, HTTOPLEFT, HTTOPRIGHT = 2, 12, 13, 14
 SM_CYFRAME, SM_CXPADDEDBORDER = 33, 92
 SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x20, 0x2, 0x1, 0x4, 0x10
@@ -54,9 +59,13 @@ class Frame:
 
     def __init__(self, hwnd):
         self.hwnd = hwnd
+        self._restore_size: tuple[int, int] | None = None
+        self._was_zoomed = bool(user32.IsZoomed(hwnd))
+        self._restoring = False
         self.proc = WNDPROC(self._proc)  # kept alive as long as the window
         self.previous = user32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ctypes.cast(self.proc, ctypes.c_void_p))
         user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        self._remember_normal_size()
         # The taskbar and Alt+Tab show the TALYX mark, not the Python interpreter's icon.
         dpi = user32.GetDpiForWindow(hwnd)
         for kind, metric in ((ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)):
@@ -64,6 +73,20 @@ class Frame:
             icon = user32.LoadImageW(None, str(ICON), IMAGE_ICON, size, size, LR_LOADFROMFILE)
             if icon:
                 user32.SendMessageW(hwnd, WM_SETICON, kind, icon)
+
+    def _window_size(self) -> tuple[int, int] | None:
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(self.hwnd, ctypes.byref(rect)):
+            return None
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        return (width, height) if width > 0 and height > 0 else None
+
+    def _remember_normal_size(self) -> None:
+        if user32.IsZoomed(self.hwnd) or user32.IsIconic(self.hwnd):
+            return
+        size = self._window_size()
+        if size is not None:
+            self._restore_size = size
 
     def _proc(self, hwnd, message, wparam, lparam):
         if message == WM_NCCALCSIZE and wparam:
@@ -76,7 +99,35 @@ class Frame:
             params.rgrc[0].top = top + (user32.GetSystemMetricsForDpi(SM_CYFRAME, dpi)
                                         + user32.GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) if user32.IsZoomed(hwnd) else 0)
             return result
-        return user32.CallWindowProcW(self.previous, hwnd, message, wparam, lparam)
+        result = user32.CallWindowProcW(self.previous, hwnd, message, wparam, lparam)
+        if message == WM_SIZE:
+            if wparam == SIZE_MAXIMIZED:
+                self._was_zoomed = True
+            elif wparam == SIZE_RESTORED and not self._restoring:
+                if self._was_zoomed:
+                    self._was_zoomed = False
+                    # WinForms adds the hidden WS_CAPTION height when restoring from Maximized to Normal.
+                    # Re-apply the pre-maximize outer size so Maximize -> Restore is height-preserving at any DPI.
+                    current = self._window_size()
+                    if self._restore_size is not None and current is not None and current != self._restore_size:
+                        self._restoring = True
+                        try:
+                            user32.SetWindowPos(
+                                hwnd,
+                                None,
+                                0,
+                                0,
+                                self._restore_size[0],
+                                self._restore_size[1],
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            )
+                        finally:
+                            self._restoring = False
+                else:
+                    self._remember_normal_size()
+        elif message == WM_EXITSIZEMOVE and not self._restoring:
+            self._remember_normal_size()
+        return result
 
     def _press(self, hit):
         point = wintypes.POINT()

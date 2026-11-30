@@ -18,18 +18,18 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
   onClosing: (id: string) => Promise<void>;
   onClosed: () => Promise<void>;
   onError: (error: unknown) => void;
-  onWorkspaceAction: (id: string, action: "status" | "save") => Promise<boolean>;
+  onWorkspaceAction: (id: string, action: "status" | "save", name?: string) => Promise<boolean>;
 }>(function WorkspaceCloseFlow({ onClosing, onClosed, onError, onWorkspaceAction }, ref) {
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const confirm = useCallback(async (request: Confirmation, save = false) => {
+  const confirm = useCallback(async (request: Confirmation, save = false, name?: string) => {
     setBusy(true);
     setError(null);
     try {
       if (request.mode === "close") {
         const workspaceId = request.workspaces[0].workspace.workspaceId;
-        if (save) await onWorkspaceAction(workspaceId, "save");
+        if (save) await onWorkspaceAction(workspaceId, "save", name);
         await onClosing(workspaceId);
         await platformRuntime().platform["workspace.close"]({ workspaceId });
         await onClosed();
@@ -71,7 +71,7 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
   return confirmation && <WorkspaceCloseDialog mode={confirmation.mode} workspaces={confirmation.workspaces} busy={busy} error={error}
     unsaved={confirmation.mode === "close" && confirmation.unsaved} moduleName={moduleName}
     deletions={confirmation.mode === "close" ? confirmation.deletions : []}
-    onSave={() => { void confirm(confirmation, true).catch(() => undefined); }}
+    onSave={name => { void confirm(confirmation, true, name).catch(() => undefined); }}
     onConfirm={() => { void confirm(confirmation).catch(() => undefined); }}
     onCancel={() => { void cancel(confirmation).catch(reason => setError(String(reason))); }} />;
 });

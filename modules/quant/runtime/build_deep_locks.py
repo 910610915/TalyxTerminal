@@ -1,6 +1,6 @@
 """Generate the deep-learning locks: the research lock plus one torch build.
 
-Run from the repository root:  python modules/quant/runtime/build_deep_locks.py [cpu cuda xpu]
+Run from the repository root:  python modules/quant/runtime/build_deep_locks.py [cpu cuda]
 
 The platform installs with `uv --no-config pip sync --require-hashes`, which only knows PyPI, so the
 locks carry no index lines; packages PyPI lacks are written as one direct wheel URL with one hash.
@@ -17,7 +17,6 @@ ROOT = HERE.parents[2]
 VARIANTS = {
     "cpu": "https://download.pytorch.org/whl/cpu",
     "cuda": "https://download.pytorch.org/whl/cu132",
-    "xpu": "https://download.pytorch.org/whl/xpu",
 }
 
 

@@ -19,15 +19,20 @@ async def page_request(service, operation, args, workspace):
     if operation == "set_defaults":
         return service.configure_defaults(args.get("changes", {}), layer, kind=kind, reset=args.get("reset"))
     if operation == "spending":
-        groups = service.usage.summary(group_by="model", month=service.usage.month(time.time()))["groups"]
-        limits = []
-        for row in service.store.db.execute("SELECT id,json_extract(value,'$.name') FROM bot_entries WHERE kind='bot'"):
-            status = service.usage.group_status(row[0])
-            if status["monthlyLimit"] is not None:
-                limits.append({"name":row[1], **status})
-        spent = service.usage.month_spent()
-        return {"spent": str(spent) if spent is not None else None, "bots": limits,
-                "unpriced": [g for g in groups if g["tokenOnlyRequests"]]}
+        bot_rows = service.store.db.execute(
+            "SELECT id,json_extract(value,'$.name') FROM bot_entries WHERE kind='bot'"
+        ).fetchall()
+        def read_spending():
+            groups = service.usage.summary(group_by="model", month=service.usage.month(time.time()))["groups"]
+            limits = []
+            for bot_id, bot_name in bot_rows:
+                status = service.usage.group_status(bot_id)
+                if status["monthlyLimit"] is not None:
+                    limits.append({"name": bot_name, **status})
+            spent = service.usage.month_spent()
+            return {"spent": str(spent) if spent is not None else None, "bots": limits,
+                    "unpriced": [g for g in groups if g["tokenOnlyRequests"]]}
+        return await asyncio.to_thread(read_spending)
     if operation == "page":
         channels = await service.ctx.call("platform.notifications.channels", {}) if kind == "bot" else []
         return {"defaults": service.store.defaults(layer, kind=kind), "overrides": service.store.overrides(layer, kind),
@@ -61,5 +66,13 @@ async def page_request(service, operation, args, workspace):
                                            (args["writable"], args["id"], workspace))
             if not row.rowcount:
                 raise ContractError("not_found", t("This knowledge folder is unavailable"))
+    workspace_name = None
+    if workspace:
+        try:
+            opened = await service.ctx.call("platform.workspace.list_open", {})
+            workspace_name = next((w["name"] for w in opened if w["workspaceId"] == workspace), None)
+        except ContractError:
+            workspace_name = None
     return {"folders": service.files.folders(workspace),
+            "workspaceName": workspace_name,
             "workspaceFolder": str(await service.ctx.platform.workspace_folder(workspace)) if workspace else None}

@@ -87,10 +87,10 @@ def test_the_panel_reads_the_library_a_dataset_at_a_time(tmp_path, monkeypatch):
             found = await market.panel.call({"op": "library", "query": "aapl"})
             symbol = found["series"]["columns"].index("symbol")
             assert [row[symbol] for row in found["series"]["rows"]] == ["AAPL"] and found["next"] is None
-            # Update all: Market lists what to fetch per stored kind, from the latest first day among them.
+            # Update all: Market lists what to fetch per stored kind, from the earliest last day among them.
             requests = (await market.panel.call({"op": "updates", "datasets": []}))["requests"]
             assert [(len(item["symbols"]), item["data"], item["start"]) for item in requests] == \
-                [(20, [{"kind": "bars", "timeframe": "1d"}], "2024-01-02")]
+                [(20, [{"kind": "bars", "timeframe": "1d"}], "2024-12-31")]
         finally:
             await market.close()
 

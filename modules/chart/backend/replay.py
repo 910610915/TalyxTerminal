@@ -18,6 +18,7 @@ from .feeds import COLUMNS, Feed, ProjectedFeed
 class ReplayFeed:
     """A raw feed's closed bars up to the replay's position; ``step`` reveals the next ones."""
     projected = False
+    replay = True
 
     def __init__(self, base: Feed, at: int):
         self.base = base

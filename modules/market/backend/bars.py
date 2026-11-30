@@ -24,8 +24,24 @@ from .common import DAY_NS
 
 BAR_COLUMNS = ("time", "close_time", "open", "high", "low", "close", "volume")
 PRICE_COLUMNS = ("open", "high", "low", "close")
+FUNDING_COLUMNS = ("time", "rate", "intervalHours")
+OPEN_INTEREST_COLUMNS = ("time", "value", "valueQuote")
 RAW_PRICE_DECIMALS = 4
 Columns = dict[str, np.ndarray]
+
+
+def funding_intervals(times: np.ndarray) -> np.ndarray:
+    """Settlement intervals in hours for sorted unique nanosecond timestamps."""
+    if len(times) == 0:
+        return np.empty(0, dtype=np.float64)
+    if len(times) == 1:
+        return np.asarray([8.0], dtype=np.float64)
+    diffs = np.diff(times) / (3600 * 10**9)
+    first = float(diffs[0]) if 0 < diffs[0] <= 24 else 8.0
+    out = np.empty(len(times), dtype=np.float64)
+    out[0] = first
+    out[1:] = diffs
+    return out
 
 
 def empty(columns=BAR_COLUMNS) -> Columns:

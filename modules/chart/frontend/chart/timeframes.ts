@@ -23,3 +23,37 @@ export function timeframeLabel(timeframe: string): string {
   const { count, unit } = parseTimeframe(timeframe);
   return `${count}${{ s: "s", m: "m", h: "h", d: "D", w: "W", M: "M", mo: "M", y: "Y" }[unit]}`;
 }
+
+export type VisibilityUnit = "seconds" | "minutes" | "hours" | "days" | "weeks" | "months";
+export interface VisibilityBand { enabled: boolean; from: number; to: number }
+
+const VISIBILITY_UNIT: Record<string, { unit: VisibilityUnit; scale: number }> = {
+  s: { unit: "seconds", scale: 1 }, // i18n-ignore: TimeUnit enum key
+  m: { unit: "minutes", scale: 1 }, // i18n-ignore: TimeUnit enum key
+  h: { unit: "hours", scale: 1 }, // i18n-ignore: TimeUnit enum key
+  d: { unit: "days", scale: 1 }, // i18n-ignore: TimeUnit enum key
+  w: { unit: "weeks", scale: 1 }, // i18n-ignore: TimeUnit enum key
+  M: { unit: "months", scale: 1 }, // i18n-ignore: TimeUnit enum key
+  mo: { unit: "months", scale: 1 }, // i18n-ignore: TimeUnit enum key
+  y: { unit: "months", scale: 12 }, // i18n-ignore: TimeUnit enum key
+};
+
+/** Whether a drawing's per-timeframe visibility bands permit showing it on `timeframe`. */
+export function isDrawingVisibleOnTimeframe(
+  visibility: Partial<Record<VisibilityUnit, VisibilityBand>> | undefined,
+  timeframe: string | null | undefined,
+): boolean {
+  if (!visibility || !timeframe) return true;
+  let parsed: { count: number; unit: string };
+  try {
+    parsed = parseTimeframe(timeframe);
+  } catch {
+    return true;
+  }
+  const mapped = VISIBILITY_UNIT[parsed.unit];
+  if (!mapped) return true;
+  const band = visibility[mapped.unit];
+  if (!band) return true;
+  const value = parsed.count * mapped.scale;
+  return band.enabled && value >= band.from && value <= band.to;
+}

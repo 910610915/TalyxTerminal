@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, model_validator
 
-from .models import ResearchLayer
+from .models import ResearchLayer, ResearchPane, ResearchWindow
 
 # Tool vocabulary: (point count, "minimum" or "exact", text rule).
 TOOLS = {
@@ -161,10 +161,19 @@ class Projection(Model):
     rangeTicks: Annotated[int, Field(ge=1, le=1_000_000)] | None = None
 
 
-class SavedLayer(ResearchLayer):
+class SavedLayer(Model):
+    """Lightweight metadata reference to an immutable externalized ResearchLayer sidecar file."""
+    id: str = Field(min_length=1)
+    label: str
+    instrumentId: str
+    timeframe: str
+    adjustment: Literal["raw", "split", "split_dividend"]
+    window: ResearchWindow
+    panes: list[ResearchPane]
     visible: bool = True
     version: str
     symbol: str
+    digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
 
 
 class ChartDocument(Model):
@@ -188,9 +197,9 @@ class ChartDocument(Model):
     layers: list[SavedLayer] = []
 
     def for_view(self) -> dict:
-        """Series points are read once per layer version, independently of document and price updates."""
+        """Series points live in read-only sidecar files and are read once per layer version."""
         value = self.model_dump(mode="json", by_alias=True, exclude={"layers"})
-        value["layers"] = [layer.model_dump(mode="json", by_alias=True, exclude={"series", "markers"})
+        value["layers"] = [layer.model_dump(mode="json", by_alias=True, exclude={"digest"})
                            for layer in self.layers]
         return value
 

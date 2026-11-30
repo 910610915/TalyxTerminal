@@ -311,7 +311,7 @@ class InstallDeepEnvironmentInput(Model):
     model_config = ConfigDict(
         extra="forbid",
     )
-    variant: Literal["cpu", "cuda", "xpu"]
+    variant: Literal["cpu", "cuda"]
     """
     The PyTorch build; read_environments says which this machine can use.
     """

@@ -85,13 +85,27 @@ def _known_at(accepted: str | None, filed: str) -> int:
 
 def facts_rows(data: dict) -> list[dict]:
     """Filed values of every concept as research rows (FY and FQ periods only)."""
+    # For each quarterly filing accession (10-Q / 10-Q/A), determine its latest reported period end
+    # so comparative prior-fiscal-year balance-sheet rows (instantaneous facts) are not mislabelled as FQ.
+    filing_end: dict[str, date] = {}
+    for concepts in (data.get("facts") or {}).values():
+        for body in concepts.values():
+            for facts in (body.get("units") or {}).values():
+                for fact in facts:
+                    accn = fact.get("accn")
+                    end_text = fact.get("end")
+                    if accn and end_text and (fact.get("form") or "") in QUARTER_FORMS:
+                        end_day = date.fromisoformat(end_text)
+                        prev = filing_end.get(accn)
+                        if prev is None or end_day > prev:
+                            filing_end[accn] = end_day
     out = []
     for taxonomy, concepts in (data.get("facts") or {}).items():
         for concept, body in concepts.items():
             for unit, facts in (body.get("units") or {}).items():
                 seen: dict[tuple, int] = {}
                 for fact in sorted(facts, key=lambda item: item.get("filed") or ""):
-                    period = _period_kind(fact)
+                    period = _period_kind(fact, filing_end)
                     if period is None or not fact.get("filed") or fact.get("val") is None:
                         continue
                     key = (fact["end"], period)
@@ -106,14 +120,24 @@ def facts_rows(data: dict) -> list[dict]:
     return out
 
 
-def _period_kind(fact: dict) -> str | None:
+def _period_kind(fact: dict, filing_end: dict[str, date] | None = None) -> str | None:
     form, fiscal = fact.get("form") or "", fact.get("fp") or ""
     days = None
-    if fact.get("start") and fact.get("end"):
-        days = (date.fromisoformat(fact["end"]) - date.fromisoformat(fact["start"])).days
+    end_text = fact.get("end")
+    if fact.get("start") and end_text:
+        days = (date.fromisoformat(end_text) - date.fromisoformat(fact["start"])).days
     if form in ANNUAL_FORMS and fiscal == "FY" and (days is None or 340 <= days <= 380):
         return "FY"
     if form in QUARTER_FORMS and fiscal.startswith("Q") and (days is None or 80 <= days <= 100):
+        if days is None and end_text:
+            end_day = date.fromisoformat(end_text)
+            accn = fact.get("accn")
+            if filing_end and accn and accn in filing_end:
+                if (filing_end[accn] - end_day).days > 15:
+                    return None
+            elif form == "10-Q" and fact.get("filed"):
+                if (date.fromisoformat(fact["filed"]) - end_day).days > 120:
+                    return None
         return "FQ"
     return None
 

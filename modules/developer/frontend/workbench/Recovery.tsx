@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { TxAlert, TxButton, TxDialog, TxEmpty, TxPanel, TxRow, TxSection } from "@talyx/sdk";
+import { TxAlert, TxButton, TxDialog, TxEmpty, TxRow, TxSection } from "@talyx/sdk";
 import { documents, type CheckpointConflict, type DocumentSnapshot } from "../documents/service";
 import type { CompareRequest } from "../documents/Compare";
 import { message } from "./errors";
@@ -27,10 +27,13 @@ export function Recovery({ compare, onOpened }: { compare(request: CompareReques
   });
   const conflicts = documents.checkpointConflicts;
   return <>
-    <TxPanel title={t("Recovery")} actions={<TxButton size="sm" onClick={() => void refresh()} disabled={working}>{t("Refresh")}</TxButton>}>
+    <div className="developer-sheet-body">
+      <div className="developer-sheet-actions">
+        <TxButton size="sm" onClick={() => void refresh()} disabled={working}>{t("Refresh")}</TxButton>
+      </div>
       {error && !discard && <TxAlert title={t("Recovery needs attention")}>{error}</TxAlert>}
       {!items.length && !conflicts.length ? <TxEmpty title={t("Nothing to recover")} text={t("Unsaved edits stay here, even after a restart, until you save or discard them.")} /> : <div className="developer-recovery-list">
-        {conflicts.length > 0 && <TxSection title={t("Needs review")}>
+        {conflicts.length > 0 && <TxSection className="developer-recovery-review" title={t("Needs review")}>
           {conflicts.map(item => <TxRow key={item.sourceKey} title={item.name} detail={t("Saved workspace version differs")}>
             <TxButton size="sm" disabled={working} onClick={() => void compareSaved(item)}>{t("Compare")}</TxButton>
             <TxButton size="sm" disabled={working} onClick={() => void run(() => documents.useSaved(item))}>{t("Use saved version")}</TxButton>
@@ -44,8 +47,8 @@ export function Recovery({ compare, onOpened }: { compare(request: CompareReques
           </TxRow>)}
         </TxSection>}
       </div>}
-    </TxPanel>
-    <TxDialog open={!!discard} onOpenChange={open => { if (!open && !working) setDiscard(null); }} title={t("Discard unsaved changes")} footer={<><TxButton disabled={working} onClick={() => setDiscard(null)}>{t("Cancel")}</TxButton><TxButton variant="primary" disabled={working} onClick={() => { const item = discard; if (item) void run(async () => { await documents.open(item.source, undefined, false); await documents.resolve(item.documentId, "external"); setDiscard(null); await refresh(); }); }}>{t("Discard")}</TxButton></>}>
+    </div>
+    <TxDialog open={!!discard} onOpenChange={open => { if (!open && !working) setDiscard(null); }} title={t("Discard unsaved changes")} footer={<><TxButton disabled={working} onClick={() => setDiscard(null)}>{t("Cancel")}</TxButton><TxButton variant="primary" disabled={working} onClick={() => { const item = discard; if (item) void run(async () => { await documents.discard(item.documentId); setDiscard(null); await refresh(); }); }}>{t("Discard")}</TxButton></>}>
       <p>{discard && t("Discard the unsaved changes to {name}? The saved file is kept.", { name: fileName(discard.name) })}</p>
       {error && <TxAlert title={t("Changes were not discarded")}>{error}</TxAlert>}
     </TxDialog>

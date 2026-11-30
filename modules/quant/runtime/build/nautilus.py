@@ -54,8 +54,8 @@ OFFICIAL = "official:"
 
 # Cargo features compiled into every published wheel.
 # Dropping unused adapters (betfair, redis, hypersync, ...) would shorten the
-# build, but changes the native API surface: verify the
-# trimmed set together with the next patch before publishing it.
+# build, but changes the native API surface: 裁剪待下次补丁时验证 (verify the
+# trimmed set together with the next patch before publishing it).
 FEATURES = [
     "extension-module",
     "arrow",
@@ -201,6 +201,20 @@ def environment(python, jobs):
         # Keep Git (patching and any build script) from discovering the TALYX repository.
         "GIT_CEILING_DIRECTORIES": str(WORK),
     })
+    default_work = REPO / "output/native-build/nautilus"
+    remaps = ["-C", "link-arg=/PDBALTPATH:%_PDB%"]
+    for folder, alias in ((default_work, "/build"), (CACHE, "/cache"), (REPO, "/src"), (Path(os.environ.get("USERPROFILE", "")), "/home")):
+        if not str(folder):
+            continue
+        raw = str(folder.resolve())
+        for form in dict.fromkeys((raw, raw.replace("\\", "/"))):
+            remaps.append(f"--remap-path-prefix={form}={alias}")
+    existing_rustflags = env.get("RUSTFLAGS", "").strip()
+    env["RUSTFLAGS"] = " ".join([*([existing_rustflags] if existing_rustflags else []), *remaps])
+    # Also remap C/C++ __FILE__ macros built by cc-rs (e.g. mimalloc/ring/zstd) if MSVC supports /d1trimfile.
+    c_trims = " ".join(f"/d1trimfile:{p.resolve()}=" for p in (default_work, CACHE, REPO) if str(p))
+    env["CFLAGS"] = (env.get("CFLAGS", "") + " " + c_trims).strip()
+    env["CXXFLAGS"] = (env.get("CXXFLAGS", "") + " " + c_trims).strip()
     receipt = {"tool_lock_sha256": digest(TOOL_LOCK), "rustc": versions["rustc"] + " (build/tools.json)",
                "compiler": f"MSVC {msvc.name} Hostx64/x64 (tools/native-build/assets.lock.json)",
                "maturin": versions["maturin"] + " (build/tools.json)", "jobs": jobs, "profile": PROFILE}
@@ -272,6 +286,20 @@ def pack_stubs(wheel, source):
         raise RuntimeError("Generated native typing is absent")
     for path in stubs:
         entries[path.relative_to(source).as_posix()] = path.read_bytes()
+    # Scrub local build/repository/profile paths from generated CycloneDX SBOM metadata.
+    scrub_pairs = []
+    for folder, alias in ((WORK, "/build"), (CACHE, "/cache"), (REPO, "/src"), (Path(os.environ.get("USERPROFILE", "")), "/home")):
+        if not str(folder):
+            continue
+        raw = str(folder.resolve())
+        for form in dict.fromkeys((raw.replace("\\", "/"), raw, raw.replace("\\", "\\\\"))):
+            scrub_pairs.append((form, alias))
+    for name in list(entries):
+        if ".dist-info/sboms/" in name and name.endswith(".json"):
+            text = entries[name].decode("utf-8")
+            for src_path, alias in scrub_pairs:
+                text = text.replace(src_path, alias)
+            entries[name] = text.encode("utf-8")
     records = io.StringIO(newline="")
     writer = csv.writer(records, lineterminator="\n")
     for name, payload in sorted(entries.items()):
@@ -640,9 +668,9 @@ def main():
     step = commands.add_parser("tools", help="download and check the fixed toolchain only")
     step.set_defaults(handler=tools)
     args = parser.parse_args()
-    WORK = args.work_dir.resolve()
+    WORK = Path(os.path.abspath(args.work_dir))
     SOURCE, STAGE, WHEELS = WORK / 'source', WORK / 'stage', WORK / 'wheels'
-    TARGET = args.target_dir.resolve() if args.target_dir else WORK / 'target'
+    TARGET = Path(os.path.abspath(args.target_dir)) if args.target_dir else WORK / 'target'
     WORK.mkdir(parents=True, exist_ok=True)
     args.handler(args)
 

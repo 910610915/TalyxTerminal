@@ -1,6 +1,6 @@
 /* One chart's stream data, held in place: bars, indicator rows and comparison values grow row by row; the chart view reads
    them directly. Listeners hear what changed so each piece redraws only itself. Document, status and errors go to the store. */
-import { appendBars, emptyBars, putBar, truncateBars, type Bars } from "./engine/bars";
+import { appendBars, barAt, emptyBars, putBar, truncateBars, type Bar, type Bars } from "./engine/bars";
 import type { IndicatorData } from "./engine/indicatorView";
 import { withDrawingChanges } from "./engine/pinePrimitives";
 import type { PriceFormat } from "./engine/precision";
@@ -31,6 +31,9 @@ export class ChartFeed {
   /** Bars arrived for this window yet (a chart shows nothing before its first replace). */
   loaded = false;
   private windowRows = 0;
+  /** Live forming bar tracked separately from closed bars so delayed closed appends never collide with a newer forming tick. */
+  private forming: Bar | null = null;
+  private hasForming = false;
   get completeWindow(): boolean { return this.loaded && this.bars.time.length >= this.windowRows; }
   readonly indicators = new Map<string, IndicatorData>();
   readonly comparisons = new Map<string, ComparisonData>();
@@ -39,9 +42,28 @@ export class ChartFeed {
   listen(listener: (event: FeedEvent) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   private emit(event: FeedEvent): void { for (const listener of this.listeners) listener(event); }
 
+  private stripForming(): void {
+    if (!this.hasForming) return;
+    truncateBars(this.bars, Math.max(0, this.bars.time.length - 1));
+    this.hasForming = false;
+  }
+
+  private applyForming(): void {
+    if (!this.forming) return;
+    const last = this.bars.time.length - 1;
+    if (last >= 0 && this.forming.time <= this.bars.time[last]) {
+      this.forming = null;
+      this.hasForming = false;
+      return;
+    }
+    putBar(this.bars, this.forming);
+    this.hasForming = true;
+  }
+
   takeBars(item: BarsItem): void {
     const wasComplete = this.completeWindow;
     const rows: Bars = { time: item.time, closeTime: item.closeTime, open: item.open, high: item.high, low: item.low, close: item.close, volume: item.volume };
+    let insertedBeforeForming = false;
     if (item.op === "replace") {
       // Indicator and comparison rows line up with the old window: until their own replace for this window arrives, each
       // row stands at its bar's place in the new one (Market's newest page, then its whole window: nothing blinks out), and
@@ -53,6 +75,8 @@ export class ChartFeed {
         data.drawings = null;
       }
       for (const data of this.comparisons.values()) data.value = moved(data.value, places);
+      this.forming = null;
+      this.hasForming = false;
       this.bars = rows;
       this.priceFormat = item.priceFormat!;
       this.hasMoreBefore = item.hasMoreBefore === true;
@@ -60,11 +84,23 @@ export class ChartFeed {
       this.boxSize = item.boxSize ?? null;
       this.loaded = true;
       this.windowRows = item.windowRows ?? rows.time.length;
-    } else {
-      if (item.op === "splice") truncateBars(this.bars, item.start!);
+    } else if (item.op === "splice") {
+      this.forming = null;
+      this.hasForming = false;
+      truncateBars(this.bars, item.start!);
       appendBars(this.bars, rows);
+    } else {
+      const hadForming = this.hasForming;
+      this.stripForming();
+      const lastClosed = this.bars.time.length ? this.bars.time[this.bars.time.length - 1] : -Infinity;
+      for (let index = 0; index < rows.time.length; index++) {
+        if (rows.time[index] < lastClosed) continue;
+        putBar(this.bars, barAt(rows, index));
+      }
+      this.applyForming();
+      insertedBeforeForming = hadForming && this.hasForming;
     }
-    this.emit({ kind: "bars", replace: item.op === "replace" || !wasComplete && this.completeWindow });
+    this.emit({ kind: "bars", replace: item.op === "replace" || insertedBeforeForming || !wasComplete && this.completeWindow });
   }
 
   /** Market's price increment arrived after the bars: the format changes, the bars stay. */
@@ -84,6 +120,8 @@ export class ChartFeed {
       new one loads. */
   reset(revision: number): void {
     this.seriesSince = revision;
+    this.forming = null;
+    this.hasForming = false;
     this.bars = emptyBars();
     this.hasMoreBefore = false; this.limitReached = false; this.loaded = false;
     for (const data of this.indicators.values()) Object.assign(data, { values: {}, colors: {}, drawings: null });
@@ -93,7 +131,11 @@ export class ChartFeed {
 
   takeUpdate(item: Extract<ChartItem, { type: "update" }>): void {
     this.lastReceivedAt = Date.now();
-    putBar(this.bars, item.bar);
+    const lastClosedIndex = this.hasForming ? this.bars.time.length - 2 : this.bars.time.length - 1;
+    if (lastClosedIndex >= 0 && item.bar.time <= this.bars.time[lastClosedIndex]) return;
+    this.stripForming();
+    this.forming = item.bar;
+    this.applyForming();
     this.emit({ kind: "bars", replace: false });
   }
 
@@ -101,7 +143,7 @@ export class ChartFeed {
     let data = this.indicators.get(item.instanceId);
     if (item.op === "replace" || !data) {
       // Every replace names behindChart and noScale; rows without a replace before them have no meta, so they draw nothing.
-      const next = { meta: item.meta ?? data?.meta ?? [], values: item.values, colors: item.colors, drawings: item.drawings ?? data?.drawings ?? null,
+      const next = { meta: item.meta ?? data?.meta ?? [], values: item.values, colors: item.colors, drawings: item.drawings ?? null,
         behindChart: item.behindChart ?? data?.behindChart ?? false, noScale: item.noScale ?? data?.noScale ?? false };
       // In place, so an indicator view built on this object sees the new rows when it rebuilds.
       if (data) Object.assign(data, next); else this.indicators.set(item.instanceId, next);
@@ -145,10 +187,17 @@ export class ChartFeed {
 
   dropIndicator(id: string): void { this.indicators.delete(id); }
 
-  /** Rows line up one to one with the bars; new rows are at the end. */
+  /** Rows line up one to one with the bars; binary search avoids O(N^2) on chunked 30k-bar replaces. */
   private rowOf(time: number): number {
     const times = this.bars.time;
-    for (let index = times.length - 1; index >= 0 && times[index] >= time; index--) if (times[index] === time) return index;
+    let low = 0, high = times.length - 1;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      const value = times[mid];
+      if (value === time) return mid;
+      if (value < time) low = mid + 1;
+      else high = mid - 1;
+    }
     throw new Error("An indicator row has no bar at its time");
   }
 }

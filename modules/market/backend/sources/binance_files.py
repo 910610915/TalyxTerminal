@@ -253,7 +253,12 @@ class BinanceFiles:
             info = ((await self.source.markets("binance")).get(record["symbol"]) or {}).get("info") or {}
             if info.get("onboardDate"):
                 onboard = int(info["onboardDate"]) * MS
-        segments = await self.segments(record, onboard)
+        if fam != "spot" and record.get("retiredAt") is None and onboard is not None and start >= onboard and (
+            file is None or kind != "bars"
+        ):
+            segments = {"segments": [[onboard, None]], "none": []}
+        else:
+            segments = await self.segments(record, onboard)
         lower, upper = bounds(segments, record.get("retiredAt"))
         if (upper is not None and start >= upper) or (lower is not None and end <= lower):
             return empty_history("source_has_none")
@@ -397,7 +402,13 @@ def _metric_columns(rows: list[list[str]], kind: str) -> dict:
     for name in METRICS[kind]:
         index = header.index(name)
         columns[_column(kind, name)] = np.asarray(
-            [float(row[index]) if row[index] not in ("", None) else np.nan for row in rows])
+            [float(row[index]) if row[index] not in ("", None) else np.nan for row in rows], dtype=np.float64)
+    metric_cols = [columns[_column(kind, name)] for name in METRICS[kind]]
+    if metric_cols and len(columns["time"]):
+        valid = np.zeros(len(columns["time"]), dtype=bool)
+        for arr in metric_cols:
+            valid |= ~np.isnan(arr)
+        columns = bars.take(columns, valid)
     return bars.sort_unique(columns)
 
 

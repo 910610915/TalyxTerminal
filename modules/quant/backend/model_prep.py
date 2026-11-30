@@ -346,7 +346,7 @@ def expand(params, vary):
     return groups
 
 
-def library_table(library, version_id, info, path, known_by=None):
+def library_table(library, version_id, info, path, known_by=None, *, cutoff=None):
     """A library version's values on these names as the research process reads them (label, column, value, availableAt)."""
     columns = {item["instrumentId"]: item["column"] for item in info["instruments"]}
     # Read as a table (not row by row through `read_values`: millions of rows made of dicts took seconds), in the order `read_values` gives.
@@ -355,6 +355,8 @@ def library_table(library, version_id, info, path, known_by=None):
     if not table.empty:
         first = sorted(set(table["field"]))[0]
         table = table[(table["field"] == first) & table["instrument"].isin(columns)]
+        if cutoff is not None:
+            table = table[table["availableAt"].astype("int64") <= int(cutoff)]
     available = table["availableAt"].astype("int64")
     if known_by is not None and not table.empty:
         # A library update runs after its inputs made their values: what was known by then counts as known at the bar it is about, so the model
@@ -394,16 +396,16 @@ def concept_sources(library):
     return out
 
 
-async def prepare_inputs(services, rows, info, directory, known_by=None):
+async def prepare_inputs(services, rows, info, directory, known_by=None, *, cutoff=None):
     """Capture run metadata on its SQLite owner, then build the large input tables off the event loop."""
     records = {row["ref"]: services.factors.read(row["ref"]) for row in rows if row.get("source") == "run"}
     frozen = SimpleNamespace(library=services.library)
     if records:
         frozen.factors = SimpleNamespace(read=records.__getitem__, directory=services.factors.directory)
-    return await asyncio.to_thread(resolve_inputs, frozen, rows, info, directory, known_by)
+    return await asyncio.to_thread(resolve_inputs, frozen, rows, info, directory, known_by, cutoff=cutoff)
 
 
-def resolve_inputs(services, rows, info, directory, known_by=None):
+def resolve_inputs(services, rows, info, directory, known_by=None, *, cutoff=None):
     """The inputs table as the research process takes them (`model_data.Input`), each pinned to what it is now: a library version (its
     values exported beside the run), a factor run's formula or kept values, a built-in set, a Market field, a function in the code."""
     directory = Path(directory)
@@ -420,7 +422,7 @@ def resolve_inputs(services, rows, info, directory, known_by=None):
             except ContractError as error:
                 raise ContractError("invalid_input", t("{name}: version not found; choose a version.", name=name or ref)) from error
             summary = services.library.read_version(version["id"])
-            path = library_table(services.library, version["id"], info, directory / f"{identity}.parquet", known_by)
+            path = library_table(services.library, version["id"], info, directory / f"{identity}.parquet", known_by, cutoff=cutoff)
             out.append({"id": identity, "name": name or summary["name"], "source": source, "ref": version["id"], "path": path})
             pins.append({"input": identity, "name": summary["name"], "versionId": version["id"], "version": summary["version"], "kind": summary["kind"]})
         elif source == "run":

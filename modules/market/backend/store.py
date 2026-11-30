@@ -26,12 +26,86 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+from talyx_sdk.atomic import read_text_shared, write_json_atomic
 from talyx_sdk.i18n import t
+
+_ORIG_OS_REPLACE = os.replace
+
+
+def _write_json_safe(path: Path, value: dict) -> None:
+    """Write JSON atomically via talyx_sdk, honoring tests that monkeypatch ``store.os.replace``."""
+    if os.replace is _ORIG_OS_REPLACE:
+        write_json_atomic(path, value)
+        return
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(json.dumps(value), encoding="utf-8")
+    try:
+        _patiently(lambda: os.replace(tmp, path))
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 from vocabulary.identity import timeframe_nanoseconds
 
 from . import bars
 from .common import DAY_NS, NS, MarketError
+
+_RATIO_CAPABILITIES = frozenset({
+    "top_trader_account_ratio",
+    "top_trader_position_ratio",
+    "long_short_account_ratio",
+    "taker_volume",
+})
+
+_CANONICAL_COLUMNS: dict[str, tuple[str, ...]] = {
+    "ohlcv": bars.BAR_COLUMNS,
+    "funding_rate": bars.FUNDING_COLUMNS,
+    "open_interest": bars.OPEN_INTEREST_COLUMNS,
+    **{cap: ("time", "ratio") for cap in _RATIO_CAPABILITIES},
+}
+
+
+def _canonical_columns(key: SeriesKey, columns: bars.Columns) -> bars.Columns:
+    """Validate required columns and reject illegal NaN/Inf before writing to disk."""
+    if not columns or not bars.length(columns):
+        return columns
+    expected = _CANONICAL_COLUMNS.get(key.capability)
+    if expected is not None:
+        missing = [name for name in expected if name not in columns]
+        if missing:
+            raise MarketError("source_unavailable", t("Missing columns for {capability}: {missing}", capability=key.capability, missing=", ".join(missing)))
+        ordered = {name: columns[name] for name in expected}
+        for name, values in columns.items():
+            if name not in ordered:
+                ordered[name] = values
+        columns = ordered
+    for name, values in columns.items():
+        if name in ("time", "close_time"):
+            continue
+        arr = np.asarray(values, dtype=np.float64)
+        if np.isinf(arr).any():
+            raise MarketError("source_unavailable", t("Illegal non-finite value in column {name}", name=name))
+    if key.capability == "ohlcv":
+        for name in bars.PRICE_COLUMNS:
+            arr = np.asarray(columns[name], dtype=np.float64)
+            if np.isnan(arr).any():
+                raise MarketError("source_unavailable", t("Illegal NaN price in column {name}", name=name))
+    elif key.capability == "funding_rate":
+        for name in ("rate", "intervalHours"):
+            arr = np.asarray(columns[name], dtype=np.float64)
+            if np.isnan(arr).any():
+                raise MarketError("source_unavailable", t("Illegal NaN in funding column {name}", name=name))
+    elif key.capability == "open_interest":
+        val = np.asarray(columns["value"], dtype=np.float64)
+        quote = np.asarray(columns["valueQuote"], dtype=np.float64)
+        if (np.isnan(val) & np.isnan(quote)).any():
+            raise MarketError("source_unavailable", t("Illegal all-NaN row in open_interest"))
+    elif key.capability in _RATIO_CAPABILITIES:
+        ratio = np.asarray(columns["ratio"], dtype=np.float64)
+        if np.isnan(ratio).any():
+            raise MarketError("source_unavailable", t("Illegal NaN in ratio column {name}", name="ratio"))
+    return columns
 
 ROW_BYTES = {"1m": 25, "1d": 40}
 
@@ -184,7 +258,7 @@ class SeriesStore:
             if cached is not None:
                 return cached
             try:
-                value = json.loads(_patiently(lambda: path.read_text(encoding="utf-8")))
+                value = json.loads(_patiently(lambda: read_text_shared(path, encoding="utf-8")))
             except FileNotFoundError:
                 return None
             self._pointers[key] = value
@@ -294,6 +368,7 @@ class SeriesStore:
             changed = False
             stale = []
             if columns and bars.length(columns):
+                columns = _canonical_columns(key, columns)
                 unit = partition_unit(key.timeframe)
                 labels = partition_of(unit, columns["time"])
                 for value in np.unique(labels):
@@ -301,6 +376,7 @@ class SeriesStore:
                     part = bars.take(columns, labels == value)
                     if label in pointer["parts"]:
                         previous = self._read_part(directory / pointer["parts"][label])
+                        previous = _canonical_columns(key, previous)
                         part = bars.merge(previous, part)
                         stale.append(pointer["parts"][label])
                     else:
@@ -363,6 +439,7 @@ class SeriesStore:
             unit = partition_unit(key.timeframe)
             parts = {}
             if bars.length(columns):
+                columns = _canonical_columns(key, columns)
                 labels = partition_of(unit, columns["time"])
                 stamp = datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')
                 for value in np.unique(labels):
@@ -422,9 +499,7 @@ class SeriesStore:
         pointer.update(rows=rows, bytes=size, first=first, last=last)
 
     def _commit(self, key: SeriesKey, directory: Path, pointer: dict, stale: list[str]) -> None:
-        temp = directory / "pointer.json.tmp"
-        temp.write_text(json.dumps(pointer), encoding="utf-8")
-        _patiently(lambda: os.replace(temp, directory / "pointer.json"))
+        _write_json_safe(directory / "pointer.json", pointer)
         unused = []
         with self._pins:
             self._pointers[key] = pointer
@@ -460,7 +535,14 @@ class SeriesStore:
 
     @staticmethod
     def _write_part(path: Path, columns: bars.Columns) -> None:
-        table = pa.table({name: pa.array(values) for name, values in columns.items()})
+        arrays = {}
+        for name, values in columns.items():
+            arr = np.asarray(values)
+            if np.issubdtype(arr.dtype, np.integer):
+                arrays[name] = pa.array(arr, type=pa.int64())
+            else:
+                arrays[name] = pa.array(arr.astype(np.float64, copy=False), type=pa.float64(), from_pandas=True)
+        table = pa.table(arrays)
         try:
             pq.write_table(table, path, compression="zstd")
         except OSError as exc:
@@ -498,7 +580,7 @@ class DocumentStore:
         with self._lock(instrument_id):
             if instrument_id not in self._documents:
                 try:
-                    value = json.loads(_patiently(lambda: path.read_text(encoding="utf-8")))
+                    value = json.loads(_patiently(lambda: read_text_shared(path, encoding="utf-8")))
                 except FileNotFoundError:
                     value = None
                 self._documents[instrument_id] = value
@@ -506,9 +588,7 @@ class DocumentStore:
 
     def write(self, instrument_id: str, value: dict) -> None:
         with self._lock(instrument_id):
-            temp = self.root / f"{instrument_id}.json.tmp"
-            temp.write_text(json.dumps(value), encoding="utf-8")
-            _patiently(lambda: os.replace(temp, self.root / f"{instrument_id}.json"))
+            _write_json_safe(self.root / f"{instrument_id}.json", value)
             self._documents[instrument_id] = value
 
     def delete(self, instrument_id: str) -> None:

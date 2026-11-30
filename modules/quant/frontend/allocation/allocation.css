@@ -5,7 +5,9 @@
 .al-dim { color: var(--tx-text-3); }
 .al-up { color: var(--tx-up); }
 .al-down { color: var(--tx-down); }
-.al-inline { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.al-inline { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.al-inline > * { min-width: 56px; flex: 1 1 56px; }
+.tx-params-row select { min-width: 112px; }
 .al-link { background: none; border: 0; padding: 0; color: var(--tx-text-2); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; font: inherit; }
 .al-bad .tx-params-row { box-shadow: inset 2px 0 var(--tx-ember); background: var(--tx-ember-wash); }
 .al-flash { animation: al-flash 1.4s ease-out; }

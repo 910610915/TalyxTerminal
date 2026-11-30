@@ -144,7 +144,7 @@ class LibraryLoop:
     async def cycle(self):
         """One round: every version that is due, inputs first; returns when all of them finished."""
         now = self.clock()
-        order = self.due_now(now)
+        order = await asyncio.to_thread(self.due_now, now)
         tasks = {}
         for version in order:
             inputs = [tasks[entry["versionId"]] for entry in version["meta"].get("inputs") or [] if entry["versionId"] in tasks]
@@ -199,30 +199,30 @@ class LibraryLoop:
         """One update of one version at a time; any failure leaves the version at Failed instead of ending the loop."""
         if inputs:
             await asyncio.gather(*inputs, return_exceptions=True)
-        found = self.store.version(version_id)
+        found = await asyncio.to_thread(self.store.version, version_id)
         async with self.queue.slot(owner="library:" + version_id, label=f"{(found['meta'].get('origin') or {}).get('objectName') or 'Library'} update", interactive=False,
                                    memory=self.memory_of(found)):
             if version_id in self.running:
                 self.running[version_id]["startedAt"] = self.clock()
             item_id = found["item_id"]
-            before = self.state_of(item_id)
+            before = await asyncio.to_thread(self.state_of, item_id)
             try:
                 await self.advance(version_id)
             except asyncio.CancelledError:
                 if version_id in self.cancelled:
                     self.cancelled.discard(version_id)
-                    self.store.log_update(version_id, "cancelled", "Cancelled by you before it finished; nothing was added. It is tried again at the next check.")
-                    version = self.store.version(version_id)
-                    self.store.mark(version_id, pending={**(version["pending"] or {"label": None, "tries": 0, "firstSeen": self.clock()}), "nextAt": self.clock() + RETRY})
+                    await asyncio.to_thread(self.store.log_update, version_id, "cancelled", "Cancelled by you before it finished; nothing was added. It is tried again at the next check.")
+                    version = await asyncio.to_thread(self.store.version, version_id)
+                    await asyncio.to_thread(self.store.mark, version_id, pending={**(version["pending"] or {"label": None, "tries": 0, "firstSeen": self.clock()}), "nextAt": self.clock() + RETRY})
                     self.library.publish_change(item_id, version_id)
                     return
-                self.store.log_update(version_id, "interrupted", "The module or Host stopped before the update completed.")
+                await asyncio.to_thread(self.store.log_update, version_id, "interrupted", "The module or Host stopped before the update completed.")
                 raise
             except UpdateFailure as failure:
                 await self.fail(version_id, failure.message, failure.details)
             except ContractError as error:
                 if error.code in {"interrupted", "cancelled", "expired", "provider_unloaded"}:
-                    self.store.log_update(version_id, "interrupted" if error.code == "provider_unloaded" else error.code, error.message)
+                    await asyncio.to_thread(self.store.log_update, version_id, "interrupted" if error.code == "provider_unloaded" else error.code, error.message)
                 else:
                     await self.fail(version_id, error.message, {"code": error.code, **({"details": error.details} if error.details else {})})
             except Exception as error:  # a background task's last boundary: whatever broke is shown on the item, never lost with the task
@@ -236,7 +236,7 @@ class LibraryLoop:
 
     # --- one update -------------------------------------------------------------------------------------------------------
     async def advance(self, version_id):
-        version = self.store.version(version_id)
+        version = await asyncio.to_thread(self.store.version, version_id)
         meta = version["meta"]
         timeframe = meta["info"]["timeframe"]
         now = self.clock()
@@ -249,32 +249,32 @@ class LibraryLoop:
         due = [bar for bar in closed if cursor is None or bar[0] > cursor]
         if not due:
             if version["pending"] is not None:
-                self.store.mark(version_id, pending=None)
+                await asyncio.to_thread(self.store.mark, version_id, pending=None)
             return
         # A bar counts as seen when its round queued the update: waiting in the queue behind other updates never makes a value late.
         queued = min(now, (self.running.get(version_id) or {}).get("queuedAt") or now)
         for bar in due:
             self.seen.setdefault((version_id, bar[0]), queued)
-        periods, blocked = [], self.blocked(meta, due)
+        periods, blocked = [], await asyncio.to_thread(self.blocked, meta, due)
         for label, why in blocked.items():
             bar = next(item for item in due if item[0] == label)
             periods.append({"label": label, "due_at": bar[2] + DELAY, "result": "up", "names": 0, "why": why})
         makeable = [bar for bar in due if bar[0] not in blocked]
         if not makeable:
             # Its inputs may still come: look again soon, without making anything.
-            self.store.put_periods(version_id, periods, pending={"label": due[-1][0], "firstSeen": self.seen[(version_id, due[-1][0])], "tries": 0,
+            await asyncio.to_thread(self.store.put_periods, version_id, periods, pending={"label": due[-1][0], "firstSeen": self.seen[(version_id, due[-1][0])], "tries": 0,
                                                                   "nextAt": now + BACKOFF[2], "dueAt": due[-1][2] + DELAY, "upstream": True})
             return
         newest = makeable[-1][0]
         pending = version["pending"] if version["pending"] and version["pending"].get("label") == newest else None
         attempt = (pending or {}).get("tries", 0)
         self.attempting[version_id] = [(bar[0], bar[2] + DELAY) for bar in makeable]
-        self.store.begin_update(version_id)
+        await asyncio.to_thread(self.store.begin_update, version_id)
         started = self.clock()
         made = await self.producer(version).make(version, through=newest, after=cursor, now=now, attempt=attempt, due=makeable[-1][2])
         if made.peak:
-            self.store.merge_meta(version_id, peakMemory=int(made.peak))
-        self.name_new_instruments(version, made)
+            await asyncio.to_thread(self.store.merge_meta, version_id, peakMemory=int(made.peak))
+        await asyncio.to_thread(self.name_new_instruments, version, made)
         now = self.clock()
         took = round((now - started) / 1000, 2)
         rows = made.rows[(made.rows["datetime"] <= newest) & ((made.rows["datetime"] > cursor) if cursor is not None else True)]
@@ -307,7 +307,7 @@ class LibraryLoop:
         for bar, why in missing:
             periods.append({"label": bar[0], "due_at": bar[2] + DELAY, "result": "miss", "names": 0, "tries": attempt + 1, "why": why})
         moved = max([bar[0] for bar in produced] + [bar[0] for bar, _ in missing], default=None)
-        streak = self.streak(version_id, periods)
+        streak = await asyncio.to_thread(self.streak, version_id, periods)
         fields["misses"] = streak
         if streak >= EXPIRES_AFTER:
             fields["state"] = "expired"
@@ -319,12 +319,12 @@ class LibraryLoop:
             await asyncio.to_thread(self.store.append_values, version_id, frame, cursor=moved, expected_cursor=cursor, periods=periods, after=after, points=points,
                                     fields=fields)
         elif moved is not None:
-            self.store.put_periods(version_id, periods, cursor=moved, **fields)
+            await asyncio.to_thread(self.store.put_periods, version_id, periods, cursor=moved, **fields)
         else:
-            self.store.put_periods(version_id, periods, **fields)
+            await asyncio.to_thread(self.store.put_periods, version_id, periods, **fields)
         if fields["state"] == "expired":
-            self.store.log_update(version_id, "expired", f"No new bars from the source for {streak} periods; production stopped.")
-        self.store.finish_update(version_id)
+            await asyncio.to_thread(self.store.log_update, version_id, "expired", f"No new bars from the source for {streak} periods; production stopped.")
+        await asyncio.to_thread(self.store.finish_update, version_id)
         if constant is not None:
             self.attempting.pop(version_id, None)
             await self.fail(version_id, "Every name has the same value", {"code": "same_value"}, labels=[constant])
@@ -417,7 +417,18 @@ class LibraryLoop:
         columns = ["datetime", "instrument", "value", "mode"]
         old = self.store.frame(version["id"], field=field, columns=columns)
         values = pd.concat([old, new.loc[new["field"] == field, columns]], ignore_index=True)
-        scheduled = values.loc[values["mode"] == "scheduled", "datetime"].unique()
+        published_through = meta.get("publishedThrough")
+        created_at = version.get("created_at")
+        # Both on-time scheduled updates and post-publication delayed/catch-up updates count toward settled performance.
+        # Only pre-publication history and backfill of bars due before publication are excluded.
+        post_pub = values["mode"].isin(("scheduled", "catch_up"))
+        if published_through is not None:
+            post_pub &= values["datetime"] > int(published_through)
+        if created_at is not None:
+            timeframe = (meta.get("info") or {}).get("timeframe")
+            bar_ms = period_ms(timeframe) if timeframe else DAY
+            post_pub &= (values["mode"] == "scheduled") | ((values["datetime"] + bar_ms) >= int(created_at))
+        scheduled = values.loc[post_pub, "datetime"].unique()
         through = version["created_at"]
         annualization = meta["info"]["annualization"]
         if (meta.get("publication") or {}).get("kind") == "allocation":
@@ -442,12 +453,12 @@ class LibraryLoop:
                                      annualization=annualization, realised=realised, ahead=horizon.get("ahead"))
 
     async def fail(self, version_id, message, details, labels=None):
-        version = self.store.version(version_id)
+        version = await asyncio.to_thread(self.store.version, version_id)
         now = self.clock()
         labels = self.attempting.pop(version_id, []) if labels is None else labels
         if version["state"] == "delisted" or version["archived_at"] is not None:
             # Stopped while this update ran: the failure goes in the log, nothing more (no failed periods, no retry, no notice of a failure).
-            self.store.log_update(version_id, "failed", message, failure={"label": labels[-1][0] if labels else None, "location": details.get("location"),
+            await asyncio.to_thread(self.store.log_update, version_id, "failed", message, failure={"label": labels[-1][0] if labels else None, "location": details.get("location"),
                                                                           "traceback": details.get("traceback"), "output": details.get("output")})
             return
         tries = ((version["failure"] or {}).get("tries") or 0) + 1
@@ -459,12 +470,12 @@ class LibraryLoop:
             self.next_at.pop(version_id, None)
         failure = {"message": message, "at": now, "tries": tries, "retryAt": again, "location": location, "code": details.get("code")}
         periods = [{"label": label, "due_at": due_at, "result": "fail", "names": 0, "tries": tries, "why": message + where} for label, due_at in labels]
-        self.store.put_periods(version_id, periods, state="failed", failure=failure, retry_after=again)
-        self.store.log_update(version_id, "failed", message, failure={"label": labels[-1][0] if labels else None, "location": location,
+        await asyncio.to_thread(self.store.put_periods, version_id, periods, state="failed", failure=failure, retry_after=again)
+        await asyncio.to_thread(self.store.log_update, version_id, "failed", message, failure={"label": labels[-1][0] if labels else None, "location": location,
                                                                       "traceback": details.get("traceback"), "output": details.get("output")})
         if version["state"] != "failed":
-            summary = self.store.summary_of(version["item_id"])
-            occupants = [row["workspace_id"] for row in self.store.users(version_id)]
+            summary = await asyncio.to_thread(self.store.summary_of, version["item_id"])
+            occupants = [row["workspace_id"] for row in await asyncio.to_thread(self.store.users, version_id)]
             for workspace in dict.fromkeys(item for item in (version["workspace_id"], *occupants) if item):
                 self.records.put("qlibevent", {"id": f"library_update_failed:{version_id}:{now}:{workspace}", "type": "library_update_failed", "workspaceId": workspace,
                                                "itemId": version["item_id"], "versionId": version_id, "name": summary["name"], "version": version["version"], "message": message})
@@ -476,7 +487,7 @@ class LibraryLoop:
 
     async def report(self, item_id, before):
         """Tell the user when an item starts failing, missing, weakening or drifting, and when it recovers: once per change."""
-        after = self.state_of(item_id)
+        after = await asyncio.to_thread(self.state_of, item_id)
         if after is None or before is None or after["state"] == before["state"]:
             return
         name = f"{after['name']} v{after['shownVersion']}"

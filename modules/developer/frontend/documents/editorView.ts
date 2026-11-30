@@ -33,7 +33,28 @@ export function mountDocumentEditor(node: HTMLElement, ctx: ModuleContext) {
     marks?.dispose(); marks = undefined; editor?.dispose(); releaseView(); documentId = id; positioned = undefined;
     releaseView = documents.registerView(viewId, id, () => { if (ctx.viewRef?.parentPanel) return ctx.platform.panels.close(ctx.viewRef.parentPanel); dispose(); }, ctx.viewRef?.parentPanel?.mountId);
     node.textContent = "";
-    editor = createEditor(node, model, { readOnly: true, onSave: () => { void documents.save(id).catch(error => documents.report(error)); } });
+    editor = createEditor(node, model, {
+      readOnly: true,
+      onSave: () => {
+        if (!documentId || props.readOnly || documents.snapshot(documentId).readOnly) return;
+        void documents.save(documentId).catch(error => documents.report(error));
+      },
+    });
+    documents.registerEditorJump(editor, (targetId, position) => {
+      void documents.model(targetId).then(targetModel => {
+        if (disposed || !editor) return;
+        releaseView();
+        documentId = targetId;
+        releaseView = documents.registerView(viewId, targetId, () => { if (ctx.viewRef?.parentPanel) return ctx.platform.panels.close(ctx.viewRef.parentPanel); dispose(); }, ctx.viewRef?.parentPanel?.mountId);
+        editor.setModel(targetModel);
+        editor.updateOptions({ readOnly: Boolean(props.readOnly) || documents.snapshot(targetId).readOnly });
+        if (position) {
+          editor.revealLineInCenter(position.line);
+          editor.setPosition({ lineNumber: position.line, column: position.column ?? 1 });
+          editor.focus();
+        }
+      }).catch(error => documents.report(error));
+    });
     marks = await showMarks(editor, `view:${viewId}`);
     if (disposed || current !== turn) return;
     applyProps();

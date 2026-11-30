@@ -32,15 +32,33 @@ export function ImportDialog({ onClose, onImported }: { onClose: () => void; onI
       .catch(error => setProblem(errorText(error))).finally(() => setBusy(false));
   };
   const readable = (files ?? []).filter(file => !file.problem);
+  const uniqueTotal = new Set((files ?? []).map(file => file.file)).size;
+  const uniqueReadable = new Set(readable.map(file => file.file)).size;
   const unmatched = readable.filter(file => !file.instrumentId).length;
   const kinds = new Set(readable.map(file => file.timeframe)).size;
   const shown = (files ?? []).filter(file => show === "all" || (show === "matched") === Boolean(file.instrumentId))
     .sort((a, b) => Number(Boolean(a.instrumentId)) - Number(Boolean(b.instrumentId)));
+  const doneSummary = done ? (
+    done.instruments === 1
+      ? (done.rejectedCount
+        ? t("{rows} rows into 1 instrument · {rejectedCount} rows refused", { rows: done.rows.toLocaleString("en-US"), rejectedCount: done.rejectedCount })
+        : t("{rows} rows into 1 instrument", { rows: done.rows.toLocaleString("en-US") }))
+      : (done.rejectedCount
+        ? t("{rows} rows into {instruments} instruments · {rejectedCount} rows refused", { rows: done.rows.toLocaleString("en-US"), instruments: done.instruments, rejectedCount: done.rejectedCount })
+        : t("{rows} rows into {instruments} instruments", { rows: done.rows.toLocaleString("en-US"), instruments: done.instruments }))
+  ) : null;
+  const importLabel = uniqueReadable === 1
+    ? t("Import 1 file")
+    : uniqueReadable > 1
+      ? t("Import {readableCount} files", { readableCount: uniqueReadable })
+      : t("Import");
+  const summaryFiles = uniqueTotal === 1 ? t("1 file") : t("{filesCount} files", { filesCount: uniqueTotal });
+  const summaryKinds = kinds === 1 ? t("1 kind of data") : t("{kinds} kinds of data", { kinds });
   return <TxDialog open onOpenChange={value => { if (!value) onClose(); }} title={t("Import data")} size="wide" className="market-import" footer={<>
-    {done && <span className="tx-secondary tx-num">{(done.rejectedCount ? t("{rows} rows into {instruments} instruments · {rejectedCount} rows refused", { rows: done.rows.toLocaleString("en-US"), instruments: done.instruments, rejectedCount: done.rejectedCount }) : t("{rows} rows into {instruments} instruments", { rows: done.rows.toLocaleString("en-US"), instruments: done.instruments }))}</span>}
+    {doneSummary && <span className="tx-secondary tx-num">{doneSummary}</span>}
     <span className="tx-spacer" />
     <TxButton size="sm" variant="quiet" onClick={onClose}>{done ? t.c("action", "Close") : t("Cancel")}</TxButton>
-    {!done && <TxButton size="sm" variant="primary" loading={busy && files !== null} disabled={!readable.length || busy} onClick={importAll}>{readable.length ? t("Import {readableCount} files", { readableCount: readable.length }) : t("Import")}</TxButton>}
+    {!done && <TxButton size="sm" variant="primary" loading={busy && files !== null} disabled={!readable.length || busy} onClick={importAll}>{importLabel}</TxButton>}
   </>}>
     <div className="market-import-folder">
       <TxField label={t("Folder")}><TxInput value={folder} onChange={event => { setFolder(event.target.value); setFiles(null); }} placeholder={t("A folder in the workspace, or a full path")} /></TxField>
@@ -50,7 +68,7 @@ export function ImportDialog({ onClose, onImported }: { onClose: () => void; onI
     {done?.rejectedRows.length ? <div className="market-import-files">{done.rejectedRows.map(row => <div key={`${row.reason}:${row.line}`} className="tx-secondary">{t("Line {line}: {reason}", { line: row.line, reason: row.reason })}</div>)}</div> : null}
     {files && !done && <>
       <div className="market-import-summary">
-        <span className="tx-num">{t("{filesCount} files · {kinds} kinds of data", { filesCount: files.length, kinds })}</span>
+        <span className="tx-num">{summaryFiles} · {summaryKinds}</span>
         <span className="tx-spacer" />
         <TxSegmented size="sm" value={show} onChange={setShow} label={t("Show files")} options={[
           { value: "all", label: t("All") },

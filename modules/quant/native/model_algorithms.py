@@ -28,6 +28,12 @@ EPOCH_IDS = ("mlp", "lstm", "gru", "alstm", "transformer", "localformer", "tcn",
 # Trained by Qlib's own fit(dataset), one window at a time (no epoch file): see model_deep.fit_qlib.
 QLIB_FIT_IDS = ("igmtf", "add", "adarnn", "tra", "tcts", "hist")
 NEURAL_IDS = (*EPOCH_IDS, *QLIB_FIT_IDS)
+DEEP_IDS = (*NEURAL_IDS, "own")
+
+
+def is_deep(algorithm):
+    """Whether an algorithm (including custom `q.fit_network` runs) requires the PyTorch deep learning environment."""
+    return algorithm in DEEP_IDS
 
 # key, label, kind, default, help; the keys are what the experiment's params show.
 _LGB = [("lr", "Learning rate", "float", 0.05, None), ("leaves", "Leaves", "int", 210, None), ("depth", "Max depth", "int", 8, None),
@@ -74,7 +80,7 @@ def _qlib_params(key):
     drop = {"igmtf": {"batch"}, "hist": {"batch"}, "tra": {"dropout", "layers"}}.get(key, set())
     base = [item for item in _NEURAL if item[0] not in drop]
     base.insert(base.index(next(item for item in base if item[0] == "stop")) + 2, _LOOK)
-    extra = {"add": [_GAMMA, ("metric", "Early stop on", "choice", "ic", None)], "adarnn": [_DOMAINS, ("metric", "Early stop on", "choice", "ic", None)], "tra": [_STATES], "tcts": [_STEPS]}.get(key, [])
+    extra = {"add": [_GAMMA, ("metric", "Early stop on", "choice", "ic", None)], "adarnn": [_DOMAINS, ("metric", "Early stop on", "choice", "loss", None)], "tra": [_STATES], "tcts": [_STEPS]}.get(key, [])
     tail = [] if key == "tra" else [_OPT]
     start = [("base", "Start from", "text", "", "A finished LSTM or GRU run whose weights the network starts from")] if key in ("igmtf", "add", "hist") else []
     concepts = [("concepts", "Concepts", "text", "", "The concept-sector table HIST reads")] if key == "hist" else []

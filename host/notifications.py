@@ -162,6 +162,7 @@ class Toasts:
         self.toaster = self.kind = None
         self.error_type = ""
         self.reason = mark("Windows toasts are not available on this system")
+        self._lock = asyncio.Lock()
         if sys.platform == "win32":
             try:
                 module = importlib.import_module("windows_toasts")
@@ -177,13 +178,29 @@ class Toasts:
             raise ContractError("unavailable", t(self.reason, reason=self.error_type))
 
         def deliver():
-            toast = self.kind()
-            toast.text_fields = [title, message]
-            if activate is not None:
-                toast.on_activated = lambda _event: activate()
-            self.toaster.show_toast(toast)
+            last_error: OSError | None = None
+            for attempt in range(4):
+                toast = self.kind()
+                toast.text_fields = [title, message]
+                if activate is not None:
+                    toast.on_activated = lambda _event: activate()
+                try:
+                    self.toaster.show_toast(toast)
+                    return
+                except OSError as exc:
+                    # Windows WpnService wpndatabase.db SQLITE_CONSTRAINT_UNIQUE (-2018572269 / 0x87AF0013)
+                    last_error = exc
+                    if getattr(exc, "winerror", None) != -2018572269 or attempt == 3:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            if last_error is not None:
+                raise last_error
 
-        await asyncio.to_thread(deliver)
+        async with self._lock:
+            try:
+                await asyncio.to_thread(deliver)
+            except OSError as exc:
+                raise ContractError("unavailable", t("Windows toasts are unavailable: {reason}", reason=str(exc))) from exc
 
 
 class ChannelSecrets:

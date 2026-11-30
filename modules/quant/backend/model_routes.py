@@ -44,6 +44,7 @@ class DeepInstall(Input):
 class Resume(Input):
     alone: bool | None = None
     override: dict | None = None
+    epoch: int | None = None
 
 
 class RunIds(Input):
@@ -73,11 +74,11 @@ def mount_models(router: APIRouter, services):
 
     @router.get("/deep-environment")
     async def read_deep():
-        return services.packages.deep_status()
+        return await services.packages.deep_status_async()
 
     @router.post("/deep-environment/install")
     async def install_deep(body: DeepInstall):
-        return services.packages.install_deep(body.variant)
+        return await services.packages.install_deep_async(body.variant)
 
     @router.post("/deep-environment/cancel")
     async def cancel_deep():
@@ -252,14 +253,14 @@ def handle_model_actions(ctx, services):
         if args.get("part") == "packages":
             from .public_pages import complete_json
             return await complete_json(ctx, packages.status(), "packages.json")
-        return {"deep":packages.deep_status(), "kernels":services.notebooks.list_environments()}
+        return {"deep": await packages.deep_status_async(), "kernels": await services.notebooks.list_environments_async()}
 
     async def install_deep_environment(args, call):
-        packages.install_deep(args["variant"])
+        await packages.install_deep_async(args["variant"])
         await packages.deep_task
-        status = packages.deep_status()
+        status = await packages.deep_status_async()
         if status["failure"]:
-            raise ContractError("unavailable",str(status["failure"]))
+            raise ContractError("unavailable", str(status["failure"]))
         return status
 
     for fn in (read_model_figures,manage_package_install,check_model,inspect_model_input,combine_model_runs,set_model_concurrency,read_environments,install_deep_environment):

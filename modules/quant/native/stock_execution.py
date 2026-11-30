@@ -23,7 +23,7 @@ def warmup_only(item, row):
     return row['closeAt'] * 1_000_000 < item.get('executionFromNs', 0)
 
 
-def conditions(item, *, raw=False, state=None, rebuild_orders=()):
+def conditions(item, *, raw=False, state=None, rebuild_orders=(), allow_short=False):
     stock = item['stock']
     sessions = []
     for row in stock['sessions']:
@@ -53,16 +53,19 @@ def conditions(item, *, raw=False, state=None, rebuild_orders=()):
             'inputPriceOffset': format(-Decimal(mapping['offset']) / scale, 'f') if raw else '0',
             'inputPriceIncrement': row['rawPriceIncrement'] if raw else None,
             'inputVolumeScale': format(execution_volume / Decimal(row['adjustedVolume']), 'f') if raw and Decimal(row['adjustedVolume']) else '1',
+            'shareScale': '1' if raw else format(scale, 'f'),
             'executionBar': {**dict(zip(('open', 'high', 'low', 'close'), row['rawOHLC'], strict=True)), 'volume': format(execution_volume, 'f')} if raw else None})
     commission = item['stockCommission']
+    can_short = bool(allow_short) and stock['settlement']['sellAfterTradingDays'] == 0
     rules = {'minimum': str(stock['orderSize']['minimum']), 'increment': str(stock['orderSize']['increment']),
         'oddLotSellAll': stock['orderSize']['oddLotSellAll'], 'sellAfterSessions': stock['settlement']['sellAfterTradingDays'],
+        'allowShort': can_short,
         'commission': {key: commission[key] for key in ('rate', 'perShare', 'minimum', 'maximumRate')}, 'sessions': sessions}
     return {'rules': rules, 'state': state, 'rebuildOrders': list(rebuild_orders), 'rebuildSeed': item['rebuildSeed'] if rebuild_orders else None}
 
 
-def instrument_info(item, *, raw=False, state=None, rebuild_orders=()):
-    return {'execution_conditions': json.dumps(conditions(item, raw=raw, state=state, rebuild_orders=rebuild_orders), allow_nan=False)}
+def instrument_info(item, *, raw=False, state=None, rebuild_orders=(), allow_short=False):
+    return {'execution_conditions': json.dumps(conditions(item, raw=raw, state=state, rebuild_orders=rebuild_orders, allow_short=allow_short), allow_nan=False)}
 
 
 def checkpoint_state(cache, items):

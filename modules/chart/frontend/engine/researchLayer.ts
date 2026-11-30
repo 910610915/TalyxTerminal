@@ -29,12 +29,22 @@ export function layerPanes(panes: Pane[], layers: readonly Pick<SavedLayer, "id"
   return [...extra("above"), ...panes, ...extra("below")];
 }
 
+/** Effective inclusive end of a research window, covering intraday instants inside the final bar. */
+function windowEnd(times: readonly number[], end: number, closeTimes?: readonly number[]): number {
+  if (!closeTimes || !times.length) return end;
+  const lastIdx = upperBound(times, end) - 1;
+  if (lastIdx < 0 || lastIdx >= closeTimes.length) return end;
+  const close = closeTimes[lastIdx];
+  return close > end ? Math.max(end, close - 1) : end;
+}
+
 /** Dates are aligned against the actual Market opens, including exchange holidays and changes in UTC offset. */
-export function alignedPoints(times: readonly number[], points: ResearchPoint[], start: number, end: number) {
+export function alignedPoints(times: readonly number[], points: ResearchPoint[], start: number, end: number, closeTimes?: readonly number[]) {
+  const effectiveEnd = windowEnd(times, end, closeTimes);
   const values = new Map<number, { instant: number; value: number | null }>();
   for (const point of points) {
     const instant = Date.parse(point.time);
-    if (instant < start || instant > end) continue;
+    if (instant < start || instant > effectiveEnd) continue;
     const index = upperBound(times, instant) - 1;
     if (index < 0) continue;
     const open = times[index], previous = values.get(open);
@@ -43,17 +53,18 @@ export function alignedPoints(times: readonly number[], points: ResearchPoint[],
   return [...values].sort(([a], [b]) => a - b).map(([time, point]) => point.value === null ? { time } : { time, value: point.value });
 }
 
-export function alignedMarkers(times: readonly number[], markers: ResearchMarker[], start: number, end: number) {
+export function alignedMarkers(times: readonly number[], markers: ResearchMarker[], start: number, end: number, closeTimes?: readonly number[]) {
+  const effectiveEnd = windowEnd(times, end, closeTimes);
   return markers.flatMap(marker => {
     const instant = Date.parse(marker.time);
-    if (instant < start || instant > end) return [];
+    if (instant < start || instant > effectiveEnd) return [];
     const index = upperBound(times, instant) - 1;
     return index < 0 ? [] : [{ open: times[index], instant, marker }];
   }).sort((a, b) => a.instant - b.instant);
 }
 
 /** Render supplied values without recomputing them. The embed and document use this same overlay. */
-export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pane[], times: readonly number[]) {
+export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pane[], times: readonly number[], closeTimes?: readonly number[]) {
   const indexes = new Map(panes.map((pane, index) => [pane.id, index]));
   const palette = chartColors(), outputs: ISeriesApi<SeriesType, number>[] = [];
   const labelStyle = { color: palette.text, fontSize: palette.fontSize, fontFamily: tokenValue("--tx-font") };
@@ -73,7 +84,7 @@ export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pa
       const output = series.style === "area" ? view.chart.addSeries(AreaSeries, { ...options, lineColor: color,
         topColor: withAlpha(color, 0.28), bottomColor: withAlpha(color, 0.02) }, index)
         : view.chart.addSeries(LineSeries, { ...options, color, lineType: series.style === "step" ? LineType.WithSteps : LineType.Simple }, index);
-      const data = alignedPoints(times, series.points, start, end);
+      const data = alignedPoints(times, series.points, start, end, closeTimes);
       output.setData(data);
       outputs.push(output);
       if (!legends.has(id)) legends.set(id, { title: "", names: [], values: [] });
@@ -81,7 +92,7 @@ export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pa
       legend.names.push(series.name);
       legend.values.push(new Map(data.map(row => [row.time, row.value])));
     }
-    for (const { open, marker } of alignedMarkers(times, layer.markers, start, end)) {
+    for (const { open, marker } of alignedMarkers(times, layer.markers, start, end, closeTimes)) {
       const buy = marker.side === "buy";
       markers.push({ time: open, position: buy ? "belowBar" : "aboveBar", shape: buy ? "arrowUp" : "arrowDown",
         color: buy ? palette.up : palette.down });

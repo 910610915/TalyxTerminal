@@ -164,6 +164,13 @@ def _delisted_exit(identity):
     return getattr(quant, "_delisted_exits", {}).get(identity) if quant is not None else None
 
 
+def _rebalance_continuation(identity):
+    """(origin_ns, bar_ts) for an increasing rebalance leg submitted on D+1 after reducing legs settled, else None."""
+    import sys
+    quant = sys.modules.get("talyx_quant")
+    return getattr(quant, "_rebalance_continuations", {}).get(identity) if quant is not None else None
+
+
 class PriceSteps:
     """The price step an order on an instrument has to sit on at a moment. A stock's is its session's: the exchange's tick at that day's price
     times the day's adjustment, so in adjusted prices it moves with the price level and with every dividend and split, and the venue checks
@@ -180,6 +187,13 @@ class PriceSteps:
         # The session the venue is in: the last one opened by then (a name without a bar that day is still in its last session).
         index = max(int(np.searchsorted(sessions.open_at, at_ns // 1_000_000, "right")) - 1, 0)
         return Decimal(sessions.table.column("priceIncrement")[index].as_py())
+
+    def share_scale(self, instrument, at_ns):
+        sessions = self.sessions.get(str(instrument.id))
+        if not sessions or "priceScale" not in sessions.table.column_names:
+            return Decimal(1)
+        index = max(int(np.searchsorted(sessions.open_at, at_ns // 1_000_000, "right")) - 1, 0)
+        return Decimal(sessions.table.column("priceScale")[index].as_py())
 
 
 def on_step(instrument, value, step, rounding=ROUND_HALF_EVEN):
@@ -240,6 +254,10 @@ def fill_model(costs, fill, prices, ledger, clock, steps, through_ticks=0, guard
             name, now = str(instrument.id), clock()
             index = prices.at(name, now)
             identity = str(order.client_order_id)
+            cont = _rebalance_continuation(identity) if kind == "MARKET" else None
+            if cont is not None and index is None and now == cont[1] + 1:
+                index = prices.at(name, cont[1])
+            origin_ns = cont[0] if cont is not None else int(order.ts_init)
             if kind != "MARKET" and kind not in TRIGGERED:
                 if index is not None:
                     ledger.moments[(identity, now)] = int(prices.by[name]["opened"][index])  # filled inside the bar: stamped with its open
@@ -248,10 +266,10 @@ def fill_model(costs, fill, prices, ledger, clock, steps, through_ticks=0, guard
             delisted = _delisted_exit(identity) if kind == "MARKET" else None
             if delisted is not None:
                 index = prices.last(name, delisted)  # its last bar: sold at that close
-            expected = prices.next_moment(name, int(order.ts_init)) if kind == "MARKET" and delisted is None else None
+            expected = prices.next_moment(name, origin_ns) if kind == "MARKET" and delisted is None else None
             if index is not None and expected is not None and expected < now and prices.at(name, expected) is None and identity not in ledger.closing:
                 index = None  # it could have filled when its peers traded; it had no bar then: halted
-            if kind == "MARKET" and delisted is None and prices.after_last(name, int(order.ts_init)):
+            if kind == "MARKET" and delisted is None and prices.after_last(name, origin_ns):
                 # Sent on the run's last bar: the data ends before the bar it would fill on. Not a halt, and never filled on the bar it was sent at.
                 ledger.at_end.add(identity)
                 ledger.unfilled[identity] = "Sent on the run's last bar: the data ends before a bar it could fill on."
@@ -280,7 +298,8 @@ def fill_model(costs, fill, prices, ledger, clock, steps, through_ticks=0, guard
             participation = quantity * base / bars["dailyValue"][index] if bars["dailyValue"][index] > 0 else 0.0
             impact = coefficient * float(bars["volatility"][index]) * math.sqrt(max(participation, 0.0))
             move = half_spread + impact
-            price = on_step(instrument, base * (1 + move) if buy else base * (1 - move), steps.at(instrument, now))
+            rounding = ROUND_CEILING if buy else ROUND_FLOOR
+            price = on_step(instrument, base * (1 + move) if buy else base * (1 - move), steps.at(instrument, now), rounding=rounding)
             size = order.leaves_qty
             if guard is not None and (why := guard(instrument, order, price.as_double(), float(size.as_double()))):
                 ledger.unfilled[identity] = why
@@ -292,7 +311,13 @@ def fill_model(costs, fill, prices, ledger, clock, steps, through_ticks=0, guard
                     ledger.unfilled[identity] = f"Volume cap: at most {float(cap):g}% of the bar's volume ({size} of {order.leaves_qty}) filled."
                     if size.as_double() <= 0:
                         return book
-            ledger.orders[identity] = {"base": base, "spread": half_spread, "impact": impact, "instrument": name, "time": now, "side": "BUY" if buy else "SELL"}
+            realized = abs(price.as_double() - base) / base if base > 0 else 0.0
+            if move > 0:
+                logged_spread = realized * (half_spread / move)
+                logged_impact = realized * (impact / move)
+            else:
+                logged_spread, logged_impact = realized, 0.0
+            ledger.orders[identity] = {"base": base, "spread": logged_spread, "impact": logged_impact, "instrument": name, "time": now, "side": "BUY" if buy else "SELL"}
             # A fill's time is the moment of its price: a market order at the close it fills at, any other at the open of the bar it filled in.
             ledger.moments[(identity, now)] = int(bars["times"][index] if kind == "MARKET" and (fill == "nextClose" or delisted is not None) else bars["opened"][index])
             book.add(BookOrder(OrderSide.SELL if buy else OrderSide.BUY, price, Quantity.from_str(str(size)), 1), 0, 0, now)

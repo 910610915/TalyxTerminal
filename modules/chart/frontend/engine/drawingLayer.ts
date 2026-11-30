@@ -178,6 +178,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   private axisViews(): void {
     this.priceViews = []; this.timeViews = [];
     const focus = this.focus.selected ?? this.focus.hovered;
+    const placedY: number[] = [];
     for (const surface of this.surfaces) {
       const { drawing } = surface, focused = drawing.id === focus;
       const horizontal = drawing.tool === "hline" || drawing.tool === "horizontal_ray";
@@ -185,7 +186,9 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
       const back = focused ? this.context.colors.accent : drawing.style.color ?? this.context.colors.series[0];
       for (const point of drawing.points) {
         const y = this.series.priceToCoordinate(point.price);
-        if (y !== null) this.priceViews.push(new AxisLabel(y, this.context.formatPrice(point.price), back));
+        if (y === null || placedY.some(prev => Math.abs(prev - y) < 18)) continue;
+        placedY.push(y);
+        this.priceViews.push(new AxisLabel(y, this.context.formatPrice(point.price), back));
       }
       if (focused && !horizontal) for (let index = 0; index < drawing.points.length; index++) {
         this.timeViews.push(new AxisLabel(surface.pixels[index].x, this.context.formatTime(drawing.points[index].time), back));

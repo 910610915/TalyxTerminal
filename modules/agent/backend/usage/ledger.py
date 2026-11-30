@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -19,6 +20,7 @@ from .context import CURRENT_USAGE
 from .rates import ExchangeRates
 
 UNLIMITED = "unlimited"  # A budget policy value, never a monetary amount.
+CURRENCY_CODE = re.compile(r"^[A-Z]{3}$")
 
 @dataclass(frozen=True)
 class Price:
@@ -51,7 +53,7 @@ class Price:
         written = details["cache_creation"] if "cache_creation" in details else 0
         unpriced = []
         dimensions = [("cache_read", cached, self.cache_read)]
-        split = [(field, details[field], price) for field, price in (
+        split = [(field, details[field], price if price is not None else self.cache_write) for field, price in (
             ("ephemeral_5m_input_tokens", self.cache_write_5m), ("ephemeral_1h_input_tokens", self.cache_write_1h)) if field in details]
         dimensions.extend(split)
         dimensions.append(("cache_creation", written, self.cache_write))
@@ -199,11 +201,36 @@ class UsageLedger:
         with self.lock:
             return json.loads(self.db.execute("SELECT value FROM settings WHERE id=1").fetchone()[0])
 
+    def resume_group(self, group_id):
+        """Clear a group's budget pause when current spending is below both global and group limits."""
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM group_budgets WHERE id=?", (group_id,)).fetchone()
+            if row is None or row["paused_month"] is None:
+                return
+            month = self._month(time.time())
+            if row["paused_month"] != month:
+                self.db.execute("UPDATE group_budgets SET paused_month=NULL,reason=NULL WHERE id=?", (group_id,))
+                return
+            settings = self.settings()
+            global_ok = True
+            if settings["monthlyLimit"] is not None:
+                spent, missing = self._spent(month, settings["currency"])
+                global_ok = not missing and spent is not None and spent < Decimal(settings["monthlyLimit"])
+            group_ok = True
+            if row["monthly_limit"] != UNLIMITED:
+                spent, missing = self._spent(month, row["currency"], group_id=group_id)
+                group_ok = not missing and spent is not None and spent < Decimal(row["monthly_limit"])
+            if global_ok and group_ok:
+                self.db.execute("UPDATE group_budgets SET paused_month=NULL,reason=NULL WHERE id=?", (group_id,))
+
     def configure(self, *, timezone_name, monthly_limit, currency="USD"):
         try:
             ZoneInfo(timezone_name)
         except (TypeError, ZoneInfoNotFoundError) as error:
             raise ContractError("invalid_input", t("Invalid usage timezone"), {"field": "timezone"}) from error
+        if not isinstance(currency, str) or not CURRENCY_CODE.fullmatch(currency.strip().upper()):
+            raise ContractError("invalid_input", t("Currency must be a 3-letter ISO code"), {"field": "currency"})
+        code = currency.strip().upper()
         try:
             if monthly_limit is not None and (not Decimal(str(monthly_limit)).is_finite() or Decimal(str(monthly_limit)) < 0):
                 raise ValueError("Monthly limit must be a finite non-negative amount")
@@ -212,7 +239,21 @@ class UsageLedger:
         with self.lock, self.db:
             self.db.execute("UPDATE settings SET value=? WHERE id=1", (json.dumps({
                 "timezone": timezone_name, "monthlyLimit": str(monthly_limit) if monthly_limit is not None else None,
-                "currency": currency}),))
+                "currency": code}),))
+            month = self._month(time.time())
+            global_ok = monthly_limit is None
+            if not global_ok:
+                spent, missing = self._spent(month, code)
+                global_ok = not missing and spent is not None and spent < Decimal(str(monthly_limit))
+            if global_ok:
+                for row in self.db.execute("SELECT * FROM group_budgets WHERE paused_month=?", (month,)).fetchall():
+                    if row["monthly_limit"] == UNLIMITED:
+                        group_ok = True
+                    else:
+                        gspent, gmissing = self._spent(month, row["currency"], group_id=row["id"])
+                        group_ok = not gmissing and gspent is not None and gspent < Decimal(row["monthly_limit"])
+                    if group_ok:
+                        self.db.execute("UPDATE group_budgets SET paused_month=NULL,reason=NULL WHERE id=?", (row["id"],))
         return self.settings()
 
     def start(self, request_id, connection_id, model_id, *, price: Price | None, search_units=None, context=None):
@@ -274,7 +315,14 @@ class UsageLedger:
         except ContractError as error:
             if error.code != "exchange_rate_missing" or self.rates.latest is not None:
                 raise
-        await self.rates.refresh()
+        try:
+            await self.rates.refresh()
+        except Exception as error:
+            raise ContractError(
+                "exchange_rate_unavailable",
+                t("Could not fetch exchange rates to check the spending limit; check your network connection."),
+                {"reason": str(error)},
+            ) from None
         return self.start(request_id, connection_id, model_id, **options)
 
     def finish(self, request_id, usage, *, search_units=None):

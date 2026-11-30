@@ -19,10 +19,12 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .atomic import read_text_shared, write_json_atomic, write_text_atomic
 from .errors import ContractError
 from .i18n import platform_t
 from .jobs import spawn
@@ -31,6 +33,7 @@ from .network import system_route
 UV_ISOLATED = ("--no-config",)
 _PYTHON_VERSION = re.compile(r"^3\.(8|9|10|11|12|13)(\.\d+)?$")
 _IMPORT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_PACKAGES_MARKER = "__TALYX_PACKAGES__:"
 
 
 _PROXY_VARIABLES = {"http_proxy", "https_proxy", "all_proxy"}
@@ -60,9 +63,39 @@ def _now() -> int:
 
 
 def _write(path: Path, value: dict) -> None:
-    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
-    temporary.replace(path)
+    write_json_atomic(path, value, sort_keys=True)
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED means the process exists
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def runtime_roots(interpreter: str | Path) -> list[str]:
@@ -92,6 +125,7 @@ class Environments:
         self.uv = uv or shutil.which("uv")
         self.running: dict[str, asyncio.Task] = {}
         self.jobs: dict[str, object] = {}
+        self._active_records: dict[str, dict] = {}
 
     # ── identity and records ────────────────────────────────────────────────────────────────────────────────────────
     def _record_path(self, preparation_id: str) -> Path:
@@ -102,17 +136,22 @@ class Environments:
     def _record(self, preparation_id: str) -> dict:
         path = self._record_path(preparation_id)
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            return json.loads(read_text_shared(path, encoding="utf-8"))
         except FileNotFoundError:
             raise ContractError("not_found", platform_t("No environment {preparation_id}", preparation_id=preparation_id), {"preparationId": preparation_id}) from None
 
     def _save(self, record: dict) -> None:
         record["updatedAt"] = _now()
         _write(self._record_path(record["preparationId"]), record)
+        if record["preparationId"] in self.running:
+            self._active_records[record["preparationId"]] = dict(record)
 
     def get(self, preparation_id: str) -> dict:
         """The environment's state, where it is and what it holds."""
-        record = self._record(preparation_id)
+        if preparation_id in self.running and preparation_id in self._active_records:
+            record = dict(self._active_records[preparation_id])
+        else:
+            record = self._record(preparation_id)
         if record["state"] in {"queued", "running"} and preparation_id not in self.running and not self._alive(record):
             record = {**record, "state": "interrupted"}   # the process preparing it went away
         folder = self.root / record["preparationId"][4:24]
@@ -127,18 +166,20 @@ class Environments:
                 "stdoutPath": str(self.logs / f"{preparation_id}.stdout.log"),
                 "stderrPath": str(self.logs / f"{preparation_id}.stderr.log")}
 
+    async def aget(self, preparation_id: str) -> dict:
+        """Non-blocking version of ``get`` that keeps NTFS I/O off the asyncio event loop."""
+        if preparation_id in self.running and preparation_id in self._active_records:
+            return self.get(preparation_id)
+        return await asyncio.to_thread(self.get, preparation_id)
+
     @staticmethod
     def _alive(record: dict) -> bool:
         pid = record.get("pid")
-        if not pid:
+        if not isinstance(pid, int) or pid <= 0:
             return False
         if pid == os.getpid():
             return False
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return False
-        return True
+        return _pid_is_alive(pid)
 
     # ── asking for one ──────────────────────────────────────────────────────────────────────────────────────────────
     def submit(self, *, python_version: str, requirements_lock: str, verify_imports: list[str], profile_id: str = "",
@@ -159,9 +200,7 @@ class Environments:
         preparation_id = "pep_" + intent[:32]
         lock = self.locks / f"{actual}.requirements.txt"
         if not lock.exists():
-            temporary = lock.with_name(lock.name + f".{os.getpid()}.tmp")
-            temporary.write_text(requirements_lock, encoding="utf-8", newline="\n")
-            temporary.replace(lock)
+            write_text_atomic(lock, requirements_lock, encoding="utf-8", newline="\n")
         path = self._record_path(preparation_id)
         if path.exists():
             record = self._record(preparation_id)
@@ -197,12 +236,12 @@ class Environments:
                 job.terminate()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        return self.get(preparation_id)
+        return await self.aget(preparation_id)
 
     async def ready(self, preparation_id: str, *, poll: float = 0.2) -> dict:
         """Wait until the preparation ends; its final state."""
         while True:
-            state = self.get(preparation_id)
+            state = await self.aget(preparation_id)
             if state["state"] not in {"queued", "running"}:
                 return state
             await asyncio.sleep(poll)
@@ -227,16 +266,24 @@ class Environments:
         folder = self.held / preparation_id[4:24]
         if not folder.is_dir():
             return []
-        return [json.loads(path.read_text(encoding="utf-8"))["holder"] for path in folder.glob("*.json")]
+        result = []
+        for path in folder.glob("*.json"):
+            with contextlib.suppress(FileNotFoundError):
+                result.append(json.loads(read_text_shared(path, encoding="utf-8"))["holder"])
+        return result
 
     def prune(self, *, min_age_days: float) -> list[str]:
         """Delete completed environments nobody holds and nobody asked for in ``min_age_days``."""
         cutoff = _now() - min_age_days * 86_400_000
         removed = []
         for path in self.root.glob("*.json"):
-            record = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                record = json.loads(read_text_shared(path, encoding="utf-8"))
+            except FileNotFoundError:
+                continue
             identity = record["preparationId"]
-            if record["updatedAt"] > cutoff or identity in self.running or self.holders(identity):
+            in_progress = record.get("state") in {"queued", "running"} and (identity in self.running or self._alive(record))
+            if record["updatedAt"] > cutoff or identity in self.running or in_progress or self.holders(identity):
                 continue
             folder = self.root / identity[4:24]
             doomed = folder.with_name(folder.name + ".deleting")
@@ -246,6 +293,7 @@ class Environments:
                 except OSError:
                     continue    # in use
             path.unlink(missing_ok=True)
+            self._active_records.pop(identity, None)
             shutil.rmtree(doomed, ignore_errors=True)
             removed.append(identity)
         return removed
@@ -254,30 +302,52 @@ class Environments:
     def _start(self, preparation_id: str) -> None:
         task = asyncio.get_running_loop().create_task(self._prepare(preparation_id))
         self.running[preparation_id] = task
-        task.add_done_callback(lambda _: self.running.pop(preparation_id, None))
+
+        def _cleanup(_task: asyncio.Task) -> None:
+            self.running.pop(preparation_id, None)
+            self._active_records.pop(preparation_id, None)
+
+        task.add_done_callback(_cleanup)
 
     async def _run(self, preparation_id: str, argv: list[str], env: dict[str, str] | None = None) -> int:
-        with open(self.logs / f"{preparation_id}.stdout.log", "ab") as out, \
-                open(self.logs / f"{preparation_id}.stderr.log", "ab") as err:
-            process, job = await spawn(argv, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=err, cwd=str(self.root))
-            self.jobs[preparation_id] = job
-            try:
-                return await process.wait()
-            finally:
-                job.terminate()
-                await job.ended()
-                job.close()
-                self.jobs.pop(preparation_id, None)
+        # Close parent copies of log file handles immediately after spawn and keep them non-inheritable
+        # so concurrent subprocess launches on Windows cannot inherit stray handles.
+        out = await asyncio.to_thread(open, self.logs / f"{preparation_id}.stdout.log", "ab")
+        err = await asyncio.to_thread(open, self.logs / f"{preparation_id}.stderr.log", "ab")
+        try:
+            os.set_inheritable(out.fileno(), False)
+            os.set_inheritable(err.fileno(), False)
+            process, job = await spawn(
+                argv,
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                cwd=str(self.root),
+                close_fds=True,
+            )
+        finally:
+            out.close()
+            err.close()
+        self.jobs[preparation_id] = job
+        try:
+            return await process.wait()
+        finally:
+            job.terminate()
+            await job.ended()
+            job.close()
+            self.jobs.pop(preparation_id, None)
 
     async def _prepare(self, preparation_id: str) -> None:
-        record = self._record(preparation_id)
+        record = await asyncio.to_thread(self._record, preparation_id)
         record.update(state="running", pid=os.getpid())
-        self._save(record)
+        self._active_records[preparation_id] = dict(record)
+        await asyncio.to_thread(self._save, record)
         folder = self.root / preparation_id[4:24]
         interpreter = folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         lock = self.locks / f"{record['lockDigest']}.requirements.txt"
-        for log in ("stdout", "stderr"):
-            (self.logs / f"{preparation_id}.{log}.log").unlink(missing_ok=True)
+        for stream_name in ("stdout", "stderr"):
+            await asyncio.to_thread((self.logs / f"{preparation_id}.{stream_name}.log").unlink, missing_ok=True)
         try:
             if not self.uv:
                 raise RuntimeError("uv is needed to prepare Python environments; install uv and try again")
@@ -294,23 +364,33 @@ class Environments:
                                                 "--link-mode", "copy", "--require-hashes", str(lock)],
                                await asyncio.to_thread(uv_environment)):
                 raise RuntimeError("uv pip sync failed; see the preparation log")
-            check = ("import importlib,json;"
-                     f"[importlib.import_module(n) for n in {record['verifyImports']!r}];"
-                     "import importlib.metadata as m;"
-                     "print(json.dumps(sorted((d.metadata.get('Name') or '',d.version) for d in m.distributions())))")
-            if await self._run(preparation_id, [str(interpreter), "-c", check]):
+            check = (
+                "import importlib,json;"
+                f"[importlib.import_module(n) for n in {record['verifyImports']!r}];"
+                "import importlib.metadata as m;"
+                f"print({_PACKAGES_MARKER!r}+json.dumps(sorted((d.metadata.get('Name') or '',d.version) for d in m.distributions())))"
+            )
+            if await self._run(preparation_id, [str(interpreter), "-X", "utf8", "-c", check]):
                 raise RuntimeError("The environment does not import what it must; see the preparation log")
-            last = (self.logs / f"{preparation_id}.stdout.log").read_text(encoding="utf-8").splitlines()[-1]
-            record = self._record(preparation_id)
-            record.update(state="completed", error=None, pid=None, runtimeRoots=runtime_roots(interpreter),
-                          packages=[{"name": name, "version": version} for name, version in json.loads(last)])
-            self._save(record)
+            stdout_text = await asyncio.to_thread(read_text_shared, self.logs / f"{preparation_id}.stdout.log", encoding="utf-8", errors="replace")
+            marker_line = next(
+                (line for line in reversed(stdout_text.splitlines()) if line.startswith(_PACKAGES_MARKER)),
+                None,
+            )
+            if marker_line is None:
+                raise RuntimeError("The environment verification did not report installed packages; see the preparation log")
+            payload = marker_line.removeprefix(_PACKAGES_MARKER)
+            roots = await asyncio.to_thread(runtime_roots, interpreter)
+            record = await asyncio.to_thread(self._record, preparation_id)
+            record.update(state="completed", error=None, pid=None, runtimeRoots=roots,
+                          packages=[{"name": name, "version": version} for name, version in json.loads(payload)])
+            await asyncio.to_thread(self._save, record)
         except asyncio.CancelledError:
-            record = self._record(preparation_id)
+            record = await asyncio.to_thread(self._record, preparation_id)
             record.update(state="cancelled", pid=None)
-            self._save(record)
+            await asyncio.to_thread(self._save, record)
             raise
         except Exception as exc:
-            record = self._record(preparation_id)
+            record = await asyncio.to_thread(self._record, preparation_id)
             record.update(state="failed", pid=None, error={"code": "preparation_failed", "message": str(exc)})
-            self._save(record)
+            await asyncio.to_thread(self._save, record)

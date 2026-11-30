@@ -1,7 +1,7 @@
 import { t } from "./i18n";
 import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { SerializedDockview } from "dockview-react";
-import { failure, useTxToast } from "@talyx/sdk";
+import { failure, translator, useTxToast } from "@talyx/sdk";
 import type { JsonValue } from "@talyx/sdk-ui";
 import { platformRuntime } from "../kernel/runtime";
 import { RegisteredPanelHost } from "../kernel/RegisteredPanelHost";
@@ -35,12 +35,24 @@ export function WorkspaceFrame() {
   const kernel = platformRuntime().kernel;
   const toast = useTxToast();
   const say = useCallback((title: string, failed = false) => toast({ title, tone: failed ? "failed" : "info" }), [toast]);
-  const { workspace, ref, commit, readers, live } = useWorkspaceFrameState(workspaceId, say);
   const layoutReader = useRef<(() => SerializedDockview) | null>(null);
+  const { workspace, ref, commit, readers, live, flush } = useWorkspaceFrameState(workspaceId, say, layoutReader);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [openWorkspaces, setOpenWorkspaces] = useState<OpenWorkspace[]>([]);
-  const tabs = useWorkspaceTabs(openWorkspaces.map(record => ({ id: record.workspaceId, name: record.name })));
+  const [dirtyIds, setDirtyIds] = useState<string[]>([]);
+  const [, bumpKernel] = useState(0);
+  useEffect(() => kernel.change.watch(() => bumpKernel(value => value + 1)), [kernel]);
+  const isDirty = Boolean(workspace && (unsaved(workspace) || kernel.prepareLeave("close").some(decision => decision.decision !== "allow")));
+  useEffect(() => {
+    if (!workspace) return;
+    void workspaceWindowCommand({ kind: "dirty", id: workspaceId, dirty: isDirty }).catch(() => undefined);
+  }, [workspace, workspaceId, isDirty]);
+  const tabs = useWorkspaceTabs(openWorkspaces.map(record => ({
+    id: record.workspaceId,
+    name: record.name,
+    dirty: record.workspaceId === workspaceId ? isDirty : dirtyIds.includes(record.workspaceId),
+  })));
   const alerts = useShellAlerts();
   const moduleChoices = shellModuleChoices(alerts.faults);
   const catalog = useSavedWorkspaces();
@@ -57,6 +69,7 @@ export function WorkspaceFrame() {
     const receive = (event: MessageEvent) => {
       if (event.origin !== location.origin || event.source !== window.parent || event.data?.channel !== workspaceWindowChannel) return;
       if (event.data.opened && !event.data.requestId) setOpenWorkspaces(event.data.opened);
+      if (Array.isArray(event.data.dirtyIds)) setDirtyIds(event.data.dirtyIds);
       if (typeof event.data.displayed === "boolean") kernel.displayed.set(event.data.displayed);
     };
     window.addEventListener("message", receive);
@@ -64,36 +77,61 @@ export function WorkspaceFrame() {
     return () => window.removeEventListener("message", receive);
   }, [kernel, say]);
 
-  const save = useCallback(async (): Promise<void> => {
+  const save = useCallback(async (nameOverride?: string): Promise<void> => {
     if (savingRef.current) throw failure("conflict", t("The workspace is already saving"));
     savingRef.current = true; setSaving(true);
     try {
-      for (const panel of [...kernel.panels.values()]) if (!panel.scope.disposed) await panel.instance.prepareSave?.();
+      const trimmed = nameOverride?.trim();
+      if (trimmed && ref.current && trimmed !== ref.current.name) {
+        commit(current => change(current, { name: trimmed }));
+      }
+      const displayName = (owner: string) => translator(owner)(kernel.definitions.get(owner)?.name ?? owner);
+      const prepFailures: string[] = [];
+      for (const panel of [...kernel.panels.values()]) {
+        if (panel.scope.disposed || !panel.instance.prepareSave) continue;
+        try {
+          await panel.instance.prepareSave();
+        } catch (reason) {
+          prepFailures.push(`${displayName(panel.ctx.moduleId)}: ${detail(reason)}`);
+        }
+      }
+      if (prepFailures.length > 0) throw new Error(prepFailures.join("; "));
       const current = ref.current!, captured = current.changes;
       const composed = composeWorkspace(current, layoutReader.current?.() ?? current.dockLayout, id => readers.current.get(id)?.());
       await saveWorkspace(commit, captured, () => writeSaved({ name: current.name, workspace: composed,
         replace: current.snapshotId ? { snapshotId: current.snapshotId, revision: current.snapshotRevision } : null }),
         // Each module persists what this Save captured.
-        receipt => kernel.workspace.saved({ workspaceId, snapshotId: receipt.snapshotId, panels: composed.panels }));
+        receipt => kernel.workspace.saved({ workspaceId, snapshotId: receipt.snapshotId, panels: composed.panels }, displayName));
       void catalog.refresh();
       say(unsaved(ref.current!) ? t("Saved; newer changes remain unsaved.") : t("Workspace saved."));
     } finally { savingRef.current = false; setSaving(false); }
   }, [catalog.refresh, commit, workspaceId, kernel, readers, ref, say]);
-  useFrameRequests(workspaceId, ref, workspace !== null, live, save);
+  useFrameRequests(workspaceId, ref, workspace !== null, live, save, flush);
+
+  const reportSaveError = useCallback((reason: unknown) => {
+    toast({
+      id: "workspace-save-error",
+      title: t("Workspace wasn't saved"),
+      detail: detail(reason),
+      tone: "failed",
+      duration: Infinity,
+      action: { label: t("Retry"), onClick: () => { void save().catch(next => reportSaveError(next)); } },
+    });
+  }, [save, toast]);
 
   const saveFromUser = useCallback(() => {
     if (savingRef.current || !ref.current) return;
     if (!ref.current.snapshotId) { setNameInput(ref.current.name === t("Untitled") ? "" : ref.current.name); setNameMode("save"); return; }
-    void save().catch(reason => say(t("Workspace wasn't saved: {reason}", { reason: detail(reason) }), true));
-  }, [ref, save, say]);
+    void save().catch(reportSaveError);
+  }, [ref, save, reportSaveError]);
   const commitName = useCallback(() => {
     const name = nameInput.trim();
     if (!name || !ref.current) return;
     const mode = nameMode;
     setNameMode(null);
     if (name !== ref.current.name) commit(current => change(current, { name }));
-    if (mode === "save") void save().catch(reason => say(t("Workspace wasn't saved: {reason}", { reason: detail(reason) }), true));
-  }, [commit, nameInput, nameMode, ref, save, say]);
+    if (mode === "save") void save().catch(reportSaveError);
+  }, [commit, nameInput, nameMode, ref, save, reportSaveError]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); saveFromUser(); }

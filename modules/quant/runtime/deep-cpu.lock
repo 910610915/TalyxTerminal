@@ -2424,6 +2424,7 @@ numpy==2.5.4 \
     #   patsy
     #   pyhdfe
     #   pyqlib
+    #   pyscipopt
     #   qdldl
     #   scikit-learn
     #   scipy
@@ -3285,7 +3286,55 @@ pyparsing==3.3.3 \
     #   -r modules/quant/runtime/research.pins.txt
     #   matplotlib
 pyqlib @ file:./modules/quant/runtime/wheels/pyqlib-0.9.8-1talyx-cp312-cp312-win_amd64.whl \
-    --hash=sha256:ae0cbc72787ede42ccb295d2eaf369b1660a77402708e536b4b4e3f09950d9b1
+    --hash=sha256:2264af80cc08a419ea5ee89ab4bd07e3334cbd03ee42c8674d434cb1df48d475
+    # via -r modules/quant/runtime/research.pins.txt
+pyscipopt==6.3.0 \
+    --hash=sha256:0761e4cda7a0a94c75e6faaefe0b921a117c4cfd7dbd8b7e9bc9665f6c68ef3b \
+    --hash=sha256:0a6e33a62b477a5ed78393784a0b6f78d04a004f2bcfda9cb56058407ee9ba84 \
+    --hash=sha256:0b2737c33fd4d0402d83745dda04ac1740e18d01d3f8cdddb6d95b31980799c5 \
+    --hash=sha256:15a9fd691e3e75c6bf75f1cc4bf8e6acdaf4aa8b02570a1609f6eb3dcac4b23d \
+    --hash=sha256:17bd07e48d277bbbc8f8221e399eb1ecfacd81f53c2e3744c4a8e82527735a6f \
+    --hash=sha256:19c5f1a174cbe5a3216f2a6b63457b7c54cf0313b54cd461436a5a908cec9f52 \
+    --hash=sha256:1e11c76dd2aceaca6d92e48129fa90358af2eabc2be5f6a674a9ec9962e67045 \
+    --hash=sha256:251266f21b58df8c2c005cbbca49c0bbbb1d4c7a4cdb2c9ff57e4ae5c2df100c \
+    --hash=sha256:266cce2a6712cd4c5fe5d7feaf1002d7ee5e724616b153c3529ecd60c7d087e7 \
+    --hash=sha256:2d808781c78ff9e55b6b56205656ac033d9b8fe18863704d955986096d455bf1 \
+    --hash=sha256:34f542f690eacd54b079cc415605af77e324b76e168c4ea4292430e5f071e32f \
+    --hash=sha256:3981ea2c8ebb771749a657ef19818ef4f63283eda93fdf058873820cfd55436b \
+    --hash=sha256:401ecfbc57bdc049a04bb9181d5b741faa3432405ba147b7cc58b5e52c6f4487 \
+    --hash=sha256:470b449d6fe0e1746a86789d17ce2df9a3357136a0522ea6c214c1b19b4c29a4 \
+    --hash=sha256:4c9ecceac4ef6a76adf599bf1d260745b4c6ace3e22eed3b83cb2b40a6193100 \
+    --hash=sha256:4f0c4fda99f6a9ce668aa887052bf56b1860a0c5539491b07a5d431144f9275e \
+    --hash=sha256:542c12eb1a69a34c397dc4f38afbdefd389beb36e7a6bc9c9c91ffc031fb630e \
+    --hash=sha256:56df32929ca82daa1c0b824480fab44f4688bb1c06b1b8e6144557825e3c4fe2 \
+    --hash=sha256:5ec1b1a6ab092ceda05f39a05490aef4fd83020303ca788a9f04ee9472dd89d4 \
+    --hash=sha256:65d2d76a50537a7785a44fc6d4ff33949e0d395dbd5336fb993058463d94975b \
+    --hash=sha256:6990c292317f20aa9722d8ba832a2ac8025bfb59eed5f2d1682775edcc1f487c \
+    --hash=sha256:69ea80f981b4e7d5f2bb74cb600e8a9ebf8e8df54a7afe5f8a715172bb8681b9 \
+    --hash=sha256:6aea5b167a3104f6d1f6841e8e0640e2f4e588e1c99ef5ade0ebb6a074082f8f \
+    --hash=sha256:6c0b80ede0fb3028ca1e38321d50dcc08ce27754227ae1010be3f079fc480df3 \
+    --hash=sha256:6d8b28f077eb56df7033dfbbf08a60af38887ea55d23d9e81426bfb887aa2718 \
+    --hash=sha256:6e3931d84f51cb1ca6646eea900012c5455af124774221318fecd731c79c80ca \
+    --hash=sha256:7910abd7fd9cb1e97816fef5fc7aed085308a7cc097b10c3efdecfee71e432e7 \
+    --hash=sha256:7aaa698983070c4e0b30d77c3bf3db84721f8174668b4f495abc78f51dbdd2af \
+    --hash=sha256:8cbda985a4ae8635aa3084c4ddff1aa25e99c40e832396cbb8e555c9488bb245 \
+    --hash=sha256:9e20b729a88e74bac6d13bc641278f4c5a452ae8abe1b94ab3838ea00f4eca8c \
+    --hash=sha256:a0513fea25fc09f880eb3755a50610a90738fc8e825d7a338139c54b5404c1fd \
+    --hash=sha256:a32a098aab7fed13eadb47daa71ef30983b2a861387637d98219953edd0c405c \
+    --hash=sha256:aa67eef05844783c41b23322071089c4f31e25bad49b7088b2e793013f59d2c1 \
+    --hash=sha256:b3382b157ed08b753d948534a2e152800fbb2bbd5c0fe12cd183d34380524e0c \
+    --hash=sha256:b7ad2fbe509371ab079627f6a3c371b21dee5aa148f7ac7906f38cb53a24a0b5 \
+    --hash=sha256:c1564f5fd88b2bf945cd931ebe1cc374010d4c1c1666355bc68e7c9d47c74f51 \
+    --hash=sha256:c8b9c8d75c66dac7de6635dec8cc61988202bda62d4c402fca1073d52dc68e4c \
+    --hash=sha256:cd02af2e3efb49a0feede946956f79f884210d9335f7fae10f838a597b48b631 \
+    --hash=sha256:d3589a00c62c1219641754f69ef903a4189b50d02a0ea8ef96931fc699a95b21 \
+    --hash=sha256:d9d1d36ed916b1ce1129627055145014b93f66711f8d974fdab941773d8d0adb \
+    --hash=sha256:e1005ecf03f3dbd3936485343ab79c85db7d27d296516787a2223cd84f143747 \
+    --hash=sha256:eac50df087ecfe82a09613943df876f8cb1ba128911cc99d4ba3f5ca90eba732 \
+    --hash=sha256:f1c6696a58be7e088017a57982dc9d8a681da3f21bdca1d74fba2d41b47f5fbe \
+    --hash=sha256:f4992167acdb55c02ca44057e406098ded35f3c07d0fcf27775a767ec9f0857e \
+    --hash=sha256:f9b95ef1966903d7be4fa928f7579dad99fc56a7a39298403cb916bff379f3ff \
+    --hash=sha256:fda5b59ed1520f18a046387bd72291f80aff816621d1a2a40659a49ffdc78cd3
     # via -r modules/quant/runtime/research.pins.txt
 python-dateutil==2.9.0.post0 \
     --hash=sha256:37dd54208da7e1cd875388217d5e00ebd4179249f90fb72437e91a35459a0ad3 \

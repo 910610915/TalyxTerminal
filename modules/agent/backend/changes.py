@@ -5,12 +5,31 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 from uuid import NAMESPACE_URL, uuid5
 
 from talyx_sdk import ContractError
+from talyx_sdk.atomic import read_bytes_shared, write_atomic
 from talyx_sdk.i18n import t
+from talyx_sdk.recycle import recycle_directory
 
 from .store import encode
+
+
+class ScanSnapshot(dict):
+    """Mapping of relative workspace path to digest, tracking files unreadable during the scan."""
+
+    def __init__(self, mapping=(), *, unreadable=()):
+        super().__init__(mapping)
+        self.unreadable = set(unreadable)
+
+
+def _path_from_uri(uri: str) -> Path:
+    parsed = urlparse(uri)
+    raw = unquote(parsed.path)
+    if len(raw) >= 3 and raw[0] == "/" and raw[2] == ":":
+        raw = raw[1:]
+    return Path(raw)
 
 
 class Changes:
@@ -18,6 +37,8 @@ class Changes:
         self.service = service
         self.store = service.store
         self.db = self.store.db
+        self.recycler = recycle_directory
+        self._run_locks: dict[str, asyncio.Lock] = {}
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS turn_changes (
                 conversation TEXT NOT NULL, turn_id TEXT NOT NULL, call_id TEXT NOT NULL,
@@ -32,6 +53,14 @@ class Changes:
                 digest TEXT NOT NULL, PRIMARY KEY(workspace,path));
             CREATE INDEX IF NOT EXISTS workspace_files_digest ON workspace_files(digest);
         """)
+
+    def run_lock(self, workspace: str) -> asyncio.Lock:
+        """Serialize workspace folder scans for concurrent run_python executions."""
+        lock = self._run_locks.get(workspace)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._run_locks[workspace] = lock
+        return lock
 
     @staticmethod
     def owner(action):
@@ -56,13 +85,13 @@ class Changes:
         self.db.execute("INSERT INTO turn_changes(conversation,turn_id,call_id,owner,object_id,item,changed) VALUES(?,?,?,?,?,?,?)",
                         (turn["conversationId"], turn["id"], item["callId"], owner, item["objectId"], encode(item), time.time()))
 
-    async def collect(self, turn, action, call_id):
+    async def collect(self, turn, action, call_id, *, record_empty=True):
         receipt = await self.service.ai_call(turn, "platform.changes.list", {"callIds": [call_id]})
         items = receipt["result"]
         with self.store.transaction():
             for item in items:
                 self.add(turn, self.owner(action), {**item, "reversible": True})
-            if not items:
+            if not items and record_empty:
                 self.add(turn, self.owner(action), {"callId": call_id, "objectId": None, "label": action,
                                                     "openTarget": None, "kind": "updated", "reversible": False})
 
@@ -93,30 +122,39 @@ class Changes:
             "SELECT path,size,modified,digest FROM workspace_files WHERE workspace=?", (workspace,))}
 
         def walk():
-            found, contents = {}, []
+            found, contents, unreadable = {}, [], set()
             for path in root.rglob("*"):
                 try:
+                    name = path.relative_to(root).as_posix()
                     if not path.is_file():
                         continue
                     stat = path.stat()
-                    name = path.relative_to(root).as_posix()
                     entry = known.get(name)
                     if entry is None or entry[:2] != (stat.st_size, stat.st_mtime_ns):
                         content = path.read_bytes()
                         contents.append(content)
                         entry = (stat.st_size, stat.st_mtime_ns, hashlib.sha256(content).hexdigest())
-                except (FileNotFoundError, PermissionError):
-                    continue  # removed meanwhile, or held open by another program: not followed this time
+                except FileNotFoundError:
+                    continue  # removed meanwhile
+                except PermissionError:
+                    try:
+                        name = path.relative_to(root).as_posix()
+                    except ValueError:
+                        continue
+                    unreadable.add(name)
+                    if name in known:
+                        found[name] = known[name]
+                    continue  # held open by another program: never treat as newly created
                 found[name] = entry
-            return found, contents
-        found, contents = await asyncio.to_thread(walk)
+            return found, contents, unreadable
+        found, contents, unreadable = await asyncio.to_thread(walk)
         with self.store.transaction():
             for content in contents:
                 self.keep(content)
             self.db.execute("DELETE FROM workspace_files WHERE workspace=?", (workspace,))
             self.db.executemany("INSERT INTO workspace_files VALUES (?,?,?,?,?)",
                                 [(workspace, name, *entry) for name, entry in found.items()])
-        return {name: entry[2] for name, entry in found.items()}
+        return ScanSnapshot({name: entry[2] for name, entry in found.items()}, unreadable=unreadable)
 
     def forget_images(self):
         """Drop the contents that no change and no last scan of a workspace folder refers to."""
@@ -125,8 +163,11 @@ class Changes:
 
     def record_run(self, turn, call_id, root, before, after):
         """The files a code run created, changed or deleted in the workspace folder, one change each."""
+        unreadable = getattr(before, "unreadable", set()) | getattr(after, "unreadable", set())
         with self.store.transaction():
             for name in sorted(before.keys() | after.keys()):
+                if name in unreadable:
+                    continue
                 if before.get(name) != after.get(name):
                     self._record_file(turn, call_id + ":" + name, "/workspace/" + name, root / name,
                                       before.get(name), after.get(name))
@@ -135,7 +176,8 @@ class Changes:
         receipt = await self.service.ai_call(turn, "platform.changes.list", {"runId": run_id})
         with self.store.transaction():
             for item in receipt["result"]:
-                self.add(turn, item["openTarget"]["module"] if item["openTarget"] else "code", {**item, "reversible": True})
+                owner = item["openTarget"]["module"] if isinstance(item.get("openTarget"), dict) and item["openTarget"].get("module") else item.get("module") or "code"
+                self.add(turn, owner, {**item, "reversible": True})
 
     def card(self, turn):
         # A memory a bot remembered has its own "Remembered" line; only its run record lists it with the changes.
@@ -156,6 +198,84 @@ class Changes:
             self.service.runtime_card(turn, {"id": "changes_" + turn["id"], "type": "changes", "items": shown,
                                              "undone": bool(reversible) and all(row[2] for row in reversible)})
 
+    def _image_bytes(self, value):
+        if isinstance(value, str):
+            row = self.db.execute("SELECT content FROM file_images WHERE digest=?", (value,)).fetchone()
+            return row[0] if row is not None else None
+        return value
+
+    @staticmethod
+    def _read_existing(path: Path):
+        if not path.is_file():
+            return None
+        try:
+            return read_bytes_shared(path)
+        except FileNotFoundError:
+            return None
+
+    async def _preserve_in_file_history(self, turn, file_path: Path):
+        """Capture a user-modified file into Developer File History before AI undo overwrites or deletes it."""
+        try:
+            modules = await self.service.ctx.call("platform.modules.list", {})
+            if not any(item.get("id") == "developer" and item.get("state") == "ready" for item in modules):
+                return
+
+            # Route through platform.ai.call with conversation=None: Agent intentionally does not list
+            # developer in `requires` (so direct ctx.call("developer.*") is denied by Host), and omitting
+            # the conversation keeps housekeeping calls off the finished turn.
+            async def dev_call(action: str, arguments: dict):
+                receipt = await self.service.ctx.call(
+                    "platform.ai.call",
+                    {
+                        "workspaceId": turn["workspaceId"],
+                        "action": action,
+                        "input": arguments,
+                        "client": "TALYX Agent",
+                        "conversation": None,
+                    },
+                )
+                return receipt.get("result") if isinstance(receipt, dict) else None
+
+            resolved = file_path.resolve()
+            match: tuple[int, str, Path] | None = None
+            cursor = None
+            while True:
+                listing = await dev_call("developer.projects.list", {"cursor": cursor} if cursor else {})
+                if not isinstance(listing, dict):
+                    break
+                for item in listing.get("projects") or ():
+                    if not isinstance(item, dict) or not item.get("projectId") or not item.get("rootUri"):
+                        continue
+                    try:
+                        root = _path_from_uri(item["rootUri"]).resolve()
+                    except Exception:
+                        continue
+                    if resolved.is_relative_to(root):
+                        depth = len(root.parts)
+                        if match is None or depth > match[0]:
+                            match = (depth, item["projectId"], root)
+                cursor = listing.get("nextCursor")
+                if not cursor:
+                    break
+
+            if match is None:
+                ws_folder = await self.service.ctx.platform.workspace_folder(turn["workspaceId"])
+                ws_root = Path(ws_folder).resolve() if ws_folder else None
+                if ws_root is not None and resolved.is_relative_to(ws_root):
+                    project = await dev_call("developer.projects.open", {"directory": str(ws_root)})
+                    if isinstance(project, dict) and project.get("projectId") and project.get("rootUri"):
+                        root = _path_from_uri(project["rootUri"]).resolve()
+                        if resolved.is_relative_to(root):
+                            match = (len(root.parts), project["projectId"], root)
+
+            if match is None:
+                return
+            _, project_id, root = match
+            relative = resolved.relative_to(root).as_posix()
+            await dev_call("developer.projects.file_history", {"projectId": project_id, "path": relative})
+        except Exception:
+            pass
+
     async def revert(self, workspace, conversation, turn_id, direction, *, since=0):
         self.store.conversation(conversation, workspace)
         turn = self.store.turn(turn_id)
@@ -164,25 +284,44 @@ class Changes:
         undo = direction == "undo"
         rows = self.db.execute("SELECT DISTINCT call_id,owner FROM turn_changes WHERE turn_id=? AND undone=? "
                                "AND changed>=? AND json_extract(item,'$.reversible')=1 ORDER BY rowid", (turn_id, int(not undo), since)).fetchall()
-        for call_id, owner in reversed(rows) if undo else rows:
-            if owner == "files":
-                path, before, after = self.db.execute("SELECT path,before,after FROM file_changes WHERE call_id=?",
-                                                      (call_id,)).fetchone()
-                contents = before if undo else after
-                if isinstance(contents, str):
-                    contents = self.db.execute("SELECT content FROM file_images WHERE digest=?", (contents,)).fetchone()[0]
-                if contents is None:
-                    await asyncio.to_thread(Path(path).unlink, missing_ok=True)
+        try:
+            for call_id, owner in reversed(rows) if undo else rows:
+                if owner == "files":
+                    path_str, before, after = self.db.execute("SELECT path,before,after FROM file_changes WHERE call_id=?",
+                                                              (call_id,)).fetchone()
+                    file_path = Path(path_str)
+                    before_bytes = self._image_bytes(before)
+                    after_bytes = self._image_bytes(after)
+                    if undo:
+                        current_bytes = await asyncio.to_thread(self._read_existing, file_path)
+                        user_modified = current_bytes is not None and current_bytes != after_bytes
+                        if user_modified:
+                            await self._preserve_in_file_history(turn, file_path)
+                            with self.store.transaction():
+                                new_after = self.keep(current_bytes)
+                                self.db.execute("UPDATE file_changes SET after=? WHERE call_id=?", (new_after, call_id))
+                        if before_bytes is None:
+                            if user_modified:
+                                await asyncio.to_thread(self.recycler, file_path.resolve())
+                            else:
+                                await asyncio.to_thread(file_path.unlink, missing_ok=True)
+                        else:
+                            file_path.parent.mkdir(parents=True, exist_ok=True)
+                            await asyncio.to_thread(write_atomic, file_path, before_bytes)
+                    else:
+                        if after_bytes is None:
+                            await asyncio.to_thread(file_path.unlink, missing_ok=True)
+                        else:
+                            file_path.parent.mkdir(parents=True, exist_ok=True)
+                            await asyncio.to_thread(write_atomic, file_path, after_bytes)
+                elif owner == "bots":
+                    self.service.bots.restore(workspace, call_id, direction)
+                elif owner == "memory":
+                    card = json.loads(self.db.execute("SELECT value FROM cards WHERE id=?", (call_id,)).fetchone()[0])
+                    self.service.knowledge.memory_decision(turn, card, redo=not undo)
                 else:
-                    Path(path).parent.mkdir(parents=True, exist_ok=True)
-                    await asyncio.to_thread(Path(path).write_bytes, contents)
-            elif owner == "bots":
-                self.service.bots.restore(workspace, call_id, direction)
-            elif owner == "memory":
-                card = json.loads(self.db.execute("SELECT value FROM cards WHERE id=?", (call_id,)).fetchone()[0])
-                self.service.knowledge.memory_decision(turn, card, redo=not undo)
-            else:
-                await self.service.ai_call(turn, "platform.changes.revert", {"callId": call_id, "direction": direction})
-            with self.store.transaction():
-                self.db.execute("UPDATE turn_changes SET undone=? WHERE turn_id=? AND call_id=?", (undo, turn_id, call_id))
-        self.card(turn)
+                    await self.service.ai_call(turn, "platform.changes.revert", {"callId": call_id, "direction": direction})
+                with self.store.transaction():
+                    self.db.execute("UPDATE turn_changes SET undone=? WHERE turn_id=? AND call_id=?", (undo, turn_id, call_id))
+        finally:
+            self.card(turn)

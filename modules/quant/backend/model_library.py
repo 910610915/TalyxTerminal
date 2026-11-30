@@ -236,24 +236,38 @@ class ModelLibrary:
 
     async def future_check(self, source, ready, directory, spec):
         """The window covering the cut-off retrained on the data cut there; its predictions up to the cut must equal the run's."""
-        job = await self.models.job(source["id"], ready)
+        cut = int(spec["cutoff"])
+        available_cutoff = await asyncio.to_thread(self._cutoff_available, ready["barsPath"], cut)
+        job = await self.models.job(source["id"], ready, available_cutoff=available_cutoff)
         source_cache = self.models.directory(source["id"]) / "windows"
         written = directory / "future" / "run"   # what the check writes: its output and the window it retrains
-        job.update(mode="cutoff", cutoff=int(spec["cutoff"]), windows=[int(spec["window"])], sourceCache=str(source_cache),
+        job.update(mode="cutoff", cutoff=cut, availableCutoff=available_cutoff, windows=[int(spec["window"])], sourceCache=str(source_cache),
                    output=str(written / "output"), cache=str(written / "windows"), keepDone=False)
         answer = await self.models.engine.run_model(job, directory / "future" / "engine", context={"objectId": source["objectId"], "runId": source["id"]})
         if not answer.get("ok"):
             raise ContractError("unavailable", t("The future-data check could not run: {message}", message=answer['failure']['message']), {"failure": answer["failure"]})
-        future = {"passed": answer["passed"], "value": "unchanged" if answer["passed"] else "changed", "title": answer["title"], "window": answer["window"], "cutoff": int(spec["cutoff"])}
+        future = {"passed": answer["passed"], "value": "unchanged" if answer["passed"] else "changed", "title": answer["title"], "window": answer["window"], "cutoff": cut}
         checks = [item if item["id"] != "future_data" else {**item, "value": future["value"], "state": "ok" if future["passed"] else "watch", "title": future["title"]}
                   for item in source.get("checks") or []]
         self.models.save(self.models.read(source["id"]), checks=checks, future=future)
         return future
 
+    @staticmethod
+    def _cutoff_available(bars_path, cut):
+        """The exact moment (ms) when bars up to `cut` were known, so library inputs with availableAt > cutoff are excluded."""
+        bars = pd.read_parquet(bars_path)
+        up_to = bars[bars["label"] <= cut]
+        if not up_to.empty:
+            for col in ("knownAt", "closeAt"):
+                if col in up_to and up_to[col].notna().any():
+                    return int(up_to[col].max())
+        return cut
+
     async def factor_values(self, factor, ready, directory):
         """A factor run's values on its own data: the formula on the frozen bars, or the values a code run kept."""
         if factor.get("mode") == "formula":
-            job = {"data": {key: ready[key] for key in ("key", "barsPath", "info", "extrasPath")}, "formula": factor["formula"], "after": 0, "output": str(directory)}
+            run_settings = (factor.get("settings") or {}).get("run") or {}
+            job = {"data": {key: ready[key] for key in ("key", "barsPath", "info", "extrasPath")}, "formula": factor["formula"], "settings": run_settings, "after": 0, "output": str(directory)}
             directory.mkdir(parents=True, exist_ok=True)
             answer = await self.models.engine.call("formula_values", job)
             if not answer.get("ok"):
@@ -306,7 +320,8 @@ class ModelLibrary:
                                                                           **self.records.find(RUN, identity)["publish"], "factor": {"name": name, "n": n, "of": total, "cut": done, "cuts": of}}))
                 spec, version_id, folder = await publisher.factor_spec(factor, ready, values, answer, name=item["name"], auto=bool(updating))
                 folders.append(folder)
-                spec["meta"].update(producer="pipeline", pipeline={"kind": "factor", "formula": factor.get("formula"), "runId": factor["id"], "publishedWith": source["id"]})
+                spec["meta"].update(producer="pipeline", pipeline={"kind": "factor", "formula": factor.get("formula"), "runId": factor["id"], "publishedWith": source["id"],
+                                                                   "settings": (factor.get("settings") or {}).get("run") or {}})
                 spec.update(state="updating" if updating else "fixed", auto=bool(updating))
                 specs.append(spec)
                 factor_versions[factor["id"]] = version_id
@@ -327,7 +342,7 @@ class ModelLibrary:
                     "measure": measure_text(holding, info["timeframe"]), "universe": universe_text(source["settings"]["data"]), "settingsText": settings_text(source["settings"]["data"], run, info["timeframe"]),
                     "publishedThrough": max((row[2] for row in rows), default=None), "instrumentCount": len({row[0] for row in rows}),
                     "origin": {"objectId": factor["objectId"], "runId": factor["id"], "objectName": item["name"], "objectKind": "factor", "runNumber": factor.get("number")},
-                    "pipeline": {"kind": "factor", "formula": factor.get("formula"), "runId": factor["id"], "publishedWith": source["id"]}, "environment": None,
+                    "pipeline": {"kind": "factor", "formula": factor.get("formula"), "runId": factor["id"], "publishedWith": source["id"], "settings": run}, "environment": None,
                     "settings": run}
             specs.append({"name": item["name"], "kind": "factor", "meta": meta, "rows": rows, "objectId": factor["objectId"], "runId": factor["id"], "workspaceId": base["workspaceId"],
                           "state": "updating" if updating else "fixed", "auto": bool(updating), "cursor": max((row[2] for row in rows), default=None),
@@ -342,14 +357,18 @@ class ModelLibrary:
         folder = self.library.version_directory(version_id)
         folders.append(folder)
         await asyncio.to_thread(self.freeze, source, folder)
-        param_inputs = []
-        for row in source["settings"]["params"].get("inputs") or []:
-            pin = next((pin for pin in source.get("pins") or [] if pin.get("runId") == row.get("ref")), None)
-            if row.get("source") == "run" and pin is not None:
-                published = factor_versions.get(row["ref"]) or ((self.models.factors.read(row["ref"]).get("version") or {}).get("versionId"))
-                param_inputs.append({**row, "source": "library", "ref": published} if published else row)
-            else:
-                param_inputs.append(row)
+        def rewrite_inputs(raw_inputs, source_pins):
+            out = []
+            for row in raw_inputs or []:
+                pin = next((p for p in source_pins or [] if p.get("runId") == row.get("ref")), None)
+                if row.get("source") == "run" and (pin is not None or row.get("ref") in factor_versions):
+                    pub_id = factor_versions.get(row["ref"]) or ((self.models.factors.read(row["ref"]).get("version") or {}).get("versionId"))
+                    out.append({**row, "source": "library", "ref": pub_id} if pub_id else row)
+                else:
+                    out.append(row)
+            return out
+
+        param_inputs = rewrite_inputs(source["settings"]["params"].get("inputs"), source.get("pins"))
         params = {**source["settings"]["params"], **(source.get("overrides") or {}), "inputs": param_inputs}
         frame = await asyncio.to_thread(pd.DataFrame, rows, columns=["instrument", "field", "datetime", "value", "availableAt", "recordedAt", "mode"])
         labels_frame = pd.DataFrame(label_rows, columns=["instrument", "field", "datetime", "value", "availableAt", "recordedAt", "mode"])[["datetime", "instrument", "value"]] if label_rows else None
@@ -364,23 +383,43 @@ class ModelLibrary:
         position = int(np.searchsorted(calendar, last_valid))
         trained_through = int(calendar[min(position + ahead, len(calendar) - 1)])  # the last bar the model has seen: its last validation label reads this far
         open_prices = bars.pivot(index="label", columns="column", values="open").rename(columns={item["column"]: item["instrumentId"] for item in info["instruments"]})
-        published = {"metric": "rank_ic", "value": numbers.get("ric"), "t": numbers.get("t"), "ls": numbers.get("lsNet"),
-                     "holding": label_days}
+        ric, t_val = numbers.get("ric"), numbers.get("t")
+        published = {"metric": "rank_ic", "value": ric, "t": t_val, "se": ric / t_val if ric is not None and t_val else None,
+                     "ls": numbers.get("lsNet"), "names": numbers.get("names"), "holding": label_days}
+        combined_sources = None
+        if source["runKind"] == "combine":
+            combined_sources = []
+            for part in source["combinedFrom"]:
+                part_rec = self.models.read(part)
+                part_params = {**part_rec["settings"]["params"], **(part_rec.get("overrides") or {})}
+                part_params["inputs"] = rewrite_inputs(part_params.get("inputs"), part_rec.get("pins"))
+                combined_sources.append({"runId": part, "number": part_rec["number"], "algorithm": part_params.get("algorithm"),
+                                         "params": part_params, "deep": bool(part_rec.get("deep"))})
+        max_row_date = max((row[2] for row in rows), default=None)
+        held_out_from = (source["settings"]["data"] or {}).get("heldOutFrom")
+        # When heldOutFrom was set, advance publishedThrough and cursor to the end of the dataset so LibraryLoop
+        # never backfills historical held-out bars as live post-publication "After" performance.
+        data_end = ready.get("dataTo")
+        if held_out_from and data_end is not None:
+            published_through = max(int(data_end), max_row_date) if max_row_date is not None else int(data_end)
+        else:
+            published_through = max_row_date
+        is_deep = bool(source.get("deep")) or bool(combined_sources and any(s.get("deep") for s in combined_sources))
         meta = {"fields": ["prediction", "label"] if label_rows else ["prediction"], "timeframe": info["timeframe"], "info": info, "data": source["settings"]["data"], "params": params, "producer": "pipeline",
                 "publication": {"name": publish["name"], "kind": "model", "field": "prediction"}, "report": {"metrics": source.get("numbers")}, "inputs": inputs,
                 "edge": "close", "horizon": {"holding": label_days, "delay": 1, "ahead": ahead}, "measure": measure_text(label_days, info["timeframe"]),
                 "universe": universe_text(source["settings"]["data"]), "settingsText": f"{params.get('algorithm') or 'Model'}, retrained every {params.get('every_months')} months",
-                "publishedThrough": max((row[2] for row in rows), default=None), "instrumentCount": len({row[0] for row in rows}),
+                "publishedThrough": published_through, "instrumentCount": len({row[0] for row in rows}),
                 "origin": {"objectId": source["objectId"], "runId": source["id"], "objectName": source["name"], "objectKind": "model", "runNumber": source.get("number")},
                 "pipeline": {"kind": "model", "runId": source["id"], "number": source["number"], "mode": source["mode"], "reads": reads, "algorithm": params.get("algorithm"),
-                             **({"sources": [{"runId": part, "number": self.models.read(part)["number"], "algorithm": self.models.read(part)["settings"]["params"].get("algorithm"),
-                                              "params": self.models.read(part)["settings"]["params"]} for part in source["combinedFrom"]]} if source["runKind"] == "combine" else {}),
+                             "deep": is_deep,
+                             **({"sources": combined_sources} if combined_sources is not None else {}),
                              "every": params.get("every_months"), "future": publish.get("future"), "dataTo": (source.get("data") or {}).get("dataTo"),
-                             "trainedThrough": trained_through, "heldOutFrom": (source["settings"]["data"] or {}).get("heldOutFrom"),
+                             "trainedThrough": trained_through, "heldOutFrom": held_out_from,
                              "code": {"entry": (source.get("codeSnapshot") or {}).get("entry"), "digest": (source.get("codeSnapshot") or {}).get("digest")} if source.get("codeSnapshot") else None},
                 "model": None, "environment": None, "settings": {"costBps": source["settings"]["run"]["cost"], "borrowPct": M.DEFAULT_BORROW_PCT}}
         specs.append({"name": publish["name"], "kind": "model", "meta": meta, "rows": rows, **base, "state": "updating", "auto": bool(auto),
-                      "cursor": max((row[2] for row in rows), default=None), "holds": [{"versionId": version} for version in reads],
+                      "cursor": published_through, "holds": [{"versionId": version} for version in reads],
                       "checks": {**published, "backtest": await asyncio.to_thread(library_after.published, frame[frame["field"] == "prediction"][["datetime", "instrument", "value"]], open_prices,
                                                                                   settings=meta["settings"], holding=label_days, delay=1, annualization=info["annualization"], realised=labels_frame, ahead=ahead)} if rows else {},
                       "versionId": version_id})
@@ -438,11 +477,19 @@ class ModelLibrary:
         shutil.copyfile(run / "output" / "work.json", folder / "work.json")
 
     # ------------------------------------------------------------------------------------------------------------ what the producer asks for
-    async def factor_update(self, pipeline, ready, directory, after):
-        """A pipeline factor's values later than `after` (label, column, value); a factor published from code has no formula and is not updated."""
+    async def factor_update(self, pipeline, ready, directory, after, *, settings=None):
+        """A pipeline factor's values later than `after` (label, column, value), applying the same preprocessing settings used at publication."""
         if not pipeline.get("formula"):
             raise ContractError("invalid_input", t("This factor was published from code and does not update."))
-        job = {"data": {key: ready[key] for key in ("key", "barsPath", "info", "extrasPath")}, "formula": pipeline["formula"], "after": after or 0, "output": str(directory)}
+        library_path = None
+        if hasattr(self.models.data, "library_values"):
+            try:
+                library_path = await self.models.data.library_values(ready["key"], ready["info"])
+            except Exception:  # noqa: BLE001
+                library_path = None
+        run_settings = settings if settings is not None else (pipeline.get("settings") or {})
+        job = {"data": {**{key: ready[key] for key in ("key", "barsPath", "info", "extrasPath")}, "libraryPath": library_path},
+               "formula": pipeline["formula"], "settings": run_settings, "after": after or 0, "output": str(directory)}
         answer = await self.models.engine.call("formula_values", job)
         if not answer.get("ok"):
             raise ContractError("code_failed", answer["failure"]["message"], {"failure": answer["failure"]})
@@ -456,7 +503,7 @@ class ModelLibrary:
         cached = sorted(int(path.name) for path in (folder / "windows").iterdir() if path.is_dir() and path.name.isdigit())
         job = {"mode": "update", "output": str(Path(directory) / "output"), "cache": str(folder / "windows"), "data": {key: ready[key] for key in ("key", "barsPath", "info", "extrasPath")},
                "inputs": inputs, "settings": P.settings_of(params), "params": params, "threads": max(1, (os.cpu_count() or 2) // 2), "run": {}, "kind": "update",
-               "keepDone": True, "cachedWindows": cached, "after": version["cursor"] or 0}
+               "keepDone": True, "cachedWindows": cached, "after": version["cursor"] or 0, "deep": bool((meta.get("pipeline") or {}).get("deep"))}
         need = await asyncio.to_thread(self.unsettled, version, meta)
         labelled = "label" in (meta.get("fields") or [])
         if labelled:
@@ -469,6 +516,7 @@ class ModelLibrary:
             for part, entry in zip(sorted((folder / "parts").iterdir(), key=lambda path: int(path.name)), meta["pipeline"]["sources"], strict=True):
                 part_inputs, _ = await P.prepare_inputs(self.models, entry["params"].get("inputs") or [], ready["info"], Path(directory) / f"inputs-{part.name}", known_by)
                 job["sources"].append({"cache": str(part / "windows"), "params": entry["params"], "settings": P.settings_of(entry["params"]), "inputs": part_inputs,
+                                       "deep": bool(entry.get("deep")),
                                        "cachedWindows": sorted(int(path.name) for path in (part / "windows").iterdir() if path.is_dir() and path.name.isdigit())})
         if meta["pipeline"].get("mode") != "code":
             job["pipelinePath"] = str(folder / "pipeline" / P.STANDARD.name)

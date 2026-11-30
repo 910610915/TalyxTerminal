@@ -7,6 +7,7 @@ inside the workspace's folder.
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 
 import numpy as np
@@ -14,7 +15,7 @@ from talyx_sdk.i18n import t
 
 from vocabulary.instruments import MarketInstrument, MarketSeries, market_data_series, ohlcv_series
 
-from . import bars, library
+from . import bars, calendars, library
 from .common import MarketError, iso_of_ns, now_ns
 from .library import time_text
 from .routing import in_worker
@@ -131,23 +132,32 @@ class Panel:
                 "next": offset + LIBRARY_PAGE if offset + LIBRARY_PAGE < len(rows) else None}
 
     async def _updates(self, value: dict, _ctx) -> dict:
-        """What Update fetches for whole datasets (all of them when none is named): per stored kind, the
-        instruments and the start, the latest first day among them, so the fetch brings each series up to now
-        without reaching back before where any of them starts."""
+        """What Update fetches for whole datasets (all of them when none is named): per stored kind, timeframe
+        and price basis, the instruments and the earliest latest-row date among them, so the fetch brings
+        each series up to now without re-scanning old history."""
         def build():
             wanted = set(value.get("datasets") or [])
             groups: dict[tuple, dict] = {}
             for row in library.series_rows(self.market, {}):
                 if row["kind"].startswith("import:") or (wanted and dataset_of(row) not in wanted):
                     continue
-                group = groups.setdefault((row["kind"], row["timeframe"]), {"ids": [], "start": row["first"]})
+                price_basis = row.get("priceBasis") or "last"
+                group = groups.setdefault((row["kind"], row["timeframe"], price_basis), {"ids": [], "start": row["last"]})
                 group["ids"].append(row["instrumentId"])
-                group["start"] = max(group["start"], row["first"])
+                group["start"] = min(group["start"], row["last"])
             # fetch takes at most 10,000 symbols a call
-            return [{"symbols": ids[at:at + 10_000],
-                     "data": [{"kind": "bars", "timeframe": timeframe or "1d"} if kind == "ohlcv" else {"kind": kind}],
-                     "start": group["start"][:10]} for (kind, timeframe), group in groups.items()
-                    for ids in [list(dict.fromkeys(group["ids"]))] for at in range(0, len(ids), 10_000)]
+            out = []
+            for (kind, timeframe, price_basis), group in groups.items():
+                if kind == "ohlcv":
+                    item_kind: dict = {"kind": "bars", "timeframe": timeframe or "1d"}
+                    if price_basis != "last":
+                        item_kind["priceBasis"] = price_basis
+                else:
+                    item_kind = {"kind": kind}
+                ids = list(dict.fromkeys(group["ids"]))
+                for at in range(0, len(ids), 10_000):
+                    out.append({"symbols": ids[at:at + 10_000], "data": [item_kind], "start": group["start"][:10]})
+            return out
         return {"requests": await in_worker(build)}
 
     async def _selections(self, value: dict, _ctx) -> dict:
@@ -190,6 +200,14 @@ class Panel:
                      "fillable": reason == "missing", "reason": reason}
                     for a, b, reason in sorted(spans) if b > int(first) and a < end]
         rows = []
+        row_columns: list[str] = []
+        if value.get("beforeDate"):
+            end_before = int(calendars.local_midnight(calendar, np.asarray([np.datetime64(str(value["beforeDate"])[:10], "D")]))[0])
+        elif value.get("before"):
+            end_before = int(value["before"])
+        else:
+            end_before = None
+        limit = int(value.get("limit", 40))
         if key.capability == "ohlcv":
             model = MarketInstrument.from_wire(record)
             adjustment = value.get("adjustment") if record.get("adjustmentEligible") and not key.import_id else None
@@ -199,31 +217,67 @@ class Panel:
                                       adjustment="raw" if record.get("adjustmentEligible") else "not_applicable",
                                       importId=key.import_id)
             else:
-                series = ohlcv_series(model, key.timeframe or "1d", adjustment=adjustment or None)
-            end = int(value["before"]) if value.get("before") else None
-            page = await self.market.data.page(record, series, end=end, limit=int(value.get("limit", 40)),
-                                               fill="none")
+                series = ohlcv_series(model, key.timeframe or "1d", adjustment=adjustment or None,
+                                      price_basis=key.price_basis)
+            if adjustment == "split_dividend" and not key.import_id:
+                try:
+                    plan = await in_worker(self.market.data.plan, record, series, None)
+                    await self.market.data.fill_reference_closes(plan, None, first, (int(last) + 1) if last is not None else None)
+                except MarketError:
+                    pass
+            page = await self.market.data.page(record, series, end=end_before, limit=limit, fill="none")
             columns = page["columns"]
+            row_columns = [name for name in ("open", "high", "low", "close", "volume") if name in columns]
             for index in range(len(columns["time"])):
                 rows.append({"time": time_text(calendar, key.timeframe, int(columns["time"][index])),
-                             **{name: columns[name][index] for name in ("open", "high", "low", "close", "volume")
-                                if name in columns}})
+                             **{name: columns[name][index] for name in row_columns}})
+        else:
+            raw = await in_worker(store.last_rows, key, end_before, limit)
+            if raw and len(raw.get("time", ())):
+                row_columns = [name for name in raw if name not in ("time", "close_time")]
+                for index in range(len(raw["time"])):
+                    row_out: dict = {"time": time_text(calendar, key.timeframe, int(raw["time"][index]))}
+                    for name in row_columns:
+                        val = raw[name][index]
+                        if isinstance(val, (float, np.floating)) and (val != val):
+                            row_out[name] = None
+                        else:
+                            row_out[name] = float(val) if isinstance(val, np.floating) else val.item() if hasattr(val, "item") else val
+                    rows.append(row_out)
         actions = []
         if record.get("adjustmentEligible") and not key.import_id:
             daily = SeriesKey(record["instrumentId"], "ohlcv", "last", key.session_scope, "1d")
-            times, ratios, dividends = await in_worker(self.market.actions.factors, record["instrumentId"],
-                                                       daily, calendar)
             doc = self.market.actions.read(record["instrumentId"])
-            by_time = {}
+            if doc["rows"]:
+                # Fetch missing dividend reference closes on demand so Detail never crashes when only recent bars are stored.
+                try:
+                    model = MarketInstrument.from_wire(record)
+                    div_series = ohlcv_series(model, "1d", adjustment="split_dividend", session_scope=key.session_scope)
+                    div_plan = await in_worker(self.market.data.plan, record, div_series, None)
+                    await self.market.data.fill_reference_closes(div_plan, None)
+                except MarketError:
+                    pass
+            try:
+                times, ratios, dividends = await in_worker(self.market.actions.factors, record["instrumentId"],
+                                                           daily, calendar)
+            except MarketError:
+                # Degrade gracefully when offline or a historical dividend lacks a daily reference close.
+                times, ratios, dividends = await in_worker(self.market.actions.factors, record["instrumentId"],
+                                                           None, calendar)
+            by_time: dict[int, list[dict]] = {}
             for row in doc["rows"]:
                 if row["kind"] != "factor":
                     by_time.setdefault(int(row["exDate"]), []).append(row)
+            factor_by_ex: dict[int, float] = {}
             for ex, ratio, dividend in zip(times.tolist(), ratios.tolist(), dividends.tolist(), strict=True):
+                factor_by_ex[ex] = factor_by_ex.get(ex, 1.0) * (dividend / ratio)
+            for ex in sorted(set(by_time) | set(factor_by_ex)):
                 events = by_time.get(ex, [])
+                factor = factor_by_ex.get(ex)
                 actions.append({"date": time_text(calendar, "1d", ex), "events": [
                     {"kind": row["kind"], "ratio": row.get("ratio"), "amount": row.get("amount"),
                      "currency": row.get("currency") or record.get("currency")} for row in events],
-                    "factor": bars.decimal_text(np.asarray([dividend / ratio]))[0]})
+                    "factor": bars.decimal_text(np.asarray([factor]))[0] if factor is not None else "—"})
         codes = self.market.identity.codes(record["instrumentId"]) if record["identityVersion"] == 2 else []
         return {"instrument": record, "source": pointer.get("source"), "rows": pointer.get("rows"),
                 "bytes": pointer.get("bytes"), "first": time_text(calendar, key.timeframe, first),
@@ -231,6 +285,7 @@ class Panel:
                 "codes": [{"code": item["code"], "from": iso_of_ns(int(item["from"]))[:10] if item.get("from") else None,
                            "until": iso_of_ns(int(item["until"]))[:10] if item.get("until") else None,
                            "name": item.get("name")} for item in codes],
+                "columns": row_columns,
                 "latest": rows}
 
     # ── sources ─────────────────────────────────────────────────────────────
@@ -249,7 +304,25 @@ class Panel:
 
     async def _configure(self, value: dict, _ctx) -> dict:
         """Settings typed in the panel, keys included (the user's own hand; AI cannot set keys)."""
-        await self.market.admin.configure(value["source"], value["settings"], allow_secrets=True)
+        source_id = value["source"]
+        settings = value["settings"]
+        entry = self.market.registry.entry(source_id)
+        declared = {item["name"]: item for item in entry.descriptor.get("settings") or []}
+        sets_secret = any(
+            declared.get(name, {}).get("secret") and item is not None and (not isinstance(item, str) or item.strip())
+            for name, item in settings.items()
+        )
+        verify_paid = sets_secret and entry.descriptor["credentials"] == "required" and self.market.registry.enabled(source_id)
+        await self.market.admin.configure(source_id, settings, allow_secrets=True, defer_switch=verify_paid)
+        if verify_paid and entry.source.key_configured:
+            test_result = await self.market.admin.test(source_id)
+            if test_result["unreachable"] is None and not test_result["failed"]:
+                if entry.source.supports("catalog"):
+                    self.market.instruments.start_loading()
+                if hasattr(entry.source, "code_history"):
+                    self.market.track_task(asyncio.ensure_future(self.market.load_code_history(force=True)))
+                self.market.admin.start_switch()
+            return {"changed": True, "test": test_result}
         return {"changed": True}
 
     # ── jobs, disk, folders ─────────────────────────────────────────────────

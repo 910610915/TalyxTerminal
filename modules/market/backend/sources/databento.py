@@ -66,24 +66,32 @@ class DatabentoSource(MeteredSource):
         if stop <= start:
             return empty_history("source_has_none")
         # Daily records are stamped at UTC midnight, before the local-midnight series key.
-        begin = start - start % (86400 * NS) if timeframe == "1d" else start
-        params = {"dataset": self._dataset(), "schema": _SCHEMA[timeframe], "symbols": target.code_at(),
-                  "stype_in": "raw_symbol", "start": _iso(begin), "end": _iso(stop), "encoding": "json",
-                  "pretty_px": "true", "pretty_ts": "true"}
         auth = base64.b64encode(f"{key}:".encode()).decode()
-        body = await self.request(self.egress.bytes, URL, method="POST", data=params, headers={"Authorization": f"Basic {auth}"},
-                                  timeout=120)
-        items = [json.loads(line) for line in body.decode("utf-8").splitlines() if line.strip()]
         calendar = target.instrument["calendarId"]
-        values = {name: np.asarray([float(item[name]) for item in items], dtype=np.float64)
-                  for name in ("open", "high", "low", "close", "volume")}
-        times = np.asarray([_ns(item["hd"]["ts_event"]) for item in items], dtype=np.int64)
-        if timeframe == "1d":
-            days = times.astype("datetime64[ns]").astype("datetime64[D]")
-            opens, closes = calendars.daily_times(calendar, days)
-            columns = bars.sort_unique({"time": opens, "close_time": closes, **values}) if items else bars.empty()
-        else:
-            columns = _intraday_columns(times, values, calendar, timeframe)
+        collected: list[bars.Columns] = []
+        for code, span_start, span_end in target.code_spans(start, stop):
+            begin = span_start - span_start % (86400 * NS) if timeframe == "1d" else span_start
+            params = {"dataset": self._dataset(), "schema": _SCHEMA[timeframe], "symbols": code,
+                      "stype_in": "raw_symbol", "start": _iso(begin), "end": _iso(span_end), "encoding": "json",
+                      "pretty_px": "true", "pretty_ts": "true"}
+            body = await self.request(self.egress.bytes, URL, method="POST", data=params,
+                                      headers={"Authorization": f"Basic {auth}"}, timeout=120)
+            items = [json.loads(line) for line in body.decode("utf-8").splitlines() if line.strip()]
+            if not items:
+                continue
+            values = {name: np.asarray([float(item[name]) for item in items], dtype=np.float64)
+                      for name in ("open", "high", "low", "close", "volume")}
+            times = np.asarray([_ns(item["hd"]["ts_event"]) for item in items], dtype=np.int64)
+            if timeframe == "1d":
+                days = times.astype("datetime64[ns]").astype("datetime64[D]")
+                opens, closes = calendars.daily_times(calendar, days)
+                part = bars.sort_unique({"time": opens, "close_time": closes, **values})
+            else:
+                part = _intraday_columns(times, values, calendar, timeframe)
+            collected.append(bars.window(part, span_start, span_end))
+        columns = bars.empty()
+        for part in collected:
+            columns = bars.merge(columns, part) if bars.length(columns) else part
         columns = bars.window(columns, start, end)
         history = History(columns)
         if not bars.length(columns):

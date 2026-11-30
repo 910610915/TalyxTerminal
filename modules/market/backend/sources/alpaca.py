@@ -74,11 +74,14 @@ class AlpacaSource(MeteredSource):
         if stop <= begin:
             return empty_history("source_has_none")
         chunk_end = min(stop, begin + _SPAN[timeframe])
-        symbol = alpaca_symbol(target.code_at())
+        spans = target.code_spans(begin, chunk_end)
+        code, span_start, span_end = spans[0]
+        chunk_end = span_end
+        symbol = alpaca_symbol(code)
         items: list[dict] = []
         token = None
         while True:
-            params = {"symbols": symbol, "timeframe": _TIMEFRAME[timeframe], "start": _rfc3339(begin),
+            params = {"symbols": symbol, "timeframe": _TIMEFRAME[timeframe], "start": _rfc3339(span_start),
                       "end": _rfc3339(chunk_end), "limit": 10000, "adjustment": "raw", "feed": "sip"}
             if token:
                 params["page_token"] = token

@@ -673,6 +673,15 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
       events.on?.("plotly_deselect", () => handlers.current.onSelect?.(null));
       spreadEnds();
       if (zoomable && active) { member.current.right = (node as any)._fullLayout?._size?.r ?? 0; groupNow.current?.changed(); }
+      // If the container resized while Plotly was loading or mounting, sync the canvas once on the next frame.
+      requestAnimationFrame(() => {
+        const holder = root.current;
+        if (!active || !holder || !node.isConnected || holder.clientWidth <= 0 || holder.clientHeight <= 0 || !(node as any)._fullLayout) return;
+        const size = (node as any)._fullLayout?._size;
+        if (!size || Math.abs((size.w ?? 0) - holder.clientWidth) > 2 || Math.abs((size.h ?? 0) - holder.clientHeight) > 2) {
+          try { Plotly.Plots.resize(node); settle.current(); } catch { /* detached or hidden */ }
+        }
+      });
     }).catch(failure => { if (active) setFailed(String(failure)); });
     // The time charts of a section end at the same x: one whose value axis or end labels need less room takes the widest one's right margin.
     const alignRight = () => {
@@ -778,12 +787,18 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
     const observer = new ResizeObserver(() => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
+        if (!node.isConnected || holder.clientWidth <= 0) return;
         const size = `${holder.clientWidth}x${holder.clientHeight}`;
         if (size === last) return;
         last = size;
         // A box with no height of its own (its parent sizes to content) gets the figure's own, or a usual one.
-        if (holder.clientHeight < 8 && holder.clientWidth > 0) { holder.style.height = `${height ?? 340}px`; return; }
-        if ((node as any)._fullLayout) void loadPlotly().then(Plotly => { Plotly.Plots.resize(node); settle.current(); });
+        if (holder.clientHeight < 8) { holder.style.height = `${height ?? 340}px`; return; }
+        if ((node as any)._fullLayout) void loadPlotly().then(Plotly => {
+          if (node.isConnected && holder.clientWidth > 0 && holder.clientHeight > 0 && (node as any)._fullLayout) {
+            Plotly.Plots.resize(node);
+            settle.current();
+          }
+        }).catch(() => undefined);
       });
     });
     observer.observe(holder);

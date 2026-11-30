@@ -716,6 +716,13 @@ class ObjectStore:
             await self.update_settings(identity, {"data": {**data, "heldOutFrom": held}})
             if run:
                 await self.update_settings(identity, {"run": run})
+        if kind == "strategy" and preset == "ranked":
+            symbols = data.get("symbols") or []
+            if not data.get("index") and symbols:
+                params = dict(params or {})
+                default_top = int(params.get("top_n", 20))
+                if default_top > len(symbols):
+                    params["top_n"] = max(1, len(symbols))
         if params:
             record = self.read(identity)
             await self.update_settings(identity, {"params": {**(record["settings"].get("params") or {}), **params}})

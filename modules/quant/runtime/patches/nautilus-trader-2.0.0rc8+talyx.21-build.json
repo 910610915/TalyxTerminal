@@ -1,0 +1,61 @@
+{
+  "version": "2.0.0rc8+talyx.21",
+  "base": {
+    "version": "2.0.0rc8+talyx.20",
+    "sha256": "091ad95e0746315eecbfcc15d3e36504eeb8b05b8405317e669c2e44d94b645f"
+  },
+  "patches": [
+    {
+      "file": "patches/nautilus-trader-2.0.0rc8+talyx.21-stock-short-scale.patch",
+      "sha256": "6e2b8367b7be4ac42af0ca412f2ab199d3c0f8e177e3a6769dc850e96a948e4f"
+    }
+  ],
+  "source": "upstream/nautilus-trader-2.0.0rc8+talyx.21-source.tar.gz",
+  "source_sha256": "90a2a175a558eeff6c83949d4719eaad72925c8ba960d4dfab924878c9203edf",
+  "tools": {
+    "tool_lock_sha256": "43a23925e41e64f0d0f3e8c64e9e1945bf6b7a784ea15ec790a568157032442c",
+    "rustc": "1.99.1 (build/tools.json)",
+    "compiler": "MSVC 14.44.35207 Hostx64/x64 (tools/native-build/assets.lock.json)",
+    "maturin": "1.15.0 (build/tools.json)",
+    "jobs": 8,
+    "profile": {
+      "name": "release",
+      "lto": false,
+      "codegen_units": 16
+    }
+  },
+  "features": [
+    "extension-module",
+    "arrow",
+    "betfair",
+    "high-precision",
+    "mimalloc",
+    "redis",
+    "postgres",
+    "defi",
+    "hypersync",
+    "tracing-bridge"
+  ],
+  "command": [
+    "maturin",
+    "build",
+    "--release",
+    "--locked",
+    "--interpreter",
+    "<CPython 3.13>",
+    "--out",
+    "<wheels>",
+    "--features",
+    "extension-module,arrow,betfair,high-precision,mimalloc,redis,postgres,defi,hypersync,tracing-bridge"
+  ],
+  "typing": {
+    "generated_typing_files": 38,
+    "native_binaries_sha256": {
+      "nautilus_trader/_libnautilus.cp313-win_amd64.pyd": "113d085d62d6fb6d251d89f6169bdb3f878206fd61a4daf9ec1bf3e946d5ece1"
+    },
+    "packaging": "Maturin compiled wheel plus same-DLL Rust inventory typing; wheel RECORD regenerated"
+  },
+  "native_sha256": "113d085d62d6fb6d251d89f6169bdb3f878206fd61a4daf9ec1bf3e946d5ece1",
+  "wheel": "nautilus_trader-2.0.0rc8+talyx.21-cp313-cp313-win_amd64.whl",
+  "sha256": "cc1ccc9239f8362310ec47c16d5732cbceee70f5cf98d590b8fe819576bbe1c3"
+}

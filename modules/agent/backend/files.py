@@ -118,7 +118,7 @@ class Files:
             root.mkdir(parents=True, exist_ok=True)
         permissions = []
         bot = self.service.bots.profile(self.service.execution_conversation(turn))
-        def permit_selected(prefix, selected):
+        def permit_selected(prefix, selected, *, writable=True):
             for virtual in selected:
                 # The mounted directory and every ancestor of a selected entry must be listable.
                 path = PurePosixPath(virtual)
@@ -127,17 +127,21 @@ class Files:
                         name = wcglob.escape(str(parent), unix=True)
                         permissions.append(FilesystemPermission(operations=["read"], paths=[name, name + "/"], mode="allow"))
                 literal = wcglob.escape(virtual.rstrip("/"), unix=True)
-                permissions.append(FilesystemPermission(operations=["write"], paths=[literal], mode="allow"))
+                if writable:
+                    permissions.append(FilesystemPermission(operations=["write"], paths=[literal], mode="allow"))
                 physical = mounts[prefix] / virtual.removeprefix(prefix)
                 if physical.is_dir():
-                    permissions.append(FilesystemPermission(operations=["read","write"], paths=[literal + "/**"], mode="allow"))
-            permissions.append(FilesystemPermission(operations=["read","write"], paths=[prefix.rstrip("/"), prefix+"**"], mode="deny"))
+                    permissions.append(FilesystemPermission(operations=["read", "write"] if writable else ["read"],
+                                                            paths=[literal + "/**"], mode="allow"))
+            permissions.append(FilesystemPermission(operations=["read", "write"], paths=[prefix.rstrip("/"), prefix + "**"], mode="deny"))
         if bot:
             mounts["/workspace/skills/"] = folder / "skills"
             permit_selected("/workspace/skills/", ["/workspace/skills/" + name for name in bot["skills"]
                                                     if "/" not in name and name not in (".", "..")])
-            for prefix in ("/skills/global/", "/skills/workspace/"):
-                permit_selected(prefix, [prefix + name for name in bot["skills"] if "/" not in name and name not in (".", "..")])
+            permit_selected("/skills/global/", ["/skills/global/" + name for name in bot["skills"]
+                                                if "/" not in name and name not in (".", "..")], writable=False)
+            permit_selected("/skills/workspace/", ["/skills/workspace/" + name for name in bot["skills"]
+                                                   if "/" not in name and name not in (".", "..")])
         for item in self.folders(workspace):
             prefix = "/knowledge/" + item["id"] + "/"
             mounts[prefix] = Path(item["path"])

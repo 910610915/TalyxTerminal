@@ -24,6 +24,7 @@ from talyx_sdk.i18n import t
 from vocabulary.python.types import FileRef
 
 from . import exports, wire
+from .charts import MAX_CHARTS_PER_WORKSPACE
 from .document import COMMANDS, PRICE_PANE, Indicator, drawing_group
 from .flows import PROJECTED
 from .models import ResearchLayer
@@ -124,7 +125,9 @@ def new_id(prefix: str) -> str:
 
 def indicator_ref(item: dict, catalog) -> dict:
     """``{source, id}`` of an indicator an action is asked to run."""
-    name = item["name"]
+    name = item.get("name")
+    if not name:
+        raise ContractError("invalid_input", t("Indicator operand needs its name"))
     for ref in catalog.refs():  # built-ins come first when the caller only gives a name
         if ref["id"] == name and (not item.get("source") or ref["source"] == item["source"]):
             return ref
@@ -149,7 +152,7 @@ def chart_summary(app, entry) -> dict:
             "instrumentId": document.instrument["instrumentId"], "timeframe": document.series["timeframe"],
             "priceBasis": document.series["priceBasis"], "adjustment": document.series["adjustment"],
             "chartType": document.chartType, "revision": entry.revision,
-            "saved": entry.revision == entry.saved_revision,
+            "saved": app.charts.is_saved(entry),
             "status": None if status is None else {"state": status["state"], "problem": status["problem"]},
             "indicators": len(document.indicators), "drawings": len(document.drawings.get(drawing_group(document), [])),
             "comparisons": len(document.comparisons)}
@@ -330,7 +333,7 @@ async def read_data(app, value: dict, call_ctx) -> dict:
 
 async def edit_commands(app, document, changes: list[dict]) -> tuple[list[dict], dict]:
     commands, added = [], {"indicators": [], "drawings": [], "comparisons": []}
-    indicators = {item.id: item for item in document.indicators}
+    indicators = {item.id: item.definition.id for item in document.indicators}
     drawings = {item.id for item in document.drawings.get(drawing_group(document), [])}
     comparisons = {item.id for item in document.comparisons}
     for change in changes:
@@ -343,17 +346,19 @@ async def edit_commands(app, document, changes: list[dict]) -> tuple[list[dict],
                 command["instrumentId"] = (await resolve(app, change["symbol"]))["instrumentId"]
             commands.append(command)
         elif kind == "chart_type":
+            if not change.get("chartType"):
+                raise ContractError("invalid_input", t("kind=chart_type needs chartType"))
             commands.append({"type": "chart_type.set", "chartType": change["chartType"],
                              **({"projection": change["projection"]} if "projection" in change else {})})
         elif kind == "indicator":
-            patch = {key: change[key] for key in ("params", "visible") if key in change}
+            patch = {key: change[key] for key in ("params", "visible", "styles") if key in change}
             if "label" in change:
                 patch["name"] = change["label"]
             if "paneId" in change:
                 patch["paneId"] = change["paneId"]
             if change.get("id") in indicators:
-                if "name" in change and change["name"] != indicators[change["id"]].definition.id:
-                    raise ContractError("invalid_input", t("Indicator {id} is {id2}; add a new one for another indicator", id=change['id'], id2=indicators[change['id']].definition.id))
+                if "name" in change and change["name"] != indicators[change["id"]]:
+                    raise ContractError("invalid_input", t("Indicator {id} is {id2}; add a new one for another indicator", id=change['id'], id2=indicators[change['id']]))
                 commands.append({"type": "indicator.update", "id": change["id"], "patch": patch})
                 continue
             if "name" not in change:
@@ -364,13 +369,18 @@ async def edit_commands(app, document, changes: list[dict]) -> tuple[list[dict],
                 overlay = (await app.catalog.describe(ref))["overlay"]
                 patch["paneId"] = PRICE_PANE if overlay else f"pane-{indicator_id}"
             commands.append({"type": "indicator.add", "value": {"id": indicator_id, "definition": ref, **patch}})
+            indicators[indicator_id] = ref["id"]
             added["indicators"].append(indicator_id)
         elif kind == "layer":
-            if "layer" not in change:
+            if "layer" not in change or change["layer"] is None:
                 raise ContractError("invalid_input", t("kind=layer needs a research layer"))
-            commands.append({"type": "layer.set", "layer": change["layer"]})
+            raw_layer = change["layer"]
+            if isinstance(raw_layer, dict) and "path" in raw_layer:
+                loaded = await app.research_file(FileRef.model_validate(raw_layer))
+                raw_layer = loaded.model_dump(mode="json", by_alias=True)
+            commands.append({"type": "layer.set", "layer": raw_layer})
         elif kind == "drawing":
-            fields = {key: change[key] for key in ("text", "style", "settings", "locked", "visible", "paneId")
+            fields = {key: change[key] for key in ("text", "style", "settings", "visibility", "locked", "visible", "paneId")
                       if key in change}
             if "label" in change:
                 fields["name"] = change["label"]
@@ -384,6 +394,7 @@ async def edit_commands(app, document, changes: list[dict]) -> tuple[list[dict],
                 raise ContractError("invalid_input", t("A new drawing needs its tool and points"))
             drawing_id = change.get("id") or new_id("d")
             commands.append({"type": "drawing.add", "value": {"id": drawing_id, "tool": change["tool"], **fields}})
+            drawings.add(drawing_id)
             added["drawings"].append(drawing_id)
         else:  # comparison
             fields = {key: change[key] for key in ("scale", "color") if key in change}
@@ -396,6 +407,7 @@ async def edit_commands(app, document, changes: list[dict]) -> tuple[list[dict],
             comparison_id = change.get("id") or new_id("c")
             commands.append({"type": "comparison.add", "id": comparison_id,
                              "instrumentId": (await resolve(app, change["symbol"]))["instrumentId"], **fields})
+            comparisons.add(comparison_id)
             added["comparisons"].append(comparison_id)
     return commands, added
 
@@ -423,6 +435,23 @@ async def write_chart(app, value: dict, call_ctx) -> dict:
             raise ContractError("invalid_input", t("Research layer ids must be unique on a chart"))
         instrument = layers[0].instrumentId if layers else record["instrumentId"] if record else None
         timeframe = layers[0].timeframe if layers else operation.get("timeframe")
+        updating_existing = False
+        if layers and not operation.get("copyOf"):
+            layer_ids = {layer.id for layer in layers}
+            updating_existing = any(
+                any(item.id in layer_ids for item in app.charts.entry(workspace, cid).document.layers)
+                for cid in app.charts.store.charts(workspace)
+            )
+        if not updating_existing:
+            active_ids = set(app.charts.store.charts(workspace, saved_only=True)) | {
+                cid for cid, listeners in app.charts.listeners.items()
+                if listeners and cid in app.charts.entries and app.charts.entries[cid].workspace == workspace
+            }
+            if len(active_ids) >= MAX_CHARTS_PER_WORKSPACE:
+                raise ContractError(
+                    "invalid_input",
+                    t("A workspace can hold at most {limit} charts", limit=MAX_CHARTS_PER_WORKSPACE),
+                )
         state = await app.charts.create(workspace, instrument, timeframe,
                                        operation.get("importId"), operation.get("copyOf"),
                                        indicators=indicators if "indicators" in operation or layers else None, layers=layers)
@@ -559,7 +588,7 @@ async def write_indicator(app, value: dict, call_ctx) -> dict:
         app.catalog.definition({"source": "user", "id": name})
         path = folder / name
         await asyncio.to_thread(shutil.rmtree if path.is_dir() else Path.unlink, path)
-        app.workspaces.publish_all({"type": "catalog"})
+        app.notify_indicators_changed()
         return {"name": name, "file": None, "check": None}
     path = (folder / name).resolve()
     if not path.is_relative_to(folder.resolve()):
@@ -569,7 +598,7 @@ async def write_indicator(app, value: dict, call_ctx) -> dict:
     project = await app.ctx.call("developer.projects.open", {"directory": str(folder.resolve()), "name": "Indicators"})
     await save_document(app.ctx, project["projectId"], path, operation["content"], create=operation["op"] == "create")
     entry = await app.catalog.describe({"source": "user", "id": name.partition("/")[0]})  # a file, or its folder
-    app.workspaces.publish_all({"type": "catalog"})
+    app.notify_indicators_changed()
     return {"name": entry["id"], "file": name,
             "check": {key: entry[key] for key in ("title", "shortTitle", "overlay", "inputs", "alertConditions",
                                                   "error", "line")}}

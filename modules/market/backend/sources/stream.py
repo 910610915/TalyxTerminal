@@ -43,6 +43,7 @@ class _Connection:
         self.delivered: set[str] = set()
         self.first_message = asyncio.Event()
         self.retiring = False
+        self.reconnecting = False
 
     async def open(self) -> None:
         # WebSocket pings: a connection whose path went dead without closing (a proxy node switched away) is
@@ -166,25 +167,34 @@ class WsPool:
                 if carrier is not None and stream in carrier.delivered:
                     queue.put_nowait({"type": "subscribed", "mode": "live"})
                 return queue
-            connection = next((c for c in self.connections if not c.retiring
-                               and len(c.streams) < self.max_streams and c.ws is not None), None)
+            connection = next((c for c in self.connections if not c.retiring and not c.reconnecting
+                               and len(c.streams) < self.max_streams and c.ws is not None and not c.ws.closed), None)
             if connection is None:
                 connection = _Connection(self, {stream})
                 self.connections.append(connection)
                 try:
                     await connection.open()
-                except MarketError as exc:
-                    self.connections.remove(connection)
+                except BaseException:
+                    if connection in self.connections:
+                        self.connections.remove(connection)
                     listeners.discard(queue)
                     if not listeners:
                         self.subscribers.pop(stream, None)
-                    raise exc
+                    await connection.close()
+                    raise
                 self.opened_connections += 1
                 if self.rotate_after:
                     self._spawn(self._rotate_later(connection))
             else:
                 connection.streams.add(stream)
-                await connection.send_subscribe([stream])
+                try:
+                    await connection.send_subscribe([stream])
+                except BaseException:
+                    connection.streams.discard(stream)
+                    listeners.discard(queue)
+                    if not listeners:
+                        self.subscribers.pop(stream, None)
+                    raise
         return queue
 
     async def unsubscribe(self, stream: str, queue: asyncio.Queue) -> None:
@@ -208,6 +218,7 @@ class WsPool:
 
     async def lost(self, connection: _Connection, problem: dict) -> None:
         """A connection died: report a gap, then reconnect it with backoff."""
+        connection.reconnecting = True
         for stream in connection.streams:
             self.deliver(stream, {"type": "gap", "problem": problem})
         connection.delivered.clear()
@@ -220,12 +231,16 @@ class WsPool:
             attempt += 1
             if connection not in self.connections or not connection.streams:
                 return
+            fresh = _Connection(self, connection.streams)
             try:
-                fresh = _Connection(self, connection.streams)
                 await fresh.open()
-            except MarketError as exc:
+            except Exception as exc:  # noqa: BLE001 - retry on any transport or handshake failure
+                await fresh.close()
+                problem = exc.problem() if isinstance(exc, MarketError) else {
+                    "code": "source_unavailable", "message": t("Reconnecting…"),
+                    "sourceId": self.source_id, "status": None, "retryAt": None}
                 for stream in connection.streams:
-                    self.deliver(stream, {"type": "gap", "problem": exc.problem()})
+                    self.deliver(stream, {"type": "gap", "problem": problem})
                 continue
             async with self._lock:
                 if connection not in self.connections:

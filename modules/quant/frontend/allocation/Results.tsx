@@ -90,8 +90,8 @@ function Body({ tab, data, run, compared, onPeriod, onSetting, onValidate, shock
     const names: string[] = data.crises?.length ? Object.keys(data.crises[0]).filter((key: string) => key !== "window" && key !== "from") : [];
     const note = data.notes as { trackingError: number | null; traded: number; periods: number; to?: string } | undefined;
     // What the number is made of sits under it in place of the change against the compared run, as the draft has it.
-    const under: Record<string, string | undefined> = { "vs 60/40": note?.trackingError != null ? t("tracking error {error}", { error: pct(note.trackingError, 2) }) : undefined,
-      Turnover: note ? t("{traded} of {periods} periods traded", { traded: note.traded, periods: note.periods }) : undefined };
+    const under: Record<string, string | undefined> = { [t("vs 60/40")]: note?.trackingError != null ? t("tracking error {error}", { error: pct(note.trackingError, 2) }) : undefined,
+      [t("Turnover")]: note ? t("{traded} of {periods} periods traded", { traded: note.traded, periods: note.periods }) : undefined };
     const numbers = [...keyNumbers(run.metrics ?? undefined, compared, () => undefined).map(item => under[item.label] ? { ...item, delta: under[item.label] } : item),
       ...(run.metrics ? [{ label: t("Cost drag"), value: `−${pct(run.metrics.costDrag, 2)}`, unit: t("a year"), tone: "down" as const }] : [])];
     return <><TxKeyNumbers items={numbers} columns={4} />

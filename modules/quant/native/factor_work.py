@@ -44,7 +44,7 @@ KNOWN_SETTINGS = {"leaveOut", "holding", "delay", "grouping", "extremes", "scale
 class Panel:
     """The run's data as wide arrays: one row per bar label, one column per instrument, with membership, industry and size."""
 
-    def __init__(self, labels, columns, fields, member, info, *, industry=None, shares=None, library=None, notes=None):
+    def __init__(self, labels, columns, fields, member, info, *, industry=None, shares=None, library=None, notes=None, open_times=None):
         self.labels = np.asarray(labels, dtype="int64")
         self.columns = list(columns)
         self.fields = fields  # name -> float array (T, N): open, high, low, close, volume
@@ -53,6 +53,7 @@ class Panel:
         self.shares = shares
         self.library = library or {}  # name -> {"version", "values": array (T, N)}
         self.notes = list(notes or [])
+        self.open_times = None if open_times is None else np.asarray(open_times, dtype="int64")
         self.dates = pd.to_datetime(self.labels, unit="ms", utc=True)
         # Each name's industry on each bar (dates × names, None where unknown), or None: Market's industry as known on that date
         # where it keeps dated answers, else its current one on every date. One label per name is the same on every date.
@@ -106,7 +107,23 @@ class Panel:
             last = np.where(have.any(axis=0), shape[0] - 1 - have[::-1].argmax(axis=0), -1)
             index = np.arange(shape[0])[:, None]
             member = (index >= first[None, :]) & (index <= last[None, :])
-        return cls(labels, columns, fields, member, info, industry=industry, shares=shares, library=library, notes=notes)
+        open_times = None
+        for col_name in ("openAt", "time"):
+            if col_name in bars:
+                at = bars.groupby("label")[col_name].min().reindex(labels)
+                if at.notna().all():
+                    open_times = at.to_numpy(dtype="int64")
+                    break
+        close_times = None
+        for col_name in ("closeAt", "knownAt"):
+            if col_name in bars:
+                at = bars.groupby("label")[col_name].max().reindex(labels)
+                if at.notna().all():
+                    close_times = at.to_numpy(dtype="int64")
+                    break
+        panel = cls(labels, columns, fields, member, info, industry=industry, shares=shares, library=library, notes=notes, open_times=open_times)
+        panel.close_times = close_times
+        return panel
 
     def truncate(self, end):
         """The same data up to (not including) the bar label `end`: what a run sees when the held-out period starts there."""
@@ -119,7 +136,10 @@ class Panel:
     def _truncated(self, cut):
         panel = Panel(self.labels[:cut], self.columns, {k: v[:cut] for k, v in self.fields.items()}, self.member[:cut], self.info,
                       industry=None if self.industry is None else self.industry.iloc[:cut], shares=None if self.shares is None else self.shares[:cut],
-                      library={k: {**v, "values": v["values"][:cut]} for k, v in self.library.items()}, notes=self.notes)
+                      library={k: {**v, "values": v["values"][:cut]} for k, v in self.library.items()}, notes=self.notes,
+                      open_times=None if self.open_times is None else self.open_times[:cut])
+        close_times = getattr(self, "close_times", None)
+        panel.close_times = None if close_times is None else close_times[:cut]
         return panel
 
     def derived(self, name):
@@ -163,7 +183,11 @@ class Panel:
         if self.shares is not None:
             out["$shares"] = self.frame(self.shares)
         for name, item in self.library.items():
-            out[f"$lib.{name}"] = self.frame(item["values"])
+            table = self.frame(item["values"])
+            out[f"$lib.{name}"] = table
+            safe = name.replace(" ", "_")
+            if safe != name:
+                out[f"$lib.{safe}"] = table
         return out
 
     def industry_codes(self, unknown=None):
@@ -722,7 +746,7 @@ def similar(values, groups, count, panel, *, holding, delay, close, basis=None):
 
     def correlation(key, other):
         theirs = panel.cached(key, lambda: M.RankBasis(other))
-        return M.mean(M.rank_correlation_on(values, basis, other, theirs, 10))
+        return M.mean(M.rank_correlation_on(values, basis, other, theirs, WINDOW_NAMES))
 
     def one(name, item):
         other = item["values"]

@@ -363,7 +363,7 @@ def test_an_update_after_publication_carries_the_published_risk_shares_not_zeros
             return {"ok": True, "rows": [(3_000, "A", "weight", 0.6)], "solver": {}}
 
     for case, frame in held.items():
-        store = SimpleNamespace(frame=lambda version_id, datetime=None, columns=None, field=None, frame=frame: frame if field is None else frame[frame["field"] == field].assign(datetime=2_000))
+        store = SimpleNamespace(frame=lambda version_id, datetime=None, columns=None, field=None, latest=True, frame=frame: frame if field is None else frame[frame["field"] == field].assign(datetime=2_000))
         producer = AllocationProducer(SimpleNamespace(), SimpleNamespace(version_directory=lambda identity: tmp_path / identity, store=store), Engine())
         version = {"id": "v1", "meta": {"data": {}, "info": {"since": 0, "annualization": 252, "instruments": [{"column": "A", "instrumentId": "iA"}, {"column": "B", "instrumentId": "iB"}]},
                                          "allocation": {"settings": {"objective": "min_risk", "risk_free": "zero"}, "pool": []}, "published": {"riskShares": {"iA": 0.7, "iB": 0.3}}}}

@@ -526,7 +526,7 @@ class Data:
         window_end = end if end is not None else (before if before is not None else now + DAY_NS)
         if start is not None:
             return start, window_end, False
-        return self.window_start(instrument, series.timeframe or "1d", min(window_end, now), limit), window_end, True
+        return self.window_start(instrument, _default_timeframe(series), min(window_end, now), limit), window_end, True
 
     async def _page(self, instrument, series, start, end, before, limit, fill_mode, environment, request_limit,
                     extra=None, sent=None, encoded=False):
@@ -788,8 +788,19 @@ class Data:
             return daily, [day for day in sorted(set(days.values())) if reference_close(prices, day, spans) is None]
 
         daily, days = await in_worker(missing)
+        if not days:
+            return
         if request_limit is not None and len(days) > request_limit:
-            raise MarketError("fill_too_large", t("Fetch daily bars for the cash dividend reference dates first"))
+            # Fetch the whole spanning range in one request when daily history covers it.
+            result = await self.fill(daily, days[0], days[-1] + DAY_NS, limit=request_limit)
+            if result.problem:
+                raise _problem_error(result.problem)
+            return
+        if len(days) > 1:
+            result = await self.fill(daily, days[0], days[-1] + DAY_NS, limit=request_limit)
+            if result.problem:
+                raise _problem_error(result.problem)
+            return
         for day in days:
             result = await self.fill(daily, day, day + DAY_NS, limit=request_limit)
             if result.problem:
@@ -867,6 +878,19 @@ class Data:
         pointer = self.store.pointer(plan.key)
         return next((self.waiting_text(problem, retry) for a, b, retry, problem in (pointer.get("unavailable", []) if pointer else [])
                      if a < end and start < b and int(retry) > now_ns()), None)
+
+
+def _default_timeframe(series: MarketSeries) -> str:
+    if series.timeframe:
+        return series.timeframe
+    return {
+        "open_interest": "5m",
+        "funding_rate": "8h",
+        "taker_volume": "5m",
+        "long_short_account_ratio": "5m",
+        "top_trader_account_ratio": "5m",
+        "top_trader_position_ratio": "5m",
+    }.get(series.capability, "1d")
 
 
 def _columns_for(series: MarketSeries) -> tuple[str, ...]:

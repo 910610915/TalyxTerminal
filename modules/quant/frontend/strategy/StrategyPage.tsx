@@ -6,7 +6,7 @@ import { TxButton, TxCompare, TxFailure, TxRunPicker, TxSkeleton, TxTag, TxIcon,
 import { DataSettingsChip, historyBoundary, type HistoryBoundary } from "../DataSettings";
 import { ContractError } from "@talyx/sdk";
 import { FirstRun, NoResultsYet, type FirstLine } from "../shared/FirstRun";
-import { dataReady, openCommonCode, periodText, plain, universeText, useEvent, useThrottled, type Api, type DataDefaults, type LibraryItemSummary, type ObjectDetail, type ParamValue, type RunView as OldRunView } from "../objects";
+import { dataReady, openCommonCode, periodText, plain, universeText, useEvent, useThrottled, type Api, type DataDefaults, type LibraryItemSummary, type ObjectDetail, type ParamValue } from "../objects";
 import type { ShellState } from "../QuantShell";
 import { CodeArea, type CodeMark, fileUri } from "../shared/CodeArea";
 import { elapsed, mdy, when } from "../factor/format";
@@ -170,7 +170,8 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
   };
   useEffect(() => () => {saving.current?.save();}, []);
   const [params, setParams] = useState<Record<string, ParamValue>>({...detail.settings.params});
-  useEffect(() => setParams({...detail.settings.params}), [detail.id]);
+  const paramsKey = JSON.stringify(detail.settings.params);
+  useEffect(() => setParams({...detail.settings.params}), [detail.id, detail.version, paramsKey]);
   const editParam = (name: string, value: ParamValue) => {
     const next = {...params, [name]: value};
     setParams(next);
@@ -226,17 +227,7 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
   const report: {run: StrategyRun; results: ResultsData | null; picking?: {name: string; to: string | null}[]; multi: boolean} | null = held ?? (run === null ? null : {run, results, picking: work?.usedToPick, multi: work?.kind === "multi"});
 
   // ---------------------------------------------------------------- the chart: the backend's equity figure; one symbol's run names its instrument
-  const [oldRun, setOldRun] = useState<OldRunView | null>(null);
   const single = work?.kind === "single";
-  // A finished run has its chart; so does one that stopped (failed, stopped, interrupted) with the part it ran kept.
-  const charted = selected !== null && (selected.state === "completed" || selected.state === "failed" || ((selected.state === "cancelled" || selected.state === "interrupted") && Boolean(work?.partial)));
-  useEffect(() => {
-    let live = true;
-    if (!single || selected === null || !charted) {setOldRun(null); return;}
-    void api.run(selected.id).then(value => {if (live) setOldRun(value);}, reason => {if (live) fail(reason);});
-    return () => {live = false;};
-  }, [single, selected?.id, selected?.state, charted]);
-  const source = oldRun?.data?.sources[0] ?? null;
   const [trade, setTrade] = useState<Trade | null>(null);
   useEffect(() => setTrade(null), [selected?.id]);
   const pick = (next: Trade) => {setTrade({...next}); update({strategyTrade: next.id});};
@@ -253,13 +244,15 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
   const [defaults, setDefaults] = useState<{value: DataDefaults | null; error: string | null; boundary: HistoryBoundary | null}>({value: null, error: null, boundary: null});
   useEffect(() => {
     let live = true;
-    if (!dataReady(data) || (!(data.symbols ?? []).length && !data.index)) {setDefaults({value: null, error: null, boundary: null}); return;}
+    if (!dataReady(data) || (!(data.symbols ?? []).length && !data.index && !data.list)) {setDefaults({value: null, error: null, boundary: null}); return;}
     void api.defaults(detail.id).then(value => {if (live) setDefaults({value, error: null, boundary: null});}, reason => {
       if (live) setDefaults({value: null, error: reason instanceof Error ? reason.message : String(reason), boundary: reason instanceof ContractError ? historyBoundary(reason.code, reason.value.details) : null});
     });
     return () => {live = false;};
   }, [detail.id, settingsKey]);
   const [dataOpen, setDataOpen] = useState(false);
+  const [codeDirty, setCodeDirty] = useState(false);
+  useEffect(() => setCodeDirty(false), [detail.id]);
   const [now, setNow] = useState(Date.now());
   useEffect(() => {if (active === null) return; setNow(Date.now()); const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer);}, [active?.id]);
   const start = async () => {
@@ -272,17 +265,28 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
   };
   const sapi_use_and_run = async (sweepId: string, index: number) => {
     await validationApi(ctx).use(sweepId, index);
-    onDetail(await api.read(detail.id));
+    setRanges({});
+    const refreshed = await api.read(detail.id);
+    onDetail(refreshed);
+    setParams({...refreshed.settings.params});
     await start();
   };
-  const blocked = detail.errors.length > 0 ? t("Fix the code error shown next to the settings first") : null;
+  const blocked = !codeDirty && detail.errors.length > 0 ? t("Fix the code error shown next to the settings first") : null;
   const progress = active !== null && run?.id === active.id ? progressText(run) : rowProgress(active);
   const goSection = (section: string) => update({strategyView: "results", strategyResults: section});
   const [ranges, setRanges] = useState<Record<string, string>>({});
   useEffect(() => setRanges({}), [detail.id]);
   const [walkSettings, setWalkSettings] = useState<WalkSettings>(WALK_DEFAULT);
-  const validation = useValidation({ctx, walkSettings, sweepSource: run?.of ?? null, objectId: detail.id, parameters: detail.parameters, ranges, selected: run, usable: usable(selected), backtestId: list.find(item => usable(item))?.id ?? null, update: update as (patch: Record<string, unknown>) => void,
-    reload: () => loadRuns(), fail, showResults: goSection});
+  const staleForValidation = useMemo(() => {
+    if (codeDirty || changed.size > 0) return true;
+    if (!run) return false;
+    const runData = run.settings.data;
+    const sameSymbols = JSON.stringify((data.symbols ?? []).map(item => item.instrument.instrumentId)) === JSON.stringify((runData.symbols ?? []).map((item: any) => item?.instrument?.instrumentId ?? item));
+    return data.since !== runData.since || data.until !== runData.until || data.timeframe !== runData.timeframe || !sameSymbols
+      || (data.list ?? null) !== ((runData as any).list ?? null) || JSON.stringify(data.index ?? null) !== JSON.stringify((runData as any).index ?? null);
+  }, [codeDirty, changed, run, data]);
+  const validation = useValidation({ctx, walkSettings, sweepSource: run?.of ?? null, objectId: detail.id, parameters: detail.parameters, ranges, selected: run, usable: usable(selected), stale: staleForValidation, currentData: data, backtestId: list.find(item => usable(item))?.id ?? null, update: update as (patch: Record<string, unknown>) => void,
+    reload: () => loadRuns(), fail, onClearError: () => setError(null), showResults: goSection});
   const setRange = (name: string, text: string | null) => setRanges(current => {const next = {...current}; if (text === null) delete next[name]; else next[name] = text; return next;});
 
   // ---------------------------------------------------------------- the code area
@@ -319,14 +323,14 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
   const runsTab = tab === "runs";
   const shownTab = bottomTabs.some(item => item.id === tab) ? tab : "rebalances";
   const [maxed, setMaxed] = useState<string | null>(null);
-  const bar = barMs(source?.series.timeframe ?? data.timeframe ?? "1h");
-  const sourceInstrument = source?.instrument as {base?: string; displaySymbol?: string; symbol?: string} | undefined;
-  const instrumentShort = sourceInstrument?.base ?? sourceInstrument?.displaySymbol ?? sourceInstrument?.symbol ?? "";
+  const runTimeframe = run?.settings.data.timeframe ?? data.timeframe ?? "1h";
+  const bar = barMs(runTimeframe);
   const liveSymbols = (data.symbols ?? []).map(item => item.instrument as {displaySymbol?: string; symbol?: string; base?: string});
   const liveName = liveSymbols.length === 1 ? liveSymbols[0].base ?? liveSymbols[0].displaySymbol ?? liveSymbols[0].symbol ?? "" : t("Equity");
+  const instrumentShort = work?.instrument?.symbol ?? liveName;
   const liveKind = `${data.timeframe ?? ""}`.replace(/^(\d+)([a-z]+)$/i, "$1 $2");
   const liveBenchmark = liveSymbols.length === 1 ? t("{name} hold", { name: liveName }) : t("the market");
-  const instrumentKind = `${work?.instrument?.type ?? ""} · ${(source?.series.timeframe ?? data.timeframe ?? "").replace(/^(\d+)([a-z]+)$/i, "$1 $2")}`.replace(/^ · /, "");
+  const instrumentKind = `${work?.instrument?.type ?? ""} · ${runTimeframe.replace(/^(\d+)([a-z]+)$/i, "$1 $2")}`.replace(/^ · /, "");
   const chartTitle = single ? <><h3>{instrumentShort}</h3><span className="fx-t3 qx-s11">{instrumentKind}</span></> : <><h3>{t("Equity and price")}</h3>{work?.multi && <span className="qx-cnt">{t("{rebalancesTotal} rebalances", { rebalancesTotal: work.multi.rebalancesTotal })}</span>}</>;
   const chartTools = <>{work !== null && run !== null && run.failure === null && <ChecksStrip work={work} go={validation.onCheck} />}
     <span className="tx-spacer" /><MaxButton id="chart" maxed={maxed} onMax={setMaxed} /></>;
@@ -338,6 +342,7 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
   const useVersion = async (id: string) => {
     if (saving.current) { clearTimeout(saving.current.timer); saving.current = null; }
     const next = await api.apply(id, detail.version);
+    setRanges({});
     onDetail(next);
     setParams({...next.settings.params});
     await loadSettings();
@@ -421,9 +426,9 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
                   : run !== null && run.state === "completed" ? <p className="fx-empty">{run.notes[0] ?? t("This run has no report")}</p>
                   : run === null ? <div className="fx-pad"><TxSkeleton width="40%" /></div>
                   : <p className="fx-empty" role="status">{run.message ?? (run.state === "cancelled" ? t("Stopped before the backtest began") : t("Interrupted before the backtest began"))}</p>}
-                {run !== null && (run.kind === "sweep" || run.kind === "walk") && (run.failure === null || run.kind === "walk")
+                {run !== null && (run.kind === "sweep" || run.kind === "walk")
                   ? <ValidationPane ctx={ctx} runId={run.id} state={run.state} kind={run.kind} sourceNumber={list.find(item => item.id === run.of)?.number ?? null} onError={fail}
-                    onUsed={() => {toast({title: t("Values written to the settings")}); void api.read(detail.id).then(onDetail, fail);}}
+                    onUsed={() => {setRanges({}); toast({title: t("Values written to the settings")}); void api.read(detail.id).then(refreshed => {onDetail(refreshed); setParams({...refreshed.settings.params});}, fail);}}
                     onRunValues={(sweepId, index) => void sapi_use_and_run(sweepId, index)}
                     onWiden={(axis, end) => {
                       // The range the sweep ran, one more step past the end the best value sat on; the sweep is then one Run away.
@@ -451,7 +456,7 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
                       : <><div className="fx-btabs" role="tablist">{bottomTabs.map(item => <button key={item.id} type="button" role="tab" className="fx-tab" aria-selected={shownTab === item.id} onClick={() => update({strategyTab: item.id})}>
                         {item.label}{item.count !== undefined && <span className="fx-cnt">{item.count}</span>}</button>)}</div>
                         <div className="fx-bsc">{shownTab === "rebalances" ? <Holdings.Rebalances api={sapi} runId={selected.id} during={state.strategyDrawdown ?? null} onClearDuring={() => update({strategyDrawdown: undefined})} />
-                          : shownTab === "trades" ? <TradesTable api={sapi} runId={selected.id} currency={work.currency} picked={trade?.id ?? null} onPick={pick} during={null} from={null} onClearDuring={() => update({strategyDrawdown: undefined})} />
+                          : shownTab === "trades" ? <TradesTable api={sapi} runId={selected.id} currency={work.currency} picked={trade?.id ?? null} onPick={pick} during={state.strategyDrawdown ?? null} from={work.heldOut?.from ?? null} onClearDuring={() => update({strategyDrawdown: undefined})} />
                           : shownTab === "holdings" ? <Holdings.Positions work={work} />
                           : shownTab === "contributions" && work.multi ? <Holdings.Contributions rows={work.multi.byInstrument} currency={work.currency} /> : null}</div></>}</div>
                     <div className="qx-botlog"><LogList api={sapi} runId={selected.id} from={work.heldOut?.from ?? null} trade={trade?.id ?? state.strategyTrade ?? null} kinds={kinds} onKinds={setKinds} onTrade={id => update({strategyTrade: id})} extra={<MaxButton id="log" maxed={maxed} onMax={setMaxed} />} /></div>
@@ -464,7 +469,7 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
       {codeShown && <section className="fx-code" aria-label={t("Code")} style={{width: `calc(${side * 100}% + ${state.strategyTree ? 150 : 0}px)`}}>
         <CodeArea status={codeStatus} ctx={ctx} projectId={detail.developer?.projectId ?? null} rootUri={root} treeTitle={detail.name} entryUri={detail.entryUri} marks={marks} line={codeLine?.line} request={codeLine?.request}
           tree={state.strategyTree === true} onTree={open => update({strategyTree: open})} onHide={() => update({side: undefined})}
-          onOpenDeveloper={() => void ctx.platform.panels.openTarget({module: "developer", panelType: "main", objectId: `file:${detail.entryUri}`}).catch(fail)} onChanged={change => {if (!change.dirty) void api.read(detail.id).then(onDetail, fail);}} />
+          onOpenDeveloper={() => void ctx.platform.panels.openTarget({module: "developer", panelType: "main", objectId: `file:${detail.entryUri}`}).catch(fail)} onChanged={change => {setCodeDirty(change.dirty); if (!change.dirty) void api.read(detail.id).then(onDetail, fail);}} />
       </section>}
     </div>
     {validation.confirms}

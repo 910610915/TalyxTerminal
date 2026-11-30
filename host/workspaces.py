@@ -66,6 +66,12 @@ class Workspaces:
     def is_open(self, workspace_id: str) -> bool:
         return workspace_id in self.opened and workspace_id not in self.closing
 
+    def knows(self, workspace_id: str) -> bool:
+        """True if ``workspace_id`` is currently open, being copied, or corresponds to a saved workspace."""
+        if self.is_open(workspace_id) or workspace_id in self.copy_names.values():
+            return True
+        return any(item["workspaceId"] == workspace_id for item in self._all())
+
     # ── changes ──────────────────────────────────────────────────────────
 
     def publish(self, change: dict | None) -> None:
@@ -212,7 +218,11 @@ class Workspaces:
         if own is None or not own.is_dir():
             return []
         files = await asyncio.to_thread(lambda: sum(1 for item in own.rglob("*") if item.is_file()))
-        return [f"Workspace folder · {own} ({files} file{'' if files == 1 else 's'})"]
+        if files == 0:
+            return []
+        if files == 1:
+            return [t("Workspace folder (1 file)")]
+        return [t("Workspace folder ({count} files)", count=files)]
 
     async def discard_folder(self, workspace_id: str, *, rollback_copy: bool = False) -> None:
         """A deleted workspace's folder: the one TALYX made goes to the Recycle Bin, one the user bound stays."""

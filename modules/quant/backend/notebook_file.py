@@ -112,8 +112,8 @@ def check_model(model):
             if not isinstance(output, dict) or output.get("output_type") not in {"stream", "display_data", "execute_result", "error"}:
                 raise ContractError("invalid_input", t("An output needs an output_type: stream, display_data, execute_result or error."))
             kind = output["output_type"]
-            if kind == "stream" and (output.get("name") not in ("stdout", "stderr") or not isinstance(output.get("text"), str)):
-                raise ContractError("invalid_input", t("Stream output needs stdout or stderr and its text."))
+            if kind == "stream" and (output.get("name") not in ("stdout", "stderr", "stdin") or not isinstance(output.get("text"), str)):
+                raise ContractError("invalid_input", t("Stream output needs stdout, stderr or stdin and its text."))
             if kind in {"display_data", "execute_result"} and not isinstance(output.get("data"), dict):
                 raise ContractError("invalid_input", t("Display output needs its MIME data bundle."))
             if kind == "error" and not (isinstance(output.get("ename"), str) and isinstance(output.get("evalue"), str)

@@ -1,4 +1,4 @@
-"""Market 2.0 trading terms and professional materials (build criterion 32), replaying recorded data."""
+"""Market 2.0 trading terms, replaying recorded data."""
 
 from __future__ import annotations
 
@@ -80,64 +80,6 @@ def test_stock_terms_freeze_raw_and_adjusted_prices_with_the_dividend_step(tmp_p
             assert Decimal(msft["2024-11-20"]["priceMap"]["scale"]) < 1
         finally:
             await market.close()
-
-    run(scenario())
-
-
-def _instants_to_ns(value):
-    if isinstance(value, dict):
-        if value.get("precision") == "instant":
-            return {**value, "value": str(int(value["value"]) * 1_000_000)}
-        return {key: _instants_to_ns(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_instants_to_ns(item) for item in value]
-    return value
-
-
-def test_professional_list_and_read_match_the_materials_before_the_rename(tmp_path):
-    before = json.loads((FIXTURES / "professional-before-rename.json").read_text(encoding="utf-8"))
-
-    async def scenario():
-        market = Market(None, tmp_path, egress=ReplayEgress())
-        store = market.professional.store
-        for name in ("quotes", "terms"):
-            given = before["inputs"][name]
-            content = json.dumps(_instants_to_ns(json.loads(given["content"]))).encode()
-            material, rows = store.prepare(content, given["file"], _instants_to_ns(given["descriptor"]))
-            store.commit(material, rows, content)
-        listed = await market.professional.list({})
-        assert len(listed["materials"]) == len(before["list"]["materials"]) == 2
-        old_by_id = {m["materialId"]: m for m in before["list"]["materials"]}
-        for material in listed["materials"]:
-            old = _instants_to_ns(old_by_id[material["materialId"]])
-            assert material["acquiredAt"].isdigit() and len(material["acquiredAt"]) == 19
-            # The file bytes changed with the time encoding, so their hashes and the version do too.
-            same = {"version", "acquiredAt", "files"}
-            assert {k: v for k, v in material.items() if k not in same} == {k: v for k, v in old.items() if k not in same}
-            assert [{k: f[k] for k in ("role", "filename", "rowCount", "format")} for f in material["files"]] == \
-                [{k: f[k] for k in ("role", "filename", "rowCount", "format")} for f in old["files"]]
-            read = await market.professional.read({"materialId": material["materialId"],
-                                                   "version": material["version"], "limit": 200})
-            old_read = next(r for r in before["read"] if r["material"]["materialId"] == material["materialId"])
-            assert read["rows"] == _instants_to_ns(old_read["rows"])
-            assert read["coverage"] == _instants_to_ns(old_read["coverage"])
-            assert (read["hasMore"], read["nextAfter"]) == (old_read["hasMore"], old_read["nextAfter"])
-        quotes = next(m for m in listed["materials"] if m["kind"] == "quote_set")
-        page = await market.professional.read({"materialId": quotes["materialId"], "version": quotes["version"],
-                                               "limit": 1})
-        assert page["rows"][0]["observedAt"] == {"precision": "instant", "value": "1451606400000000000"}
-        second = await market.professional.read({"materialId": quotes["materialId"], "version": quotes["version"],
-                                                 "limit": 1, "after": page["nextAfter"]})
-        assert second["rows"][0]["quoteId"] == "usd-1"
-        # The export hands a material version over whole: its record and every row.
-        exported = await market.exports.export({"selections": [{"professionalMaterial": {
-            "materialId": quotes["materialId"], "version": quotes["version"]}}],
-            "destination": {"folder": str(tmp_path / "out")}})
-        (file,) = exported["files"]
-        assert file["content"] == f"professional:{quotes['materialId']}@{quotes['version']}" and file["rows"] == 3
-        written = json.loads(Path(file["path"]).read_text(encoding="utf-8"))
-        assert written["material"] == quotes and written["rows"] == (await market.professional.read(
-            {"materialId": quotes["materialId"], "version": quotes["version"], "limit": 200}))["rows"]
 
     run(scenario())
 

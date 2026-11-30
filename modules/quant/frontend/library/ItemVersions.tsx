@@ -25,10 +25,11 @@ export function CompareTable({compare, need, kind, onCode}: {compare: Compare; n
   const run = (side: CompareSide) => side.origin?.runNumber ? ` #${side.origin.runNumber}` : "";
   const Row = ({label, a, b, d}: {label: string; a?: React.ReactNode; b?: React.ReactNode; d?: React.ReactNode}) => <tr><TxTd>{label}</TxTd><TxTd align="right">{a}</TxTd><TxTd align="right">{b}</TxTd><TxTd align="right">{d}</TxTd></tr>;
   const ls = (side: CompareSide) => side.published?.ls;
+  const sameMeasure = !older.measure || !newer.measure || older.measure === newer.measure;
   return <div className="lb-ov">
     <div><TxTable className="lb-pt"><thead><tr><TxTh>{t("Published figures")}</TxTh><TxTh align="right">{`v${older.version}${run(older)}`}</TxTh><TxTh align="right">{`v${newer.version}${run(newer)}`}</TxTh><TxTh align="right">{t("Change")}</TxTh></tr></thead>
-      <tbody><Row label={older.measure ?? t("Rank IC")} a={<span className={figureTone({kind}, older.published?.value)}>{figure(older, "value")}</span>} b={<span className={figureTone({kind}, newer.published?.value)}>{figure(newer, "value")}</span>}
-        d={older.published?.value != null && newer.published?.value != null ? (kind === "allocation" ? pp(newer.published.value - older.published.value, 1) : sgn(newer.published.value - older.published.value, 4)) : ""} />
+      <tbody><Row label={sameMeasure ? (older.measure ?? t("Rank IC")) : `${older.measure} / ${newer.measure}`} a={<span className={figureTone({kind}, older.published?.value)}>{figure(older, "value")}</span>} b={<span className={figureTone({kind}, newer.published?.value)}>{figure(newer, "value")}</span>}
+        d={sameMeasure && older.published?.value != null && newer.published?.value != null ? (kind === "allocation" ? pp(newer.published.value - older.published.value, 1) : sgn(newer.published.value - older.published.value, 4)) : ""} />
         <Row label="t" a={figure(older, "t")} b={figure(newer, "t")} d={older.published?.t != null && newer.published?.t != null ? sgn(newer.published.t - older.published.t, 2) : ""} />
         {(ls(older) != null || ls(newer) != null) && <Row label={t("Long–short, net, a year")} a={ls(older) == null ? "" : pc(ls(older)!, 1)} b={ls(newer) == null ? "" : pc(ls(newer)!, 1)} d={ls(older) != null && ls(newer) != null ? pp(ls(newer)! - ls(older)!, 1) : ""} />}
         <Row label={t("After, settled")} a={afterOf(older, need, kind)} b={afterOf(newer, need, kind)} /></tbody></TxTable></div>

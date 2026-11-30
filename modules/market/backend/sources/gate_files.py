@@ -86,9 +86,10 @@ class GateFiles:
             rows = await self._file(self._url("futures_usdt", "funding_applies", record, file[1]))
             if rows is None:
                 return History(bars.empty(), missing=True)
-            columns = bars.sort_unique({"time": np.asarray([int(row[0]) * NS for row in rows], dtype=np.int64),
+            ordered = bars.sort_unique({"time": np.asarray([int(row[0]) * NS for row in rows], dtype=np.int64),
                                         "rate": np.asarray([float(row[1]) for row in rows], dtype=np.float64)})
-            return History(bars.window(columns, start, end))
+            ordered["intervalHours"] = bars.funding_intervals(ordered["time"])
+            return History(bars.window(ordered, start, end))
         rows = await self._file(self._url(market, f"candlesticks_{timeframe}", record, file[1]))
         if rows is None:
             return History(bars.empty(), missing=True)

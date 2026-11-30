@@ -87,7 +87,7 @@ class QuantClient:
         return await self.ctx.call("quant.inspect_model_input", input, workspace=workspace)
 
     async def install_deep_environment(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Download and install the deep-learning environment with the chosen PyTorch build (cpu, cuda or xpu; Returns a task id."""
+        """Download and install the deep-learning environment with the chosen PyTorch build (cpu or cuda; Returns a task id."""
         return await self.ctx.call("quant.install_deep_environment", input, workspace=workspace)
 
     async def list_common_code(self, input: dict, *, workspace: str | None = None) -> Any:

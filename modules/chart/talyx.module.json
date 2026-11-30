@@ -16,7 +16,7 @@
   },
   "requires": {
     "market": {},
-    "developer": {}
+    "developer": {"optional": true}
   },
   "panels": {
     "main": {

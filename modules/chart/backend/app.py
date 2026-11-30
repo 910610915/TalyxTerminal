@@ -29,6 +29,7 @@ class ChartApp:
         self.ctx = ctx
         self.defaults: dict[str, dict] = {}   # workspace → what its new alerts start with (Chart's settings)
         self.store = Store(data / "chart.db")
+        self.layer_store = research.LayerStore(data / "research_layers")
         self.export_folder = data / "exports"
         self.module_data = data.parent.resolve()
         self.market = Market(ctx)
@@ -37,7 +38,7 @@ class ChartApp:
         self.catalog = Catalog(self.engine, user_indicators)
         self.indicators = Indicators(self.engine, self.catalog, self.hub)
         self.workspaces = Workspaces(self.snapshot)
-        self.charts = Charts(self.store, self.market, self.workspaces.publish)
+        self.charts = Charts(self.store, self.market, self.workspaces.publish, layer_store=self.layer_store)
         self.watchlists = Watchlists(self.store, self.market, self.workspaces.publish)
         pins = Pins(self.catalog, data / "pinned_code")
         self.screens = Screens(self.store, self.market, self.engine, pins, self.watchlists, self.workspaces.publish)
@@ -164,7 +165,9 @@ class ChartApp:
                 async for item in flow.out:
                     yield item
             finally:
-                self.flows[(workspace, chart_id)].remove(flow)
+                flows = self.flows.get((workspace, chart_id))
+                if flows and flow in flows:
+                    flows.remove(flow)
                 await flow.close()
         return items()
 
@@ -177,7 +180,7 @@ class ChartApp:
         doc = self.charts.entry(workspace, body.chartId).document
         for layer in doc.layers:
             if layer.id == body.id:
-                return layer.model_dump(mode="json", by_alias=True, exclude={"visible", "version", "symbol"})
+                return await asyncio.to_thread(self.layer_store.read, layer.digest)
         raise ContractError("not_found", t("No layer {id} on this chart", id=body.id))
 
     async def research_file(self, ref):
@@ -234,16 +237,18 @@ class ChartApp:
         return {}
 
     async def step_replay(self, workspace, body):
+        self.charts.entry(workspace, body.chartId)
         await self.flow(workspace, body.chartId).step_replay(body.bars)
         return {}
 
     async def stop_replay(self, workspace, body):
+        self.charts.entry(workspace, body.chartId)
         await self.flow(workspace, body.chartId).stop_replay()
         return {}
 
     async def export_chart(self, workspace, body):
         self.charts.entry(workspace, body.chartId)
-        return exports.export(self.flow(workspace, body.chartId), body.format)
+        return await asyncio.to_thread(exports.export, self.flow(workspace, body.chartId), body.format)
 
     def templates(self) -> list[dict]:
         """Indicator, chart-settings and drawing templates: global, every workspace sees them."""
@@ -314,13 +319,24 @@ class ChartApp:
     async def catalog_entries(self, workspace, body):
         return {"folder": str(self.catalog.user_dir.resolve()), "entries": await self.catalog.entries()}
 
+    def notify_indicators_changed(self) -> None:
+        """Broadcast catalog refresh and hot-reload changed user indicators on all open charts."""
+        self.workspaces.publish_all({"type": "catalog"})
+        for flows in list(self.flows.values()):
+            for flow in list(flows):
+                flow.reload_indicators()
+
+    async def reload_indicators(self, workspace, body):
+        self.notify_indicators_changed()
+        return {}
+
     def handlers(self) -> dict:
         return {"/layers/history": self.layer_history, "/layers/stored": self.stored_layer, "/layers/file": self.file_layer,
                 "/charts/open": self.open_chart, "/charts/adopt": self.adopt, "/charts/create": self.create_chart, "/charts/commit": self.commit,
                 "/charts/undo": self.undo, "/charts/redo": self.redo, "/charts/save": self.save,
                 "/charts/backfill": self.backfill, "/charts/view": self.set_view, "/charts/export": self.export_chart,
                 "/replay/start": self.start_replay, "/replay/step": self.step_replay, "/replay/stop": self.stop_replay,
-                "/indicators/catalog": self.catalog_entries,
+                "/indicators/catalog": self.catalog_entries, "/indicators/reload": self.reload_indicators,
                 "/watchlists/create": self.create_watchlist,
                 "/watchlists/update": self.update_watchlist, "/watchlists/delete": self.delete_watchlist,
                 "/alerts/create": self.create_alert, "/alerts/update": self.update_alert,

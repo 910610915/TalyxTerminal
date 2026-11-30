@@ -72,8 +72,13 @@ export function AllocationPage({ctx, api, detail, onDetail, state, update, title
   const loadPrep = () => aapi.prep(detail.id).then(setPrep, fail);
   useEffect(() => {void loadPrep();}, [detail.id, settingsKey]);
   const [values, setValues] = useState<Record<string, any>>({});
-  useEffect(() => {if (prep) setValues(current => Object.keys(current).length && current.__id === detail.id ? current : {...prep.values, __id: detail.id});}, [prep?.objectId, detail.id]);
+  const prepValuesKey = prep ? JSON.stringify(prep.values) : "";
   const saving = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (!prep) return;
+    if (saving.current && values.__id === detail.id) return;
+    setValues({...prep.values, __id: detail.id});
+  }, [prep?.objectId, detail.id, detail.version, prepValuesKey]);
   const edit = (name: string, value: ParamValue) => {
     saveValues({...values, [name]: value}, name);
   };

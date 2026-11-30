@@ -199,8 +199,8 @@ def test_a_kernel_outlives_the_call_that_started_it_and_is_reused(tmp_path, monk
 
     async def scenario():
         sdk = Mock()
-        def start(coroutine, *, activity):
-            assert activity is sdk.activity.return_value
+        def start(coroutine, *, activity=None):
+            assert activity is None
             return asyncio.create_task(coroutine)
         ctx = SimpleNamespace(sdk=sdk, workspace=lambda: "w1", start=start)
         manager = Kernels(ctx, SimpleNamespace(root=tmp_path), None, SimpleNamespace())
@@ -209,8 +209,8 @@ def test_a_kernel_outlives_the_call_that_started_it_and_is_reused(tmp_path, monk
         record = {"id": "n1", "name": "Notebook", "directory": str(tmp_path)}
         session = manager.ensure(record)
         assert manager.ensure(record) is session
-        sdk.activity.assert_called_once_with("w1", "Notebook kernel · Notebook", call_id=None,
-                                             open_target={"module":"quant", "panelType":"workspace", "objectId":"object:n1"})
+        sdk.activity.assert_not_called()
+        assert [item["id"] for item in manager.activities("w1")] == ["notebook:n1"]
         release.set()
         await session.task
 

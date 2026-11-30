@@ -1,0 +1,188 @@
+diff --git a/crates/execution/src/trading_conditions.rs b/crates/execution/src/trading_conditions.rs
+--- a/crates/execution/src/trading_conditions.rs
++++ b/crates/execution/src/trading_conditions.rs
+@@ -27,6 +27,18 @@
+     pub low: Decimal,
+     pub close: Decimal,
+     pub volume: Decimal,
++}
++
++fn default_share_scale() -> Decimal {
++    Decimal::ONE
++}
++
++fn effective_step(value: Decimal, share_scale: Decimal) -> Decimal {
++    if value <= Decimal::ONE || share_scale == Decimal::ONE {
++        value
++    } else {
++        (value / share_scale).round().max(Decimal::ONE)
++    }
+ }
+ 
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+@@ -46,6 +58,8 @@
+     pub input_price_offset: Decimal,
+     pub input_price_increment: Option<Decimal>,
+     pub input_volume_scale: Decimal,
++    #[serde(default = "default_share_scale")]
++    pub share_scale: Decimal,
+     pub execution_bar: Option<ExecutionBar>,
+ }
+ 
+@@ -56,6 +70,8 @@
+     pub increment: Decimal,
+     pub odd_lot_sell_all: bool,
+     pub sell_after_sessions: u8,
++    #[serde(default)]
++    pub allow_short: bool,
+     pub commission: Commission,
+     pub sessions: Vec<Session>,
+ }
+@@ -64,6 +80,7 @@
+     fn validate(&self) -> anyhow::Result<()> {
+         ensure!(self.minimum > Decimal::ZERO && self.increment > Decimal::ZERO, "Trading quantity minimum and increment must be positive");
+         ensure!(self.sell_after_sessions <= 1, "Only same-session or next-session resale is supported");
++        ensure!(!(self.allow_short && self.sell_after_sessions > 0), "Short selling is not supported with multi-session resale restrictions");
+         let fee = &self.commission;
+         ensure!(fee.rate >= Decimal::ZERO && fee.per_share >= Decimal::ZERO && fee.minimum >= Decimal::ZERO && fee.maximum_rate.is_none_or(|v| v >= Decimal::ZERO), "Trading commission cannot be negative");
+         let mut previous = None;
+@@ -71,7 +88,7 @@
+             ensure!(session.date.len() == 10 && session.open_at < session.close_at && session.price_increment > Decimal::ZERO && session.price_tolerance >= Decimal::ZERO, "Invalid trading session or price increment");
+             ensure!(session.lower.is_some() == session.upper.is_some() && session.lower.zip(session.upper).is_none_or(|(a,b)| a < b), "Price limits require an ordered pair or explicit no-limit");
+             ensure!(session.buy_tax_rate >= Decimal::ZERO && session.sell_tax_rate >= Decimal::ZERO, "Trading taxes cannot be negative");
+-            ensure!(session.input_price_scale > Decimal::ZERO && session.input_volume_scale > Decimal::ZERO && session.input_price_increment.is_none_or(|value| value > Decimal::ZERO), "Invalid market input coordinate");
++            ensure!(session.input_price_scale > Decimal::ZERO && session.input_volume_scale > Decimal::ZERO && session.share_scale > Decimal::ZERO && session.input_price_increment.is_none_or(|value| value > Decimal::ZERO), "Invalid market input coordinate");
+             ensure!(previous.is_none_or(|end| end <= session.open_at), "Trading sessions must be ordered and disjoint");
+             if let Some(bar) = &session.execution_bar {
+                 ensure!(bar.open > Decimal::ZERO && bar.low > Decimal::ZERO && bar.high >= bar.open && bar.high >= bar.close && bar.low <= bar.open && bar.low <= bar.close && bar.volume >= Decimal::ZERO, "Invalid execution observation");
+@@ -154,7 +171,12 @@
+         let input: Input = serde_json::from_str(raw)?;
+         input.rules.validate()?;
+         let state = input.state.unwrap_or_default();
+-        ensure!(state.quantity >= Decimal::ZERO && state.frozen >= Decimal::ZERO && state.frozen <= state.quantity, "Invalid restored inventory/frozen quantity");
++        ensure!(state.frozen >= Decimal::ZERO, "Invalid restored inventory/frozen quantity");
++        if input.rules.allow_short {
++            ensure!(state.frozen <= state.quantity.max(Decimal::ZERO), "Invalid restored inventory/frozen quantity");
++        } else {
++            ensure!(state.quantity >= Decimal::ZERO && state.frozen <= state.quantity, "Invalid restored inventory/frozen quantity");
++        }
+         ensure!(state.bills.values().all(|bill| bill.quantity >= Decimal::ZERO && bill.size_quantity >= Decimal::ZERO && bill.notional >= Decimal::ZERO && bill.commission_paid >= Decimal::ZERO && bill.tax_accrued >= Decimal::ZERO && bill.tax_paid >= Decimal::ZERO), "Invalid restored order fee state");
+         let mut rebuild = BTreeMap::new();
+         let mut total = Decimal::ZERO;
+@@ -267,7 +289,7 @@
+         self.rebuild.borrow().get(order.client_order_id().as_str()).is_some_and(|authorization| authorization.side == order.order_side().to_string())
+     }
+ 
+-    pub(crate) fn validate_quantity(&self, order: &OrderAny, total: Quantity, filled: Quantity) -> anyhow::Result<()> {
++    pub(crate) fn validate_quantity(&self, order: &OrderAny, total: Quantity, filled: Quantity, now: u64) -> anyhow::Result<()> {
+         if self.rebuilding(order) {
+             let authorized = self.rebuild.borrow();
+             ensure!(total.as_decimal() - filled.as_decimal() <= authorized[order.client_order_id().as_str()].quantity, "Order exceeds exact rebuild authorization");
+@@ -275,20 +297,29 @@
+         }
+         ensure!(self.rebuild.borrow().is_empty(), "Inventory rebuild has not finished");
+         let rules = self.rules.borrow();
++        let share_scale = rules.session(self.market_time(now)).map_or(Decimal::ONE, |session| session.share_scale);
+         let state = self.state.borrow();
+         let carried = state.bills.get(order.client_order_id().as_str()).map_or(Decimal::ZERO, |bill| (bill.size_quantity - filled.as_decimal()).max(Decimal::ZERO));
+         let quantity = total.as_decimal() + carried;
+         let remainder = (total.as_decimal() - filled.as_decimal()).max(Decimal::ZERO);
+-        if order.is_sell() && rules.odd_lot_sell_all && remainder == state.quantity { return Ok(()); }
+-        ensure!(quantity >= rules.minimum && (quantity - rules.minimum) % rules.increment == Decimal::ZERO, "Quantity {quantity} violates minimum {} / increment {}", rules.minimum, rules.increment);
+-        ensure!(!order.is_sell() || remainder <= state.quantity, "Sell quantity exceeds owned inventory");
++        let closing_long = order.is_sell() && state.quantity > Decimal::ZERO && remainder == state.quantity;
++        let closing_short = order.is_buy() && state.quantity < Decimal::ZERO && remainder == -state.quantity;
++        if (closing_long && (rules.odd_lot_sell_all || share_scale != Decimal::ONE))
++            || (closing_short && (rules.odd_lot_sell_all || share_scale != Decimal::ONE || rules.allow_short)) {
++            return Ok(());
++        }
++        let minimum = effective_step(rules.minimum, share_scale);
++        let increment = effective_step(rules.increment, share_scale);
++        ensure!(quantity >= minimum && (quantity - minimum) % increment == Decimal::ZERO, "Quantity {quantity} violates minimum {minimum} / increment {increment}");
++        ensure!(rules.allow_short || !order.is_sell() || remainder <= state.quantity, "Sell quantity exceeds owned inventory");
+         Ok(())
+     }
+ 
+     pub(crate) fn maximum_quantity(&self, order: &OrderAny, quantity: Quantity) -> anyhow::Result<Quantity> {
++        let rules = self.rules.borrow();
+         let available = if self.rebuilding(order) {
+             self.rebuild.borrow()[order.client_order_id().as_str()].quantity
+-        } else if order.is_sell() {
++        } else if order.is_sell() && !rules.allow_short {
+             let state = self.state.borrow();
+             (state.quantity - state.frozen).max(Decimal::ZERO)
+         } else { quantity.as_decimal() };
+@@ -305,8 +336,10 @@
+         let price = price.as_decimal();
+         if order.is_buy() && session.upper.is_some_and(|upper| price >= upper - session.price_tolerance)
+             || order.is_sell() && session.lower.is_some_and(|lower| price <= lower + session.price_tolerance) { return Ok(None); }
+-        let state = self.state.borrow();
+-        let available = if order.is_sell() { (state.quantity - state.frozen).max(Decimal::ZERO) } else { quantity.as_decimal() };
++        let available = if order.is_sell() && !rules.allow_short {
++            let state = self.state.borrow();
++            (state.quantity - state.frozen).max(Decimal::ZERO)
++        } else { quantity.as_decimal() };
+         let amount = quantity.as_decimal().min(available);
+         if amount <= Decimal::ZERO { return Ok(None); }
+         Ok(Some(Quantity::from_decimal_dp(amount, quantity.precision)?))
+@@ -335,8 +368,9 @@
+         let previous = state.bills.get(order.client_order_id().as_str()).unwrap_or(&zero);
+         let notional = quantity.as_decimal() * price.as_decimal();
+         let cumulative = previous.notional + notional;
++        let fee_quantity = quantity.as_decimal() * session.share_scale;
+         let fee = &rules.commission;
+-        let mut total = (cumulative * fee.rate + (previous.quantity + quantity.as_decimal()) * fee.per_share).max(fee.minimum);
++        let mut total = (cumulative * fee.rate + (previous.quantity + fee_quantity) * fee.per_share).max(fee.minimum);
+         if let Some(cap) = fee.maximum_rate { total = total.min(cumulative * cap); }
+         let commission = (Money::from_decimal(total, currency)?.as_decimal() - previous.commission_paid).max(Decimal::ZERO);
+         let accrued = previous.tax_accrued + notional * if order.is_buy() { session.buy_tax_rate } else { session.sell_tax_rate };
+@@ -355,9 +389,13 @@
+             return Ok(());
+         }
+         let parts = self.parts(order, quantity, price, currency, now)?;
++        let (share_scale, allow_short, sell_after_sessions) = {
++            let rules = self.rules.borrow();
++            (rules.session(self.market_time(now))?.share_scale, rules.allow_short, rules.sell_after_sessions)
++        };
+         let mut state = self.state.borrow_mut();
+         let bill = state.bills.entry(order.client_order_id().to_string()).or_default();
+-        bill.quantity += quantity.as_decimal();
++        bill.quantity += quantity.as_decimal() * share_scale;
+         bill.size_quantity += quantity.as_decimal();
+         bill.notional += quantity.as_decimal() * price.as_decimal();
+         bill.commission_paid += parts.commission;
+@@ -365,11 +403,11 @@
+         bill.tax_paid += parts.tax;
+         if order.is_buy() {
+             state.quantity += quantity.as_decimal();
+-            if self.rules.borrow().sell_after_sessions != 0 { state.frozen += quantity.as_decimal(); }
++            if sell_after_sessions != 0 { state.frozen += quantity.as_decimal(); }
+         } else {
+             state.quantity -= quantity.as_decimal();
+         }
+-        ensure!(state.quantity >= state.frozen && state.frozen >= Decimal::ZERO, "Trading settlement state would become inconsistent");
++        ensure!(state.frozen >= Decimal::ZERO && (allow_short && state.frozen.is_zero() || state.quantity >= state.frozen), "Trading settlement state would become inconsistent");
+         Ok(())
+     }
+ }
+diff --git a/crates/execution/src/matching_engine/mod.rs b/crates/execution/src/matching_engine/mod.rs
+--- a/crates/execution/src/matching_engine/mod.rs
++++ b/crates/execution/src/matching_engine/mod.rs
+@@ -3443,7 +3443,7 @@
+         self.account_ids.insert(order.trader_id(), account_id);
+         let validity = self.synchronize_conditions().and_then(|()| {
+             if let Some(conditions) = &self.conditions {
+-                conditions.validate_quantity(order, order.quantity(), self.engine_filled_qty(order))?;
++                conditions.validate_quantity(order, order.quantity(), self.engine_filled_qty(order), self.clock.borrow().timestamp_ns().as_u64())?;
+                 conditions.validate_prices(order, order.price(), order.trigger_price(), self.clock.borrow().timestamp_ns().as_u64())?;
+             }
+             Ok(())
+@@ -7512,7 +7512,7 @@
+ 
+         let validity = self.synchronize_conditions().and_then(|()| {
+             if let Some(conditions) = &self.conditions {
+-                conditions.validate_quantity(order, quantity, self.engine_filled_qty(order))?;
++                conditions.validate_quantity(order, quantity, self.engine_filled_qty(order), self.clock.borrow().timestamp_ns().as_u64())?;
+                 conditions.validate_prices(order, price.or(order.price()), trigger_price.or(order.trigger_price()), self.clock.borrow().timestamp_ns().as_u64())?;
+             }
+             Ok(())

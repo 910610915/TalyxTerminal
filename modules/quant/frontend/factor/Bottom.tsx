@@ -23,7 +23,10 @@ function changesOf(run: FactorRun): ReactNode {
   if (run.kind === "sweep" && run.sweep) return <>{run.sweep.axes.map((axis, index) => <span key={axis.name}>{index ? " × " : ""}{axis.name === "costBps" ? t("cost") : axis.name} <em>{axis.values.join(", ")}</em></span>)}{t(", {total} runs", { total: run.sweep.total })}</>;
   if (run.kind === "heldout") {
     const {heldOutFrom, until} = run.settings.data;
-    return <>{heldOutFrom && until ? t.rich("validation of #{number} on {period}", { number: run.ofNumber ?? "", period: <em>{my(Date.parse(heldOutFrom))} – {my(Date.parse(until))}</em> }) : t("validation of #{ofNumber}", { ofNumber: run.ofNumber ?? "" })}</>;
+    const fromMs = heldOutFrom ? Date.parse(heldOutFrom) : NaN;
+    const untilMs = until && until !== "latest" ? Date.parse(until) : NaN;
+    const untilText = Number.isFinite(untilMs) ? my(untilMs) : until === "latest" ? t("latest") : "";
+    return <>{Number.isFinite(fromMs) && untilText ? t.rich("validation of #{number} on {period}", { number: run.ofNumber ?? "", period: <em>{my(fromMs)} – {untilText}</em> }) : t("validation of #{ofNumber}", { ofNumber: run.ofNumber ?? "" })}</>;
   }
   const items = run.changes.filter(change => change.what !== "formula" && change.what !== "code").map(changeText);
   if (!items.length) return run.changes.length ? null : <span className="fx-t4">{run.number === 1 ? t("first run") : t("same settings")}</span>;

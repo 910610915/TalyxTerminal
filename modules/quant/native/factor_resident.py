@@ -48,7 +48,7 @@ def progress(output, stage, **values):
 def load_panel(spec):
     """The panel of a data key: from memory when this process loaded it before, else from the files the Host froze."""
     info = spec["info"]
-    key = (spec["key"], info.get("fingerprint"), tuple(sorted(info.get("revisions", {}).items())))
+    key = (spec["key"], info.get("fingerprint"), tuple(sorted(info.get("revisions", {}).items())), spec.get("libraryPath"))
     if key in PANELS:
         PANELS[key] = PANELS.pop(key)
         return PANELS[key]
@@ -440,11 +440,14 @@ def handle(message):
     if op == "allocation_values":  # what a published allocation makes for the bars after its cursor
         from native import allocation_run
         return allocation_run.values(message["job"])
-    if op == "formula_values":  # a published formula factor's newest values (label, column, value), later than `after`, for the names that are members that day
+    if op == "formula_values":  # a published formula factor's newest values (label, column, value), later than `after`, using the same preprocessing as publication
         job = message["job"]
         panel = load_panel(job["data"])
         try:
-            values, _ = formula_values(job["formula"], panel)
+            if job.get("settings") is not None:
+                values = processed(job, panel, W.settings_of(job["settings"]), {})
+            else:
+                values, _ = formula_values(job["formula"], panel)
         except JobError as error:
             return {"ok": False, "failure": error.failure}
         rows = [(int(panel.labels[t]), panel.columns[i], float(values[t, i])) for t in range(len(panel.labels)) if int(panel.labels[t]) > int(job.get("after") or 0)

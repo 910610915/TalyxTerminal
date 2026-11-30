@@ -40,6 +40,7 @@ export function Avatar({ look, size = "md", state, dot, className }: { look: Loo
       </svg>}
     {state === "running" && <span className="bot-badge" data-state="running"><TxIcon name="loader" className="bot-spin" /></span>}
     {state === "paused" && <span className="bot-badge" data-state="paused"><TxIcon name="pause" /></span>}
+    {state === "unavailable" && <span className="bot-badge" data-state="unavailable"><TxIcon name="alert" /></span>}
     {dot && <span className="bot-avatar-dot" data-tone={dot} />}
   </span>;
 }

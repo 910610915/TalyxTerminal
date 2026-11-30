@@ -15,30 +15,24 @@ SWITCHED = {"deepseek", "moonshotai", "zhipuai"}
 
 def anthropic_generation(name):
     """(major, minor) of a Claude model id; dated suffixes are not minor versions."""
-    match = re.match(r"claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2})(?!\d))?", name)
+    match = re.match(r"claude-(?:opus|sonnet|haiku)-(\d+)(?:-(\d{1,2})(?!\d))?", name)
     if match is None:
         legacy = re.match(r"claude-(\d+)", name)
-        return (int(legacy.group(1)), 0) if legacy else (5, 0)
+        return (int(legacy.group(1)), 0) if legacy else (4, 0)
     return int(match.group(1)), int(match.group(2) or 0)
 
 
 def anthropic_rules(name):
     """Whether thinking can be turned off and the level Anthropic uses when no thinking parameter is sent."""
     if anthropic_generation(name) < (5, 0):
-        return True, "off"  # 4.x thinking is opt-in.
-    for prefix, off, default in (("claude-opus-5-5", False, "medium"), ("claude-fable-5", False, "high"),
-                                 ("claude-mythos-5", False, "high"), ("claude-haiku-5-5", True, "medium"),
-                                 ("claude-sonnet-5-5", True, "high"), ("claude-sonnet-5", True, "high"),
-                                 ("claude-opus-5", True, "high")):
-        if name.startswith(prefix):
-            return off, default
+        return True, "off"  # 3.x / 4.x thinking is opt-in.
     return None, "high"
 
 
 def provider_default(provider, name, levels):
-    """The level each provider uses when nothing is sent, from its documentation (2026-10)."""
+    """The level each provider uses when nothing is sent, from its documentation."""
     if provider == "openai":
-        if re.fullmatch(r"gpt-5\.[124](-mini|-nano)?(-\d{4}-\d{2}-\d{2})?", name):
+        if re.fullmatch(r"gpt-5\.[12](-mini|-nano)?(-\d{4}-\d{2}-\d{2})?", name):
             return "off"
         return "medium" if "medium" in levels else levels[-1]
     if provider == "anthropic":
@@ -48,7 +42,7 @@ def provider_default(provider, name, levels):
             return "off"
         return "high" if "high" in levels else levels[-1]
     if provider == "xai":
-        return "low" if name.startswith("grok-4.3") else "high"
+        return "high" if "high" in levels else levels[-1]
     if provider == "ollama":
         return "medium" if "medium" in levels else "on"
     if provider in {"moonshotai", "moonshotai-cn", "zhipuai", "zai"} and "max" in levels:
@@ -126,7 +120,7 @@ def native(connection, resolved, thinking, chosen):
         if off:
             if generation < (5, 0):
                 return {}, 0
-            return {"thinking": {"type": "between_tools" if name.startswith("claude-sonnet-5-5") else "disabled"}}, 0
+            return {"thinking": {"type": "disabled"}}, 0
         if thinking["budgets"] is not None:
             # Budgeted extended thinking (before 4.6); Opus 4.5 also takes effort beside its budget.
             budget = thinking["budgets"][chosen]

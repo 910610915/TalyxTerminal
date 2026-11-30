@@ -1,10 +1,10 @@
 import { t } from "../i18n";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { TxAlert, TxButton, TxDialog, TxIcon, TxIconButton, TxMenu, TxSheet, TxSplit, TxToolbarDivider, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
+import { TxAlert, TxButton, TxDetails, TxDialog, TxIcon, TxIconButton, TxMenu, TxSheet, TxSplit, TxToolbarDivider, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
 import { documents, type CheckpointReference, type DocumentSource } from "../documents/service";
 import { CompareDialog, type CompareRequest } from "../documents/Compare";
 import { openInVsCode, projectModule, removeProject, touchProject, type ProjectModule, type WorkspaceProject } from "./api";
-import { message } from "./errors";
+import { failureLine, message } from "./errors";
 import { ProjectDialog } from "./ProjectDialog";
 import { Recovery } from "./Recovery";
 import { DeveloperHelp } from "./Help";
@@ -24,7 +24,7 @@ export function DeveloperWorkbench({ ctx, onStateChange }: { ctx: ModuleContext;
   const projects = [...documents.projects.values()];
   const [restored, setRestored] = useState(false);
   const [utility, setUtility] = useState<Utility | null>(null), [dialog, setDialog] = useState<"new" | "open" | null>(null);
-  const [error, setError] = useState<string | null>(null), [problem, setProblem] = useState<string | null>(null), [compare, setCompare] = useState<CompareRequest | null>(null);
+  const [error, setError] = useState<string | null>(null), [problem, setProblem] = useState<string | null>(null), [dismissedProblem, setDismissedProblem] = useState<string | null>(null), [compare, setCompare] = useState<CompareRequest | null>(null);
   const [removing, setRemoving] = useState<WorkspaceProject | null>(null), [removingBusy, setRemovingBusy] = useState(false), [removeError, setRemoveError] = useState<string | null>(null);
   const [treeWidth, setTreeWidth] = useState(initial.current.treeWidth ?? 240);
   const [module, setModule] = useState<ProjectModule | null>(null);
@@ -64,7 +64,7 @@ export function DeveloperWorkbench({ ctx, onStateChange }: { ctx: ModuleContext;
     return () => { alive = false; };
   }, [ctx]);
   useEffect(() => {
-    setModule(null); setProblem(null);
+    setModule(null); setProblem(null); setDismissedProblem(null);
     if (project) void projectModule(ctx, project.projectId).then(setModule, reason => setError(message(reason)));
   }, [ctx, project?.projectId]);
   const sources = documents.tabs.map(id => documents.snapshot(id).source);
@@ -75,6 +75,13 @@ export function DeveloperWorkbench({ ctx, onStateChange }: { ctx: ModuleContext;
     for (const id of documents.tabs.filter(id => documents.snapshot(id).context.projectId === item.projectId)) documents.closeTab(id);
     if (documents.activeProjectId === item.projectId) documents.activateProject(null);
     setUtility(null);
+  };
+  const requestCloseProject = (item: WorkspaceProject) => {
+    const projectTabs = documents.tabs.filter(id => documents.snapshot(id).context.projectId === item.projectId);
+    documents.requestCloseTabs(projectTabs, () => {
+      if (documents.activeProjectId === item.projectId) documents.activateProject(null);
+      setUtility(null);
+    });
   };
   const confirmRemove = async (mode: "forget" | "trash") => {
     if (!removing) return;
@@ -114,27 +121,37 @@ export function DeveloperWorkbench({ ctx, onStateChange }: { ctx: ModuleContext;
   ];
   const utilities: TxMenuItem[] = [
     ...(["history", "recovery", "help"] as Utility[]).map(name => ({ id: name, label: utilityNames[name], onSelect: () => setUtility(name) })),
-    { id: "close", label: t("Close project"), disabled: !project, onSelect: () => { if (project) closeProject(project); } },
+    { id: "close", label: t("Close project"), disabled: !project, onSelect: () => { if (project) requestCloseProject(project); } },
   ];
+  const activeError = error ?? documents.error;
+  const errorSummary = activeError ? failureLine(activeError) : null;
+  const shownProblem = problem && problem !== dismissedProblem ? problem : null;
+  const problemSummary = shownProblem ? failureLine(shownProblem) : null;
   return <div className="developer-workspace">
     <header className="developer-workspace-toolbar tx-glass">
       <TxMenu label={t("Switch project")} trigger={<TxButton variant="quiet" className="developer-switch"><span>{project?.name ?? t("Developer")}</span><TxIcon name="chevron-down" className="developer-switch-chevron" /></TxButton>} items={switchItems} />
       <TxMenu label={t("Workspace tools")} trigger={<TxIconButton label={t("Workspace tools")} icon="settings" />} items={utilities} />
       <span className="tx-spacer" />
-      {project && module && <ModuleBar key={project.projectId} ctx={ctx} projectId={project.projectId} module={module} onError={setError} onProblem={setProblem}
+      {project && module && <ModuleBar key={project.projectId} ctx={ctx} projectId={project.projectId} module={module} onError={setError} onProblem={next => { setProblem(next); if (!next || next !== dismissedProblem) setDismissedProblem(null); }}
         onUninstalled={module.installed ? () => forget(project) : undefined} />}
       {project && <><TxToolbarDivider /><TxButton onClick={() => run(() => openInVsCode(ctx, project.projectId))}>{t("Open in VS Code")}</TxButton></>}
       <TxButton disabled={!active || active.readOnly || !unsaved} onClick={() => run(save)}>{t("Save")}</TxButton>
     </header>
-    {(error || documents.error) && <TxAlert title={t("Developer needs attention")} actions={<TxButton size="sm" onClick={() => { setError(null); documents.error = null; documents.changed(); }}>{t("Dismiss")}</TxButton>}>{error ?? documents.error}</TxAlert>}
-    {problem && module && <TxAlert title={t("{name} couldn't start", { name: module.name })}><pre className="developer-project-output">{problem}</pre></TxAlert>}
+    {activeError && <TxAlert title={t("Developer needs attention")} actions={<>
+      <TxButton size="sm" onClick={() => { setError(null); documents.error = null; documents.changed(); }}>{t("Dismiss")}</TxButton>
+      {errorSummary && activeError !== errorSummary && <TxDetails label={t("Full output")}><pre className="developer-project-output">{activeError}</pre></TxDetails>}
+    </>}>{errorSummary}</TxAlert>}
+    {shownProblem && module && <TxAlert title={t("{name} couldn't start", { name: module.name })} actions={<>
+      <TxButton size="sm" onClick={() => setDismissedProblem(shownProblem)}>{t("Dismiss")}</TxButton>
+      {problemSummary && shownProblem !== problemSummary && <TxDetails label={t("Full output")}><pre className="developer-project-output">{shownProblem}</pre></TxDetails>}
+    </>}>{problemSummary}</TxAlert>}
     {!!conflicts.length && <TxAlert title={conflictTitles.size === 1 ? [...conflictTitles][0]! : t("Changed elsewhere")} actions={<TxButton onClick={openConflicts}>{t("Review")}</TxButton>}>{conflicts.map(id => documents.snapshot(id).name).join(", ")}</TxAlert>}
     {!!documents.checkpointConflicts.length && <TxAlert title={t("Files saved with the workspace differ")} actions={<TxButton onClick={() => setUtility("recovery")}>{t("Compare versions")}</TxButton>}>{t("Your current edits and the saved versions are both kept.")}</TxAlert>}
     <TxSplit sideLabel={t("Project files")} width={treeWidth} onWidth={setTreeWidth} min={160} max={480} mainMin={320} sideHidden={!project} side={project && <FileTree ctx={ctx} project={project} />}>
       <EditorPane compare={setCompare} onError={setError} />
     </TxSplit>
     <TxDialog open={!!removing} onOpenChange={open => { if (!open && !removingBusy) setRemoving(null); }} title={t("Remove project")} footer={<><TxButton disabled={removingBusy} onClick={() => setRemoving(null)}>{t("Cancel")}</TxButton><TxButton disabled={removingBusy} onClick={() => void confirmRemove("forget")}>{t("Remove from list")}</TxButton><TxButton variant="primary" disabled={removingBusy || removing?.status !== "available"} onClick={() => void confirmRemove("trash")}>{t("Move to Recycle Bin")}</TxButton></>}>
-      <p>{removing?.name}</p><p style={{ overflowWrap: "anywhere" }}>{removing?.root}</p>
+      <p title={removing?.root}>{removing?.name}</p>
       <p>{t("Remove from list keeps the files. Move to Recycle Bin removes the whole project folder.")}</p>
       {removeError && <TxAlert title={t("Project was not removed")}>{removeError}</TxAlert>}
     </TxDialog>

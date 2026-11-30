@@ -32,11 +32,6 @@ export type FailureCountsAdditionalProperty = number
 export type Venue = string
 export type AssetClass = string
 export type UnavailableAdditionalProperty = string
-export type RequestedMember = string
-export type ReturnedMember = string
-export type MissingMember = string
-export type UnresolvedTerm = string
-export type CouponRate = string
 export type BasisRowsAdditionalProperty = number
 export type Add = string
 export type Path = string
@@ -163,10 +158,6 @@ output: (DataPage | MarketFile)
 read_option_chain: {
 input: OptionChain
 output: OptionChain1
-}
-read_professional: {
-input: Professional
-output: (Materials | MaterialRows)
 }
 read_quotes: {
 input: Quotes
@@ -1017,232 +1008,6 @@ asOf: {
 symbol: string
 instrumentId: string
 }
-export interface Professional {
-limit?: number
-/**
- * nextCursor of the previous page.
- */
-cursor?: (string | null)
-materialId?: (string | null)
-version?: (string | null)
-kind?: (string | null)
-sourceId?: (string | null)
-symbol?: (Symbol | null)
-quoteType?: (string | null)
-}
-export interface Materials {
-materials: Material[]
-nextCursor: (string | null)
-}
-export interface Material {
-materialId: string
-version: string
-name: string
-kind: ("instrument_terms" | "quote_set" | "instrument_definitions")
-sourceId: string
-sourceVersion: string
-/**
- * Unix epoch nanoseconds as a decimal string
- */
-acquiredAt: string
-availability: Availability
-formatVersion: "talyx.market.professional.v1"
-files: File2[]
-coverage: Coverage1
-}
-export interface Availability {
-publishedAt: (TimePoint1 | TimePoint2 | null)
-revisedAt: (TimePoint1 | TimePoint2 | null)
-revisionHistory: ("complete" | "unknown")
-reference: (string | null)
-}
-export interface TimePoint1 {
-precision: "date"
-value: string
-timezone: (string | null)
-}
-export interface TimePoint2 {
-precision: "instant"
-/**
- * Unix epoch nanoseconds as a decimal string
- */
-value: string
-}
-export interface File2 {
-role: ("source" | "rows" | "source_response")
-filename: string
-sha256: string
-byteSize: number
-rowCount: number
-format: ("json" | "csv")
-}
-export interface Coverage1 {
-requestedMembers: RequestedMember[]
-returnedMembers: ReturnedMember[]
-missingMembers: MissingMember[]
-completeness: ("complete" | "partial" | "unknown")
-statement: string
-timeRanges: TimeRange1[]
-}
-export interface TimeRange1 {
-member: string
-start: (TimePoint1 | TimePoint2 | null)
-end: (TimePoint1 | TimePoint2 | null)
-}
-export interface MaterialRows {
-material: Material
-rows: (QuoteRow | InstrumentDefinitionRow | InstrumentTermRow1 | InstrumentTermRow2 | InstrumentTermRow3)[]
-coverage: Coverage1
-nextCursor: (string | null)
-}
-export interface QuoteRow {
-quoteId: string
-quoteType: ("price" | "bid" | "ask" | "yield" | "rate" | "discount_factor" | "forward_points" | "volatility" | "settlement" | "open_interest" | "greek")
-subject: (QuoteSubject1 | QuoteSubject2)
-observedAt: (TimePoint1 | TimePoint2 | null)
-value: string
-unit: string
-currency: (string | null)
-dimensions: Dimensions
-sourceKey: string
-}
-export interface QuoteSubject1 {
-instrument: {
-[k: string]: unknown
-}
-}
-export interface QuoteSubject2 {
-namespace: string
-key: string
-}
-export interface Dimensions {
-tenor?: (string | null)
-expiry?: (TimePoint1 | TimePoint2 | null)
-strike?: (string | null)
-side?: (("call" | "put" | "bid" | "ask" | "mid") | null)
-volType?: (string | null)
-dayCount?: (string | null)
-calendar?: (string | null)
-businessDayConvention?: (string | null)
-index?: (string | null)
-contractMonth?: (string | null)
-priceBasis?: (string | null)
-greekName?: (("delta" | "gamma" | "theta" | "vega" | "rho") | null)
-unitSemantics?: (string | null)
-sourceDocumentation?: (string | null)
-sourceEventTimeNs?: (string | null)
-sourceReceivedTimeNs?: (string | null)
-sourceReferenceTimeNs?: (string | null)
-dataset?: (string | null)
-schema?: (string | null)
-providerInstrumentId?: (string | null)
-publisherId?: (number | null)
-sourceRawSymbol?: (string | null)
-sequence?: (number | null)
-recordFlags?: (number | null)
-tradeSide?: (string | null)
-statType?: (number | null)
-statFlags?: (number | null)
-updateAction?: (number | null)
-size?: (string | null)
-bidSize?: (string | null)
-askSize?: (string | null)
-/**
- * Original provider record fields; integers/decimals exceeding JSON numeric precision remain strings.
- */
-sourceFields?: ({
-[k: string]: unknown
-} | null)
-referenceDate?: (TimePoint1 | TimePoint2 | null)
-}
-export interface InstrumentDefinitionRow {
-definitionId: string
-instrument: {
-[k: string]: unknown
-}
-effectiveFrom: (TimePoint1 | TimePoint2 | null)
-effectiveUntil: (TimePoint1 | TimePoint2 | null)
-sourceExpiry?: (TimePoint1 | TimePoint2 | null)
-sourceFields: {
-[k: string]: unknown
-}
-unresolvedTerms: UnresolvedTerm[]
-}
-export interface InstrumentTermRow1 {
-instrument: {
-[k: string]: unknown
-}
-effectiveFrom: (TimePoint1 | TimePoint2 | null)
-effectiveUntil: (TimePoint1 | TimePoint2 | null)
-termType: "bond"
-terms: BondTerms
-}
-export interface BondTerms {
-unitFaceValue: string
-currency: string
-couponType: ("fixed" | "floating" | "zero")
-couponRate: (CouponRate | null)
-floatingIndex: (string | null)
-paymentSchedule: (TimePoint1 | TimePoint2 | null)[]
-resetSchedule: (TimePoint1 | TimePoint2 | null)[]
-calendar: string
-dayCount: string
-businessDayConvention: string
-maturity: (TimePoint1 | TimePoint2 | null)
-issuer?: (string | null)
-settlementDays?: (number | null)
-issueDate?: (TimePoint1 | TimePoint2 | null)
-scheduleRules?: (ScheduleRules | null)
-}
-export interface ScheduleRules {
-start: (TimePoint1 | TimePoint2 | null)
-end: (TimePoint1 | TimePoint2 | null)
-tenor: string
-rule: string
-terminationConvention: string
-endOfMonth: (boolean | null)
-}
-export interface InstrumentTermRow2 {
-instrument: {
-[k: string]: unknown
-}
-effectiveFrom: (TimePoint1 | TimePoint2 | null)
-effectiveUntil: (TimePoint1 | TimePoint2 | null)
-termType: "option"
-terms: OptionTerms
-}
-export interface OptionTerms {
-underlying: {
-[k: string]: unknown
-}
-strike: string
-currency: string
-style: ("european" | "american" | "bermudan")
-settlement: string
-deliverable: string
-multiplier: string
-expiry: (TimePoint1 | TimePoint2 | null)
-optionType: ("call" | "put")
-payoffAtExpiry?: (boolean | null)
-}
-export interface InstrumentTermRow3 {
-instrument: {
-[k: string]: unknown
-}
-effectiveFrom: (TimePoint1 | TimePoint2 | null)
-effectiveUntil: (TimePoint1 | TimePoint2 | null)
-termType: "future"
-terms: FutureTerms
-}
-export interface FutureTerms {
-contractMonth: string
-multiplier: string
-lastTradingDate: (TimePoint1 | TimePoint2 | null)
-deliveryDate: (TimePoint1 | TimePoint2 | null)
-contractFamily: string
-settlement: string
-currency: string
-}
 export interface Quotes {
 limit?: number
 /**
@@ -1909,7 +1674,7 @@ required: boolean
 }
 
 export const MODULE = "market";
-export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "read_coverage", "read_data", "read_option_chain", "read_professional", "read_quotes", "read_research", "read_series", "read_source", "scan_import", "write_data", "write_source"] as const;
+export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "read_coverage", "read_data", "read_option_chain", "read_quotes", "read_research", "read_series", "read_source", "scan_import", "write_data", "write_source"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = ["export", "fetch", "write_data", "write_source"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pandas as pd
 from talyx_sdk import ContractError
+from talyx_sdk.atomic import replace_atomic, write_text_atomic
 
 from . import research_data, research_inputs
 from .materials import release, run_task
@@ -27,7 +28,7 @@ def freeze_day(now=None):
 
 
 def _write_json(path, value):
-    path.write_text(json.dumps(value), encoding="utf-8")
+    write_text_atomic(path, json.dumps(value))
 
 
 def _bar_range(path):
@@ -58,7 +59,7 @@ def _write_library(frames, path):
     staging = path.with_suffix(f".{uuid4().hex}.tmp")
     try:
         pd.concat(frames, ignore_index=True).to_parquet(staging, index=False)
-        staging.replace(path)
+        replace_atomic(staging, path)
     finally:
         staging.unlink(missing_ok=True)
 
@@ -75,7 +76,7 @@ class FactorData:
 
     def selection(self, data):
         required_settings({**data, "symbols": data.get("symbols") or data.get("list")})
-        chosen = {key: data[key] for key in ("timeframe", "since", "until") if key in data}
+        chosen = {key: data[key] for key in ("timeframe", "since", "until", "untilMs") if key in data}
         chosen["adjustment"] = data.get("adjustment", "split_dividend")
         if data.get("index"):
             chosen["index"] = data["index"]
@@ -120,7 +121,7 @@ class FactorData:
         """The frozen data for these settings. When the same settings (the same range to its last closed bar) were frozen before and
         Market's revision of every series is the one frozen, that freeze is used as it is: nothing is fetched, exported or arranged.
         Otherwise a candidate is frozen and kept only if its revisions or facts differ. `facts=False` (a factor run that reads no industry or
-        shares) freezes the prices alone."""
+        shares) freezes the prices alone. `retry=True` or `refresh_after` newer than the freeze's bars forces a fresh Market fetch."""
         resolved = await self.resolve(data)
         key = self.key(resolved, calendars, facts)
         # A caller waiting while another prepares the same freeze (a model's check behind a run's, or the library's) hears that preparation.
@@ -128,17 +129,25 @@ class FactorData:
         if report is not None:
             listening.append(report)
         try:
-            return await self._prepared(key, resolved, lambda *args, **kwargs: [heard(*args, **kwargs) for heard in list(listening)], calendars, facts)
+            return await self._prepared(
+                key, resolved, lambda *args, **kwargs: [heard(*args, **kwargs) for heard in list(listening)],
+                calendars, facts, retry=retry, refresh_after=refresh_after,
+            )
         finally:
             if report is not None:
                 listening.remove(report)
             if not listening:
                 self.listening.pop(key, None)
 
-    async def _prepared(self, key, resolved, report, calendars, facts):
+    async def _prepared(self, key, resolved, report, calendars, facts, *, retry=False, refresh_after=None):
         async with self.locks.setdefault(key, asyncio.Lock()):
             previous = await asyncio.to_thread(self.ready, key)
-            if previous is not None and await self.unchanged(previous):
+            needs_refresh = bool(retry) or (
+                refresh_after is not None
+                and previous is not None
+                and (previous.get("dataTo", 0) < int(refresh_after) or previous.get("frozenAt", 0) < int(refresh_after))
+            )
+            if previous is not None and not needs_refresh and await self.unchanged(previous):
                 return {**previous, "how": "unchanged"}
             staging = self.root / f".preparing-{key}-{uuid4().hex}"
             try:

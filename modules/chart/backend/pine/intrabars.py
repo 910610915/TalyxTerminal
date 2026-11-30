@@ -122,7 +122,7 @@ class Intrabars:
         else (a chart-type symbol, the chart's own timeframe) stays with PyneCore."""
         symbol, timeframe = str(symbol or ""), str(timeframe or "")
         _base, chart_type = _split_chart_type(symbol)
-        if chart_type is not None or ":" not in symbol or not timeframe:
+        if chart_type is not None or not symbol or not timeframe:
             return None
         if not 0 < _in_seconds(timeframe) < _in_seconds(str(lib.syminfo.period)):
             return None
@@ -160,18 +160,20 @@ class Feed:
     def window(self) -> list:
         start = int(lib._time)
         close = _local.closes[start]
-        if lib.barstate.isconfirmed:
+        replay = bool(self.feed.config.replay)
+        confirmed = bool(lib.barstate.isconfirmed) or replay
+        if confirmed:
             tick = close
         else:
             tick = min(max(int(time.time() * 1000), start), close - 1)
-        live = tick > self.feed.config.history_through
-        if live:
+        live = False if replay else tick > self.feed.config.history_through
+        if live or replay:
             self.feed.read()
         self.sync()
         first = bisect.bisect_left(self.times, start)
         end = min(bisect.bisect_right(self.closes, tick, first), bisect.bisect_left(self.times, close, first))
         out = self.values[first:end]
-        if live:
+        if live and not confirmed:
             forming = self.feed.forming
             if end < len(self.times) and self.times[end] < min(tick, close):
                 out.append(self.values[end])

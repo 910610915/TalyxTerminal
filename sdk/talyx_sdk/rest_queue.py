@@ -9,8 +9,10 @@ report back to it, so together they stay within the budget however many there ar
 """
 import asyncio
 import concurrent.futures
+import logging
 import os
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import closing
@@ -25,6 +27,8 @@ from .i18n import platform_t
 from .rest_fuse import RateLimited, check
 from .rest_profiles import profiles
 
+log = logging.getLogger("talyx.rest_queue")
+
 WRITE, RECONCILE, INTERACTIVE, LIVE, BULK = range(5)
 PRIORITY = ContextVar('rest_request_priority', default=INTERACTIVE)
 STOP_REQUEST = ContextVar('rest_request_stop', default=None)
@@ -37,18 +41,64 @@ REGISTRATION_SECONDS = 120
 SHARE_REFRESH_SECONDS = 10
 
 
+def _pid_alive(process: str) -> bool:
+    """Return True if ``process`` is a running PID or a non-numeric identifier."""
+    if not process.isdigit():
+        return True
+    pid = int(process)
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def process_share(folder, domain, process) -> float:
     """Register ``process`` as using ``domain`` and return its share of what is counted locally (1 / processes)."""
     path = Path(folder) / "request-domains.sqlite"
     path.parent.mkdir(parents=True, exist_ok=True)
     now = time.time()
+    cutoff = now - REGISTRATION_SECONDS
     with closing(sqlite3.connect(path, timeout=10)) as database, database:
+        database.execute("PRAGMA journal_mode=WAL")
+        database.execute("PRAGMA busy_timeout=5000")
         database.execute("CREATE TABLE IF NOT EXISTS users (domain TEXT NOT NULL, process TEXT NOT NULL, "
                          "seen REAL NOT NULL, PRIMARY KEY(domain, process))")
+        database.execute("DELETE FROM users WHERE seen<=?", (cutoff,))
         database.execute("INSERT OR REPLACE INTO users VALUES (?,?,?)", (domain, str(process), now))
-        count = database.execute("SELECT COUNT(*) FROM users WHERE domain=? AND seen>?",
-                                 (domain, now - REGISTRATION_SECONDS)).fetchone()[0]
-    return 1 / max(1, count)
+        rows = [row[0] for row in database.execute(
+            "SELECT process FROM users WHERE domain=? AND seen>?", (domain, cutoff)).fetchall()]
+        dead = [proc for proc in rows if not _pid_alive(proc)]
+        if dead:
+            database.executemany("DELETE FROM users WHERE domain=? AND process=?", [(domain, proc) for proc in dead])
+        alive_count = len(rows) - len(dead)
+    return 1 / max(1, alive_count)
 
 
 def _shared_folder():
@@ -87,7 +137,8 @@ class Domain:
         if self.window == 0:
             self.requests = [ticket for ticket in self.requests if not ticket.received]
             used = sum(ticket.profile.cost for ticket in self.requests)
-            return 0 if used + profile.cost <= self.capacity * self.share else .05
+            allowance = max(profile.cost, self.capacity * self.share)
+            return 0 if used + profile.cost <= allowance else .05
         self.requests = [ticket for ticket in self.requests if not ticket.received or ticket.sent > now - self.window]
         fraction = (.93, .9, .8, .7, .6)[priority]
         # Usage the server reports covers every process; what is only counted here is this process's share.
@@ -197,6 +248,16 @@ class RequestQueue:
                 except (RateLimited, profiles().refused) as error:
                     future.set_exception(error)
                     continue
+                except sqlite3.Error as error:
+                    # Transient SQLite lock contention must never terminate the shared dispatch thread.
+                    log.warning("Transient SQLite error in RequestQueue._dispatch; retrying shortly: %s", error)
+                    blocked.update(keys)
+                    delay = .05 if delay is None else min(delay, .05)
+                    continue
+                except Exception as error:  # noqa: BLE001 - isolate per-request dispatch errors
+                    log.exception("Unexpected error in RequestQueue._dispatch")
+                    future.set_exception(error)
+                    continue
                 if wait:
                     blocked.update(keys)
                     delay = wait if delay is None else min(delay, wait)
@@ -220,28 +281,39 @@ class RequestQueue:
         def update():
             self.domains[ticket.profile.scope].observe(ticket, headers, time.time())
             self.changed.set()
-        self.loop.call_soon_threadsafe(update)
+        if not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(update)
 
     def finished(self, ticket):
         # Lost responses/cancelled sends keep consuming unconfirmed weight.
         def update():
             ticket.received = True
             self.changed.set()
-        self.loop.call_soon_threadsafe(update)
+        if not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(update)
 
     def close(self):
         async def stop():
-            for _, _, _, future in self.waiting:
+            for _, _, _, future in list(self.waiting):
                 if not future.done():
                     future.cancel()
+            self.changed.set()
             pending = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-        asyncio.run_coroutine_threadsafe(stop(), self.loop).result()
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join()
-        self.loop.close()
+        if not self.loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(stop(), self.loop).result(timeout=2.0)
+            except (concurrent.futures.TimeoutError, RuntimeError):
+                pass
+            try:
+                self.loop.call_soon_threadsafe(self.loop.stop)
+            except RuntimeError:
+                pass
+        self.thread.join(timeout=2.0)
+        if not self.thread.is_alive() and not self.loop.is_closed():
+            self.loop.close()
 
 
 def owner():

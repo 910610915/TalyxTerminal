@@ -7,6 +7,7 @@ import json
 import shutil
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from uuid import uuid4
 
 from talyx_sdk import ContractError
@@ -105,17 +106,25 @@ def library_pins(library, obj):
 
 
 def write_local(records, obj, path, content):
+    obj_dir = Path(obj["directory"]).resolve() if obj.get("directory") else None
+
     def snapshot(data):
-        return {"object":obj["id"], "name":path.name, "bytes":base64.b64encode(data).decode("ascii")}
+        try:
+            rel = path.resolve().relative_to(obj_dir).as_posix() if obj_dir is not None else path.name
+        except ValueError:
+            rel = path.name
+        return {"object": obj["id"], "name": path.name, "relative": rel, "bytes": base64.b64encode(data).decode("ascii")}
 
     previous = snapshot(path.read_bytes()) if path.exists() else None
     data = content.encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     context = active()
     if context and context[1].caller.origin != "user":
         call = context[1]
         with records.db as db:
-            db.execute("INSERT INTO quant_changes VALUES (?,?,?,?,?,?,?,?)", (
+            db.execute("""INSERT INTO quant_changes VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(call_id,kind,object_id) DO UPDATE SET changed=excluded.changed""", (
                 call.call_id, call.caller.run["id"] if call.caller.run else None, call.workspace_id, "file",
                 path.as_uri(), path.as_uri(), json.dumps(previous) if previous else None, json.dumps(snapshot(data))))
 
@@ -177,10 +186,12 @@ async def revert(app, call_id, direction):
             app.library.publish_change()
             continue
         if kind == "file":
-            path = next(directories(records.root, "qobject", value["object"])) / value["name"]
+            target_obj = remapped.get(value["object"], value["object"])
+            path = next(directories(records.root, "qobject", target_obj)) / value.get("relative", value["name"])
             if undo and original is None:
                 path.unlink(missing_ok=True)
             else:
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(base64.b64decode(value["bytes"]))
             continue
         if kind == "qrun":
@@ -203,6 +214,14 @@ async def revert(app, call_id, direction):
                 with records.db:
                     records.db.execute("UPDATE quant_changes SET current_id=? WHERE kind IN ('qobject','pins') AND object_id=?",
                                        (identity, row["object_id"]))
+                    file_rows = records.db.execute("SELECT rowid, original, changed FROM quant_changes WHERE call_id=? AND kind='file'", (call_id,)).fetchall()
+                    for frow in file_rows:
+                        for col in ("original", "changed"):
+                            if frow[col]:
+                                parsed = json.loads(frow[col])
+                                if parsed.get("object") in (row["object_id"], row["current_id"]):
+                                    parsed["object"] = identity
+                                    records.db.execute(f"UPDATE quant_changes SET {col}=? WHERE rowid=?", (json.dumps(parsed), frow["rowid"]))
                 remapped[row["current_id"]] = identity
         if kind == "qobject":
             current = records.find(kind, identity)

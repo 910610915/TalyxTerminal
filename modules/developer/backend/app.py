@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, WebSocket
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Context
@@ -25,8 +25,8 @@ STATUS = {"not_found": 404, "conflict": 409, "invalid_input": 400, "permission_d
 
 
 class NewModule(BaseModel):
-    name: str
-    moduleId: str | None = None
+    name: str = Field(min_length=1, max_length=80)
+    moduleId: str | None = Field(None, pattern=r"^[a-z][a-z0-9_]{0,63}$")
 
 
 class Developer:

@@ -7,7 +7,7 @@ import { t } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ModuleView, TxButton, TxDialog, TxEmpty, TxIcon, TxInput, TxMenu, type Json, type ModuleContext } from "@talyx/sdk";
 import { createClient } from "../../../developer/public/ts/types";
-import { message, refreshCatalog, setUi, store, useStore } from "../store";
+import { message, refreshCatalog, reloadIndicators, setUi, store, useStore } from "../store";
 import { addIndicator } from "../panel/IndicatorsDialog";
 
 interface Change { uri: string; documentId: string; version: number; dirty: boolean }
@@ -52,11 +52,11 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
     developer["projects.open"]({ directory: folder, name: t("Indicators") })
       .then(opened => setProject({ projectId: opened.projectId, rootUri: opened.rootUri }), error => setProblem(message(error)));
   }, [developer, folder]);
-  // One `on` for the life of the tab (a new object each render would remount the view). A save shows in the catalog.
+  // One `on` for the life of the tab (a new object each render would remount the view). A save hot-reloads running charts and updates the catalog.
   const listeners = useMemo(() => ({ changed: (value: Json) => {
     const change = value as unknown as Change, before = changes.current.get(change.uri);
     changes.current.set(change.uri, change);
-    if (before?.dirty && !change.dirty) refreshCatalog(ctx).catch(error => setProblem(message(error)));
+    if (before?.dirty && !change.dirty) reloadIndicators(ctx).catch(error => setProblem(message(error)));
   } }), [ctx]);
 
   const scripts = (catalog ?? []).filter(entry => entry.source === "user").sort((a, b) => a.title.localeCompare(b.title));
@@ -75,7 +75,9 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
   const unplaced = failures.find(failure => !failure.line);
 
   const create = async () => {
-    const title = naming!.trim(), id = `${title.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "")}.py`;
+    const title = naming!.trim();
+    const rawSlug = title.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+    const id = `${rawSlug || `indicator_${Date.now().toString(36)}`}.py`;
     setBusy(true);
     try {
       await developer["documents.create"]({ projectId: project!.projectId, relativePath: id, content: template(title) });
@@ -108,7 +110,7 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
         const saved = await developer["documents.save"]({ documentId: change.documentId, expectedVersion: change.version });
         if (saved.status !== "saved" && saved.status !== "clean") throw new Error(saved.message ?? t("Not saved ({status})", { status: saved.status }));
       }
-      await refreshCatalog(ctx);
+      await reloadIndicators(ctx);
       const entry = store.getState().catalog!.find(item => item.source === "user" && item.id === script!.id)!;
       if (!entry.error) await addIndicator(ctx, active, entry);
     } catch (error) { setProblem(message(error)); }

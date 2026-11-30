@@ -43,6 +43,78 @@ def qlib_patch(source):
     return replace_once(source, "fig_list = _report_figure(report_df)", "fig_list = _report_figure(report_df, time_format=time_format)")
 
 
+def qlib_tcts_patch(source):
+    source = replace_once(
+        source,
+        'self.device = torch.device("cuda:%d" % (GPU) if torch.cuda.is_available() else "cpu")',
+        'self.device = torch.device("cuda:%d" % (GPU) if torch.cuda.is_available() and GPU >= 0 else "cpu")',
+    )
+    return replace_once(
+        source,
+        "self.use_gpu = torch.cuda.is_available()",
+        "self.use_gpu = torch.cuda.is_available() and GPU >= 0",
+    )
+
+
+def qlib_adarnn_patch(source):
+    source = replace_once(source, '        os.environ["CUDA_VISIBLE_DEVICES"] = str(GPU)\n', "")
+    return replace_once(
+        source,
+        'res["mse"] = -(pred["label"] - pred["score"]).mean()',
+        'res["mse"] = -((pred["label"] - pred["score"]) ** 2).mean()',
+    )
+
+
+def qlib_tra_patch(source):
+    source = replace_once(
+        source,
+        '        memory_mode="sample",\n    ):',
+        '        memory_mode="sample",\n        GPU=None,\n    ):',
+    )
+    source = replace_once(
+        source,
+        "        self.transport_fn = transport_daily if self.use_daily_transport else transport_sample\n",
+        '        self.transport_fn = transport_daily if self.use_daily_transport else transport_sample\n        self.device = torch.device("cuda:%d" % GPU if torch.cuda.is_available() and GPU >= 0 else "cpu") if GPU is not None else torch.device(device)\n',
+    )
+    source = replace_once(source, "self.model = model_class(**self.model_config).to(device)", "self.model = model_class(**self.model_config).to(self.device)")
+    source = replace_once(source, "self.tra = TRA(self.model.output_size, **self.tra_config).to(device)", "self.tra = TRA(self.model.output_size, **self.tra_config).to(self.device)")
+    old_batch = 'data, state, label, count = batch["data"], batch["state"], batch["label"], batch["daily_count"]'
+    new_batch = 'data, state, label, count = batch["data"].to(self.device), batch["state"].to(self.device), batch["label"].to(self.device), batch["daily_count"]'
+    if source.count(old_batch) != 2:
+        raise ValueError(f"Expected 2 TRA batch extractions, found {source.count(old_batch)}")
+    return source.replace(old_batch, new_batch)
+
+
+def qlib_dataset_patch(source):
+    source = replace_once(source, "def _to_tensor(x):", "def _to_tensor(x, target_device=None):")
+    source = replace_once(
+        source,
+        "return torch.tensor(x, dtype=torch.float, device=device)  # pylint: disable=E1101",
+        "return torch.tensor(x, dtype=torch.float, device=device if target_device is None else target_device)  # pylint: disable=E1101",
+    )
+    source = replace_once(
+        source,
+        "        input_size=None,\n        **kwargs,",
+        "        input_size=None,\n        device=None,\n        **kwargs,",
+    )
+    source = replace_once(
+        source,
+        "        self.input_size = input_size\n",
+        "        self.input_size = input_size\n        self.device = device\n",
+    )
+    source = replace_once(source, "data = _to_tensor(np.stack(data))", 'data = _to_tensor(np.stack(data), getattr(self, "device", None))')
+    source = replace_once(source, "state = _to_tensor(np.stack(state))", 'state = _to_tensor(np.stack(state), getattr(self, "device", None))')
+    return replace_once(source, "label = _to_tensor(np.stack(label))", 'label = _to_tensor(np.stack(label), getattr(self, "device", None))')
+
+
+def qlib_add_patch(source):
+    return replace_once(
+        source,
+        "        for k in keys:\n            vs = [m[k] for m in metrics_list]\n            metrics[k] = sum(vs) / len(vs)\n",
+        '        for k in keys:\n            vs = [m[k] for m in metrics_list if np.isfinite(m[k])]\n            metrics[k] = float(np.mean(vs)) if vs else float("nan")\n',
+    )
+
+
 def alphalens_performance(source):
     source = replace_once(source, "def factor_alpha_beta(\n    factor_data,\n    returns=None,\n    demeaned=True,\n    group_adjust=False,\n    equal_weight=False,\n):", "def factor_alpha_beta(\n    factor_data,\n    returns=None,\n    demeaned=True,\n    group_adjust=False,\n    equal_weight=False,\n    annualization=252,\n):")
     return replace_once(source, 'pd.Timedelta("252Days") / pd.Timedelta(period)', 'pd.Timedelta(days=annualization) / pd.Timedelta(period)')
@@ -110,7 +182,17 @@ def main():
         content = urllib.request.urlopen(artifact["url"]).read()
         assert hashlib.sha256(content).hexdigest() == "1455c630a8a5822bcbc605c08d6ddab37360f27a317c8b64e936be6bc1d50c66"
         alphalens_wheel.write_bytes(content)
-    qlib = patched_wheel(upstream / qlib_wheel.name, {"qlib/contrib/report/analysis_position/report.py": qlib_patch})
+    qlib = patched_wheel(
+        upstream / qlib_wheel.name,
+        {
+            "qlib/contrib/report/analysis_position/report.py": qlib_patch,
+            "qlib/contrib/model/pytorch_tcts.py": qlib_tcts_patch,
+            "qlib/contrib/model/pytorch_adarnn.py": qlib_adarnn_patch,
+            "qlib/contrib/model/pytorch_tra.py": qlib_tra_patch,
+            "qlib/contrib/data/dataset.py": qlib_dataset_patch,
+            "qlib/contrib/model/pytorch_add.py": qlib_add_patch,
+        },
+    )
     alphalens = patched_wheel(alphalens_wheel, {"alphalens/performance.py": alphalens_performance, "alphalens/tears.py": alphalens_tears})
     if not (upstream / "qlib-v0.9.8.tar.gz").exists():
         shutil.copy2(handoff / "qlib-v0.9.8.tar.gz", upstream / "qlib-v0.9.8.tar.gz")

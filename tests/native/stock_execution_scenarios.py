@@ -29,11 +29,12 @@ SPEC = json.loads(sys.argv[1])
 
 def stock_item():
     sessions = []
+    scale = str(SPEC.get('scale', '1'))
     for day, text in ((0, '2024-01-02'), (1, '2024-01-03')):
         sessions.append({'sessionDate': text, 'openAt': BASE + day * 86_400_000,
             'closeAt': BASE + day * 86_400_000 + 3_600_000, 'rawLower': '90', 'rawUpper': '110',
             'lower': '90', 'upper': '110', 'rawPriceIncrement': '.01', 'priceIncrement': '.01',
-            'priceMap': {'scale': '1', 'offset': '0', 'maxError': '0'},
+            'priceMap': {'scale': scale, 'offset': '0', 'maxError': '0'},
             'rawVolume': '1000', 'adjustedVolume': '1000', 'rawOHLC': ['100'] * 4, 'adjustedOHLC': ['100'] * 4})
     if SPEC.get('noLimits'):
         for session in sessions:
@@ -49,7 +50,7 @@ def stock_item():
 item = stock_item()
 if SPEC.get('rebuild'):
     item['rebuildSeed'] = {'at': BASE * 1_000_000, 'price': '100'}
-info = instrument_info(item, state=SPEC.get('state'), rebuild_orders=SPEC.get('rebuild', []))
+info = instrument_info(item, state=SPEC.get('state'), rebuild_orders=SPEC.get('rebuild', []), allow_short=bool(SPEC.get('allowShort')))
 if SPEC.get('rebuild'):
     parsed = json.loads(info['execution_conditions'])
     parsed['rebuildSeed'] = {'at': BASE * 1_000_000, 'price': '100'}
@@ -123,7 +124,8 @@ def backtest():
     from nautilus_trader.model import AccountType, Money, OmsType
     engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True, print_config=False), bypass_logging=True))
     try:
-        engine.add_venue(Venue('SIM'), OmsType.NETTING, AccountType.CASH, [Money.from_str(SPEC.get('funds', '100000') + ' USD')],
+        account_type = AccountType.MARGIN if SPEC.get('accountType') == 'MARGIN' else AccountType.CASH
+        engine.add_venue(Venue('SIM'), OmsType.NETTING, account_type, [Money.from_str(SPEC.get('funds', '100000') + ' USD')],
                          liquidity_consumption=True, allow_cash_borrowing=False, reject_stop_orders=False, fee_model=FixedFeeModel(Money.from_str('0 USD')))
         engine.add_instrument(instrument)
         strategy = Orders()
@@ -182,8 +184,9 @@ def sandbox():
         def create(*, name, config, cache, clock):
             return Feed(name=name, config=config, cache=cache, clock=clock)
 
+    account_type = AccountType.MARGIN if SPEC.get('accountType') == 'MARGIN' else AccountType.CASH
     spec = SandboxExecutionClientConfig(venue=Venue('SIM'), starting_balances=[Money.from_str(SPEC.get('funds', '100000') + ' USD')],
-        account_type=AccountType.CASH, oms_type=OmsType.NETTING, liquidity_consumption=True, reject_stop_orders=False, fee_model=FixedFeeModel(Money.from_str('0 USD')))
+        account_type=account_type, oms_type=OmsType.NETTING, liquidity_consumption=True, reject_stop_orders=False, fee_model=FixedFeeModel(Money.from_str('0 USD')))
     builder = LiveNode.builder('Stock conditions', TraderId('STOCK-001'), Environment.SANDBOX).with_reconciliation(False)
     builder = builder.with_logging(LoggerConfig(bypass_logging=True, print_config=False)).with_delay_post_stop_secs(0).with_delay_shutdown_secs(0)
     node = builder.add_data_client('SIM', Factory(), DataClientConfig()).add_simulated_exec_client('SIM', SandboxExecutionClientFactory(), spec).build()

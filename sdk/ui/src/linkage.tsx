@@ -1,4 +1,5 @@
-import { createContext, useContext, useEffect, useRef } from "react";
+import { useContext, useEffect, useRef } from "react";
+import { ModuleContextProvider, registerFaultTarget, lookupFaultTarget } from "./moduleContext";
 import { createViewUnavailable } from "./ui/unavailable";
 declare const __TALYX_SDK_VERSION__: string;
 
@@ -121,7 +122,7 @@ export type TypedClient<T, Tasks extends keyof T = never> = { [K in keyof T]: T[
 export function client<T, Tasks extends keyof T = never>(ctx: { actions: Pick<ModuleContext["actions"], "call"> }, prefix: string): TypedClient<T, Tasks> {
   return new Proxy({}, { get: (_target, name: string) => (input: Json, options?: CallOptions) => ctx.actions.call(`${prefix}.${name}`, input, options) }) as TypedClient<T, Tasks>;
 }
-export const ModuleContextProvider = createContext<ModuleContext | null>(null);
+export { ModuleContextProvider, registerFaultTarget, lookupFaultTarget };
 export function ModuleView({ id, props, on, context }: { id: string; props: Json; on?: Record<string, (payload: Json) => void>; context?: ModuleContext }) {
   const inherited = useContext(ModuleContextProvider);
   const ctx = context ?? inherited;

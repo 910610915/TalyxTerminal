@@ -22,7 +22,7 @@ from talyx_sdk.i18n import mark, t
 
 from vocabulary.identity import timeframe_nanoseconds
 
-from .. import bars, calendars
+from .. import bars, calendars, network
 from ..common import NS, MarketError, now_ns
 from ..routing import in_worker
 from .base import History, Source, coverage, row
@@ -166,8 +166,15 @@ class FutuSource(Source):
 
     def context(self):
         """A quote context on OpenD (futu-api); the tests hand in the documented answers here."""
+        port = int(self.settings.get("port") or 11111)
+        # Pre-probe the local TCP port before instantiating OpenQuoteContext so a closed OpenD
+        # never spawns futu-api's persistent background reconnect thread.
+        try:
+            network.tcp_reachable("127.0.0.1", port, timeout=1.5)
+        except OSError as exc:
+            raise local_off(self.id, t("Futu OpenD"), exc) from exc
         from futu import OpenQuoteContext
-        return OpenQuoteContext(host="127.0.0.1", port=int(self.settings.get("port") or 11111))
+        return OpenQuoteContext(host="127.0.0.1", port=port)
 
     async def history(self, source_id: str, target, kind: str, timeframe: str | None, price_basis: str,
                       start: int, end: int,
@@ -175,7 +182,7 @@ class FutuSource(Source):
         if kind != "bars" or timeframe not in _FUTU_K:
             raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
         calendar = target.instrument["calendarId"]
-        code = futu_code(target.market, target.code_at())
+        code = futu_code(target.market, target.code_at(start))
         first = str(calendars.trading_day(calendar, np.asarray([start], dtype=np.int64))[0])
         last = str(calendars.trading_day(calendar, np.asarray([min(end, now_ns()) - 1], dtype=np.int64))[0])
 

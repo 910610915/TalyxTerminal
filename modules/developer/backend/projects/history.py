@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from talyx_sdk import ContractError
+from talyx_sdk.atomic import read_bytes_shared, write_atomic
 from talyx_sdk.i18n import t
 
 MAX_FILE = 16 * 1024 * 1024
@@ -22,16 +23,7 @@ def path_key(relative: str):
 
 
 def atomic_bytes(path: Path, data: bytes):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(uuid4().hex + ".tmp")
-    try:
-        with temporary.open("xb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_atomic(path, data, fsync=False)
 
 
 class FileHistory:
@@ -45,7 +37,7 @@ class FileHistory:
 
     def _index(self, project_id: str):
         file = self._directory(project_id) / "index.json"
-        return json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {"version": 1, "files": {}}
+        return json.loads(read_bytes_shared(file).decode("utf-8")) if file.is_file() else {"version": 1, "files": {}}
 
     def _save(self, project_id: str, index):
         # Evict history material, never source files. Identical content is shared.
@@ -109,7 +101,7 @@ class FileHistory:
             item = next((item for item in source["revisions"] if item["revisionId"] == revision_id), None)
             if not item:
                 raise ContractError("source_unavailable", t("This file revision is no longer available."))
-            data = (self._directory(project_id) / "blobs" / item["version"]).read_bytes()
+            data = read_bytes_shared(self._directory(project_id) / "blobs" / item["version"])
             if hashlib.sha256(data).hexdigest() != item["version"]:
                 raise ContractError("invalid_material", t("The saved revision is damaged. The current file is unchanged."))
             try:

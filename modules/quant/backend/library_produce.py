@@ -67,7 +67,8 @@ class FactorProducer:
 
     async def make(self, version, *, through, after, now, attempt, due=None):
         meta = version["meta"]
-        data = {**meta["data"], "until": day_of(through)}
+        timeframe = (meta.get("info") or {}).get("timeframe") or ""
+        data = {**meta["data"], "until": day_of(through), **({"untilMs": int(through)} if timeframe and not timeframe.endswith("d") else {})}
         # A freeze made before the bar was due does not hold it: the store asks Market for the new bar only (versions on the same data share that one freeze).
         # After a try that found the bar missing, the next one asks again for the bar the source owed.
         refresh = now if attempt or due is None else due
@@ -75,13 +76,19 @@ class FactorProducer:
             ready = await self.factors.data.prepare(data, refresh_after=refresh)
         except ContractError as error:
             raise UpdateFailure("The data could not be fetched: " + error.message, {"code": error.code}) from error
+        library_path = None
+        if hasattr(self.factors.data, "library_values"):
+            try:
+                library_path = await self.factors.data.library_values(ready["key"], ready["info"], exclude=(meta.get("publication") or {}).get("name"))
+            except Exception:  # noqa: BLE001
+                library_path = None
         base = self.library.version_directory(version["id"])
         directory = base / "updates" / str(now)
         output = directory / "output"
         output.mkdir(parents=True, exist_ok=True)
         try:
             job = {"output": str(output), "kind": "values", "settings": meta["settings"], "from": None if after is None else after + 1, "cutoffs": [],
-                   "data": {"key": ready["key"], "barsPath": ready["barsPath"], "info": ready["info"], "extrasPath": ready["extrasPath"], "libraryPath": None}}
+                   "data": {"key": ready["key"], "barsPath": ready["barsPath"], "info": ready["info"], "extrasPath": ready["extrasPath"], "libraryPath": library_path}}
             if meta.get("formula") is not None:
                 job["formula"] = meta["formula"]
             else:
@@ -212,7 +219,8 @@ class PipelineProducer:
     async def make(self, version, *, through, after, now, attempt, due=None):
         meta = version["meta"]
         pipeline = meta["pipeline"]
-        data = {**meta["data"], "until": day_of(through)}
+        timeframe = (meta.get("info") or {}).get("timeframe") or ""
+        data = {**meta["data"], "until": day_of(through), **({"untilMs": int(through)} if timeframe and not timeframe.endswith("d") else {})}
         data.pop("heldOutFrom", None)
         refresh = now if attempt or due is None else due
         if pipeline["kind"] == "model":
@@ -230,7 +238,7 @@ class PipelineProducer:
         try:
             try:
                 if pipeline["kind"] == "factor":
-                    values = await self.models.factor_update(pipeline, ready, directory, after or 0)
+                    values = await self.models.factor_update(pipeline, ready, directory, after or 0, settings=meta.get("settings"))
                     field = "value"
                 else:
                     values = await self.models.model_update(version, meta, ready, directory, known_by=now)

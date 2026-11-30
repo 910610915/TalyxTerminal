@@ -68,9 +68,13 @@ def test_shock_refused_for_what_is_not_in_the_pool_or_out_of_range(tmp_path):
 
 
 def test_a_group_shock_moves_the_rest_by_their_covariance_with_the_group():
-    """The conditional mean of the others given the group's move: Sigma_og Sigma_gg^-1 m. By hand for three assets: A and B fall 20%, C follows."""
+    """The conditional mean given the aggregate group portfolio moves by shock, bounded at -100% per asset."""
     cov = np.array([[0.04, 0.01, 0.006], [0.01, 0.09, 0.012], [0.006, 0.012, 0.01]])
-    m = np.array([-0.2, -0.2])
-    c_move = float(cov[2, :2] @ np.linalg.solve(cov[:2, :2], m))
+    factor = np.array([0.4, 0.6, 0.0])  # weights 0.2 / 0.5 and 0.3 / 0.5 inside Stocks
+    move = np.maximum((cov @ factor) / float(factor @ cov @ factor) * -0.2, -1.0)
     row = shock_row(["A", "B", "C"], {"A": .2, "B": .3, "C": .5}, cov, {"A": "Stocks", "B": "Stocks", "C": "Bonds"}, "Stocks", -20)
-    assert abs(row["portfolio"] - (.2 * -.2 + .3 * -.2 + .5 * c_move)) < 1e-12 and abs(c_move) > 1e-3
+    assert abs(row["portfolio"] - float(np.array([.2, .3, .5]) @ move)) < 1e-12 and abs(move[2]) > 1e-3
+    # Heterogeneous betas inside a group never invent >100% conditional losses on non-group assets.
+    het_cov = np.array([[0.26, 1.00, 0.02], [1.00, 4.01, 0.08], [0.02, 0.08, 0.05]])
+    het_row = shock_row(["SPLV", "NVDA", "BND"], {"SPLV": 0.25, "NVDA": 0.25, "BND": 0.50}, het_cov, {"SPLV": "Stocks", "NVDA": "Stocks", "BND": "Bonds"}, "Stocks", -20)
+    assert het_row is not None and -1.0 <= het_row["portfolio"] < 0.0

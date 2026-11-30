@@ -7,21 +7,23 @@ import {
 } from "lightweight-charts";
 import { tokenValue } from "@talyx/sdk";
 import type { Bars } from "./bars";
+import { HlcAreaSeries } from "./hlcArea";
 import { KagiLine } from "./kagi";
 import { PointFigureColumns } from "./pointFigure";
 import { withAlpha, type ChartColors } from "./theme";
 import { seriesFormat, type PriceFormat } from "./precision";
 
 export const CHART_TYPES = [
-  "bars", "candles", "hollow_candles", "columns", "line", "line_markers", "step_line", "area", "baseline", "high_low",
+  "bars", "candles", "hollow_candles", "columns", "line", "line_markers", "step_line", "area", "hlc_area", "baseline", "high_low",
   "heikin_ashi", "renko", "line_break", "kagi", "point_figure", "range",
 ] as const;
 export type ChartType = (typeof CHART_TYPES)[number];
+export const BRICK_CHART_TYPES = new Set<ChartType>(["renko", "kagi", "point_figure", "line_break", "range"]);
 
-type Shape = "candle" | "bar" | "column" | "line" | "area" | "baseline" | "kagi" | "point_figure";
+type Shape = "candle" | "bar" | "column" | "line" | "area" | "hlc_area" | "baseline" | "kagi" | "point_figure";
 const SHAPES: Record<ChartType, Shape> = {
   bars: "bar", candles: "candle", hollow_candles: "candle", columns: "column", line: "line", line_markers: "line", step_line: "line",
-  area: "area", baseline: "baseline", high_low: "candle", heikin_ashi: "candle", renko: "candle", line_break: "candle", kagi: "kagi",
+  area: "area", hlc_area: "hlc_area", baseline: "baseline", high_low: "candle", heikin_ashi: "candle", renko: "candle", line_break: "candle", kagi: "kagi",
   point_figure: "point_figure", range: "candle",
 };
 
@@ -45,6 +47,10 @@ export function createMainSeries(chart: IChartApiBase<number>, type: ChartType, 
       lineType: type === "step_line" ? LineType.WithSteps : LineType.Simple,
     });
     case "area": return chart.addSeries(AreaSeries, { ...common, lineColor: colors.series[0], topColor: withAlpha(colors.series[0], 0.28), bottomColor: withAlpha(colors.series[0], 0.02), lineWidth: 2 });
+    case "hlc_area": return chart.addCustomSeries(new HlcAreaSeries(), {
+      ...common, highLineColor: up, lowLineColor: down, closeLineColor: colors.series[0],
+      areaTopColor: withAlpha(up, 0.22), areaBottomColor: withAlpha(down, 0.22), lineWidth: 2,
+    });
     case "baseline": return chart.addSeries(BaselineSeries, {
       ...common, topLineColor: up, bottomLineColor: down, topFillColor1: withAlpha(up, 0.28), topFillColor2: withAlpha(up, 0.05),
       bottomFillColor1: withAlpha(down, 0.05), bottomFillColor2: withAlpha(down, 0.28),
@@ -61,6 +67,7 @@ export function mainPoint(type: ChartType, bars: Bars, index: number, colors: Ch
   switch (SHAPES[type]) {
     case "candle": return type === "high_low" ? { time, open: low, high, low, close: high } : { time, open, high, low, close };
     case "bar": return { time, open, high, low, close };
+    case "hlc_area": return { time, high, low, close, color: colors.series[0] };
     case "kagi": return { time, open, close, color: close >= open ? colors.up : colors.down };
     // No box: another type's bars, until its own come.
     case "point_figure": return box === null ? { time } : { time, open, close, box, color: close > open ? colors.up : colors.down };

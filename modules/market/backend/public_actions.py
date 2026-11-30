@@ -334,25 +334,6 @@ class PublicActions(PublicData):
             "expiries": [iso(x) for x in result["expiries"]],
         }
 
-    async def professional(self, request):
-        params = {"limit": 24, **request}
-        params["after"] = params.pop("cursor", None)
-        if "symbol" in params:
-            params["instrument"] = await self.record(params.pop("symbol"))
-        if "materialId" in params:
-            if not params.get("version"):
-                raise MarketError("invalid_input", t("Reading a material requires version"))
-            if "kind" in params or "sourceId" in params:
-                raise MarketError("invalid_input", t("kind and sourceId filter the material list"))
-            page = await self.market.professional.read(params)
-        else:
-            if "version" in params or "quoteType" in params:
-                raise MarketError("invalid_input", t("version and quoteType require a materialId"))
-            page = await self.market.professional.list(params)
-        page["nextCursor"] = page.pop("nextAfter")
-        del page["hasMore"]
-        return page
-
     async def fetch_request(self, request):
         data = request.get("data")
         if request.get("series"):
@@ -477,11 +458,13 @@ class PublicActions(PublicData):
         params["selections"] = selections
         if request.get("data") in KINDS and selections:
             selected = selections[0]
-            record = selected.get("index") or selected["instruments"][0]
+            instruments = selected.get("instruments") or []
+            record = selected.get("index") or (instruments[0] if instruments else None)
+            calendar = record["calendarId"] if record else "24_7"
             for key in ("start", "end"):
                 if request.get(key):
                     params[key] = str(
-                        instant(request[key], record["calendarId"], inclusive_end=key == "end")
+                        instant(request[key], calendar, inclusive_end=key == "end")
                     )
         return await self.market.exports.export(
             params, workspace_id=call.workspace_id, progress=call.progress

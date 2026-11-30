@@ -5,8 +5,6 @@ These helpers give an AI the part it can act on, with the total and how to read 
 """
 from __future__ import annotations
 
-import json
-
 import orjson
 from talyx_sdk import ContractError
 
@@ -201,7 +199,7 @@ def bound(found, budget=BUDGET, floor=4):
     list that was shortened with how many entries it keeps of how many. What is cut is a page the Agent can read through the action's own offset."""
     if size(found) <= budget:
         return found
-    found = json.loads(json.dumps(found))
+    found = orjson.loads(orjson.dumps(found))
     cut = {}
 
     def lists(value, path):

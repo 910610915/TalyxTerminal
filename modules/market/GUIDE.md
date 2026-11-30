@@ -1,5 +1,5 @@
 ---
-name: Market data
+name: Market
 description: Instruments and their data (candles, crypto series, quotes, corporate actions, index members, fundamentals), read locally and filled from the source.
 ---
 

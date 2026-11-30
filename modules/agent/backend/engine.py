@@ -117,6 +117,13 @@ class ConversationEngine:
         reserve = self.reserve(turn, conversation)
         async with service.model_runtime.model(conversation["modelId"], thinking=conversation["thinking"], output_reserve=reserve,
             usage_context=service.usage_context(turn)) as lease:
+            if not resume and not continuation:
+                await service.history.ensure_clean_head(conversation["id"])
+                pre_checkpoint = await service.history.checkpoint(conversation["id"])
+                if "preCheckpointId" not in turn:
+                    turn = {**service.store.turn(turn["id"]), "preCheckpointId": pre_checkpoint}
+                    with service.store.transaction():
+                        service.store.save_turn(turn)
             graph, config, projection, review = await self.assemble(turn, conversation, lease, reserve)
             if resume:
                 decisions = Reviews.decisions(service.store, service.store.turn(turn["id"]))

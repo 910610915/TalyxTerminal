@@ -52,8 +52,9 @@ def presented(record: dict) -> dict:
     return record
 
 
-QUOTES = ("FDUSD", "USDT", "USDC", "BUSD", "TUSD", "USD", "EUR", "GBP", "JPY", "TRY", "BRL", "AUD", "KRW", "PLN",
-          "DAI", "BTC", "ETH", "BNB")
+QUOTES = ("FDUSD", "PYUSD", "RLUSD", "USDT", "USDC", "BUSD", "TUSD", "USDE", "EURC",
+          "USD", "EUR", "GBP", "JPY", "HKD", "SGD", "CHF", "CAD", "TRY", "BRL", "AUD",
+          "KRW", "PLN", "MXN", "ZAR", "DAI", "BTC", "ETH", "BNB", "SOL")
 
 
 def typed_codes(text: str) -> set[str]:

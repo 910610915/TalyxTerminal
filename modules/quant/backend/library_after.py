@@ -41,7 +41,8 @@ def measure(values, prices, *, scheduled, holding, delay, annualization, realise
     `scheduled` contains only signal labels eligible for the tracking record."""
     if values is None or len(values) == 0 or (realised is None and (prices is None or prices.empty)):
         return None, []
-    table = values.pivot_table(index="datetime", columns="instrument", values="value").sort_index()
+    deduped = values.drop_duplicates(subset=["datetime", "instrument"], keep="last")
+    table = deduped.pivot_table(index="datetime", columns="instrument", values="value", aggfunc="last").sort_index()
     if realised is not None:
         # A model scored against its own label (what it was trained to predict, not the close-to-close return): the realised label of each period.
         # A period settles `ahead` bars later, and the Newey-West lag follows how many bars the label spans.
@@ -121,7 +122,8 @@ def allocation(values, prices, *, scheduled, published_through, published, annua
     its benchmark's."""
     if values is None or len(values) == 0 or prices is None or prices.empty:
         return None, []
-    weights = values.pivot_table(index="datetime", columns="instrument", values="value").sort_index()
+    deduped = values.drop_duplicates(subset=["datetime", "instrument"], keep="last")
+    weights = deduped.pivot_table(index="datetime", columns="instrument", values="value", aggfunc="last").sort_index()
     closes = prices.sort_index().reindex(columns=weights.columns)
     returns = period_returns(closes)
     # The first price is the base of the first return, outside the native fit window.

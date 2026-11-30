@@ -15,7 +15,6 @@ artifacts Market holds for 24 hours, or into a folder the user chose.
 from __future__ import annotations
 
 import asyncio
-import json
 from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -162,7 +161,7 @@ class Exports:
         end = int(value["end"]) if value.get("end") else None
         environment = value.get("environment", "production")
         override = value.get("adjustment")
-        series_items, research_items, materials = [], [], []
+        series_items, research_items = [], []
         for selection in value["selections"]:
             if "instrument" in selection:
                 instrument = self.market.instrument_record(selection["instrument"])
@@ -173,8 +172,6 @@ class Exports:
                 series_items.append((instrument, series, selection.get("start", start), selection.get("end", end)))
             elif "research" in selection:
                 research_items.append(selection)
-            else:
-                materials.append(selection["professionalMaterial"])
         failures: list[dict] = []
         if value.get("fill", "missing") == "missing" and series_items:
             windows = defaultdict(list)
@@ -186,10 +183,14 @@ class Exports:
         if value.get("fill", "missing") == "missing":
             for instrument, series, lo, hi in series_items:
                 if series.adjustment == "split_dividend" and series.seriesId not in failed:
-                    plan = await in_worker(self.market.data.plan, instrument, series, lo, environment=environment)
-                    await self.market.data.fill_reference_closes(plan, None, lo, hi)
+                    try:
+                        plan = await in_worker(self.market.data.plan, instrument, series, lo, environment=environment)
+                        await self.market.data.fill_reference_closes(plan, None, lo, hi)
+                    except MarketError as exc:
+                        failures.append({"instrumentId": instrument["instrumentId"], "seriesId": series.seriesId,
+                                         "problem": exc.problem()})
+                        failed.add(series.seriesId)
         writers: dict[str, Writer] = {}
-        fixed: list[tuple[str, Path, int]] = []
         gaps: list[dict] = []
         try:
             # Series go to a worker thread a chunk at a time: one hop per series made each wait for the Host's busy event
@@ -204,8 +205,6 @@ class Exports:
                               "waitingUntil": None, "message": t("exporting")})
             for selection in research_items:
                 await self.research_file(selection, folder, file_format, writers, value)
-            for selection in materials:
-                fixed.append(await _write_worker(self.material_file, selection, folder))
         finally:
             for writer in writers.values():
                 writer.close()
@@ -221,12 +220,6 @@ class Exports:
                           "instruments": writer.instruments, "columns": writer.columns,
                           "range": time_range(writer.first, writer.last + 1) if writer.first is not None else None,
                           "sources": list(writer.sources.values()), "path": path})
-        for content, path, rows in fixed:
-            artifact = None if destination else await self.market.handoff.publish(path, "market-data", path.name)
-            material = self.market.professional.store.read(*content[len("professional:"):].split("@"))[0]
-            files.append({"content": content, "series": [], "artifact": artifact, "rows": rows, "instruments": 0, "columns": [],
-                          "range": None, "sources": [{"sourceId": material["sourceId"], "name": material["name"]}],
-                          "path": str(path) if destination else None})
         if not files and not value.get("allowEmpty"):
             raise MarketError("no_data", t("Nothing to export: no selected series has stored rows"),
                               details={"failures": failures[:20]})
@@ -241,7 +234,12 @@ class Exports:
             if writer is None:
                 name = content.replace(":", "_") + (".parquet" if file_format == "parquet" else ".csv")
                 writer = writers[content] = Writer(folder / name, file_format)
-            table, source, series_gaps = self.table(instrument, series, start, end, environment)
+            try:
+                table, source, series_gaps = self.table(instrument, series, start, end, environment)
+            except MarketError as exc:
+                failures.append({"instrumentId": instrument["instrumentId"], "seriesId": series.seriesId,
+                                 "problem": exc.problem()})
+                continue
             gaps.extend(series_gaps)
             if table is None:
                 if not allow_empty:
@@ -257,13 +255,6 @@ class Exports:
             writer.last = last if writer.last is None else max(writer.last, last)
             if source:
                 writer.sources[source] = self.market.source_ref(source)
-
-    def material_file(self, selection: dict, folder: Path) -> tuple[str, Path, int]:
-        """One professional material version as a JSON file: its record and every row, unchanged."""
-        material, rows = self.market.professional.store.read(selection["materialId"], selection["version"])
-        path = folder / f"professional_{material['materialId']}_{material['version'][:12]}.json"
-        path.write_text(json.dumps({"material": material, "rows": rows}, ensure_ascii=False), encoding="utf-8")
-        return f"professional:{material['materialId']}@{material['version']}", path, len(rows)
 
     async def fill(self, items, start, end, environment, workspace_id, progress) -> list[dict]:
         """Download what is missing of exactly these series (one fetch job, each instrument with only its own kinds);
@@ -320,7 +311,7 @@ class Exports:
         }
         for name, values in columns.items():
             if name not in ("time", "close_time"):
-                arrays[name] = pa.array(np.asarray(values, dtype=np.float64), pa.float64())
+                arrays[name] = pa.array(np.asarray(values, dtype=np.float64), pa.float64(), from_pandas=True)
         return pa.table(arrays), source, gaps
 
     async def research_file(self, selection: dict, folder: Path, file_format: str, writers: dict, value: dict):

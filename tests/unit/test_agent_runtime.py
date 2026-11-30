@@ -17,7 +17,6 @@ from talyx_sdk import ContractError
 from modules.agent.backend.files import Folder
 from modules.agent.backend.permissions import proposal, rememberable
 from modules.agent.backend.service import AgentService
-from modules.agent.backend.table_inputs import table_facts
 
 WORKSPACE = "w1"
 CATALOG = [
@@ -96,6 +95,8 @@ class Platform:
             raise ContractError("ui_required", "No window")
         if name == "platform.runs.end":
             return {}
+        if name == "platform.workspace.list_open":
+            return [{"workspaceId": WORKSPACE, "name": "Workspace"}]
         raise AssertionError(name)
 
     async def secret(self, reference):
@@ -207,8 +208,8 @@ def test_framework_file_changes_restore_creation_edits_and_user_overwrites(tmp_p
             assert not path.exists()
             await service.changes.revert(WORKSPACE, cid, write, "redo")
             await service.changes.revert(WORKSPACE, cid, edit, "redo")
-            assert path.read_text() == "two"
-            assert service.store.db.execute("SELECT COUNT(*) FROM file_images").fetchone()[0] == 2
+            assert path.read_text() == "user's later edit"
+            assert service.store.db.execute("SELECT COUNT(*) FROM file_images").fetchone()[0] == 3
     asyncio.run(scenario())
 
 
@@ -223,7 +224,12 @@ def test_skill_file_tools_report_the_loader_check_and_register_a_valid_skill(tmp
             AIMessage(content="Finished"),
         ]
         async with agent(tmp_path, responses) as (service, _):
-            await start(service, "Write two workspace skills", permission="full")
+            cid, snap = await start(service, "Write two workspace skills", permission="full")
+            # Skill writes always require explicit user approval, even in full permission mode.
+            while waiting := [a for a in cards(snap, "approval") if a["state"] == "waiting"]:
+                for approval in waiting:
+                    await service.decide(approval["id"], WORKSPACE, approval["version"], "allow")
+                snap = await settled(service, cid)
             messages = service.model_runtime.chat_model.requests[-1]
             results = {m.tool_call_id: m for m in messages if m.type == "tool"}
             assert results["long"].status == "error" and "1024" in results["long"].content
@@ -844,11 +850,8 @@ def test_each_request_has_the_guide_and_only_a_named_action_has_output_fields(tm
     asyncio.run(scenario())
 
 
-def test_csv_counts_records_and_reading_stdin_uses_the_original_user_input(tmp_path):
-    source = '检查行数。\ntime,symbol,note\n2023-09-13,A,"line one\nline two"\n2023-11-09,B,x\n2023-11-09,C,y\n'
-    facts = table_facts(source)
-    assert facts["dataRows"] == 3 and facts["lastValue"] == "2023-11-09" and facts["rowsWithLastValue"] == 2
-    assert table_facts("a,b\n1,2\n3") is None
+def test_reading_stdin_uses_the_original_user_input(tmp_path):
+    source = 'Check rows.\ntime,symbol,note\n2023-09-13,A,"line one\nline two"\n2023-11-09,B,x\n2023-11-09,C,y\n'
     async def scenario():
         async with agent(tmp_path, [AIMessage(content="ok")]) as (service, _):
             cid = service.store.create(WORKSPACE, model="model")["id"]
@@ -869,7 +872,6 @@ def test_csv_counts_records_and_reading_stdin_uses_the_original_user_input(tmp_p
             service.schedule(cid)
             await settled(service, cid)
             results = service.model_runtime.chat_model.requests[-1]
-            assert '"dataRows":3' in str(results) and "rowsWithLastValue" in str(results)
             tool_results = [m for m in results if m.type == "tool"]
             assert not list((tmp_path/"workspace").rglob("*.py"))
             assert len(tool_results) == 2

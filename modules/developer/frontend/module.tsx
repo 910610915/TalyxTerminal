@@ -45,16 +45,39 @@ export function mountDeveloperPanel(element: HTMLElement, ctx: ModuleContext) {
   const saveWorkbenchState = (state: WorkbenchState) => {
     const captured = { ...state, ...(workbenchState.checkpoint ? { checkpoint: workbenchState.checkpoint } : {}) };
     if (JSON.stringify(captured) === JSON.stringify(workbenchState)) return;
-    workbenchState = captured; ctx.panel?.stateChanged();
+    workbenchState = captured; ctx.panel?.stateChanged({ derived: true });
   };
   const releaseView = documents.registerView(ctx.panelRef.mountId, null, () => ctx.platform.panels.close(ctx.panelRef!));
+  let lastDirty: boolean | null = null;
+  const syncStatus = () => {
+    const dirty = documents.prepareViewLeave(ctx.panelRef!.mountId).decision !== "allow";
+    if (dirty === lastDirty) return;
+    lastDirty = dirty;
+    try { ctx.platform.panels.setStatus(ctx.panelRef!, { state: dirty ? "attention" : "idle", text: dirty ? t("Unsaved changes") : "", navigation: null }); }
+    catch { /* panel already closing */ }
+  };
+  const stopStatus = documents.watch(syncStatus);
+  syncStatus();
   root.render(<ModuleContextProvider.Provider value={ctx}><TxRoot overlay={ctx.overlayRoot} style={{ height: "100%", minHeight: 0 }}><DeveloperWorkbench ctx={ctx} onStateChange={saveWorkbenchState} /></TxRoot></ModuleContextProvider.Provider>);
   void openTarget(objectId).catch(error => documents.report(error));
   let disposed = false;
-  const dispose = () => { if (disposed) return; disposed = true; releaseView(); if (instances.get(record.ref.panelId) === record) instances.delete(record.ref.panelId); root.unmount(); };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    stopStatus();
+    releaseView();
+    if (instances.get(record.ref.panelId) === record) instances.delete(record.ref.panelId);
+    if (instances.size === 0) documents.clearWorkbench();
+    root.unmount();
+  };
   ctx.onDispose(dispose);
   return { captureState: () => workbenchState as unknown as Json,
-    prepareSave: async () => { const checkpoint = await documents.checkpointWorkbench(); workbenchState = { ...workbenchState, checkpoint }; if (!checkpoint) delete workbenchState.checkpoint; },
+    prepareSave: async () => {
+      await documents.saveShown();
+      const checkpoint = await documents.checkpointWorkbench();
+      workbenchState = { ...workbenchState, checkpoint };
+      if (!checkpoint) delete workbenchState.checkpoint;
+    },
     prepareLeave: () => documents.prepareViewLeave(ctx.panelRef!.mountId), dispose };
 }
 

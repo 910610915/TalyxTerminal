@@ -136,7 +136,7 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
       : <div className="ws-page">
         <div className="ws-main">
           <header className="ws-head">
-            <h1>{t("Workspace")}</h1>
+            <h1>{t("Workspaces")}</h1>
             {phase === "ready" && <span className="ws-count">{shown.length}</span>}
             <div className="ws-tools">
               <TxSearch className="ws-search" value={query} onValueChange={setQuery} aria-label={t("Search workspaces")} placeholder={t("Search workspaces")} />
@@ -174,7 +174,7 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
                   <span className="ws-name" role="cell">
                     <span className="ws-name-line">
                       <strong title={row.item.name}>{row.item.name}</strong>
-                      {row.openId && <span className="ws-open"><i />{t("Open")}</span>}
+                      {row.openId && <span className="ws-open"><i />{t("Active")}</span>}
                     </span>
                     <span className="ws-sub">{row.tiles ? moduleLine(row.tiles) : ""}</span>
                   </span>

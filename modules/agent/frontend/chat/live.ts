@@ -32,7 +32,7 @@ const nativeActionLabels: Record<string, string> = {
   bot_manage: t("Manage bot"), bot_delete: t("Delete bot"), bot_read: t("Read bot"),
 };
 
-function approvalAction(action: string): string {
+export function approvalAction(action: string): string {
   if (nativeActionLabels[action]) return nativeActionLabels[action];
   const [owner, ...parts] = action.split(".");
   const name = (parts.at(-1) ?? action).replaceAll("_", " ");
@@ -40,6 +40,14 @@ function approvalAction(action: string): string {
   const translated = translator(owner)(source);
   return language() === "en" || translated !== source ? translated : action;
 }
+
+const errorTitles: Record<string, string> = {
+  run_timeout: t("Time limit reached"),
+  context_window_exceeded: t("Context window reached"),
+  budget_exceeded: t("Spending limit reached"),
+  step_limit: t("Step limit reached"),
+  agent_internal_error: t("Agent stopped"),
+};
 
 function describe(card: AgentCard, retryable = false): Item[] {
   const id = card.id;
@@ -50,7 +58,13 @@ function describe(card: AgentCard, retryable = false): Item[] {
         view:card.view && typeof card.view==="object" && !Array.isArray(card.view) && typeof card.view.summary==="string" ? card.view.summary : undefined}];
       return [{kind:"answer", id, text:card.text, refs:Object.fromEntries(card.references.map(ref =>
         [ref.id, {id:ref.id, label:ref.label, ...(ref.kind === "object" ? {target:ref.target} : ref.kind === "source" ? {url:ref.target.url} : {panel:ref.target})}])),
-        sources:card.sources.map((source, i) => ({n:i+1,title:source.title,site:new URL(source.url).hostname,published:"",url:source.url}))}];
+        sources:card.sources.map((source, i) => ({
+          n: i + 1,
+          title: source.title,
+          site: new URL(source.url).hostname,
+          published: source.publishedAt ?? source.publishedRaw ?? "",
+          url: source.url,
+        }))}];
     }
     case "approval": {
       const input = card.input && typeof card.input === "object" && !Array.isArray(card.input) ? card.input : {};
@@ -68,7 +82,7 @@ function describe(card: AgentCard, retryable = false): Item[] {
       label:n.label,value:[n.value,n.unit].filter(Boolean).join(" "),tone:n.direction === "none" ? undefined : n.direction}))}];
     case "error":
       if (card.code === "provider_error" || card.code === "provider_request_rejected") return [{kind:"error", id, title:card.message, text:"", retry:retryable && card.code === "provider_error"}];
-      return [{kind:"error",id,title:retryable ? t("Run stopped") : t("Error"),text:card.message,retry:retryable}];
+      return [{kind:"error",id,title:errorTitles[card.code] ?? (retryable ? t("Run stopped") : t("Error")),text:card.message,retry:retryable}];
     case "compaction": return [{kind:"notice",id,text:t("Conversation compacted")}];
     case "memory_saved": return card.changeId ? [{kind:"memory", id, text:card.memory.body, undone:card.memory.status !== "active"}]
       : [{kind:"notice",id,text:card.memory.status === "active" ? t("Remembered: {text}", { text: card.memory.body }) : t("Forgot: {text}", { text: card.memory.body })}];

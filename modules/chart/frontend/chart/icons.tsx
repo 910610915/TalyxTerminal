@@ -37,6 +37,7 @@ const TYPE_GLYPHS: Record<ChartType, ReactNode> = {
   line_markers: <><polyline points="2,13 6,8 10,11 16,4" /><circle cx="6" cy="8" r="1.2" /><circle cx="10" cy="11" r="1.2" /></>,
   step_line: <polyline points="2,13 6,13 6,8 10,8 10,11 14,11 14,4 16,4" />,
   area: <><polyline points="2,13 6,8 10,11 16,4" /><path d="M2 13 6 8l4 3 6-7v11H2z" opacity=".35" fill="currentColor" stroke="none" /></>,
+  hlc_area: <><polyline points="2,9 6,4 10,7 16,2" /><polyline points="2,15 6,11 10,14 16,8" /><polyline points="2,12 6,7.5 10,10.5 16,5" strokeWidth="1.8" /><path d="M2 9 6 4l4 3 6-5v6l-6 6-4-3-4 4z" opacity=".25" fill="currentColor" stroke="none" /></>,
   baseline: <><path d="M2 9h14" strokeDasharray="1.5 2" /><polyline points="2,12 6,6 10,11 16,4" /></>,
   high_low: <><path d="M5 4v9M9 6v8M13 3v7" strokeWidth="2.2" /></>,
   heikin_ashi: <><path d="M6 2v3M6 13v3M12 4v2M12 12v2" /><rect x="4" y="5" width="4" height="8" /><rect x="10" y="6" width="4" height="6" fill="currentColor" /></>,

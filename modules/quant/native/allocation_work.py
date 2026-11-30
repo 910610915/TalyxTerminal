@@ -386,10 +386,16 @@ def fit_period(window, settings, previous=None, benchmark=None, pin=None):
         try:
             model = estimator(relaxed_settings(settings), assets, previous=None, benchmark=benchmark)
             model.fit(window, **({"y": benchmark.loc[window.index]} if settings.get("objective") == "benchmark_tracking" else {}))
-            weights = pd.Series(np.asarray(model.weights_, float), index=assets)
-            if not np.isfinite(weights).all():
+            problem = getattr(model, "problem_", None)
+            text = str(getattr(problem, "status", "") or "")
+            if text and text not in ("optimal", "optimal_inaccurate") and "optimal" not in text:
                 weights = None
-            status = "relaxed"
+            else:
+                weights = pd.Series(np.asarray(model.weights_, float), index=assets)
+                if not np.isfinite(weights).all():
+                    weights = None
+                else:
+                    status = "relaxed"
         except _solver_failures():
             weights = None
         if weights is None:
@@ -432,6 +438,8 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
     the cells of a sweep over the lookback start on the same day."""
     lookback = int(settings.get("lookback", 252))
     first = max(lookback, int(settings.get("warmup") or 0))
+    aligned = (settings.get("align") or "common") in ("weekly", "monthly")
+    lag = 0 if aligned else 1
     positions = [p for p in rebalance_days(returns.index, settings.get("frequency", "monthly")) if p + 1 >= first and p + 1 < len(returns)]
     n = len(returns)
     assets = list(returns.columns)
@@ -453,15 +461,15 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
         change = np.abs(weights.to_numpy() - np.asarray(drifted))
         costs = np.array([cost_bps(settings, a) / 1e4 for a in assets])
         turnover = 0.5 * float(change.sum()) if held is not None else 1.0
-        end = positions[number + 1] + 1 if number + 1 < len(positions) else n - 1
-        start = pos + 1
-        # weights are held from the close of day `start`; returns of days start+1..end accrue, drifting daily
+        end = positions[number + 1] + lag if number + 1 < len(positions) else n - 1
+        start = pos + lag
+        # weights are held from the close of `start`; returns of bars start+1..end accrue, drifting each bar
         span = slice(start + 1, end + 1)
         opening, earned, w, cost = book_period(daily, returns, start, end, weights, held, costs)
         holding[span] = opening
         gross.iloc[span] = earned
         later = positions[number + 1] if number + 1 < len(positions) else None
-        fit_next = opening[later - start] if later is not None else None
+        fit_next = (w if lag == 0 else opening[later - start]) if later is not None else None
         held, held_fit = w, fit_next
         gone = [f"{name} left: no price after {returns[name].last_valid_index():%b} {returns[name].last_valid_index().day}" for name in result.get("left", [])]
         period = {"index": number, "date": returns.index[pos], "heldFrom": returns.index[start], "weights": weights, "turnover": turnover, "cost": cost,
@@ -473,7 +481,7 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
             on_period(period)
         if progress:
             progress(number + 1, len(positions))
-    first_day = returns.index[positions[0] + 1] if positions else returns.index[0]
+    first_day = returns.index[positions[0] + lag] if positions else returns.index[0]
     daily = daily.loc[first_day:]
     return {"periods": periods, "daily": daily, "gross": gross.loc[first_day:], "held": pd.DataFrame(holding, index=returns.index, columns=assets).loc[first_day:]}
 
@@ -616,14 +624,17 @@ def sensitivity(returns, settings, benchmark=None, detail=None, annual=None, fit
     first_run = base or backtest(returns, settings, benchmark=benchmark, fitter=fitter, risk_free=risk_free)
     base_sharpe = metrics(first_run["daily"], annual=annual, risk_free=risk_free)["sharpe"]
     lookback = int(settings.get("lookback", 252))
-    alternatives = {"lookback x0.5": {**settings, "lookback": max(20, lookback // 2)}, "lookback x2": {**settings, "lookback": lookback * 2}}
+    align = settings.get("align") or "common"
+    floor = 8 if align == "weekly" else 6 if align == "monthly" else 20
+    unit = "weeks" if align == "weekly" else "months" if align == "monthly" else "days"
+    alternatives = {"lookback x0.5": {**settings, "lookback": max(floor, lookback // 2)}, "lookback x2": {**settings, "lookback": lookback * 2}}
     if fitter is None:
         other_estimate = "ledoit_wolf" if settings.get("covariance", "empirical") == "empirical" else "empirical"
         alternatives["covariance"] = {**settings, "covariance": other_estimate}
     out = {}
     first = {p["heldFrom"]: p["weights"] for p in first_run["periods"]}
     for name, alt in alternatives.items():
-        label = f"Lookback {alt['lookback']} days" if name.startswith("lookback") else f"Covariance, {O.COVARIANCES[alt['covariance']][0].lower()}"
+        label = f"Lookback {alt['lookback']} {unit}" if name.startswith("lookback") else f"Covariance, {O.COVARIANCES[alt['covariance']][0].lower()}"
         changed = backtest(returns, alt, benchmark=benchmark, fitter=fitter, risk_free=risk_free)
         diffs = [0.5 * float(np.abs(p["weights"] - first[p["heldFrom"]]).sum()) for p in changed["periods"] if p["heldFrom"] in first]
         if detail is not None:

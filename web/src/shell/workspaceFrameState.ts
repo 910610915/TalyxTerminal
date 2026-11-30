@@ -1,17 +1,15 @@
 import { t } from "./i18n";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
+import type { SerializedDockview } from "dockview-react";
 import type { JsonValue } from "@talyx/sdk-ui";
 import { platformRuntime } from "../kernel/runtime";
-import { followSaved, takeStash, unsaved, type SavedChange, type WorkspaceState } from "./workspaceChanges";
+import { clearStash, followSaved, peekStash, unsaved, type SavedChange, type WorkspaceState } from "./workspaceChanges";
 import { hydrateDockLayout, keptDockLayout, loadSaved, restoreWorkspace } from "./workspacePersistence";
 import { workspaceFrameId, workspaceWindowChannel, workspaceWindowCommand } from "./workspaceWindows";
 
 /* One workspace frame's state: opening it, keeping the Host's copy of it current (so a reload or another window
    opens it the same), and the panels' live state for Save. */
 
-/** What this frame kept in the tab before the page reloaded for a restarted Host; taken once per page. */
-const frameId = workspaceFrameId();
-const restartStash = frameId ? takeStash(frameId) : null;
 export const reloading = { forHost: false };
 
 /** A frame does not reload itself when the Host restarts (its connection may come back before the home window's):
@@ -25,19 +23,19 @@ if (workspaceFrameId()) leaveHostRestartToHome(platformRuntime().bridge);
 export const detail = (reason: unknown) => reason instanceof Error ? reason.message : String((reason as { message?: string })?.message ?? reason);
 
 /** The workspace as the Host last had it (or as this tab kept it before a Host restart), else its saved state. */
-async function openingState(workspaceId: string): Promise<WorkspaceState> {
-  const keptState = await restartStash;
-  if (keptState) return { ...keptState, dockLayout: hydrateDockLayout(keptState.dockLayout, keptState.panels) };
+async function openingState(workspaceId: string): Promise<{ state: WorkspaceState; fromStash: boolean }> {
+  const keptState = typeof indexedDB !== "undefined" ? await peekStash(workspaceId).catch(() => null) : null;
+  if (keptState) return { state: { ...keptState, dockLayout: hydrateDockLayout(keptState.dockLayout, keptState.panels) }, fromStash: true };
   const opened = await platformRuntime().platform["workspace.list_open"]({});
   const record = opened.find(item => item.workspaceId === workspaceId);
   if (!record) throw new Error(t("This workspace is closed."));
   const kept = record.presentation as WorkspaceState | null | undefined;
-  if (kept) return { ...kept, workspaceId, dockLayout: hydrateDockLayout(kept.dockLayout, kept.panels) };
+  if (kept) return { state: { ...kept, workspaceId, dockLayout: hydrateDockLayout(kept.dockLayout, kept.panels) }, fromStash: false };
   const blank: WorkspaceState = { workspaceId, snapshotId: null, snapshotRevision: null, name: record.name ?? t("Untitled"), panels: [], activePanelId: null,
     dockLayout: null, changes: 0, savedChanges: 0 };
-  if (!record.snapshotId) return blank;
+  if (!record.snapshotId) return { state: blank, fromStash: false };
   const saved = await loadSaved(record.snapshotId);
-  return { ...blank, ...restoreWorkspace(saved.workspace), snapshotId: saved.snapshotId, snapshotRevision: saved.revision, name: saved.name };
+  return { state: { ...blank, ...restoreWorkspace(saved.workspace), snapshotId: saved.snapshotId, snapshotRevision: saved.revision, name: saved.name }, fromStash: false };
 }
 
 const moduleInstances = (workspace: WorkspaceState) => {
@@ -46,10 +44,15 @@ const moduleInstances = (workspace: WorkspaceState) => {
   return counts;
 };
 
-export function useWorkspaceFrameState(workspaceId: string, say: (title: string, failed?: boolean) => void) {
+export function useWorkspaceFrameState(
+  workspaceId: string,
+  say: (title: string, failed?: boolean) => void,
+  layoutReader?: MutableRefObject<(() => SerializedDockview) | null>,
+) {
   const kernel = platformRuntime().kernel;
   const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
   const ref = useRef<WorkspaceState | null>(null);
+  const pendingStashClear = useRef(false);
   const commit = useCallback((next: (current: WorkspaceState) => WorkspaceState) => {
     const current = ref.current;
     if (!current) return;
@@ -60,15 +63,18 @@ export function useWorkspaceFrameState(workspaceId: string, say: (title: string,
   /** Each mounted panel's current state, read when saving. */
   const readers = useRef(new Map<string, () => JsonValue>());
   const live = useCallback((current: WorkspaceState): WorkspaceState => ({
-    ...current, panels: current.panels.map(panel => ({ ...panel, state: readers.current.get(panel.id)?.() ?? panel.state })),
-  }), []);
+    ...current,
+    dockLayout: layoutReader?.current?.() ?? current.dockLayout,
+    panels: current.panels.map(panel => ({ ...panel, state: readers.current.get(panel.id)?.() ?? panel.state })),
+  }), [layoutReader]);
 
   // Open: what the Host or this tab kept, else the saved state.
   useEffect(() => {
     let disposed = false;
     kernel.displayed.set(false);
-    void openingState(workspaceId).then(async next => {
+    void openingState(workspaceId).then(async ({ state: next, fromStash }) => {
       if (disposed) return;
+      pendingStashClear.current = fromStash;
       ref.current = next; setWorkspace(next);
       // Calls from this window name its workspace themselves (the bridge adds it), so modules may call at once.
       kernel.workspace.bind({ workspaceId, snapshotId: next.snapshotId });
@@ -97,17 +103,26 @@ export function useWorkspaceFrameState(workspaceId: string, say: (title: string,
   // One update in flight, and only the newest waits: a panel that changes many times a second must not queue a call
   // per change.
   const hostSync = useRef<{ busy: boolean; next: (() => Promise<unknown>) | null; shown: string }>({ busy: false, next: null, shown: "" });
+  const pushPresentation = useCallback(async (snapshot: WorkspaceState) => {
+    const platform = platformRuntime().platform;
+    const presentation = JSON.parse(JSON.stringify({ ...snapshot, dockLayout: keptDockLayout(snapshot.dockLayout, snapshot.panels) }));
+    const counts = moduleInstances(snapshot), shown = JSON.stringify(counts);
+    await platform["workspace.open"]({ workspaceId, name: snapshot.name, presentation });
+    if (pendingStashClear.current) {
+      pendingStashClear.current = false;
+      void clearStash(workspaceId).catch(() => undefined);
+    }
+    if (shown !== hostSync.current.shown) {
+      await platform["workspace.shown"]({ workspaceId, moduleInstances: counts });
+      hostSync.current.shown = shown;
+    }
+    await workspaceWindowCommand({ kind: "changed" });
+  }, [workspaceId]);
+
   useEffect(() => {
     if (!workspace) return;
-    const sync = hostSync.current, platform = platformRuntime().platform;
-    const presentation = JSON.parse(JSON.stringify({ ...workspace, dockLayout: keptDockLayout(workspace.dockLayout, workspace.panels) }));
-    const counts = moduleInstances(workspace), shown = JSON.stringify(counts);
-    sync.next = async () => {
-      // The saved snapshot belongs to the Host. A frame update queued before Save must not clear it afterwards.
-      await platform["workspace.open"]({ workspaceId, name: workspace.name, presentation });
-      if (shown !== sync.shown) { await platform["workspace.shown"]({ workspaceId, moduleInstances: counts }); sync.shown = shown; }
-      await workspaceWindowCommand({ kind: "changed" });
-    };
+    const sync = hostSync.current;
+    sync.next = () => pushPresentation(workspace);
     if (sync.busy) return;
     sync.busy = true;
     void (async () => {
@@ -120,7 +135,12 @@ export function useWorkspaceFrameState(workspaceId: string, say: (title: string,
       sync.busy = false;
       if (failed !== null && !reloading.forHost) say(t("Workspace update failed: {reason}", { reason: detail(failed) }), true);
     })();
-  }, [workspaceId, say, workspace]);
+  }, [workspaceId, say, workspace, pushPresentation]);
+
+  const flush = useCallback(async () => {
+    if (!ref.current) return;
+    await pushPresentation(live(ref.current));
+  }, [live, pushPresentation]);
 
   // Leaving with unsaved changes, or with a module that wants to keep its input, asks first.
   useEffect(() => {
@@ -134,5 +154,5 @@ export function useWorkspaceFrameState(workspaceId: string, say: (title: string,
     return () => window.removeEventListener("beforeunload", beforeUnload);
   }, [kernel]);
 
-  return { workspace, ref, commit, readers, live };
+  return { workspace, ref, commit, readers, live, flush };
 }

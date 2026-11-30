@@ -122,6 +122,7 @@ class CallLog:
             self.writing = asyncio.get_running_loop().create_task(self._write())
 
     async def _write(self) -> None:
+        records: list[dict] = []
         try:
             while self.unwritten:
                 records, self.unwritten = self.unwritten, []
@@ -133,7 +134,9 @@ class CallLog:
             self.writing = None
 
     def _connect(self):
-        db = sqlite3.connect(self.path)
+        db = sqlite3.connect(self.path, timeout=10)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA busy_timeout=5000")
         db.execute("CREATE TABLE IF NOT EXISTS calls (id TEXT PRIMARY KEY, run TEXT, day TEXT NOT NULL, "
                    "record BLOB NOT NULL)")
         db.execute("CREATE INDEX IF NOT EXISTS by_run ON calls(run) WHERE run IS NOT NULL")
@@ -144,7 +147,7 @@ class CallLog:
         entries = [(r["callId"], (r["caller"].get("run") or {}).get("id"), r["startedAt"][:10], orjson.dumps(r))
                    for r in records]
         with closing(self._connect()) as db, db:
-            db.executemany("INSERT INTO calls VALUES (?, ?, ?, ?)", entries)
+            db.executemany("INSERT OR IGNORE INTO calls VALUES (?, ?, ?, ?)", entries)
         today = datetime.now(UTC).date().isoformat()
         if self.swept != today:
             self.sweep()

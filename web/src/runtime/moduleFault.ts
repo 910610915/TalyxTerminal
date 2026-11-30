@@ -58,37 +58,3 @@ export function createPanelRenderFaultGate() {
     },
   };
 }
-
-export interface PanelFaultQuarantineActions {
-  captureState: () => void;
-  revokeBridge: () => void;
-  dispose: () => void;
-  removeRoot: () => void;
-}
-
-/**
- * Make the bounded panel transition best-effort. Capture and cleanup failures never
- * preserve a bridge or keep the executable root mounted.
- */
-export function quarantinePanelFault(actions: PanelFaultQuarantineActions): void {
-  try {
-    actions.captureState();
-  } catch {
-    // The caller retains its previous valid opaque state.
-  }
-  try {
-    actions.revokeBridge();
-  } catch {
-    // The local guard is already revoked before this helper is entered.
-  }
-  try {
-    actions.dispose();
-  } catch {
-    // Cleanup diagnostics must not block the inert transition.
-  }
-  try {
-    actions.removeRoot();
-  } catch {
-    // The shell still renders its inert diagnostic below this best-effort cleanup.
-  }
-}

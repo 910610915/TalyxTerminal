@@ -1,6 +1,8 @@
+import { t } from "../i18n";
 /* One chart of a layout: the engine's canvas with its legend over it. The binding does the drawing; React only places it. */
 import { useEffect, useRef, useState } from "react";
 import type { ModuleContext } from "@talyx/sdk";
+import type { PaneRect } from "../engine/paneLayout";
 import { useStore } from "../store";
 import { ChartBinding, type BindingEvents } from "./binding";
 import { Legend } from "./Legend";
@@ -22,19 +24,30 @@ export interface CellProps {
 export function ChartCell({ ctx, panelId, chartId, active, onActivate, events, bindings, onIndicatorSettings }: CellProps) {
   const canvas = useRef<HTMLDivElement>(null);
   const ui = useStore(state => state.ui[panelId]);
-  const ready = useStore(state => state.charts[chartId]?.chart !== null && state.charts[chartId] !== undefined);
+  const entry = useStore(state => state.charts[chartId]);
+  const ready = entry?.chart !== null && entry !== undefined;
   const binding = useRef<ChartBinding | null>(null);
-  const [paneTops, setPaneTops] = useState(new Map<string, number>());
+  const [paneRects, setPaneRects] = useState(new Map<string, PaneRect>());
+  const [loaded, setLoaded] = useState(() => entry?.feed.loaded ?? false);
+  useEffect(() => {
+    if (!entry) return;
+    setLoaded(entry.feed.loaded);
+    return entry.feed.listen(event => {
+      if (event.kind === "bars") setLoaded(entry.feed.loaded);
+    });
+  }, [entry]);
   useEffect(() => {
     if (!ready) return;
-    const created = new ChartBinding(canvas.current!, ctx, chartId, ui, events, setPaneTops);
+    const created = new ChartBinding(canvas.current!, ctx, chartId, ui, events, setPaneRects);
     binding.current = created; bindings.set(chartId, created);
     return () => { created.dispose(); bindings.delete(chartId); binding.current = null; };
   }, [ready, chartId]);
   useEffect(() => { binding.current?.setUi(ui); }, [ui]);
+  const loading = !loaded && !entry?.error && entry?.status?.state !== "failed";
   return <div className="chart-cell" data-active={active} onMouseDownCapture={onActivate}>
     <div ref={canvas} className="chart-canvas" />
-    <Legend ctx={ctx} panelId={panelId} chartId={chartId} onIndicatorSettings={id => onIndicatorSettings(chartId, id)} tops={paneTops} />
+    {loading && <div className="chart-loading" role="status" aria-live="polite">{t("Loading chart…")}</div>}
+    <Legend ctx={ctx} panelId={panelId} chartId={chartId} onIndicatorSettings={id => onIndicatorSettings(chartId, id)} rects={paneRects} />
     <DrawingBar ctx={ctx} panelId={panelId} chartId={chartId} />
     {ui.replayPick === chartId && <ReplayPicker ctx={ctx} panelId={panelId} chartId={chartId} binding={() => binding.current} />}
     <ReplayBar ctx={ctx} panelId={panelId} chartId={chartId} />

@@ -197,20 +197,25 @@ export function DataSettingsChip({ctx, api, kind, data, defaults, defaultsError,
   const universe = universeOf(picked ?? data);
   const range = data.since && data.until ? rangeLabel(data.since, data.until) : "";
   const {detail: list, error: listError} = useListDetail(ctx, api, data.list);
+  const searchingRef = useRef(searching); searchingRef.current = searching;
+  const listRef = useRef(list); listRef.current = list;
+  const apiRef = useRef(api); apiRef.current = api;
+  const onOpenRef = useRef(onOpenChange); onOpenRef.current = onOpenChange;
   const searchProps = useMemo<Json>(() => ({placeholder: t("Search symbol")}), []);
   const searchEvents = useMemo(() => ({
     selected: (raw: Json) => {
       const {instrument, series} = raw as unknown as MarketTypes["view:search_box:selected"];
-      if (series !== null) {setError(t("Choose a Market instrument; research does not use imported or derived series.")); setSearching(null); onOpenChange(true); return;}
-      const target = searching;
+      if (series !== null) {setError(t("Choose a Market instrument; research does not use imported or derived series.")); setSearching(null); onOpenRef.current(true); return;}
+      const target = searchingRef.current;
       // Symbols: the search stays open for the next one (an eleven-asset pool took eleven round trips); a list member closes it as before.
       if (target === "symbols") {save(withSymbol(latest.current, instrument)); setAdded(current => current.includes(instrument.displaySymbol) ? current : [...current, instrument.displaySymbol]); return;}
-      setSearching(null); onOpenChange(true);
-      if (list !== null && !list.members.some(member => member.instrument.instrumentId === instrument.instrumentId))
-        void api.updateList(list.id, {members: [...list.members.map(member => ({instrument: member.instrument})), {instrument}]}).catch(reason => setError(message(reason)));
+      setSearching(null); onOpenRef.current(true);
+      const currentList = listRef.current;
+      if (currentList !== null && !currentList.members.some(member => member.instrument.instrumentId === instrument.instrumentId))
+        void apiRef.current.updateList(currentList.id, {members: [...currentList.members.map(member => ({instrument: member.instrument})), {instrument}]}).catch(reason => setError(message(reason)));
     },
-    closed: () => {setSearching(null); onOpenChange(true);},
-  }), [data, searching, list]);
+    closed: () => {setSearching(null); onOpenRef.current(true);},
+  }), []);
   const universes: {value: Universe; label: string}[] = [{value: "symbols", label: t("Symbols")}, {value: "list", label: t("Research list")}, {value: "index", label: t("Index")},
     ...(research ? [{value: "code" as const, label: t("Rule in the code")}] : [])];
   const pickUniverse = (value: Universe) => {
@@ -279,23 +284,23 @@ export function DataSettingsChip({ctx, api, kind, data, defaults, defaultsError,
         </>}
         <span className="qx-data-key">{t("Interval")}</span>
         <TxSegmented label={t("Interval")} value={data.timeframe ?? ("" as Timeframe)} options={(verified === null ? TIMEFRAMES : TIMEFRAMES.filter(value => verified.includes(value) || value === data.timeframe)).map(value => ({value, label: value}))}
-          onChange={timeframe => save({...data, timeframe, ...(data.fillBars ? {fillBars: undefined} : {})})} />
+          onChange={timeframe => save({...latest.current, timeframe, ...(latest.current.fillBars ? {fillBars: undefined} : {})})} />
         <span className="qx-data-key">{t("Range")}</span>
         <div className="qx-data-range">
           <TxSegmented label={t("Range")} value={range} options={RANGES.map(([label]) => ({value: label, label}))}
-            onChange={label => save({...data, since: monthsBack(RANGES.find(item => item[0] === label)![1]), until: "latest"})} />
-          <DayInput label={t("From")} value={data.since ?? null} max={untilDay(data)} onChange={day => {if (day) save({...data, since: day});}} />
-          <UntilField until={data.until} since={data.since} onChange={until => save({...data, until})} />
+            onChange={label => save({...latest.current, since: monthsBack(RANGES.find(item => item[0] === label)![1]), until: "latest"})} />
+          <DayInput label={t("From")} value={data.since ?? null} max={untilDay(data)} onChange={day => {if (day) save({...latest.current, since: day});}} />
+          <UntilField until={data.until} since={data.since} onChange={until => save({...latest.current, until})} />
         </div>
-        {boundary !== null && <><span className="qx-data-key" /><HistoryStart boundary={boundary} onStart={since => save({...data, since})} /></>}
+        {boundary !== null && <><span className="qx-data-key" /><HistoryStart boundary={boundary} onStart={since => save({...latest.current, since})} /></>}
         {research && <>
           <span className="qx-data-key">{t("Prices")}</span>
           <TxSegmented label={t("Prices")} value={data.adjustment ?? "adjusted"} options={[{value: "adjusted", label: t("Adjusted for splits and dividends")}, {value: "raw", label: t("Raw")}]}
-            onChange={adjustment => save({...data, adjustment})} />
+            onChange={adjustment => save({...latest.current, adjustment})} />
         </>}
         {kind === "strategy" && verified !== null && fillChoices(verified, data.timeframe).length > 0 && <>
           <span className="qx-data-key">{t("Fill with")}</span>
-          <TxSelect aria-label={t("Fill with")} value={data.fillBars ?? ""} onChange={event => save({...data, fillBars: (event.target.value || undefined) as DataSettings["fillBars"]})}>
+          <TxSelect aria-label={t("Fill with")} value={data.fillBars ?? ""} onChange={event => save({...latest.current, fillBars: (event.target.value || undefined) as DataSettings["fillBars"]})}>
             <option value="">{t("Same bars")}</option>{fillChoices(verified, data.timeframe).map(item => <option key={item} value={item}>{item === "5m" ? t("5 minutes") : t("1 minute")}</option>)}</TxSelect>
         </>}
         {kind === "strategy" && alsoBuilt && <><span className="qx-data-key">{t("Also built")}</span><span className="qx-data-defaults">{alsoBuilt}</span></>}

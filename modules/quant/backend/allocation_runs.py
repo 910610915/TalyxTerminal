@@ -71,11 +71,17 @@ def pd_timestamp(text):
     return pd.Timestamp(text)
 
 
+def _normalize_setting(key, value):
+    if key == "group_limits" and isinstance(value, list):
+        return [row for row in value if isinstance(row, dict) and str(row.get("group") or "").strip() and any(row.get(f) not in (None, "") for f in ("min", "max", "count"))]
+    return value
+
+
 def changes_of(before, after):
     """Every setting that differs between two runs' values (the whole declared set, not only the data)."""
     out = []
     for key in sorted(set(before) | set(after)):
-        if key in before and before.get(key) != after.get(key):
+        if key in before and _normalize_setting(key, before.get(key)) != _normalize_setting(key, after.get(key)):
             out.append({"name": key, "from": before.get(key), "to": after.get(key)})
     return out
 
@@ -143,11 +149,19 @@ async def with_pool_market(ctx, data, params, pool, prepare, info_of=lambda read
     symbols = data.get("symbols") or []
     wanted = {}   # key -> (instrument, invert for a rate or the weight for a benchmark symbol)
     market = [row for row in pool if row.get("kind") not in ("run", "library") and row.get("instrumentId")]
+    proxy_instruments = {}
     for row in market:
         proxy = (row.get("proxy") or "").strip()
         if proxy:
-            wanted[("proxy", row["instrumentId"])] = (await resolve_text(ctx, proxy), False)
-    for currency in sorted({P.money(row.get("currency")) for row in market if row.get("currency") and P.money(row["currency"]) != base}):
+            resolved_proxy = await resolve_text(ctx, proxy)
+            wanted[("proxy", row["instrumentId"])] = (resolved_proxy, False)
+            proxy_instruments[row["instrumentId"]] = resolved_proxy
+    fx_currencies = {P.money(row.get("currency")) for row in pool if row.get("currency") and P.money(row.get("currency")) != base}
+    for inst in proxy_instruments.values():
+        code = P.money(inst.get("currency") or inst.get("quote"))
+        if code and code != base:
+            fx_currencies.add(code)
+    for currency in sorted(fx_currencies):
         wanted[("fx", currency)] = (await resolve_text(ctx, f"{currency}{base}=X"), False)
     for symbol, weight in P.benchmark_parts(params["benchmark"]) if code or P.tracks(params) else ():
         wanted[("benchmark", symbol)] = (await resolve_text(ctx, symbol), weight)
@@ -170,9 +184,14 @@ async def with_pool_market(ctx, data, params, pool, prepare, info_of=lambda read
         elif kind == "proxy":
             extras["proxyColumns"][columns.get(key, key)] = column
         else:
-            for row in market:
-                if P.money(row.get("currency")) == key and row["instrumentId"] in columns:
-                    extras["fxColumns"][columns[row["instrumentId"]]] = {"column": column, "invert": extra}
+            for row in pool:
+                if P.money(row.get("currency")) == key:
+                    col = columns.get(row.get("instrumentId")) if row.get("instrumentId") else row.get("ticker")
+                    if col:
+                        extras["fxColumns"][col] = {"column": column, "invert": extra}
+            for inst in proxy_instruments.values():
+                if P.money(inst.get("currency") or inst.get("quote")) == key and inst["instrumentId"] in columns:
+                    extras["fxColumns"][columns[inst["instrumentId"]]] = {"column": column, "invert": extra}
     return ready, extras
 
 class AllocationRuns:
@@ -421,9 +440,13 @@ class AllocationRuns:
                    for measure, was_, current, unit, signed, digits in measures if was_ is not None or current is not None]   # a first version lists its own
         import pandas as pd
         last_period = pd.read_parquet(output / "periods.parquet", columns=["date"])["date"].iloc[-1]  # the newest rebalance; the next period starts after the next one
-        first = (pd_timestamp(last_period).to_period("M") + 1).to_timestamp("M")  # the end of the month after the newest rebalance
+        freq_code = {"weekly": "W-FRI", "monthly": "M", "quarterly": "Q"}.get(run["settings"]["params"].get("frequency", "monthly"), "M")
+        ts = pd_timestamp(last_period)
+        first = (ts.to_period(freq_code) + 1).to_timestamp(freq_code, how="end").normalize()
+        next_start = first + pd.Timedelta(days=1)
+        period_name = f"{next_start:%b %d, %Y}" if freq_code == "W-FRI" else f"{next_start:%b %Y}"
         return {"runId": run_id, "name": name, "version": (last["version"] + 1) if last else 1, "runNumber": run["number"],
-                "firstPeriod": {"label": f"{(first + pd.Timedelta(days=1)):%b %Y} from the {first:%b} {first.day} close" + (f"; {first:%B} stays on v{last['version']}" if last else ""), "from": first.strftime("%Y-%m-%d")},
+                "firstPeriod": {"label": f"{period_name} from the {first:%b} {first.day} close" + (f"; {first:%B} stays on v{last['version']}" if last else ""), "from": first.strftime("%Y-%m-%d")},
                 "checks": [{"name": item["name"], "value": item["value"], "need": item["need"], "state": item["state"]} for item in work["checks"] if item["state"] == "fail"],
                 "previous": {"version": last["version"], "publishedAt": last["createdAt"]} if last else None, "compare": compare,
                 "users": [{"name": user["name"], "kind": user["kind"]} for user in store.users(last["versionId"])] if last else [], "blocked": blocked}
@@ -530,10 +553,16 @@ class AllocationRuns:
             return None
         version = max(found, key=lambda item: item["version"])
         rows = store.latest_available(version["id"], as_of=int(store.clock()), field="weight")
+        meta = version["meta"]
         label = held_from(store.read_values(version["id"], field="weight", as_of=int(store.clock())))
+        if not reviewable(meta, label):
+            # When consecutive periods carry identical weights (e.g. equal_weight or cap-bound), held_from walks back into
+            # published history; fall back to the newest produced period so Monthly Review remains reachable.
+            produced = [period for period in store.periods(version["id"]) if period["result"] in ("ok", "late")]
+            if produced and reviewable(meta, produced[-1]["label"]):
+                label = produced[-1]["label"]
         record = self.records.find(RUN, version["run_id"]) if version.get("run_id") else None
         names = {row.get("instrumentId") or row["ticker"]: row["ticker"] for row in ((record or {}).get("settings", {}).get("pool") or [])}
-        meta = version["meta"]
         out = {"versionId": version["id"], "version": version["version"], "name": store.summary_name(version["id"]).rsplit(" v", 1)[0],
                # the weights held now: the newest day's, which are the ones held since `label`
                "weights": {names.get(row["instrument"], row["instrument"]): row["value"] for row in rows if row["datetime"] == max(item["datetime"] for item in rows)},

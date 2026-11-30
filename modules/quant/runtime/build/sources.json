@@ -54,6 +54,18 @@
       "locks": [
         "strategy"
       ]
+    },
+    "2.0.0rc8+talyx.21": {
+      "filename": "nautilus-trader-2.0.0rc8+talyx.21-source.tar.gz",
+      "sha256": "90a2a175a558eeff6c83949d4719eaad72925c8ba960d4dfab924878c9203edf",
+      "byteSize": 13107894,
+      "base": "2.0.0rc8+talyx.20",
+      "patches": [
+        "patches/nautilus-trader-2.0.0rc8+talyx.21-stock-short-scale.patch"
+      ],
+      "locks": [
+        "strategy"
+      ]
     }
   }
 }

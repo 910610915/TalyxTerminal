@@ -57,8 +57,9 @@ export function Selected({mapi, run, compare, onStop, onResume, onLog, onGo, onS
   const epochShown = epochs && !byWindow && epochFigure !== null && !epochFigure.missing;
   const chartShown = epochShown || ((done || run.windowsDone > 0) && figure !== null);
   const checks = (run.checks ?? []).map(item => ({name: item.name, value: item.value, need: item.need, state: item.state === "block" ? "fix" as const : item.state, title: item.detail}));
+  const runRef = run.kind === "heldout" ? t("Held-out · #{number}", { number: run.ofNumber ?? run.number }) : `#${run.number}`;
   return <div className="mx-sel">
-    <div className="mx-selhead"><b>#{run.number}</b><span>{algoLabel(run.algo)} · {run.label}</span>{run.status === "running" && <span className="mx-t3"><span className="tx-spin" />{(run.progress?.window ? (run.windowsTotal ? t(" Running · window {window} of {windowsTotal}{run}", { window: run.progress.window, windowsTotal: run.windowsTotal, run: epochText(run) }) : t(" Running · window {window}{run}", { window: run.progress.window, run: epochText(run) })) : t(" Running{run}", { run: epochText(run) }))}</span>}
+    <div className="mx-selhead"><b>{runRef}</b><span>{algoLabel(run.algo)} · {run.label}</span>{run.status === "running" && <span className="mx-t3"><span className="tx-spin" />{(run.progress?.window ? (run.windowsTotal ? t(" Running · window {window} of {windowsTotal}{run}", { window: run.progress.window, windowsTotal: run.windowsTotal, run: epochText(run) }) : t(" Running · window {window}{run}", { window: run.progress.window, run: epochText(run) })) : t(" Running{run}", { run: epochText(run) }))}</span>}
       <DataNotes notes={run.dataNotes} />
       <span className="tx-spacer" />
       {/* As every Quant page's compare control: "Compare" until a run is picked, then "vs #n" (it read "vs …"). */}
@@ -66,6 +67,7 @@ export function Selected({mapi, run, compare, onStop, onResume, onLog, onGo, onS
         items={[{id: "none", label: t("No comparison"), onSelect: () => onCompare(null)}, ...runs.filter(item => item.status === "completed" && item.id !== run.id).slice(0, 12).map(item => ({id: item.id, label: `#${item.number} · ${item.label}`, onSelect: () => onCompare(item.id)}))]} />}
       {onEdit && done && <TxButton size="sm" variant="quiet" onClick={() => onEdit(run)}>{t("Edit from this")}</TxButton>}
       {run.status === "running" && <TxButton size="sm" onClick={() => onStop(run)}>{t.c("action", "Stop")}</TxButton>}
+      {run.status === "stopped" && <TxButton size="sm" onClick={() => onResume(run)}>{t("Resume")}</TxButton>}
       {done && <><TxMenu label={t("Use this run")} align="end" trigger={<TxButton size="sm" variant="quiet">{t("Use this run")}<TxIcon name="chevron" style={{transform: "rotate(90deg)"}} /></TxButton>}
         items={[{id: "strategy", label: t("New strategy · trades #{number}'s predictions; data settings follow it", { number: run.number }), icon: "bolt", onSelect: () => onStrategy(run)}]} />{onNotebook && <TxButton size="sm" variant="quiet" onClick={() => onNotebook(run)}>{t("Notebook")}</TxButton>}<TxButton size="sm" variant="quiet" onClick={() => onHeldOut(run)}>{t("Validate on held-out")}</TxButton>
         <TxButton size="sm" variant="primary" onClick={() => onPublish(run)}>{t("Publish")}</TxButton></>}</div>
@@ -84,11 +86,22 @@ export function Selected({mapi, run, compare, onStop, onResume, onLog, onGo, onS
       {checks.length > 0 && <div className="mx-seldchecks"><TxChecks title={t("Checks")} scope={t("in-sample only")} groups={[{items: checks}]} /></div>}</div>}
   </div>;
 }
+function isIcMetric(run: ModelRun): boolean {
+  const algo = run.algo ?? "";
+  if (algo === "igmtf" || algo === "hist" || algo === "tra") return true;
+  const metric = run.params?.nn_metric;
+  if (algo === "add") return !metric || metric === "ic" || metric === "ric";
+  if (algo === "adarnn") return metric === "ic" || metric === "ric";
+  return false;
+}
 function epochText(run: ModelRun) {
   const p = run.progress;
   if (!p?.epochs) return "";
   if (p.pretrain && !p.epoch) return t(" · pretraining, epoch {epoch} of {epochs}", { epoch: p.pretrain, epochs: String(p.pretrains) });
-  const loss = typeof p.validLoss === "number" ? t(", validation loss {loss}", { loss: p.validLoss.toFixed(4) }) : "";
+  const ic = isIcMetric(run);
+  const loss = typeof p.validLoss === "number"
+    ? (ic ? t(", validation IC {loss}", { loss: p.validLoss.toFixed(4) }) : t(", validation loss {loss}", { loss: p.validLoss.toFixed(4) }))
+    : "";
   const best = typeof p.bestLoss === "number" && p.bestEpoch ? t(" (best {loss} at {epoch})", { loss: p.bestLoss.toFixed(4), epoch: p.bestEpoch }) : "";
   return t(" · epoch {epoch} of {epochs}{loss}{best}", { epoch: p.epoch ?? 0, epochs: p.epochs, loss, best });
 }

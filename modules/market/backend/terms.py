@@ -56,7 +56,7 @@ def tick(market: str, price: float, day: str) -> Decimal:
     value = Decimal(_price(price))
     if market == "US":
         return Decimal("0.01") if value >= 1 else Decimal("0.0001")
-    return next(step for bound, step in _HK_STEPS if value <= bound)
+    return next((step for bound, step in _HK_STEPS if value <= bound), _HK_STEPS[-1][1])
 
 
 def _cn_tick(record: dict) -> str:
@@ -283,7 +283,9 @@ class Terms:
         price_mult, _volume_mult = bars.multipliers(raw["time"], times, ratios, dividends, series.adjustment,
                                                     series.adjustmentAnchor)
         china = record["venueId"] == "CN"
-        steps = dict(zip(times.tolist(), (dividends / ratios).tolist(), strict=True))
+        steps: dict[int, float] = {}
+        for moment, factor in zip(times.tolist(), (dividends / ratios).tolist(), strict=True):
+            steps[moment] = steps.get(moment, 1.0) * factor
         days, session_opens, _, _, _ = calendars._schedule(record["calendarId"])
         dates = calendars.trading_day(record["calendarId"], raw["time"])
         positions = np.searchsorted(days, dates)

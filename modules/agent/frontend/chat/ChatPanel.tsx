@@ -146,6 +146,7 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
   const choose = (id: string | null) => {
     setSelected(id); onSelect?.(id); setAgentView(null); setEditing(null); setScheduledOpen(false);
     setPane(value => ({ ...value, focus: null }));
+    if (id === null && settings.value) setDraft(newChatChoices(settings.value.defaults, models));
   };
   useAgentNavigation(ctx,{select:choose,reveal:id=>{if(id) document.getElementById(id)?.scrollIntoView({block:"center"});}},
     current ? {kind:"conversation",id:current.id,label:current.title} : null);
@@ -154,13 +155,16 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
   const showPane = (open: boolean, focus: { section: PaneSection; n: number } | null = null) => { localStorage.setItem(RAIL_KEY, open ? "1" : "0"); setPane({ open, focus }); };
   useLayoutEffect(() => setPane({ open: !noModels && (root.current?.clientWidth ?? 0) > 1000 && localStorage.getItem(RAIL_KEY) === "1", focus: null }), []);
   useLayoutEffect(() => { stream.current?.scrollTo({ top: stream.current.scrollHeight }); setAway(false); }, [selected, agentView]);
+  useLayoutEffect(() => {
+    if (!away && stream.current) stream.current.scrollTo({ top: stream.current.scrollHeight });
+  }, [away, current?.items.length, snapshot?.watermark]);
   // Narrowed past the point where the rail fits beside the chat: close it rather than let it cover the chat.
   useEffect(() => {
     const element = root.current!;
     let last = element.clientWidth;
     const observer = new ResizeObserver(() => {
       const next = element.clientWidth;
-      if (last > 1000 && next <= 1000) setPane(value => ({ ...value, open: false }));
+      if ((last > 1000 && next <= 1000) || (last >= 480 && next < 480)) setPane(value => ({ ...value, open: false }));
       last = next; setWidth(next);
     });
     observer.observe(element);
@@ -226,6 +230,7 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
     const keys = (event: KeyboardEvent) => {
       const typing = event.target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName);
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "n") { event.preventDefault(); choose(null); return; }
+      if (event.key === "Escape" && pane.open && !editing) { showPane(false); return; }
       if (event.key === "Escape" && current?.activity === "running" && !editing) { stopTurn(); return; }
       if (typing || !waiting || !/^[123]$/.test(event.key)) return;
       if (waiting.kind === "approval") { const pick = askOptions(waiting.canAlwaysAllow, "chat")[Number(event.key) - 1]; if (pick) decideApproval(waiting.id, pick.key); }
@@ -392,11 +397,14 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
               onManageModels={() => ctx.platform.settings.open("agent.models")} />
           </div>}
         </div>
-        {current && pane.open && <SidePane key={current.id} chat={current} focus={pane.focus} actions={actions} agent={agentView} onAgent={id => setAgentView(id)} />}
+        {current && pane.open && <SidePane key={current.id} chat={current} focus={pane.focus} actions={actions} agent={agentView} onAgent={id => setAgentView(id)} onClose={() => showPane(false)} />}
       </div>
     </div>
-    {menu && <TxContextMenu open onOpenChange={open => { if (!open) setMenu(null); }} point={{ x: menu.x, y: menu.y }} label={t("Chat")}
-      items={entryMenu(list.find(item => item.id === menu.id)!)} />}
+    {menu && (() => {
+      const target = list.find(item => item.id === menu.id);
+      return target ? <TxContextMenu open onOpenChange={open => { if (!open) setMenu(null); }} point={{ x: menu.x, y: menu.y }} label={t("Chat")}
+        items={entryMenu(target)} /> : null;
+    })()}
     {showRules && selected && <ChatRules client={client} conversationId={selected} onClose={()=>{setShowRules(false);run(client.permissionRules(selected).then(rows=>setRules(rows.length)));}}/>}
     <TxDialog open={confirm !== null} onOpenChange={open => { if (!open) setConfirm(null); }} title={confirm?.title ?? ""}
       footer={<><TxButton onClick={() => setConfirm(null)}>{t("Cancel")}</TxButton><TxButton variant="primary" onClick={() => { confirm!.run(); setConfirm(null); }}>{confirm?.action}</TxButton></>}>

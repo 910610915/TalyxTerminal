@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
-from .document import ChartDocument
+from .document import MAX_UNDO, ChartDocument
 
 _call = ContextVar("chart_change_call", default=None)
 OBJECTS = {"watchlist", "alert", "screen", "template"}
@@ -62,26 +62,34 @@ def listed(store, call_ids, run_id):
 
 
 def revert(app, call_id, direction):
-    column = {"undo": "original", "redo": "changed"}[direction]
     rows = app.store.db.execute(
-        f"SELECT workspace,kind,object_id,{column} FROM changes WHERE call_id=? ORDER BY rowid",
+        "SELECT workspace,kind,object_id,original,changed FROM changes WHERE call_id=? ORDER BY rowid",
         (call_id,)).fetchall()
     if not rows:
         raise ContractError("not_found", t("Chart has no changes for that call"))
     refresh = []
+    closing_flows = []
     with app.store.transaction():
-        for ws, kind, key, snapshot in rows:
+        for ws, kind, key, original_raw, changed_raw in rows:
+            snapshot = original_raw if direction == "undo" else changed_raw
             value = json.loads(snapshot) if snapshot is not None else None
             if kind == "chart":
                 if value is None:
                     app.store.delete_chart(key)
                     app.charts.entries.pop(key, None)
                     app.charts.drawings_changed(ws, key, None)
+                    closing_flows.extend(app.flows.pop((ws, key), ()))
                 elif app.store.chart(key) is None:
                     app.store.put_chart(key, ws, 1, value)
                     app.charts.published(app.charts.entry(ws, key))
                 else:
-                    app.charts.set(app.charts.entry(ws, key), ChartDocument.model_validate(value))
+                    entry = app.charts.entry(ws, key)
+                    target = ChartDocument.model_validate(value)
+                    if entry.document != target:
+                        if not entry.undo or entry.undo[-1] != entry.document:
+                            entry.undo = [*entry.undo, entry.document][-MAX_UNDO:]
+                        entry.redo = []
+                        app.charts.set(entry, target)
                 continue
             if kind in OBJECTS:
                 refresh.append((ws, kind, key, value))
@@ -108,3 +116,8 @@ def revert(app, call_id, direction):
                 app.workspaces.publish_all(event)
             else:
                 app.workspaces.publish(ws, event)
+    for flow in closing_flows:
+        try:
+            asyncio.get_running_loop().create_task(flow.close())
+        except RuntimeError:
+            pass

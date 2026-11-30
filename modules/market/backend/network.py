@@ -25,7 +25,7 @@ import aiohttp
 import requests
 import socks
 from talyx_sdk.i18n import t
-from talyx_sdk.network import system_client_session, system_route
+from talyx_sdk.network import NetworkConfigurationError, system_client_session, system_route
 
 from .common import NS, MarketError, now_ns
 
@@ -62,21 +62,37 @@ def source_name(source_id: str) -> str:
             "nasdaqtrader": "Nasdaq Trader"}.get(source_id, place_name(source_id))
 
 
+_AUTH_400_SOURCES = frozenset({"databento", "alpaca", "sharadar", "tushare"})
+_AUTH_400_HINTS = ("auth", "api key", "apikey", "invalid key", "unauthorized", "token", "credential")
+
+
 def status_error(source_id: str, status: int, body: str, headers=None, url: str | None = None) -> MarketError:
     source = source_name(source_id)
+    lower = (body or "").lower()
+    details: dict[str, Any] | None = None
     if status in (418, 429):
         return MarketError("rate_limited", t("Rate limited"), source_id=source_id, status=status, retry_at=retry_at_of(headers))
-    if status == 401:
+    if status == 401 or (
+        status == 400
+        and (source_id in _AUTH_400_SOURCES or any(hint in lower for hint in _AUTH_400_HINTS))
+    ) or (
+        status == 403
+        and source_id == "alpaca"
+        and "forbidden" in lower
+        and "subscription" not in lower
+        and "sip" not in lower
+    ):
         code, message = "unauthorized", t("{Source} rejected the key", Source=source)
-    elif status == 402:
+    elif status == 402 or (status == 403 and source_id in _AUTH_400_SOURCES):
         code, message = "forbidden", t("{Source} needs a paid plan", Source=source)
+        details = {"reason": "unsubscribed"}
     elif status in (403, 451):
         code, message = "forbidden", t("{Source} isn't available in your region. Change your proxy, then retry.", Source=source)
     elif status == 404:
         code, message = "not_found", t("{Source} has no data for this symbol", Source=source)
     else:
         code, message = "source_unavailable", t("Can't reach {Source}. Check your network or proxy.", Source=source)
-    return MarketError(code, message, source_id=source_id, status=status)
+    return MarketError(code, message, source_id=source_id, status=status, details=details)
 
 
 def handshake_status(error) -> int | None:
@@ -137,7 +153,7 @@ class Egress:
                                           allow_redirects=False) as response:
                 await response.read()
                 return True
-        except (aiohttp.ClientError, OSError, TimeoutError):
+        except (aiohttp.ClientError, OSError, TimeoutError, NetworkConfigurationError):
             return False
 
     async def transport_failure(self, source_id: str, url: str, exc: BaseException) -> MarketError:
@@ -157,6 +173,9 @@ class Egress:
             ) as response:
                 body = await response.read()
                 status, response_headers = response.status, response.headers
+        except NetworkConfigurationError as exc:
+            raise MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.", Source=source_name(source_id)),
+                              source_id=source_id, details={"reason": str(exc)[:280]}) from exc
         except (aiohttp.ClientError, OSError, TimeoutError, ssl.SSLError) as exc:
             raise await self.transport_failure(source_id, url, exc) from exc
         self.reachability.succeeded(url)
@@ -184,6 +203,9 @@ class Egress:
                                                    max_msg_size=64 * 1024 * 1024)
         except aiohttp.WSServerHandshakeError as exc:
             raise status_error(source_id, exc.status, exc.message, exc.headers, url) from exc
+        except NetworkConfigurationError as exc:
+            raise MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.", Source=source_name(source_id)),
+                              source_id=source_id, details={"reason": str(exc)[:280]}) from exc
         except (aiohttp.ClientError, OSError, TimeoutError) as exc:
             raise await self.transport_failure(source_id, url, exc) from exc
 
@@ -249,6 +271,12 @@ def ccxt_client(exchange_id: str, *, environment: str = "production", pro: bool 
     return client
 
 
+def tcp_reachable(host: str, port: int, timeout: float = 1.5) -> None:
+    """Open and immediately close a direct TCP connection to verify a local gateway port is listening."""
+    with socket.create_connection((host, port), timeout=timeout):
+        pass
+
+
 def open_tcp(host: str, port: int, timeout: float = 15.0) -> socket.socket:
     """A connected TCP socket to host:port, tunnelled through the system proxy when one is set.
 
@@ -256,7 +284,10 @@ def open_tcp(host: str, port: int, timeout: float = 15.0) -> socket.socket:
     the socket is an HTTP CONNECT tunnel; without one it is a direct connection.
     """
     authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    current = system_route(f"https://{authority}").proxy
+    try:
+        current = system_route(f"https://{authority}").proxy
+    except NetworkConfigurationError as exc:
+        raise OSError(str(exc)) from exc
     if current is None:
         return socket.create_connection((host, port), timeout=timeout)
     parts = urlsplit(current)
@@ -273,6 +304,8 @@ def open_tcp(host: str, port: int, timeout: float = 15.0) -> socket.socket:
             if not chunk:
                 raise OSError(t("Proxy closed the CONNECT tunnel"))
             reply += chunk
+            if len(reply) > 65536:
+                raise OSError(t("Proxy refused CONNECT {host}:{port}: {line}", host=host, port=port, line="response headers too large"))
         status = reply.split(b"\r\n", 1)[0].split()
         if len(status) < 2 or status[1] != b"200":
             line = reply.split(b"\r\n", 1)[0].decode(errors="replace")

@@ -86,9 +86,9 @@ def _month(label):
 SPEED_NN = {"lstm": 1.6e-7, "gru": 3.2e-7, "transformer": 1.0e-6, "localformer": 1.2e-6, "alstm": 3.0e-7, "mlp": 2e-8, "tabnet": 1e-7}
 
 
-# How many times a layer's activations the graphics memory holds per input value (forward, backward and the optimizer's working copies); a Transformer's attention adds its heads.
+# How many times a layer's activations the graphics memory holds per input value (calibrated on RTX 4060 CUDA 13.2).
 ACT_HEADS = {"transformer", "localformer"}
-CUDA_CONTEXT = 0.5 * GB
+CUDA_CONTEXT = 0.18 * GB
 
 
 def vram_of(algorithm, params, features, look, batch=None):
@@ -96,11 +96,16 @@ def vram_of(algorithm, params, features, look, batch=None):
     copies (16 bytes each), and CUDA's own context. The data stay in memory; the card holds a batch."""
     batch = float(batch if batch is not None else params.get("batch", 800))
     layers, width = float(params.get("layers", 2)), float(params.get("width", 64))
-    act = 2.0 * layers * width / max(float(features), 1.0)
     if algorithm in ACT_HEADS:
-        act *= float(params.get("heads", 2))
-    weights = layers * 8 * width * width + features * width * 4
-    return float(batch * look * features * 4 * max(act, 1.0) + weights * 16 + CUDA_CONTEXT)
+        heads = float(params.get("heads", 2))
+        ffn = max(width * 4.0, 2048.0)
+        act_bytes = batch * look * layers * (2.5 * ffn + 4.0 * width) * 4.0 + batch * heads * look * look * layers * 8.0
+        weights = layers * (4.0 * width * width + 2.0 * width * ffn) + features * width * 4.0
+    else:
+        act_bytes = batch * look * max(8.5 * layers * width, float(features) * 2.0) * 4.0
+        weights = layers * 8.0 * width * width + features * width * 4.0
+    input_bytes = batch * look * float(features) * 4.0
+    return float(input_bytes + act_bytes + weights * 16.0 + CUDA_CONTEXT)
 
 
 BATCH_STEPS = (800, 2000, 4000, 8000)
@@ -146,7 +151,8 @@ def start_from_row(algorithm, own, base):
     if not differs:
         return None
     names = {"inputs": "inputs", "lookback": "look back", "width": "width", "layers": "layers"}
-    return ("Start from a run with the same inputs and look back", f"{base.get('label') or 'The run'} has other {', '.join(names[item] for item in differs)}", "the same as this model's",
+    parts = [f"{names[item]} ({own.get(item)} vs {base.get(item)})" if item != "inputs" else "inputs" for item in differs]
+    return ("Start from a run with the same inputs and look back", f"{base.get('label') or 'The run'} has other {', '.join(parts)}", "the same as this model's",
             "block", "algorithm", "Choose a finished LSTM or GRU run with the same inputs, look back, width and layers, or none.")
 
 
@@ -173,7 +179,13 @@ def route_b_checks(algorithm, concepts, label_formula, aux=""):
     return rows
 
 
-def neural_checks(*, estimates, params, cards, windows, concurrency):
+def _uses_batch(algorithm):
+    """Whether a neural algorithm uses a mini-batch size parameter (HIST and IGMTF sample full days instead)."""
+    meta = A.BY_ID.get(algorithm) or {}
+    return any((entry[0] if isinstance(entry, (tuple, list)) else entry.get("key")) == "batch" for entry in meta.get("params") or [])
+
+
+def neural_checks(*, estimates, params, cards, windows, concurrency, algorithms=None):
     """The rows a neural network's runs add to the check, as `add` takes them: the graphics memory against the card's free memory, a batch bigger
     than the smallest window's training rows, and how long the runs take here. `params[i]` is group i's parameters, `cards` the NVIDIA cards by
     device name ("cuda:0"), `windows` (number, training rows) pairs."""
@@ -187,7 +199,11 @@ def neural_checks(*, estimates, params, cards, windows, concurrency):
                      f"Batch size {batch} × look back {item['look']:.0f} × {item['features']} features. Choose a smaller batch size, or the CPU."))
     smallest = min(windows, key=lambda pair: pair[1]) if windows else None
     for item in estimates:
-        batch = int(params[item["group"] - 1].get("batch") or 0)
+        idx = item["group"] - 1
+        algo = algorithms[idx] if algorithms and idx < len(algorithms) else None
+        if algo is not None and not _uses_batch(algo):
+            continue
+        batch = int(params[idx].get("batch") or 0)
         if smallest is not None and batch and batch > smallest[1]:
             rows.append(("Batch size", f"{batch}; window {smallest[0]} has {smallest[1]:,} training rows", f"≤ {smallest[1]:,}", "block", "algorithm",
                          f"Batch size {batch}; window {smallest[0]} has {smallest[1]:,} training rows. A window with fewer rows than one batch is not trained at all."))
@@ -281,7 +297,7 @@ class Check:
         sample = _sample_columns(self.panel, SAMPLE_NAMES)
         for item in inputs:
             try:
-                found = D.input_tables(self.panel, [item], columns=sample if item.source == "builtin" else None, code=_no_code)
+                found = D.input_tables(self.panel, [item], columns=sample if item.source == "builtin" else None, code=_no_code, reach=self.reach)
             except D.DataError as error:
                 failed.append({"input": item, "message": error.failure["message"]})
                 continue
@@ -295,7 +311,7 @@ class Check:
         panel, settings = self.panel, self.settings
         inputs, tables, failed = self.tables()
         rows = D.rows_of(panel, settings.get("leaveOut") or D.LEAVE_OUT_DEFAULT)
-        warm = max([D.WARMUP.get(item.ref, 0) for item in inputs if item.source == "builtin"] + [self.reach["back"] if self.reach else 0])
+        warm = D.warmup_of(inputs, self.reach) if self.reach else max([D.WARMUP.get(item.ref, 0) for item in inputs if item.source == "builtin"] + [0])
         windows = D.layout(panel.labels, settings["split"], self.gap_ahead, warmup=warm)
         label = D.label_of(panel, D.split_form(self.label_formula)[0]) if self.reach else np.full(panel.shape, np.nan)
         checks, axis_inputs, input_rows = [], [], []
@@ -339,10 +355,12 @@ class Check:
                 first = start if first is None or (start is not None and start > first) else first
             coverage = have / can if can else 0.0
             entry.update(coverage=coverage, start=first, note=item.note)
-            late = item.ready in ("late", "next_close")
+            starts_at_open0 = bool(self.reach and self.reach["start"] == {"bar": 0, "at": "open"})
+            close_after_open0 = starts_at_open0 and not D.input_known_at_open0(item)
+            late = item.ready in ("late", "next_close") or close_after_open0
             if late:
                 entry["flag"] = "fix"
-                entry["note"] = item.note or "Known after the label starts"
+                entry["note"] = item.note or ("Known at bar 0's close, after the label starts at bar 0's open (shifted 1 bar during training)" if close_after_open0 else "Known after the label starts")
             elif coverage < COVERAGE_NEED:
                 entry["flag"] = "watch"
                 entry["note"] = "; ".join(part for part in (item.note, _missing_part(np.mean(shares, axis=0) if shares else np.zeros(0), panel.labels[warm:])) if part)
@@ -391,8 +409,9 @@ class Check:
                 pairs = [(names[a], names[b], float(corr[a, b])) for a, b in found if self.owner[names[a]] != self.owner[names[b]]]
         if len(names) > 1:
             pairs.sort(key=lambda item: -abs(item[2]))
-            add("Near duplicates", f"{len(pairs)} pairs above {DUPLICATE}" if pairs else "none", "none", "watch" if pairs else "ok", "inputs",
-                f"{len(pairs)} pairs above {DUPLICATE}, e.g. {pairs[0][0]} and {pairs[0][1]}" if pairs else None)
+            word = "pair" if len(pairs) == 1 else "pairs"
+            add("Near duplicates", f"{len(pairs)} {word} above {DUPLICATE}" if pairs else "none", "none", "watch" if pairs else "ok", "inputs",
+                f"{len(pairs)} {word} above {DUPLICATE}, e.g. {pairs[0][0]} and {pairs[0][1]}" if pairs else None)
         # the label
         research_label = np.where(rows, label, np.nan)[warm:len(panel.labels) - self.ahead]
         empty = int(np.sum((rows[warm:len(panel.labels) - self.ahead].sum(axis=1) > 0) & ~np.isfinite(research_label).any(axis=1))) if len(research_label) else 0
@@ -508,8 +527,10 @@ class Check:
             else:
                 add("Memory", f"{worst['memory'] / GB:.1f} GB of the {budget / GB:.1f} GB runs get" if budget else f"{worst['memory'] / GB:.1f} GB", "fits", "ok", "batch")
         if algorithm in A.NEURAL_IDS and estimates:
-            for row in neural_checks(estimates=estimates, params=[(group.get("params") or {}) for group in (groups or [{"params": self.job.get("params") or {}}])], cards=cards,
-                                     windows=[(w.k, w.rows) for w in windows], concurrency=int(self.job.get("concurrency") or 1)):
+            group_list = groups or [{"algorithm": algorithm, "params": self.job.get("params") or {}}]
+            for row in neural_checks(estimates=estimates, params=[(group.get("params") or {}) for group in group_list], cards=cards,
+                                     windows=[] if self.label_error else [(w.k, w.rows) for w in windows], concurrency=int(self.job.get("concurrency") or 1),
+                                     algorithms=[group.get("algorithm") or algorithm for group in group_list]):
                 add(*row)
         batch_default = None
         if algorithm in A.NEURAL_IDS and estimates and windows:
@@ -565,8 +586,8 @@ class Check:
         rows = D.rows_of(self.panel, self.settings.get("leaveOut") or D.LEAVE_OUT_DEFAULT)
         before = np.where(rows, tables[name], np.nan)
         after = D.process_day(before[:, :, None], self.panel, self.settings["processing"]["inputs"])[:, :, 0]
-        if self.settings["processing"]["inputs"]["scale"] == "robust" or self.settings["processing"]["inputs"]["missing"] == "train_median":
-            fitted = D.fit_window(before[training][rows[training]][:, None], self.settings["processing"]["inputs"])
+        if self.settings["processing"]["inputs"]["scale"] in D.TRAIN_FITTED or self.settings["processing"]["inputs"]["missing"] == "train_median":
+            fitted = D.fit_window(after[training][rows[training]][:, None], self.settings["processing"]["inputs"])
             after = np.where(rows, D.apply_fitted(after.reshape(-1, 1), fitted, self.settings["processing"]["inputs"]).reshape(after.shape), np.nan)
         b, a = before[training][rows[training]], after[training][rows[training]]
         finite = b[np.isfinite(b)]

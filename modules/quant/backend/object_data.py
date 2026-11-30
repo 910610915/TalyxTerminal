@@ -7,7 +7,7 @@ import json
 import re
 import time
 from contextlib import ExitStack
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -70,12 +70,16 @@ FIRST_DAY = "1970-01-01"  # Market keeps nothing earlier: its times are non-nega
 
 
 def check_range(data):
-    """The one date range data settings may name, when they are saved and when a run reads them: from 1970-01-01 on."""
+    """The one date range data settings may name, when they are saved and when a run reads them: from 1970-01-01 up to today."""
+    latest_day = (datetime.now(UTC).date() + timedelta(days=1)).isoformat()
     for key, label in (("since", "The start date"), ("until", "The end date"), ("heldOutFrom", "The held-out start")):
         value = data.get(key)
         if isinstance(value, str) and value != "latest" and value < FIRST_DAY:
             raise ContractError("invalid_input", t("{label} {value} is before {FIRST_DAY}; Market keeps no data from before 1970. Choose {FIRST_DAY} or later.", label=label, value=value, FIRST_DAY=FIRST_DAY),
                                 {"field": key, "earliest": FIRST_DAY})
+        if key == "until" and isinstance(value, str) and value != "latest" and value > latest_day:
+            raise ContractError("invalid_input", t("The end date {value} is in the future. Choose today or an earlier date, or use Latest close.", value=value),
+                                {"field": key, "latest": latest_day})
 
 
 async def bar_coverage(ctx, instrument, timeframe):
@@ -273,9 +277,16 @@ async def close_times(ctx, instrument, series, times):
     return times.map(closed) * 1_000_000
 
 
+def terms_series_for(instrument, series):
+    """Stock trading sessions in Market are daily: always request 1d terms for equities even on intraday runs."""
+    if stock_like(instrument) and series.get("timeframe") != "1d":
+        return M.price_series(instrument, "1d", series.get("adjustment") != "raw")
+    return series
+
+
 async def trading_terms(ctx, instruments, *, selections=None, since=None, until=None, allow_missing_prices=False, index=None, skipped=None, progress=None, windows=None):
     size = 1 if selections is not None else 100
-    by_id = {item["instrument"]["instrumentId"]: item["series"] for item in selections} if selections is not None else None
+    by_id = {item["instrument"]["instrumentId"]: terms_series_for(item["instrument"], item["series"]) for item in selections} if selections is not None else None
     gate = asyncio.Semaphore(4)
     done = 0
     async def one(batch):
@@ -342,8 +353,10 @@ def sized(precision_floor, increment, volume_precision):
     if increment is None:
         precision = max(precision_floor, volume_precision)
         return precision, format(Decimal(1).scaleb(-precision), "f")
-    precision = max(decimals(increment), volume_precision)
-    return precision, format(Decimal(str(increment)).normalize(), "f") if precision == decimals(increment) else format(Decimal(1).scaleb(-precision), "f")
+    inc = Decimal(str(increment)).normalize()
+    inc_precision = max(0, -inc.as_tuple().exponent)
+    precision = max(inc_precision, volume_precision)
+    return precision, format(inc, f".{precision}f")
 
 
 def instrument_terms(instrument, frame, market, *, execution_venue=None):
@@ -491,11 +504,19 @@ def stock_like(instrument):
 
 def engine_bars(selection, exports):
     """A selection's bars for the engine. Market adjusts share volume by float split ratios (a 3-for-2 split, or a
-    spin-off the source records as a split, leaves fractions); the equity simulator counts whole shares, as Market
-    itself rounds when it undoes a source's split adjustment."""
+    spin-off the source records as a split, leaves fractions); the equity simulator counts whole shares, clamping
+    positive pre-reverse-split volumes to at least 1 share so low-volume bars do not round to zero. Market emits
+    crypto perpetual OHLCV volume in base currency; only convert when a selection explicitly declares contracts."""
     found = read_selection(selection, exports)
-    if stock_like(selection["instrument"]):
-        found["volume"] = found["volume"].round()
+    instrument = selection["instrument"]
+    if stock_like(instrument):
+        vol = found["volume"]
+        found["volume"] = np.where(vol > 0, np.maximum(1.0, np.rint(vol)), 0.0)
+    elif instrument.get("marketType") == "swap":
+        unit = (selection.get("units") or {}).get("volume")
+        multiplier = instrument.get("contractMultiplier")
+        if unit == "contracts" and multiplier:
+            found["volume"] = found["volume"] * float(multiplier)
     return found
 
 
@@ -539,11 +560,12 @@ def write_strategy_input(selection, by_series, fine_ids, reference_ids, market, 
     terms, venue = instrument_terms(instrument, raw, market, execution_venue=execution_venue)
     if stock_like(instrument):
         sessions = terms["stock"].pop("sessions")
-        by_close = pd.DataFrame(sessions, columns=["closeAt", "adjustedOHLC"]).set_index("closeAt").reindex(raw["closeAt"].to_numpy())
-        expected = np.asarray(by_close["adjustedOHLC"].to_list(), dtype=float)
-        actual = raw[["open", "high", "low", "close"]].to_numpy()
-        if expected.shape != actual.shape or not np.allclose(actual, expected, rtol=0, atol=1e-8, equal_nan=False):
-            raise ContractError("conflict", t("{displaySymbol}: adjusted history changed during capture.", displaySymbol=instrument['displaySymbol']))
+        if series["timeframe"] == "1d":
+            by_close = pd.DataFrame(sessions, columns=["closeAt", "adjustedOHLC"]).set_index("closeAt").reindex(raw["closeAt"].to_numpy())
+            expected = np.asarray(by_close["adjustedOHLC"].to_list(), dtype=float)
+            actual = raw[["open", "high", "low", "close"]].to_numpy()
+            if expected.shape != actual.shape or not np.allclose(actual, expected, rtol=0, atol=1e-8, equal_nan=False):
+                raise ContractError("conflict", t("{displaySymbol}: adjusted history changed during capture.", displaySymbol=instrument['displaySymbol']))
         write("stock-sessions", session_table(terms["id"], sessions))
     kind = bar_type(terms["id"], series["timeframe"])
     engine_selection = by_series[fine_ids[instrument["instrumentId"]]] if instrument["instrumentId"] in fine_ids else selection

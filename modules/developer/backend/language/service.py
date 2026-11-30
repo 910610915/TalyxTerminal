@@ -7,6 +7,7 @@ nothing of what the environment is for: the support names it.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -46,6 +47,7 @@ class LanguageService:
         self.directory = Path(storage) / "language"
         shutil.rmtree(self.directory, ignore_errors=True)
         self.servers: dict[str, LanguageServer] = {}
+        self._lock = asyncio.Lock()
 
     async def resolve(self, document_id: str) -> dict:
         """The session an editor of this document connects to, or none when no support gives it a Python."""
@@ -66,19 +68,20 @@ class LanguageService:
         if spec is None:
             return NONE
         key, stamp = environment_key(spec), packages_stamp(spec)
-        server = self.servers.get(key)
-        if server is not None and server.stamp != stamp:
-            # Packages were installed or removed: the editors reconnect to a server that sees them.
-            await server.stop()
-            server = None
-        if server is None:
-            server = self.servers[key] = LanguageServer(
-                key=key, interpreter=spec["interpreter"], stamp=stamp, command=self.command(),
-                directory=self.directory / f"{key}-{uuid.uuid4().hex[:8]}", environment=server_environment(),
-                **({"idle": self.idle} if self.idle is not None else {}))
-            server.on_end = self.ended
         root = record["context"]["rootUri"] or canonical_uri(file_path(uri).parent)
-        await server.set_root(root, {"paths": spec["paths"], "declared": spec["declared"], "mode": spec["mode"]})
+        async with self._lock:
+            server = self.servers.get(key)
+            if server is not None and server.stamp != stamp:
+                # Packages were installed or removed: the editors reconnect to a server that sees them.
+                await server.stop()
+                server = None
+            if server is None:
+                server = self.servers[key] = LanguageServer(
+                    key=key, interpreter=spec["interpreter"], stamp=stamp, command=self.command(),
+                    directory=self.directory / f"{key}-{uuid.uuid4().hex[:8]}", environment=server_environment(),
+                    **({"idle": self.idle} if self.idle is not None else {}))
+                server.on_end = self.ended
+            await server.set_root(root, {"paths": spec["paths"], "declared": spec["declared"], "mode": spec["mode"]})
         return {"session": key, "uri": uri, "rootUri": root}
 
     def ended(self, server: LanguageServer) -> None:

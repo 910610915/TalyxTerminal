@@ -292,8 +292,12 @@ class Publisher:
         cutoffs = [int(inside[int(len(inside) * point)]) for point in CHECK_POINTS[-count:]]
         output = directory / "output"
         output.mkdir(parents=True, exist_ok=True)
+        library_path = None
+        if hasattr(data, "library_values"):
+            with contextlib.suppress(Exception):
+                library_path = await data.library_values(ready["key"], ready["info"], exclude=source.get("name"))
         job = {"output": str(output), "kind": "values", "settings": source["settings"]["run"], "cutoffs": cutoffs, "from": None,
-               "data": {"key": ready["key"], "barsPath": ready["barsPath"], "info": ready["info"], "extrasPath": ready["extrasPath"], "libraryPath": None}}
+               "data": {"key": ready["key"], "barsPath": ready["barsPath"], "info": ready["info"], "extrasPath": ready["extrasPath"], "libraryPath": library_path}}
         if source["mode"] == "formula":
             job["formula"] = source["formula"]
         else:

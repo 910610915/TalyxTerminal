@@ -65,7 +65,11 @@ export function EditorPane({ compare, onError }: { compare(request: CompareReque
   return <div className="developer-editor-pane">
     {documents.tabs.length > 0 && <div className="developer-tabs">
       <TxTabs closable label={t("Open files")} value={active ?? ""} onChange={id => documents.show(id)} onClose={id => documents.requestCloseTab(id)}
-        options={documents.tabs.map(id => ({ value: id, label: label(id), title: documents.snapshot(id).uri, dirty: documents.isDirty(id), marked: documents.review(id) ?? undefined }))} />
+        options={documents.tabs.map(id => {
+          const tabReview = documents.review(id);
+          const tabUri = documents.snapshot(id).uri;
+          return { value: id, label: label(id), title: tabReview ? `${tabUri} — ${tabReview}` : tabUri, dirty: !tabReview && documents.isDirty(id), marked: tabReview ?? undefined };
+        })} />
     </div>}
     {review && active && <div className="developer-editor-notice" title={other ? t("Your edits and the other version are both kept.") : t("Your unsaved edits and the disk version are both kept.")}>
       <TxStatus tone="review" label={review} /><span className="tx-spacer" />
@@ -74,7 +78,7 @@ export function EditorPane({ compare, onError }: { compare(request: CompareReque
       <TxButton size="sm" disabled={working} onClick={() => run(() => choose(active, "mine"))}>{t("Keep mine")}</TxButton>
     </div>}
     {snapshot?.readOnly && <div className="developer-editor-notice"><TxStatus tone="off" label={t("Read only")} /></div>}
-    <div ref={host} className="developer-editor-host" hidden={!active} />
-    {!active && <TxEmpty title={t("No file open")} text={t("Choose a file in the project tree, or open the project in VS Code.")} />}
+    <div ref={host} className="developer-editor-host" data-developer-full-editor="true" hidden={!active} />
+    {!active && <TxEmpty title={t("No file open")} text={documents.activeProjectId ? t("Choose a file in the project tree, or open the project in VS Code.") : t("Open a folder or create a new TALYX module from the project menu.")} />}
   </div>;
 }

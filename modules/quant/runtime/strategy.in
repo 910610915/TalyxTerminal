@@ -1,4 +1,4 @@
-nautilus-trader @ file:./modules/quant/runtime/wheels/nautilus_trader-2.0.0rc8%2Btalyx.20-cp313-cp313-win_amd64.whl
+nautilus-trader @ file:./modules/quant/runtime/wheels/nautilus_trader-2.0.0rc8%2Btalyx.21-cp313-cp313-win_amd64.whl
 numpy==2.4.6
 pandas==3.0.5
 pyarrow==25.0.1

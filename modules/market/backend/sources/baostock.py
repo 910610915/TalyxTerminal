@@ -269,7 +269,7 @@ class BaostockSource(Source):
     async def history(self, source_id: str, target, kind: str, timeframe: str | None, price_basis: str,
                       start: int, end: int,
                       archive: tuple[str, int] | None = None) -> History:
-        code = baostock_code(target.code_at())
+        code = baostock_code(target.code_at(start))
         if kind == "actions":
             return await self._actions(code, start, end)
         if kind != "bars" or timeframe not in _FREQUENCY:
@@ -387,7 +387,23 @@ class BaostockSource(Source):
             first = start if start is not None else int(target.instrument.get("listedFrom") or day_ns("2004-01-02"))
             begin = date.fromisoformat(_date_text(first))
             monday = begin - timedelta(days=begin.weekday())
-            return [(monday + timedelta(days=i)).isoformat() for i in range(0, (stop - monday).days + 1, 7)]
+            all_mondays = [monday + timedelta(days=i) for i in range(0, (stop - monday).days + 1, 7)]
+            if len(all_mondays) <= 6:
+                return [day.isoformat() for day in all_mondays]
+            # Long spans: sample monthly (first Monday of each month) plus all Mondays in June/December
+            # semi-annual rebalance months and the window endpoints, encoding span length in days when > 7.
+            sampled: list[date] = []
+            seen_months: set[tuple[int, int]] = set()
+            for idx, day in enumerate(all_mondays):
+                ym = (day.year, day.month)
+                if idx == 0 or idx == len(all_mondays) - 1 or day.month in (6, 12) or ym not in seen_months:
+                    sampled.append(day)
+                    seen_months.add(ym)
+            parts: list[str] = []
+            for idx, day in enumerate(sampled):
+                span_days = (sampled[idx + 1] - day).days if idx + 1 < len(sampled) else 7
+                parts.append(day.isoformat() if span_days == 7 else f"{day.isoformat()}:{span_days}")
+            return parts
         if kind != "shares":
             return None
         stop = min(end or now_ns(), now_ns())
@@ -409,9 +425,11 @@ class BaostockSource(Source):
         code = baostock_code(target.code_at())
         if kind == "members":
             query, _ = CN_INDICES[target.code_at()]
-            _, rows = await self.client.query(query, part)
-            begin = day_ns(part)
-            return [{"code": market_code(stock), "from": str(begin), "until": str(begin + 7 * DAY_NS),
+            day_text, _, span_text = part.partition(":")
+            span_days = int(span_text) if span_text else 7
+            _, rows = await self.client.query(query, day_text)
+            begin = day_ns(day_text)
+            return [{"code": market_code(stock), "from": str(begin), "until": str(begin + span_days * DAY_NS),
                      "knownAt": str(day_ns(updated))} for updated, stock, _name in rows]
         year, quarter = part.split("Q")
         _f, rows = await self.client.query("query_profit_data", code, int(year), int(quarter))

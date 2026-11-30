@@ -75,6 +75,8 @@ def unreachable_of(exc: BaseException) -> tuple[str | None, int | None]:
         return "local_program_off", None
     if exc.code == "unauthorized":
         return "key_rejected", exc.status
+    if exc.code == "forbidden" and (exc.status == 402 or (exc.details or {}).get("reason") == "unsubscribed"):
+        return "unsubscribed", exc.status
     if exc.code == "rate_limited":
         return "rate_limited", exc.status
     if exc.code == "network_unreachable":
@@ -88,6 +90,7 @@ TEST_PROBLEMS = {
     "timeout": ("source_unavailable", mark("No answer within 10 s")),
     "http_error": ("source_unavailable", mark("The source refused the request")),
     "key_rejected": ("unauthorized", mark("Key rejected")),
+    "unsubscribed": ("forbidden", mark("Needs a paid plan")),
     "local_program_off": ("source_unavailable", mark("The program on this computer is not running")),
     "network_unreachable": ("network_unreachable", mark("No network")),
 }
@@ -109,7 +112,7 @@ class SourceAdmin:
             return "off", None
         if entry.rejected == "unsubscribed":
             return "unsubscribed", entry.problem
-        if entry.descriptor["credentials"] == "required" and not entry.source.key_configured:
+        if not self.registry.configured(entry):
             return "not_configured", None
         if entry.rejected == "unauthorized" or entry.coverage is None:
             return "failing", entry.problem
@@ -122,7 +125,10 @@ class SourceAdmin:
             code, message = TEST_PROBLEMS[last["unreachable"]]
             message = t(message)
             status = last["httpStatus"]
-            if status in (403, 451):
+            if last["unreachable"] == "unsubscribed":
+                return "unsubscribed", {"code": code, "message": message,
+                                        "sourceId": source_id, "status": status, "retryAt": None}
+            if status in (403, 451) and entry.descriptor["credentials"] != "required":
                 code, message = "forbidden", t("Blocked in your region. Change your proxy.")
             if last["unreachable"] == "local_program_off":
                 message = t("{Program} isn't running. It reconnects once you open it.", Program=t("Futu OpenD") if source_id == "futu" else "IB Gateway")
@@ -162,6 +168,32 @@ class SourceAdmin:
                     if label:
                         item["timeframes"] = label
                     out.append(item)
+        if not market:
+            extra_probes = [
+                ("FX", {"identityVersion": 2, "venueId": "FX", "assetClass": "fx", "marketType": "spot"}, ("bars",)),
+                ("COIN", {"identityVersion": 2, "venueId": "COIN", "assetClass": "crypto", "marketType": "spot"},
+                 ("listings", "market_cap")),
+            ]
+            for name, probe, kinds in extra_probes:
+                for kind in kinds:
+                    ranked = self.registry.rank(probe, kind, "1d" if kind == "bars" else None,
+                                                history=kind != "listings")
+                    if ranked:
+                        out.append({"market": name, "kind": kind, "source": self.market.source_ref(ranked[0][0]),
+                                    "reason": self.reason(ranked, probe, kind, "1d" if kind == "bars" else None)})
+            for source_id, entry in sorted(self.registry.entries.items()):
+                if not self.registry.usable(entry) or not entry.coverage:
+                    continue
+                for row in entry.coverage.get("rows") or ():
+                    venues = (row.get("scope") or {}).get("venues") or ()
+                    if source_id in venues and row.get("kind") == "bars":
+                        probe = {"identityVersion": 1, "venueId": source_id, "assetClass": "crypto", "marketType": "spot"}
+                        ranked = self.registry.rank(probe, "bars", "1d")
+                        if ranked and ranked[0][0] == source_id:
+                            out.append({"market": self.market.source_ref(source_id)["name"], "kind": "bars",
+                                        "source": self.market.source_ref(source_id),
+                                        "reason": self.reason(ranked, probe, "bars", "1d")})
+                        break
         return out[:120]
 
     def reason(self, ranked: list, probe: dict, kind: str, timeframe: str | None) -> str:
@@ -240,13 +272,14 @@ class SourceAdmin:
         if op == "reconnect":
             entry = self.registry.entry(operation["source"])
             await entry.source.close()
-            entry.rejected = None
+            self.registry.set_rejected(operation["source"], None)
             entry.denied_kinds.clear()
             await self.registry.refresh(operation["source"])
             return {"tests": [], "changed": True}
         raise MarketError("invalid_input", t("Unknown operation {op}", op=op))
 
-    async def configure(self, source_id: str, values: dict, *, allow_secrets: bool, call=None) -> dict:
+    async def configure(self, source_id: str, values: dict, *, allow_secrets: bool, call=None,
+                        defer_switch: bool = False) -> dict:
         """Settings checked against the source's declaration; secret fields only from the Market panel."""
         entry = self.registry.entry(source_id)
         declared = {item["name"]: item for item in entry.descriptor.get("settings") or []}
@@ -266,15 +299,19 @@ class SourceAdmin:
         plain = {k: v for k, v in values.items() if not declared[k]["secret"]}
         if plain:
             self.registry.set_settings(source_id, plain, call)
-        entry.rejected = None
+        self.registry.set_rejected(source_id, None)
+        entry.problem = None
+        entry.failed = None
         entry.denied_kinds.clear()
+        self.last_tests.pop(source_id, None)
         await self.registry.refresh(source_id)
-        if any(declared[name]["secret"] for name in values):
-            if entry.source.supports("catalog"):
-                self.market.instruments.start_loading()
-            if hasattr(entry.source, "code_history"):
-                self.market.track_task(asyncio.ensure_future(self.market.load_code_history(force=True)))
-        self.start_switch()
+        if not defer_switch:
+            if any(declared[name]["secret"] for name in values) and entry.source.key_configured:
+                if entry.source.supports("catalog"):
+                    self.market.instruments.start_loading()
+                if hasattr(entry.source, "code_history"):
+                    self.market.track_task(asyncio.ensure_future(self.market.load_code_history(force=True)))
+            self.start_switch()
         return result
 
     async def revert(self, call_id, direction):
@@ -285,25 +322,36 @@ class SourceAdmin:
             for key in fields - values.keys():
                 entry.source.settings.pop(key, None)
         self.registry.preferences.write(source, section, fields, values)
-        entry.rejected = None
+        self.registry.set_rejected(source, None)
         entry.denied_kinds.clear()
         await self.registry.refresh(source)
         self.start_switch()
 
     # ── tests ───────────────────────────────────────────────────────────────
 
+    def _record_probe_error(self, source_id: str, entry, exc: BaseException) -> None:
+        """Record auth/plan/transport failures discovered by test/probe on the registry entry."""
+        if not isinstance(exc, MarketError):
+            return
+        if exc.code == "unauthorized":
+            self.registry.set_rejected(source_id, "unauthorized", exc.problem())
+        elif exc.code == "forbidden" and exc.status != 451 and entry.descriptor["credentials"] == "required":
+            self.registry.set_rejected(source_id, "unsubscribed", exc.problem())
+        self.registry.unreached(source_id, exc)
+
     async def probe(self, source_id: str) -> dict:
         """One sample request: latency or why it did not get through."""
         entry = self.registry.entry(source_id)
         result = {"source": source_id, "latencyMs": None, "unreachable": None, "httpStatus": None, "passed": 0,
                   "failed": []}
-        if entry.descriptor["credentials"] == "required" and not entry.source.key_configured:
+        if not self.registry.configured(entry):
             result["unreachable"] = "key_missing"
             return result
         started = time.perf_counter()
         try:
             await asyncio.wait_for(self._sample(source_id, entry), TEST_SECONDS)
         except (TimeoutError, MarketError) as exc:
+            self._record_probe_error(source_id, entry, exc)
             reason, status = unreachable_of(exc)
             result.update(unreachable=reason, httpStatus=status)
             if reason is None:
@@ -311,6 +359,8 @@ class SourceAdmin:
             else:
                 result["latencyMs"] = None
             return result
+        entry.rejected = None
+        entry.problem = None
         self.registry.reached(source_id)
         result["latencyMs"] = int((time.perf_counter() - started) * 1000)
         result["passed"] = 1
@@ -332,6 +382,18 @@ class SourceAdmin:
         if "catalog" in entry.descriptor["supports"]:
             scope = (entry.coverage or {"rows": [{"scope": {}}]})["rows"][0]["scope"]
             return await source.catalog(source_id, scope, "production", None)
+        if "research" in entry.descriptor["supports"]:
+            coverage = entry.coverage or await source.describe(source_id)
+            row = next((r for r in coverage.get("rows") or ()), None)
+            if row is not None:
+                kind = row["kind"]
+                if kind == "members":
+                    target = Target({"identityVersion": 2, "venueId": "US", "symbol": "^GSPC",
+                                     "assetClass": "index", "marketType": "spot", "calendarId": "XNYS"}, [])
+                else:
+                    target = Target({"identityVersion": 2, "venueId": "US", "symbol": "AAPL",
+                                     "assetClass": "equity", "marketType": "spot", "calendarId": "XNYS"}, [])
+                return await source.research(source_id, target, kind)
         return await source.describe(source_id)
 
     async def test_all(self) -> list[dict]:
@@ -361,7 +423,7 @@ class SourceAdmin:
             elif len(failed) < 20:
                 failed.append({"check": name, "detail": detail[:300]})
 
-        if entry.descriptor["credentials"] == "required" and not source.key_configured:
+        if not self.registry.configured(entry):
             result["unreachable"] = "key_missing"
             return result
         latencies = []
@@ -370,6 +432,7 @@ class SourceAdmin:
             coverage = await asyncio.wait_for(source.describe(source_id), TEST_SECONDS)
             latencies.append(time.perf_counter() - started)
         except (TimeoutError, MarketError) as exc:
+            self._record_probe_error(source_id, entry, exc)
             reason, status = unreachable_of(exc)
             result.update(unreachable=reason or "http_error", httpStatus=status)
             return result
@@ -381,7 +444,21 @@ class SourceAdmin:
               "every period needs a known timeframe")
         target = sample_target(entry, sample, self.market.identity)
         if target is None or not periods or "history" not in entry.descriptor["supports"]:
-            result["latencyMs"] = int(1000 * sorted(latencies)[len(latencies) // 2]) if latencies else None
+            try:
+                started = time.perf_counter()
+                await asyncio.wait_for(self._sample(source_id, entry), TEST_SECONDS)
+                latencies.append(time.perf_counter() - started)
+            except (TimeoutError, MarketError) as exc:
+                self._record_probe_error(source_id, entry, exc)
+                reason, status = unreachable_of(exc)
+                result.update(unreachable=reason, httpStatus=status)
+                if reason is None:
+                    check("sample", False, f"sample check failed: {getattr(exc, 'message', exc)}")
+                return result
+            entry.rejected = None
+            entry.problem = None
+            self.registry.reached(source_id)
+            result["latencyMs"] = int(1000 * latencies[-1])
             return result
         kind, period = min(periods, key=lambda item: timeframe_nanoseconds(item[1]["timeframe"]))
         timeframe = period["timeframe"]
@@ -396,11 +473,15 @@ class SourceAdmin:
                                            TEST_SECONDS)
             latencies.append(time.perf_counter() - started)
         except (TimeoutError, MarketError) as exc:
+            self._record_probe_error(source_id, entry, exc)
             reason, status = unreachable_of(exc)
             result.update(unreachable=reason, httpStatus=status)
             if reason is None:
                 check("history", False, f"sample history failed: {getattr(exc, 'message', exc)}")
             return result
+        entry.rejected = None
+        entry.problem = None
+        self.registry.reached(source_id)
         columns = first.columns
         times = columns.get("time") if columns else None
         has_rows = times is not None and len(times) > 0
@@ -488,15 +569,29 @@ class SourceAdmin:
                 if not spans:
                     continue
                 target = self.market.data.target(record, key.environment, new)
-                collected, fetched = [], []
+                collected, fetched, actions_collected = [], [], []
+                cutoff = now_ns()
                 try:
                     for span_start, span_end, _state in spans:
+                        span_end = min(span_end, cutoff)
+                        if span_end <= span_start:
+                            continue
                         cursor = span_start
                         while cursor is not None and cursor < span_end:
                             history = await self.registry.call(new, "history", target, "bars", key.timeframe,
                                                                key.price_basis, cursor, span_end)
                             if bars.length(history.columns):
-                                collected.append(bars.window(history.columns, cursor, span_end))
+                                piece = bars.window(history.columns, cursor, span_end)
+                                piece = bars.take(piece, piece["close_time"] <= cutoff)
+                                if bars.length(piece):
+                                    if bars.inconsistent(piece).any():
+                                        piece = bars.contain(piece)
+                                    collected.append(piece)
+                            extra_actions = history.extra.get("actions")
+                            if extra_actions:
+                                actions_collected.extend(
+                                    row for row in extra_actions if span_start <= int(row["exDate"]) < span_end
+                                )
                             cursor = history.next
                         fetched.append([span_start, span_end, "have"])
                 except MarketError as exc:
@@ -512,6 +607,10 @@ class SourceAdmin:
                     changed = await in_worker(self.market.store.switch_source, key, columns, merged, new)
                 if not changed:
                     continue
+                if actions_collected and merged:
+                    revision = await in_worker(self.market.next_revision, key.instrument_id)
+                    await in_worker(self.market.actions.write, key.instrument_id, actions_collected,
+                                    start=merged[0][0], end=merged[-1][1], source=new, revision=revision)
                 self.market.sessions.series_replaced(key)
                 done.append({"instrumentId": key.instrument_id, "from": old, "to": new, "problem": None})
         finally:

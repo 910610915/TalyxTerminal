@@ -122,6 +122,11 @@ class ModuleProcess:
             self.state = "failed"
             self.problem = f"Exited with code {code} {self.failures} times in a row:\n" + "\n".join(self.output)
             log.error("%s could not start: %s", self.module_id, self.problem)
+            self.supervisor.router.provider_failed(
+                self.module_id,
+                ContractError("unavailable", t("{module_id} could not start: {problem}",
+                                               module_id=self.module_id, problem=self.problem)),
+            )
             self.supervisor.changed(self)
             return
         log.warning("%s exited with code %s; starting it again", self.module_id, code)
@@ -184,46 +189,53 @@ class ModuleProcess:
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, pid: int) -> None:
         self.endpoint = endpoint = ModuleEndpoint(self, writer, pid)
         router = self.supervisor.router
-        while True:
-            try:
-                envelope, body = await wire.read_frame(reader)
-            except (asyncio.IncompleteReadError, ConnectionError):
-                if self.endpoint is endpoint:
-                    self._disconnected(stopped=not self.wanted)
-                return
-            kind = envelope["t"]
-            try:
-                if kind == "ready":
-                    self._ready(wire.decode(body))
-                elif kind == "failed":
-                    self.problem = wire.decode(body)["message"]
-                elif kind == "pac_failure":
-                    network_changes.pac_failures.add(wire.decode(body))
-                elif kind == "activity":
-                    self.activities[envelope["activity"]] = {"id": envelope["activity"], "workspaceId": envelope["ws"],
-                                                             **wire.decode(body)}
-                    self.supervisor.changed(self)
-                elif kind == "activity_progress":
-                    self.activities[envelope["activity"]]["progress"] = wire.decode(body)
-                    self.supervisor.on_module_frame(self, envelope, body)
-                elif kind == "activity_end":
-                    activity = self.activities.pop(envelope["activity"])
-                    router.publish({"module": "platform"}, "platform.activity.ended", wire.encode({
-                        "workspaceId": activity["workspaceId"], "module": self.module_id,
-                        "activityId": activity["id"], "callId": activity["callId"],
-                        "openTarget": activity["openTarget"], "result": envelope["outcome"],
-                        **({"summary": wire.decode(body)} if body and body != b"null" else {}),
-                    }))
-                    self.supervisor.changed(self)
-                elif kind in ("task_progress", "task_end", "done"):
-                    self.supervisor.on_module_frame(self, envelope, body)
-                else:
-                    router.receive(endpoint, envelope, body)
-            except ContractError as exc:
-                if "id" in envelope and kind in ("call", "sub"):
-                    endpoint.deliver({"t": "error", "id": envelope["id"], "err": exc.to_dict()})
-                else:
-                    log.warning("%s sent a frame that was refused: %s", self.module_id, exc.message)
+        try:
+            while True:
+                try:
+                    envelope, body = await wire.read_frame(reader)
+                except (asyncio.IncompleteReadError, ConnectionError):
+                    return
+                kind = envelope.get("t")
+                try:
+                    if kind == "ready":
+                        self._ready(wire.decode(body))
+                    elif kind == "failed":
+                        self.problem = wire.decode(body)["message"]
+                    elif kind == "pac_failure":
+                        network_changes.pac_failures.add(wire.decode(body))
+                    elif kind == "activity":
+                        self.activities[envelope["activity"]] = {"id": envelope["activity"], "workspaceId": envelope["ws"],
+                                                                 **wire.decode(body)}
+                        self.supervisor.changed(self)
+                    elif kind == "activity_progress":
+                        activity = self.activities.get(envelope["activity"])
+                        if activity is not None:
+                            activity["progress"] = wire.decode(body)
+                            self.supervisor.on_module_frame(self, envelope, body)
+                    elif kind == "activity_end":
+                        activity = self.activities.pop(envelope["activity"], None)
+                        if activity is not None:
+                            router.publish({"module": "platform"}, "platform.activity.ended", wire.encode({
+                                "workspaceId": activity["workspaceId"], "module": self.module_id,
+                                "activityId": activity["id"], "callId": activity["callId"],
+                                "openTarget": activity["openTarget"], "result": envelope["outcome"],
+                                **({"summary": wire.decode(body)} if body and body != b"null" else {}),
+                            }))
+                            self.supervisor.changed(self)
+                    elif kind in ("task_progress", "task_end", "done"):
+                        self.supervisor.on_module_frame(self, envelope, body)
+                    else:
+                        router.receive(endpoint, envelope, body)
+                except ContractError as exc:
+                    if "id" in envelope and kind in ("call", "sub"):
+                        endpoint.deliver({"t": "error", "id": envelope["id"], "err": exc.to_dict()})
+                    else:
+                        log.warning("%s sent a frame that was refused: %s", self.module_id, exc.message)
+                except Exception:  # noqa: BLE001 - isolate unexpected frame errors so the pipe loop stays alive
+                    log.exception("%s failed while handling frame %r", self.module_id, kind)
+        finally:
+            if self.endpoint is endpoint:
+                self._disconnected(stopped=not self.wanted)
 
     def _ready(self, info: dict) -> None:
         problems = check_ready(self.contract, info)

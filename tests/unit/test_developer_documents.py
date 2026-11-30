@@ -448,6 +448,8 @@ async def test_all_origins_read_the_same_page_and_line_edits_preserve_neighbors(
 @pytest.mark.anyio
 @pytest.mark.parametrize("failure", ["stat", "read_bytes"])
 async def test_locked_file_does_not_stop_refreshing_other_buffers(setup, monkeypatch, failure):
+    from modules.developer.backend.projects import service as projects_service
+
     documents, locked, _ = setup
     other = locked.with_name("other.py")
     other.write_bytes(b"original")
@@ -455,15 +457,26 @@ async def test_locked_file_does_not_stop_refreshing_other_buffers(setup, monkeyp
     second = await open_file(documents, other)
     locked.write_bytes(b"now locked")
     other.write_bytes(b"new content")
-    original = getattr(Path, failure)
-
-    def access(path, *args, **kwargs):
-        if path == locked:
-            raise PermissionError("locked for editing")
-        return original(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, failure, access)
+        if failure == "stat":
+            original = Path.stat
+
+            def access(path, *args, **kwargs):
+                if path == locked:
+                    raise PermissionError("locked for editing")
+                return original(path, *args, **kwargs)
+
+            patch.setattr(Path, "stat", access)
+        else:
+            original = projects_service.read_bytes_shared
+
+            def access(path, *args, **kwargs):
+                if Path(path) == locked:
+                    raise PermissionError("locked for editing")
+                return original(path, *args, **kwargs)
+
+            patch.setattr(projects_service, "read_bytes_shared", access)
         await documents.refresh()
         assert current(documents, first["documentId"])["error"]
         assert current(documents, second["documentId"])["content"] == "new content"

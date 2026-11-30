@@ -15,7 +15,7 @@ import "./home.css";
 export interface AttentionItem {
   tone: "fix" | "watch"; label: string; state: string; count?: number; why: string; since: number;
   subject: {kind: "library" | "object"; id: string | null; name: string; version?: number; versionId?: string; itemKind?: string};
-  action: {id: string; label: string; versionId?: string; itemId?: string; objectId?: string};
+  action: {id: string; label: string; versionId?: string; itemId?: string; objectId?: string; runId?: string};
 }
 export interface QueueJob { subject: {kind: string; id: string | null; name: string; versionId?: string}; what: string; at?: number; state: "running" | "queued"; progress?: number | null; can_stop: boolean; elapsed?: number | string | null; left?: string }
 /** How long a job has run, from when it started (the queue gives that moment): "12:40", or "1:02:05" past an hour. */
@@ -121,7 +121,7 @@ export function RecentSection({items, total, onOpen, onAll}: {items: ObjectRow[]
 /* ---------------------------------------------------------------- the page: what the backend says about now */
 
 export function QuantHome({ctx, list, presets, onOpen, onCreate, onOpenObjects, onOpenLibrary, onOpenVersion}: {ctx: ModuleContext; list: ObjectList | null; presets: Preset[];
-  onOpen(id: string): void; onCreate(kind: Kind, preset?: string): void; onOpenObjects(): void; onOpenLibrary(itemId?: string, versionId?: string): void; onOpenVersion(versionId: string): void}) {
+  onOpen(id: string, runId?: string): void; onCreate(kind: Kind, preset?: string): void; onOpenObjects(): void; onOpenLibrary(itemId?: string, versionId?: string): void; onOpenVersion(versionId: string): void}) {
   const toast = useTxToast();
   const api = useMemo(() => libraryApi(ctx), [ctx]);
   const [attention, setAttention] = useState<{items: AttentionItem[]; watchInLibrary: number} | null>(null);
@@ -147,8 +147,8 @@ export function QuantHome({ctx, list, presets, onOpen, onCreate, onOpenObjects, 
     const subject = item.subject, action = item.action;
     if ((action.id === "retry" || action.id === "check_source") && subject.versionId) void said(api.retry(subject.versionId), t("Retrying {name} v{version} now", { name: subject.name, version: subject.version ?? "" }));
     else if (action.id === "open_input" && subject.versionId) onOpenVersion(subject.versionId);
-    else if (action.id === "review_period" && action.objectId) onOpen(action.objectId);  // the review is in the allocation's Work
-    else if (action.id === "republish" && action.objectId) onOpen(action.objectId);  // a failure a retry cannot mend: run it there and publish again
+    else if (action.id === "review_period" && action.objectId) onOpen(action.objectId, action.runId);  // the review is in the allocation's Work
+    else if (action.id === "republish" && action.objectId) onOpen(action.objectId, action.runId);  // a failure a retry cannot mend: run it there and publish again
     else if (action.id === "switch_version" && action.versionId && subject.id) void said(route(ctx, "POST", at_`/objects/${subject.id}/library-version`, {versionId: action.versionId}), t("{name} now pins the newer version; run it again to see the difference", { name: subject.name }));
     else if (subject.versionId) onOpenVersion(subject.versionId); else open(item);
   };

@@ -112,14 +112,23 @@ def compare_figure(summaries):
 
 
 def epoch_figure(summary):
-    """`model.work.epochs`: the training and validation loss by epoch of the window now training, with the best epoch marked."""
+    """`model.work.epochs`: the training and validation loss/IC by epoch of the window now training, with the best epoch marked."""
     key = "model.work.epochs"
     progress = summary.get("progress") or {}
     curve = progress.get("curve") or {"train": [], "valid": []}
+    params = summary.get("params") or {}
+    algo = summary.get("algo") or params.get("algorithm") or ""
+    metric = params.get("nn_metric") or ("ic" if algo in ("igmtf", "hist", "tra", "add") else "loss")
+    if metric == "ric":
+        train_name, valid_name = "Training rank IC", "Validation rank IC"
+    elif metric == "ic":
+        train_name, valid_name = "Training IC", "Validation IC"
+    else:
+        train_name, valid_name = "Training loss", "Validation loss"
     x = list(range(1, len(curve["valid"]) + 1))
-    traces = [{"type": "scatter", "mode": "lines", "name": "Training loss", "x": x, "y": curve["train"][:len(x)], "hovertemplate": "Epoch %{x}<br>Training loss %{y:.4f}<extra></extra>",
+    traces = [{"type": "scatter", "mode": "lines", "name": train_name, "x": x, "y": curve["train"][:len(x)], "hovertemplate": f"Epoch %{{x}}<br>{train_name} %{{y:.4f}}<extra></extra>",
                "meta": {"role": "benchmark", "key": key}},
-              {"type": "scatter", "mode": "lines", "name": "Validation loss", "x": x, "y": curve["valid"], "hovertemplate": "Validation loss %{y:.4f}<extra></extra>",
+              {"type": "scatter", "mode": "lines", "name": valid_name, "x": x, "y": curve["valid"], "hovertemplate": f"{valid_name} %{{y:.4f}}<extra></extra>",
                "meta": {"role": "main", "key": key}}]
     shapes = []
     best = progress.get("bestEpoch")

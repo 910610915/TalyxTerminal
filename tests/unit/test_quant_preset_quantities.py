@@ -29,7 +29,7 @@ class Instrument:
 
 def preset(monkeypatch, kind, increment):
     q = ModuleType('talyx_quant')
-    q.Strategy = type('Strategy', (), {})
+    q.Strategy = type('Strategy', (), {'rebalance_to': talyx_quant._rebalance_to})
     q.library_param = lambda _name, _default, **_kw: 'signal'
     q.param = lambda _name, default, **_kw: default
     q.choice = lambda _name, default, _options, **_kw: default
@@ -52,7 +52,7 @@ def preset(monkeypatch, kind, increment):
     strategy.open_orders = lambda: []
     strategy.orders = []
     strategy.submit_order = strategy.orders.append
-    strategy.order_factory = SimpleNamespace(market=lambda identity, side, amount: (identity, side, amount))
+    strategy.order_factory = SimpleNamespace(market=lambda identity, side, amount, **_kw: (identity, side, amount))
     return strategy, instrument
 
 

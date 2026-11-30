@@ -13,7 +13,7 @@ export interface VersionRow {
 export interface LibraryRow {
   itemId: string; name: string; kind: "factor" | "model" | "allocation" | "data"; createdAt: number; updatedAt: number;
   state: string; stateLabel: string; stateCount: number; attention: boolean; versions: VersionRow[]; producing: number[]; users: number; usersList: {name: string; kind: string; version: number}[];
-  shownVersion: number | null; shownVersionId: string | null; freq: string; measure: string | null; universe: string | null; auto: boolean; latestPeriod: number | null; latestNames: number | null; last20: Last20[];
+  shownVersion: number | null; shownVersionId: string | null; freq: string; periodFreq?: string; measure: string | null; universe: string | null; auto: boolean; latestPeriod: number | null; latestNames: number | null; last20: Last20[];
   published: number | null; after: number | null; collecting: boolean; collectingNeed: number; settled: number; settledDays: number; pending: number;
   origin: {objectId: string | null; runId: string | null; objectName: string | null; objectKind: string; runNumber?: number | null} | null; oneOff: boolean;
   inputs: {name: string; version: number; versionId: string; state: string}[]; nextDue: number | null;

@@ -130,7 +130,7 @@ class TushareSource(MeteredSource):
         if stop <= start:
             return empty_history("source_has_none")
         chunk_end = min(stop, start + _SPAN_DAYS * DAY_NS)
-        fields, items = await self._call("daily", {"ts_code": target.code_at(), "start_date": _day(start),
+        fields, items = await self._call("daily", {"ts_code": target.code_at(start), "start_date": _day(start),
                                                    "end_date": _day(chunk_end - 1)})
         columns = bars.window(_columns(fields, items), start, chunk_end)
         history = History(columns, next=chunk_end if chunk_end < stop else None)
@@ -177,9 +177,11 @@ def _columns(fields: list[str], items: list[list], *, keep_code: bool = False) -
 
 def _error(code, message: str) -> MarketError:
     text = f"Tushare {code}: {message}"[:300]
-    if "每分钟" in message:
+    if "\u6bcf\u5206\u949f" in message:
         return MarketError("rate_limited", text, source_id="tushare", retry_at=now_ns() + 60 * NS)
-    if "每天" in message or "每小时" in message:
+    if "\u6bcf\u5c0f\u65f6" in message:
+        return MarketError("rate_limited", text, source_id="tushare", retry_at=now_ns() + 3600 * NS)
+    if "\u6bcf\u5929" in message:
         tomorrow = datetime.combine(date.today() + timedelta(days=1), datetime.min.time(), UTC)
         return MarketError("rate_limited", text, source_id="tushare", retry_at=int(tomorrow.timestamp()) * NS)
     if str(code) in ("40101", "-2001") or "token" in message.lower():

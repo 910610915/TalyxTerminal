@@ -106,7 +106,7 @@ export class IndicatorView {
     this.outputs = [];
     this.host = null;
     this.firstSeries = null;
-    this.view.setBarColors(null);
+    this.view.setBarColors(this, null);
     this.markerRows = [];
   }
 
@@ -406,9 +406,9 @@ export class IndicatorView {
 
   private barColors(items: PineMeta[]): Output {
     return {
-      all: () => this.view.setBarColors(index => this.colorOf(items, index)),
+      all: () => this.view.setBarColors(this, index => this.colorOf(items, index)),
       from: start => this.view.repaintBars(start),
-      dispose: () => this.view.setBarColors(null),
+      dispose: () => this.view.setBarColors(this, null),
     };
   }
 

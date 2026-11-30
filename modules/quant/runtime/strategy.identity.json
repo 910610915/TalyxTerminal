@@ -1,14 +1,14 @@
 {
   "engine": "Nautilus Trader",
-  "version": "2.0.0rc8+talyx.20",
+  "version": "2.0.0rc8+talyx.21",
   "sourceCommit": "d53849b216e20f2c122ca01b4dd0da377638b186",
   "wheel": {
-    "filename": "nautilus_trader-2.0.0rc8+talyx.20-cp313-cp313-win_amd64.whl",
-    "sha256": "88873e8fb6eb77b38f7371c404c53e4c4844d689d7f5268524fddc4ce0525c42",
-    "byteSize": 76011350
+    "filename": "nautilus_trader-2.0.0rc8+talyx.21-cp313-cp313-win_amd64.whl",
+    "sha256": "cc1ccc9239f8362310ec47c16d5732cbceee70f5cf98d590b8fe819576bbe1c3",
+    "byteSize": 76008199
   },
   "nativeBinary": {
-    "nautilus_trader/_libnautilus.cp313-win_amd64.pyd": "8716b56cc775698a6ae0cf387ca35d92b3913fe5006d67dfd0c985a912f00284"
+    "nautilus_trader/_libnautilus.cp313-win_amd64.pyd": "113d085d62d6fb6d251d89f6169bdb3f878206fd61a4daf9ec1bf3e946d5ece1"
   },
   "python": "3.13.13",
   "scope": "Complete native runtime for backtests, strategies and the credential-owning account executor.",
@@ -35,19 +35,19 @@
   ],
   "licenseId": "LGPL-3.0-only",
   "sourceArchive": {
-    "filename": "nautilus-trader-2.0.0rc8+talyx.20-source.tar.gz",
-    "sha256": "091ad95e0746315eecbfcc15d3e36504eeb8b05b8405317e669c2e44d94b645f",
-    "byteSize": 13109134,
+    "filename": "nautilus-trader-2.0.0rc8+talyx.21-source.tar.gz",
+    "sha256": "90a2a175a558eeff6c83949d4719eaad72925c8ba960d4dfab924878c9203edf",
+    "byteSize": 13107894,
     "sourceFiles": 4201
   },
   "validationPending": [],
   "acceptanceState": "accepted",
   "validation": {
-    "date": "2026-11-01",
-    "nativeStockChecks": 56,
+    "date": "2026-11-30",
+    "nativeStockChecks": 62,
     "cashFeeRegressionChecks": 6,
     "referenceAndCallbackChecks": 8,
-    "coverage": "MARK/INDEX backtest, live Sandbox and downtime matching; preserved protection and author callback boundaries; stock execution and recovery, cash fee regressions"
+    "coverage": "MARK/INDEX backtest, live Sandbox and downtime matching; preserved protection and author callback boundaries; stock execution, US/HK margin shorting with CN T+1 restriction, priceScale lot/per-share commission alignment, STAR odd-lot sell-all, and cash fee regressions"
   },
-  "baseVersion": "2.0.0rc8+talyx.18"
+  "baseVersion": "2.0.0rc8+talyx.20"
 }

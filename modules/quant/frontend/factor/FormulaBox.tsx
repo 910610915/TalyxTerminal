@@ -38,16 +38,17 @@ export function highlight(text: string, error: FormulaError | null): ReactNode[]
 const fromText = (from: string | number) => typeof from === "number" || /^\d{10,}$/.test(String(from)) ? t("from {date}", { date: my(Number(from)) }) : t("from {date}", { date: from });
 
 /** The fields a formula can read for these names: only what Market gives (one it does not give is named where a formula uses it), by group, with where its data start. */
-export function FieldList({fields, onPick}: {fields: FactorFields["fields"]; onPick(name: string): void}) {
+export function FieldList({fields, onPick, emptyNote}: {fields: FactorFields["fields"]; onPick(name: string): void; emptyNote?: string | null}) {
   const groups = new Map<string, FactorFields["fields"]>();
   for (const field of fields.filter(item => !item.unavailable)) groups.set(field.group, [...(groups.get(field.group) ?? []), field]);
+  if (groups.size === 0 && emptyNote) return <div className="fx-fields"><div className="fx-empty">{emptyNote}</div></div>;
   return <div className="fx-fields">{[...groups.entries()].map(([group, items]) => <div key={group}><h5>{group}</h5><table className="fx-g"><tbody>
     {items.map(field => <tr key={field.name} onClick={() => onPick(field.name)}><td className="l fx-fname">{field.name}</td><td className="l">{field.label}</td>
       <td className="l fx-t3 fx-fnote">{field.from !== undefined ? fromText(field.from) : ""}</td></tr>)}</tbody></table></div>)}</div>;
 }
 
-export function FormulaBox({value, error, fields, onChange, onRun, onToCode, focusKey, label = t("Formula"), placeholder = t("Formula, e.g. -Ref($close, 5) / $close")}: {
-  value: string; error: FormulaError | null; fields: FactorFields | null;
+export function FormulaBox({value, error, fields, fieldsError, onChange, onRun, onToCode, focusKey, label = t("Formula"), placeholder = t("Formula, e.g. -Ref($close, 5) / $close")}: {
+  value: string; error: FormulaError | null; fields: FactorFields | null; fieldsError?: string | null;
   onChange(value: string): void; onRun(): void; /** Without it there is no To code (a label or a weight is not turned into code). */ onToCode?(): void;
   /** Changes when the main field should take focus (a new, empty factor). */
   focusKey?: string; label?: string; placeholder?: string;
@@ -84,7 +85,7 @@ export function FormulaBox({value, error, fields, onChange, onRun, onToCode, foc
           onKeyDown={event => {if (event.key === "Enter") {event.preventDefault(); onRun();}}} />
       </div>
       <TxPopover open={fieldsOpen} onOpenChange={setFieldsOpen} label={t("Fields")} size="wide" align="end" trigger={<TxButton size="sm" variant="quiet">{t("Fields")}</TxButton>}>
-        <FieldList fields={fields?.fields ?? []} onPick={insert} />
+        <FieldList fields={fields?.fields ?? []} onPick={insert} emptyNote={fieldsError ?? fields?.limits?.[0]?.text ?? null} />
       </TxPopover>
       <TxPopover open={functions} onOpenChange={setFunctions} label={t("Functions")} className="fx-fns"
         trigger={<TxButton size="sm" variant="quiet">{t("Functions")}</TxButton>}>

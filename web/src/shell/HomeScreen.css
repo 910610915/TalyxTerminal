@@ -163,3 +163,21 @@
 .talyx-home-community-sub { display: block; margin-top: var(--tx-space-2-quarter); font-size: var(--tx-size-sm); color: var(--tx-text-3); }
 /* Inside the workspace card the ring is drawn inside the row, which the card's rounded clip would cut. */
 #talyx-layout-manager-candidate .talyx-home-card :is(.talyx-home-head, .talyx-home-body):focus-visible { outline-offset: calc(-2 * var(--tx-hairline)); }
+
+@media (max-width: 760px) {
+  #talyx-layout-manager-candidate .talyx-home {
+    --talyx-home-pad-side: var(--tx-space-5);
+    --talyx-home-pad-top: var(--tx-space-5);
+    --talyx-home-pad-bottom: var(--tx-space-5);
+    --talyx-home-clock-width: 100%;
+    --talyx-home-hm: clamp(44px, 11vw, 68px);
+    --talyx-home-cards-height: auto;
+    justify-content: flex-start;
+    gap: var(--tx-space-6);
+    overflow-y: auto;
+  }
+  .talyx-home-today { flex-wrap: wrap; }
+  .talyx-home-zones { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .talyx-home-cards { grid-template-columns: 1fr; }
+  #talyx-layout-manager-candidate .talyx-home-card { min-height: 220px; }
+}

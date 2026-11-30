@@ -437,7 +437,7 @@ commands?: ([{
 }
 export interface ChartChange {
 kind: ("selection" | "chart_type" | "indicator" | "drawing" | "comparison" | "layer")
-layer?: (ResearchLayer | null)
+layer?: (ResearchLayer | FileRef | null)
 id?: (string | null)
 symbol?: (string | null)
 /**
@@ -446,7 +446,11 @@ symbol?: (string | null)
 timeframe?: (string | null)
 priceBasis?: (("last" | "mark" | "index") | null)
 adjustment?: (("raw" | "split" | "split_dividend") | null)
+adjustmentAnchor?: (("latest" | "earliest") | null)
 chartType?: (("candles" | "hollow_candles" | "bars" | "line" | "line_markers" | "step_line" | "area" | "hlc_area" | "baseline" | "columns" | "high_low" | "heikin_ashi" | "renko" | "kagi" | "point_figure" | "line_break" | "range") | null)
+projection?: ({
+[k: string]: unknown
+} | null)
 name?: (string | null)
 params?: ({
 [k: string]: unknown
@@ -454,6 +458,9 @@ params?: ({
 paneId?: (string | null)
 label?: (string | null)
 visible?: (boolean | null)
+styles?: ({
+[k: string]: unknown
+} | null)
 tool?: (string | null)
 points?: (DrawingPoint[] | null)
 text?: (string | null)
@@ -461,6 +468,9 @@ style?: ({
 [k: string]: unknown
 } | null)
 settings?: ({
+[k: string]: unknown
+} | null)
+visibility?: ({
 [k: string]: unknown
 } | null)
 locked?: (boolean | null)

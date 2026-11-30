@@ -11,7 +11,7 @@ const ownerKind: Record<string, string> = { Chat: t("Chat"), Bot: t("Bot") };
 const months = () => Array.from({length:12},(_,n)=>{const now=new Date();return new Date(now.getFullYear(),now.getMonth()-n,1);});
 const monthId = (d:Date) => d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0");
 const monthLabel = (d:Date) => d.toLocaleDateString(intlLocale(),{month:"long",year:"numeric"});
-const money = (n:number,currency:string) => `${n.toLocaleString("en-US", {minimumFractionDigits:2, maximumFractionDigits:2})} ${currency}`;
+const money = (n:number,currency:string) => `${n.toLocaleString("en-US", n > 0 && n < 0.01 ? {minimumFractionDigits:4, maximumFractionDigits:4} : {minimumFractionDigits:2, maximumFractionDigits:2})} ${currency}`;
 const count = (n:number) => n.toLocaleString("en-US");
 
 export function SpendingPage({ctx,limit=false}:{ctx:ModuleContext;limit?:boolean}) {

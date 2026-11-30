@@ -183,24 +183,76 @@ class Input:
     note: str | None = None
 
 
-def library_table(panel, path, *, opens=None):
-    """A library version's values (label, column, value, availableAt) as a table on the panel, and how many bars were known only after
-    the next open (the label's start)."""
+def _bar_deadlines(panel, opens, reach):
+    """Per-bar decision deadline timestamp (ms) and mask of bars that have a tradeable deadline in this panel."""
+    n = len(panel.labels)
+    start = (reach or {}).get("start") or {"bar": 1, "at": "open"}
+    start_bar = int(start.get("bar", 1))
+    at = start.get("at", "open")
+    if start_bar == 0 and at == "open":
+        return np.asarray(opens, dtype="int64"), np.ones(n, dtype=bool)
+    if start_bar == 0 and at == "close":
+        closes = getattr(panel, "close_times", None)
+        if closes is not None and len(closes) == n:
+            return np.asarray(closes, dtype="int64"), np.ones(n, dtype=bool)
+        idx = np.arange(n)
+        has = idx + 1 < n
+        deadlines = np.asarray(opens, dtype="int64")[np.minimum(idx + 1, max(n - 1, 0))]
+        return deadlines, has
+    idx = np.arange(n)
+    has = idx + start_bar < n
+    deadlines = np.asarray(opens, dtype="int64")[np.minimum(idx + start_bar, max(n - 1, 0))]
+    return deadlines, has
+
+
+def library_table(panel, path, *, opens=None, cutoff=None, reach=None):
+    """A library version's values (label, column, value, availableAt) as a causally aligned table on the panel,
+    and how many bars were known only after the label started."""
     rows = pd.read_parquet(path)
+    if cutoff is not None and "availableAt" in rows:
+        rows = rows[rows["availableAt"] <= int(cutoff)]
     position = {int(label): index for index, label in enumerate(panel.labels)}
     where = {column: index for index, column in enumerate(panel.columns)}
     row = rows["label"].map(position)
     col = rows["column"].map(where)
     keep = row.notna() & col.notna()
     table = np.full(panel.shape, np.nan)
-    table[row[keep].astype(int).to_numpy(), col[keep].astype(int).to_numpy()] = rows["value"][keep].to_numpy(dtype=float)
+    if not keep.any():
+        return table, 0
+    idx = row[keep].astype(int).to_numpy()
+    cols = col[keep].astype(int).to_numpy()
+    vals = rows["value"][keep].to_numpy(dtype=float)
     late = 0
-    if "availableAt" in rows and opens is not None:
-        index = row[keep].astype(int).to_numpy()
-        # the last bar has no next open in the panel (its label lies beyond the data): it cannot be late for a label it does not have
-        has_next = index + 1 < len(opens)
-        next_open = opens[np.minimum(index + 1, len(opens) - 1)]
-        late = int(np.sum((rows["availableAt"][keep].to_numpy() > next_open) & has_next))
+    if "availableAt" in rows and opens is not None and len(opens) == len(panel.labels):
+        avail = rows["availableAt"][keep].to_numpy(dtype="int64")
+        deadlines, has_deadline = _bar_deadlines(panel, opens, reach)
+        is_late = (avail > deadlines[idx]) & has_deadline[idx]
+        late = int(np.sum(is_late))
+        # Causally place each row at the first bar >= label whose decision deadline is >= availableAt.
+        # On-time rows (and rows on trailing bars with no later deadline) stay at idx; late rows shift forward.
+        valid_bars = np.flatnonzero(has_deadline)
+        valid_deadlines = deadlines[valid_bars]
+        target = idx.copy()
+        if late:
+            late_pos = np.flatnonzero(is_late)
+            if len(valid_deadlines):
+                found = np.searchsorted(valid_deadlines, avail[late_pos], side="left")
+                in_range = found < len(valid_bars)
+                mapped = np.full(len(late_pos), -1, dtype=int)
+                mapped[in_range] = np.maximum(valid_bars[found[in_range]], idx[late_pos[in_range]])
+                target[late_pos] = mapped
+            else:
+                target[late_pos] = -1
+        usable = target >= 0
+        if usable.any():
+            # Sort by (target, original label, availableAt) so a newer bar's on-time value wins over an older late row.
+            order = np.lexsort((avail[usable], idx[usable], target[usable]))
+            t_ord = target[usable][order]
+            c_ord = cols[usable][order]
+            v_ord = vals[usable][order]
+            table[t_ord, c_ord] = v_ord
+    else:
+        table[idx, cols] = vals
     return table, late
 
 
@@ -219,7 +271,19 @@ def run_values(panel, path):
     return table
 
 
-def input_tables(panel, inputs, *, code=None, columns=None):
+def input_known_at_open0(item):
+    """Whether an input's value on bar t is already known at bar t's open (before bar t closes)."""
+    if item.formula is None:
+        return False
+    from . import formula as F
+    try:
+        reads = F._reads(F.parse(item.formula), item.formula)
+    except F.FormulaError:
+        return False
+    return bool(reads) and all(high < 0 or (high == 0 and field == "$open") for field, _low, high in reads)
+
+
+def input_tables(panel, inputs, *, code=None, columns=None, cutoff=None, reach=None):
     """{feature name: table} of every input, in input order, and each input with the features it added and what it left out."""
     from . import formula as F
     tables = {}
@@ -242,11 +306,11 @@ def input_tables(panel, inputs, *, code=None, columns=None):
                 raise DataError("an input cannot be computed", f"{item.name}: {error.message}", input=item.id) from error
             found = {item.name: values}
         elif item.source in ("library", "value"):
-            table, late = library_table(panel, item.path, opens=_open_times(panel))
+            table, late = library_table(panel, item.path, opens=_open_times(panel), cutoff=cutoff, reach=reach)
             found = {item.name: table}
             if late:
                 item.ready = "late"
-                item.note = f"{late} values became known after the next open (the label's start)"
+                item.note = f"{late} values became known after the label starts"
         elif item.source == "run":
             found = {item.name: run_values(panel, item.path)}
         elif item.source == "code":
@@ -316,7 +380,7 @@ def _day_median(x):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         median = np.nanmedian(x, axis=1, keepdims=True)
-    return np.where(np.isnan(x), np.broadcast_to(median, x.shape), x)
+    return np.where(np.isnan(x), np.nan_to_num(median), x)
 
 
 def _industry_median(x, industry):
@@ -371,8 +435,16 @@ def _day_mean(x):
 
 
 def warmup_of(inputs, reach):
-    """The bars before the first one that the data needs: what the built-in sets need, and what the label's rolling windows take back."""
-    return max([WARMUP.get(item.ref, 0) for item in inputs if item.source == "builtin"] + [int(reach["back"])])
+    """The bars before the first one that the data needs: built-in sets, formula lookbacks, and the label's rolling windows."""
+    from . import formula as F
+    back = [WARMUP.get(item.ref, 0) for item in inputs if item.source == "builtin"] + [int(reach["back"])]
+    for item in inputs:
+        if item.formula:
+            try:
+                back.append(int(F._back(F.parse(item.formula), item.formula)))
+            except F.FormulaError:
+                pass
+    return max(back)
 
 
 def process_day(x, panel, settings):
@@ -480,12 +552,11 @@ def split_form(source):
 
 
 def held(frame, close=None):
-    """Prices held over a halt until the name trades again, as the factor's returns hold them: its first bar back carries the whole move over the
-    halt. After its last price (delisted, or the source has none after) the name is out at its last close (`close`, else its own last price) and earns
-    nothing after, as the factor's forward returns hold it (metrics.held): a label reaching past it is the move to that price, not missing."""
-    inside = frame.bfill().notna()
-    last = (frame if close is None else close.where(frame.notna())).ffill()  # the close of its last bar
-    return frame.ffill().where(inside, last)
+    """Prices held over a halt or after delisting: forward-fill the last traded close (`close`, else `frame`) without peeking ahead."""
+    if close is None:
+        return frame.ffill()
+    last_close = close.combine_first(frame).where(frame.notna()).ffill()
+    return frame.where(frame.notna(), last_close)
 
 
 def label_of(panel, source):
@@ -509,7 +580,7 @@ def label_of(panel, source):
     tables = dict(panel.tables())
     tables["$open"] = held(tables["$open"], tables["$close"])
     tables["$close"] = held(tables["$close"])
-    values = F.evaluate(source, F.Context(tables, panel.industry), ahead=True).to_numpy(dtype=float)
+    values = F.evaluate(source, F.Context(tables, panel.industry), ahead=True).to_numpy(dtype=float, copy=True)
     values[~np.isfinite(values)] = np.nan
     return values
 
@@ -661,7 +732,7 @@ def layout(labels, split, ahead, *, warmup, held_out=None, last_label=None):
 class ModelData:
     """The data set of one run: the tensor of processed inputs, the label, the rows, and the windows."""
 
-    def __init__(self, panel, inputs, settings, *, code=None, columns=None, held_out=None):
+    def __init__(self, panel, inputs, settings, *, code=None, columns=None, held_out=None, cutoff=None):
         self.panel, self.settings, self.inputs = panel, settings, inputs
         from . import formula as F
         self.label_formula = label_formula(settings["label"])
@@ -671,9 +742,37 @@ class ModelData:
         self.gap_ahead = max([self.reach["ahead"]] + [F.reach(F.parse(item, ahead=True), item)["ahead"] for item in self.aux or []])
         self.horizon = self.reach["ahead"] - self.reach["start"]["bar"]  # bars from where the label starts to the furthest it reads
         self.days = self.horizon
-        tables = input_tables(panel, inputs, code=code, columns=columns)
+        tables = input_tables(panel, inputs, code=code, columns=columns, cutoff=cutoff, reach=self.reach)
         if not tables:
             raise DataError("has no inputs", "Add at least one input: a library factor, a factor run, a built-in set or a Market series.")
+        has_opens = getattr(panel, "open_times", None) is not None and len(panel.open_times) == len(panel.labels)
+        if self.reach["start"] == {"bar": 0, "at": "open"}:
+            # Close-computed features on bar t are not known at bar t's open: shift them forward by 1 bar
+            # so training never aligns day t's close features with day t's intraday return (open[t] -> close[t]).
+            # Library inputs with panel open_times were already causally aligned in library_table().
+            for item in inputs:
+                if item.source == "library" and has_opens:
+                    continue
+                if not input_known_at_open0(item):
+                    for name in item.features:
+                        shifted = np.full_like(tables[name], np.nan)
+                        if len(shifted) > 1:
+                            shifted[1:] = tables[name][:-1]
+                        tables[name] = shifted
+                    item.ready = "late"
+                    item.note = item.note or "Known at bar 0's close, after the label starts at bar 0's open (shifted 1 bar)"
+        elif self.reach["start"] == {"bar": 0, "at": "close"}:
+            # Post-close or next-close features are not yet known at bar t's close: shift them forward by 1 bar.
+            for item in inputs:
+                if item.source == "library" and has_opens:
+                    continue
+                if item.ready in ("late", "next_close"):
+                    for name in item.features:
+                        shifted = np.full_like(tables[name], np.nan)
+                        if len(shifted) > 1:
+                            shifted[1:] = tables[name][:-1]
+                        tables[name] = shifted
+                    item.note = item.note or "Known after bar 0's close, after the label starts (shifted 1 bar)"
         self.features = list(tables)
         raw = np.stack([tables[name] for name in self.features], axis=2).astype(np.float32)
         self.coverage_raw = raw

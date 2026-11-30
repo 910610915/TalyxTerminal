@@ -70,7 +70,7 @@ const baseCss = `
 /* ── Buttons: flat pills with orange reserved for the primary action ───────────────── */
 .tx-btn {
   height: var(--tx-button); padding: 0 var(--tx-space-3); border-radius: var(--tx-radius-pill);
-  display: inline-flex; align-items: center; justify-content: center; gap: var(--tx-space-1-half); flex: none;
+  display: inline-flex; align-items: center; justify-content: center; gap: var(--tx-space-1-half); flex: 0 1 auto; min-width: 0; max-width: 100%;
   font-size: var(--tx-size-button); font-weight: var(--tx-weight-medium); line-height: 1; white-space: nowrap;
   cursor: pointer; color: var(--tx-text);
   background: var(--tx-white-04);

@@ -16,11 +16,35 @@ export class WorkspaceContextRuntime {
     return () => { hooks!.delete(hook); };
   }
   /** After a Save each module persists what it captured: each of its panels' own state, as its captureState gave it
-      (the saved panels are `module:<owner>` envelopes around that state). */
-  async saved(input: { workspaceId: string; snapshotId: string; panels: ReadonlyArray<{ kind: string; state: unknown }> }): Promise<void> {
+      (the saved panels are `module:<owner>` envelopes around that state). Runs every module so successful ones keep
+      their persisted state; if any fail, throws a combined error naming every failed module and reason. */
+  async saved(
+    input: { workspaceId: string; snapshotId: string; panels: ReadonlyArray<{ kind: string; state: unknown }> },
+    displayName?: (owner: string) => string,
+  ): Promise<void> {
+    const failures: Array<{ owner: string; reason: string }> = [];
     for (const [owner, hooks] of this.savedHooks) {
-      const panels = input.panels.filter(panel => panel.kind === `module:${owner}`).map(panel => copy((panel.state as { state: Json }).state));
-      for (const hook of hooks) await hook({ workspaceId: input.workspaceId, snapshotId: input.snapshotId, panels });
+      const panels = input.panels
+        .filter(panel => panel.kind === `module:${owner}`)
+        .map(panel => {
+          const raw = panel.state;
+          const inner = raw && typeof raw === "object" && "state" in raw ? (raw as { state?: Json }).state ?? null : null;
+          return copy(inner);
+        });
+      for (const hook of hooks) {
+        try {
+          await hook({ workspaceId: input.workspaceId, snapshotId: input.snapshotId, panels });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String((error as { message?: unknown })?.message ?? error);
+          failures.push({ owner, reason: message });
+        }
+      }
+    }
+    if (failures.length > 0) {
+      const summary = failures
+        .map(({ owner, reason }) => `${displayName ? displayName(owner) : owner}: ${reason}`)
+        .join("; ");
+      throw new Error(summary);
     }
   }
   context(owner: string, own: <T>(source: SignalSource<T>) => SignalSource<T>, observe: (release: () => void) => () => void): ModuleWorkspaceContext {

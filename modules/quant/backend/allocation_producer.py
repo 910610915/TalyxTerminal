@@ -43,7 +43,7 @@ class AllocationProducer:
             instruments = {item["column"]: item["instrumentId"] for item in info["instruments"]}
             present = {int(label) for label in bars["label"].unique()}
             labels = sorted(int(label) for label in bars["label"].unique() if (after if after is not None else -1) < int(label) <= through)
-            held = await asyncio.to_thread(self.library.store.frame, version["id"], datetime=after, columns=["instrument", "field", "value"]) if after is not None else None
+            held = await asyncio.to_thread(self.library.store.frame, version["id"], datetime=after, columns=["instrument", "field", "value"], latest=True) if after is not None else None
             by_column = {identity: column for column, identity in instruments.items()}
             last = None
             if held is not None and not held.empty:
@@ -83,7 +83,7 @@ class AllocationProducer:
 
     def last_rebalance(self, version_id, after, weights, by_column):
         """The bar the weights the version holds took effect: the oldest of the run of bars that carry exactly them."""
-        frame = self.library.store.frame(version_id, field="weight", columns=["datetime", "instrument", "value"]).sort_values("datetime")
+        frame = self.library.store.frame(version_id, field="weight", columns=["datetime", "instrument", "value"], latest=True).sort_values("datetime")
         label = after
         for stamp, group in reversed(list(frame.groupby("datetime"))):
             current = {by_column.get(row.instrument, row.instrument): float(row.value) for row in group.itertuples()}

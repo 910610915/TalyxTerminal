@@ -43,7 +43,7 @@ export function AfterTable({measure, kind, published, after, collecting, need, a
   }
   const delta = (now: number | null | undefined, then: number | null | undefined, digits: number) => hidden || now == null || then == null ? "" : sgn(now - then, digits);
   return <><TxTable className="lb-pt"><colgroup><col /><col style={{width: 78}} /><col style={{width: 82}} /><col style={{width: 88}} /></colgroup>
-    <thead><tr><TxTh /><TxTh align="right">{t("Published")}</TxTh><TxTh align="right">{t("After")}</TxTh><TxTh align="right">{t("Change")}</TxTh></tr></thead>
+    <thead><tr><TxTh /><TxTh align="right" title={t("Daily cross-sectional Rank IC recorded at publication")}>{t("Published")}</TxTh><TxTh align="right" title={t("Settled daily cross-sectional Rank IC since publication")}>{t("After")}</TxTh><TxTh align="right">{t("Change")}</TxTh></tr></thead>
     <tbody>
       <Row label={measure ?? t("Rank IC")} a={signed(published?.value, 4)} b={hidden || after?.value == null ? "" : weak ? <span className="lb-watch">{sgn(after.value, 4)}</span> : signed(after.value, 4)} d={hidden ? "" : <span className={tone((after?.value ?? 0) - (published?.value ?? 0))}>{delta(after?.value, published?.value, 4)}</span>} />
       {(published?.se != null || (!hidden && after?.se != null)) && <Row label={t("Standard error")} a={published?.se == null ? "" : `± ${nf(published.se, 4)}`} b={hidden || after?.se == null ? "" : `± ${nf(after.se, 4)}`} title={t("Daily IC, adjusted for the overlapping horizon")} />}
@@ -123,7 +123,7 @@ export function ItemOverview({detail, version, need, metric, span, period, handl
         {drawn && <ItemFigures figures={figures} />}</section>
       <div>{table}</div>
     </div>}
-    {periods.length > 0 ? <><div className="lb-sub"><b>{t("Production")}</b><span>{t("last {count} {freq}", { count: Math.min(60, periods.length), freq: periodUnit(detail.summary.freq, Math.min(60, periods.length)) })}</span><span className="lb-sp" />
+    {periods.length > 0 ? <><div className="lb-sub"><b>{t("Production")}</b><span>{t("last {count} {freq}", { count: Math.min(60, periods.length), freq: periodUnit(detail.summary.periodFreq ?? detail.summary.freq, Math.min(60, periods.length)) })}</span><span className="lb-sp" />
         <span>{version.state === "producing" && !version.auto ? t("auto-update off") : version.state === "producing" ? (detail.nextDue ? (detail.nextDue.why === "retry" ? t("next retry {at}", { at: new Date(detail.nextDue.at).toISOString().slice(0, 10) === new Date().toISOString().slice(0, 10) ? hm(detail.nextDue.at) : at(detail.nextDue.at) }) : t("next {at}", { at: new Date(detail.nextDue.at).toISOString().slice(0, 10) === new Date().toISOString().slice(0, 10) ? hm(detail.nextDue.at) : at(detail.nextDue.at) })) : "") : (version.stoppedAt ? t("stopped {stoppedAt} by you", { stoppedAt: mdy(version.stoppedAt) }) : t("stopped by you"))}</span></div>
       <div className="lb-prodrow"><div className="lb-stripcol"><ProductionStrip periods={periods} selected={period === null ? periods.length - 1 : selected} onSelect={index => handlers.onPeriod(periods[index].label)} />
         <div className="lb-scap"><span>{md(periods[0].label)}</span><span>{md(periods[periods.length - 1].label)}</span></div></div>

@@ -190,9 +190,33 @@ def routes(ctx: Context):
     app = FastAPI()
     app.include_router(router)
 
+    _HTTP_STATUS = {
+        "not_found": 404,
+        "conflict": 409,
+        "busy": 409,
+        "permission_denied": 403,
+        "rate_limited": 429,
+        "unavailable": 503,
+        "kernel_dead": 503,
+        "invalid_input": 400,
+        "no_data": 400,
+        "too_few_windows": 400,
+        "value_outside_declared": 400,
+        "no_held_out_period": 400,
+        "model_training_overlap": 400,
+        "series_missing": 400,
+        "no_conversion": 400,
+        "history_unavailable": 400,
+        "unsupported": 400,
+        "ambiguous": 400,
+        "deep_not_installed": 400,
+        "too_large": 400,
+        "model_not_callable": 400,
+    }
+
     @app.exception_handler(ContractError)
     async def failed(_request, error: ContractError):
-        status = {"not_found": 404, "conflict": 409, "invalid_input": 400, "permission_denied": 403}.get(error.code, 500)
+        status = _HTTP_STATUS.get(error.code, 500)
         return JSONResponse({"error": error.to_dict()}, status_code=status)
 
     async def workspace_of(scope, receive, send):
@@ -825,7 +849,7 @@ async def read_environments(input: m.ReadDeepEnvironmentInput, call: Call) -> r.
                task=True,
                examples=[{'variant': 'cpu'}])
 async def install_deep_environment(input: m.InstallDeepEnvironmentInput, call: Call) -> out.DeepEnvironment:
-    """Download and install the deep-learning environment with the chosen PyTorch build (cpu, cuda or xpu;
+    """Download and install the deep-learning environment with the chosen PyTorch build (cpu or cuda;
     read_environments says which this machine can use). A long task: the answer comes when it is installed."""
     return await serve("install_deep_environment", input, call)
 

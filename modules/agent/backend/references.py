@@ -47,7 +47,7 @@ class References:
                 if key not in panels:
                     return label or match[0]
                 kind, target, title = panels[key]
-                if not label or label == href or label == target.get("panelId"):
+                if not label or label == href or label == target.get("panelId") or label == target.get("objectId"):
                     label = title
             ref_id = uuid4().hex
             references.append({"id": ref_id, "kind": kind, "workspaceId": workspace, "target": target, "label": label, "href": href})

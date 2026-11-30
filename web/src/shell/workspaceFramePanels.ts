@@ -94,11 +94,15 @@ export function useFramePanels(ref: MutableRefObject<WorkspaceState | null>, com
 /** What the home window asks of this frame: whether it has unsaved changes, to save before closing, to go to a
     notification's panel, or to keep its unsaved changes in the tab before the page reloads for a restarted Host. */
 export function useFrameRequests(workspaceId: string, ref: MutableRefObject<WorkspaceState | null>, ready: boolean,
-  live: (current: WorkspaceState) => WorkspaceState, save: () => Promise<unknown>) {
+  live: (current: WorkspaceState) => WorkspaceState, save: (nameOverride?: string) => Promise<unknown>, flush?: () => Promise<void>) {
   useEffect(() => {
     if (!ready) return;
     const kernel = platformRuntime().kernel;
     const answer = async (request: FrameRequest): Promise<boolean> => {
+      if (request.flush) {
+        await flush?.();
+        return false;
+      }
       if (request.notificationNavigation) {
         const target: PanelNavigation = request.notificationNavigation;
         if (target.workspaceId !== workspaceId) throw new Error(t("This notification belongs to another workspace."));
@@ -106,10 +110,14 @@ export function useFrameRequests(workspaceId: string, ref: MutableRefObject<Work
         return false;
       }
       if (request.workspaceAction === "save") {
-        await save();
+        await save(request.name);
         if (unsaved(ref.current!)) throw new Error(t("The workspace has newer unsaved changes. Save again before closing."));
+        return false;
       }
-      return unsaved(ref.current!);
+      const decisions = kernel.prepareLeave("close");
+      const blocked = decisions.find(decision => decision.decision === "block");
+      if (blocked) throw new Error(blocked.message ?? t("A module is busy"));
+      return unsaved(ref.current!) || decisions.some(decision => decision.decision === "confirm");
     };
     const receive = (event: MessageEvent) => {
       if (event.origin !== location.origin || event.source !== window.parent || event.data?.channel !== workspaceWindowChannel || !event.data.requestId || event.data.command) return;
@@ -122,7 +130,7 @@ export function useFrameRequests(workspaceId: string, ref: MutableRefObject<Work
         }
         return;
       }
-      if (!(request.workspaceAction || request.notificationNavigation)) return;
+      if (!(request.workspaceAction || request.notificationNavigation || request.flush)) return;
       void answer(request).then(value => window.parent.postMessage({ channel: workspaceWindowChannel, requestId, unsaved: value }, location.origin),
         reason => window.parent.postMessage({ channel: workspaceWindowChannel, requestId, error: reason instanceof Error ? reason.message : String(reason) }, location.origin));
     };
@@ -133,5 +141,5 @@ export function useFrameRequests(workspaceId: string, ref: MutableRefObject<Work
       window.removeEventListener("message", receive);
       window.removeEventListener("talyx:reload-stashed", allowReload);
     };
-  }, [workspaceId, ready, live, ref, save]);
+  }, [workspaceId, ready, live, ref, save, flush]);
 }

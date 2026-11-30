@@ -169,24 +169,6 @@ class Sessions(m.CalendarSessionsOutput):
     nextCursor: str | None
 
 
-class Materials(Model):
-    materials: list[m.Material]
-    nextCursor: str | None
-
-
-class MaterialRows(Model):
-    material: m.Material
-    rows: list[
-        m.QuoteRow
-        | m.InstrumentDefinitionRow
-        | m.InstrumentTermRow1
-        | m.InstrumentTermRow2
-        | m.InstrumentTermRow3
-    ]
-    coverage: m.Coverage
-    nextCursor: str | None
-
-
 class FetchEstimate(Model):
     estimatedBytes: int
     freeBytes: int

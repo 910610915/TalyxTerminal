@@ -4,6 +4,7 @@ import { t } from "../i18n";
 import type { WheelEvent } from "react";
 import type { ModuleContext } from "@talyx/sdk";
 import { TxButton, TxIcon, TxIconButton, TxTooltip } from "@talyx/sdk";
+import { post } from "../api";
 import { commit, openOverlay, setUi, undo, useStore, chartAction } from "../store";
 import { PRICE_PANE, type Indicator, type Pane } from "../wire";
 import { TemplateMenu } from "./TemplateMenu";
@@ -44,7 +45,11 @@ export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext;
         panes: [...document.panes.filter(pane => pane.id === PRICE_PANE), ...content.panes as Pane[]] }])} />
     <span className="chart-tb-divider" />
     <TxButton variant="tool" size="sm" onClick={() => openOverlay(panelId, { kind: "alert", chartId })}><TxIcon name="bell" />{t("Alert")}</TxButton>
-    <TxButton variant="tool" size="sm" aria-pressed={replaying || picking} onClick={() => setUi(panelId, { replayPick: picking ? null : chartId })}><ChartGlyph name="replay" />{t("Replay")}</TxButton>
+    <TxButton variant="tool" size="sm" aria-pressed={replaying || picking}
+      onClick={() => {
+        if (replaying) void chartAction(chartId, () => post(ctx, "/replay/stop", { chartId }));
+        else setUi(panelId, { replayPick: picking ? null : chartId });
+      }}><ChartGlyph name="replay" />{t("Replay")}</TxButton>
     <span className="chart-tb-divider" />
     <TxTooltip label={t("Undo (Ctrl+Z)")}><TxIconButton variant="tool" size="sm" icon="undo" label={t("Undo")} disabled={!chart.canUndo} onClick={() => void step(false)} /></TxTooltip>
     <TxTooltip label={t("Redo (Ctrl+Y)")}><TxIconButton variant="tool" size="sm" icon="redo" label={t("Redo")} disabled={!chart.canRedo} onClick={() => void step(true)} /></TxTooltip>

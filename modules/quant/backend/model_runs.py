@@ -176,13 +176,14 @@ class ModelRuns:
         if since is not None:
             clauses.append("json_extract(content,'$.updatedAt')>?")
             values.append(since)
-        rows = self.records.db.execute("SELECT content FROM records WHERE " + " AND ".join(clauses) + " ORDER BY json_extract(content,'$.number') DESC LIMIT ?",
+        rows = self.records.db.execute("SELECT content FROM records WHERE " + " AND ".join(clauses) + " ORDER BY json_extract(content,'$.createdAt') DESC, json_extract(content,'$.number') DESC LIMIT ?",
                                        [*values, READ_LIMIT]).fetchall()
         return [json.loads(row[0]) for row in rows]
 
     def next_number(self, object_id):
         row = self.records.db.execute("SELECT MAX(json_extract(content,'$.number')) FROM records WHERE kind='qrun' AND json_extract(content,'$.objectId')=? "
-                                      "AND coalesce(json_extract(content,'$.modelRun'), json_extract(content,'$.pipeline'))=1", (object_id,)).fetchone()
+                                      "AND coalesce(json_extract(content,'$.modelRun'), json_extract(content,'$.pipeline'))=1 "
+                                      "AND coalesce(json_extract(content,'$.runKind'),'train')!='heldout'", (object_id,)).fetchone()
         return int(row[0] or 0) + 1
 
     def model(self, object_id):
@@ -283,13 +284,15 @@ class ModelRuns:
         held = P.held_out_of(data_settings, day_ms)
         concurrency = max(1, min(self.queue.cpus, len(groups)))
         threads = max(1, (os.cpu_count() or 2) // concurrency)
+        devices = await self.engine.packages.refresh_devices()
+        deep_info = self.engine.packages.deep_status(devices)
         job = {"output": str(folder / "output"), "data": {key: ready[key] for key in ("key", "barsPath", "info", "extrasPath")}, "inputs": inputs,
                "settings": P.settings_of(params), "algorithm": params.get("algorithm") or "", "params": P.algorithm_params(params), "threads": threads,
                "budget": self.queue.budget, "heldOut": held,
                "groups": [{"algorithm": group["params"].get("algorithm") or "", "params": P.algorithm_params(group["params"])} for group in groups],
                "calibration": self.calibration(object_id), "engineText": params.get("engine_params") or "",
-               "deepInstalled": self.engine.packages.deep_status()["installed"], "concurrency": concurrency,
-               "devices": self.engine.packages.devices()["nvidia"], "startFrom": self.start_from(params),
+               "deepInstalled": deep_info["installed"], "concurrency": concurrency,
+               "devices": devices["nvidia"], "startFrom": self.start_from(params),
                "concepts": await asyncio.to_thread(self.concept_file, params, ready["info"], made)}
         answer = await self.engine.call("model_check", job)
         answer.pop("talyx", None)
@@ -469,7 +472,8 @@ class ModelRuns:
         data = obj["settings"].get("data") or {}
         data = copy.deepcopy(await resolve_until(self.ctx, data, instruments=await self.data.calendar_items(data)))  # the day the data end, written into the run
         run = {**RUN_DEFAULTS, **(obj["settings"].get("run") or {})}
-        record = {"id": identity, "objectId": obj["id"], "objectKind": "model", "modelRun": True, "pipeline": pipeline, "name": obj["name"], "runKind": kind, "number": self.next_number(obj["id"]),
+        record = {"id": identity, "objectId": obj["id"], "objectKind": "model", "modelRun": True, "pipeline": pipeline, "name": obj["name"], "runKind": kind,
+                  "number": 0 if kind == "heldout" else self.next_number(obj["id"]),
                   "mode": mode, "workspaceId": self.store.workspace(), "state": state, "stage": stage, "createdAt": now, "startedAt": None, "endedAt": None,
                   "seconds": None, "settings": {"data": data, "params": copy.deepcopy(params), "run": run}, "values": values or {}, "batch": batch, "group": group,
                   "estimate": estimate or {}, "windowsTotal": windows_total, "windows": [], "progress": {"steps": [], "startedAt": now}, "numbers": None, "checks": None,
@@ -584,11 +588,11 @@ class ModelRuns:
             raise ContractError("unavailable", t("This run's frozen data is no longer available."))
         return ready
 
-    async def job(self, identity, ready):
+    async def job(self, identity, ready, *, available_cutoff=None):
         record = self.read(identity)
         directory = self.directory(identity)
         params = {**record["settings"]["params"], **(record.get("overrides") or {})}
-        inputs, pins = await P.prepare_inputs(self, params.get("inputs") or [], ready["info"], directory / "inputs")
+        inputs, pins = await P.prepare_inputs(self, params.get("inputs") or [], ready["info"], directory / "inputs", cutoff=available_cutoff)
         if record.get("pins") is None:
             self.update(identity, pins=pins)
         held = P.held_out_of(record["settings"]["data"], day_ms)
@@ -599,11 +603,14 @@ class ModelRuns:
         cutoff = None
         if record["runKind"] != "heldout" and data.get("frozenAt") and data.get("dataTo") is not None and data["dataTo"] < ready["dataTo"]:
             cutoff = data["dataTo"]
+        library_path = None
+        with contextlib.suppress(Exception):
+            library_path = await self.data.library_values(ready["key"], ready["info"], exclude=record.get("name"))
         job = {"mode": record["runKind"] if record["runKind"] in ("combine",) else "train", "output": str(directory / "output"), "cache": str(directory / "windows"),
-               "data": {key: ready[key] for key in ("key", "barsPath", "info", "extrasPath")}, "inputs": inputs, "settings": P.settings_of(params), "params": params,
+               "data": {**{key: ready[key] for key in ("key", "barsPath", "info", "extrasPath")}, "libraryPath": library_path}, "inputs": inputs, "settings": P.settings_of(params), "params": params,
                "threads": threads, "run": record["settings"]["run"], "number": record["number"], "heldOutFrom": held["from"] if held else None, "kind": record["runKind"],
                "keepDone": bool(record.get("windows")) or record["runKind"] == "heldout", "memoryEstimate": (record.get("estimate") or {}).get("memory"),
-               "cutoff": cutoff}
+               "cutoff": cutoff, **({"availableCutoff": int(available_cutoff)} if available_cutoff is not None else {})}
         job["concepts"] = await asyncio.to_thread(self.concept_file, params, ready["info"], directory / "inputs")
         if params.get("algorithm") in ("gats", "igmtf", "add", "hist") and params.get("nn_base"):
             base = self.read(params["nn_base"])
@@ -618,7 +625,7 @@ class ModelRuns:
         if record["runKind"] == "combine":
             sources = [self.read(item) for item in record["combinedFrom"]]
             job["sources"] = [str(self.directory(item["id"]) / "output") for item in sources]
-            job["sourceWindows"] = [json.loads((self.directory(sources[0]["id"]) / "windows" / str(window["k"]) / "window.json").read_text(encoding="utf-8"))
+            job["sourceWindows"] = [{**json.loads((self.directory(sources[0]["id"]) / "windows" / str(window["k"]) / "window.json").read_text(encoding="utf-8")), "trainIc": None, "validIc": None}
                                     for window in sources[0]["windows"]]
         self.update(identity, threads=threads)
         return job
@@ -736,7 +743,7 @@ class ModelRuns:
             windows[row["k"]] = {**windows.get(row["k"], {}), **row}
         ending = {"state": "completed", "stage": "done", "message": None, "seconds": round(time.perf_counter() - started, 2) + (record.get("seconds") or 0),
                   "computeSeconds": answer.get("seconds"), "numbers": work["numbers"], "checks": work["checks"], "baselines": work["baselines"],
-                  "windows": [windows[k] for k in sorted(windows)], "perWindow": work["perWindow"], "reach": work.get("reach"), "horizon": work.get("horizon"), "features": len(work["features"]), "inputsUsed": work["inputs"],
+                  "windows": [windows[k] for k in sorted(windows)], "perWindow": work["perWindow"], "deep": bool(work.get("deep")), "reach": work.get("reach"), "horizon": work.get("horizon"), "features": len(work["features"]), "inputsUsed": work["inputs"],
                   "peakMemory": work.get("peakMemory"), "figureCount": work.get("figureCount"), "failure": None, "stopped": None,
                   "metrics": {"rankIc": work["numbers"].get("ric"), "t": work["numbers"].get("t"), "longShortNet": work["numbers"].get("lsNet")},
                   "data": {**(record.get("data") or {}), "dataFrom": work["dataFrom"], "dataTo": work["dataTo"],
@@ -796,10 +803,10 @@ class ModelRuns:
             raise ContractError("conflict", t("Only a stopped or failed run can be resumed."))
         if identity in self.tasks:
             raise ContractError("conflict", t("This run is already running."))
-        if "epoch" in args:
+        if args.get("epoch") is not None:
             params = record["settings"]["params"]
-            current = (record.get("progress") or {}).get("epoch")
-            if params.get("algorithm") not in A.NEURAL_IDS or args["epoch"] != current:
+            current = (record.get("failure") or {}).get("saved") or (record.get("progress") or {}).get("epoch")
+            if not (A.is_deep(params.get("algorithm")) or record.get("deep")) or args["epoch"] != current:
                 raise ContractError("invalid_input", t("epoch must identify the saved training checkpoint ({current}).", current=current))
         overrides = {**(record.get("overrides") or {}), **(args.get("override") or {})}
         if args.get("override"):
@@ -921,12 +928,13 @@ class ModelRuns:
     def environment_of(self, record):
         """What the run ran in: threads and memory, and for a neural network the deep learning environment's PyTorch build and the device it trained on."""
         out = {"threads": record.get("threads"), "peakMemory": record.get("peakMemory"), "device": "CPU"}
-        algorithm = (record["settings"]["params"] or {}).get("algorithm")
-        if algorithm in A.NEURAL_IDS:
+        params = {**(record["settings"]["params"] or {}), **(record.get("overrides") or {})}
+        algorithm = params.get("algorithm")
+        if A.is_deep(algorithm) or record.get("deep"):
             from .packages import DEEP_VARIANTS
             installed = self.engine.packages.state.get("deep") or {}
-            device = (record["settings"]["params"] or {}).get("nn_device") or "cpu"
-            cards = {f"cuda:{card['index']}": card for card in self.engine.packages.devices()["nvidia"]}
+            device = params.get("nn_device") or "cpu"
+            cards = {f"cuda:{card['index']}": card for card in self.engine.packages.devices(refresh=False)["nvidia"]}
             out.update(name="Deep learning", torch=DEEP_VARIANTS.get(installed.get("variant"), {}).get("torch"), qlib="0.9.8", python="3.12",
                        device=f"{cards[device]['name']}, {cards[device]['memoryTotal'] / 2**30:.0f} GB" if device in cards else f"CPU, {record.get('threads') or 1} threads")
         return out
@@ -1041,9 +1049,16 @@ class ModelRuns:
             months = max(1, round((day_ms(data["until"], True) - day_ms(data["heldOutFrom"], False)) / 86_400_000 / 30.4))  # the data is gone: the held-out span over the schedule
             return max(1, -(-months // int(source["settings"]["params"].get("every_months") or 3)))
         labels = np.sort(pd.read_parquet(bars, columns=["label"])["label"].unique())
-        split = {**P.settings_of({**source["settings"]["params"], **(source.get("overrides") or {})})["split"],
+        merged_params = {**source["settings"]["params"], **(source.get("overrides") or {})}
+        built = P.settings_of(merged_params)
+        split = {**built["split"],
                  "firstTest": datetime.fromtimestamp(done[0]["test"]["from"] / 1000, UTC).strftime("%Y-%m-%d")}
         ahead = (source.get("reach") or {}).get("ahead") or int(source.get("horizon") or 5) + 1
+        if merged_params.get("algorithm") == "tcts":
+            from ..native import formula as F
+            for aux_item in D.aux_formulas(D.label_formula(built["label"]), built["label"].get("aux")) or []:
+                with contextlib.suppress(ValueError):
+                    ahead = max(ahead, int(F.reach(F.parse(aux_item, ahead=True), aux_item)["ahead"]))
         return max(1, len(D.layout(labels, split, ahead, warmup=0)) - len(done))
 
     def held_out_plan(self, identity):
@@ -1107,11 +1122,13 @@ class ModelRuns:
         if record.get("mode") != "code":
             # A process kept for values: the run's inputs and models stay loaded, so the next day is read, not built (a run written as code is run alone).
             try:
-                answer = await self.values_engine((job.get("params") or {}).get("algorithm") in A.NEURAL_IDS).call("model_values", job, seconds=WARM_SECONDS)
+                answer = await self.values_engine(A.is_deep((job.get("params") or {}).get("algorithm")) or bool(record.get("deep"))).call("model_values", job, seconds=WARM_SECONDS)
             except ContractError as error:
                 if error.code != "unavailable":
                     raise
         if answer is None:
+            if record.get("deep"):
+                job["deep"] = True
             answer = await self.engine.run_model(job, self.directory(identity) / "values-engine", context={"objectId": record["objectId"], "runId": identity})
         if not answer.get("ok"):
             raise ContractError("unavailable", answer["failure"]["message"], {"failure": answer["failure"]})
@@ -1145,19 +1162,23 @@ class ModelRuns:
         records = [self.read(identity) for identity in identities]
         if len(records) < 2:
             raise ContractError("invalid_input", t("Compare at least two runs."))
+        param_labels = {item["name"]: item["label"] for item in P.standard_declarations()["parameters"]}
         settings = [flat({"params": record["settings"]["params"], "run": record["settings"]["run"], "data": record["settings"]["data"]})
                     for record in records]
         keys = sorted(set().union(*settings))
-        differ = [{"what": key, "values": [item.get(key) for item in settings]} for key in keys if len({json.dumps(item.get(key), sort_keys=True, default=str) for item in settings}) > 1]
-        numbers = [summary(record)["metrics"] for record in records]
-        traces = []
-        for index, record in enumerate(records):
-            windows = record.get("windows") or []
-            traces.append({"type": "scatter", "mode": "lines+markers", "x": [item["k"] for item in windows], "y": [item.get("testIc") for item in windows],
-                           "name": f"#{record['number']}", "meta": {"role": "main" if index == 0 else "compare", "key": f"run:{record['number']}"}})
-        figure = {"data": traces, "layout": {"meta": {"key": "model.compare.windows"}, "xaxis": {"title": {"text": t("Window")}}, "yaxis": {"title": {"text": t("Test rank IC")}},
-                                             "showlegend": True}}
-        return {"runs": [summary(record) for record in records], "settings": differ, "numbers": numbers, "figure": figure}
+
+        def _label(key):
+            if key.startswith("params."):
+                short = key[len("params."):]
+                return param_labels.get(short, short)
+            return key
+
+        differ = [{"what": _label(key), "key": key, "values": [item.get(key) for item in settings]} for key in keys
+                  if len({json.dumps(item.get(key), sort_keys=True, default=str) for item in settings}) > 1]
+        summaries = [summary(record) for record in records]
+        numbers = [item["metrics"] for item in summaries]
+        figure = compare_figure(summaries)
+        return {"runs": summaries, "settings": differ, "numbers": numbers, "figure": figure}
 
     async def combine(self, identities, args=None):
         """A new experiment: the mean of these runs' predictions, each ranked within its day first (Qlib's average ensemble); it can be
@@ -1283,8 +1304,12 @@ class ModelRuns:
         # report's long-short holds it. A model has no rate (its returns pay for themselves): the strategy takes its own default.
         costs = {"commissionBps": bps, "feePct": bps / 100, "makerPct": bps / 100, "halfSpreadBps": 0.0, "impact": 0.0, "borrowPct": 0.0}
         data = {key: value for key, value in record["settings"]["data"].items() if key != "untilLatest"}
+        strategy_params = {"signal": "", "rebalance_every": int(record["horizon"])}
+        symbol_count = len(data.get("symbols") or [])
+        if symbol_count and not data.get("index") and not data.get("list") and symbol_count < 20:
+            strategy_params["top_n"] = max(1, min(20, symbol_count // 2 or 1))
         return await self.store.start_from("strategy", f"{record['name']} #{record['number']} strategy", data=data, preset="ranked",
-                                           params={"signal": "", "rebalance_every": int(record["horizon"])}, run={"costs": costs},
+                                           params=strategy_params, run={"costs": costs},
                                            keep={"signalRun": {"param": "signal", "runId": record["id"], "model": record["name"], "number": record["number"], "kind": "model",
                                                                "path": str(kept)}})
 

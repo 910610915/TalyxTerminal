@@ -161,8 +161,12 @@ export function FactorPage({ctx, api, detail, onDetail, state, update, title, me
   // ---------------------------------------------------------------- the draft: formula and settings as edited, saved to the factor shortly after
   // Lists typed for a sweep ("5, 10") live in the panel state: the factor keeps one value per setting.
   const [draft, setDraftState] = useState<Draft>(() => draftOf(detail, state.factorText));
-  useEffect(() => setDraftState(draftOf(detail, state.factorText)), [detail.id]);
   const saving = useRef<{timer: ReturnType<typeof setTimeout>; save: () => void} | null>(null);
+  const draftId = useRef(detail.id);
+  useEffect(() => {
+    if (draftId.current !== detail.id) {draftId.current = detail.id; setDraftState(draftOf(detail, state.factorText)); return;}
+    if (!saving.current) setDraftState(current => draftOf(detail, current.text));
+  }, [detail.id, detail.version]);
   const setDraft = (next: Draft) => {
     setDraftState(next);
     if (JSON.stringify(next.text) !== JSON.stringify(draft.text)) update({factorText: next.text});
@@ -178,7 +182,8 @@ export function FactorPage({ctx, api, detail, onDetail, state, update, title, me
   useEffect(() => () => {if (saving.current) {clearTimeout(saving.current.timer); saving.current.save();}}, []);
   const [formulaError, setFormulaError] = useState<FormulaError | null>(null);
   useEffect(() => {
-    if (mode !== "formula" || !draft.formula.trim()) {setFormulaError(null); return;}
+    setFormulaError(null);
+    if (mode !== "formula" || !draft.formula.trim()) return;
     let live = true;
     // A check that could not be made says so; the last answer is not left standing as if it were this formula's.
     const timer = setTimeout(() => void fapi.check(draft.formula, detail.id).then(value => {if (live) setFormulaError(value.error);}, reason => {if (live) {setFormulaError(null); fail(reason);}}), 180);
@@ -189,11 +194,17 @@ export function FactorPage({ctx, api, detail, onDetail, state, update, title, me
 
   // ---------------------------------------------------------------- the formula's fields, the library (for pick settings)
   const [fields, setFields] = useState<FactorFields | null>(null);
+  const [fieldsError, setFieldsError] = useState<string | null>(null);
   // The fields and the industry settings follow the names: which symbols, and a research list's members as they change.
   const [listVersion, setListVersion] = useState(0);
   useEvent(ctx, "quant.research_lists_changed", payload => {if (data.list && (payload as {listId?: string}).listId === data.list) setListVersion(version => version + 1);});
   const dataKey = JSON.stringify([data.symbols?.map(item => item.instrument.instrumentId), data.list, listVersion, data.index, data.universe, data.since, data.until]);
-  useEffect(() => {let live = true; void fapi.fields(detail.id).then(value => {if (live) setFields(value);}, () => undefined); return () => {live = false;};}, [detail.id, dataKey]);
+  useEffect(() => {
+    let live = true;
+    setFieldsError(null);
+    void fapi.fields(detail.id).then(value => {if (live) {setFields(value); setFieldsError(null);}}, reason => {if (live) {setFields(null); setFieldsError(reason instanceof Error ? reason.message : String(reason));}});
+    return () => {live = false;};
+  }, [detail.id, dataKey]);
   const [library, setLibrary] = useState<LibraryItemSummary[] | null>(null);
   const needsLibrary = detail.parameters.some(item => item.type === "library" || item.type === "pick");
   useEffect(() => {if (needsLibrary) void api.library().then(value => setLibrary(value.items), fail);}, [needsLibrary]);
@@ -269,7 +280,7 @@ export function FactorPage({ctx, api, detail, onDetail, state, update, title, me
   // Validate is offered only when there is a completed run not yet scored on the held-out period; otherwise the button runs.
   const canValidate = heldOut !== null && validateTarget !== null && !validateTarget.heldOut;
   const kind = chosenKind === "validate" && canValidate ? "validate" : "run";
-  const blocked = mode === "formula" ? (formulaError !== null ? t("Fix the formula first") : !draft.formula.trim() ? t("Write a formula first") : null) : detail.errors.length ? t("Fix the code settings first") : null;
+  const blocked = mode === "formula" ? (formulaError !== null ? t("Fix the formula first") : !draft.formula.trim() ? t("Write a formula first") : null) : (!document?.dirty && detail.errors.length ? t("Fix the code settings first") : null);
   const runLabel = kind === "validate" ? t("Validate on held-out") : count > 1 ? t("Sweep {count}", { count }) : t.c("action", "Run");
   const start = async (over: Partial<FactorRunSettings> = {}) => {
     setError(null);
@@ -532,7 +543,7 @@ export function FactorPage({ctx, api, detail, onDetail, state, update, title, me
           onDraft={setDraft} onHeldOut={day => void api.settings(detail.id, {data: {...data, heldOutFrom: day}}).then(onDetail, fail)} onLine={(target, line) => goLine(target, line)} />
         <div className="fx-main" ref={fmain}>
           {mode === "formula"
-            ? <FormulaBox value={draft.formula} error={formulaError} fields={fields} focusKey={firstEmpty} onChange={formula => setDraft({...draft, formula})} onRun={run}
+            ? <FormulaBox value={draft.formula} error={formulaError} fields={fields} fieldsError={fieldsError} focusKey={firstEmpty} onChange={formula => setDraft({...draft, formula})} onRun={run}
               onToCode={() => void fapi.toCode(detail.id, draft.formula).then(next => {onDetail(next); update({side: "code"});}, fail)} />
             : selected !== null && selected.mode === "formula" && selected.formula ? <div className="fx-fbox fx-codebar"><div className="fx-fline"><span className="fx-t3" data-priority={1}>{t("Formula of #{number}", { number: selected.number })}</span>
               <code className="fx-oldformula" title={selected.formula}>{selected.formula}</code><span className="tx-spacer" /><span className="fx-t3" data-priority={3}>{t("made before the factor became code")}</span></div></div>

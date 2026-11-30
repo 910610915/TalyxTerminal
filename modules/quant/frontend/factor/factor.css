@@ -116,9 +116,9 @@
 .fx-bsc::-webkit-scrollbar { display: none; }
 
 /* ---------------------------------------------------------------- the selected run */
-.fx-lhead { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 16px; font-size: var(--tx-size-sm); color: var(--tx-text-2); white-space: nowrap; overflow: hidden; }
+.fx-lhead { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 16px; font-size: var(--tx-size-sm); color: var(--tx-text-2); flex-wrap: wrap; }
 .fx-lhead > b { font-family: var(--tx-font-mono); font-weight: var(--tx-weight-strong); color: var(--tx-text); }
-.fx-lhead .tx-tag { flex: none; }
+.fx-lhead > button, .fx-lhead .tx-menu, .fx-lhead .tx-tag { flex: none; }
 .fx-lhead.fx-sub { border-top: 1px solid var(--tx-line); }
 .fx-lhead .fx-combo { font-family: var(--tx-font); font-weight: var(--tx-weight-strong); color: var(--tx-text); }
 .fx-down { transform: rotate(90deg); width: 12px !important; height: 12px !important; }
@@ -191,12 +191,12 @@ table.fx-g tr[data-selected] td:first-child { box-shadow: inset 2px 0 0 var(--tx
 table.fx-g td.fx-tk { font-family: var(--tx-font-mono); color: var(--tx-text); }
 table.fx-g td.fx-sec { color: var(--tx-text-2); max-width: 140px; overflow: hidden; text-overflow: ellipsis; }
 .fx-runs { padding-top: 4px; }
-.fx-runs .tx-runtable td[data-kind="change"] { min-width: 150px; max-width: 640px; }
+.fx-runs .tx-runtable td[data-kind="change"] { min-width: 150px; max-width: 640px; white-space: normal; overflow-wrap: anywhere; }
 .fx-runs code { font: 12px/1.45 var(--tx-font-mono); color: var(--tx-text-2); word-break: break-word; }
 .fx-runs code em { font-style: normal; color: var(--tx-text); background: var(--tx-white-07); border-radius: 2px; }
-.fx-runs .fx-sx { display: block; font-size: var(--tx-size-xs); color: var(--tx-text-3); }
+.fx-runs .fx-sx { display: block; font-size: var(--tx-size-xs); color: var(--tx-text-3); white-space: normal; overflow-wrap: anywhere; }
 .fx-runs .fx-sx em, .fx-runs .fx-cx em { font-style: normal; color: var(--tx-text); }
-.fx-runs .fx-cx { color: var(--tx-text-2); }
+.fx-runs .fx-cx { color: var(--tx-text-2); white-space: normal; overflow-wrap: anywhere; }
 .fx-hz { font-family: var(--tx-font-mono); font-size: 10px; color: var(--tx-text-4); margin-left: 5px; }
 .fx-hz[data-on] { color: var(--tx-text-2); }
 .fx-star { display: inline-flex; background: none; border: 0; padding: 2px; cursor: pointer; color: var(--tx-text-4); }
@@ -204,7 +204,7 @@ table.fx-g td.fx-sec { color: var(--tx-text-2); max-width: 140px; overflow: hidd
 .fx-star[data-on] { color: var(--tx-text-2); }
 .fx-star[data-on] .tx-icon { fill: currentColor; }
 .fx-vtop { flex: none; }
-.fx-vbar { display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 16px; white-space: nowrap; border-bottom: 1px solid var(--tx-line); }
+.fx-vbar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-height: 42px; padding: 6px 16px; border-bottom: 1px solid var(--tx-line); }
 .fx-vbar .fx-sub2 { font-size: var(--tx-size-sm); font-weight: var(--tx-weight-strong); }
 .fx-cnt2 { font-size: var(--tx-size-sm); } .fx-cnt2 b { color: var(--tx-text); font-weight: var(--tx-weight-medium); }
 .fx-datenav { display: inline-flex; align-items: center; border: 1px solid var(--tx-line-2); border-radius: var(--tx-radius-sm); height: 26px; }

@@ -167,9 +167,11 @@ class Desktop:
         self.hiding = False
         self.pending_exit = None
         self.pending_update = None   # (installer, version) to run once quit
+        self.pending_activate = False
         self.previewing = False
         self.quitting = False
         self.exit_code = 0
+        self.running_mutex = None
         self.backend = self.bridge = self.job = self.tray = None
 
     def start_backend(self):
@@ -188,6 +190,12 @@ class Desktop:
         # --desktop: the Host applies the desktop's General settings and stops when its standard input closes.
         args = ["-B", "-X", "utf8", "-m", "host", "--desktop", "--data-dir", str(self.data_root),
                 "--port", str(self.backend_port), "--ui-url", self.ui_url]
+        dist_dir = ROOT / "web" / "dist"
+        if origin(self.ui_url) in (
+            ("http", "127.0.0.1", self.backend_port),
+            ("http", "localhost", self.backend_port),
+        ) and (dist_dir / "index.html").is_file():
+            args.extend(["--web-dist", str(dist_dir)])
         env = {
             **os.environ,
             "UV_PROJECT_ENVIRONMENT": str(Path(sys.executable).resolve().parents[1]),
@@ -195,8 +203,11 @@ class Desktop:
             "PYTHONDONTWRITEBYTECODE": "1",
             "TALYX_UI_URL": self.ui_url,
         }
+        # Always spawn console-less python.exe (not pythonw.exe) so the Host and module children receive real stdio pipes.
+        python = Path(sys.executable).with_name("python.exe")
+        executable = str(python) if python.is_file() else sys.executable
         self.backend = subprocess.Popen(
-            [sys.executable, *args],   # this environment's Python (the repository's .venv)
+            [executable, *args],   # this environment's Python (the repository's .venv)
             cwd=ROOT,
             env=env,
             stdin=subprocess.PIPE,
@@ -358,6 +369,10 @@ class Desktop:
     def open_interface(self, icon=None, item=None):
         self.start_in_tray = False
         states = self.windows.copy()
+        if not states:
+            self.pending_activate = True
+            return None
+        self.pending_activate = False
         target = next((s for s in states if s.id == self.last_active), states[-1])
         for state in [*(s for s in states if s is not target), target]:
             self.bring_to_front(state)
@@ -437,19 +452,23 @@ class Desktop:
     def run(self, workspace_id=None, started=None):
         # Its own taskbar group, so Windows shows TALYX's icon rather than the Python interpreter's.
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TALYX.Desktop")
-        # Held while the desktop runs, so the installer can tell TALYX is open and ask to quit it before an upgrade
-        # (installer/setup.iss, AppMutex). Windows releases it when the process ends.
-        self.running_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "TALYX.Desktop")
+        # Hold AppMutex only for installed builds or the default data directory so isolated trial runs
+        # do not block Inno Setup upgrades on the same machine.
+        if os.environ.get("TALYX_RELEASE_LAUNCHER") or self.data_root.resolve() == (ROOT / "data/store").resolve():
+            self.running_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "TALYX.Desktop")
         # Native menus (the tray's) in the dark, like the app: uxtheme's SetPreferredAppMode(ForceDark), ordinal 135, and
         # FlushMenuThemes, ordinal 136 (Windows 10 1903 and later; not in the headers).
         uxtheme = ctypes.WinDLL("uxtheme")
         uxtheme[135](2)
         uxtheme[136]()
         try:
+            # Register activation listener before backend startup so a second launch during startup wakes this instance.
+            self.activation = DesktopActivation(self.data_root, self.open_interface)
             self.start_backend()
             self.read_language()
             self.open_window(workspace_id)
-            self.activation = DesktopActivation(self.data_root, self.open_interface)
+            if self.pending_activate:
+                self.open_interface()
             self.tray = pystray.Icon(
                 "TALYX",
                 Image.open(ICON),
@@ -478,6 +497,9 @@ class Desktop:
             if self.backend:
                 self.backend.wait(timeout=30)
                 self.stdout_thread.join(10)
+            if self.running_mutex:
+                ctypes.windll.kernel32.CloseHandle(self.running_mutex)
+                self.running_mutex = None
         if self.quitting and self.pending_update is not None:
             installer, version = self.pending_update
             install.start(installer, version, update_folder(self.data_root))

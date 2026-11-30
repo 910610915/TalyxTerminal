@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
-from uuid import uuid4
 
 from talyx_sdk import ContractError
+from talyx_sdk.atomic import read_text_shared, write_text_atomic
 from talyx_sdk.i18n import t
 
 PREFIX = "TALYX: "
@@ -40,7 +39,7 @@ def write_launch(root: Path, configurations: list[dict]) -> Path:
     """Replace TALYX's own configurations by name; the author's other configurations stay."""
     path = Path(root) / ".vscode" / "launch.json"
     try:
-        current = jsonc(path.read_text(encoding="utf-8")) if path.is_file() else {"version": "0.2.0", "configurations": []}
+        current = jsonc(read_text_shared(path)) if path.is_file() else {"version": "0.2.0", "configurations": []}
     except (ValueError, IndexError) as exc:
         raise ContractError("invalid_input", t("{path} is not valid JSON. Fix it in VS Code, then retry.", path=path)) from exc
     except OSError as exc:
@@ -53,15 +52,10 @@ def write_launch(root: Path, configurations: list[dict]) -> Path:
     if path.is_file() and merged == existing:
         return path
     current["configurations"] = merged
-    temporary = path.with_name(uuid4().hex + ".tmp")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
-        os.replace(temporary, path)
+        write_text_atomic(path, json.dumps(current, indent=2) + "\n", encoding="utf-8", fsync=False)
     except OSError as exc:
         raise ContractError("unavailable", t("{path} could not be written: {strerror}. Close what holds it, then retry.", path=path, strerror=exc.strerror)) from exc
-    finally:
-        temporary.unlink(missing_ok=True)
     return path
 
 

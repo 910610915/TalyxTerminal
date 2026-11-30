@@ -8,7 +8,7 @@ import { madeWhen } from "./RunBand";
 import "./notebook.css";
 
 const day = (value: string | null, fallback: string) => value === null ? fallback : (/^\d{4}-\d{2}-\d{2}/.test(value) ? mdy(new Date(`${value.slice(0, 10)}T00:00:00Z`)) : value);
-const KINDS = [t("Factor"), t("Model"), t("Allocation"), t("Strategy")];
+const KIND_VALUES = ["factor", "model", "allocation", "strategy"] as const;
 
 export function ExtractSheet({ open, count, total, kind, onKind, preview, failure, onClose, onCreate }: {
   open: boolean; count: number; total: number; kind: string; onKind(kind: string): void; preview: ExtractPreview | null; failure: string | null; onClose(): void; onCreate(name: string): void;
@@ -16,14 +16,21 @@ export function ExtractSheet({ open, count, total, kind, onKind, preview, failur
   const [name, setName] = useState("");
   const [asked, setAsked] = useState(false);
   const field = useRef<HTMLInputElement>(null);
+  const kindLabels: Record<string, string> = {
+    factor: t("Factor"),
+    model: t("Model"),
+    allocation: t("Allocation"),
+    strategy: t("Strategy"),
+  };
   useEffect(() => { if (open) { setName(current => current || t("From notebook")); setAsked(false); } }, [open]);
   // Create is there once the cells are read; with no name it marks the box and puts the cursor in it.
   const create = () => { if (preview === null) return; if (name.trim()) onCreate(name.trim()); else { setAsked(true); field.current?.focus(); } };
   const data = preview?.dataSettings;
+  const displayKind = kindLabels[kind] ?? kind;
   return <TxSheet open={open} onOpenChange={value => { if (!value) onClose(); }} title={(count === 1 ? t("Extract to new object · {count} cell", { count }) : t("Extract to new object · {count} cells", { count }))}
     footer={<div className="qv-notebook-footer"><span className="qv-notebook-dim">{t("Enter creates")}</span><span className="qv-notebook-footgap" /><TxButton size="sm" onClick={onClose}>{t("Cancel")}</TxButton>
-      {preview !== null && <TxButton variant="primary" size="sm" onClick={create}>{t("Create {kind}", { kind: kind.toLowerCase() })}</TxButton>}</div>}>
-    <dl className="qv-notebook-kv qv-notebook-sheetkv"><dt>{t("Kind")}</dt><dd><TxSegmented value={kind} onChange={onKind} options={KINDS.map(item => ({ value: item, label: item }))} label={t("Kind")} /></dd>
+      {preview !== null && <TxButton variant="primary" size="sm" onClick={create}>{t("Create {kind}", { kind: displayKind.toLowerCase() })}</TxButton>}</div>}>
+    <dl className="qv-notebook-kv qv-notebook-sheetkv"><dt>{t("Kind")}</dt><dd><TxSegmented value={kind} onChange={onKind} options={KIND_VALUES.map(value => ({ value, label: kindLabels[value] }))} label={t("Kind")} /></dd>
       <dt>{t("Name")}</dt><dd><TxInput ref={field} autoFocus onFocus={event => event.currentTarget.select()} value={name} aria-invalid={asked && !name.trim() || undefined} onChange={event => setName(event.target.value)} onKeyDown={event => { if (event.key === "Enter") create(); }} /></dd></dl>
     {failure !== null && <p role="alert">{failure}</p>}
     {preview !== null && <>

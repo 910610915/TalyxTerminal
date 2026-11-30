@@ -13,28 +13,65 @@ import base64
 import json
 from ipaddress import ip_address
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from talyx_sdk.errors import ContractError
 
 ANSWER_LIMIT = 20_000
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _is_local_host_header(header: str) -> bool:
+    raw = header.strip()
+    if not raw or "@" in raw or "/" in raw or "\\" in raw:
+        return False
+    try:
+        parsed = urlsplit(f"http://{raw}")
+    except ValueError:
+        return False
+    if parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in _LOCAL_HOSTS
+
+
+def _is_local_origin_header(origin: str) -> bool:
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in _LOCAL_HOSTS
 
 
 def summary_paths(schema, definitions, seen=frozenset()):
     """Locate vocabulary Summary values without putting whole output schemas in the model's tool list."""
+    if not isinstance(schema, dict):
+        return
     if schema.get("x-talyx-vocabulary") == "https://talyx.local/vocab/v2#/$defs/Summary":
         yield ()
         return
     ref = schema.get("$ref")
-    if ref and ref.startswith("#/$defs/") and ref not in seen:
-        yield from summary_paths(definitions[ref.removeprefix("#/$defs/")], definitions, seen | {ref})
+    if isinstance(ref, str) and ref.startswith("#/$defs/") and ref not in seen:
+        target = definitions.get(ref.removeprefix("#/$defs/"))
+        if isinstance(target, dict):
+            yield from summary_paths(target, definitions, seen | {ref})
     for kind in ("allOf", "anyOf", "oneOf"):
         for option in schema.get(kind, []):
             yield from summary_paths(option, definitions, seen)
     for key, child in schema.get("properties", {}).items():
         for path in summary_paths(child, definitions, seen):
             yield (key, *path)
+    if isinstance(schema.get("additionalProperties"), dict):
+        for path in summary_paths(schema["additionalProperties"], definitions, seen):
+            yield ("*", *path)
     if isinstance(schema.get("items"), dict):
         for path in summary_paths(schema["items"], definitions, seen):
+            yield ("*", *path)
+    for item in schema.get("prefixItems", []):
+        for path in summary_paths(item, definitions, seen):
             yield ("*", *path)
 
 
@@ -286,7 +323,26 @@ class MCP:
         from starlette.responses import JSONResponse
 
         request = Request(scope, receive)
-        if not ip_address(request.client.host).is_loopback:
+        host_header = request.headers.get("host")
+        if not host_header or not _is_local_host_header(host_header):
+            error = ContractError("permission_denied", "MCP only accepts localhost Host headers")  # i18n: ignore (AI contract)
+            await JSONResponse({"error": error.to_dict()}, status_code=403)(scope, receive, send)
+            return
+        origin_header = request.headers.get("origin")
+        if origin_header is not None and not _is_local_origin_header(origin_header):
+            error = ContractError("permission_denied", "MCP refuses cross-site Origin requests")  # i18n: ignore (AI contract)
+            await JSONResponse({"error": error.to_dict()}, status_code=403)(scope, receive, send)
+            return
+        sec_fetch_site = request.headers.get("sec-fetch-site")
+        if sec_fetch_site is not None and sec_fetch_site.strip().lower() not in {"none", "same-origin", "same-site"}:
+            error = ContractError("permission_denied", "MCP refuses cross-site requests")  # i18n: ignore (AI contract)
+            await JSONResponse({"error": error.to_dict()}, status_code=403)(scope, receive, send)
+            return
+        try:
+            is_loopback = bool(request.client and ip_address(request.client.host).is_loopback)
+        except ValueError:
+            is_loopback = False
+        if not is_loopback:
             error = ContractError("permission_denied", "MCP only accepts this machine")  # i18n: ignore (AI contract)
             await JSONResponse({"error": error.to_dict()}, status_code=403)(scope, receive, send)
             return

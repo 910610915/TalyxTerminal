@@ -69,13 +69,20 @@ def cached_returns(job):
     return RETURNS[key]
 
 
-def too_few_periods(returns, settings, written, end):
+def too_few_periods(returns, settings, written, end, info=None):
     """None, or "Lookback 252 days leaves 2 periods before Jan 1, 2025; at least 12 needed" when the lookback leaves fewer rebalances than a backtest needs."""
     lookback = int(settings.get("lookback", 252))
     count = len([p for p in W.rebalance_days(returns.index, settings.get("frequency", "monthly")) if p + 1 >= lookback and p + 1 < len(returns)])
     if count >= 12:
         return None
-    return f"Lookback {written if written is not None else lookback} days leaves {count} periods before {end:%b} {end.day}, {end.year}; at least 12 needed"
+    reason = ""
+    first = (info or {}).get("first") or {}
+    if len(first) > 1:
+        latest_name, latest_day = max(first.items(), key=lambda item: item[1])
+        earliest_day = min(first.values())
+        if (latest_day - earliest_day).days > 30:
+            reason = f" ({latest_name} starts {latest_day:%b} {latest_day.day}, {latest_day.year})"
+    return f"Lookback {written if written is not None else lookback} days leaves {count} periods before {end:%b} {end.day}, {end.year}{reason}; at least 12 needed"
 
 
 def spliced_text(info):
@@ -95,7 +102,9 @@ def trial(job, fitter=None):
     settings = job["settings"]
     returns, info = cached_returns(job)
     if job.get("heldFrom") is not None:
-        returns = returns[returns.index < pd.Timestamp(int(job["heldFrom"]), unit="ms").tz_localize(returns.index.tz)]
+        cutoff = pd.Timestamp(int(job["heldFrom"]), unit="ms").tz_localize(returns.index.tz)
+        aligned = (settings.get("align") or "common") in ("weekly", "monthly")
+        returns = returns[returns.index <= cutoff if aligned else returns.index < cutoff]
     else:
         if job.get("heldOutFrom"):
             returns = returns.loc[:pd.Timestamp(job["heldOutFrom"]) - pd.Timedelta(days=1)]
@@ -113,7 +122,7 @@ def trial(job, fitter=None):
         settings = W.with_rate(settings, W.risk_free_per_bar(job["riskFree"], returns.index, settings["annualization"]), len(returns) - 1)
     except ValueError as error:
         return {"ok": False, "code": "invalid_settings", "message": str(error), "fields": list(getattr(error, "fields", []))}
-    problem = too_few_periods(returns, settings, job["settings"].get("lookback"), returns.index[-1] + pd.Timedelta(days=1))
+    problem = too_few_periods(returns, settings, job["settings"].get("lookback"), returns.index[-1] + pd.Timedelta(days=1), info)
     if problem:
         return {"ok": False, "code": "too_few_periods", "message": problem}
     previous = pd.Series(job["previous"]).reindex(pool).fillna(0.0).to_numpy() if job.get("previous") else None
@@ -224,16 +233,17 @@ def values(job, fitter=None):
     since = pd.Timestamp(job["last"]["label"], unit="ms").normalize() if job.get("last") else None
     previous = job.get("after")
     rows, notes = [], {}
+    aligned = (settings.get("align") or "common") in ("weekly", "monthly")
     for label in job["labels"]:
         stamp = pd.Timestamp(label, unit="ms").normalize()
         if new_period(label, previous, every):
-            window = returns.loc[returns.index < stamp].iloc[-lookback:]
+            window = returns.loc[returns.index <= stamp if aligned else returns.index < stamp].iloc[-lookback:]
             if len(window) < lookback:
                 continue
             drifted = None
             if held is not None and since is not None:
                 start = int(returns.index.searchsorted(since))
-                end = int(returns.index.searchsorted(stamp))
+                end = int(returns.index.searchsorted(stamp, side="right" if aligned else "left"))
                 _, _, drifted = hold_period(held, returns.iloc[start + 1:end])
             result = fitter(window, drifted) if fitter else W.fit_period(window, W.with_rate(settings, rate, int(returns.index.get_loc(window.index[-1]))),
                                                                         previous=drifted, benchmark=benchmark)
@@ -268,7 +278,7 @@ def run(job):
         raise ValueError("The pool is empty")
     lookback = int(settings.get("lookback", 252))
     problem = too_few_periods(returns, {**settings, "lookback": max(lookback, int(settings.get("warmup") or 0))}, job["settings"].get("lookback"),
-                              pd.Timestamp(held) if held and kind == "backtest" else returns.index[-1] + pd.Timedelta(days=1))
+                              pd.Timestamp(held) if held and kind == "backtest" else returns.index[-1] + pd.Timedelta(days=1), info=info)
     if problem:
         raise ValueError(problem)
     W.check_feasible(settings, pool)

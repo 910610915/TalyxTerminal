@@ -67,26 +67,39 @@ class Job:
             self.handle = _kernel.CreateJobObjectW(None, None)
             if not self.handle:
                 raise ctypes.WinError(ctypes.get_last_error())
-            info = _Extended()
-            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            if not _kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
-                raise ctypes.WinError(ctypes.get_last_error())
-            # TERMINATE | SET_QUOTA | SUSPEND_RESUME
-            process_handle = _kernel.OpenProcess(0x0001 | 0x0100 | 0x0800, False, process.pid)
             try:
-                if not _kernel.AssignProcessToJobObject(self.handle, process_handle):
+                info = _Extended()
+                info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if not _kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
                     raise ctypes.WinError(ctypes.get_last_error())
-                if suspended:
-                    _ntdll.NtResumeProcess(process_handle)
-            finally:
-                _kernel.CloseHandle(process_handle)
+                # TERMINATE | SET_QUOTA | SUSPEND_RESUME
+                process_handle = _kernel.OpenProcess(0x0001 | 0x0100 | 0x0800, False, process.pid)
+                if not process_handle:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    if not _kernel.AssignProcessToJobObject(self.handle, process_handle):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    if suspended:
+                        _ntdll.NtResumeProcess(process_handle)
+                finally:
+                    _kernel.CloseHandle(process_handle)
+            except BaseException:
+                _kernel.CloseHandle(self.handle)
+                self.handle = None
+                raise
 
     def alive(self) -> bool:
         """Whether any process of the tree still runs."""
-        if sys.platform == "win32" and self.handle:
-            info = _Accounting()
-            _kernel.QueryInformationJobObject(self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None)
-            return info.active > 0
+        if sys.platform == "win32":
+            if self._still_ending():
+                return True
+            if self.handle:
+                info = _Accounting()
+                _kernel.QueryInformationJobObject(self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None)
+                return info.active > 0
+        poll = getattr(self.process, "poll", None)
+        if callable(poll):
+            return poll() is None
         return self.process.returncode is None
 
     def terminate(self) -> None:
@@ -135,14 +148,19 @@ class Job:
         return bool(running)
 
     def close(self) -> None:
-        if sys.platform == "win32" and self.handle:
-            _kernel.TerminateJobObject(self.handle, 1)
-            _kernel.CloseHandle(self.handle)
-            self.handle = None
+        if sys.platform == "win32":
+            for handle in self.ending:
+                _kernel.CloseHandle(handle)
+            self.ending.clear()
+            if self.handle:
+                _kernel.TerminateJobObject(self.handle, 1)
+                _kernel.CloseHandle(self.handle)
+                self.handle = None
 
 
 async def spawn(args: Sequence[str], **options) -> tuple[asyncio.subprocess.Process, Job]:
     """Start a process in a job of its own (``asyncio.create_subprocess_exec`` options)."""
+    options.setdefault("close_fds", True)
     if sys.platform != "win32":
         options.setdefault("start_new_session", True)
     else:

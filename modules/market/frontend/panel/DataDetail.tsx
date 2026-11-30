@@ -8,10 +8,10 @@ const months = Array.from({ length: 12 }, (_, month) => new Date(2000, month, 1)
 
 interface DetailGap { from: string; to: string; fillable: boolean; reason: "missing" | "none" | "waiting" }
 interface DetailAction { date: string; events: { kind: string; ratio: string | null; amount: string | null; currency: string | null }[]; factor: string }
-interface Row { time: string; open: number; high: number; low: number; close: number; volume?: number }
+type Row = { time: string } & Record<string, string | number | null | undefined>;
 interface Detail {
   source: string | null; rows: number; bytes: number; first: string | null; last: string | null; gaps: DetailGap[]; actions: DetailAction[];
-  codes: { code: string; from: string | null; until: string | null; name: string | null }[]; latest: Row[];
+  codes: { code: string; from: string | null; until: string | null; name: string | null }[]; columns?: string[]; latest: Row[];
 }
 
 interface Line { label: string; cells: TxPeriodState[]; titles: string[]; keys: string[] }
@@ -58,6 +58,30 @@ function Periods({ gaps, chart }: { gaps: DetailGap[]; chart?: (date: string) =>
 
 type Adjust = "raw" | "split" | "split_dividend";
 const price = (value: number) => value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+const formatValue = (name: string, value: unknown): string => {
+  if (value === undefined || value === null || value === "") return "—";
+  const num = Number(value);
+  if (!Number.isFinite(num)) return String(value);
+  if (name === "volume" || name === "value" || name === "valueQuote") return num.toLocaleString("en-US", { maximumFractionDigits: 6 });
+  if (name === "rate") return num.toLocaleString("en-US", { minimumFractionDigits: 4, maximumFractionDigits: 8 });
+  if (name === "intervalHours") return num.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  return price(num);
+};
+const columnHeader = (name: string): string => {
+  switch (name) {
+    case "open": return t.c("price", "Open");
+    case "high": return t.c("price", "High");
+    case "low": return t.c("price", "Low");
+    case "close": return t.c("price", "Close");
+    case "volume": return t("Volume");
+    case "rate": return t("Rate");
+    case "intervalHours": return t("Interval (h)");
+    case "value": return t("Value");
+    case "valueQuote": return t("Quote value");
+    case "ratio": return t("Ratio");
+    default: return name;
+  }
+};
 
 const eventText = (action: DetailAction) => action.events.map(event => event.kind === "split" || event.kind === "stock_dividend"
   ? t("Split {ratio}:1", { ratio: String(event.ratio) }) : event.kind === "cash_dividend" ? t("Dividend {amount}", { amount: `${event.amount}${event.currency ? ` ${event.currency}` : ""}` }) : event.kind).join(", ") || t("Adjustment");
@@ -73,17 +97,20 @@ export function DataDetail({ series, onClose, onStep, onFill, onChart }: { serie
   useEffect(() => {
     let live = true;
     setProblem(null);
-    panelCall<Detail>(ctx, "detail", { instrumentId: series.instrumentId, capability: series.capability, timeframe: series.timeframe, importId: series.importId,
-      adjustment: adjust === "raw" ? null : adjust, limit: 40, ...(end ? { before: String(Date.parse(`${end}T00:00:00Z`) * 1_000_000) } : {}) })
+    panelCall<Detail>(ctx, "detail", { instrumentId: series.instrumentId, capability: series.capability, timeframe: series.timeframe,
+      priceBasis: series.priceBasis, importId: series.importId,
+      adjustment: adjust === "raw" ? null : adjust, limit: 40, ...(end ? { beforeDate: end } : {}) })
       .then(value => { if (live) setDetail(value); }).catch(error => { if (live) setProblem(errorText(error)); });
     return () => { live = false; };
-  }, [ctx, series.id, series.instrumentId, series.capability, series.timeframe, series.importId, adjust, end]);
+  }, [ctx, series.id, series.instrumentId, series.capability, series.timeframe, series.priceBasis, series.importId, adjust, end]);
   const gaps = detail?.gaps ?? [];
   const lines = useMemo(() => coverage(series, gaps), [series, gaps]);
   const fillable = gaps.filter(gap => gap.fillable);
   const market = groupOf(series.market, null).label;
   const imported = series.group === "imported";
   const stock = isStock(series) && !imported;
+  const sourceLabel = imported ? series.source : series.source === market ? series.source : `${series.source} · ${market}`;
+  const rowColumns = detail?.columns?.length ? detail.columns : series.capability === "ohlcv" ? ["open", "high", "low", "close", "volume"] : [];
 
   return <TxInspector header={<>
     <span className="market-detail-title"><span className="tx-cell-name">{series.code}</span><span className="tx-secondary market-clip">{series.kind}</span></span>
@@ -95,7 +122,7 @@ export function DataDetail({ series, onClose, onStep, onFill, onChart }: { serie
   </>}>
     <TxSection>
       {series.name && <TxField label={t("Name")}><span>{series.name}</span></TxField>}
-      <TxField label={imported ? t("Imported from") : t("Source")}><span className={imported ? "tx-num" : undefined}>{imported ? series.source : `${series.source} · ${market}`}</span></TxField>
+      <TxField label={imported ? t("Imported from") : t("Source")}><span className={imported ? "tx-num" : undefined}>{sourceLabel}</span></TxField>
       <TxField label={t("Range")}><span className="tx-num">{series.from} → {series.to}</span></TxField>
       <TxField label={t("Rows")}><span className="tx-num">{series.rows.toLocaleString("en-US")} · {formatBytes(series.bytes)}</span></TxField>
       {stock && <TxField label={t("Stored")}><span>{detail?.actions.length ? t("Unadjusted, {actionsCount} corporate actions", { actionsCount: detail.actions.length }) : t("Unadjusted, no corporate actions")}</span></TxField>}
@@ -130,10 +157,10 @@ export function DataDetail({ series, onClose, onStep, onFill, onChart }: { serie
       { value: "raw", label: t("Raw") }, { value: "split", label: t("Splits") }, { value: "split_dividend", label: t("Splits + dividends") },
     ]} />}>
       <TxTable density="compact">
-        <thead><tr><TxTh>{t("Time")}</TxTh><TxTh numeric>{t.c("price", "Open")}</TxTh><TxTh numeric>{t.c("price", "High")}</TxTh><TxTh numeric>{t.c("price", "Low")}</TxTh><TxTh numeric>{t.c("price", "Close")}</TxTh><TxTh numeric>{t("Volume")}</TxTh></tr></thead>
+        <thead><tr><TxTh>{t("Time")}</TxTh>{rowColumns.map(name => <TxTh key={name} numeric>{columnHeader(name)}</TxTh>)}</tr></thead>
         <tbody>{[...(detail?.latest ?? [])].reverse().map(row => <tr key={row.time}>
-          <TxTd className="tx-num tx-secondary">{row.time.replace("T", " ").replace("Z", "").slice(0, 16)}</TxTd><TxTd numeric>{price(Number(row.open))}</TxTd><TxTd numeric>{price(Number(row.high))}</TxTd>
-          <TxTd numeric>{price(Number(row.low))}</TxTd><TxTd numeric>{price(Number(row.close))}</TxTd><TxTd numeric>{row.volume === undefined ? "" : Number(row.volume).toLocaleString("en-US")}</TxTd>
+          <TxTd className="tx-num tx-secondary">{row.time.replace("T", " ").replace("Z", "").slice(0, 16)}</TxTd>
+          {rowColumns.map(name => <TxTd key={name} numeric>{formatValue(name, row[name])}</TxTd>)}
         </tr>)}</tbody>
       </TxTable>
     </TxSection>

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   TxButton, TxDialog, TxIcon, TxIconButton, TxInput, TxPopover, TxProgress, TxRow, TxSearch, TxSelect, TxSettingsGroup, TxSwitch, TxTextarea,
 } from "@talyx/sdk";
+import { approvalAction } from "../chat/live";
 import { ModelButton, PermissionButton } from "../chat/Composer";
 
 import { DragEdge, useDragWidth } from "../chat/resize";
@@ -35,7 +36,8 @@ const OUTCOME: Record<Outcome, { icon: Parameters<typeof TxIcon>[0]["name"]; lab
   skipped: { icon: "pause", label: t("Skipped: paused") },
 };
 
-const money = (value: number, currency: string) => `${value.toFixed(2)} ${currency}`;
+const money = (value: number, currency: string) =>
+  `${value > 0 && value < 0.01 ? value.toFixed(4) : value.toFixed(2)} ${currency}`;
 const byCurrency = (spend: { amounts: Record<string, string>; unpriced: boolean }) => {
   const values = Object.entries(spend.amounts).map(([currency, value]) => money(Number(value), currency));
   if (spend.unpriced) values.push(t("Unpriced usage"));
@@ -49,12 +51,13 @@ export function Rail({ page, bot, group, bots, onPage, onBot, onGroup, onPrefill
   /** Grok Bot makes and edits routines by talking: "+" and Edit put a sentence in the message box. */
   onPrefill: (text: string) => void;
 }) {
-  const subject = page.kind === "overview" ? bot : bots.get(page.bot)!;
+  const subject = page.kind === "overview" ? bot : (bots.get(page.bot) ?? null);
   const back = page.kind === "overview" ? null
     : page.kind === "settings" ? { kind: "overview" as const }
     : { kind: "settings" as const, bot: page.bot };
   const title = { overview: "", settings: t("Settings"), routine: t("Routine"), allowed: t("Always allowed"), runs: t("Runs") }[page.kind];
   const drag = useDragWidth("bot-rail", 260, 560);
+  const routineItem = page.kind === "routine" && subject ? subject.routines.find(item => item.id === page.routine) ?? null : null;
   return <aside className="bot-rail" aria-label={t("Details")} style={{width:drag.width ?? undefined}}>
     <DragEdge side="left" label={t("Resize the details")} drag={drag} />
     {back && <div className="bot-rail-head">
@@ -67,7 +70,7 @@ export function Rail({ page, bot, group, bots, onPage, onBot, onGroup, onPrefill
       {page.kind === "overview" && group && <Members group={group} bots={bots} onPage={onPage} onGroup={change => onGroup(group.id, change)} />}
       {page.kind === "settings" && subject && <Settings bot={subject} onPage={onPage} onBot={change => onBot(subject.id, change)} />}
 
-      {page.kind === "routine" && subject && <RoutinePage bot={subject} routine={subject.routines.find(item => item.id === page.routine)!}
+      {page.kind === "routine" && subject && routineItem && <RoutinePage bot={subject} routine={routineItem}
         onBot={change => onBot(subject.id, change)} onPrefill={onPrefill} onDeleted={() => onPage({ kind: "overview" })} />}
       {page.kind === "allowed" && subject && <Allowed bot={subject} onBot={change => onBot(subject.id, change)} />}
       {page.kind === "runs" && subject && <RunList bot={subject} all />}
@@ -84,6 +87,10 @@ function Section({ title, action, children }: { title: string; action?: ReactNod
 
 function Overview({ bot, onPage, onBot, onPrefill }: { bot: Bot; onPage: (page: RailPage) => void; onBot: (change: Partial<Bot>) => void; onPrefill: (text: string) => void }) {
   return <>
+    {bot.state === "unavailable" && <div className="bot-unavailable-banner" role="status">
+      <TxIcon name="alert" />
+      <span>{bot.unavailableReason || t("The model assigned to this bot is unavailable.")}</span>
+    </div>}
     {/* What the bot is (duty, model, permission, budget) is one click away at the top, as in Grok Bot's details */}
     <TxButton variant="row" className="bot-line bot-settings-link" onClick={() => onPage({ kind: "settings", bot: bot.id })}>
       <TxIcon name="settings" /><span className="bot-line-copy"><span className="bot-line-title">{t("Settings")}</span>
@@ -160,7 +167,7 @@ function Members({ group, bots, onPage, onGroup }: { group: Group; bots: Map<str
   const [adding, setAdding] = useState(false);
   const [picked, setPicked] = useState<string[]>([]);
   return <Section title={t("Members")}>
-    {group.members.map(id => bots.get(id)!).map(member => <div key={member.id} className="bot-member-row">
+    {group.members.flatMap(id => { const member = bots.get(id); return member ? [member] : []; }).map(member => <div key={member.id} className="bot-member-row">
       <TxButton variant="row" className="bot-line bot-member" onClick={() => onPage({ kind: "settings", bot: member.id })}>
         <Avatar look={member.look} size="md" state={member.state} />
         <span className="bot-line-copy"><span className="bot-line-title">{member.name}</span><span className="bot-line-sub">{member.intro}</span></span>
@@ -187,11 +194,32 @@ function Settings({ bot, onPage, onBot }: { bot: Bot; onPage: (page: RailPage) =
   const [more, setMore] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [nameDraft, setNameDraft] = useState(bot.name);
+  const [introDraft, setIntroDraft] = useState(bot.intro);
+  const [dutyDraft, setDutyDraft] = useState(bot.duty);
+  const [limitDraft, setLimitDraft] = useState(bot.spend.limit === null ? "" : String(bot.spend.limit));
   const cancelled = useRef(false);
   const [notes, setNotes] = useState<AgentMemory[]>([]);
   const {models,library,upload,manageModels,loadLibrary,memories,editMemory} = useRailActions();
   const chooser=useRef<HTMLInputElement>(null);
   useEffect(loadLibrary, []);
+  useEffect(() => { setNameDraft(bot.name); }, [bot.id, bot.name]);
+  useEffect(() => { setIntroDraft(bot.intro); }, [bot.id, bot.intro]);
+  useEffect(() => { setDutyDraft(bot.duty); }, [bot.id, bot.duty]);
+  useEffect(() => { setLimitDraft(bot.spend.limit === null ? "" : String(bot.spend.limit)); }, [bot.id, bot.spend.limit]);
+  const commitLimit = () => {
+    const trimmed = limitDraft.trim();
+    if (!trimmed) {
+      if (bot.spend.limit !== null) onBot({ spend: { ...bot.spend, limit: null } });
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      setLimitDraft(bot.spend.limit === null ? "" : String(bot.spend.limit));
+      return;
+    }
+    if (parsed !== bot.spend.limit) onBot({ spend: { ...bot.spend, limit: parsed } });
+  };
   // Its own memories, read again whenever the bot's listing changes (a run may have remembered something).
   const readNotes = () => { void memories(bot.id).then(items => { if (items) setNotes(items); }); };
   useEffect(readNotes, [bot]);
@@ -205,9 +233,14 @@ function Settings({ bot, onPage, onBot }: { bot: Bot; onPage: (page: RailPage) =
         <LookPicker look={bot.look} onLook={look => onBot({ look })} />
       </TxPopover>
     </div>
-    <label className="bot-field"><span>{t("Name")}</span><TxInput value={bot.name} onChange={event => onBot({ name: event.target.value })} /></label>
-    <label className="bot-field"><span>{t("Intro for other bots")}</span><TxInput value={bot.intro} onChange={event => onBot({ intro: event.target.value })} /></label>
-    <label className="bot-field"><span>{t("Duty")}</span><TxTextarea rows={7} value={bot.duty} onChange={event => onBot({ duty: event.target.value })} /></label>
+    <label className="bot-field"><span>{t("Name")}</span><TxInput value={nameDraft} onChange={event => setNameDraft(event.target.value)}
+      onBlur={() => { const next = nameDraft.trim(); if (next && next !== bot.name) onBot({ name: next }); else setNameDraft(bot.name); }}
+      onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label>
+    <label className="bot-field"><span>{t("Intro for other bots")}</span><TxInput value={introDraft} onChange={event => setIntroDraft(event.target.value)}
+      onBlur={() => { if (introDraft !== bot.intro) onBot({ intro: introDraft }); }}
+      onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label>
+    <label className="bot-field"><span>{t("Duty")}</span><TxTextarea rows={7} value={dutyDraft} onChange={event => setDutyDraft(event.target.value)}
+      onBlur={() => { if (dutyDraft !== bot.duty) onBot({ duty: dutyDraft }); }} /></label>
 
     <div className="bot-field"><span>{t("Skills")}</span>
       <div className="bot-picks">
@@ -238,7 +271,7 @@ function Settings({ bot, onPage, onBot }: { bot: Bot; onPage: (page: RailPage) =
     </div>
 
     <TxSettingsGroup title={t("Model and permission")} className="bot-card">
-      <TxRow title={t("Model")}><ModelButton models={models} choices={{ model: bot.model, thinking: bot.thinking, subagents: bot.subagents ?? true }}
+      <TxRow title={t("Model")} detail={bot.state === "unavailable" ? (bot.unavailableReason || t("The model assigned to this bot is unavailable.")) : undefined}><ModelButton models={models} choices={{ model: bot.model, thinking: bot.thinking, subagents: bot.subagents ?? true }}
         onChoices={change => onBot({ ...change.model ? { model: change.model } : {}, ...change.thinking ? { thinking: change.thinking } : {}, ...change.subagents !== undefined ? { subagents: change.subagents } : {} })}
         onManageModels={manageModels} /></TxRow>
       <TxRow title={t("Permission")}><PermissionButton value={bot.permission} onChange={permission => onBot({ permission })} /></TxRow>
@@ -269,8 +302,9 @@ function Settings({ bot, onPage, onBot }: { bot: Bot; onPage: (page: RailPage) =
         <TxRow title={t("Also send to")}><TxSelect aria-label={t("Also send to")} value={bot.notify.phone} onChange={event => onBot({ notify: { ...bot.notify, phone: event.target.value } })}>
           <option value="">{t("None")}</option>{library.channels.map(ch=><option key={ch.id} value={ch.id}>{ch.name}</option>)}</TxSelect></TxRow>
         <TxRow title={t("Monthly limit")} detail={t("{money} this month", { money: bot.spend.month === null ? byCurrency(bot.spend) : money(bot.spend.month, bot.spend.currency) })}>
-          <TxInput className="bot-limit" inputMode="decimal" value={bot.spend.limit === null ? "" : String(bot.spend.limit)} placeholder={t("No limit")} suffix={bot.spend.currency}
-            onChange={event => onBot({ spend: { ...bot.spend, limit: event.target.value ? Number(event.target.value) : null } })} />
+          <TxInput className="bot-limit" inputMode="decimal" value={limitDraft} placeholder={t("No limit")} suffix={bot.spend.currency}
+            onChange={event => setLimitDraft(event.target.value)} onBlur={commitLimit}
+            onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} />
         </TxRow>
       </TxSettingsGroup>}
     </div>
@@ -351,7 +385,7 @@ function RoutinePage({ bot, routine, onBot, onPrefill, onDeleted }: { bot: Bot; 
         <TxButton variant="row" size="sm" className="bot-when-add" onClick={()=>onPrefill(t("Add another trigger for {name}: ", { name: routine.name }))}><TxIcon name="plus" />{t("Add another")}</TxButton>
       </div>
     </div>
-    {routine.next && <div className="bot-field"><span>{t("Next run")}</span><span className="bot-field-value">{displayTime(routine.next)}</span></div>}
+    {routine.next && <div className="bot-field"><span>{t("Next run")}</span><span className="bot-field-value">{routine.kind === "schedule" ? routine.next : displayTime(routine.next)}</span></div>}
     <div className="bot-field"><span>{t("Run history")}</span>
       {runs.length ? <div className="bot-runs">{runs.map(run => <div key={run.id} className="bot-run" data-outcome={run.outcome} title={OUTCOME[run.outcome].label}>
         <TxIcon name={OUTCOME[run.outcome].icon} className="bot-run-mark" />
@@ -364,8 +398,11 @@ function RoutinePage({ bot, routine, onBot, onPrefill, onDeleted }: { bot: Bot; 
 
 function Allowed({ bot, onBot }: { bot: Bot; onBot: (change: Partial<Bot>) => void }) {
   if (!bot.allowed.length) return <p className="bot-rail-none">{t("Nothing is always allowed")}</p>;
-  return <div className="bot-notes">{bot.allowed.map(action => <div key={action} className="bot-allowed">
-    <span className="bot-line-title">{action}</span><span className="bot-spacer" />
-    <TxIconButton size="sm" icon="trash" label={t("Remove {action}", { action })} onClick={() => onBot({ allowed: bot.allowed.filter(item => item !== action) })} />
-  </div>)}</div>;
+  return <div className="bot-notes">{bot.allowed.map(action => {
+    const label = approvalAction(action);
+    return <div key={action} className="bot-allowed">
+      <span className="bot-line-title" title={action}>{label}</span><span className="bot-spacer" />
+      <TxIconButton size="sm" icon="trash" label={t("Remove {action}", { action: label })} onClick={() => onBot({ allowed: bot.allowed.filter(item => item !== action) })} />
+    </div>;
+  })}</div>;
 }

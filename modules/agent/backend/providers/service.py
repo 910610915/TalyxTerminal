@@ -9,6 +9,7 @@ import json
 import logging
 import ssl
 import time
+from urllib.parse import urlsplit
 
 import httpx2
 from langchain_core.messages import HumanMessage
@@ -23,6 +24,7 @@ from talyx_sdk.network import (
 from .errors import PROVIDER_ERRORS, provider_error
 from .projection import project_message
 from .retry import retry_request
+from .runtime import is_loopback
 
 PROBE = {"name": "talyx_connection_probe", "description": "Return the exact supplied word; this changes nothing.",
          "parameters": {"type": "object", "properties": {"word": {"type": "string"}}, "required": ["word"], "additionalProperties": False}}
@@ -79,13 +81,27 @@ class ProviderService:
             except TimeoutError:
                 pass
 
-    async def discover(self, kind, *, base_url=None):
+    async def discover(self, kind, *, base_url=None, allow_unconfigured_remote=True):
         """Finite probes only when settings opens or the user refreshes local models."""
         if kind not in {"ollama", "lmstudio"}:
             raise ContractError("invalid_input", t("Discovery requires Ollama or LM Studio"))
-        base = base_url or ("http://127.0.0.1:11434" if kind == "ollama" else "http://127.0.0.1:1234")
+        base = (base_url or ("http://127.0.0.1:11434" if kind == "ollama" else "http://127.0.0.1:1234")).strip()
+        parsed = urlsplit(base)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:
+            raise ContractError("invalid_input", t("Enter a valid HTTP(S) server address for local model discovery"), {"field": "baseUrl"})
+        local_target = is_loopback(base)
+        if not allow_unconfigured_remote and not local_target:
+            configured = {
+                conn["baseUrl"].rstrip("/")
+                for conn in self.catalog.list_connections()
+                if conn.get("kind") == "local" and isinstance(conn.get("baseUrl"), str)
+            }
+            if base.rstrip("/") not in configured:
+                raise ContractError("permission_denied", t("Local model discovery requires a loopback address or an already-configured local connection"),
+                                    {"field": "baseUrl"})
         try:
-            async with httpx2.AsyncClient(base_url=base, trust_env=False, verify=ssl.create_default_context(), timeout=3) as client:
+            proxy = None if local_target else (await asyncio.to_thread(system_route, base)).proxy
+            async with httpx2.AsyncClient(base_url=base, proxy=proxy, trust_env=False, verify=ssl.create_default_context(), timeout=3) as client:
                 response = await client.get("/api/tags" if kind == "ollama" else "/api/v0/models")
                 response.raise_for_status()
                 data = response.json()
@@ -128,10 +144,12 @@ class ProviderService:
                         content.extend(chunk)
                         if len(content) > 20 * 1024 * 1024:
                             raise ContractError("invalid_output", t("Model profile catalog exceeds the download limit"))
-            data = json.loads(content)
-            version, refreshed = hashlib.sha256(content).hexdigest(), time.time()
-            self.catalog.update_profiles(data, version=version, refreshed=refreshed)
-            return {"version": version, "refreshedAt": refreshed}
+            def persist():
+                data = json.loads(content)
+                version, refreshed = hashlib.sha256(content).hexdigest(), time.time()
+                self.catalog.update_profiles(data, version=version, refreshed=refreshed)
+                return {"version": version, "refreshedAt": refreshed}
+            return await asyncio.to_thread(persist)
         return await await_network_route(fetch, fingerprint)
 
     async def provider_search(self, model_id, query, objective="", *, _test=False, usage_context=None):
@@ -154,7 +172,8 @@ class ProviderService:
             message = await lease.guard(request)
             projected = project_message(message)
             if not projected['sources'] or connection.protocol=='google' and projected['groundingMetadata'] is None:
-                raise ContractError("search_unconfirmed", t("The provider returned no confirmed sources for this search"))
+                raise ContractError("search_unconfirmed", t("The provider returned no confirmed sources for this search"),
+                                    execution="failed", effects="may_have_occurred")
             return projected
 
     async def test_connection(self, model_id, *, thinking=None, test_search=True):

@@ -45,11 +45,13 @@ class NativeCallbackObserver:
         # Keep the original exception and traceback. Report formatting must never
         # replace the exception which is returned unchanged to native dispatch.
         try:
+            from native.strategy_research import _sanitize_error_text
             frames = traceback.extract_tb(error.__traceback__)
             frame = next((frame for frame in reversed(frames) if Path(frame.filename).resolve().is_relative_to(self.source)), None)
-            row = {"callback": name, "exceptionType": type(error).__name__, "message": str(error),
-                   "source": frame.filename if frame else inspect.getsourcefile(callback),
-                   "line": frame.lineno if frame else None, "traceback": "".join(traceback.format_exception(error)),
+            raw_source = frame.filename if frame else inspect.getsourcefile(callback)
+            row = {"callback": name, "exceptionType": type(error).__name__, "message": _sanitize_error_text(str(error), self.source),
+                   "source": _sanitize_error_text(raw_source, self.source) if raw_source else None,
+                   "line": frame.lineno if frame else None, "traceback": _sanitize_error_text("".join(traceback.format_exception(error)), self.source),
                    "engineIdentity": id(engine), "nativeRunId": None}
         except Exception:
             row = {"callback": name, "exceptionType": type(error).__name__, "message": type(error).__name__,
@@ -80,7 +82,8 @@ class NativeCallbackObserver:
                     except BaseException as error:
                         if not hasattr(error, "_talyx_snapshot"):
                             try:  # where the run was the moment the author's code failed; the engine may go on to the end before the failure is reported
-                                error._talyx_snapshot = {"simulatedAt": component.clock.timestamp_ns() // 1_000_000, "tradesBefore": len(component.cache.positions_closed()),
+                                closed_count = len(component.cache.positions_closed()) + len(getattr(component.cache, "position_snapshots", lambda: [])())
+                                error._talyx_snapshot = {"simulatedAt": component.clock.timestamp_ns() // 1_000_000, "tradesBefore": closed_count,
                                                          "equityBefore": float(component.equity())}
                             except Exception:
                                 pass

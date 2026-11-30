@@ -9,17 +9,17 @@ it("moves the indicator legend as its divider moves without a feed or pointer up
     observe(element: HTMLElement) { observed.add(element); }
     disconnect() { observed.clear(); }
   });
-  let y = 360;
-  const element = (read: () => number) => ({ getBoundingClientRect: () => ({ top: read() }) } as HTMLElement);
-  const parent = element(() => 100), indicator = element(() => y), update = vi.fn();
+  let y = 360, h = 140;
+  const element = (read: () => number, height = () => 300) => ({ getBoundingClientRect: () => ({ top: read(), height: height() }) } as HTMLElement);
+  const parent = element(() => 100), indicator = element(() => y, () => h), update = vi.fn();
   const layout = new PaneLayout(parent, update);
   try {
     layout.set(new Map([["price", parent], ["rsi", indicator]]));
     expect(observed.has(indicator)).toBe(true);
-    expect(update.mock.lastCall![0].get("rsi")).toBe(260);
-    y = 288;
+    expect(update.mock.lastCall![0].get("rsi")).toEqual({ top: 260, height: 140 });
+    y = 288; h = 212;
     changed();
-    expect(update.mock.lastCall![0].get("rsi")).toBe(188);
+    expect(update.mock.lastCall![0].get("rsi")).toEqual({ top: 188, height: 212 });
   } finally {
     layout.dispose();
     vi.unstubAllGlobals();

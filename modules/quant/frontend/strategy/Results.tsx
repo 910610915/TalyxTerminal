@@ -251,7 +251,7 @@ export function InstrumentsSection({data}: {data: any}) {
   const shortName = (name: string) => name.split(/[/-]/)[0];
   return <><Grid head={[t("Contract"), t("Trades"), t("Net P&L"), t("Win rate"), t("Profit factor"), t("A trade"), t("Fees"), t.c("trading costs", "Spread"), t("Impact"), t("Funding")]}
     rows={[...rows.map(row => [shortName(row.instrument), row.trades, sgnCell(row.pnl, 2), row.winRate == null ? "—" : pct(row.winRate, 1), num(row.profitFactor, 2), sgnCell(row.perTrade, 2), cost(row.fees), cost(row.spread), cost(row.impact), cost(row.funding)]),
-      [t("Both"), sum("trades"), sgnCell(sum("pnl"), 2), "", "", "", cost(sum("fees")), cost(sum("spread")), cost(sum("impact")), cost(sum("funding"))]]} />
+      ...(rows.length > 1 ? [[t("Total"), sum("trades"), sgnCell(sum("pnl"), 2), "", "", "", cost(sum("fees")), cost(sum("spread")), cost(sum("impact")), cost(sum("funding"))]] : [])]} />
     <Block title={t("Cumulative P&L by contract")}><Fig fig={data.figures?.cumulative} label={t("Cumulative P&L")} size="m" /></Block></>;
 }
 export function StyleSection({data}: {data: any}) {

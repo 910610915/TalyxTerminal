@@ -105,9 +105,46 @@ def model(publisher, recorder, task, prices=None):
     return publisher.index["metrics"]
 
 
-def allocation(publisher, portfolio):
-    """The skfolio analysis of a Portfolio, MultiPeriodPortfolio or Population."""
-    from . import portfolio_results
-    portfolio_results.publish(publisher, portfolio, "portfolio", "Allocation")
+def allocation(publisher, portfolio, *, annualization=252):
+    """Unified allocation report using native/metrics.py (annualized Sharpe with 60-bar guard, negative max drawdown)."""
+    import numpy as np
+    import pandas as pd
+
+    from . import metrics as M
+
+    raw_returns = np.asarray(getattr(portfolio, "returns", ()), dtype=float).ravel()
+    raw_returns = raw_returns[np.isfinite(raw_returns)]
+    obs = len(raw_returns)
+    annual = float(getattr(portfolio, "annualized_factor", None) or annualization)
+    sharpe_val = M.sharpe(raw_returns, annual) if obs >= 60 else None
+    max_dd = M.max_drawdown(raw_returns)
+    total_ret = M.finite(float(np.prod(1.0 + raw_returns) - 1.0)) if obs else None
+    cagr_val = M.cagr(raw_returns, annual) if obs else None
+    vol_val = M.finite(float(raw_returns.std(ddof=1) * np.sqrt(annual))) if obs >= 2 else None
+    headline = {
+        "totalReturn": total_ret,
+        "cagr": cagr_val,
+        "volatility": vol_val,
+        "sharpe": sharpe_val,
+        "maxDrawdown": max_dd,
+        "observations": obs,
+    }
+    headline = {key: value for key, value in headline.items() if value is not None}
+    sections = []
+    returns_df = getattr(portfolio, "returns_df", None)
+    if returns_df is not None and len(returns_df):
+        sections.append(publisher.table(returns_df.to_frame("return") if isinstance(returns_df, pd.Series) else returns_df, "portfolio/returns", "Returns"))
+    elif obs:
+        sections.append(publisher.table(pd.DataFrame({"return": raw_returns}), "portfolio/returns", "Returns"))
+    weights = getattr(portfolio, "weights", None)
+    assets = getattr(portfolio, "assets", None)
+    if weights is not None:
+        w = np.asarray(weights, dtype=float).ravel()
+        names = list(assets) if assets is not None and len(assets) == len(w) else [f"asset_{i}" for i in range(len(w))]
+        sections.append(publisher.table(pd.DataFrame({"asset": names, "weight": w}), "portfolio/weights", "Weights"))
+    if sections:
+        publisher.section("portfolio", "Allocation", sections)
+    publisher.index["metrics"] = headline
+    publisher.index["units"].append({"id": "portfolio", "title": i18n.t("Allocation"), "state": "completed", "metrics": headline})
     publisher.write()
-    return publisher.index.get("metrics", {})
+    return headline

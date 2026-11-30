@@ -190,6 +190,15 @@
   padding-bottom: var(--tx-topbar-height);
 }
 
+@media (max-width: 760px) {
+  .ws-page { padding: var(--tx-space-3) var(--tx-space-4) 0; }
+  .ws-head { flex-wrap: wrap; }
+  .ws-tools { margin-left: 0; flex-wrap: wrap; width: 100%; }
+  .ws-search { width: auto; flex: 1 1 160px; }
+  .ws-table { --ws-columns: var(--ws-sketch-w) minmax(0, 1fr) auto; }
+  .ws-when, .ws-table-head > span:nth-child(2) { display: none; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ws-row, .ws-tile > span, .ws-row > .ws-actions { transition: none; }
 }

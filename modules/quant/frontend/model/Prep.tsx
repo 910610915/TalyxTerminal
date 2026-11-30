@@ -16,7 +16,15 @@ import { Plot, type PlotFigure } from "../chart/Plot";
 
 export interface Inspected {name: string; input: string; features: string[]; stats: {label: string; before: string; after: string}[]; note: string; figures: Record<string, PlotFigure>}
 export type Width = "narrow" | "wide" | "full";
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+/** Key-order-insensitive canonical JSON so settings saved by Python (sorted keys) match frontend objects. */
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.keys(value as Record<string, unknown>).sort().map(key => [key, canonical((value as Record<string, unknown>)[key])]));
+  }
+  return value;
+}
+const same = (a: unknown, b: unknown) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 /** A setting shows when the settings it depends on hold one of the values it names. */
 export function visible(item: Parameter, values: Record<string, ParamValue>, all: Parameter[]): boolean {
   if (!item.showIf) return true;
@@ -48,8 +56,7 @@ export function nextEarlyStop(current: string | undefined, was: {earlyStopOn?: {
 type BaseRun = NonNullable<ModelPrep["baseRuns"]>[number];
 /** The finished LSTM or GRU runs GATs can start from: the same inputs, look back, width and layers as the settings here. */
 export function matchingBases(runs: BaseRun[] | undefined, values: Record<string, ParamValue>): BaseRun[] {
-  const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-  return (runs ?? []).filter(run => same(run.inputs, values.inputs) && Number(run.lookback) === Number(values.nn_lookback ?? 20) && Number(run.width) === Number(values.nn_width ?? 64)
+  return (runs ?? []).filter(run => same(run.inputs ?? null, values.inputs ?? null) && Number(run.lookback) === Number(values.nn_lookback ?? 20) && Number(run.width) === Number(values.nn_width ?? 64)
     && Number(run.layers) === Number(values.nn_layers ?? 2));
 }
 
@@ -161,7 +168,7 @@ export function Prep(props: PrepProps) {
     const first = items.filter(item => item.name === "algorithm");
     const rest = items.filter(item => item.name !== "algorithm" && item.name !== "seed" && item.name !== "reproducible" && item.name !== "engine_params");
     const tail = items.filter(item => item.name === "engine_params" || item.name === "seed" || item.name === "reproducible");
-    const needsEnvironment = Boolean(algorithm?.deep) && props.deep && (!props.deep.installed || props.deep.newCard);
+    const needsEnvironment = Boolean(algorithm?.deep) && props.deep && (!props.deep.installed || props.deep.newCard || (props.deep.variant === "cpu" && props.deep.offer.variant === "cuda"));
     const hideDevice = (item: Parameter) => item.name !== "nn_device" || Boolean(props.deep?.installed);
     return <>{first.map(row)}{needsEnvironment && props.deep && <DeepEnvironment deep={props.deep} onInstall={variant => props.onInstallDeep?.(variant)} onCancel={() => props.onCancelDeep?.()} />}
       {rest.filter(hideDevice).map(row)}{algorithm && tail.map(row)}</>;
@@ -180,7 +187,7 @@ export function Prep(props: PrepProps) {
     if (name === "Data") return [[t("halted days"), values.leave_out_halted], [t("listed under 1 year"), values.leave_out_young], [t("under {amount} a day", { amount: dollars }), values.leave_out_illiquid]].filter(([, on]) => on).map(([text]) => text).join(", ") || t("nothing left out");
     if (name === "Inputs") { const rows = (values.inputs ?? []) as unknown as unknown[]; return rows.length ? (rows.length > 1 ? (check?.features ? t("{count} inputs · {features} features", { count: rows.length, features: check.features }) : t("{count} inputs", { count: rows.length })) : (check?.features ? t("{count} input · {features} features", { count: rows.length, features: check.features }) : t("{count} input", { count: rows.length }))) : t("none yet"); }
     if (name === "Processing") return `${optionLabel("inputs_missing").toLowerCase()}, ${optionLabel("inputs_extremes").toLowerCase()}, ${optionLabel("inputs_scale").toLowerCase()}`;
-    if (name === "Label") return check?.label?.reach ? t("{bars} bars from {start}", { bars: check.label.reach.ahead - check.label.reach.start.bar, start: check.label.reach.start.bar === 1 ? t("the next open") : t("this close") }) : String(values.label ?? "").slice(0, 40);
+    if (name === "Label") return check?.label?.reach ? t("{bars} bars from {start}", { bars: check.label.reach.ahead - check.label.reach.start.bar, start: check.label.reach.start.bar === 1 ? t("the next open") : check.label.reach.start.at === "open" ? t("this open") : t("this close") }) : String(values.label ?? "").slice(0, 40);
     if (name === "Split") return t("{mode} {train} · validation {validation} · retrain every {interval}", { mode: optionLabel("window_mode").toLowerCase(), train: optionLabel("train_months").toLowerCase(), validation: optionLabel("valid_months"), interval: optionLabel("every_months") });
     if (name === "Algorithm") return algorithm?.label ?? t("not chosen");
     return "";
@@ -237,7 +244,8 @@ function LabelGroup({items, values, onChange, row}: {items: Parameter[]; values:
 }
 
 function LabelBox({value, error, reach, fields, onChange}: {value: string; error: FormulaError | null; reach: {ahead: number; start: {bar: number; at: string}} | null; fields: FactorFields | null; onChange(next: string): void}) {
-  const text = error ? null : reach ? t("reads {bars} bars ahead · from {start}", { bars: reach.ahead, start: reach.start.bar === 1 && reach.start.at === "open" ? t("the next open") : t("this close") }) : null;
+  const startLabel = reach ? (reach.start.bar === 1 && reach.start.at === "open" ? t("the next open") : reach.start.bar === 0 && reach.start.at === "open" ? t("this open") : t("this close")) : "";
+  const text = error ? null : reach ? t("reads {bars} bars ahead · from {start}", { bars: reach.ahead, start: startLabel }) : null;
   return <div className="mx-label"><FormulaBox value={value} error={error} fields={fields} onChange={onChange} onRun={() => undefined} label={t("Label formula")} placeholder={t("Label, e.g. CSRank(Ref($open, -6) / Ref($open, -1) - 1)")} />
     {text && <div className="mx-labelnote">{text}</div>}</div>;
 }

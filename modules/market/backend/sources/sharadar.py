@@ -105,7 +105,7 @@ class SharadarSource(MeteredSource):
         if stop <= start:
             return empty_history("source_has_none")
         calendar = target.instrument["calendarId"]
-        ticker = target.code_at()
+        ticker = target.code_at(start)
         permanent = target.source_key
         if permanent:
             fields, rows, _ = await self._page("TICKERS", {"table": "SEP", "permaticker": permanent,

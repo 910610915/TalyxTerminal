@@ -106,6 +106,20 @@ export function stashUnsaved(states: WorkspaceState[]): Promise<void> {
   });
 }
 
+export function peekStash(workspaceId: string): Promise<WorkspaceState | null> {
+  return recoveryTransaction(store => {
+    const read = store.get(workspaceId);
+    return () => read.result ?? null;
+  });
+}
+
+export function clearStash(workspaceId: string): Promise<void> {
+  return recoveryTransaction(store => {
+    store.delete(workspaceId);
+    return () => undefined;
+  });
+}
+
 export function takeStash(workspaceId: string): Promise<WorkspaceState | null> {
   return recoveryTransaction(store => {
     const read = store.get(workspaceId);

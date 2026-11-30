@@ -40,7 +40,7 @@ def digest_of(paths: list[Path], root: Path) -> str:
 def constants_of(path: Path) -> dict:
     """The script's ``DESCRIPTION`` and ``CATEGORY`` (TradingView-style: Trend, Oscillators, ...)
     and the titles of its ``alertcondition`` calls."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    tree = ast.parse(path.read_bytes())
     found = {"description": "", "category": "Other", "alertConditions": []}
     for node in tree.body:
         name = getattr(node.targets[0], "id", None) if isinstance(node, ast.Assign) else None
@@ -95,7 +95,11 @@ class Catalog:
             reply = await self.engine.describe(definition)
             base = {"source": ref["source"], "id": ref["id"], "digest": definition.digest}
             if "ok" in reply:   # code that failed to load may not even parse: only loaded code is read for these
-                cached = {**base, "visibleRange": self.reads_view(definition), **constants_of(definition.path),
+                try:
+                    constants = constants_of(definition.path)
+                except (SyntaxError, UnicodeDecodeError, ValueError):
+                    constants = {"description": "", "category": "Other", "alertConditions": []}
+                cached = {**base, "visibleRange": self.reads_view(definition), **constants,
                           **reply["ok"], "error": None, "line": None}
             else:
                 cached = {**base, "visibleRange": False, "description": "", "category": "Other", "alertConditions": [],
@@ -139,7 +143,14 @@ class PineLink:
     def on_replaced(self, feed) -> None:
         closed, forming = self.split()
         columns = {name: feed.columns[name][:closed] for name in PINE_FIELDS}
-        self.engine.set_series(feed.key, feed.syminfo, columns, forming, whole=feed.raw.whole.is_set())
+        self.engine.set_series(
+            feed.key,
+            feed.syminfo,
+            columns,
+            forming,
+            whole=feed.raw.whole.is_set(),
+            replay=bool(getattr(feed.raw, "replay", False)),
+        )
         self.fed = closed
         self.last = pine_bar(feed.columns, closed - 1) if closed else None
 
@@ -150,7 +161,12 @@ class PineLink:
 
     def on_forming(self, feed) -> None:
         if not feed.projected and feed.forming is not None:
-            self.engine.bar(feed.key, {name: feed.forming[name] for name in PINE_FIELDS}, False)
+            self.engine.bar(
+                feed.key,
+                {name: feed.forming[name] for name in PINE_FIELDS},
+                False,
+                seq=getattr(feed, "forming_seq", None),
+            )
 
     def on_spliced(self, feed, start: int) -> None:
         closed, forming = self.split()
@@ -278,8 +294,13 @@ class Indicators:
         feed = None
         try:
             try:
-                venue, _, code = (derived[0] if derived else symbol).partition(":")
-                instrument, = await market.records([f"{venue.lower()}:{code}"])
+                base = derived[0] if derived else symbol
+                if ":" in base:
+                    venue, _, code = base.partition(":")
+                    lookup = f"{venue.lower()}:{code}"
+                else:
+                    lookup = base
+                instrument, = await market.records([lookup])
                 series_timeframe = market_timeframe(timeframe)
                 if derived and derived[1] in PRICE_SUFFIXES and instrument["marketType"] not in ("swap", "future"):
                     raise ContractError("unsupported", t("Market has mark and index prices for futures and perpetual contracts only"))
@@ -325,7 +346,14 @@ class Indicators:
             link = self.links.get(feed.key) or PineLink(feed, self.engine)
             self.links[feed.key] = link
         link.users += 1
-        return await self.engine.attach(feed.key, definition, params, listener)
+        try:
+            return await self.engine.attach(feed.key, definition, params, listener)
+        except BaseException:
+            link.users -= 1
+            if link.users == 0 and self.links.get(feed.key) is link:
+                del self.links[feed.key]
+                link.close()
+            raise
 
     def detach(self, feed: Feed | ProjectedFeed, instance: Instance, listener: Callable[[dict], None]) -> None:
         self.engine.detach(instance, listener)

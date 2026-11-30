@@ -116,16 +116,17 @@ def okx_pool(egress, url: str, contracts: dict[str, bool]) -> stream.WsPool:
 # ── Binance ────────────────────────────────────────────────────────────────
 
 
-def binance_route(data) -> list[tuple[str, dict]]:
+def binance_route(data, *, inverse: bool = False) -> list[tuple[str, dict]]:
     message = json.loads(data)
     if "stream" not in message:
         return []
     key, payload = message["stream"], message["data"]
     if payload.get("e") == "kline":
         k = payload["k"]
+        vol_field = "q" if inverse else "v"
         return [(key, {"type": "bar", "closed": bool(k["x"]), "row": {
             "time": int(k["t"]) * MS, "close_time": (int(k["T"]) + 1) * MS, "open": float(k["o"]),
-            "high": float(k["h"]), "low": float(k["l"]), "close": float(k["c"]), "volume": float(k["v"])}})]
+            "high": float(k["h"]), "low": float(k["l"]), "close": float(k["c"]), "volume": float(k[vol_field])}})]
     if payload.get("e") == "24hrTicker":
         return [(key, {"type": "ticker", "quote": make_quote(
             price=payload.get("c"), last=payload.get("c"), bid=payload.get("b"), ask=payload.get("a"),
@@ -134,7 +135,8 @@ def binance_route(data) -> list[tuple[str, dict]]:
     return []
 
 
-def binance_pool(egress, url: str, rotate_after: float = BINANCE_ROTATE, heartbeat: float = 60.0) -> stream.WsPool:
+def binance_pool(egress, url: str, rotate_after: float = BINANCE_ROTATE, heartbeat: float = 60.0,
+                 *, inverse: bool = False) -> stream.WsPool:
     counter = iter(range(1, 1 << 62))
 
     def subscribe(keys):
@@ -143,23 +145,34 @@ def binance_pool(egress, url: str, rotate_after: float = BINANCE_ROTATE, heartbe
     def unsubscribe(keys):
         return [{"method": "UNSUBSCRIBE", "params": list(keys), "id": next(counter)}]
 
-    return stream.WsPool(egress, "binance", url, route=binance_route, subscribe=subscribe, unsubscribe=unsubscribe,
+    route = (lambda data: binance_route(data, inverse=True)) if inverse else binance_route
+    return stream.WsPool(egress, "binance", url, route=route, subscribe=subscribe, unsubscribe=unsubscribe,
                          max_streams=1000, rotate_after=rotate_after, heartbeat=heartbeat)
 
 
 # ── CCXT Pro (other venues) ────────────────────────────────────────────────
 
 
-async def coinbase_minutes(client, symbol: str):
+def _trade_id_key(value) -> tuple[int, int | str]:
+    """Order numeric trade IDs numerically and non-numeric IDs (UUIDs/strings) safely."""
+    if value is None:
+        return (1, "")
+    try:
+        return (0, int(value))
+    except (TypeError, ValueError):
+        return (1, str(value))
+
+
+async def coinbase_minutes(client, symbol: str, *, volume_scale: float = 1.0, inverse_volume: bool = False):
     """CCXT returns new trades at each watch. Keep the forming UTC minute between batches."""
     row = None
     seen = set()
     while True:
         batch = await client.watch_trades(symbol)
-        for trade in sorted(batch, key=lambda trade: (trade["timestamp"], int(trade["id"]))):
+        for trade in sorted(batch, key=lambda trade: (trade["timestamp"], _trade_id_key(trade.get("id")))):
             start = trade["timestamp"] // 60_000 * 60_000 * MS
             price = trade["price"]
-            order = trade["timestamp"], int(trade["id"])
+            order = trade["timestamp"], _trade_id_key(trade.get("id"))
             if row is None or row["time"] < start:
                 if row is None:
                     yield {"type": "subscribed", "mode": "live"}
@@ -178,12 +191,18 @@ async def coinbase_minutes(client, symbol: str):
                 last, row["close"] = order, price
             row["high"] = max(row["high"], price)
             row["low"] = min(row["low"], price)
-            row["volume"] += trade["amount"]
+            amount = float(trade["amount"])
+            if inverse_volume and price > 0:
+                amount = amount * volume_scale / price
+            elif volume_scale != 1.0:
+                amount = amount * volume_scale
+            row["volume"] += amount
         if batch:
             yield {"type": "bar", "closed": False, "row": row.copy()}
 
 
-async def ccxt_bars(client, symbol: str, timeframe: str, params: dict):
+async def ccxt_bars(client, symbol: str, timeframe: str, params: dict,
+                    *, volume_scale: float = 1.0, inverse_volume: bool = False):
     step = timeframe_nanoseconds(timeframe)
     announced = False
     while True:
@@ -194,9 +213,13 @@ async def ccxt_bars(client, symbol: str, timeframe: str, params: dict):
         now = now_ns()
         for item in candles[-3:]:
             time = int(item[0]) * MS
+            close = _number(item[4])
+            vol = _number(item[5])
+            if (inverse_volume or volume_scale != 1.0) and vol == vol:
+                vol = vol * volume_scale / close if (inverse_volume and close > 0) else vol * volume_scale
             yield {"type": "bar", "closed": time + step <= now, "row": {
                 "time": time, "close_time": time + step, "open": _number(item[1]), "high": _number(item[2]),
-                "low": _number(item[3]), "close": _number(item[4]), "volume": _number(item[5])}}
+                "low": _number(item[3]), "close": close, "volume": vol}}
 
 
 async def ccxt_ticker(client, symbol: str):
@@ -211,9 +234,11 @@ async def ccxt_ticker(client, symbol: str):
 
 def quote_of_ticker(ticker: dict) -> dict:
     stamp = ticker.get("timestamp")
+    info = ticker.get("info") if isinstance(ticker.get("info"), dict) else {}
     return make_quote(price=ticker.get("last"), last=ticker.get("last"), bid=ticker.get("bid"), ask=ticker.get("ask"),
-                      mark=(ticker.get("info") or {}).get("markPrice") if isinstance(ticker.get("info"), dict)
-                      else None, change=ticker.get("change"), change_percent=ticker.get("percentage"),
+                      mark=ticker.get("markPrice") or info.get("markPrice") or info.get("markPx"),
+                      index=ticker.get("indexPrice") or info.get("indexPrice") or info.get("idxPx"),
+                      change=ticker.get("change"), change_percent=ticker.get("percentage"),
                       basis="rolling_24h", as_of=int(stamp) * MS if stamp else None)
 
 

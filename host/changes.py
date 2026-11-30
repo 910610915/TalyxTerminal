@@ -51,18 +51,23 @@ async def list_changes(host, caller: dict, call_ids: list[str], run_id: str | No
     for record in records:
         check_owner(caller, record["caller"])
         owner = record["capability"].partition(".")[0]
-        if owner != "platform" and host.catalog.get(owner).contract.get("changes"):
-            grouped.setdefault(owner, []).append(record["callId"])
+        if owner != "platform":
+            installed = host.catalog.modules.get(owner)
+            if installed is not None and installed.enabled and installed.contract.get("changes"):
+                grouped.setdefault(owner, []).append(record["callId"])
     rows = []
     for owner, ids in grouped.items():
         changes = await _ask(host, owner, {"t": "list_changes", "callIds": ids, "runId": run_id})
         rows.extend(changes)
     order = {r["callId"]: index for index, r in enumerate(records)}
-    return sorted(rows, key=lambda row: order[row["callId"]])
+    return sorted(rows, key=lambda row: order.get(row["callId"], len(order)))
 
 
 async def revert(host, caller: dict, call_id: str, direction: str) -> None:
-    [record] = await host.calls.lookup([call_id])
+    records = await host.calls.lookup([call_id])
+    if not records:
+        raise ContractError("not_found", t("No recorded call {call_id}", call_id=call_id))
+    record = records[0]
     check_owner(caller, record["caller"])
     owner = record["capability"].partition(".")[0]
     if owner == "platform" or not host.catalog.get(owner).contract.get("changes"):

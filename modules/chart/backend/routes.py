@@ -71,7 +71,20 @@ def router(app) -> FastAPI:
     @routes.exception_handler(ContractError)
     async def failed(_request, error: ContractError):
         from fastapi.responses import JSONResponse
-        status = {"not_found": 404, "conflict": 409, "invalid_input": 400, "permission_denied": 403}.get(error.code, 500)
+        status = {
+            "invalid_input": 400,
+            "unsupported": 400,
+            "too_large": 400,
+            "unauthorized": 401,
+            "permission_denied": 403,
+            "forbidden": 403,
+            "not_found": 404,
+            "conflict": 409,
+            "rate_limited": 429,
+            "source_unavailable": 503,
+            "unavailable": 503,
+            "timeout": 504,
+        }.get(error.code, 500)
         return JSONResponse({"error": error.to_dict()}, status_code=status)
 
     async def chart_stream(socket: WebSocket, chart_id: str):

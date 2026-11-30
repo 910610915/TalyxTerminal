@@ -44,6 +44,16 @@ export interface Favorites { timeframes: string[]; chartTypes: string[]; indicat
 export interface Layout { arrangement: string; charts: string[]; active: string; sync: SyncOptions; favorites: Favorites }
 
 export const DEFAULT_FAVORITES: Favorites = { timeframes: ["1m", "5m", "15m", "1h", "4h", "1d", "1w"], chartTypes: ["candles", "line", "area"], indicators: [] };
+export const MAX_WORKSPACE_CHARTS = 8;
+
+/** Total charts open across all mounted Chart panels in this workspace (optionally excluding one panel). */
+export function workspaceChartCount(excludePanelId?: string): number {
+  let total = 0;
+  for (const [id, layout] of Object.entries(store.getState().layouts)) {
+    if (id !== excludePanelId) total += layout.charts.length;
+  }
+  return total;
+}
 
 export interface PanelUi {
   tool: OverlayType | null;
@@ -222,6 +232,19 @@ export function commit(ctx: ModuleContext, chartId: string, commands: Command[],
   return change.done;
 }
 
+/** Delete a comparison symbol; when the last comparison is removed while in percent mode, reset scale back to regular. */
+export function removeComparison(ctx: ModuleContext, chartId: string, comparisonId: string): Promise<boolean> {
+  const document = chartEntry(chartId)?.chart?.document;
+  if (!document) return Promise.resolve(false);
+  const remaining = document.comparisons.filter(item => item.id !== comparisonId);
+  const scale = document.display.scale ?? {};
+  const resetScale = remaining.length === 0 && scale.mode === "percent";
+  return commit(ctx, chartId, [
+    { type: "comparison.delete", id: comparisonId },
+    ...(resetScale ? [{ type: "display.update" as const, patch: { scale: { ...scale, mode: "regular" } } }] : []),
+  ]);
+}
+
 /** Remove objects (the drawing toolbar and the chart menu): the shown drawing group, every indicator with its panes,
     or both. */
 export function removeObjects(ctx: ModuleContext, chartId: string, what: "drawings" | "indicators" | "all"): Promise<boolean> {
@@ -343,6 +366,12 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
 export async function refreshCatalog(ctx: ModuleContext): Promise<void> {
   const catalog = await post(ctx, "/indicators/catalog", {});
   store.setState({ catalog: catalog.entries, indicatorsFolder: catalog.folder });
+}
+
+/** Notify backend to hot-reload changed user indicators on all open charts and refresh the catalog. */
+export async function reloadIndicators(ctx: ModuleContext): Promise<void> {
+  await post(ctx, "/indicators/reload", {});
+  await refreshCatalog(ctx);
 }
 
 const byId = <T extends { id: string }>(items: T[]) => Object.fromEntries(items.map(item => [item.id, item]));

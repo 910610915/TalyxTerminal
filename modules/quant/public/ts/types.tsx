@@ -743,7 +743,7 @@ export interface InstallDeepEnvironmentInput {
 /**
  * The PyTorch build; read_environments says which this machine can use.
  */
-variant: ("cpu" | "cuda" | "xpu")
+variant: ("cpu" | "cuda")
 }
 export interface DeepEnvironment {
 installed: boolean

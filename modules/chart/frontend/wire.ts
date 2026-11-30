@@ -150,6 +150,7 @@ export interface Routes {
   "/replay/stop": [{ chartId: string }, Empty];
   /** `folder`: the absolute path of the user's indicators folder. */
   "/indicators/catalog": [Empty, { folder: string; entries: CatalogEntry[] }];
+  "/indicators/reload": [Empty, Empty];
   "/alerts/create": [{ spec: AlertSpec }, Alert];
   "/alerts/update": [{ alertId: string; revision: number; spec: AlertSpec }, Alert];
   "/alerts/state": [{ alertId: string; revision: number; state: "active" | "paused" }, Alert];

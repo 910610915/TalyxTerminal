@@ -415,9 +415,18 @@ class StrategyViews:
         axis = {"anchor": "y2"}
         extra = {}
         if stop:
-            # A run that stopped on an error opens 400 days before the stop and 60 after it, with a dashed line where it stopped.
+            # Frame a stopped/failed run cleanly around the actual simulated equity span rather than a fixed 460-day band.
             day = lambda at: datetime.fromtimestamp(at / 1000, tz=UTC).strftime("%Y-%m-%d")
-            axis["range"] = [day(stop - 400 * 86_400_000), day(stop + 60 * 86_400_000)]
+            eq_points = work.get("equity") or []
+            if eq_points:
+                first_ms = int(eq_points[0][0])
+                span = max(stop - first_ms, 7 * 86_400_000)
+                pad_after = min(60 * 86_400_000, max(3 * 86_400_000, span // 6))
+                start_ms = max(first_ms, stop - 400 * 86_400_000)
+                end_ms = stop + pad_after
+            else:
+                start_ms, end_ms = stop - 30 * 86_400_000, stop + 7 * 86_400_000
+            axis["range"] = [day(start_ms), day(end_ms)]
             extra["shapes"] = [{"type": "line", "xref": "x", "yref": "paper", "x0": day(stop), "x1": day(stop), "y0": 0, "y1": 1, "line": {"color": "#F36B21", "width": 1, "dash": "dash"}}]
         return F.figure("strategy.work.equity", traces, showlegend=False, yaxis={"domain": [0.3, 1], "tickformat": ".2f"}, yaxis2={"domain": [0, 0.22], "ticksuffix": "%"}, xaxis=axis, **extra)
 
@@ -555,6 +564,8 @@ class StrategyViews:
     @staticmethod
     def trade_stats(part):
         """The numbers of the Trades table for one group of closed trades."""
+        if not len(part) or "exit" not in part or "pnl" not in part:
+            return {"trades": 0}
         closed = part[part["exit"].notna() & part["pnl"].notna()].sort_values("exit")
         if not len(closed):
             return {"trades": 0}
@@ -575,11 +586,16 @@ class StrategyViews:
                 "barsHeldLosers": round(float(closed.loc[pnl < 0, "bars"].mean()), 1) if len(losses) and "bars" in closed else None, "averageMae": mean("mae"), "averageMfe": mean("mfe")}
 
     def trade_split(self, table):
+        if not len(table) or "side" not in table:
+            empty = {"trades": 0}
+            return {"all": empty, "long": empty, "short": empty}
         return {"all": self.trade_stats(table), "long": self.trade_stats(table[table["side"] == "Long"]), "short": self.trade_stats(table[table["side"] == "Short"])}
 
     def instruments_section(self, record):
         """What each contract earned and paid: trades, net P&L, win rate, profit factor, the average trade and the four costs, with its cumulative P&L."""
         table = self.table(record, "trades")
+        if not len(table) or "exit" not in table or "pnl" not in table:
+            return {"rows": [], "currency": (self.report(record, "work") or {}).get("currency"), "figures": {}}
         closed = table[table["exit"].notna() & table["pnl"].notna()].sort_values("exit")
         rows, traces = [], []
         for name, part in closed.groupby("instrument", sort=False):
@@ -704,9 +720,11 @@ class StrategyViews:
     def trades(self, run_id, offset=0, limit=500, side=None, exit=None, losing=None, since=None, until=None, id=None):
         record = self.shown(self.object_runs.read(run_id))
         table = self.table(record, "trades")
-        if id is not None:
+        if not len(table):
+            return {"rows": [], "total": 0, "offset": offset, "nextOffset": None}
+        if id is not None and "id" in table:
             table = table[table["id"] == id]
-        if since is not None or until is not None:
+        if (since is not None or until is not None) and "entry" in table and "exit" in table:
             # The trades that were open at some point in [since, until] (a drawdown's span); one still open has no exit yet.
             keep = pd.Series(True, index=table.index)
             if until is not None:
@@ -714,11 +732,11 @@ class StrategyViews:
             if since is not None:
                 keep &= table["exit"].fillna(float("inf")) >= since
             table = table[keep]
-        if side:
+        if side and "side" in table:
             table = table[table["side"] == side]
-        if exit:
+        if exit and "exitBy" in table:
             table = table[table["exitBy"] == exit]
-        if losing:
+        if losing and "pnl" in table:
             table = table[table["pnl"] < 0]
         return self.page(table, offset, limit)
 

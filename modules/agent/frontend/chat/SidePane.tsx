@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { useEffect, useRef, type ReactNode } from "react";
-import { TxButton, TxIcon } from "@talyx/sdk";
+import { TxButton, TxIcon, TxIconButton } from "@talyx/sdk";
 import { subagentSummary, type ItemActions, type PaneSection } from "./Items";
 import { DragEdge, useDragWidth } from "./resize";
 import type { Chat, SubAgent, Task } from "./model";
@@ -14,13 +14,13 @@ import type { Chat, SubAgent, Task } from "./model";
    where it lives: a module object in its module's panel, a file in its
    folder, a subagent's conversation in the chat area. Plan and to-dos
    stay in the stream, sources are links in the answers, context is the ring
-   in the message box. Opened and closed only by the button in the head. */
+   in the message box. */
 
 type Work = { id: string; title: string; state: SubAgent["state"] | Task["state"]; now: string; kind: string; open(): void };
 
-export function SidePane({ chat, focus, actions, agent, onAgent }: {
+export function SidePane({ chat, focus, actions, agent, onAgent, onClose }: {
   /** What the stream asked to see; `n` changes on every ask, so asking twice works. */
-  chat: Chat; focus: { section: PaneSection; n: number } | null; actions: ItemActions; agent: string | null; onAgent(agentId: string): void;
+  chat: Chat; focus: { section: PaneSection; n: number } | null; actions: ItemActions; agent: string | null; onAgent(agentId: string): void; onClose?(): void;
 }) {
   const drag = useDragWidth("chat-rail", 240, 560);
   const sections = useRef<Record<PaneSection, HTMLElement | null>>({ agents: null, changes: null });
@@ -43,6 +43,10 @@ export function SidePane({ chat, focus, actions, agent, onAgent }: {
 
   return <aside className="chat-rail" aria-label={t("Chat summary")} style={drag.style("--chat-rail-width")}>
     <DragEdge side="left" label={t("Resize the summary")} drag={drag} />
+    {onClose && <div className="chat-rail-head">
+      <span className="chat-rail-head-title">{t("Summary")}</span>
+      <TxIconButton size="sm" icon="close" label={t("Close summary")} onClick={onClose} />
+    </div>}
     <div className="chat-rail-body">
       {work.length > 0 && <Section title={t("Tasks")} figure={agents.length ? subagentSummary(agents) : undefined} refTo={element => { sections.current.agents = element; }}>
         {running.map(item => <TxButton key={item.id} variant="row" className="chat-rail-row chat-rail-live" aria-current={item.id === agent || undefined} onClick={item.open}>

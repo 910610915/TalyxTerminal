@@ -189,7 +189,8 @@ class FactorRuns:
         self.data.renamed = self._renamed
         self.data.kept_by = self.keys_in_use
         self.engine = FactorEngine(ctx, packages, records.root / "factor-engine")
-        self.queue = RunQueue(devices=lambda: packages.devices()["nvidia"])
+        packages.engine = self.engine
+        self.queue = RunQueue(devices=lambda: packages.devices(refresh=False)["nvidia"])
         self.tasks = {}
         self.result_tasks = {}  # (run id, sweep combination or None) -> the task building those Results
         self.fields_cache = {}
@@ -312,8 +313,15 @@ class FactorRuns:
             if selection is not None:
                 if selection.get("index"):
                     from .index_universe import freeze
-                    last = (await resolve_until(self.ctx, data, instruments=await self.data.calendar_items(data)))["until"]
-                    index = await freeze(self.ctx, selection["index"], day_ms(data["since"], False), day_ms(last, True))
+                    try:
+                        last = (await resolve_until(self.ctx, data, instruments=await self.data.calendar_items(data)))["until"]
+                        index = await freeze(self.ctx, selection["index"], day_ms(data["since"], False), day_ms(last, True))
+                    except ContractError as error:
+                        if error.code == "no_data":
+                            return {"operators": formula.declared_operators(), "fields": self.formula_fields(None, object_id),
+                                    "limits": [error.message], "sources": [], "industries": self.data.industries(data),
+                                    "neutralizeDefault": self.data.default_neutralize(data)}
+                        raise
                     instruments = index["instruments"][:400]
                 else:
                     instruments = selection["instruments"]
@@ -346,8 +354,10 @@ class FactorRuns:
     async def to_code(self, object_id, text):
         """The formula as a factor written in Python, in the object's code file, opened in Developer; the object switches to code."""
         obj = self.store.read(object_id)
+        library_names = {item["name"].replace(" ", "_"): item["name"]
+                         for item in self.library.store.catalog() if item["kind"] == "factor" and item["state"] != "delisted"}
         try:
-            source = formula.to_code(text, obj["name"])
+            source = formula.to_code(text, obj["name"], library_names=library_names)
         except formula.FormulaError as error:
             raise ContractError("invalid_input", error.message, {"formula": error.to_dict()}) from error
         developer = await self.store.write_entry(obj, obj["entry"], source)
@@ -1100,14 +1110,18 @@ class FactorRuns:
         bps = float(run["costBps"])
         # The run's one cost of a trade is the strategy's whole cost of a trade; its holding is how many daily signals a position is kept.
         costs = {"commissionBps": bps, "feePct": bps / 100, "makerPct": bps / 100, "halfSpreadBps": 0.0, "impact": 0.0, "borrowPct": float(run.get("borrowPct", 0.0))}
-        return await self.store.start_from("strategy", name, preset="ranked", data=data, params={"rebalance_every": int(run["holding"])},
+        symbol_count = len(data["symbols"]) if data.get("symbols") else (len(self.data.lists.members(data["list"])) if data.get("list") else record.get("data", {}).get("names"))
+        strategy_params = {"rebalance_every": int(run["holding"])}
+        if isinstance(symbol_count, int) and 0 < symbol_count < 20:
+            strategy_params["top_n"] = max(1, min(20, symbol_count // 2 or 1))
+        return await self.store.start_from("strategy", name, preset="ranked", data=data, params=strategy_params,
                                            run={"costs": costs},
                                            keep={"signalRun": {"param": "signal", "runId": identity, "model": obj["name"], "number": record["number"], "kind": "factor",
                                                                "path": str(kept), "lastValueAt": last}})
 
     def signal_values(self, identity, record, destination):
-        """This run's values (before preprocessing, the ones a published factor gives) for the names that were members each day, as a file of
-        `datetime`, `instrument`, `value` rows, the shape a strategy reads a signal in; returns the last day with a value."""
+        """This run's preprocessed values (the same transform as Work and Library publication) for the names that were members each day, as a
+        file of `datetime`, `instrument`, `value` rows, the shape a strategy reads a signal in; returns the last day with a value."""
         import numpy as np
         import pandas as pd
         output = self.directory(identity) / "output"
@@ -1115,7 +1129,12 @@ class FactorRuns:
         if not (cross / "meta.json").is_file():
             raise ContractError("not_found", t("This run's values were not kept (only the newest runs and starred ones keep them); run the factor again."))
         meta = json.loads((cross / "meta.json").read_text(encoding="utf-8"))
-        values = np.load(output / "values.npy") if (output / "values.npy").is_file() else np.load(cross / "raw.npy").astype(float)
+        if (cross / "after.npy").is_file():
+            values = np.load(cross / "after.npy").astype(float)
+        elif (output / "values.npy").is_file():
+            values = np.load(output / "values.npy").astype(float)
+        else:
+            values = np.load(cross / "raw.npy").astype(float)
         member = np.load(cross / "missing.npy") != 1
         info = json.loads((self.data.directory(record["data"]["key"]) / "info.json").read_text(encoding="utf-8"))
         instruments = {item["column"]: item["instrumentId"] for item in info["instruments"]}

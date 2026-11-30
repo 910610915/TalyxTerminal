@@ -1,7 +1,7 @@
 /* One run's Results, a tab at a time: Windows, Returns, Information, Turnover, Inputs, Robustness, Values and Settings. Every figure is the backend's Plotly figure shown
    by Plot, taken by its key; one that could not be drawn says why in its place. Tables are read from the run's results. */
 import { t } from "../../i18n";
-import { useEffect, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { TxButton, TxCompare, TxFailure, TxIcon, TxRegionHead, TxRunPicker, TxTabs, TxTag, TxSkeleton, type TxMenuItem } from "@talyx/sdk";
 import type { ModelApi, ModelResultsReply, ModelRun } from "../api";
 import { algoLabel, day, dayYear, minutes, month, pct, plainPct, sgn } from "../format";
@@ -109,9 +109,12 @@ export function Results({mapi, run, runs, tab, vs, onTab, onVs, onPublish, onSel
 type FigFn = (id: string, label: string) => ReactNode;
 function WindowsTab({run, results, fig, legend, has}: {run: ModelRun; results: Record<string, any>; fig: FigFn; legend: (id: string) => ReactNode; has(id: string): boolean}) {
   const rows = (results.windows?.table ?? []) as {k: number; test: {from: number; to: number}; trainIc: number; validIc: number; testIc: number; best: number | null; rows: number; secs: number}[];
-  const deepIds = new Set(["mlp", "lstm", "gru", "alstm", "transformer", "localformer", "tcn", "tabnet", "sfm", "krnn", "sandwich", "gats"]);
+  const deepIds = new Set(["mlp", "lstm", "gru", "alstm", "transformer", "localformer", "tcn", "tabnet", "sfm", "krnn", "sandwich", "gats", "igmtf", "add", "adarnn", "tra", "tcts", "hist", "own"]);
   const importance = results.windows?.importance;
   const algorithm = run.algo;
+  const icCurve = algorithm === "igmtf" || algorithm === "hist" || algorithm === "tra"
+    || (algorithm === "add" && (!run.params?.nn_metric || run.params.nn_metric === "ic" || run.params.nn_metric === "ric"))
+    || (algorithm === "adarnn" && (run.params?.nn_metric === "ic" || run.params?.nn_metric === "ric"));
   const what = algorithm === "lightgbm" ? t("share of split gain") : algorithm === "ridge" || algorithm === "lasso" || algorithm === "linear" ? t("share of |coefficient| on ranked inputs") : algorithm && deepIds.has(algorithm) ? t("share of the fall in validation Rank IC when an input is shuffled within each day (permutation)") : t("share of importance");
   // An algorithm that trains on its validation rows keeps no validation IC, and one fitted in one step no rounds: those parts are left out, not shown empty.
   const validated = rows.length === 0 || rows.some(w => num(w.validIc) !== null);
@@ -120,7 +123,7 @@ function WindowsTab({run, results, fig, legend, has}: {run: ModelRun; results: R
   const features = (importance?.features ?? []) as string[];
   const extra = [
     validated && <Sec key="vt" title={t("Validation against test")} sub={t("each dot a window; under the line the test was worse")}>{fig("model.windows.valid-test", t("Validation against test"))}</Sec>,
-    curves && <Sec key="lc" title={t("Learning curves")} sub={(deepIds.has(String(algorithm)) ? t("last 4 windows, validation loss relative to epoch 0; dot is where it stopped") : t("last 4 windows, validation loss relative to round 0; dot is where it stopped"))}>{fig("model.windows.learning", t("Learning curves"))}</Sec>,
+    curves && <Sec key="lc" title={t("Learning curves")} sub={(icCurve ? t("last 4 windows, validation Rank IC by epoch; dot is where it stopped") : deepIds.has(String(algorithm)) ? t("last 4 windows, validation loss relative to epoch 0; dot is where it stopped") : t("last 4 windows, validation loss relative to round 0; dot is where it stopped"))}>{fig("model.windows.learning", t("Learning curves"))}</Sec>,
   ].filter(Boolean);
   return <>
     <div className="mx-two"><Sec title={t("Each window")} sub={validated ? t("validation and test Rank IC; dotted, the test mean") : t("test Rank IC; dotted, the mean")} right={legend("model.windows.each")}>{fig("model.windows.each", t("Rank IC by window"))}</Sec>
@@ -233,7 +236,7 @@ function SettingsTab({run, reply, other, mapi, onUse}: {run: ModelRun; reply: Mo
   const [code, setCode] = useState<{files: {file: string; text: string}[]; pipeline: {version: string; digest: string} | null} | null>(null);
   const [codeProblem, setCodeProblem] = useState<string | null>(null);
   useEffect(() => {setCodeProblem(null); void mapi.code(run.id).then(setCode, reason => {setCode(null); setCodeProblem(reason instanceof Error ? reason.message : String(reason));});}, [run.id]);
-  const kv = (items: [string, ReactNode][]) => <div className="mx-kv">{items.map(([key, value], index) => <><span key={`k${index}`}>{key}</span><span key={`v${index}`}>{value}</span></>)}</div>;
+  const kv = (items: [string, ReactNode][]) => <div className="mx-kv">{items.map(([key, value], index) => <Fragment key={index}><span>{key}</span><span>{value}</span></Fragment>)}</div>;
   const data = (reply.data ?? {}) as Record<string, any>;
   const env = (reply.environment ?? {}) as Record<string, any>;
   const params = Object.entries(run.params).filter(([key]) => key !== "inputs" && key !== "engine_params" && key in reply.parameterLabels);

@@ -113,6 +113,8 @@ const labels: Record<string, string> = {
   "Mom": t("Mom"),
   "Moving Averages": t("Moving Averages"),
   "Multiplier": t("Multiplier"),
+  "OI": t("OI"),
+  "Open Interest": t("Open Interest"),
   "Oscillators": t("Oscillators"),
   "Period": t("Period"),
   "Period Bars": t("Period Bars"),

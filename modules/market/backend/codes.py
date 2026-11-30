@@ -12,8 +12,21 @@ MARKET_CALENDARS = {"US": "XNYS", "CN": "XSHG", "HK": "XHKG", "FX": "24_7", "COI
 MARKET_CURRENCIES = {"US": "USD", "CN": "CNY", "HK": "HKD"}
 
 
+_USD_FX = re.compile(r"^USD([A-Z]{3})=X$")
+
+
+def fx_canonical(code: str) -> str:
+    """Normalize USD<CCY>=X (e.g. USDCNY=X, USDJPY=X) to Yahoo's canonical <CCY>=X spelling."""
+    match = _USD_FX.fullmatch(code.upper())
+    if match and match.group(1) != "USD":
+        return f"{match.group(1)}=X"
+    return code.upper()
+
+
 def yahoo_symbol(market: str, code: str) -> str:
     """Market code → Yahoo symbol (BRK.B → BRK-B, ABR$D → ABR-PD, 600519.SH → 600519.SS, 00700.HK → 0700.HK)."""
+    if market == "FX":
+        return fx_canonical(code)
     if market == "US":
         if code.startswith("^"):
             return code
@@ -86,14 +99,15 @@ def alpaca_symbol(code: str) -> str:
 
 
 def parse_typed(text: str) -> tuple[str | None, str]:
-    """User text → (market or None, code). Handles MARKET:CODE and exchange suffixes."""
+    """User text -> (market or None, code). Handles MARKET:CODE and exchange suffixes."""
     value = text.strip().upper()
     if ":" in value:
         prefix, rest = value.split(":", 1)
         if prefix in MARKET_CALENDARS:
-            return prefix, rest
+            _, normalized = parse_typed(rest)
+            return prefix, normalized
     if value.endswith("=X"):
-        return "FX", value
+        return "FX", fx_canonical(value)
     match = re.fullmatch(r"(\d{6})\.(SH|SZ|BJ|SS)", value)
     if match:
         exchange = "SH" if match.group(2) == "SS" else match.group(2)

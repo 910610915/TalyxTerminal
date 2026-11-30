@@ -268,7 +268,7 @@ export function QuantShell({ctx, host, stateRef, register}: {ctx: ModuleContext;
             starters={presets.filter(item => item.kind === "factor")} />
           : <ModelPage key={detail.id} ctx={ctx} api={api} detail={detail} onDetail={setDetail} state={state} update={update} title={title} menu={menu} />
         : state.objectId !== undefined ? <div className="qx-bar">{title}</div>
-          : <><QuantHome ctx={ctx} list={list} presets={presets} onOpen={id => openObject(id)}
+          : <><QuantHome ctx={ctx} list={list} presets={presets} onOpen={(id, runId) => openObject(id, runId)}
               onCreate={(kind, preset) => void create(kind, undefined, preset).catch(fail)} onOpenObjects={openObjects} onOpenLibrary={openLibrary} onOpenVersion={showVersion} /></>}
     </main>
     {dialog !== null && <ShellDialog dialog={dialog} list={list} onClose={() => setDialog(null)} onDone={action => action.then(() => setDialog(null), fail)} api={api}

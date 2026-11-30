@@ -12,7 +12,7 @@ from talyx_sdk.declare import Module
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Call, Context
 
-from . import actions, authoring, changes, exports, object_actions
+from . import actions, authoring, changes, exports, object_actions, research
 from . import models as m
 from . import wire as w
 from .app import ChartApp
@@ -20,6 +20,15 @@ from .app import ChartApp
 module = Module("chart")
 app: ChartApp | None = None   # the running Chart, set when the process starts
 Answer = dict[str, Any]
+
+
+async def _upgrade_v2_research_layers(ctx: Context) -> None:
+    """Externalize v1 inline ResearchLayer payloads in chart.db into read-only sidecar files."""
+    directories = await ctx.platform.storage()
+    await asyncio.to_thread(research.migrate_v1_to_v2, Path(directories["dataDir"]))
+
+
+module.data_format(2, {2: _upgrade_v2_research_layers})
 
 module.setting("alertPopup", bool, True, title="Show popup", group="New alerts",
                description="Whether a new alert starts with a desktop popup; each alert can change it.")

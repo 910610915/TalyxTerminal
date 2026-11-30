@@ -13,13 +13,15 @@ type Kind = "official" | "local" | "relay";
 /** What the user picked in the provider chooser: an official provider by id, or another kind of connection. */
 type Choice = { kind: "official"; provider: string } | { kind: "local" | "relay" };
 
-/* The chooser: the four US providers, the three Chinese ones, then this computer and anything else (0104). */
+/* The chooser: official providers (including OpenRouter and Qwen), then this computer and anything else. */
 const OFFICIAL_TILES: { id: string; detail: string }[] = [
   { id: "anthropic", detail: t("Claude · its own web search") },
   { id: "openai", detail: t("GPT · its own web search") },
   { id: "google", detail: t("Gemini · its own web search") },
   { id: "xai", detail: t("Grok · its own web search") },
+  { id: "openrouter", detail: t("Many providers behind one key") },
   { id: "deepseek", detail: t("DeepSeek's own search, same key") },
+  { id: "alibaba", detail: t("Qwen · China or international") },
   { id: "moonshotai", detail: t("Kimi's own search, same key · China or international") },
   { id: "zhipuai", detail: t("GLM · Zhipu's own search, same key · China or international") },
 ];
@@ -39,7 +41,7 @@ function Models({ settings, client, refresh }: { settings: AgentSettings; client
     await refresh();
   });
   const removeModel = (model: AgentModel) => actions.run(model.id, async () => { await client.settings("delete_model", { id: model.id }); await refresh(); });
-  return <TxSettingsPage data-settings-section="agent-models" lede={t("Connect the models Agent can use. Keys stay in Windows Credential Manager; each chat picks its own model.")}>
+  return <TxSettingsPage data-settings-section="agent-models">
     <div className="agent-settings-toolbar">
       <TxButton size="sm" variant="primary" onClick={() => setAdding(true)}>{t("Add provider…")}</TxButton>
       <span className="agent-spacer" />
@@ -57,7 +59,7 @@ function Models({ settings, client, refresh }: { settings: AgentSettings; client
         <TxButton size="sm" onClick={() => setAddModel(connection)}>{t("Add model…")}</TxButton>
         <TxMenu label={t("{name} actions", { name: connection.name })} align="end" trigger={<TxIconButton size="sm" label={t("{name} actions", { name: connection.name })} icon="more" disabled={actions.busy === connection.id} />} items={[
           ...(connection.secretRef ? [{ id: "key", label: connection.credential.configured ? t("Replace key…") : t("Add key…"), onSelect: () => setReplacing(connection) }] : []),
-          { id: "remove", label: t("Remove connection"), tone: "danger" as const, disabled: models.length > 0, onSelect: () => void removeConnection(connection) },
+          { id: "remove", label: models.length > 0 ? t("Remove connection (remove models first)") : t("Remove connection"), tone: "danger" as const, disabled: models.length > 0, onSelect: () => void removeConnection(connection) },
         ]} />
       </>}>
         {actions.error?.id === connection.id && <TxSettingsNote tone="error">{actions.error.text}</TxSettingsNote>}
@@ -72,8 +74,11 @@ function Models({ settings, client, refresh }: { settings: AgentSettings; client
     {addModel && <AddModelDialog connection={addModel} settings={settings} client={client} onClose={() => setAddModel(null)}
       onAdded={async () => { setAddModel(null); await refresh(); }} />}
     {replacing && <KeyDialog connection={replacing} client={client} onClose={() => setReplacing(null)} onSaved={async () => { setReplacing(null); await refresh(); }} />}
-    {editing && <EditModelDialog model={editing} connection={settings.connections.find(item => item.id === editing.connectionId)!} client={client}
-      onClose={() => setEditing(null)} onSaved={async () => { setEditing(null); await refresh(); }} />}
+    {editing && (() => {
+      const conn = settings.connections.find(item => item.id === editing.connectionId);
+      return conn ? <EditModelDialog model={editing} connection={conn} client={client}
+        onClose={() => setEditing(null)} onSaved={async () => { setEditing(null); await refresh(); }} /> : null;
+    })()}
   </TxSettingsPage>;
 }
 
@@ -268,7 +273,9 @@ function AddModelDialog({ connection, settings, client, onClose, onAdded }: {
     if (local) {
       const kind = connection.providerId === "ollama" ? "ollama" : "lmstudio";
       client.settings<{ state: string; models: Discovered[]; reason?: { message: string } }>("discover_models", { kind, baseUrl: connection.baseUrl.replace(/\/v1$/, "") })
-        .then(result => result.state === "available" ? setDiscovered(result.models) : setLoadError(`${connection.name} isn't answering. Start it, then try again.${result.reason ? ` (${result.reason.message})` : ""}`))
+        .then(result => result.state === "available" ? setDiscovered(result.models) : setLoadError(result.reason
+          ? t("{name} isn't answering. Start it, then try again. ({reason})", { name: connection.name, reason: result.reason.message })
+          : t("{name} isn't answering. Start it, then try again.", { name: connection.name })))
         .catch(error => setLoadError(errorText(error)));
       return;
     }

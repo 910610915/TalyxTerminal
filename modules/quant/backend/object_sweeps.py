@@ -593,8 +593,9 @@ class Sweeps:
             failed = next((case for case in cases if case["state"] == "failed"), None)
             if failed is None:
                 return {"state": "cancelled", "message": t("Stopped before any combination ran.")}
-            return {"state": "failed", "message": t("All {cases} combinations failed; the first one: {message}", cases=len(cases), message=failed['message']),
-                    "error": {"stage": "sweep", "code": "no_result", "message": t("No combination completed."), "file": None, "line": None, "details": {"cases": len(cases), "first": failed["index"]}}}
+            summary = t("All {cases} combinations failed; the first one: {message}", cases=len(cases), message=failed['message'])
+            return {"state": "failed", "message": summary,
+                    "error": {"stage": "sweep", "code": "no_result", "message": summary, "file": None, "line": None, "details": {"cases": len(cases), "first": failed["index"]}}}
         best = self.best(record)
         self.runs.update(identity, sweep={**record["sweep"], "bestIndex": best["index"] if best else None})
         return {"state": "completed", "message": None}

@@ -67,7 +67,7 @@ export interface Chat {
 
 /** A model the user connected, by connection, with the levels it takes. */
 /** A chat's schedule scheduled tasks: when in words with its time zone, the next run, on or paused. */
-export interface Schedule { id: string; chat: string; name: string; when: string; next: string; on: boolean }
+export interface Schedule { id: string; chat: string; name: string; when: string; next: string; on: boolean; unavailable?: boolean; unavailableReason?: string | null }
 
 export interface ModelChoice { id: string; connection: string; name: string; window: number; levels: string[]; defaultLevel: string }
 export interface Command { name: string; detail: string; icon: "list" | "archive" | "compose" | "book" | "history"; kind: "command" | "skill" }

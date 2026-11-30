@@ -26,7 +26,7 @@ def test_q_bars_inclusive_two_spy_sessions(tmp_path,monkeypatch):
     result = q.bars("SPY","1d","2025-01-02","2025-01-03")
     assert result.index.strftime("%Y-%m-%d").tolist() == ["2025-01-02","2025-01-03"]
     assert result.close.tolist() == [100.25,100.5]
-    assert calls == [{"symbols":["SPY"],"timeframe":"1d","start":"2025-01-02","end":"2025-01-03","format":"file"}]
+    assert calls == [{"symbols":["SPY"],"timeframe":"1d","start":"2025-01-02","end":"2025-01-03","format":"file","adjustment":"split_dividend"}]
 
 
 def test_q_bars_reads_all_250_spy_sessions_with_numeric_prices(tmp_path,monkeypatch):

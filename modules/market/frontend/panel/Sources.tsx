@@ -92,7 +92,7 @@ export function Sources({ sources, selection, library, onChanged }: { sources: S
     const sets: Record<string, Held[]> = library ? heldBySource(library) : {};
     return [Object.fromEntries(Object.entries(sets).map(([source, items]) => [source, items.reduce((sum, item) => sum + item.bytes, 0)])), sets];
   }, [library]);
-  const [open, setOpen] = useState<string>(() => sources.find(source => bandOf(source) === "attention")?.id ?? sources[0]?.id ?? "");
+  const [open, setOpen] = useState<string>(() => sources.find(source => bandOf(source) === "attention")?.id ?? "");
   const [width, setWidth] = useState(452);
   const [results, setResults] = useState<Record<string, TestResult>>({});
   const [testing, setTesting] = useState<Set<string>>(new Set());
@@ -105,11 +105,11 @@ export function Sources({ sources, selection, library, onChanged }: { sources: S
     setResults(previous => ({ ...previous, ...Object.fromEntries(tests.map(test => [test.source, testResultOf(test)])) }));
     setTesting(previous => { const next = new Set(previous); ids.forEach(id => next.delete(id)); return next; });
   };
-  const test = (ids: string[]) => {
+  const test = (ids: string[]): Promise<void> => {
     const all = ids.length > 1;
     setTesting(previous => new Set([...previous, ...ids]));
     setProblem(null);
-    void marketCall(ctx, "write_source", { operation: all ? { op: "test_all" } : { op: "test", sources: listOf<[string, ...string[]]>(ids, 1, Infinity) } })
+    return marketCall(ctx, "write_source", { operation: all ? { op: "test_all" } : { op: "test", sources: listOf<[string, ...string[]]>(ids, 1, Infinity) } })
       .then(result => { finish(ids, result.tests); if (all) setTestedAt(new Date().toTimeString().slice(0, 5)); })
       .catch(error => { finish(ids, []); setProblem(errorText(error)); })
       .finally(() => void onChanged());
@@ -121,7 +121,21 @@ export function Sources({ sources, selection, library, onChanged }: { sources: S
   };
   const configure = async (id: string, settings: Record<string, unknown>) => {
     setProblem(null);
-    try { await panelCall(ctx, "configure", { source: id, settings }); test([id]); } catch (error) { setProblem(errorText(error)); }
+    const clearing = Object.values(settings).length > 0 && Object.values(settings).every(value => value === null);
+    if (!clearing) setTesting(previous => new Set([...previous, id]));
+    try {
+      const answer = (await panelCall(ctx, "configure", { source: id, settings })) as { changed: boolean; test?: SourceTest };
+      if (clearing) {
+        setResults(previous => { const next = { ...previous }; delete next[id]; return next; });
+      } else if (answer.test) {
+        finish([id], [answer.test]);
+      } else {
+        await test([id]);
+      }
+    } catch (error) {
+      finish([id], []);
+      setProblem(errorText(error));
+    }
     await onChanged();
   };
   const reconnect = (id: string) => void marketCall(ctx, "write_source", { operation: { op: "reconnect", source: id } })
@@ -131,7 +145,7 @@ export function Sources({ sources, selection, library, onChanged }: { sources: S
   const answered = sources.filter(source => results[source.id]?.ms !== undefined).length;
 
   return <div className="market-sources-view">
-    <TxSplit sidePosition="end" sideLabel="Source" width={width} onWidth={setWidth} min={400} max={720} mainMin={560} sideHidden={!current}
+    <TxSplit sidePosition="end" sideLabel="Source" width={width} onWidth={setWidth} min={280} max={720} mainMin={320} sideHidden={!current}
       side={current && <SourceDetail key={current.id} source={current} bytes={local[current.id] ?? 0} held={held[current.id] ?? []} uses={uses(current.id)}
         result={results[current.id]} testing={testing.has(current.id)} onTest={() => test([current.id])} onUse={on => use(current.id, on)}
         onConfigure={settings => configure(current.id, settings)} onReconnect={() => reconnect(current.id)} onDelete={() => remove(current.id)} onClose={() => setOpen("")} />}>
@@ -188,13 +202,25 @@ export function SourceFields({ source, result, testing, onSave }: {
     for (const item of fields) {
       const text = draft[item.name];
       if (text === undefined || text === "") continue;
-      values[item.name] = item.type === "integer" ? Number(text) : text;
+      if (item.type === "integer") {
+        const parsed = Number(text);
+        if (!Number.isInteger(parsed)) continue;
+        values[item.name] = parsed;
+      } else {
+        values[item.name] = text;
+      }
     }
+    if (!Object.keys(values).length) return;
     void onSave(values).then(() => setDraft({}));
   };
+  const clearKey = () => {
+    const cleared = Object.fromEntries(secrets.map(item => [item.name, null]));
+    void onSave(cleared).then(() => setDraft({}));
+  };
+  const showResult = Boolean(testing || (result && !(source.status === "needs-key" && result.tone === "off")));
   return <>
     {secrets.map(item => <div key={item.name} className="market-key-row">
-      <TxInput type="password" aria-label={t(item.label)} value={draft[item.name] ?? ""} placeholder={source.keySet ? t("•••••••••••••••• (set)") : t("Paste {label}", { label: t(item.label).toLowerCase() })}
+      <TxInput type="password" aria-label={t(item.label)} value={draft[item.name] ?? ""} placeholder={source.keySet ? t("•••••••••••••••• (set)") : t("Paste {label}", { label: t(item.label) })}
         autoComplete="off" onChange={event => setDraft({ ...draft, [item.name]: event.target.value })} />
     </div>)}
     {plain.map(item => <TxField key={item.name} label={t(item.label)}>{item.choices
@@ -202,8 +228,11 @@ export function SourceFields({ source, result, testing, onSave }: {
         {item.choices.map(choice => <option key={choice} value={choice}>{choice}</option>)}</TxSelect>
       : <TxInput numeric={item.type === "integer"} value={draft[item.name] ?? String(source.settings.values[item.name] ?? "")}
         onChange={event => setDraft({ ...draft, [item.name]: event.target.value })} />}</TxField>)}
-    <div><TxButton size="sm" variant={source.keySet || !keyed ? "default" : "primary"} loading={testing} onClick={save}>{t("Save and test")}</TxButton></div>
-    {(result || testing) && <TestLine result={result} testing={testing} />}
+    <div className="market-key-actions">
+      <TxButton size="sm" variant={source.keySet || !keyed ? "default" : "primary"} loading={testing} onClick={save}>{t("Save and test")}</TxButton>
+      {source.keySet && secrets.length > 0 && <TxButton size="sm" variant="quiet" disabled={testing} onClick={clearKey}>{t("Clear key")}</TxButton>}
+    </div>
+    {showResult && <TestLine result={result} testing={testing} />}
   </>;
 }
 

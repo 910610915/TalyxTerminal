@@ -30,7 +30,6 @@ from .jobs import Jobs
 from .live import Sessions
 from .network import Egress
 from .panel import Panel
-from .professional import Professional
 from .public_actions import PublicActions
 from .quotes import Quotes
 from .research import Research
@@ -59,7 +58,6 @@ class Market:
         self.exports = Exports(self)
         self.admin = SourceAdmin(self)
         self.terms = Terms(self)
-        self.professional = Professional(self)
         self.write_data = WriteData(self)
         self.panel = Panel(self)
         self.public = PublicActions(self)
@@ -88,6 +86,7 @@ class Market:
             if id(entry.source) not in seen:
                 seen.add(id(entry.source))
             await entry.source.load_secrets(source_id)
+            self.registry.restore_rejected(source_id)
         await asyncio.gather(*(self.registry.refresh(sid) for sid in self.registry.entries))
         if load_catalogs:
             self.instruments.start_loading()
@@ -260,13 +259,14 @@ class Market:
         return await self.ctx.platform.secret(key)
 
     async def secrets_set(self, key: str, value: str | None) -> None:
+        normalized = None if value is None or (isinstance(value, str) and not value.strip()) else value
         if self.ctx is None:
-            if value is None:
+            if normalized is None:
                 self._secrets.pop(key, None)
             else:
-                self._secrets[key] = value
+                self._secrets[key] = normalized
             return
-        await self.ctx.platform.set_secret(key, value)
+        await self.ctx.platform.set_secret(key, normalized)
 
     async def secret_configured(self, key: str) -> bool:
         if self.ctx is None:

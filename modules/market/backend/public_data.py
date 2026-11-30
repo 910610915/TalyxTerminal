@@ -236,7 +236,7 @@ class PublicData(PublicIdentity):
             if not raw or not len(raw["time"]):
                 continue
             arrays = {
-                key: pa.array(value[-limit:] if latest else value)
+                key: pa.array(value[-limit:] if latest else value, from_pandas=True)
                 for key, value in raw.items()
                 if key != "close_time"
             }

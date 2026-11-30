@@ -159,14 +159,25 @@ class NotebookServices:
     def list_environments(self):
         return self.packages.kernel_environments()
 
+    async def list_environments_async(self):
+        if getattr(self.packages, "kernel_environments_async", None):
+            return await self.packages.kernel_environments_async()
+        return self.packages.kernel_environments()
+
     async def set_kernel(self, object_id, environment):
         """Store the notebook's environment and restart its kernel in it. A deep-learning environment that is not installed is D's to install first."""
         record = self.notebook(object_id)
-        wanted = next((item for item in self.packages.kernel_environments() if item["id"] == environment), None)
+        envs = await self.list_environments_async()
+        wanted = next((item for item in envs if item["id"] == environment), None)
         if wanted is None:
-            raise ContractError("invalid_input", t("There is no kernel environment named {environment}.", environment=environment), {"environments": [item["id"] for item in self.packages.kernel_environments()]})
+            raise ContractError("invalid_input", t("There is no kernel environment named {environment}.", environment=environment), {"environments": [item["id"] for item in envs]})
         if not wanted["installed"]:
-            offer = self.packages.deep_status().get("offer") if getattr(self.packages, "deep_status", None) else None
+            if getattr(self.packages, "deep_status_async", None):
+                offer = (await self.packages.deep_status_async()).get("offer")
+            elif getattr(self.packages, "deep_status", None):
+                offer = self.packages.deep_status().get("offer")
+            else:
+                offer = None
             raise ContractError("deep_not_installed", t("The deep-learning environment is not installed."), {"offer": offer})
         session = self.kernels.find(object_id)
         if session is not None:
@@ -314,7 +325,7 @@ def mount_notebooks(router: APIRouter, services: NotebookServices):
 
     @router.get("/kernel-environments")
     async def kernel_environments():
-        return services.list_environments()
+        return await services.list_environments_async()
 
     @router.post("/notebooks/{object_id}/kernel/environment")
     async def kernel_environment(object_id: str, body: Environment):

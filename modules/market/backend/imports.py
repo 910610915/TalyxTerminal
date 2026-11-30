@@ -218,11 +218,13 @@ class WriteData:
                         result["unmatched"].append(code[:32])
                 else:
                     result["matched"] += 1
+                    await in_worker(self.market.identity.observe_first_bar, instrument_id, first)
                 record = self.market.identity.record(instrument_id)
                 key = SeriesKey(instrument_id, "ohlcv", "last", "continuous" if record["identityVersion"] == 1 else "regular",
                                 parsed.timeframe, import_id)
+                spans = _contiguous_spans(columns["time"], columns["close_time"], parsed.timeframe)
                 await in_worker(self.market.store.write, key, columns,
-                                fetched=[(int(columns["time"][0]), int(columns["close_time"][-1]))],
+                                fetched=spans,
                                 source=f"import:{import_id}")
                 seen.add(instrument_id)
                 result["rows"] += bars.length(columns)
@@ -253,8 +255,10 @@ class WriteData:
             return {"file": name, "problem": "larger than 512 MB"}
         try:
             columns, rows = await in_worker(_rows_of, path, content)
-        except (ValueError, UnicodeDecodeError, OSError) as exc:
-            return {"file": name, "problem": f"is not readable CSV or Parquet ({exc})"[:200]}
+        except UnicodeDecodeError:
+            return {"file": name, "problem": t("File is not readable UTF-8 text")}
+        except (ValueError, OSError):
+            return {"file": name, "problem": t("File is not readable CSV or Parquet")}
         return await in_worker(self._parse_rows, path, columns, rows, spec)
 
     def _parse_rows(self, path: str, columns: list[str], rows: list[dict], spec: dict) -> ParsedFile | dict:
@@ -299,6 +303,9 @@ class WriteData:
             o, h, low, c = values["open"], values["high"], values["low"], values["close"]
             if h < max(o, c, low) or low > min(o, c, h):
                 parsed.rejected.append({"line": line, "reason": t("high is below or low is above the other prices")})
+                continue
+            if values["volume"] is not None and values["volume"] < 0:
+                parsed.rejected.append({"line": line, "reason": t("volume cannot be negative")})
                 continue
             date_only = date_only and is_date
             grouped.setdefault(code.upper(), []).append((moment, o, h, low, c, values["volume"], line))
@@ -397,10 +404,36 @@ class WriteData:
                 "unmatchedCount": 0}
 
 
+def _contiguous_spans(times: np.ndarray, close_times: np.ndarray, timeframe: str) -> list[tuple[int, int]]:
+    """Split imported bars into contiguous fetched spans so multi-week/multi-month internal gaps stay visible."""
+    if not len(times):
+        return []
+    step = timeframe_nanoseconds(timeframe) or DAY_NS
+    # Allow normal weekends and holiday stretches (~14 days for daily, ~5 days for intraday) inside one span.
+    threshold = max(10 * step, 14 * DAY_NS) if step >= DAY_NS else max(10 * step, 5 * DAY_NS)
+    spans: list[tuple[int, int]] = []
+    start = int(times[0])
+    prev_end = int(close_times[0])
+    for i in range(1, len(times)):
+        t_i = int(times[i])
+        if t_i - prev_end > threshold:
+            spans.append((start, prev_end))
+            start = t_i
+        prev_end = int(close_times[i])
+    spans.append((start, prev_end))
+    return spans
+
+
 def _kind_matches(item: dict, key: SeriesKey) -> bool:
     kind = item["kind"]
     if kind == "bars":
-        return key.capability == "ohlcv" and (not item.get("timeframe") or item["timeframe"] == key.timeframe)
+        if key.capability != "ohlcv":
+            return False
+        if item.get("timeframe") and item["timeframe"] != key.timeframe:
+            return False
+        if item.get("priceBasis") and item["priceBasis"] != key.price_basis:
+            return False
+        return True
     return key.capability == kind
 
 

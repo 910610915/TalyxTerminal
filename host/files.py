@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
-from uuid import uuid4
 
 import orjson
+from talyx_sdk.atomic import write_atomic as write_atomic
 
 # The platform's dictionaries (the Host's words, the window's shell, the SDK's components, the tray), like a module's.
 PLATFORM_DIRECTORY = Path(__file__).resolve().parent
@@ -21,16 +21,6 @@ def platform_locale_files() -> dict[str, Path]:
 def default_data_dir() -> Path:
     """``TALYX_DATA_DIR``, else the daily data root."""
     return Path(os.environ.get("TALYX_DATA_DIR") or Path(__file__).resolve().parents[1] / "data" / "store").resolve()
-
-
-def write_atomic(path: Path, data: bytes) -> None:
-    """Write ``data`` to ``path`` in one step: a reader sees the old file or the new one, never a part. Each write
-    has its own temporary file; writers of one path that may run at once still take turns (``asyncio.Lock``), so
-    the last state is the one that lands."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    temporary.write_bytes(data)
-    os.replace(temporary, path)
 
 
 def write_json(path: Path, value) -> None:

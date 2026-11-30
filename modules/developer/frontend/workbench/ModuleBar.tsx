@@ -2,7 +2,7 @@ import { t } from "../i18n";
 /* A TALYX module's life in the running app, from its project: use it in TALYX, reload it after a change (only it
    restarts; its contract is generated again), disable or enable it, uninstall it, and debug its backend in VS Code. */
 import { useEffect, useState } from "react";
-import { TxButton, TxDialog, TxIconButton, TxMenu, TxStatus, TxToolbarDivider, type ModuleContext, type Platform, type TxMenuItem } from "@talyx/sdk";
+import { TxButton, TxDialog, TxIconButton, TxMenu, TxStatus, TxToolbarDivider, useTxToast, type ModuleContext, type Platform, type TxMenuItem } from "@talyx/sdk";
 import { documents } from "../documents/service";
 import { debugInVsCode, type ProjectModule } from "./api";
 import { message } from "./errors";
@@ -15,6 +15,7 @@ const states: Record<string, [string, "done" | "busy" | "off" | "failed"]> = {
 };
 
 export function ModuleBar({ ctx, projectId, module, onError, onProblem, onUninstalled }: { ctx: ModuleContext; projectId: string; module: ProjectModule; onError(message: string): void; onProblem(problem: string | null): void; onUninstalled?(): Promise<void> }) {
+  const toast = useTxToast();
   const platform = <T,>(action: string, input: Record<string, string>) => ctx.actions.call(`platform.modules.${action}`, input) as Promise<unknown> as Promise<T>;
   const [state, setState] = useState<ModuleState | null | undefined>(undefined);
   const [busy, setBusy] = useState(false), [uninstalling, setUninstalling] = useState(false);
@@ -31,7 +32,12 @@ export function ModuleBar({ ctx, projectId, module, onError, onProblem, onUninst
     for (const item of documents.dirty().filter(entry => entry.context.projectId === projectId)) await documents.save(item.documentId);
   };
   const use = () => run(async () => { await saveProject(); setState(await platform<ModuleState>("install", { path: module.directory })); });
-  const reload = () => run(async () => { await saveProject(); setState(await platform<ModuleState>("reload", { id: module.id })); });
+  const reload = () => run(async () => {
+    await saveProject();
+    const next = await platform<ModuleState>("reload", { id: module.id });
+    setState(next);
+    if (next.state !== "failed") toast({ title: t("{name} reloaded", { name: module.name }), tone: "done" });
+  });
   const enable = () => run(async () => setState(await platform<ModuleState>("enable", { id: module.id })));
   const disable = () => run(async () => setState(await platform<ModuleState>("disable", { id: module.id })));
   const uninstall = () => run(async () => { await platform("uninstall", { id: module.id }); setUninstalling(false); setState(null); await onUninstalled?.(); });
@@ -54,7 +60,7 @@ export function ModuleBar({ ctx, projectId, module, onError, onProblem, onUninst
     <TxDialog open={uninstalling} onOpenChange={open => { if (!open && !busy) setUninstalling(false); }} title={t("Uninstall {name}", { name: module.name })} footer={<>
       <TxButton disabled={busy} onClick={() => setUninstalling(false)}>{t("Cancel")}</TxButton>
       <TxButton variant="primary" loading={busy} onClick={uninstall}>{t("Uninstall")}</TxButton></>}>
-      <p>{module.installed ? t("This deletes {directory}, the module's source with it.", { directory: module.directory }) : t("TALYX removes its copy of {name}; this project's folder stays.", { name: module.name })}</p>
+      <p>{module.installed ? t("This deletes {name} and its module folder from TALYX.", { name: module.name }) : t("TALYX removes its copy of {name}; this project's folder stays.", { name: module.name })}</p>
     </TxDialog>
   </>;
 }

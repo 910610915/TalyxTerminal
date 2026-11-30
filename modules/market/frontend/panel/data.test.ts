@@ -64,7 +64,11 @@ describe("the Market panel's rows from Market's library", () => {
     const job: JobRow = { jobId: "job_1", state: "interrupted", createdAt: "0", request: { targets: [{ index: "^GSPC" }], targetCount: 1, kinds: [{ kind: "bars", timeframe: "1d" }], start: "2016-01-01" },
       done: 8, total: 20, rows: 2016, bytes: 70000, failed: 0, waitingFor: null, waitingUntil: null, interruption: "workspace_closed" };
     expect(tasksOf([job, { ...job, jobId: "job_2", state: "completed" }, { ...job, jobId: "job_3", state: "cancelled" }]))
-      .toEqual([expect.objectContaining({ id: "job_1", state: "interrupted", title: "^GSPC members · Daily · from 2016-01-01", text: "Interrupted" })]);
+      .toEqual([
+        expect.objectContaining({ id: "job_1", state: "interrupted", title: "^GSPC members · Daily · from 2016-01-01", text: "Interrupted" }),
+        expect.objectContaining({ id: "job_3", state: "cancelled", text: "Cancelled" }),
+      ]);
+    expect(tasksOf([{ ...job, jobId: "job_3", state: "cancelled" }], new Set(), new Set(["job_3"]))).toEqual([]);
     // An update the user started here stays listed once done, with what it added, until dismissed.
     const done: JobRow = { ...job, jobId: "job_4", state: "completed", done: 3, total: 3, rows: 0, bytes: 0 };
     expect(tasksOf([done])).toEqual([]);
@@ -75,6 +79,9 @@ describe("the Market panel's rows from Market's library", () => {
     expect(tasksOf([{ ...job, request: { ...job.request, targets: [{ symbol: "AAPL" }], targetCount: 1058 } }])[0]!.title).toBe("AAPL +1057 · Daily · from 2016-01-01");
     expect(testResultOf({ source: "okx", latencyMs: 52, unreachable: null, httpStatus: null, passed: 7, failed: [] })).toEqual({ ms: 52 });
     expect(testResultOf({ source: "bybit", latencyMs: null, unreachable: "http_error", httpStatus: 451, passed: 0, failed: [] }).fail).toBe("Blocked in your region");
+    expect(testResultOf({ source: "alpaca", latencyMs: null, unreachable: "key_rejected", httpStatus: 403, passed: 0, failed: [] }).fail).toBe("Key rejected");
+    expect(testResultOf({ source: "sharadar", latencyMs: null, unreachable: "unsubscribed", httpStatus: 403, passed: 0, failed: [] }).fail).toBe("Needs a paid plan");
+    expect(testResultOf({ source: "databento", latencyMs: null, unreachable: "unsubscribed", httpStatus: 402, passed: 0, failed: [] }).fail).toBe("Needs a paid plan");
     expect(testResultOf({ source: "ib", latencyMs: null, unreachable: "local_program_off", httpStatus: null, passed: 0, failed: [] }).tone).toBe("off");
     expect(testResultOf({ source: "ib", latencyMs: null, unreachable: "local_program_off", httpStatus: null, passed: 0, failed: [] }).fail).toBe("Program not running");
     expect(testResultOf({ source: "tushare", latencyMs: null, unreachable: "key_missing", httpStatus: null, passed: 0, failed: [] }).fail).toBe("Needs key");
@@ -106,6 +113,10 @@ describe("the Market panel's rows from Market's library", () => {
     const time = at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
     expect([sourceOf(row).status, sourceOf(row).statusText]).toEqual(["unreachable", `Unreachable, retrying at ${time}`]);
     expect(sourceOf({ ...row, problem: { ...row.problem!, retryAt: null } }).statusText).toBe("Can't reach OKX. Check your network or proxy.");
+    const alpaca403: SourceRow = { source: { sourceId: "alpaca", name: "Alpaca" }, state: "failing", keyConfigured: true, paid: true, enabled: true,
+      problem: { code: "unauthorized", message: "Alpaca rejected the key", status: 403, retryAt: null },
+      credentials: "required", localGateway: false, coverage: [], settings: { schema: [], values: {} }, lastTest: null };
+    expect([sourceOf(alpaca403).status, sourceOf(alpaca403).statusText]).toEqual(["key-rejected", "Alpaca rejected the key"]);
   });
 });
 

@@ -2,7 +2,7 @@
   "manifestVersion": 5,
   "id": "market",
   "ai": {"guide": "GUIDE.md"},
-  "name": "Market data",
+  "name": "Market",
   "version": "2.1.0",
   "description": "Market data: instruments, local history, live data and sources",
   "locales": {"zh-CN": "locales/zh-CN.json"},

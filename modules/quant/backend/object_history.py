@@ -35,20 +35,33 @@ def metrics_of(result):
     return headline
 
 
+def _clean_path_text(text):
+    import re
+    if not text:
+        return text
+    cleaned = str(text)
+    cleaned = re.sub(r'[A-Za-z]:\\[^\s"\'<>|]*?\\qruns\\run-[0-9a-f-]+\\source\\', '', cleaned)
+    cleaned = re.sub(r'/[^\s"\'<>|]*?/qruns/run-[0-9a-f-]+/source/', '', cleaned)
+    cleaned = re.sub(r'[A-Za-z]:\\[^\s"\'<>|]*?\\modules\\quant\\', 'quant/', cleaned)
+    cleaned = re.sub(r'/[^\s"\'<>|]*?/modules/quant/', 'quant/', cleaned)
+    cleaned = re.sub(r'\brun-[0-9a-f]{8,}\b', 'run', cleaned)
+    return cleaned
+
+
 def describe_failure(result, object_directory, stderr, code):
     """Where in the author's file a failed run broke; falls back to the process output when there is no report."""
     failure = result.get("failure") if result else None
     if failure is None:
-        tail = stderr.strip()[-1500:]
+        tail = _clean_path_text(stderr.strip()[-1500:])
         return {"code": "process_failed", "message": f"The backtest process exited with code {code}." + (f"\n{tail}" if tail else ""),
                 "file": None, "line": None, "frames": []}
     # The author's files are opened from the object's folder, not from the run's fixed copy of it.
     frames = [{"root": item["root"], "file": item["file"], "path": (Path(object_directory) / item["file"]).as_posix() if item["root"] == "source" else item["path"],
                "line": item["line"], "function": item["function"], "text": item["text"]} for item in failure["frames"]]
     inner = next((item for item in reversed(frames) if item["root"] in {"source", "library"}), None)
-    return {"code": "strategy_error", "type": failure["type"], "message": f"{failure['type']}: {failure['message']}",  # i18n: ignore - user script diagnostic
+    return {"code": "strategy_error", "type": failure["type"], "message": _clean_path_text(f"{failure['type']}: {failure['message']}"),  # i18n: ignore - user script diagnostic
             "file": inner["file"] if inner else None, "line": inner["line"] if inner else None,
-            "frames": frames, "traceback": failure["traceback"]}
+            "frames": frames, "traceback": _clean_path_text(failure["traceback"])}
 
 
 def flat(value, prefix=""):

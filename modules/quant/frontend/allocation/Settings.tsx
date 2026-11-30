@@ -32,7 +32,7 @@ export interface SettingsProps {
 }
 
 export interface LinkCandidate {kind: "run" | "library"; runId?: string; name: string; from?: string; to?: string}
-const ALIGN: [string, string][] = [["common", t("Common days")], ["week", t("Weekly")], ["month", t("Monthly")]];
+const ALIGN: [string, string][] = [["common", t("Common days")], ["weekly", t("Weekly")], ["monthly", t("Monthly")]];
 
 /** The pool's rows with a strategy run or a library item added as one more asset: its own group, no currency, and the run it reads. */
 const optionLabels: Record<string, string> = {
@@ -215,8 +215,12 @@ export function Settings({ prep, values, changed, runLabel, otherChanges = [], b
         onChange={event => { const v = Number(event.target.value); if (Number.isFinite(v)) onValue("l1", v); }} /><TxInput numeric aria-label="L2" suffix="L2" placeholder="0" value={num(values.l2)} onChange={event => { const v = Number(event.target.value); if (Number.isFinite(v)) onValue("l2", v); }} /></span></TxParamRow>}
       {text("objective_parameters", t("Objective options"), undefined, t("key=value; key=value, the objective's own settings"), "none")}
     </>)}
-    {group("risk", t("Risk estimate"), t("{days} days, {covariance}", {days: num(values.lookback), covariance: label("covariance").toLowerCase()}), ["lookback", "covariance", "covariance_parameters"], <>
-      <TxParamRow label={t("Returns")}><TxParamValue text>{t("Daily, close to close")}</TxParamValue></TxParamRow>
+    {group("risk", t("Risk estimate"), t("{days} days, {covariance}", {days: num(values.lookback), covariance: label("covariance").toLowerCase()}), ["align", "lookback", "covariance", "covariance_parameters"], <>
+      <TxParamRow label={t("Returns")} changed={ch("align")} onRevert={rowReset("align")}><TxSelect aria-label={t("Returns")} value={String(values.align ?? "common")} onChange={event => onValue("align", event.target.value)}>
+        <option value="common">{t("Common days")}</option>
+        <option value="weekly">{t("Weekly")}</option>
+        <option value="monthly">{t("Monthly")}</option>
+      </TxSelect></TxParamRow>
       {number("lookback", t("Lookback"), "days")}
       {select("covariance", t("Covariance"))}
       {text("covariance_parameters", t("Estimator options"), undefined, t("key=value; key=value, the covariance estimate's own settings"), "none")}

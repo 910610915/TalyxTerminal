@@ -50,14 +50,8 @@
 .qx-botlog { flex: 0 0 42%; min-width: 0; min-height: 0; display: flex; flex-direction: column; border-inline-start: 1px solid var(--tx-line); }
 .qx-botlog > .qx-log { flex: 1; height: auto; }
 .qx-botlog .qx-tfilters { flex-wrap: nowrap; overflow-x: auto; flex: none; }
-.qx-botlog .qx-logline { grid-template-columns: 92px 56px 84px minmax(0, 1fr); gap: 6px; }
-/* The bottom of Work: runs, trades or rebalances beside the log (the log of the run on screen, in simulated time). */
-.qx-bot { flex-direction: row !important; }
-.qx-botleft { flex: 1 1 58%; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.qx-botlog { flex: 0 0 42%; min-width: 0; min-height: 0; display: flex; flex-direction: column; border-inline-start: 1px solid var(--tx-line); }
-.qx-botlog > .qx-log { flex: 1; height: auto; }
-.qx-botlog .qx-tfilters { flex-wrap: nowrap; overflow-x: auto; flex: none; }
-.qx-botlog .qx-logline { grid-template-columns: 92px 56px 84px minmax(0, 1fr); gap: 6px; }
+.qx-botlog .qx-logline { grid-template-columns: 76px 48px 68px minmax(120px, 1fr); gap: 6px; }
+.qx-tfilters select { min-width: 72px; }
 
 /* Work, as the draft lays it out: a head with the run and Runs tabs, the key numbers, the chart (the checks in its head), then trades (or the portfolio's
    tables) beside the log. Each block has a head of its own: title, count, filters, and a button to fill the work area. */
@@ -78,7 +72,7 @@
 .qx-lower { flex: 1 1 32%; min-height: 140px; display: flex; min-width: 0; }
 /* Too narrow for the trades and the log side by side: the log goes under the trades, each the full width (its head clipped the trade filters),
    and the two share half the work area with the chart. */
-@container (max-width: 680px) {
+@container (max-width: 820px) {
   .qx-lower { flex: 1 1 50%; flex-direction: column; min-height: 280px; }
   .qx-lower > .qx-lowleft, .qx-lower > .qx-botlog { flex: 1 1 0; }
   .qx-lower > .qx-botlog { border-inline-start: 0; border-top: 1px solid var(--tx-line); }

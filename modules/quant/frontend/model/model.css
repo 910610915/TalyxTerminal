@@ -13,7 +13,8 @@
 .mx-link:hover { color: var(--tx-text); }
 .mx-icon { display: inline-grid; place-items: center; width: 26px; height: 26px; border: 0; background: none; color: var(--tx-text-3); cursor: pointer; border-radius: var(--tx-radius-sm, 4px); }
 .mx-icon:hover { background: var(--tx-white-05); color: var(--tx-text); }
-.mx-pscroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.mx-pscroll { flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-width: none; }
+.mx-pscroll::-webkit-scrollbar { display: none; }
 .mx-layer { display: flex; align-items: baseline; gap: 8px; padding: 10px 12px 4px; font-size: var(--tx-size-sm); }
 .mx-t3 { color: var(--tx-text-3); }
 .mx-groups { padding: 0 0 12px; }
@@ -99,7 +100,9 @@
 .mx-results { flex: 1 1 auto; padding: 16px; }
 .mx-cfm p { margin: 0 0 8px; } .mx-log { max-height: 50vh; overflow: auto; font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); white-space: pre-wrap; }
 .mx-selbody { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 38%); }
-.mx-selbody .mx-chart { min-height: 160px; } .mx-selbody .mx-seldchecks { padding: 0 12px 12px 0; overflow: auto; }
+.mx-selbody .mx-chart { min-height: 200px; } .mx-selbody .mx-seldchecks { padding: 0 12px 12px 0; overflow: auto; }
+.mx-seldchecks .tx-check-row { height: auto; min-height: 28px; padding-top: 4px; padding-bottom: 4px; align-items: start; }
+.mx-seldchecks .tx-check-row .tx-ckname, .mx-seldchecks .tx-check-row .tx-ckvalue { white-space: normal; overflow-wrap: break-word; }
 .mx-delta { font-size: var(--tx-size-xs); min-height: 1em; }
 /* Results */
 .mx-results { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 0; }
@@ -156,7 +159,7 @@
 .mx-runstat { display: inline-flex; align-items: center; gap: 6px; font-size: var(--tx-size-sm); white-space: nowrap; }
 .mx-chartbox { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .mx-charthead { display: flex; align-items: center; gap: 12px; padding: 8px 12px 0; font-size: var(--tx-size-sm); flex-wrap: wrap; }
-.mx-chartbox .mx-chart { flex: 1 1 auto; min-height: 0; }
+.mx-chartbox .mx-chart { flex: 1 1 auto; min-height: 200px; }
 .mx-prow { display: flex; align-items: center; gap: 6px; } .mx-prow > button { flex: 1 1 auto; min-width: 0; } .mx-prow select { flex: none; width: 130px; }
 .mx-snaphead { flex: none; display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px 0 14px; border-bottom: 1px solid var(--tx-line); font-size: var(--tx-size-sm); color: var(--tx-text-2); }
 .mx-snap { margin: 0; flex: 1 1 auto; min-height: 0; overflow: auto; padding: 8px 14px; font: 12px/1.6 var(--tx-font-mono); color: var(--tx-text-2); tab-size: 4; white-space: pre; background: var(--tx-panel); }
@@ -179,8 +182,10 @@
 .mx-deepenv {display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; margin: 4px 0 8px; border: 1px solid var(--tx-border, #d0d0d0); border-radius: 6px; background: var(--tx-surface, transparent);}
 .mx-deephead {display: flex; align-items: center; gap: 6px;}
 .mx-deepchoices {display: flex; flex-direction: column; gap: 4px;}
-.mx-deepwork, .mx-deepactions {display: flex; align-items: center; gap: 8px;}
-.mx-deepwork > :first-child {flex: 1;}
+.mx-deepwork {display: flex; flex-direction: column; gap: 6px;}
+.mx-deepbar {display: flex; align-items: center; gap: 8px;}
+.mx-deepbar > :first-child {flex: 1; min-width: 0;}
+.mx-deepactions {display: flex; flex-wrap: wrap; align-items: center; gap: 8px;}
 
 /* The checks: name, value, need; a value breaks between words, never inside one, and in the narrow panel it goes under its name. */
 .mx-checks .tx-check-row { height: auto; min-height: 28px; padding-top: 5px; padding-bottom: 5px; align-items: start; }

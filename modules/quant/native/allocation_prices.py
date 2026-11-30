@@ -93,9 +93,9 @@ def daily_returns(bars, pool, settings=None, zones=None):
     closes = ordered.groupby([session, "column"])["close"].last().unstack("column")
     pool = [name for name in pool if name in closes.columns] or list(closes.columns)
     fx_columns, proxy_columns = settings.get("fxColumns"), settings.get("proxyColumns")
+    base = money(settings.get("currency") or "USD")
     if fx_columns is None or proxy_columns is None:   # a frozen run carries only the declared settings: the pool rows say which column is whose proxy and rate
         derived_fx, derived_proxy = {}, {}
-        base = money(settings.get("currency") or "USD")
         for row in settings.get("pool") or []:
             proxy = str(row.get("proxy") or "").split(":")[-1].strip()
             if proxy and proxy in closes.columns:
@@ -109,13 +109,31 @@ def daily_returns(bars, pool, settings=None, zones=None):
                         break
         fx_columns = derived_fx if fx_columns is None else fx_columns
         proxy_columns = derived_proxy if proxy_columns is None else proxy_columns
+    # Verify every non-base pool asset has an available FX rate column rather than silently treating the rate as 1.0.
+    for row in settings.get("pool") or []:
+        ticker = row.get("ticker")
+        code = money(row.get("currency"))
+        if ticker in pool and code and code != base:
+            rate = (fx_columns or {}).get(ticker)
+            if not rate or rate.get("column") not in closes.columns or closes[rate["column"]].dropna().empty:
+                raise ValueError(f"Missing FX rate for {ticker} ({code} to {base})")
+    # Convert every asset and proxy column into base currency before splicing proxies.
+    converted = set()
     for name, rate in (fx_columns or {}).items():
-        if name in closes.columns and rate["column"] in closes.columns:
+        if name in closes.columns and rate["column"] in closes.columns and name not in converted:
             factor = closes[rate["column"]].ffill()
             closes[name] = closes[name] * (1 / factor if rate.get("invert") else factor)
+            converted.add(name)
     spliced = {}
     for name, proxy in (proxy_columns or {}).items():
         if name in pool and proxy in closes.columns:
+            # If the proxy had no explicit FX entry but the asset was converted in the same currency, convert proxy in the same currency before splicing.
+            if proxy not in converted and name in (fx_columns or {}) and proxy not in pool:
+                rate = fx_columns[name]
+                if rate["column"] in closes.columns:
+                    factor = closes[rate["column"]].ffill()
+                    closes[proxy] = closes[proxy] * (1 / factor if rate.get("invert") else factor)
+                    converted.add(proxy)
             found = splice_proxy(closes, name, proxy)
             if found:
                 spliced[name] = {"proxy": proxy, "to": found[0], "correlation": found[1]}
@@ -134,5 +152,9 @@ def daily_returns(bars, pool, settings=None, zones=None):
     rule = ALIGN_RULE.get(settings.get("align") or "common")
     if rule:
         common = period_closes(sliced, rule[0])
+        # Drop an incomplete trailing period (e.g. weekend-only crypto bar after Friday close) so active weekday assets are not treated as delisted.
+        active = [name for name in pool if name not in ended]
+        while len(common) > 1 and active and common.iloc[-1][active].isna().any() and not common.iloc[-2][active].isna().all():
+            common = common.iloc[:-1]
     returns = period_returns(common).iloc[1:]
-    return returns, {"start": start, "cutShort": cut_short, "missing": gaps, "closes": common, "spliced": spliced, "ended": ended, "annualization": rule[1] if rule else None}
+    return returns, {"start": start, "first": first, "cutShort": cut_short, "missing": gaps, "closes": common, "spliced": spliced, "ended": ended, "annualization": rule[1] if rule else None}

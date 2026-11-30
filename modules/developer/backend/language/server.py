@@ -61,6 +61,10 @@ def folder_name(uri: str) -> str:
     return Path(unquote(urlparse(uri).path)).name or uri
 
 
+def _norm_uri(uri: str) -> str:
+    return unquote(uri).rstrip("/").lower()
+
+
 class Connection:
     """The editor window's WebSocket."""
 
@@ -92,6 +96,7 @@ class LanguageServer:
         self.state = "new"
         self.ready = asyncio.Event()
         self.capabilities: dict | None = None
+        self.connections: set[Connection] = set()
         self.connection: Connection | None = None
         self.on_end: Callable[[LanguageServer], None] | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -102,11 +107,26 @@ class LanguageServer:
         self.sequence = 0
         self.pending: dict[int, asyncio.Future | tuple] = {}
         self.owners: dict[str, Connection] = {}
+        self.doc_connections: dict[str, set[Connection]] = {}
         self.lock = asyncio.Lock()
 
     # ---- settings the server asks for ----
+    def _root_value(self, root: str | None) -> dict:
+        if root:
+            direct = self.roots.get(root)
+            if direct is not None:
+                return direct
+            target = _norm_uri(root)
+            matched = [(len(k), v) for k, v in self.roots.items()
+                       if target == _norm_uri(k) or target.startswith(_norm_uri(k) + "/")]
+            if matched:
+                return max(matched, key=lambda item: item[0])[1]
+        if len(self.roots) == 1:
+            return next(iter(self.roots.values()))
+        return {"paths": [], "declared": False, "mode": "standard"}
+
     def settings(self, root: str | None, section: str):
-        value = (root and self.roots.get(root)) or next(iter(self.roots.values()), None) or {"paths": [], "declared": False, "mode": "standard"}
+        value = self._root_value(root)
         analysis = {"extraPaths": value["paths"], "autoSearchPaths": not value["declared"], "diagnosticMode": "openFilesOnly",
                     "useLibraryCodeForTypes": True, "typeCheckingMode": value["mode"]}
         if section == "python":
@@ -187,8 +207,12 @@ class LanguageServer:
             if isinstance(waiting, asyncio.Future) and not waiting.done():
                 waiting.set_exception(ContractError("unavailable", t("The Python language service stopped.")))
         self.pending.clear()
-        connection, self.connection = self.connection, None
-        if connection is not None:
+        connections = tuple(self.connections)
+        self.connections.clear()
+        self.connection = None
+        self.doc_connections.clear()
+        self.owners.clear()
+        for connection in connections:
             await connection.close(4002, "The language service stopped")
         await asyncio.to_thread(shutil.rmtree, self.directory, True)
         if self.on_end is not None:
@@ -230,8 +254,18 @@ class LanguageServer:
         if method is not None and ident is not None:
             await self._write({"id": ident, **self._answer(message)})
         elif method is not None:
-            if method == "textDocument/publishDiagnostics" and self.connection is not None:
-                await self.connection.send(message)
+            if method == "textDocument/publishDiagnostics":
+                uri = (message.get("params") or {}).get("uri")
+                targets: set[Connection] = set()
+                if uri:
+                    norm = _norm_uri(uri)
+                    for open_uri, conns in list(self.doc_connections.items()):
+                        if _norm_uri(open_uri) == norm:
+                            targets.update(conns)
+                if not targets:
+                    targets = set(self.connections)
+                for connection in tuple(targets):
+                    await connection.send(message)
         elif ident in self.pending:
             waiting = self.pending.pop(ident)
             if isinstance(waiting, asyncio.Future):
@@ -262,32 +296,44 @@ class LanguageServer:
         if self.idle_task is not None:
             self.idle_task.cancel()
             self.idle_task = None
-        previous, self.connection = self.connection, connection
-        if previous is not None:
-            await self._release(previous)
-            await previous.close(4001, "Another window took over this language service")
+        self.connections.add(connection)
+        self.connection = connection
 
     async def detach(self, connection: Connection) -> None:
-        if self.connection is not connection:
+        if connection not in self.connections:
             return
+        self.connections.discard(connection)
         await self._release(connection)
-        self.connection = None
-        if self.state != "stopped":
+        if self.connection is connection:
+            self.connection = next(iter(self.connections), None)
+        if not self.connections and self.state != "stopped":
             self.idle_task = asyncio.create_task(self._idle())
 
     async def _idle(self) -> None:
         await asyncio.sleep(self.idle)
-        if self.connection is None:
+        if not self.connections:
             await self.stop()
 
     async def _release(self, connection: Connection) -> None:
-        """Documents the window had open are closed on the server; its unanswered requests are dropped."""
+        """Close documents no other attached window holds open and drop unanswered requests for this window."""
+        closing_uris = []
+        for uri in tuple(connection.documents):
+            holders = self.doc_connections.get(uri)
+            if holders is not None:
+                holders.discard(connection)
+                if not holders:
+                    self.doc_connections.pop(uri, None)
+                    self.owners.pop(uri, None)
+                    closing_uris.append(uri)
+                elif self.owners.get(uri) is connection:
+                    self.owners[uri] = next(iter(holders))
+            else:
+                self.owners.pop(uri, None)
+                closing_uris.append(uri)
         if self.state == "ready":
-            for uri in tuple(connection.documents):
+            for uri in closing_uris:
                 with contextlib.suppress(ContractError):
                     await self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
-        for uri in connection.documents:
-            self.owners.pop(uri, None)
         connection.documents.clear()
         for ident in [ident for ident, waiting in self.pending.items() if isinstance(waiting, tuple) and waiting[0] is connection]:
             del self.pending[ident]
@@ -320,14 +366,25 @@ class LanguageServer:
         method, params = message["method"], message.get("params") or {}
         if method == "textDocument/didOpen":
             uri = params["textDocument"]["uri"]
-            if uri in self.owners:
-                await self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+            holders = self.doc_connections.setdefault(uri, set())
+            already_open = bool(holders)
+            holders.add(connection)
             self.owners[uri] = connection
             connection.documents.add(uri)
+            if already_open:
+                await self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         elif method == "textDocument/didClose":
             uri = params["textDocument"]["uri"]
-            self.owners.pop(uri, None)
             connection.documents.discard(uri)
+            holders = self.doc_connections.get(uri)
+            if holders is not None:
+                holders.discard(connection)
+                if holders:
+                    if self.owners.get(uri) is connection:
+                        self.owners[uri] = next(iter(holders))
+                    return
+                self.doc_connections.pop(uri, None)
+            self.owners.pop(uri, None)
         elif method == "$/cancelRequest":
             ours = next((ident for ident, waiting in self.pending.items() if isinstance(waiting, tuple) and waiting[0] is connection and waiting[1] == params.get("id")), None)
             if ours is None:

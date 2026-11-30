@@ -65,8 +65,12 @@ export function Experiments({list, runs, selectedId, compareId, ticked, filter, 
       {run.overrideFrom && Object.keys(run.overrides).length > 0 && <span className="mx-t3">{t(" changed from window {overrideFrom}: {changes}", { overrideFrom: run.overrideFrom, changes: Object.entries(run.overrides).map(([key, value]) => `${key.replace(/^(lgb|xgb|cat)_/, "")} ${String(value)}`).join(", ") })}</span>}
       {run.published && <TxTag tone="version">v{run.published.version}</TxTag>}{run.heldOut && <TxTag tone="muted">{t("Held-out")}</TxTag>}
       {run.kind === "combine" && <span className="mx-t3">{t(" mean of {combinedFromCount}", { combinedFromCount: run.combinedFrom?.length ?? 0 })}</span>}</span>;
+    const isIc = run.algo === "igmtf" || run.algo === "hist" || run.algo === "tra"
+      || (run.algo === "add" && (!run.params?.nn_metric || run.params.nn_metric === "ic" || run.params.nn_metric === "ric"))
+      || (run.algo === "adarnn" && (run.params?.nn_metric === "ic" || run.params?.nn_metric === "ric"));
+    const idLabel = run.kind === "heldout" ? (run.ofNumber ? t("Held-out #{number}", { number: run.ofNumber }) : t("Held-out")) : `#${run.number}`;
     const id = <span className="mx-id"><button type="button" className="mx-star" data-on={run.starred ? "" : undefined} aria-label={run.starred ? t("Starred") : t("Star")} onClick={event => {event.stopPropagation(); onStar(run);}}>
-      <TxIcon name="star" /></button>#{run.number}</span>;
+      <TxIcon name="star" /></button>{idLabel}</span>;
     const extra = Object.fromEntries(varied.map(key => [`v:${key}`, run.values && key in run.values ? <b className="mx-num">{String(run.values[key])}</b> : ""]));
     if (run.status !== "completed") {
       // Before its first window a run says the step it is on ("Window … of 27" while it checked or read its data).
@@ -74,7 +78,7 @@ export function Experiments({list, runs, selectedId, compareId, ticked, filter, 
         : run.status === "running" ? <><span className="tx-spin" /> {run.resumedAfterClose && t("Resumed after Quant closed · ")}
           {run.windowsTotal ? t("Window {window} of {total}", { window: run.progress?.window ?? "", total: run.windowsTotal }) : t("Window {window}", { window: run.progress?.window ?? "" })}
           {run.progress?.epochs ? t(" · epoch {epoch}/{total}", { epoch: run.progress.epoch ?? 0, total: run.progress.epochs }) : ""}
-          {run.progress?.epochs && typeof run.progress.validLoss === "number" ? t(", loss {loss}", { loss: run.progress.validLoss.toFixed(4) }) : ""}
+          {run.progress?.epochs && typeof run.progress.validLoss === "number" ? (isIc ? t(", IC {loss}", { loss: run.progress.validLoss.toFixed(4) }) : t(", loss {loss}", { loss: run.progress.validLoss.toFixed(4) })) : ""}
           {run.progress?.left ? t(" · about {time} left", { time: minutes(run.progress.left) }) : ""}</>
         : run.status === "queued" ? <>{typeof run.queue === "object" && run.queue?.position ? t("{position} in the queue", { position: ordinal(run.queue.position) }) : t("In the queue")} · <button type="button" className="mx-link" onClick={event => {event.stopPropagation(); onNext(run);}}>{t("Run next")}</button> · <button type="button" className="mx-link" onClick={event => {event.stopPropagation(); onRemove(run);}}>{t("Remove")}</button></>
         : run.status === "failed" ? <><TxTag tone="fix">{t("Failed")}</TxTag> {run.failure?.title}{run.windowsDone ? t(" · windows 1–{windowsDone} kept", { windowsDone: run.windowsDone }) : ""} · <button type="button" className="mx-link" onClick={event => {event.stopPropagation(); onResume(run);}}>{(run.failure?.resumeFrom ? t("Resume from window {resumeFrom}", { resumeFrom: run.failure.resumeFrom }) : t("Resume"))}</button></>

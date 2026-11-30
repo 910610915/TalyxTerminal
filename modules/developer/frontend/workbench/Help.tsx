@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { useEffect, useState } from "react";
-import { TxAlert, TxButton, TxPanel, TxRow, translator, type ModuleContext } from "@talyx/sdk";
+import { TxAlert, TxButton, TxRow, translator, type ModuleContext } from "@talyx/sdk";
 import { privateRequest } from "../api";
 import { documents, type DocumentSource } from "../documents/service";
 import { message } from "./errors";
@@ -14,7 +14,7 @@ export function DeveloperHelp({ ctx, onOpened }: { ctx: ModuleContext; onOpened(
   const [supports, setSupports] = useState<Support[]>([]);
   useEffect(() => { void privateRequest<{ supports: Support[] }>(ctx, "/help").then(value => setSupports(value.supports), reason => setError(message(reason))); }, [ctx]);
   const open = async (source: DocumentSource) => { setWorking(true); setError(null); try { await documents.open(source); onOpened(); } catch (reason) { setError(message(reason)); } finally { setWorking(false); } };
-  return <TxPanel title={t("Developer help")}>
+  return <div className="developer-sheet-body">
     {error && <TxAlert title={t("Reference could not be opened")}>{error}</TxAlert>}
     <ol className="developer-form-options">
       <li><strong>{t("Create a module.")}</strong> {t.rich("New TALYX module asks only for a name. It starts with one action, {action}, and a panel that calls it.", { action: <code>{greetAction}</code> })}</li>
@@ -27,5 +27,5 @@ export function DeveloperHelp({ ctx, onOpened }: { ctx: ModuleContext; onOpened(
       <h3>{translator(support.moduleId)(support.name)}</h3>
       {support.documentation.map(item => <TxRow key={item.name} title={translator(support.moduleId)(item.name)}><TxButton disabled={working} onClick={() => void open(item.source)}>{t("Open")}</TxButton></TxRow>)}
     </section>)}
-  </TxPanel>;
+  </div>;
 }

@@ -251,8 +251,10 @@ function dataLabel(run: FactorRun, universe: string): string {  // `universe` is
   // Every run but held-out validation stops the day before the held-out period; validation scores only that period.
   const data = run.settings.data, held = data.heldOutFrom ? Date.parse(data.heldOutFrom + "T00:00:00Z") : null;
   const since = run.kind === "heldout" && held !== null ? held : data.since ? Date.parse(data.since) : null;
-  const until = run.kind !== "heldout" && held !== null ? held - 86_400_000 : data.until ? Date.parse(data.until) : null;
-  return `${universe}, ${since !== null ? my(since) : ""} – ${until !== null ? my(until) : ""}`;
+  const parsedUntil = data.until && data.until !== "latest" ? Date.parse(data.until) : NaN;
+  const until = run.kind !== "heldout" && held !== null ? held - 86_400_000 : Number.isFinite(parsedUntil) ? parsedUntil : null;
+  const untilText = until !== null ? my(until) : data.until === "latest" ? t("latest") : "";
+  return `${universe}, ${since !== null && Number.isFinite(since) ? my(since) : ""} – ${untilText}`;
 }
 
 export function RunningBlock({run, rows, universe: universeOf, last, handlers}: {run: FactorRun; rows: FetchRow[]; universe(run: FactorRun): string; last: FactorRun | null; handlers: ResultHandlers}) {

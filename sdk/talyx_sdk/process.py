@@ -261,6 +261,9 @@ class Activity:
         self.jobs: list = []
         self.outcome = "completed"
         self.summary = None
+        self.finished = False
+        self._stopping = False
+        self._job_watcher: asyncio.Task | None = None
 
     def add_task(self, task: asyncio.Task) -> asyncio.Task:
         self.tasks.add(task)
@@ -269,6 +272,26 @@ class Activity:
 
     def add_job(self, job) -> None:
         self.jobs.append(job)
+        if not self.tasks and not self.finished and not self._stopping:
+            self._ensure_job_watcher()
+
+    def _ensure_job_watcher(self) -> None:
+        if self._stopping or (self._job_watcher is not None and not self._job_watcher.done()):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._job_watcher = loop.create_task(self._watch_jobs())
+
+    async def _watch_jobs(self) -> None:
+        try:
+            while not self.finished and not self._stopping and any(job.alive() for job in self.jobs):
+                await asyncio.sleep(0.02)
+            if not self.finished and not self._stopping and not self.tasks:
+                self.finish()
+        except asyncio.CancelledError:
+            return
 
     def _done(self, task: asyncio.Task) -> None:
         self.tasks.discard(task)
@@ -277,10 +300,16 @@ class Activity:
                 self.outcome = "stopped"
             elif task.exception() is not None:
                 self.outcome = "failed"
-        if not self.tasks and not any(job.alive() for job in self.jobs):
+        if self.tasks or self.finished or self._stopping:
+            return
+        if any(job.alive() for job in self.jobs):
+            self._ensure_job_watcher()
+        else:
             self.finish()
 
     def progress(self, value: Any) -> None:
+        if self.finished or self.id not in self.process.activities:
+            return
         self.process.send({"t": "activity_progress", "activity": self.id}, wire.encode(value))
 
     def set_result(self, summary: Any) -> None:
@@ -288,18 +317,34 @@ class Activity:
         self.summary = summary
 
     def finish(self, outcome: str | None = None) -> None:
+        if self.finished:
+            return
+        self.finished = True
+        watcher = self._job_watcher
+        self._job_watcher = None
+        if watcher is not None and not watcher.done() and watcher is not asyncio.current_task():
+            watcher.cancel()
+        for job in self.jobs:
+            job.close()
+        self.jobs.clear()
         if self.process.activities.pop(self.id, None) is not None:
             self.process.send({"t": "activity_end", "activity": self.id, "outcome": outcome or self.outcome},
                               wire.encode(self.summary))
 
     async def stop(self) -> None:
+        self._stopping = True
         self.outcome = "stopped"
-        for job in self.jobs:
+        watcher = self._job_watcher
+        self._job_watcher = None
+        if watcher is not None and not watcher.done():
+            watcher.cancel()
+        jobs = list(self.jobs)
+        for job in jobs:
             job.terminate()
         tasks = list(self.tasks)
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, *(job.ended() for job in self.jobs), return_exceptions=True)
+        await asyncio.gather(*tasks, *(job.ended() for job in jobs), return_exceptions=True)
         self.finish()
 
 
@@ -441,56 +486,79 @@ class ModuleProcess:
     # ── serving ──────────────────────────────────────────────────────────
 
     async def serve(self) -> None:
-        while True:
-            try:
-                envelope, body = await wire.read_frame(self.reader)
-            except (asyncio.IncompleteReadError, ConnectionError):
-                log.info("The Host closed the connection")
-                os._exit(0)
-            kind = envelope["t"]
-            if kind == "call":
-                self.running[envelope["id"]] = asyncio.create_task(self._call(envelope, body))
-            elif kind == "sub":
-                self.streams[envelope["sub"]] = asyncio.create_task(self._stream(envelope, body))
-            elif kind == "unsub":
-                task = self.streams.pop(envelope["sub"], None)
-                if task is not None:
-                    task.cancel()
-            elif kind == "cancel":
-                task = self.running.get(envelope["id"])
-                if task is not None:
-                    task.cancel()
-            elif kind in ("result", "error"):
-                future = self.pending.get(envelope["id"])
-                if future is not None and not future.done():
-                    if kind == "result":
-                        future.set_result((wire.decode(body) if body else None, envelope.get("callId")))
-                    else:
-                        future.set_exception(ContractError.from_dict(envelope["err"]))
-            elif kind == "item":
-                subscription = self.subscriptions.get(envelope["sub"])
-                if subscription is not None:
-                    subscription.queue.put_nowait(("item", wire.decode(body), envelope.get("cursor")))
-            elif kind == "end":
-                subscription = self.subscriptions.pop(envelope["sub"], None)
-                if subscription is not None:
-                    error = ContractError.from_dict(envelope["err"]) if envelope.get("err") else None
-                    subscription.queue.put_nowait(("end", error, None))
-            elif kind == "stop_workspace":
-                asyncio.create_task(self._stop_workspace(envelope))
-            elif kind == "stop_activities":
-                asyncio.create_task(self._stop_activities(envelope))
-            elif kind == "copy_workspace":
-                asyncio.create_task(self._copy_workspace(envelope))
-            elif kind in ("list_changes", "revert_changes"):
-                asyncio.create_task(self._changes(envelope))
-            elif kind == "delete_workspace":
-                asyncio.create_task(self._delete_workspace(envelope))
-            elif kind == "extensions_changed":
-                for callback in self.extension_watchers.get(envelope["point"], []):
-                    result = callback(wire.decode(body))
-                    if asyncio.iscoroutine(result):
-                        await result
+        try:
+            while True:
+                try:
+                    envelope, body = await wire.read_frame(self.reader)
+                except (asyncio.IncompleteReadError, ConnectionError):
+                    log.info("The Host closed the connection")
+                    os._exit(0)
+                try:
+                    self._dispatch_frame(envelope, body)
+                except Exception:  # noqa: BLE001 - isolate malformed or racy frames from the pipe reader
+                    log.exception("Failed handling frame %r from Host", envelope.get("t"))
+        finally:
+            error = ContractError("unavailable", platform_t("The module connection ended"), execution="unknown",
+                                  effects="may_have_occurred")
+            for future in list(self.pending.values()):
+                if not future.done():
+                    future.set_exception(error)
+            self.pending.clear()
+            if not self.writer.is_closing():
+                self.writer.close()
+
+    def _dispatch_frame(self, envelope: dict, body: bytes) -> None:
+        kind = envelope["t"]
+        if kind == "call":
+            self.running[envelope["id"]] = asyncio.create_task(self._call(envelope, body))
+        elif kind == "sub":
+            self.streams[envelope["sub"]] = asyncio.create_task(self._stream(envelope, body))
+        elif kind == "unsub":
+            task = self.streams.pop(envelope["sub"], None)
+            if task is not None:
+                task.cancel()
+        elif kind == "cancel":
+            task = self.running.get(envelope["id"])
+            if task is not None:
+                task.cancel()
+        elif kind in ("result", "error"):
+            future = self.pending.get(envelope["id"])
+            if future is not None and not future.done():
+                if kind == "result":
+                    future.set_result((wire.decode(body) if body else None, envelope.get("callId")))
+                else:
+                    future.set_exception(ContractError.from_dict(envelope["err"]))
+        elif kind == "item":
+            subscription = self.subscriptions.get(envelope["sub"])
+            if subscription is not None:
+                subscription.queue.put_nowait(("item", wire.decode(body), envelope.get("cursor")))
+        elif kind == "end":
+            subscription = self.subscriptions.pop(envelope["sub"], None)
+            if subscription is not None:
+                error = ContractError.from_dict(envelope["err"]) if envelope.get("err") else None
+                subscription.queue.put_nowait(("end", error, None))
+        elif kind == "stop_workspace":
+            asyncio.create_task(self._stop_workspace(envelope))
+        elif kind == "stop_activities":
+            asyncio.create_task(self._stop_activities(envelope))
+        elif kind == "copy_workspace":
+            asyncio.create_task(self._copy_workspace(envelope))
+        elif kind in ("list_changes", "revert_changes"):
+            asyncio.create_task(self._changes(envelope))
+        elif kind == "delete_workspace":
+            asyncio.create_task(self._delete_workspace(envelope))
+        elif kind == "extensions_changed":
+            payload = wire.decode(body)
+            for callback in list(self.extension_watchers.get(envelope["point"], [])):
+                asyncio.create_task(self._run_extension_watcher(callback, payload))
+
+    async def _run_extension_watcher(self, callback: Callable, payload: Any) -> None:
+        try:
+            result = callback(payload)
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception:  # noqa: BLE001 - isolate extension watcher errors from the pipe loop
+            log.exception("Extension watcher failed")
 
     def _find_action(self, name: str) -> tuple[Callable, Any, Any, ActionSpec | None]:
         spec = self.module.actions.get(name.removeprefix(self.module.id + "."))
@@ -512,8 +580,24 @@ class ModuleProcess:
             if spec is not None and spec.task:
                 task_id = (await self.request({"t": "call", "cap": "platform.tasks.start", "ws": caller.workspace_id},
                                               wire.encode({"action": f"{self.module.id}.{spec.name}"})))["taskId"]
-                asyncio.create_task(self._task(task_id, handler, value, Call(self, caller, request_id, task_id),
-                                               output_type, caller, spec))
+                activity = self.ctx.activity(caller.workspace_id, i18n.t(spec.title)) if caller.workspace_id else None
+                settled = {"sent": False}
+                task = asyncio.create_task(self._task(task_id, handler, value, Call(self, caller, request_id, task_id),
+                                                      output_type, caller, spec, activity, settled))
+                self.running[task_id] = task
+
+                def _finalize_task(done: asyncio.Task, tid=task_id, act=activity, flag=settled) -> None:
+                    self.running.pop(tid, None)
+                    if not flag["sent"]:
+                        flag["sent"] = True
+                        if act is not None:
+                            act.outcome = "stopped"
+                        self.send({"t": "task_end", "task": tid, "err": ContractError(
+                            "cancelled", platform_t("Cancelled"), execution="not_started", effects="none").to_dict()})
+
+                task.add_done_callback(_finalize_task)
+                if activity is not None:
+                    activity.add_task(task)
                 self.send({"t": "result", "id": request_id}, wire.encode({"taskId": task_id}))
                 return
             result = await handler(value, Call(self, caller, request_id))
@@ -535,24 +619,29 @@ class ModuleProcess:
                 exc.execution, exc.effects = "unknown", "may_have_occurred"
             raise
 
-    async def _task(self, task_id, handler, value, call, output_type, caller, spec: ActionSpec) -> None:
+    async def _task(self, task_id, handler, value, call, output_type, caller, spec: ActionSpec,
+                    activity: Activity | None = None, settled: dict | None = None) -> None:
         task = asyncio.current_task()
         self.running[task_id] = task
-        if caller.workspace_id:
-            activity = self.ctx.activity(caller.workspace_id, i18n.t(spec.title))
-            activity.add_task(task)
+        if activity is not None:
             _TASK_ACTIVITY.set(activity)
         try:
             result = await handler(value, call)
+            if settled is not None:
+                settled["sent"] = True
             self._send_output({"t": "task_end", "task": task_id}, result, output_type, spec)
         except asyncio.CancelledError:
-            if caller.workspace_id:
+            if activity is not None:
                 activity.outcome = "stopped"
+            if settled is not None:
+                settled["sent"] = True
             self.send({"t": "task_end", "task": task_id, "err": ContractError(
                 "cancelled", platform_t("Cancelled"), execution="failed", effects="may_have_occurred").to_dict()})
         except Exception as exc:  # noqa: BLE001
-            if caller.workspace_id:
+            if activity is not None:
                 activity.outcome = "failed"
+            if settled is not None:
+                settled["sent"] = True
             self.send({"t": "task_end", "task": task_id, "err": error_value(exc)})
         finally:
             self.running.pop(task_id, None)
@@ -596,9 +685,15 @@ class ModuleProcess:
         self.send({"t": "end", "sub": subscription_id, **({"err": error} if error else {})})
 
     async def _stop_workspace(self, envelope: dict) -> None:
-        stopping = [a for a in list(self.activities.values()) if a.workspace_id == envelope["ws"]]
-        await asyncio.gather(*(activity.stop() for activity in stopping))
-        self.send({"t": "done", "id": envelope["id"]})
+        try:
+            stopping = [a for a in list(self.activities.values()) if a.workspace_id == envelope["ws"]]
+            results = await asyncio.gather(*(activity.stop() for activity in stopping), return_exceptions=True)
+            for item in results:
+                if isinstance(item, Exception):
+                    log.error("Stopping workspace %s activity failed: %s", envelope["ws"], item)
+            self.send({"t": "done", "id": envelope["id"]})
+        except Exception as exc:  # noqa: BLE001 - always answer Host so one error does not stall 5s and kill the module
+            self.send({"t": "done", "id": envelope["id"], "err": error_value(exc)})
 
     async def _changes(self, envelope: dict) -> None:
         try:
@@ -611,9 +706,15 @@ class ModuleProcess:
             self.send({"t": "done", "id": envelope["id"], "err": error_value(exc)})
 
     async def _stop_activities(self, envelope: dict) -> None:
-        stopping = [self.activities[i] for i in envelope["ids"] if i in self.activities]
-        await asyncio.gather(*(activity.stop() for activity in stopping))
-        self.send({"t": "done", "id": envelope["id"]})
+        try:
+            stopping = [self.activities[i] for i in envelope["ids"] if i in self.activities]
+            results = await asyncio.gather(*(activity.stop() for activity in stopping), return_exceptions=True)
+            for item in results:
+                if isinstance(item, Exception):
+                    log.error("Stopping activities failed: %s", item)
+            self.send({"t": "done", "id": envelope["id"]})
+        except Exception as exc:  # noqa: BLE001 - always answer Host
+            self.send({"t": "done", "id": envelope["id"], "err": error_value(exc)})
 
     async def _delete_workspace(self, envelope: dict) -> None:
         try:
@@ -652,8 +753,11 @@ async def _run_routes(module: Module, ctx: Context) -> dict | None:
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     port = listener.getsockname()[1]
-    asyncio.create_task(server.serve(sockets=[listener]))
+    serve_task = asyncio.create_task(server.serve(sockets=[listener]))
     while not server.started:
+        if serve_task.done():
+            await serve_task
+            raise RuntimeError("Private route server exited before starting")
         await asyncio.sleep(0.01)
     return {"port": port, "secret": secret}
 

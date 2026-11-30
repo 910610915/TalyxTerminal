@@ -491,15 +491,17 @@ class Report:
             carry = sum(entry[2] for entry in carry_entries)
             unit = self.instruments[name].get("settlementCurrency") or self.instruments[name]["currency"]
             rate = self.rate(unit, pd.Timestamp(closed or last_ns, unit="ns", tz="UTC"))
-            mae, mfe, bars = self.excursion(name, opened, closed or last_ns, entry_price, long)
+            entry_ns = self.moment(record.get("opening_order_id"), opened)
+            exit_ns = self.moment(record.get("closing_order_id"), closed) if closed else None
+            mae, mfe, bars = self.excursion(name, entry_ns, exit_ns or last_ns, entry_price, long)
             notional = entry_price * quantity
             closing = orders.get(str(record.get("closing_order_id"))) if closed else None
             rows.append({"id": number, "instrument": self.display.get(name, name), "nativeInstrument": name, "side": "Long" if long else "Short",
-                         "entry": ms(self.moment(record.get("opening_order_id"), opened)), "exit": ms(self.moment(record.get("closing_order_id"), closed) if closed else None), "entryPrice": num(entry_price, 10), "exitPrice": num(exit_price if exit_price is not None else None, 10),
+                         "entry": ms(entry_ns), "exit": ms(exit_ns), "entryPrice": num(entry_price, 10), "exitPrice": num(exit_price if exit_price is not None else None, 10),
                          "markPrice": num(mark, 10), "exitBy": self.exit_reason(closing) if closed else "open at the end", "qty": num(quantity, 10), "pnl": num(pnl * rate - carry, 6), "nativeFunding": num(native_carry, 6),
                          "ret": num((pnl - native_carry) / notional if notional else None), "fees": num(fees), "spread": num(spread), "impact": num(impact),
                          "funding": num(carry), "mae": mae, "mfe": mfe, "bars": bars,
-                         "days": num(((closed or last_ns) - opened) / DAY_NS if opened else None, 3)})
+                         "days": num(((exit_ns or last_ns) - entry_ns) / DAY_NS if entry_ns else None, 3)})
         # the engine's own positions report has no funding or borrow in its realized P&L (TALYX charges them as cash adjustments): it
         # keeps its columns and gains the carry and the P&L after it, which is the trades table's.
         native = self.reports.get("Positions") if isinstance(self.reports, dict) else None
@@ -604,6 +606,9 @@ class Report:
         filled_at = {}
         for fill in self.fill_rows():
             filled_at[fill["client_order_id"]] = ms(fill["t"])
+        import sys
+        quant_mod = sys.modules.get("talyx_quant")
+        rebalance_origins = getattr(quant_mod, "_rebalance_origins", {}) if quant_mod is not None else {}
         for order in self.engine.cache.orders():
             value = order.to_dict()
             identity = str(value.get("client_order_id"))
@@ -626,7 +631,8 @@ class Report:
             kind = str(value.get("type"))
             price = value.get("avg_px") or value.get("price") or value.get("trigger_price")
             linked = value.get("linked_order_ids") or value.get("parent_order_id") or ("liquidation" if "exit:liquidation" in [str(tag) for tag in value.get("tags") or []] else None)
-            rows.append({"id": identity, "time": ms(clock_ns(value.get("ts_init"))), "instrument": self.display.get(str(value.get("instrument_id")), str(value.get("instrument_id"))),
+            origin_ns = rebalance_origins.get(identity)
+            rows.append({"id": identity, "time": ms(origin_ns if origin_ns is not None else clock_ns(value.get("ts_init"))), "instrument": self.display.get(str(value.get("instrument_id")), str(value.get("instrument_id"))),
                          "side": "Buy" if str(value.get("side")) == "BUY" else "Sell", "type": ORDER_TYPES.get(kind, kind.replace("_", " ").title()),
                          "qty": num(value.get("quantity"), 10), "filled": num(value.get("filled_qty"), 10), "price": num(price, 10),
                          "trigger": num(value.get("trigger_price"), 10) if value.get("trigger_price") else None,
@@ -916,22 +922,24 @@ class Report:
         else:
             out["shuffle"] = {"actual": None, "p95": None, "trades": len(pnls), "reason": "Fewer than 5 closed trades"}
         extra = pd.Series(0.0, index=returns.index)
-        if costs["total"]:
-            daily_cost = self.daily_costs(returns.index)
+        friction = (costs["total"] or 0.0) - (costs.get("funding") or 0.0)
+        if friction:
+            daily_cost = self.daily_costs(returns.index, include_funding=False)
             extra = daily_cost / equity.shift(1).reindex(returns.index)
         doubled = returns - extra.fillna(0.0)
-        # The same run with every cost taken a second time out of each day's return, scored by the same definitions (and the same risk-free rate) as the run.
+        # The same run with trading friction taken a second time out of each day's return (keeping perpetual funding at 1x).
         level = pd.concat([equity.iloc[:1], equity.iloc[0] * (1 + doubled).cumprod(skipna=False)])
         again = self.statistics(level, rf, None, trades, None, [])
         out["costsDoubled"] = {"cagr": again["cagr"], "sharpe": again["sharpe"], "cagrNow": stats["cagr"], "sharpeNow": stats["sharpe"]}
         return out
 
-    def daily_costs(self, days):
+    def daily_costs(self, days, *, include_funding=True):
         fills = self.fill_rows()
         amounts = []
         for row, (spread, impact) in zip(fills, self.order_costs(fills), strict=True):
             amounts.append((row["t"], row["commission"] + spread + impact))
-        amounts.extend((entry["t"], self.entry_cost(entry)) for entry in self.ledger.entries if entry["kind"] in ("funding", "borrow"))
+        kinds = ("funding", "borrow") if include_funding else ("borrow",)
+        amounts.extend((entry["t"], self.entry_cost(entry)) for entry in self.ledger.entries if entry["kind"] in kinds)
         if not amounts:
             return pd.Series(0.0, index=days)
         table = pd.DataFrame(amounts, columns=["t", "amount"])
@@ -1488,6 +1496,18 @@ def whole_bins(values, most=30):
     return edges, ({"tick0": 0, "dtick": step} if step != math.inf else {"tickformat": "d"})
 
 
+TRADE_COLUMNS = ("id", "instrument", "nativeInstrument", "side", "entry", "exit", "entryPrice", "exitPrice",
+                 "markPrice", "exitBy", "qty", "pnl", "nativeFunding", "ret", "fees", "spread", "impact",
+                 "funding", "mae", "mfe", "bars", "days")
+EXTRA_COLUMNS = {
+    "orders": ("id", "time", "filledAt", "instrument", "side", "type", "qty", "filled", "price", "status", "reason", "tags"),
+    "fills": ("instrument", "time", "side", "price", "quantity"),
+    "log": ("t", "instrument", "kind", "text"),
+    "rebalances": ("at", "targets", "ranks", "values", "actual", "orders", "count", "unfilled", "skipped"),
+    "decisions": ("t", "state", "reason"),
+}
+
+
 def write_light(output, work, trades):
     """The light report's two files: the key numbers with the equity, and every trade."""
     write(output, work, None, trades)
@@ -1501,9 +1521,10 @@ def write(output, work, results, trades, extra=None):
     with TemporaryDirectory(dir=output) as temporary:
         staged = Path(temporary) / "strategy"
         staged.mkdir()
-        pd.DataFrame(trades).to_parquet(staged / "trades.parquet", index=False)
+        trades_frame = pd.DataFrame(trades) if trades else pd.DataFrame(columns=TRADE_COLUMNS)
+        trades_frame.to_parquet(staged / "trades.parquet", index=False)
         for name, rows in (extra or {}).items():
-            frame = pd.DataFrame(rows)
+            frame = pd.DataFrame(rows) if rows else pd.DataFrame(columns=EXTRA_COLUMNS.get(name, ()))
             for column in frame.columns[frame.dtypes == object]:
                 frame[column] = frame[column].map(lambda value: json.dumps(value) if isinstance(value, (list, dict)) else value)
             frame.to_parquet(staged / f"{name}.parquet", index=False)

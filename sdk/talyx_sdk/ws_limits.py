@@ -16,6 +16,10 @@ async def _admit(items):
         for profile in items:
             tickets.append(await rest_queue.acquire(profile))
         return tickets
+    except BaseException:
+        for ticket in tickets:
+            rest_queue.owner().finished(ticket)
+        raise
     finally:
         rest_queue.PRIORITY.reset(token)
 
@@ -28,19 +32,27 @@ async def message_budget(api, url, connection):
 def guard_client(client, api):
     """Keep the client's own WebSocket lifecycle and throttler, adding the shared dial limit."""
     connect, close, send = client.connect, client.close, client.send
+    original_on_close = getattr(client, "on_close", None)
+    original_aiohttp_close = getattr(client, "aiohttp_close", None)
     pending, tickets = None, []
 
     def release():
+        nonlocal pending
         for ticket in tickets:
             rest_queue.owner().finished(ticket)
         tickets.clear()
+        if pending is not None and pending.done():
+            pending = None
 
     async def connect_once(session, delay):
-        tickets.extend(await _admit(await asyncio.to_thread(_profiles, api, client.url)))
+        nonlocal pending
+        acquired = await _admit(await asyncio.to_thread(_profiles, api, client.url))
+        tickets.extend(acquired)
         try:
             return await connect(session, delay)
-        except (asyncio.CancelledError, OSError, profiles().network):
+        except BaseException:
             release()
+            pending = None
             raise
 
     def guarded_connect(session, backoff_delay=0):
@@ -50,6 +62,7 @@ def guard_client(client, api):
         return pending
 
     async def guarded_close(*args, **kwargs):
+        nonlocal pending
         try:
             if pending is not None and not pending.done() and pending is not asyncio.current_task():
                 pending.cancel()
@@ -57,9 +70,32 @@ def guard_client(client, api):
             return await close(*args, **kwargs)
         finally:
             release()
+            pending = None
 
     async def guarded_send(message):
         await message_budget(api, client.url, id(client))
         return await send(message)
 
     client.connect, client.close, client.send = guarded_connect, guarded_close, guarded_send
+
+    if callable(original_on_close):
+        def guarded_on_close(*args, **kwargs):
+            nonlocal pending
+            try:
+                return original_on_close(*args, **kwargs)
+            finally:
+                release()
+                pending = None
+
+        client.on_close = guarded_on_close
+
+    if callable(original_aiohttp_close):
+        async def guarded_aiohttp_close(*args, **kwargs):
+            nonlocal pending
+            try:
+                return await original_aiohttp_close(*args, **kwargs)
+            finally:
+                release()
+                pending = None
+
+        client.aiohttp_close = guarded_aiohttp_close

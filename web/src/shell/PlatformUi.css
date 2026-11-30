@@ -269,3 +269,21 @@ body:has([data-platform-controls]) { background: var(--tx-bg); }
 .talyx-update-notes :is(ul, ol) { padding-left: var(--tx-space-5); }
 .talyx-update-notes code { font-family: var(--tx-font-mono); }
 .talyx-update-progress { margin-top: var(--tx-space-3); }
+
+@media (max-width: 760px) {
+  .tx-dialog.talyx-settings {
+    width: calc(100vw - var(--tx-space-3) * 2);
+    height: calc(100dvh - var(--tx-space-3) * 2);
+  }
+  .talyx-settings-layout { flex-direction: column; }
+  .talyx-settings-nav {
+    width: 100%;
+    max-height: 36%;
+    gap: var(--tx-space-2);
+    padding: var(--tx-space-3) var(--tx-space-3) var(--tx-space-2);
+    border-right: 0;
+    border-bottom: var(--tx-hairline) solid var(--tx-line);
+  }
+  .talyx-settings-page { padding: var(--tx-space-4) var(--tx-space-4) var(--tx-space-8); }
+  .talyx-settings-head { padding-right: 0; }
+}

@@ -5,7 +5,7 @@ import { t } from "../i18n";
    the bar under the pointer (the newest bar otherwise) for the symbol and every indicator. */
 import { useState } from "react";
 import { TxIconButton, TxTabs, type ModuleContext } from "@talyx/sdk";
-import { commit, shownZone, useStore, type ChartEntry } from "../store";
+import { commit, removeComparison, shownZone, useStore, type ChartEntry } from "../store";
 import { overlayTool } from "../drawings/registry";
 import { formatCompact, formatPrice, formatValue, shownFormat } from "../engine/precision";
 import { PRICE_PANE } from "../wire";
@@ -51,7 +51,7 @@ function ObjectTree({ ctx, chartId, entry }: { ctx: ModuleContext; chartId: stri
             <span>{item.instrument.displaySymbol}</span>
             <span className="chart-tree-actions">
               <TxIconButton size="sm" icon={item.visible ? "eye" : "eye-off"} label={item.visible ? t("Hide") : t("Show")} onClick={() => run({ type: "comparison.update", id: item.id, visible: !item.visible })} />
-              <TxIconButton size="sm" icon="trash" label={t("Remove")} onClick={() => run({ type: "comparison.delete", id: item.id })} />
+              <TxIconButton size="sm" icon="trash" label={t("Remove")} onClick={() => void removeComparison(ctx, chartId, item.id)} />
             </span>
           </div>)}
         </>}

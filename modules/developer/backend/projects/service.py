@@ -16,6 +16,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
 from talyx_sdk import ContractError
+from talyx_sdk.atomic import read_bytes_shared, replace_atomic, write_json_atomic
 from talyx_sdk.i18n import mark, t
 from talyx_sdk.recycle import recycle_directory
 
@@ -29,16 +30,7 @@ class OpenProject(BaseModel):
 
 
 def atomic_json(path: Path, value) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(uuid4().hex + ".tmp")
-    try:
-        with temporary.open("w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_json_atomic(path, value, ensure_ascii=False, fsync=False)
 
 
 def canonical_uri(path: Path) -> str:
@@ -326,22 +318,23 @@ class ProjectService:
         return sorted(entries, key=lambda entry: (entry["kind"] != "directory", entry["path"].casefold()))
 
     def read(self, project_id: str, relative: str):
-        path = self.path(project_id, relative)
-        stat = self.stat(project_id, relative)
-        if stat["kind"] != "file":
-            raise ContractError("source_unavailable", t("This file is unavailable."))
-        if stat["size"] > 16 * 1024 * 1024:
-            raise ContractError("resource_too_large", t("This file is too large for the text editor. Open it in an external editor."))
-        data = path.read_bytes()
-        try:
-            content = data.decode("utf-8-sig")
-            if "\x00" in content:
-                raise UnicodeError()
-        except UnicodeError:
-            raise ContractError("binary_resource", t("This resource is preserved on disk. Open it with an external application.")) from None
-        if not self.get(project_id).get("readOnly"):
-            self._capture_history(project_id, relative, data, mark("External change"))
-        return {**stat, "content": content, "version": hashlib.sha256(data).hexdigest()}
+        with self.lock:
+            path = self.path(project_id, relative)
+            stat = self.stat(project_id, relative)
+            if stat["kind"] != "file":
+                raise ContractError("source_unavailable", t("This file is unavailable."))
+            if stat["size"] > 16 * 1024 * 1024:
+                raise ContractError("resource_too_large", t("This file is too large for the text editor. Open it in an external editor."))
+            data = read_bytes_shared(path)
+            try:
+                content = data.decode("utf-8-sig")
+                if "\x00" in content:
+                    raise UnicodeError()
+            except UnicodeError:
+                raise ContractError("binary_resource", t("This resource is preserved on disk. Open it with an external application.")) from None
+            if not self.get(project_id).get("readOnly"):
+                self._capture_history(project_id, relative, data, mark("External change"))
+            return {**stat, "content": content, "version": hashlib.sha256(data).hexdigest()}
 
     def write(self, project_id: str, relative: str, content: str, expected_version: str | None):
         with self.lock:
@@ -350,7 +343,7 @@ class ProjectService:
             path = self.path(project_id, relative)
             if path.exists() and not path.is_file():
                 raise ContractError("invalid_input", t("Choose a file rather than a directory."))
-            current = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+            current = hashlib.sha256(read_bytes_shared(path)).hexdigest() if path.is_file() else None
             if current != expected_version:
                 return {"status": "conflict", "version": current, "message": t("The file changed outside the editor. Compare the changes before saving.")}
             if current is None:
@@ -359,25 +352,38 @@ class ProjectService:
                 self.path(project_id, relative)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path = self.path(project_id, relative)
-                current = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+                current = hashlib.sha256(read_bytes_shared(path)).hexdigest() if path.is_file() else None
                 if current != expected_version:
                     return {"status": "conflict", "version": current, "message": t("The file appeared while creating its directory. Read its current version before saving.")}
             if path.is_file():
-                self._capture_history(project_id, relative, path.read_bytes(), mark("Before save"))
+                self._capture_history(project_id, relative, read_bytes_shared(path), mark("Before save"))
             data = content.encode("utf-8")
-            temporary = path.with_name(uuid4().hex + ".tmp")
+            temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex}.tmp")
+            replaced = False
             try:
                 with temporary.open("wb") as stream:
-                    stream.write(data); stream.flush(); os.fsync(stream.fileno())
+                    stream.write(data)
                 self.path(project_id, relative)
-                verified = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+                verified = hashlib.sha256(read_bytes_shared(path)).hexdigest() if path.is_file() else None
                 if verified != current:
                     return {"status": "conflict", "version": verified, "message": t("The file changed while saving. Compare the changes before saving.")}
-                os.replace(temporary, path)
+                replace_atomic(temporary, path)
+                replaced = True
             finally:
-                temporary.unlink(missing_ok=True)
+                if not replaced:
+                    temporary.unlink(missing_ok=True)
             self._capture_history(project_id, relative, data, mark("Saved"))
             return {"status": "saved", "version": hashlib.sha256(data).hexdigest(), **({"historyWarning": self.history_warnings[project_id]} if project_id in self.history_warnings else {})}
+
+    def recycle_file(self, path: Path) -> None:
+        """Move a single user-modified file to the Windows Recycle Bin instead of unlinking it."""
+        target = path.resolve()
+        if not target.is_file():
+            return
+        if self.recycler is not None:
+            self.recycler(target)
+        else:
+            recycle_directory(target)
 
     async def remove_checked(self, project_id, mode, expected_root, root_identity):
         if self.before_remove is not None:
@@ -392,7 +398,7 @@ class ProjectService:
     def file_history(self, project_id, path):
         file = self.history_path(project_id, path)
         if file.is_file() and file.stat().st_size <= 16 * 1024 * 1024:
-            self._capture_history(project_id, path, file.read_bytes(), mark("Current file"))
+            self._capture_history(project_id, path, read_bytes_shared(file), mark("Current file"))
         result = self.history.list(project_id, path)
         result["warnings"] = [self.history_warnings[project_id]] if project_id in self.history_warnings else []
         return result

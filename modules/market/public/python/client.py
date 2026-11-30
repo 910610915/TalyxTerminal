@@ -62,10 +62,6 @@ class MarketClient:
         """The listed options on an underlying with their quotes, a page at a time, and the available expiries; expiry Returns the result."""
         return await self.ctx.call("market.read_option_chain", input, workspace=workspace)
 
-    async def read_professional(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Professional materials the user imported or a paid source supplies (execution terms, quote files): without Returns the result."""
-        return await self.ctx.call("market.read_professional", input, workspace=workspace)
-
     async def read_quotes(self, input: dict, *, workspace: str | None = None) -> Any:
         """Current quotes of up to 100 instruments: price, bid, ask, mark and index where they exist, change and changePct Returns the result."""
         return await self.ctx.call("market.read_quotes", input, workspace=workspace)

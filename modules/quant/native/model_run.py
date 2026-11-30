@@ -82,19 +82,40 @@ def _day(label):
 def load_panel(job):
     from native import factor_resident as R
     panel = R.load_panel(job["data"])
-    bars = pd.read_parquet(job["data"]["barsPath"], columns=["label", "time"])
-    first = bars.groupby("label")["time"].min()
-    panel.open_times = first.reindex(panel.labels).to_numpy(dtype="int64", na_value=0)
+    bars = pd.read_parquet(job["data"]["barsPath"])
+    if "time" in bars:
+        first = bars.groupby("label")["time"].min()
+        panel.open_times = first.reindex(panel.labels).to_numpy(dtype="int64", na_value=0)
+    for col_name in ("closeAt", "knownAt"):
+        if col_name in bars:
+            last = bars.groupby("label")[col_name].max()
+            panel.close_times = last.reindex(panel.labels).to_numpy(dtype="int64", na_value=0)
+            break
     held = job.get("heldOutFrom")
     if held is not None and job.get("kind") != "heldout":
         cut = panel.truncate(int(held))
         cut.open_times = panel.open_times[:len(cut.labels)]
+        if getattr(panel, "close_times", None) is not None:
+            cut.close_times = panel.close_times[:len(cut.labels)]
         panel = cut
     cutoff = job.get("cutoff")
+    available_cutoff = job.get("availableCutoff")
     if cutoff is not None:
+        if available_cutoff is None:
+            up_to = bars[bars["label"] <= int(cutoff)]
+            if not up_to.empty:
+                for col_name in ("knownAt", "closeAt"):
+                    if col_name in up_to and up_to[col_name].notna().any():
+                        available_cutoff = int(up_to[col_name].max())
+                        break
+            if available_cutoff is None:
+                available_cutoff = int(cutoff)
         cut = panel.truncate(int(cutoff) + 1)
         cut.open_times = panel.open_times[:len(cut.labels)]
+        if getattr(panel, "close_times", None) is not None:
+            cut.close_times = panel.close_times[:len(cut.labels)]
         panel = cut
+    panel.available_cutoff = None if available_cutoff is None else int(available_cutoff)
     return panel
 
 
@@ -213,7 +234,7 @@ class Training:
         else:
             progress(self.output, "inputs", state="running")
             try:
-                self.data = D.ModelData(self.panel, inputs_of(self.job), merged, code=code)
+                self.data = D.ModelData(self.panel, inputs_of(self.job), merged, code=code, cutoff=getattr(self.panel, "available_cutoff", None))
             except D.DataError as error:
                 raise RunFailure(error.failure) from error
             progress(self.output, "inputs", state="done", features=len(self.data.features), windows=len(self.data.windows))
@@ -657,6 +678,9 @@ class Training:
         if fitted is not None:
             A.save(fitted, folder / "model.pkl")
             (folder / "epoch.pt").unlink(missing_ok=True)
+            if getattr(fitted, "neural", False):
+                from native import model_deep as ND
+                ND.release_device(fitted)
         else:
             try:
                 with open(folder / "model.pkl", "wb") as stream:
@@ -773,7 +797,8 @@ def summarize(training, *, future=None):
     if pred is None or not np.isfinite(pred).any():
         raise RunFailure({"stage": "code", "title": i18n.t("trained nothing"), "message": i18n.t("The code finished without a prediction: call q.record(window, model) for each window, or q.predict(scores).")})
     report = Report(data, pred, windows if per_window else [], run_settings={**(training.job.get("run") or {}), "number": training.job.get("number")}, per_window=per_window,
-                    ridge=training.ridge if per_window else None, importance=[w["importance"] for w in windows if w.get("importance")] if per_window else [],
+                    ridge=training.ridge if per_window else None,
+                    importance=[w.get("importance") or {} for w in windows] if per_window and any(w.get("importance") for w in windows) else [],
                     curves=[w.get("curve") for w in windows] if per_window else [])
     numbers = report.numbers()
     checks = report.checks(numbers, future)
@@ -782,7 +807,8 @@ def summarize(training, *, future=None):
     np.save(out / "pred.npy", report.pred)
     np.save(out / "label.npy", data.label_raw)  # the label as it was realised, for scoring a published model against it
     window_rows = [{key: w.get(key) for key in ("k", "train", "valid", "test", "trainIc", "validIc", "testIc", "best", "rows", "secs")} for w in windows] if per_window else []
-    work = {"numbers": numbers, "checks": checks, "baselines": report.base, "windows": window_rows, "perWindow": per_window,
+    is_deep = any(A.is_deep(w.get("algorithm")) for w in windows)
+    work = {"numbers": numbers, "checks": checks, "baselines": report.base, "windows": window_rows, "perWindow": per_window, "deep": is_deep,
             "features": data.features, "inputs": data.describe()["inputs"], "dataFrom": int(training.panel.labels[0]), "dataTo": int(training.panel.labels[-1]),
             "tested": scored_span(training.panel.labels, pred), "notes": training.panel.notes, "peakMemory": peak_memory(), "seconds": round(time.perf_counter() - training.started, 2), "figureCount": len(figures),
             "horizon": data.horizon, "reach": data.reach, "label": data.label_formula, "annualization": float(training.panel.annualization),
@@ -855,8 +881,9 @@ def update(job):
         frame = pd.read_parquet(output / "values.parquet")
         frame["rank"] = frame.groupby("label")["value"].rank(pct=True)
         parts.append(frame[["label", "column", "rank"]])
-    stacked = pd.concat(parts).groupby(["label", "column"], as_index=False)["rank"].mean().rename(columns={"rank": "value"})
-    stacked.to_parquet(Path(job["output"]) / "values.parquet", index=False)
+    stacked = pd.concat(parts).groupby(["label", "column"], as_index=False)["rank"].mean()
+    stacked["value"] = scale_combined_rank(stacked["rank"].to_numpy(dtype=float))
+    stacked[["label", "column", "value"]].to_parquet(Path(job["output"]) / "values.parquet", index=False)
     if (Path(job["output"]) / "source-0" / "labels.parquet").is_file():
         shutil.copy(Path(job["output"]) / "source-0" / "labels.parquet", Path(job["output"]) / "labels.parquet")
     return {"ok": True, "rows": len(stacked), "trainedWindows": sorted({k for a in answers for k in a["trainedWindows"]}), "newestWindow": max(a["newestWindow"] for a in answers),
@@ -1035,7 +1062,12 @@ def values(job):
     return {"ok": True, "date": int(labels[row]), "day": int(labels[row]), "window": window.k, "rows": out, "features": len(features), "note": note,
             "figure": values_figure(out), "stats": {"rankIc": spearman},
             "previous": int(labels[row - 1]) if row > 0 else None, "next": int(labels[row + 1]) if row + 1 < len(labels) else None,
-            "basis": {"lightgbm": "LightGBM pred_contrib", **{key: "Integrated gradients" for key in A.NEURAL_IDS}, "xgboost": "XGBoost contributions", "catboost": "CatBoost SHAP values"}.get(cached.get("algorithm"), "coefficient × value")}
+            "basis": {"lightgbm": "LightGBM pred_contrib", **{key: "Integrated gradients" for key in A.DEEP_IDS}, "xgboost": "XGBoost contributions", "catboost": "CatBoost SHAP values"}.get(cached.get("algorithm"), "coefficient × value")}
+
+
+def scale_combined_rank(mean_rank):
+    """Unified CSRankNorm scale `(r - 0.5) * 3.46` shared by combined model history (`combine`) and live updates (`update`)."""
+    return (np.asarray(mean_rank, dtype=float) - 0.5) * 3.46
 
 
 def mean_rank_scores(ranks):
@@ -1053,7 +1085,7 @@ def mean_rank_scores(ranks):
         sources = present[:, day].sum(axis=0)
         valid = sources > 0
         result[day, valid] = (weights @ doubled[:, valid]) / (sources[valid].astype(object) * (2 * denominator))
-    return (result - 0.5) * 3.46
+    return scale_combined_rank(result)
 
 
 def combine(job):

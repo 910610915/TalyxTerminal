@@ -14,10 +14,24 @@ def shock_row(names, weights, cov, groups, target, pct):
     if not members:
         return None
     at = [names.index(name) for name in members]
-    rest = [k for k in range(len(names)) if k not in at]
-    move = np.zeros(len(names))
-    move[at] = pct / 100
-    if rest:  # the others' conditional mean given the shocked ones' move: Sigma_og Sigma_gg^-1 m (a group moves its members together)
-        move[rest] = cov[np.ix_(rest, at)] @ np.linalg.lstsq(cov[np.ix_(at, at)], move[at], rcond=None)[0]
+    shock = pct / 100.0
+    if len(at) == 1:
+        idx = at[0]
+        var = float(cov[idx, idx])
+        move = (cov[:, idx] / var) * shock if var > 0 else np.zeros(len(names))
+        move[idx] = shock
+    else:
+        # Conditional mean given the aggregate group portfolio moves by `shock`, avoiding extreme spread inversion across heterogeneous betas.
+        group_held = np.abs(held[at])
+        group_w = group_held / float(group_held.sum()) if float(group_held.sum()) > 0 else np.full(len(at), 1.0 / len(at))
+        factor = np.zeros(len(names))
+        factor[at] = group_w
+        var = float(factor @ cov @ factor)
+        if var > 0:
+            move = (cov @ factor) / var * shock
+        else:
+            move = np.zeros(len(names))
+            move[at] = shock
+    move = np.maximum(move, -1.0)
     sign = "\u2212" if pct < 0 else "+"
     return {"scenario": f"{target} {sign}{abs(pct):g}%", "kind": "Shock", "portfolio": float(held @ move), "worst": names[int(np.argmin(move))]}

@@ -9,7 +9,7 @@ import pytest
 from talyx_sdk import ContractError
 
 from modules.quant.backend import library_summary
-from tests.unit.quant_library_fakes import DAY, NAMES, build, close_of, factor_spec
+from tests.unit.quant_library_fakes import DAY, HOUR, NAMES, build, close_of, factor_spec
 
 
 def test_a_models_update_reads_the_factors_value_of_the_same_day_even_when_that_value_was_made_after_the_close():
@@ -129,7 +129,7 @@ def test_a_standard_models_training_and_update_both_read_the_factors_value_of_th
     moment = None if known_by is None else close_of(2) + DELAY + 60_000
     path = model_prep.library_table(library, "v1", info, tmp_path / "f.parquet", moment)
     panel = SimpleNamespace(labels=np.array([DAY, 2 * DAY, 3 * DAY], dtype="int64"), columns=["A"], shape=(3, 1))
-    table, _late = model_data.library_table(panel, path, opens=np.array([close_of(0), close_of(1), close_of(2)], dtype="int64"))
+    table, _late = model_data.library_table(panel, path, opens=np.array([close_of(0) + 12 * HOUR, close_of(1) + 12 * HOUR, close_of(2) + 12 * HOUR], dtype="int64"))
     assert table[0, 0] == 1.0 and table[1, 0] == 2.0 and np.isnan(table[2, 0])
 
 
@@ -214,6 +214,6 @@ def test_a_version_published_before_a_change_it_cannot_be_produced_under_fails_o
     assert failed_version["state"] == "failed" and failed_version["retry_after"] is None and failed_version["failure"]["retryAt"] is None
     assert world.loop.due_now(now + 10 * DAY) == [] and world.loop.next_due("v1") is None
     (row,), _ = library_summary.attention(world.store.summaries())
-    assert row["action"] == {"id": "republish", "label": "Open the factor", "objectId": "o-Momentum"}
+    assert row["action"] == {"id": "republish", "label": "Open the factor", "objectId": "o-Momentum", "runId": "r-v1"}
     with pytest.raises(ContractError, match="publish it again"):
         world.loop.retry_now("v1")

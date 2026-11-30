@@ -50,6 +50,7 @@ class Changes:
 async def delete_workspace(workspace: str, *, preview: bool) -> list[str]:
     if not preview:
         _running().documents.changes.forget_workspace(workspace)
+        await _running().documents.forget_workspace(workspace)
     return []
 
 module.event("projects_changed", m.Empty, "The registered project list or a project in it changed.")

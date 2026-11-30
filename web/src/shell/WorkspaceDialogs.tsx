@@ -1,5 +1,6 @@
 import { t } from "./i18n";
-import { TxAlert, TxButton, TxDialog, TxSection } from "@talyx/sdk";
+import { useEffect, useState } from "react";
+import { TxAlert, TxButton, TxDialog, TxField, TxInput, TxSection } from "@talyx/sdk";
 import type { WorkspaceActivities } from "./workspaceActivityData";
 import "./WorkspaceShell.css";
 
@@ -29,15 +30,28 @@ export function WorkspaceCloseDialog({ mode, workspaces, busy, error, moduleName
   onConfirm: () => void;
   unsaved?: boolean;
   deletions: string[];
-  onSave?: () => void;
+  onSave?: (name?: string) => void;
 }) {
+  const target = mode === "close" ? workspaces[0]?.workspace : null;
+  const needsName = Boolean(mode === "close" && unsaved && target && target.snapshotId === null);
+  const initialName = target?.name && target.name !== t("Untitled") ? target.name : "";
+  const [name, setName] = useState(initialName);
+  useEffect(() => { setName(initialName); }, [target?.workspaceId, initialName]);
+  const saveDisabled = busy || (needsName && !name.trim());
   return <TxDialog open size="standard" title={mode === "close" ? t("Close workspace?") : t("Exit TALYX?")}
     onOpenChange={open => { if (!open && !busy) onCancel(); }}
-    footer={<><TxButton data-autofocus="" disabled={busy} onClick={onCancel}>{t("Cancel")}</TxButton>
+    footer={<><TxButton data-autofocus={needsName ? undefined : ""} disabled={busy} onClick={onCancel}>{t("Cancel")}</TxButton>
       {mode === "close" && unsaved && <TxButton disabled={busy} onClick={onConfirm}>{t("Don't save")}</TxButton>}
-      <TxButton variant="primary" disabled={busy} onClick={mode === "close" && unsaved ? onSave : onConfirm}>{mode === "close" ? unsaved ? t("Save and close") : t("Close workspace") : t("Exit")}</TxButton></>}>
+      <TxButton variant="primary" disabled={mode === "close" && unsaved ? saveDisabled : busy}
+        onClick={mode === "close" && unsaved ? () => onSave?.(needsName ? name.trim() : undefined) : onConfirm}>
+        {mode === "close" ? unsaved ? t("Save and close") : t("Close workspace") : t("Exit")}
+      </TxButton></>}>
     {error && <TxAlert title={mode === "close" ? t("Workspace could not close") : t("TALYX could not exit")}>{error}</TxAlert>}
-    {mode === "close" && unsaved && <p className="talyx-activity-intro">{t("{name} has unsaved changes. Save before closing?", { name: workspaces[0].workspace.name ?? t("Untitled workspace") })}</p>}
+    {mode === "close" && unsaved && <p className="talyx-activity-intro">{t("{name} has unsaved changes. Save before closing?", { name: target?.name ?? t("Untitled workspace") })}</p>}
+    {needsName && <TxField label={t("Workspace name")}>
+      <TxInput autoFocus value={name} disabled={busy} placeholder={t("Workspace name")} onChange={event => setName(event.target.value)}
+        onKeyDown={event => { if (event.key === "Enter" && !saveDisabled) onSave?.(name.trim()); }} />
+    </TxField>}
     {workspaces.some(item => item.activities.length > 0) && <WorkspaceActivitySummary mode={mode} workspaces={workspaces} moduleName={moduleName} />}
     {deletions.length > 0 && <><p>{t("Closing without saving deletes these items.")}</p>
       <ul>{deletions.map((label, index) => <li key={index}>{label}</li>)}</ul></>}

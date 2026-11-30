@@ -38,7 +38,9 @@ def split(item: dict) -> list[dict]:
     if size <= FRAME_BUDGET:
         return [item]
     count = len(item["time"])
-    step = math.ceil(count / math.ceil(size * 1.25 / FRAME_BUDGET))
+    if count == 0:
+        return [item]
+    step = max(1, math.ceil(count / math.ceil(size * 1.25 / FRAME_BUDGET)))
     pieces = []
     for start in range(0, count, step):
         piece = {}

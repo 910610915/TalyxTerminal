@@ -31,10 +31,40 @@ def quoted(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-def script(pid: int, installer: Path, version: str, result: Path, command: list[str], folder: str) -> str:
+def _install_dir_for(command: list[str], folder: str) -> Path | None:
+    launcher = os.environ.get("TALYX_RELEASE_LAUNCHER")
+    if launcher:
+        return Path(launcher).resolve().parent
+    exe = Path(command[0]).resolve() if command else None
+    if exe is not None and exe.parent.name.lower() == "scripts" and exe.parent.parent.name.lower() == ".venv":
+        return exe.parent.parent.parent
+    return Path(folder).resolve() if folder else None
+
+
+def script(
+    pid: int,
+    installer: Path,
+    version: str,
+    result: Path,
+    command: list[str],
+    folder: str,
+    install_dir: Path | None = None,
+) -> str:
+    target_dir = install_dir if install_dir is not None else _install_dir_for(command, folder)
+    wait_line = f"try {{ (Get-Process -Id {pid} -ErrorAction Stop).WaitForExit({WAIT_MS}) | Out-Null }} catch {{}}"
+    if target_dir is not None:
+        prefix = str(target_dir).rstrip("\\") + "\\"
+        wait_line += (
+            f"; $installPrefix = {quoted(prefix)}"
+            f"; $deadline = [DateTime]::UtcNow.AddMilliseconds({WAIT_MS})"
+            "; while ([DateTime]::UtcNow -lt $deadline) {"
+            " $alive = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {"
+            " $_.ProcessId -ne $PID -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)"
+            " }); if ($alive.Count -eq 0) { break }; Start-Sleep -Milliseconds 250 }"
+        )
     return "\n".join([
         "$ErrorActionPreference = 'Continue'",
-        f"try {{ (Get-Process -Id {pid} -ErrorAction Stop).WaitForExit({WAIT_MS}) | Out-Null }} catch {{}}",
+        wait_line,
         "$code = -1",
         f"try {{ $code = (Start-Process -FilePath {quoted(str(installer))} -ArgumentList '/SILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait).ExitCode }} catch {{}}",
         f"[IO.File]::WriteAllText({quoted(str(result))}, '{{\"version\": \"{version}\", \"installer\": \"{installer.name}\", \"code\": ' + $code + '}}')",

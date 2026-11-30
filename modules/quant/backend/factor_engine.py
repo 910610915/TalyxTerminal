@@ -77,7 +77,7 @@ class FactorEngine:
             (directory / "invocation.json").write_text(json.dumps({"mode": "resident", "support": str(support)}), encoding="utf-8")
             self.ctx.environments.hold(environment["preparationId"], "qfactor-engine:" + directory.name)
             launch = {"submission_key": "qfactor-" + directory.name, "argv": [environment["interpreterPath"], "-B", str(RESIDENT), str(directory / "invocation.json")],
-                      "cwd": str(directory), "env": research_process.environment(), "stdout_path": str(directory / "stdout.log"),
+                      "cwd": str(directory), "env": {**research_process.environment(), "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}, "stdout_path": str(directory / "stdout.log"),
                       "stderr_path": str(directory / "stderr.log"), "lines": True,
                       "channel": {"directory": str(directory / "channel"), "context": {"kind": "factor"}}}
             lease = plain(await self.ctx.processes.start(launch))
@@ -231,11 +231,34 @@ class FactorEngine:
         return await self._job(op, job, seconds, f"The check took more than {seconds} seconds", publish=publish)
 
     # ------------------------------------------------------------------------------------------------------------ a model run
+    @staticmethod
+    def _code_uses_deep(job):
+        """Detect custom code-mode scripts calling q.fit_network or importing torch so they run in the deep environment."""
+        code = job.get("code")
+        if not isinstance(code, dict) or not code.get("own") or not code.get("source") or not code.get("entry"):
+            return False
+        entry = Path(code["source"]) / code["entry"]
+        try:
+            text = entry.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return False
+        return "fit_network" in text or "import torch" in text or "from torch" in text
+
     async def run_model(self, job, directory, *, context, publish=None, on_lease=None):
         """One model job (a training run, a publication's check or update, a day's values) in its own process: `native/model_run.py` with
         the job written beside it. The answer comes from `answer.json`."""
-        from ..native.model_algorithms import NEURAL_IDS
-        deep = (job.get("params") or {}).get("algorithm") in NEURAL_IDS and job.get("mode") != "combine"  # a neural network's jobs run where PyTorch is
+        from ..native.model_algorithms import is_deep
+        sources = job.get("sources") or []
+        has_neural_source = any(
+            bool(item.get("deep")) or is_deep((item.get("params") or {}).get("algorithm"))
+            for item in sources if isinstance(item, dict)
+        )
+        deep = (
+            bool(job.get("deep"))
+            or (is_deep((job.get("params") or {}).get("algorithm")) and job.get("mode") != "combine")
+            or (job.get("mode") == "update" and has_neural_source)
+            or (job.get("mode") != "combine" and self._code_uses_deep(job))
+        )
         environment = await (self.packages.deep_environment(publish) if deep else self.packages.research_environment(publish))
         directory = Path(directory)
         output = Path(job["output"])
@@ -245,7 +268,7 @@ class FactorEngine:
         support = research_process.write_support(directory)
         (directory / "invocation.json").write_text(json.dumps({"support": str(support), "job": job}), encoding="utf-8")
         launch = {"submission_key": "qmodel-" + directory.name + "-" + uuid4().hex[:8], "argv": [environment["interpreterPath"], "-B", str(MODEL_WORKER), str(directory / "invocation.json")],
-                  "cwd": str(output), "env": research_process.environment(), "stdout_path": str(output / "stdout.log"), "stderr_path": str(output / "stderr.log"),
+                  "cwd": str(output), "env": {**research_process.environment(), "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}, "stdout_path": str(output / "stdout.log"), "stderr_path": str(output / "stderr.log"),
                   "channel": {"directory": str(output / "channel"), "context": context}}
         owner = "qmodel-run:" + directory.name
         self.ctx.environments.hold(environment["preparationId"], owner)

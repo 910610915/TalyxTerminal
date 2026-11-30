@@ -651,12 +651,14 @@ async def settings_read(input: SettingsRead, call) -> SettingsValues:
 @module.action("settings.write", effects=["write"], examples=[{"module": "platform", "workspaceId": "global", "values": {"upColor": "green-up"}}])
 async def settings_write(input: SettingsWrite, call) -> SettingsValues:
     """Set settings globally or for one workspace only. Global-only settings cannot be set for a workspace."""
+    s.HOST.authorize_settings_write(call.caller, input.module, input.workspaceId)
     return await s.HOST.settings.write(input.module, input.workspaceId, input.values)
 
 
 @module.action("settings.reset", effects=["write"], examples=[{"module": "platform", "workspaceId": "research", "keys": ["upColor"]}])
 async def settings_reset(input: SettingsReset, call) -> SettingsValues:
     """Make a workspace follow the global value again for these settings."""
+    s.HOST.authorize_settings_write(call.caller, input.module, input.workspaceId)
     return await s.HOST.settings.reset(input.module, input.workspaceId, input.keys)
 
 

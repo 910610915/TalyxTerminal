@@ -5,7 +5,7 @@ import { translator } from "../i18n";
    apply immediately, undo replaces confirmation where possible, errors surface
    where they happen. */
 import {
-  cloneElement, createContext, forwardRef, Fragment, isValidElement, useContext, useEffect, useId,
+  Component, cloneElement, createContext, forwardRef, Fragment, isValidElement, useContext, useEffect, useId,
   useMemo, useRef, useState,
   type ButtonHTMLAttributes, type HTMLAttributes, type InputHTMLAttributes, type ReactElement, type ReactNode,
   type SelectHTMLAttributes, type TableHTMLAttributes, type TdHTMLAttributes, type ThHTMLAttributes,
@@ -26,6 +26,7 @@ import { findOverlayRoot, TxOverlayProvider, useOverlayContainer, useModalContai
 import { useDialogFocus } from "./focus";
 import { tokenValue } from "./theme";
 import { hexOpacity, withHexOpacity } from "./colorValue";
+import { lookupFaultTarget, ModuleContextProvider, type FaultReporter } from "../moduleContext";
 
 const t = translator("platform");
 
@@ -947,6 +948,30 @@ export function TxDetails({ label = t("Technical details"), children }: { label?
 
 /* ── Root ───────────────────────────────────────────────────── */
 
+class TxRenderBoundary extends Component<
+  { resolveFault: () => FaultReporter | null; children: ReactNode },
+  { failed: boolean; unhandled: unknown }
+> {
+  state: { failed: boolean; unhandled: unknown } = { failed: false, unhandled: null };
+  static getDerivedStateFromError(error: unknown): { failed: boolean; unhandled: unknown } {
+    return { failed: true, unhandled: error };
+  }
+  componentDidCatch(error: unknown): void {
+    const report = this.props.resolveFault();
+    if (!report) return;
+    const message = error instanceof Error ? error.message : String(error);
+    report(message || "Module render failed");
+  }
+  render(): ReactNode {
+    if (this.state.failed) {
+      // Only swallow errors owned by a mounted module panel/view; shell errors propagate to ApplicationErrorBoundary.
+      if (!this.props.resolveFault()) throw this.state.unhandled;
+      return null;
+    }
+    return this.props.children;
+  }
+}
+
 /** Wraps any module or platform surface. A module renders its whole tree inside
     one TxRoot; that is what installs the stylesheet into the module's own root
     node, so components work inside a shadow tree without extra wiring.
@@ -960,15 +985,22 @@ export function TxRoot({ children, className, style, overlay, density, ...props 
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const inherited = useOverlayContainer();
+  const moduleCtx = useContext(ModuleContextProvider);
   const [found, setFound] = useState<HTMLElement | null>(null);
   useEffect(() => {
     if (!ref.current) return;
     installUiStyles(ref.current);
     setFound(findOverlayRoot(ref.current));
   }, []);
+  const resolveFault = (): FaultReporter | null => {
+    if (moduleCtx) return message => moduleCtx.reportFault({ phase: "render", message });
+    return lookupFaultTarget(overlay ?? found ?? inherited) ?? lookupFaultTarget(ref.current);
+  };
   // The provider is always rendered so resolving the overlay root does not
   // remount the subtree.
   return <TooltipPrimitive.Provider delayDuration={350}><TxOverlayProvider container={overlay ?? found ?? inherited}>
-    <div {...props} ref={ref} className={join("tx-root", className)} style={style} data-tx-density={density}>{children}</div>
+    <div {...props} ref={ref} className={join("tx-root", className)} style={style} data-tx-density={density}>
+      <TxRenderBoundary resolveFault={resolveFault}>{children}</TxRenderBoundary>
+    </div>
   </TxOverlayProvider></TooltipPrimitive.Provider>;
 }

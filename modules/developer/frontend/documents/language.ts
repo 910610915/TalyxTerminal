@@ -28,6 +28,8 @@ export interface LanguageHost {
   show(id: string, position?: Position): void;
   /** Whether the editor is the full editor's: it changes tabs; any other shows one document and switches its model. */
   fullEditor(editor: Editor): boolean;
+  /** Optional per-editor jump handler (e.g. embedded project_editor or single-document view). */
+  jumpEditor?(editor: Editor, id: string, position?: Position): boolean;
   report(error: unknown): void;
 }
 
@@ -328,7 +330,9 @@ export class LanguageManager {
     const from = this.byModel.get(source.getModel()?.uri.toString() ?? "");
     const id = this.byModel.get(resource.toString())?.id ?? (resource.scheme === "file" && from ? await this.host.open(resource.toString(), from.id) : null);
     if (!id) return;
-    if (this.host.fullEditor(source)) { this.host.show(id, selection ? { line: selection.startLineNumber, column: selection.startColumn } : undefined); return; }
+    const position = selection ? { line: selection.startLineNumber, column: selection.startColumn } : undefined;
+    if (this.host.jumpEditor?.(source, id, position)) return;
+    if (this.host.fullEditor(source)) { this.host.show(id, position); return; }
     source.setModel(await this.host.model(id));
     if (selection) { source.setSelection(selection); source.revealRangeInCenter(selection); }
   }
@@ -350,7 +354,8 @@ export function bindLanguage(ctx: ModuleContext): () => void {
       catch { return null; }
     },
     show: (id, position) => documents.show(id, position),
-    fullEditor: editor => !!editor.getContainerDomNode().closest(".developer-editor-host"),
+    fullEditor: editor => !!editor.getContainerDomNode().closest("[data-developer-full-editor]"),
+    jumpEditor: (editor, id, position) => documents.jumpInEditor(editor, id, position),
     report: error => documents.report(error),
   };
   let manager: LanguageManager | undefined, loading = false, stopped = false;

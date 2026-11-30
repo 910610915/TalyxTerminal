@@ -12,11 +12,11 @@ import warnings
 
 import numpy as np
 import pandas as pd
-from native import model_algorithms as A
 
 from . import factor_work as W
 from . import i18n
 from . import metrics as M
+from . import model_algorithms as A
 from . import model_data as D
 from . import model_figures as G
 
@@ -140,7 +140,7 @@ class Report:
         x = self.data.x
         test = np.isfinite(self.pred)
         for f, name in enumerate(self.data.features):
-            rho = M.mean(M.rank_correlation(self.pred, np.where(test, x[:, :, f], np.nan), 10))
+            rho = M.mean(M.rank_correlation(self.pred, np.where(test, x[:, :, f], np.nan), W.WINDOW_NAMES))
             if rho is not None and (best is None or abs(rho) > abs(best["rho"])):
                 best = {"name": name, "rho": rho}
         return best or {"name": None, "rho": None}
@@ -200,8 +200,8 @@ class Report:
             share = numbers["positive"] / numbers["windows"]
             add("windows", "Windows above 0", f"{numbers['positive']} of {numbers['windows']}", "≥ 75%", share >= 0.75, "Test periods whose mean rank IC is above zero", "r:windows")
             train = numbers["trainIc"]
-            keeps = None if train in (None, 0) or ric is None else ric / train
-            add("train_test", "Train to test", f"{sign(train, 3)} → {sign(ric, 3)}", "keeps ≥ 10%", None if keeps is None else keeps >= 0.10,
+            passed = None if train is None or ric is None else (train > 0 and ric > 0 and ric / train >= 0.10)
+            add("train_test", "Train to test", f"{sign(train, 3)} → {sign(ric, 3)}", "keeps ≥ 10%", passed,
                 "The test rank IC against the training rank IC (trees fit their training rows closely, so this is a ratio, not a difference)", "p:algorithm")
             stopped = [w["best"] for w in self.windows if w.get("best") is not None]
             if stopped:   # a model whose validation loss is best by round 3 has learned almost nothing past its first trees or epochs
@@ -269,7 +269,7 @@ class Report:
                 {"type": "bar", "name": "Test", "x": names, "y": [w["testIc"] for w in self.windows], "meta": {"role": "updown", "key": "test"}}],
                 barmode="group", xaxis={"type": "category", "title": {"text": i18n.t("Window")}}, yaxis={"tickformat": ".3f", "side": "right"},
                 shapes=[{"type": "line", "xref": "paper", "yref": "y", "x0": 0, "x1": 1, "y0": numbers["ric"] or 0, "y1": numbers["ric"] or 0, "meta": {"role": "benchmark", "key": "mean"}}]))
-        neural = any(w.get("algorithm") in A.NEURAL_IDS for w in self.windows)
+        neural = any(A.is_deep(w.get("algorithm")) for w in self.windows)
         if self.importance:
             top = _top_features(self.importance, 20)
             sections["windows"]["importance"] = {"features": top, "windows": [w["k"] for w in self.windows],
@@ -585,6 +585,8 @@ class Report:
 
     def _importance_basis(self):
         algorithm = (self.windows[0].get("algorithm") if self.windows else None) or ""
+        if A.is_deep(algorithm):
+            return "permutation (validation rank IC drop)"
         return {"lightgbm": "split gain", "xgboost": "total gain", "catboost": "prediction values change", "double_ensemble": "split gain over sub-models"}.get(
             algorithm, "|coefficient| × spread of the input")
 
@@ -632,7 +634,7 @@ class Report:
     def _library(self, library):
         out = []
         for name, item in (library or self.panel.library or {}).items():
-            rho = M.mean(M.rank_correlation(self.pred, np.where(np.isfinite(self.pred), item["values"], np.nan), 10))
+            rho = M.mean(M.rank_correlation(self.pred, np.where(np.isfinite(self.pred), item["values"], np.nan), W.WINDOW_NAMES))
             if rho is not None:
                 out.append({"name": name, "version": item.get("version", ""), "rho": rho})
         return sorted(out, key=lambda row: -abs(row["rho"]))[:10]
@@ -725,20 +727,27 @@ def _top_features(importance, count):
 
 
 def _learning(curves, windows=None):
-    """The validation loss by round of the last four windows, each against its first round; a dot marks the round each stopped at."""
+    """The validation curve by round/epoch of the last four windows; a dot marks the round each stopped at."""
     chosen = [(index, curve) for index, curve in enumerate(curves) if curve and curve.get("valid")][-4:]
+    is_ic = any(curve.get("metric") in ("ic", "ric") or curve.get("higher") is True for _, curve in chosen)
+    is_ric = any(curve.get("metric") == "ric" for _, curve in chosen)
     traces = []
     for place, (index, curve) in enumerate(chosen):
+        win_k = windows[index]["k"] if windows and index < len(windows) and windows[index].get("k") is not None else index + 1
         valid = np.asarray(curve["valid"], dtype=float)
-        start = valid[0] if valid[0] else 1.0
         rounds = list(range(1, len(valid) + 1))
-        relative = valid / start
-        traces.append({**G.line(rounds, relative, f"Window {index + 1}", "group", f"window:{index + 1}"), "meta": {"role": "group", "key": f"window:{index + 1}", "index": place, "of": len(chosen)}})
+        if is_ic:
+            series = valid
+        else:
+            start = valid[0] if valid[0] > 0 else 1.0
+            series = valid / start
+        traces.append({**G.line(rounds, series, f"Window {win_k}", "group", f"window:{win_k}"), "meta": {"role": "group", "key": f"window:{win_k}", "index": place, "of": len(chosen)}})
         best = (windows[index].get("best") if windows and index < len(windows) else None) or len(valid)
         best = int(min(max(best, 1), len(valid)))
-        traces.append({"type": "scatter", "mode": "markers", "x": [best], "y": [float(relative[best - 1])], "name": f"Window {index + 1} stopped", "showlegend": False,
-                       "marker": {"size": 6}, "meta": {"role": "group", "key": f"stop:{index + 1}", "index": place, "of": len(chosen)}})
-    return G.figure("model.windows.learning", traces, xaxis={"title": {"text": i18n.t("Epoch") if any(c.get("unit") == "epoch" for c in curves if c) else i18n.t("Round")}}, yaxis={"title": {"text": i18n.t("Validation loss, against round 1")}, "side": "right"})
+        traces.append({"type": "scatter", "mode": "markers", "x": [best], "y": [float(series[best - 1])], "name": f"Window {win_k} stopped", "showlegend": False,
+                       "marker": {"size": 6}, "meta": {"role": "group", "key": f"stop:{win_k}", "index": place, "of": len(chosen)}})
+    y_title = i18n.t("Validation rank IC") if is_ric else i18n.t("Validation IC") if is_ic else i18n.t("Validation loss, against round 1")
+    return G.figure("model.windows.learning", traces, xaxis={"title": {"text": i18n.t("Epoch") if any(c.get("unit") == "epoch" for c in curves if c) else i18n.t("Round")}}, yaxis={"title": {"text": y_title}, "side": "right"})
 
 
 def _alpha_beta(series, base, annualization):

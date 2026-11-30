@@ -172,7 +172,7 @@ def page_of(found, shape):
 def trades_of(table, cap):
     """The largest wins and losses of the whole run (its trades table), how many are open, and how to page all."""
     count = max(cap // 2, 5)
-    if len(table):
+    if len(table) and "pnl" in table and "exit" in table:
         closed = table[table["pnl"].notna()]
         wins = closed[closed["pnl"] > 0].nlargest(count, "pnl").to_dict("records")
         losses = closed[closed["pnl"] < 0].nsmallest(count, "pnl").to_dict("records")

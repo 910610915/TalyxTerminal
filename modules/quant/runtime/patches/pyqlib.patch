@@ -53,3 +53,140 @@
      if show_notebook:
          BaseGraph.show_graph_in_notebook(fig_list)
      else:
+--- a/qlib/contrib/model/pytorch_tcts.py
++++ b/qlib/contrib/model/pytorch_tcts.py
+@@ -73,8 +73,8 @@
+         self.batch_size = batch_size
+         self.early_stop = early_stop
+         self.loss = loss
+-        self.device = torch.device("cuda:%d" % (GPU) if torch.cuda.is_available() else "cpu")
+-        self.use_gpu = torch.cuda.is_available()
++        self.device = torch.device("cuda:%d" % (GPU) if torch.cuda.is_available() and GPU >= 0 else "cpu")
++        self.use_gpu = torch.cuda.is_available() and GPU >= 0
+         self.seed = seed
+         self.input_dim = input_dim
+         self.output_dim = output_dim
+--- a/qlib/contrib/model/pytorch_adarnn.py
++++ b/qlib/contrib/model/pytorch_adarnn.py
+@@ -61,7 +61,6 @@
+         # Set logger.
+         self.logger = get_module_logger("ADARNN")
+         self.logger.info("ADARNN pytorch version...")
+-        os.environ["CUDA_VISIBLE_DEVICES"] = str(GPU)
+ 
+         # set hyper-parameters.
+         self.d_feat = d_feat
+@@ -222,7 +221,7 @@
+         res["icir"] = ic.mean() / ic.std()
+         res["ric"] = rank_ic.mean()
+         res["ricir"] = rank_ic.mean() / rank_ic.std()
+-        res["mse"] = -(pred["label"] - pred["score"]).mean()
++        res["mse"] = -((pred["label"] - pred["score"]) ** 2).mean()
+         res["loss"] = res["mse"]
+         return res
+ 
+--- a/qlib/contrib/model/pytorch_tra.py
++++ b/qlib/contrib/model/pytorch_tra.py
+@@ -87,6 +87,7 @@
+         freeze_predictors=False,
+         transport_method="none",
+         memory_mode="sample",
++        GPU=None,
+     ):
+         self.logger = get_module_logger("TRA")
+ 
+@@ -127,6 +128,7 @@
+         self.transport_method = transport_method
+         self.use_daily_transport = memory_mode == "daily"
+         self.transport_fn = transport_daily if self.use_daily_transport else transport_sample
++        self.device = torch.device("cuda:%d" % GPU if torch.cuda.is_available() and GPU >= 0 else "cpu") if GPU is not None else torch.device(device)
+ 
+         self._writer = None
+         if self.logdir is not None:
+@@ -148,10 +150,10 @@
+                 f"Unsupported model_type {self.model_type!r}; expected one of {sorted(MODEL_TYPES)}. "
+                 f"Register trusted extensions in MODEL_TYPES before use. Migration guide: {CONFIG_MIGRATION_GUIDE}"
+             ) from exc
+-        self.model = model_class(**self.model_config).to(device)
++        self.model = model_class(**self.model_config).to(self.device)
+         print(self.model)
+ 
+-        self.tra = TRA(self.model.output_size, **self.tra_config).to(device)
++        self.tra = TRA(self.model.output_size, **self.tra_config).to(self.device)
+         print(self.tra)
+ 
+         if self.init_state:
+@@ -210,7 +212,7 @@
+             if not is_pretrain:
+                 self.global_step += 1
+ 
+-            data, state, label, count = batch["data"], batch["state"], batch["label"], batch["daily_count"]
++            data, state, label, count = batch["data"].to(self.device), batch["state"].to(self.device), batch["label"].to(self.device), batch["daily_count"]
+             index = batch["daily_index"] if self.use_daily_transport else batch["index"]
+ 
+             with torch.set_grad_enabled(not self.freeze_model):
+@@ -291,7 +293,7 @@
+         P_all = []
+         metrics = []
+         for batch in tqdm(data_set):
+-            data, state, label, count = batch["data"], batch["state"], batch["label"], batch["daily_count"]
++            data, state, label, count = batch["data"].to(self.device), batch["state"].to(self.device), batch["label"].to(self.device), batch["daily_count"]
+             index = batch["daily_index"] if self.use_daily_transport else batch["index"]
+ 
+             with torch.no_grad():
+--- a/qlib/contrib/data/dataset.py
++++ b/qlib/contrib/data/dataset.py
+@@ -14,9 +14,9 @@
+ device = "cuda" if torch.cuda.is_available() else "cpu"
+ 
+ 
+-def _to_tensor(x):
++def _to_tensor(x, target_device=None):
+     if not isinstance(x, torch.Tensor):
+-        return torch.tensor(x, dtype=torch.float, device=device)  # pylint: disable=E1101
++        return torch.tensor(x, dtype=torch.float, device=device if target_device is None else target_device)  # pylint: disable=E1101
+     return x
+ 
+ 
+@@ -129,6 +129,7 @@
+         shuffle=True,
+         drop_last=False,
+         input_size=None,
++        device=None,
+         **kwargs,
+     ):
+         if horizon == 0:
+@@ -156,6 +157,7 @@
+         self.shuffle = shuffle
+         self.drop_last = drop_last
+         self.input_size = input_size
++        self.device = device
+         self.params = (batch_size, n_samples, drop_last, shuffle)  # for train/eval switch
+ 
+         super().__init__(handler, segments, **kwargs)
+@@ -342,9 +344,9 @@
+                 # end indices batch loop
+ 
+             # concate
+-            data = _to_tensor(np.stack(data))
+-            state = _to_tensor(np.stack(state))
+-            label = _to_tensor(np.stack(label))
++            data = _to_tensor(np.stack(data), getattr(self, "device", None))
++            state = _to_tensor(np.stack(state), getattr(self, "device", None))
++            label = _to_tensor(np.stack(label), getattr(self, "device", None))
+             index = np.array(index)
+             daily_index = np.array(daily_index)
+             daily_count = np.array(daily_count)
+--- a/qlib/contrib/model/pytorch_add.py
++++ b/qlib/contrib/model/pytorch_add.py
+@@ -270,8 +270,8 @@
+         metrics = {}
+         keys = metrics_list[0].keys()
+         for k in keys:
+-            vs = [m[k] for m in metrics_list]
+-            metrics[k] = sum(vs) / len(vs)
++            vs = [m[k] for m in metrics_list if np.isfinite(m[k])]
++            metrics[k] = float(np.mean(vs)) if vs else float("nan")
+ 
+         return metrics
+ 

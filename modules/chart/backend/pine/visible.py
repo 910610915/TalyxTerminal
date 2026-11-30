@@ -39,6 +39,8 @@ class Range:
     def left(self) -> int:
         if "bars" not in self.view:
             return self.view["left"]
+        if not self.times:
+            return int(_lib.last_bar_time)
         last = bisect.bisect_right(self.times, int(_lib.last_bar_time)) - 1
         return self.times[max(0, last - self.view["bars"] + 1)]
 

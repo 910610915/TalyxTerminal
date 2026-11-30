@@ -71,18 +71,28 @@ class Activities:
         return {"status": "completed", "callId": call_id, "result": result}
 
     @staticmethod
-    def card(item, action, state):
+    def card(item, action, state, *, summary=None):
         return {"id": "activity_" + item["callId"] + "_" + item["id"], "type": "task" if state == "running" else "result",
                 "state": state, "title": item["title"], "callId": item["callId"], "action": action, "op": None,
-                "task": item, "openTarget": item["openTarget"], "summary": None, "error": None, "result": None}
+                "task": item, "openTarget": item["openTarget"], "summary": summary, "error": None, "result": None}
 
     async def follow(self, subscription):
         async for event in subscription:
+            completed_turn, completed_action, completed_call = None, None, None
             async with self.registering:
                 row = self.db.execute("SELECT * FROM turn_activities WHERE module=? AND call_id=? AND activity=?",
                                       (event["module"], event["callId"], event["activityId"])).fetchone()
                 if row is not None:
                     self.end(row, event["result"], target=event.get("openTarget"), summary=event.get("summary"))
+                    if event["result"] == "completed":
+                        completed_turn = self.service.store.turn(row["turn_id"])
+                        completed_action = row["module"] + ".activity"
+                        completed_call = row["call_id"]
+            if completed_turn is not None:
+                try:
+                    await self.service.changes.collect(completed_turn, completed_action, completed_call, record_empty=False)
+                except Exception:
+                    pass
 
     async def progress(self, subscription):
         async for _ in subscription:
@@ -117,7 +127,9 @@ class Activities:
             item["openTarget"] = target
         with self.service.store.transaction():
             self.db.execute("DELETE FROM turn_activities WHERE module=? AND activity=?", (row["module"], row["activity"]))
-            self.service.runtime_card(turn, self.card(item, row["module"], result))
+            self.service.runtime_card(turn, self.card(item, row["module"], result, summary=summary))
+            if isinstance(summary, dict):
+                self.service.result_summary(turn, summary, [[], ["summary"]])
             if turn["state"] in {"completed", "failed", "interrupted", "cancelled", "stopping"}:
                 return
             if result == "stopped":

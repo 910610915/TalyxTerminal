@@ -35,6 +35,7 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 import httpx
+from talyx_sdk.atomic import write_json_atomic, write_text_atomic
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 from talyx_sdk.network import system_route
@@ -153,10 +154,16 @@ class Updates:
                 item.unlink()
         refused = self.folder / "refused.json"
         if refused.exists():
-            self.refused = str(json.loads(refused.read_text(encoding="utf-8"))["version"])
-            if (release(self.refused) or (0, 0, 0)) <= release(current):
+            try:
+                self.refused = str(json.loads(refused.read_text(encoding="utf-8"))["version"])
+            except (OSError, ValueError, KeyError, TypeError):
+                log.warning("Unreadable refused update state %s; resetting", refused)
                 self.refused = None
-                refused.unlink()
+                refused.unlink(missing_ok=True)
+            else:
+                if (release(self.refused) or (0, 0, 0)) <= release(current):
+                    self.refused = None
+                    refused.unlink(missing_ok=True)
         result = self.folder / "install.json"
         if result.exists():
             try:
@@ -166,18 +173,24 @@ class Updates:
                 if found["code"] == REFUSED and str(found.get("installer", "")).startswith("TALYX-Update-"):
                     log.warning("The update package of %s found other dependencies here; getting the full installer", found["version"])
                     self.refused, self.get_full = str(found["version"]), True
-                    refused.write_text(json.dumps({"version": self.refused}), encoding="utf-8")
+                    write_json_atomic(refused, {"version": self.refused})
                 elif wanted is not None and wanted > release(current):
                     self.state["problem"] = self.install_problem = t("The update to {version} did not install (its installer ended with code {code}); this is still {current}.",
                                               version=found["version"], code=found["code"], current=current)
-            except (ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError):
                 log.warning("Unreadable installer result %s", result)
-            result.unlink()
+            result.unlink(missing_ok=True)
         seen_file = self.folder / "seen.json"
-        seen = json.loads(seen_file.read_text(encoding="utf-8"))["version"] if seen_file.exists() else None
+        seen = None
+        if seen_file.exists():
+            try:
+                seen = json.loads(seen_file.read_text(encoding="utf-8"))["version"]
+            except (OSError, ValueError, KeyError, TypeError):
+                log.warning("Unreadable seen release notes state %s; resetting", seen_file)
+                seen_file.unlink(missing_ok=True)
         for item in self.folder.glob("notes-*.md"):
             if item.name != f"notes-{current}.md":
-                item.unlink()
+                item.unlink(missing_ok=True)
         if seen == current:
             return False
         if (seen is None and fresh) or (seen is not None and (release(seen) or (0, 0, 0)) > release(current)):
@@ -185,12 +198,15 @@ class Updates:
             return False
         kept = self.folder / f"notes-{current}.md"
         if kept.exists():
-            self._show_notes(kept.read_text(encoding="utf-8"))
-            return False
+            try:
+                self._show_notes(kept.read_text(encoding="utf-8"))
+                return False
+            except OSError:
+                log.warning("Unreadable release notes %s", kept)
         return True
 
     def _seen(self) -> None:
-        (self.folder / "seen.json").write_text(json.dumps({"version": self.state["current"]}), encoding="utf-8")
+        write_json_atomic(self.folder / "seen.json", {"version": self.state["current"]})
 
     def _show_notes(self, notes: str) -> None:
         if notes.strip():
@@ -348,7 +364,7 @@ class Updates:
                 expected=asset["sha256"][:12] + "…", found=found[:12] + "…")})
             return
         part.replace(target)
-        (self.folder / f"notes-{version}.md").write_text(latest["notes"], encoding="utf-8")   # shown once it runs
+        write_text_atomic(self.folder / f"notes-{version}.md", latest["notes"], encoding="utf-8")   # shown once it runs
         self._set(download={**progress, "state": "ready", "path": str(target)})
 
     async def changes(self) -> AsyncIterator[dict]:

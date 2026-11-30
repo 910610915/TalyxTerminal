@@ -98,12 +98,12 @@ class BotWorker:
             self.tasks[ws] = activity.add_task(asyncio.create_task(self.run(ws)))
 
     def needed(self, ws):
-        """A bot that wakes by itself, a chat routine, or a run (also a paused bot's answer to the user) to finish."""
+        """A bot that wakes by itself, a chat routine, or any pending/running wake to finish."""
         return self.db.execute(
             "SELECT 1 FROM bot_entries WHERE workspace=? AND kind='bot' AND "
             "json_extract(value,'$.paused')=0 UNION ALL SELECT 1 FROM bot_routines "
             "WHERE workspace=? AND bot IS NULL AND json_extract(value,'$.active')=1 UNION ALL "
-            "SELECT 1 FROM bot_wakes WHERE workspace=? AND result IS NULL AND turn_id IS NOT NULL LIMIT 1",
+            "SELECT 1 FROM bot_wakes WHERE workspace=? AND result IS NULL LIMIT 1",
             (ws, ws, ws),
         ).fetchone() is not None
 
@@ -157,11 +157,13 @@ class BotWorker:
     def queue(self, ws, bot, line, conversation, cause, text, now, *, skipped=False, key=None):
         routine = cause.get("routineId")
         if routine and not skipped:
+            kinds = ("schedule", "catchup") if cause["kind"] in {"schedule", "catchup"} else (cause["kind"],)
+            placeholders = ",".join("?" for _ in kinds)
             row = self.db.execute(
-                "SELECT id,cause,instruction FROM bot_wakes WHERE workspace=? AND conversation=? AND "
-                "turn_id IS NULL AND result IS NULL AND json_extract(cause,'$.routineId')=? "
-                "AND json_extract(cause,'$.kind')=? ORDER BY queued LIMIT 1",
-                (ws, conversation, routine, cause["kind"]),
+                f"SELECT id,cause,instruction FROM bot_wakes WHERE workspace=? AND conversation=? AND "
+                f"turn_id IS NULL AND result IS NULL AND json_extract(cause,'$.routineId')=? "
+                f"AND json_extract(cause,'$.kind') IN ({placeholders}) ORDER BY queued LIMIT 1",
+                (ws, conversation, routine, *kinds),
             ).fetchone()
             if row:
                 previous = json.loads(row["cause"])
@@ -272,9 +274,30 @@ class BotWorker:
                 )
 
     async def events(self, ws, routine):
-        stream = await self.agent.ctx.subscribe(
-            routine["source"], routine["params"], workspace=ws, cursor=routine["cursor"]
-        )
+        try:
+            stream = await self.agent.ctx.subscribe(
+                routine["source"], routine["params"], workspace=ws, cursor=routine["cursor"]
+            )
+        except Exception as error:
+            log.warning("Bot routine %s subscription failed: %s", routine["id"], error)
+            with self.store.transaction():
+                try:
+                    current = self.bots.routine(ws, routine["id"])
+                except ContractError:
+                    return
+                message = error.message if isinstance(error, ContractError) else str(error)
+                self.bots.write_routine(ws, {**current, "subscriptionError": message})
+            self.bots.changed(ws)
+            return
+        with self.store.transaction():
+            try:
+                current = self.bots.routine(ws, routine["id"])
+                if current.get("subscriptionError"):
+                    current = {k: v for k, v in current.items() if k != "subscriptionError"}
+                    self.bots.write_routine(ws, current)
+            except ContractError:
+                await stream.close()
+                return
         try:
             async for event in stream:
                 with self.store.transaction():
@@ -299,6 +322,16 @@ class BotWorker:
                     )
                     self.bots.write_routine(ws, {**current, "cursor": stream.cursor})
                 self.signal(ws)
+        except Exception as error:
+            log.warning("Bot routine %s event stream failed: %s", routine["id"], error)
+            with self.store.transaction():
+                try:
+                    current = self.bots.routine(ws, routine["id"])
+                    message = error.message if isinstance(error, ContractError) else str(error)
+                    self.bots.write_routine(ws, {**current, "subscriptionError": message})
+                except ContractError:
+                    pass
+            self.bots.changed(ws)
         finally:
             await stream.close()
 
@@ -321,17 +354,18 @@ class BotWorker:
                                    (row["id"],)).fetchone():
                 continue   # settled while an earlier wake started (its routine deleted)
             bot = row["bot"]
-            if bot and self.agent.usage.group_status(bot)["paused"]:
+            cause = json.loads(row["cause"])
+            is_user_message = cause["kind"] == "you" and not cause.get("test")
+            if bot and not is_user_message and self.agent.usage.group_status(bot)["paused"]:
                 with self.store.transaction():
                     self.db.execute(
                         "UPDATE bot_wakes SET result='skipped' WHERE id=?", (row["id"],)
                     )
                 continue
-            if bot and (bot in busy or self.bots.entry(ws, bot)["paused"]):
+            if bot and (bot in busy or (not is_user_message and self.bots.entry(ws, bot)["paused"])):
                 continue
             if self.store.active(row["conversation"]):
                 continue
-            cause = json.loads(row["cause"])
             text = row["instruction"]
             if cause["kind"] == "event":
                 text += "\nObserved event data:\n" + encode(cause["events"])
@@ -340,17 +374,30 @@ class BotWorker:
             elif cause["kind"] == "catchup":
                 text += f"\nCatch-up for {stamp(cause['due'])}. Current time {stamp(time.time())}."
             try:
-                turn = await self.agent.wake(
-                    row["conversation"], ws, text, cause=cause, request_id=row["id"]
-                )
+                if is_user_message:
+                    selected = [
+                        self.agent.attachment(att_id, row["conversation"])
+                        for att_id in cause.get("attachments", [])
+                    ]
+                    turn = self.agent.send_admitted(
+                        row["conversation"], ws, text, cause.get("view"), selected, supplemental=False
+                    )
+                else:
+                    turn = await self.agent.wake(
+                        row["conversation"], ws, text, cause=cause, request_id=row["id"]
+                    )
             except ContractError as error:
                 with self.store.transaction():
                     self.db.execute("UPDATE bot_wakes SET result='failed' WHERE id=?", (row["id"],))
                 if bot:
                     definition = self.bots.entry(ws, bot)
-                    notice = self.failure(ws, definition, error.message)
-                    with self.store.transaction():
-                        self.bots.put(ws, "bot", definition)
+                    # A deleted or missing model marks the bot unavailable rather than user-paused.
+                    if error.code in {"target_gone", "model_missing"}:
+                        notice = error.message
+                    else:
+                        notice = self.failure(ws, definition, error.message)
+                        with self.store.transaction():
+                            self.bots.put(ws, "bot", definition)
                     await self.bots.notify(ws, bot, row["line"], "needsYou", row["id"], notice, run=row["id"])
                 self.bots.changed(ws)
                 continue
@@ -465,7 +512,10 @@ class BotWorker:
                     notice = ("needsYou", error.get("message", "Monthly budget reached"))
                 elif outcome == "failed":
                     detail = (turn["error"] or {}).get("message", "Run failed")
-                    notice = ("needsYou", self.failure(ws, definition, detail))
+                    if error.get("code") in {"target_gone", "model_missing"}:
+                        notice = ("needsYou", detail)
+                    else:
+                        notice = ("needsYou", self.failure(ws, definition, detail))
                 elif outcome in {"done", "quiet"}:
                     definition["failures"] = 0
                 self.bots.put(ws, "bot", definition)

@@ -121,10 +121,10 @@ def pool_of(obj, params, columns=None):
     rows = []
     for item in obj["settings"].get("data", {}).get("symbols", []):
         instrument = item.get("instrument") or {}
-        ticker = (columns or {}).get(instrument.get("instrumentId")) or instrument.get("symbol") or instrument.get("displaySymbol")
+        ticker = (columns or {}).get(instrument.get("instrumentId")) or instrument.get("displaySymbol") or instrument.get("symbol")
         if not ticker:
             continue
-        row = given.get(ticker) or given.get(instrument.get("displaySymbol")) or {}
+        row = given.get(ticker) or given.get(instrument.get("displaySymbol")) or given.get(instrument.get("symbol")) or {}
         rows.append({"ticker": ticker, "name": instrument.get("name") or ticker, "instrumentId": instrument.get("instrumentId"),
                      "group": row.get("group") or GROUP_BY_CLASS.get(instrument.get("assetClass"), "Other"), "currency": instrument.get("currency") or instrument.get("quote"),
                      "from": row.get("from", ""), "proxy": row.get("proxy", "")})

@@ -15,7 +15,7 @@ import numpy as np
 from talyx_sdk.i18n import t
 
 from . import calendars
-from .common import DAY_NS, MarketError
+from .common import DAY_NS, MarketError, iso_of_ns
 from .store import DocumentStore, SeriesKey, SeriesStore, Spans
 
 
@@ -36,16 +36,22 @@ class Actions:
             lock = self._locks.setdefault(instrument_id, threading.Lock())
         with lock:
             old = self.read(instrument_id)
-            existing = {(r["exDate"], r["kind"]): r for r in old["rows"]}
+
+            def row_key(row: dict) -> tuple:
+                if row["kind"] == "cash_dividend":
+                    return (row["exDate"], row["kind"], str(row.get("amount") or ""))
+                return (row["exDate"], row["kind"])
+
+            existing = {row_key(r): r for r in old["rows"]}
             changed = False
             for row in rows:
-                key = (row["exDate"], row["kind"])
+                key = row_key(row)
                 value = {**row, "sourceId": source}
                 if existing.get(key) != value:
                     existing[key] = value
                     changed = True
             # A new document: the stored one is shared with readers (DocumentStore).
-            doc = {**old, "rows": sorted(existing.values(), key=lambda r: (int(r["exDate"]), r["kind"])),
+            doc = {**old, "rows": sorted(existing.values(), key=lambda r: (int(r["exDate"]), r["kind"], str(r.get("amount") or ""))),
                    "spans": Spans.add(old["spans"], start, end, "have"), "source": source,
                    "revision": max(old["revision"] + 1, revision) if changed else old["revision"]}
             self.documents.write(instrument_id, doc)
@@ -98,7 +104,7 @@ class Actions:
                 sessions = calendars._session_midnights(calendar)
                 pos = int(sessions.searchsorted(ex)) - 1
                 if pos < 0:
-                    raise MarketError("no_data", t("No trading calendar before ex-date {ex}", ex=ex))
+                    raise MarketError("no_data", t("No trading calendar before ex-date {ex}", ex=iso_of_ns(ex)[:10]))
                 days[ex] = int(sessions[pos])
         return days
 
@@ -107,6 +113,15 @@ class Actions:
         times, ratios, dividends = [], [], []
         # A source's own factor for an ex-date stands for that date's dividend and split rows.
         given = {int(row["exDate"]) for row in rows if row["kind"] == "factor"}
+        # Combine multiple cash dividends on the same ex-date (e.g. regular + special dividend).
+        cash_by_ex: dict[int, float] = {}
+        for row in rows:
+            ex = int(row["exDate"])
+            if ex in given and row["kind"] != "factor":
+                continue
+            if row["kind"] == "cash_dividend" and ex in references:
+                cash_by_ex[ex] = cash_by_ex.get(ex, 0.0) + float(row["amount"] or 0.0)
+        emitted_cash: set[int] = set()
         for row in rows:
             ex = int(row["exDate"])
             if ex in given and row["kind"] != "factor":
@@ -119,13 +134,14 @@ class Actions:
                 times.append(ex)
                 ratios.append(float(row.get("ratio") or 1.0))
                 dividends.append(float(row["dividendFactor"]))
-            elif ex in references and row["kind"] == "cash_dividend":
+            elif ex in references and row["kind"] == "cash_dividend" and ex not in emitted_cash:
+                emitted_cash.add(ex)
                 previous = reference_close(closes, references[ex], spans)
                 if previous is None:
-                    raise MarketError("no_data", t("Missing daily reference close for cash dividend on {ex}", ex=ex))
+                    raise MarketError("no_data", t("Missing daily reference close for cash dividend on {ex}", ex=iso_of_ns(ex)[:10]))
                 times.append(ex)
                 ratios.append(1.0)
-                dividends.append(1.0 - float(row["amount"]) / previous)
+                dividends.append(1.0 - cash_by_ex[ex] / previous)
         return np.asarray(times, dtype=np.int64), np.asarray(ratios), np.asarray(dividends)
 
 

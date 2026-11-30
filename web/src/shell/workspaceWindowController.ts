@@ -17,6 +17,7 @@ export class WorkspaceWindowController {
   private frameRemoval = new Map<string, () => void>();
   private releases = new Map<string, () => void>();
   private readyFrames = new Set<string>();
+  private dirtyIds = new Set<string>();
   private waiting = new Map<string, () => void>();
   private tail = Promise.resolve();
   private disposed = false;
@@ -38,11 +39,13 @@ export class WorkspaceWindowController {
     const records = await platformRuntime().platform["workspace.list_open"]({}) as OpenWorkspace[];
     if (this.disposed) return records;
     const ids = new Set(records.map(record => record.workspaceId));
-    for (const [id, release] of this.releases) if (!ids.has(id)) { release(); this.releases.delete(id); this.readyFrames.delete(id); }
+    for (const [id, release] of this.releases) if (!ids.has(id)) { release(); this.releases.delete(id); this.readyFrames.delete(id); this.dirtyIds.delete(id); }
+    for (const id of [...this.dirtyIds]) if (!ids.has(id)) this.dirtyIds.delete(id);
     this.set({ opened: records, owned: this.view.owned.filter(id => ids.has(id)) });
     if (this.view.active && !ids.has(this.view.active)) this.select(null);
-    this.post(window, { opened: records });
-    for (const frame of this.frames.values()) this.post(frame.contentWindow, { opened: records });
+    const dirtyIds = [...this.dirtyIds];
+    this.post(window, { opened: records, dirtyIds });
+    for (const frame of this.frames.values()) this.post(frame.contentWindow, { opened: records, dirtyIds });
     return records;
   }
   private select(id: string | null): void {
@@ -97,10 +100,25 @@ export class WorkspaceWindowController {
     } else if (command.kind === "select") await this.claim(command.id);
     else if (command.kind === "ready") {
       this.readyFrames.add(command.id); this.waiting.get(command.id)?.(); this.waiting.delete(command.id);
-      this.post(this.frames.get(command.id)!.contentWindow, { displayed: this.view.active === command.id });
+      this.post(this.frames.get(command.id)!.contentWindow, { displayed: this.view.active === command.id, dirtyIds: [...this.dirtyIds] });
+    } else if (command.kind === "dirty") {
+      const had = this.dirtyIds.has(command.id);
+      if (command.dirty) this.dirtyIds.add(command.id); else this.dirtyIds.delete(command.id);
+      if (had !== command.dirty) {
+        const dirtyIds = [...this.dirtyIds];
+        this.post(window, { opened: this.view.opened, dirtyIds });
+        for (const frame of this.frames.values()) this.post(frame.contentWindow, { opened: this.view.opened, dirtyIds });
+      }
+      return this.view.opened;
+    } else if (command.kind === "detach") {
+      await this.removeFrame(command.id);
+      return this.view.opened;
     } else if (command.kind === "close") await this.ui.close(command.id);
     else if (command.kind === "home") this.select(null);
     else if (command.kind === "new-window") {
+      if (this.readyFrames.has(command.id)) {
+        await this.reveal(command.id, { flush: true }).catch(() => undefined);
+      }
       await this.removeFrame(command.id);
       const url = new URL(location.href); url.searchParams.set("workspaceId", command.id);
       if (window.talyxDesktop) await window.talyxDesktop.openWorkspaceWindow(command.id);
@@ -171,6 +189,9 @@ export class WorkspaceWindowController {
         this.post(frame.contentWindow, { requestId, stash: true });
       })));
       if (states.length) await stashUnsaved(states);
+      try {
+        if (typeof sessionStorage !== "undefined") sessionStorage.setItem("talyx:reload-place", this.view.active ? "workspace" : "shell");
+      } catch { /* storage unavailable */ }
       for (const [, frame] of frames) frame.contentWindow?.dispatchEvent(new Event("talyx:reload-stashed"));
       location.reload();
     } catch (error) {
@@ -227,11 +248,18 @@ export class WorkspaceWindowController {
         void this.navigate((value as unknown as { navigation: PanelNavigation }).navigation).catch(reason => this.fail(reason));
       }));
       const requested = new URL(location.href).searchParams.get("workspaceId");
+      let reloadPlace: string | null = null;
+      try {
+        if (typeof sessionStorage !== "undefined") {
+          reloadPlace = sessionStorage.getItem("talyx:reload-place");
+          sessionStorage.removeItem("talyx:reload-place");
+        }
+      } catch { /* storage unavailable */ }
       if (requested && !records.some(record => record.workspaceId === requested)) {
         await runtime.platform["workspace.open"]({ workspaceId: requested });
         await this.refresh();
       }
-      const id = requested ?? records.at(-1)?.workspaceId;
+      const id = requested ?? (reloadPlace === "shell" ? undefined : records.at(-1)?.workspaceId);
       if (!stopped && id) await this.claim(id);
     })().catch(reason => { if (!stopped) this.fail(reason); });
     return () => {

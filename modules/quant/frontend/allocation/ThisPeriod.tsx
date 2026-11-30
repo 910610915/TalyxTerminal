@@ -62,12 +62,14 @@ export function TradesTable({ rows, groups, lead, capital, costBps }: { rows: Ro
   // An asset with no holding to start from (a trial past the run's last period) has no trade to show: not a buy of its whole weight from cash.
   const trades = rows.map((r, i) => { const amount = r.drifted == null ? null : (r.weight - r.drifted) * capital; return { r, i, amount, cost: amount === null ? 0 : Math.abs(amount) * (costBps[r.group ?? ""] ?? 0) / 1e4 }; });
   const known = trades.some(t => t.amount !== null);
+  const netNow = trades.reduce((s, t) => s + (t.r.drifted ?? 0), 0);
+  const netTarget = trades.reduce((s, t) => s + t.r.weight, 0);
   const each = trades.reduce((s, t) => s + Math.abs(t.amount ?? 0), 0) / 2, cost = trades.reduce((s, t) => s + t.cost, 0);
   return <table className="qv-table al-period"><thead><tr><th className="l">{t("Asset")}</th><th title={t("The last period's holdings after this month's moves")}>{t("Now")}</th><th>{lead}</th><th>{t("Trade, pt")}</th><th>{t("Amount")}</th><th>{t("Cost")}</th></tr></thead>
     <tbody>{trades.map(t => <tr key={t.r.asset}><td className="l"><span className="al-ticker"><i style={{ background: assetColor(t.r.asset, rows, groups) }} />{t.r.asset}</span></td>
       <td className="al-dim">{t.r.drifted == null ? "—" : pct(t.r.drifted, 2)}</td><td className="al-lead">{pct(t.r.weight, 2)}</td><td>{t.r.drifted == null ? "" : dpt(t.r.weight - t.r.drifted)}</td>
       <td className={t.amount === null ? undefined : t.amount >= 0 ? "al-up" : "al-down"}>{t.amount === null ? "" : kusd(t.amount)}</td><td className="al-dim">{t.cost >= .5 ? `−$${nf(t.cost, 0)}` : ""}</td></tr>)}
-      <tr className="al-subtotal"><td className="l">{t("Portfolio")}</td><td className="al-dim">{known ? "100%" : "—"}</td><td className="al-lead">100%</td><td /><td className="al-dim" title={t("Bought, and the same sold")}>{known ? t("{each} each way", { each: kusd(each) }) : ""}</td><td className="al-dim">{cost >= .5 ? `−$${nf(cost, 0)}` : ""}</td></tr></tbody></table>;
+      <tr className="al-subtotal"><td className="l">{t("Portfolio")}</td><td className="al-dim">{known ? pct(netNow, 0) : "—"}</td><td className="al-lead">{pct(netTarget, 0)}</td><td /><td className="al-dim" title={t("Bought, and the same sold")}>{known ? t("{each} each way", { each: kusd(each) }) : ""}</td><td className="al-dim">{cost >= .5 ? `−$${nf(cost, 0)}` : ""}</td></tr></tbody></table>;
 }
 
 /** The monthly review of a published version: accept as computed, apply the trial as this period's one-off (with a reason), or change the method.

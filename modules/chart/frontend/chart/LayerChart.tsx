@@ -47,8 +47,8 @@ export function LayerChart({ ctx, layer, focusTime }: LayerProps & { ctx: Module
       const panes = layerPanes([{ id: "price", height: 3, collapsed: false }], [data]);
       view.layoutPanes(panes);
       view.fitSnapshot();
-      let clear = drawResearch(view, [data], panes, bars.time);
-      const stop = watchUpColor(() => { clear(); view.restyle(chartColors()); clear = drawResearch(view, [data], panes, bars.time); });
+      let clear = drawResearch(view, [data], panes, bars.time, bars.closeTime);
+      const stop = watchUpColor(() => { clear(); view.restyle(chartColors()); clear = drawResearch(view, [data], panes, bars.time, bars.closeTime); });
       active.current = { view, times: bars.time };
       view.schedule(() => { focus(view, bars.time, focused.current); setAxis(view.axisWidth()); });
       release = () => { active.current = null; stop(); clear(); view.dispose(); };

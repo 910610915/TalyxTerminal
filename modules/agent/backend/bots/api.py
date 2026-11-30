@@ -94,12 +94,13 @@ def project_bot(bots, ws, bot):
                 "outcome": outcome,
                 "duration": t("{minutes}m {seconds}s", minutes=duration // 60, seconds=duration % 60),
                 "cost": ", ".join(amounts_text),
-                "tokens": str(tokens),
+                "tokens": f"{tokens:,}",
                 "effects": effects,
                 "notice": json.loads(row["notice"]) if row["notice"] else None,
             }
         )
     routines = []
+    unavailable_reasons = []
     for routine in decode_rows(
         bots.db.execute(
             "SELECT value FROM bot_routines WHERE workspace=? AND bot=? ORDER BY rowid", (ws, key)
@@ -110,15 +111,41 @@ def project_bot(bots, ws, bot):
             if routine["kind"] == "schedule" and routine["zone"] not in routine["when"]
             else ""
         )
-        if routine["kind"] == "event" and routine["source"] not in bots.sources:
-            when += " · Trigger unavailable"
+        trigger_unavailable = routine["kind"] == "event" and routine["source"] not in bots.sources
+        if trigger_unavailable:
+            when += " · " + t("Trigger unavailable")
+            if routine.get("active"):
+                unavailable_reasons.append(t("Trigger source for {name} is unavailable.", name=routine["name"]))
+        next_label = None
+        if routine["nextDue"]:
+            if routine["kind"] == "schedule" and routine.get("zone"):
+                next_label = datetime.fromtimestamp(routine["nextDue"], ZoneInfo(routine["zone"])).strftime("%Y-%m-%d %H:%M") + " " + routine["zone"]
+            else:
+                next_label = stamp(routine["nextDue"])
         routines.append(
             {
                 **routine,
                 "when": [when],
-                "next": stamp(routine["nextDue"]) if routine["nextDue"] else None,
+                "next": next_label,
+                "unavailable": trigger_unavailable or bool(routine.get("subscriptionError")),
+                "unavailableReason": (
+                    t("Trigger source is unavailable.")
+                    if trigger_unavailable
+                    else routine.get("subscriptionError")
+                ),
             }
         )
+    model_id = bot["model"] or ""
+    model_unavailable = False
+    if not model_id:
+        model_unavailable = True
+        unavailable_reasons.insert(0, t("No model selected. Choose a model in Bot settings."))
+    else:
+        try:
+            bots.agent.catalogue.model(model_id)
+        except ContractError:
+            model_unavailable = True
+            unavailable_reasons.insert(0, t("The selected model was removed. Choose another model in Bot settings."))
     state = "idle"
     if runs:
         state = {"failed": "failed", "running": "running", "waiting": "approval"}.get(
@@ -128,13 +155,20 @@ def project_bot(bots, ws, bot):
         state = "approval"
     elif any(run["outcome"] == "running" for run in runs):
         state = "running"
+    if model_unavailable:
+        final_state = "unavailable"
+    elif bot["paused"] or budget["paused"]:
+        final_state = "paused"
+    else:
+        final_state = state
     rules = set()
     for (line,) in bots.db.execute("SELECT conversation FROM bot_lines WHERE bot=?", (key,)):
         rules.update(r["action"] for r in bots.agent.permissions.list(line))
     return {
         **bot,
-        "model": bot["model"] or "",
-        "state": "paused" if bot["paused"] or budget["paused"] else state,
+        "model": model_id,
+        "state": final_state,
+        "unavailableReason": " ".join(unavailable_reasons) if unavailable_reasons else None,
         "runs": runs,
         "routines": routines,
         "allowed": sorted(rules),
@@ -184,13 +218,16 @@ def thread(bots, ws, line):
         if row["result"] in {"skipped", "quiet"}:
             continue
         turn = bots.store.turn(row["turn_id"])
-        values = decode_rows(
-            bots.db.execute(
-                "SELECT value FROM cards WHERE turn_id=? AND "
-                "COALESCE(json_extract(value,'$.role'),'')!='user' ORDER BY created,rowid",
-                (turn["id"],),
+        values = [
+            {**bots.store.with_materials(card), "turnId": turn["id"]}
+            for card in decode_rows(
+                bots.db.execute(
+                    "SELECT value FROM cards WHERE turn_id=? AND "
+                    "COALESCE(json_extract(value,'$.role'),'')!='user' ORDER BY created,rowid",
+                    (turn["id"],),
+                )
             )
-        )
+        ]
         running |= turn["state"] in {"queued", "running"}
         if not values or any(
             c.get("role") == "assistant" and c.get("text", "").strip() == "NO_REPLY" for c in values

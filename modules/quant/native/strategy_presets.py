@@ -156,14 +156,22 @@ class RankedPortfolio(q.Strategy):
         ranked = sorted(section, key=lambda name: (-section[name].value, name))
         long_budget = self.invest / 2 if self.short_n else self.invest
         weights = {str(item): 0.0 for item in self.instrument_ids if self.is_tradable(item, moment // 1_000_000)}
-        held = {str(item) for item in self.instrument_ids if self.position_size(item) > 0}
+        held_long = {str(item) for item in self.instrument_ids if self.position_size(item) > 0}
         scores = {name: section[name].value for name in ranked}
-        weights.update(choose(scores, top_n=self.top_n, buffer=self.buffer, held=held, max_weight=self.max_weight, weighting=self.weighting,
-                              volatility=self.volatilities(ranked) if self.weighting == "inverse_vol" else None, min_dollar_volume=self.min_dollar_volume,
-                              dollar_volume=self.dollar_volumes(ranked) if self.min_dollar_volume else None, sector_cap=self.sector_cap,
-                              sector_of=self.sectors(ranked) if self.sector_cap else None, invest=long_budget))
+        vols = self.volatilities(ranked) if self.weighting == "inverse_vol" else None
+        dvols = self.dollar_volumes(ranked) if self.min_dollar_volume else None
+        sectors = self.sectors(ranked) if self.sector_cap else None
+        long_weights = choose(scores, top_n=self.top_n, buffer=self.buffer, held=held_long, max_weight=self.max_weight, weighting=self.weighting,
+                              volatility=vols, min_dollar_volume=self.min_dollar_volume, dollar_volume=dvols,
+                              sector_cap=self.sector_cap, sector_of=sectors, invest=long_budget)
+        weights.update(long_weights)
         if self.short_n:
-            weights.update(self.spread(list(reversed(ranked))[:self.short_n], -long_budget, section))
+            held_short = {str(item) for item in self.instrument_ids if self.position_size(item) < 0}
+            short_scores = {name: -section[name].value for name in ranked if name not in long_weights}
+            short_weights = choose(short_scores, top_n=self.short_n, buffer=self.buffer, held=held_short, max_weight=self.max_weight, weighting=self.weighting,
+                                   volatility=vols, min_dollar_volume=self.min_dollar_volume, dollar_volume=dvols,
+                                   sector_cap=self.sector_cap, sector_of=sectors, invest=long_budget)
+            weights.update({name: -weight for name, weight in short_weights.items()})
         unpriced = sorted(name for name in ranked if self.last_close(self.by_name[name]) is None)
         if self.open_orders() or unpriced:
             reason = "Earlier orders are still open" if self.open_orders() else "No price yet for " + ", ".join(unpriced)
@@ -211,38 +219,11 @@ class RankedPortfolio(q.Strategy):
         return out
 
     def trade_to(self, weights):
-        equity = self.equity()
-        sells, buys = [], []
-        for name, weight in weights.items():
-            instrument = self.cache.instrument(self.by_name[name])
-            change = weight * equity / self.last_close(instrument.id) - self.position_size(instrument.id)
-            quantity = q.tradable_quantity(instrument, abs(change))
-            if quantity is None:
-                continue
-            (buys if change > 0 else sells).append((instrument, quantity))
-        for instrument, quantity in sells:
-            self.submit_order(self.order_factory.market(instrument.id, OrderSide.SELL, quantity))
-        self.waiting = buys
-        self.release()
+        self.rebalance_to(weights, tag="rebalance")
 
-    def release(self):
-        """Buys go out when no order of this strategy is still open, so the cash of the sells is there."""
-        if self.waiting and not self.open_orders():
-            waiting, self.waiting = self.waiting, []
-            for instrument, quantity in waiting:
-                self.submit_order(self.order_factory.market(instrument.id, OrderSide.BUY, quantity))
-
-    def on_order_filled(self, event):
-        self.release()
-
-    def on_order_rejected(self, event):
-        self.release()
-
-    def on_order_denied(self, event):
-        self.release()
-
-    def on_order_canceled(self, event):
-        self.release()
+    def skip(self, moment, section):
+        version = next(iter(section.values())).version if section else None
+        self.rebalances.append({"ts_available": moment, "state": "skipped", "reason": "Incomplete signal section at end of run", "version": version})
 
     def reports(self, engine, frame):
         import pandas as pd
@@ -334,36 +315,7 @@ class WeightRebalance(q.Strategy):
             return
         self.rebalances.append({"ts_available": moment, "state": "rebalanced", "reason": None, "version": version})
         self.targets.extend({"ts_available": moment, "instrument": name, "target_weight": targets[name], "weight_before": current[name]} for name in weights)
-        sells, buys = [], []
-        for name, instrument in instruments.items():
-            change = targets[name] * equity / self.last_close(instrument.id) - self.position_size(instrument.id)
-            quantity = q.tradable_quantity(instrument, abs(change))
-            if quantity is None:
-                continue
-            (buys if change > 0 else sells).append((instrument, quantity))
-        for instrument, quantity in sells:
-            self.submit_order(self.order_factory.market(instrument.id, OrderSide.SELL, quantity))
-        self.waiting = buys
-        self.release()
-
-    def release(self):
-        """Buys go out when no order of this strategy is still open, so the cash of the sells is there."""
-        if self.waiting and not self.open_orders():
-            waiting, self.waiting = self.waiting, []
-            for instrument, quantity in waiting:
-                self.submit_order(self.order_factory.market(instrument.id, OrderSide.BUY, quantity))
-
-    def on_order_filled(self, event):
-        self.release()
-
-    def on_order_rejected(self, event):
-        self.release()
-
-    def on_order_denied(self, event):
-        self.release()
-
-    def on_order_canceled(self, event):
-        self.release()
+        self.rebalance_to(targets, tag="rebalance")
 
     def reports(self, engine, frame):
         import pandas as pd

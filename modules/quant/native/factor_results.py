@@ -512,7 +512,7 @@ class Results:
         for item in definitions:
             row = dict(item)
             if item["family"] == "price" and found is not None:
-                rho = M.mean(M.rank_correlation(ev.after, found[item["style"]], 10))
+                rho = M.mean(M.rank_correlation(ev.after, found[item["style"]], W.WINDOW_NAMES))
                 if rho is None:
                     row["unavailable"] = "Too few names with both values on any day"
                 else:

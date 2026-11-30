@@ -186,7 +186,7 @@ def test_a_model_goes_from_preparation_to_a_published_model_kept_current(tmp_pat
 
         # Compare and combine.
         compared = models.compare(ids)
-        assert any(item["what"] == "params.lgb_lr" for item in compared["settings"])
+        assert any(item.get("key", item["what"]) == "params.lgb_lr" for item in compared["settings"])
         combined = await models.combine(ids)
         await settled(models.tasks, [combined["id"]])
         assert models.read(combined["id"])["state"] == "completed", models.read(combined["id"]).get("failure")

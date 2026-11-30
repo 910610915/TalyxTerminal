@@ -92,7 +92,8 @@ def mount_allocations(router: APIRouter, services):
 
     @router.get("/objects/{object_id}/allocation-links")
     async def link_candidates(object_id: str):
-        return {"runs": await runs.link_candidates(), "library": runs.library_candidates()}
+        import asyncio
+        return {"runs": await runs.link_candidates(), "library": await asyncio.to_thread(runs.library_candidates)}
 
     @router.post("/objects/{object_id}/allocation-code")
     async def write_as_code(object_id: str):
@@ -116,23 +117,28 @@ def mount_allocations(router: APIRouter, services):
 
     @router.get("/objects/{object_id}/allocation-runs")
     async def list_runs(object_id: str):
-        return runs.list(object_id)
+        import asyncio
+        return await asyncio.to_thread(runs.list, object_id)
 
     @router.get("/allocation-runs/{run_id}")
     async def read_run(run_id: str):
-        return runs.work(run_id)
+        import asyncio
+        return await asyncio.to_thread(runs.work, run_id)
 
     @router.get("/allocation-runs/{run_id}/code")
     async def read_code(run_id: str):
-        return runs.code(run_id)
+        import asyncio
+        return await asyncio.to_thread(runs.code, run_id)
 
     @router.get("/allocation-runs/{run_id}/results")
     async def read_results(run_id: str, tab: str = Query("summary")):
-        return runs.results(run_id, tab)
+        import asyncio
+        return await asyncio.to_thread(runs.results, run_id, tab)
 
     @router.get("/allocation-runs/{run_id}/periods/{index}")
     async def read_period(run_id: str, index: int):
-        return runs.period(run_id, index)
+        import asyncio
+        return await asyncio.to_thread(runs.period, run_id, index)
 
     @router.post("/allocation-runs/{run_id}/stop")
     async def stop(run_id: str):
@@ -140,15 +146,18 @@ def mount_allocations(router: APIRouter, services):
 
     @router.patch("/allocation-runs/{run_id}")
     async def annotate(run_id: str, body: Annotation):
-        return runs.annotate(run_id, body.args())
+        import asyncio
+        return await asyncio.to_thread(runs.annotate, run_id, body.args())
 
     @router.get("/objects/{object_id}/allocation-published")
     async def published(object_id: str):
-        return runs.published(object_id) or {}
+        import asyncio
+        return await asyncio.to_thread(runs.published, object_id) or {}
 
     @router.get("/allocation-runs/{run_id}/publish-plan")
     async def publish_plan(run_id: str, name: str | None = None):
-        return runs.plan_publication(run_id, name)
+        import asyncio
+        return await asyncio.to_thread(runs.plan_publication, run_id, name)
 
     @router.post("/allocation-runs/{run_id}/publish")
     async def publish(run_id: str, body: Publication):

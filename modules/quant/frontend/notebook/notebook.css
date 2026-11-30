@@ -100,7 +100,9 @@
 .qv-notebook-input .tx-input, .qv-notebook-input input { flex: 1; min-width: 0; }
 .qv-notebook-side { height: 100%; }
 @container qx (max-width: 620px) {
-  .qv-notebook-toolbar, .qv-notebook-bar { height: auto; flex-wrap: wrap; }
+  .qv-notebook-toolbar, .qv-notebook-bar { height: auto; min-height: 36px; flex-wrap: wrap; row-gap: 4px; padding-block: 4px; }
+  .qv-notebook-toolbar .qv-notebook-env { flex: 1 1 160px; min-width: 0; max-width: calc(100% - 36px); }
+  .qv-notebook-toolbar .qv-notebook-env select { width: 100%; min-width: 0; }
   .qv-body:has(> .qx-nb) { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: minmax(0, 1fr) auto; }
   .qv-body > .qx-nb { grid-area: 1 / 1; }
   .qv-body > .qv-notebook-side { grid-area: 2 / 1; max-height: 12rem; }

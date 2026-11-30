@@ -209,3 +209,24 @@ describe("choosing after Compare", () => {
     expect(api).not.toHaveBeenCalledWith("documents.read", expect.anything());
   });
 });
+
+describe("Block 6 workspace leave and error banner contracts", () => {
+  it("returns pure confirm decision on prepareViewLeave when dirty without opening a modal", () => {
+    const documents = store("unsaved edit");
+    documents.tabs = ["doc"];
+    documents.registerView("panel-1", null, () => undefined);
+    documents.entries.get("doc")!.dirty = true;
+    const leave = documents.prepareViewLeave("panel-1");
+    expect(leave.decision).toBe("confirm");
+    expect(documents.pendingClose).toBeNull();
+  });
+
+  it("reports and clears workbench errors cleanly", () => {
+    const documents = store();
+    documents.report(new Error("Temporary save failure"));
+    expect(documents.error).toContain("Temporary save failure");
+    documents.error = null;
+    documents.changed();
+    expect(documents.error).toBeNull();
+  });
+});

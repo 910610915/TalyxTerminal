@@ -117,10 +117,15 @@ class Reviews:
     @staticmethod
     def decisions(store, turn):
         result = {}
+        consumed = {}
         for interrupt, identity in turn["interrupts"].items():
             card = store.approval(identity, turn["workspaceId"])
             if card["state"] == "allowed":
                 result[interrupt] = {"type": "approve"}
+            elif card["state"] == "consumed":
+                consumed[interrupt] = {"type": "approve"}
             elif card["state"] in {"denied", "expired", "interrupted"}:
                 result[interrupt] = {"type": "reject", "message": card["reason"] or "The user declined this action."}
+        if result and consumed:
+            result.update(consumed)
         return result

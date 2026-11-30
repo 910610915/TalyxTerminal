@@ -14,12 +14,12 @@ export function ScheduledPage({ schedules, titles, onToggle, onOpen }: {
     {schedules.length === 0 && <p className="chat-list-none">{t("No scheduled chats")}</p>}
     {schedules.map(schedule => <div key={schedule.id} className="chat-schedule" data-off={!schedule.on || undefined}>
       <TxButton variant="row" className="chat-schedule-open" onClick={() => onOpen(schedule.chat)}>
-        <TxIcon name="clock" className="chat-schedule-icon" />
+        <TxIcon name={schedule.unavailable ? "alert" : "clock"} className="chat-schedule-icon" />
         <span className="chat-schedule-copy">
           <span className="chat-schedule-name">{schedule.name}</span>
-          <span className="chat-schedule-sub">{schedule.when} · {titles[schedule.chat]}</span>
+          <span className="chat-schedule-sub">{schedule.unavailableReason ? `${schedule.when} · ${schedule.unavailableReason}` : `${schedule.when} · ${titles[schedule.chat] ?? ""}`}</span>
         </span>
-        <span className="chat-schedule-next"><span className="chat-schedule-sub">{schedule.on ? t("Next run") : t("Status")}</span><span>{schedule.on ? schedule.next : t("Paused")}</span></span>
+        <span className="chat-schedule-next"><span className="chat-schedule-sub">{schedule.unavailable ? t("Status") : schedule.on ? t("Next run") : t("Status")}</span><span>{schedule.unavailable ? t("Unavailable") : schedule.on ? schedule.next : t("Paused")}</span></span>
       </TxButton>
       <TxSwitch hideLabel label={t("{name} on", { name: schedule.name })} checked={schedule.on} onCheckedChange={on => onToggle(schedule.id, on)} />
     </div>)}

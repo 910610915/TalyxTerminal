@@ -1,10 +1,32 @@
 import { translator } from "@talyx/sdk";
 import { t } from "../i18n";
-import { useEffect, useRef, useState } from "react";
-import { TxButton, TxEmpty, type Json } from "@talyx/sdk";
+import { Component, useEffect, useRef, useState, type ReactNode } from "react";
+import { TxButton, TxEmpty, TxStatus, type Json } from "@talyx/sdk";
 import type { JsonValue } from "@talyx/sdk-ui";
 import { boundedModuleState } from "../runtime/moduleState";
 import { platformRuntime } from "./runtime";
+
+function failureSummary(text: string): string {
+  const lines = text.split(/\r?\n/).map(line => line.trimEnd()).filter(Boolean);
+  return [...lines].reverse().find(line => /^[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt)\b/.test(line)) ?? lines[0] ?? text;
+}
+
+class PanelHostBoundary extends Component<
+  { owner: string; onReset: () => void; children: ReactNode },
+  { message: string | null }
+> {
+  state: { message: string | null } = { message: null };
+  static getDerivedStateFromError(error: unknown): { message: string } {
+    return { message: error instanceof Error ? error.message : String(error) };
+  }
+  render(): ReactNode {
+    if (this.state.message !== null) {
+      return <PanelFailure owner={this.props.owner} state="frontend" reason={this.state.message}
+        onRetry={() => { this.setState({ message: null }); this.props.onReset(); }} />;
+    }
+    return this.props.children;
+  }
+}
 
 interface RegisteredPanelHostProps {
   id: string;
@@ -45,7 +67,7 @@ export function RegisteredPanelHost(props: RegisteredPanelHostProps) {
       return saved.current;
     };
     const dispose = () => {
-      capture();
+      try { capture(); } catch { /* retain the last valid captured state */ }
       const value = current;
       current = null; mounted.current = null;
       value?.instance.dispose();
@@ -87,14 +109,23 @@ export function RegisteredPanelHost(props: RegisteredPanelHostProps) {
   // The module couldn't start or is stopped: its reason, and a retry that starts it again.
   const disabled = installed && !installed.enabled;
   const notStarted = installed && (disabled || installed.state === "failed" || runtime.faults.has(props.owner) && !live?.ready);
+  const starting = !missing && !notStarted && !error && !live?.ready;
+  const retryFrontend = () => {
+    if (live?.ready) runtime.faults.delete(props.owner);
+    setError(null);
+    setAttempt(value => value + 1);
+  };
   const content = <div data-talyx-module={props.owner} data-talyx-panel={props.id} onMouseDown={props.onActivate}
     style={{ height: "100%", minHeight: 0, overflow: "hidden" }}>
-    <div ref={root} style={{ height: "100%", minHeight: 0, display: error || missing || notStarted ? "none" : undefined }} />
+    <div ref={root} style={{ height: "100%", minHeight: 0, display: error || missing || notStarted || starting ? "none" : undefined }} />
     {missing ? <ModuleMissing title={props.title ?? title} />
       : notStarted ? <PanelFailure owner={props.owner} state={disabled ? "disabled" : "failed"} reason={runtime.faults.get(props.owner) ?? installed.problem} onRetry={() => runtime.retry(props.owner).then(() => setAttempt(value => value + 1))} />
-      : error && <PanelFailure owner={props.owner} state="frontend" reason={error} onRetry={() => { setError(null); setAttempt(value => value + 1); }} />}
+      : error ? <PanelFailure owner={props.owner} state="frontend" reason={error} onRetry={retryFrontend} />
+      : starting && <div role="status" style={{ display: "grid", placeItems: "center", height: "100%", minHeight: 0, background: "var(--tx-panel)" }}>
+        <TxStatus tone="busy" label={t("Starting {Module}…", { Module: title })} />
+      </div>}
   </div>;
-  return content;
+  return <PanelHostBoundary owner={props.owner} onReset={retryFrontend}>{content}</PanelHostBoundary>;
 }
 
 /** A panel whose module couldn't open: what failed and a retry, filling the panel instead of leaving it blank.
@@ -106,8 +137,9 @@ export function PanelFailure({ owner, state, reason, onRetry }: { owner: string;
   const name = translator(owner)(installed?.name ?? owner);
   const title = state === "disabled" ? t("{Module} is turned off", { Module: name }) : state === "failed"
     ? t("{Module} can't start", { Module: name }) : t("{Module} didn't load", { Module: name });
-  return <div title={failed ?? reason ?? undefined} role={state === "disabled" ? "status" : "alert"} style={{ display: "grid", placeItems: "center", height: "100%", minHeight: 0, background: "var(--tx-panel)" }}>
-    <TxEmpty title={title}
+  const detail = failed ?? reason ?? null;
+  return <div title={detail ?? undefined} role={state === "disabled" ? "status" : "alert"} style={{ display: "grid", placeItems: "center", height: "100%", minHeight: 0, background: "var(--tx-panel)" }}>
+    <TxEmpty title={title} text={detail ? failureSummary(detail) : undefined}
       action={<TxButton size="sm" loading={retrying} onClick={() => {
         setRetrying(true); setFailed(null);
         void Promise.resolve(onRetry()).catch(error => setFailed(error instanceof Error ? error.message : String((error as { message?: string })?.message ?? error)))

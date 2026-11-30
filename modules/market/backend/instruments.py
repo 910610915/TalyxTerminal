@@ -12,7 +12,7 @@ from talyx_sdk.i18n import t
 
 from vocabulary.instruments import MarketInstrument
 
-from .codes import MARKET_CALENDARS, parse_typed
+from .codes import MARKET_CALENDARS, fx_canonical, parse_typed
 from .common import MarketError, now_ns
 from .display import place_name, presented
 from .routing import in_worker
@@ -149,6 +149,14 @@ class Instruments:
             if value.get("venues") and venue.lower() not in value["venues"]:
                 return {"results": [], "venues": self.venue_states(value), "nextCursor": None}
             query, value = rest.strip(), {**value, "venues": [venue.lower()]}
+        elif rest and venue.upper() in MARKET_CALENDARS:
+            market = venue.upper()
+            if value.get("markets") and market not in value["markets"]:
+                return {"results": [], "venues": self.venue_states(value), "nextCursor": None}
+            _, normalized = parse_typed(f"{market}:{rest.strip()}")
+            query, value = normalized, {**value, "markets": [market]}
+        if query.upper().endswith("=X"):
+            query = fx_canonical(query)
         kwargs = dict(markets=value.get("markets"), venues=value.get("venues"),
                       asset_classes=value.get("assetClasses"), market_types=value.get("marketTypes"),
                       include_inactive=value.get("includeInactive", False))
@@ -159,12 +167,19 @@ class Instruments:
         cached = expires > time.monotonic()
         kwargs.update(limit=limit + 1, offset=offset)
         results = await in_worker(self.identity.search, query, discovered=hits if cached else (), **kwargs)
-        # A local code prefix is enough while typing. An ETF whose name mentions an index is not a match
-        # for its full name. A resolver needs the exact code even when a longer local code starts with it.
+        # A local code prefix is enough while typing, EXCEPT crypto-only prefix matches (identityVersion 1)
+        # must not suppress remote listing discovery (Yahoo) when searching equities/FX without a venue filter.
+        asset_classes = value.get("assetClasses")
+        crypto_only = bool(asset_classes) and set(asset_classes).issubset({"crypto", "tokenized_equity"})
+        want_listing = not value.get("venues") and not crypto_only and "/" not in query
+        pool = [r for r in results if r["instrument"]["identityVersion"] == 2] if want_listing else results
+        exact_any = bool(results and results[0]["rank"] == 0) and not value.get("markets")
         if exact_code or query.startswith("^"):
-            local_match = results and results[0]["rank"] == 0
+            local_match = bool(pool and pool[0]["rank"] == 0) or exact_any
         else:
-            local_match = results and (results[0]["rank"] <= 1.5 or len(query) < 3)
+            local_match = bool(pool and (pool[0]["rank"] <= 1.5 or len(query) < 3)) or exact_any or (
+                not want_listing and bool(results and (results[0]["rank"] <= 1.5 or len(query) < 3))
+            )
         if sources and query and not cached and not offset and not value.get("venues") and not local_match:
             lock = self._discovery_locks.setdefault(key, asyncio.Lock())
             try:

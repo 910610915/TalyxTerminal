@@ -27,11 +27,12 @@ from talyx_sdk.i18n import t
 from ..derived import derived_of
 from ..marketdata import market_timeframe
 from . import history
-from .process import PineProcess
+from .process import PineProcess, WorkerGone
 from .visible import VIEW
 
 START_SECONDS = 120.0
 STEP_SECONDS = 10.0
+DESCRIBE_SECONDS = 15.0
 RETIRE_SECONDS = 60.0  # a replaced history file stays this long: children of the runs it fed may still read it
 POOL = min(4, max(2, (os.cpu_count() or 2) // 2))  # default worker processes
 
@@ -114,15 +115,20 @@ class Instance:
             self.error = None
             return message
         output = self.output
+        if output is None:
+            return message
         if "meta" in message:
             output["meta"] = message["meta"]
         if "drawings" in message:
             output["drawings"] = keyed(message["drawings"])
-        for family, change in message.get("drawingChanges", {}).items():
-            items = output["drawings"][family]
-            items.update((item["id"], item) for item in change["set"])
-            for key in change["drop"]:
-                del items[key]
+        if "drawingChanges" in message:
+            if output["drawings"] is None:
+                output["drawings"] = {}
+            for family, change in message["drawingChanges"].items():
+                items = output["drawings"].setdefault(family, {})
+                items.update((item["id"], item) for item in change["set"])
+                for key in change["drop"]:
+                    items.pop(key, None)
         if op == "update":
             output["forming"] = message
             return message
@@ -277,23 +283,25 @@ class PineEngine:
 
     def series_message(self, key: str) -> dict:
         feed = self.feeds[key]
-        return {"op": "series", "series": key, "syminfo": feed["syminfo"], "bars": feed["bars"]}
+        return {"op": "series", "series": key, "syminfo": feed["syminfo"], "bars": feed["bars"],
+                "replay": feed.get("replay", False)}
 
-    def set_series(self, key: str, syminfo: dict, bars: dict, forming: dict | None, *, whole: bool = True) -> None:
+    def set_series(self, key: str, syminfo: dict, bars: dict, forming: dict | None, *,
+                   whole: bool = True, replay: bool = False) -> None:
         """A feed's window (closed bars as columns) and its forming bar; every instance on it
         recomputes and sends a replace. ``whole`` is False for Market's newest page while it fills
         the rest: shown at once, its instances get no request.security feeds until the whole window."""
         self.feeds[key] = {"syminfo": syminfo, "bars": {name: list(values) for name, values in bars.items()},
-                           "forming": forming, "whole": whole}
+                           "forming": forming, "whole": whole, "replay": replay}
         for worker in self.workers.values():
-            if key in worker.series:
+            if key in worker.series and worker.state()[0] == "ok":
                 worker.process.send(self.series_message(key))
                 if forming is not None:
                     worker.process.send({"op": "bar", "series": key, "bar": forming, "closed": False})
                 for instance in [item for item in worker.instances.values() if item.key == key]:
                     worker.start(instance)
 
-    def bar(self, key: str, bar: dict, closed: bool) -> None:
+    def bar(self, key: str, bar: dict, closed: bool, *, seq: int | None = None) -> None:
         """``bar``: {time, open, high, low, close, volume}."""
         feed = self.feeds[key]
         if closed:
@@ -302,9 +310,11 @@ class PineEngine:
             feed["forming"] = None
         else:
             feed["forming"] = bar
+        payload = {"op": "bar", "series": key, "bar": bar, "closed": closed,
+                   **({"seq": seq} if seq is not None and not closed else {})}
         for worker in self.workers.values():
-            if key in worker.series:
-                worker.process.send({"op": "bar", "series": key, "bar": bar, "closed": closed})
+            if key in worker.series and worker.state()[0] == "ok":
+                worker.process.send(payload)
                 for instance in worker.instances.values():
                     if instance.key == key and instance.error is None:
                         if not instance.pending:
@@ -367,6 +377,8 @@ class PineEngine:
             return
         data["file"], data["count"] = path, count
         for worker in self.workers.values():
+            if worker.state()[0] != "ok":
+                continue
             changed = need in worker.secondaries
             if changed or any(need in item.needs for item in worker.instances.values()):
                 worker.secondaries.add(need)
@@ -395,7 +407,7 @@ class PineEngine:
         if data["file"] is None:
             return  # the history being written takes it along
         for worker in self.workers.values():
-            if need in worker.secondaries:
+            if need in worker.secondaries and worker.state()[0] == "ok":
                 worker.process.send({"op": "feed", "symbol": need[0], "timeframe": need[1], "kind": "bar",
                                      "bar": bar, "closed": closed})
 
@@ -410,7 +422,8 @@ class PineEngine:
             self.discard(data)
         for worker in self.workers.values():
             worker.secondaries.discard(need)
-            worker.process.send({"op": "feed_failed", "symbol": need[0], "timeframe": need[1], "message": message})
+            if worker.state()[0] == "ok":
+                worker.process.send({"op": "feed_failed", "symbol": need[0], "timeframe": need[1], "message": message})
 
     def release_secondaries(self) -> None:
         """Lets go of the feeds no instance reads, once no instance is still starting (it may yet
@@ -428,14 +441,16 @@ class PineEngine:
             for worker in self.workers.values():
                 if need in worker.secondaries:  # a run that asks for it again waits for a new history
                     worker.secondaries.discard(need)
-                    worker.process.send({"op": "feed_drop", "symbol": need[0], "timeframe": need[1]})
+                    if worker.state()[0] == "ok":
+                        worker.process.send({"op": "feed_drop", "symbol": need[0], "timeframe": need[1]})
 
     def drop_series(self, key: str) -> None:
         del self.feeds[key]
         for worker in self.workers.values():
             if key in worker.series:
                 worker.series.discard(key)
-                worker.process.send({"op": "drop", "series": key})
+                if worker.state()[0] == "ok":
+                    worker.process.send({"op": "drop", "series": key})
                 for instance_id in [item.id for item in worker.instances.values() if item.key == key]:
                     del worker.instances[instance_id]
         for share in [share for share, instance in self.instances.items() if instance.key == key]:
@@ -493,14 +508,21 @@ class PineEngine:
         if self.instances.get(share) is instance:
             del self.instances[share]
         worker = self.workers.get(instance.worker)  # a stopped instance's worker may be gone
-        if worker is not None and worker.instances.pop(instance.id, None) is not None:
+        if worker is not None and worker.instances.pop(instance.id, None) is not None and worker.state()[0] == "ok":
             worker.process.send({"op": "stop", "id": instance.id})
         asyncio.get_running_loop().call_later(self.grace, self.release_secondaries)
 
     async def describe(self, definition: Definition) -> dict:
         worker = self.worker(definition.sites)
-        await worker.started
-        return await worker.process.describe(definition.path, definition.root)
+        try:
+            await asyncio.wait_for(asyncio.shield(worker.started), DESCRIBE_SECONDS)
+            return await asyncio.wait_for(worker.process.describe(definition.path, definition.root), DESCRIBE_SECONDS)
+        except TimeoutError:
+            if worker.state()[0] == "ok":
+                worker.process.kill()
+            return {"error": t("The indicator took too long to load"), "line": None}
+        except (WorkerGone, OSError, AssertionError, ValueError) as error:
+            return {"error": str(error) or t("The indicator process stopped while loading"), "line": None}
 
     # ── health ──
 
@@ -561,17 +583,29 @@ class PineEngine:
         for instance in instances:
             instance.output = None
             instance.pending.clear()
+            notice = {"op": "error", "code": "worker_restarted",
+                      "message": t("The indicator process stopped; it is starting again."), "line": None}
+            instance.error = notice
             for listener in list(instance.listeners):
-                listener({"op": "error", "code": "worker_restarted",
-                          "message": t("The indicator process stopped; it is starting again."), "line": None})
+                listener(notice)
         if not instances and (worker.sites or worker.index == view_index(worker.sites)):
             return  # a project's or the visible-range process starts again when something asks for it
         replacement = self.worker(worker.sites, worker.index, restarted=True)  # the pool stays whole
 
         async def again():
-            await replacement.started
+            try:
+                await replacement.started
+            except BaseException as error:
+                failed = {"op": "error", "code": "worker_down",
+                          "message": str(error) or t("The indicator process could not start"), "line": None}
+                for instance in instances:
+                    instance.error = failed
+                    for listener in list(instance.listeners):
+                        listener(failed)
+                return
             for instance in instances:
                 if instance.listeners:
+                    instance.worker = replacement.key
                     replacement.start(instance)
         asyncio.ensure_future(again())
 

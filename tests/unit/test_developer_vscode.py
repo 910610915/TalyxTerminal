@@ -38,9 +38,11 @@ def test_a_launch_file_talyx_cannot_merge_into_is_reported_and_left_alone(tmp_pa
 
 
 def test_a_launch_file_held_by_another_program_is_reported(tmp_path, monkeypatch):
-    def denied(source, target):
+    from talyx_sdk import atomic
+
+    def denied(source, target, **_kwargs):
         raise PermissionError(13, "Access is denied", str(target))
-    monkeypatch.setattr(vscode.os, "replace", denied)
+    monkeypatch.setattr(atomic, "replace_atomic", denied)
     with pytest.raises(ContractError) as raised:
         write_launch(tmp_path, [module_attach(tmp_path, "Signals", 101)])
     assert raised.value.code == "unavailable"

@@ -149,7 +149,8 @@ def item_summary(item, versions, now):
     produced = [period for period in periods if period["result"] in ("ok", "late")]
     latest = produced[-1]["label"] if produced else shown["lastDatetime"]
     out.update({
-        "shownVersion": version["version"], "shownVersionId": version["id"], "freq": REBALANCED[meta["rebalance"]["every"]] if item["kind"] == "allocation" else freq_of(meta.get("timeframe")), "measure": meta.get("measure"),
+        "shownVersion": version["version"], "shownVersionId": version["id"], "freq": REBALANCED[meta["rebalance"]["every"]] if item["kind"] == "allocation" else freq_of(meta.get("timeframe")),
+        "periodFreq": freq_of(meta.get("timeframe") or (meta.get("info") or {}).get("timeframe")), "measure": meta.get("measure"),
         "universe": meta.get("universe"), "auto": version["auto"], "latestPeriod": latest, "latestNames": shown["lastNames"],
         "last20": [{"period": period["label"], "result": period["result"], "readyAt": period["ready_at"], "dueAt": period["due_at"], "why": period["why"]}
                    for period in periods[-20:]],
@@ -164,7 +165,8 @@ def item_summary(item, versions, now):
         "republish": republish(version),
         "expired": version["state"] == "expired",   # five missing periods stopped it: checking the source now cannot restart it
         # An allocation's newest period waits for the monthly review until it is accepted or adjusted.
-        "review": {"period": latest, "versionId": version["id"], "done": str(latest) in (meta.get("reviews") or {}), "objectId": (meta.get("origin") or {}).get("objectId")}
+        "review": {"period": latest, "versionId": version["id"], "done": str(latest) in (meta.get("reviews") or {}),
+                   "objectId": (meta.get("origin") or {}).get("objectId"), "runId": (meta.get("origin") or {}).get("runId")}
                   if item["kind"] == "allocation" and reviewable(meta, latest) and public_state(version) == "producing" else None,
     })
     return out
@@ -181,7 +183,8 @@ def fix_action(row):
     if row["state"] == "fail" and row["republish"]:
         origin = row["origin"]
         if origin is not None and origin["objectId"]:
-            return {"id": "republish", "label": t("Open the {kind}", kind=row['kind']), "objectId": origin["objectId"]}
+            return {"id": "republish", "label": t("Open the {kind}", kind=row['kind']), "objectId": origin["objectId"],
+                    **({"runId": origin["runId"]} if origin.get("runId") else {})}
         return {"id": "republish", "label": t("Open in the library")}
     if row["state"] == "miss" and row.get("expired"):
         return {"id": "open_version", "label": t("Open in the library")}
@@ -215,5 +218,7 @@ def attention(rows):
                         "subject": {"kind": "library", "id": row["itemId"], "name": row["name"], "version": row["shownVersion"], "versionId": review["versionId"], "itemKind": row["kind"]},
                         "why": f"The newest period of {row['name']} waits for your review", "since": row["updatedAt"],
                         # the review is done in the allocation's Work, beside the trial of that period
-                        "action": {"id": "review_period", "period": review["period"], "label": t("Review this period"), **({"objectId": review["objectId"]} if review.get("objectId") else {})}})
+                        "action": {"id": "review_period", "period": review["period"], "label": t("Review this period"),
+                                   **({"objectId": review["objectId"]} if review.get("objectId") else {}),
+                                   **({"runId": review["runId"]} if review.get("runId") else {})}})
     return out, watch

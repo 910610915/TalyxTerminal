@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import logging
 import os
 import sys
 from collections.abc import Callable
@@ -31,6 +32,7 @@ from pathlib import Path
 
 from talyx_sdk.jobs import Job, spawn
 
+LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[4]
 LINE_LIMIT = 256 * 1024 * 1024
 
@@ -67,26 +69,58 @@ class PineProcess:
         assert ready == {"op": "ready"}
         self.reader = asyncio.create_task(self._read())
 
+    def _log_tail(self, limit: int = 1200) -> str:
+        try:
+            data = self.log.read_bytes()
+            return data[-limit:].decode("utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+
     async def _read(self) -> None:
-        async for line in self.process.stdout:
-            message = json.loads(line)
-            if "reply" in message:
-                future = self.replies.pop(message["reply"])
-                if not future.cancelled():  # the asker was cancelled while waiting (a cancelled screen run)
-                    future.set_result(message)
-            else:
-                self.on_message(message)
-        await self.process.wait()
-        for future in self.replies.values():
-            if not future.cancelled():
-                future.set_exception(WorkerGone("The Pine worker stopped"))
-        self.replies.clear()
-        if not self.closing:
-            self.job.close()
-            self.on_exit()
+        cancelled = False
+        try:
+            async for line in self.process.stdout:
+                try:
+                    message = json.loads(line)
+                    if "reply" in message:
+                        future = self.replies.pop(message["reply"], None)
+                        if future is not None and not future.cancelled():
+                            future.set_result(message)
+                    else:
+                        self.on_message(message)
+                except Exception:  # noqa: BLE001 -- keep reader loop alive across single bad message/callback
+                    LOG.exception("Pine worker message handling failed (%s)", self.log.name)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception:  # noqa: BLE001 -- ensure cleanup runs on stdout read failure
+            LOG.exception("Pine worker stdout reader failed (%s)", self.log.name)
+        finally:
+            code = None
+            if not cancelled and self.process is not None:
+                code = await self.process.wait()
+            for future in self.replies.values():
+                if not future.cancelled() and not future.done():
+                    future.set_exception(WorkerGone("The Pine worker stopped"))
+            self.replies.clear()
+            if not self.closing and not cancelled:
+                tail = self._log_tail()
+                LOG.warning("Pine worker exited unexpectedly (%s, code=%s)%s",
+                            self.log.name, code, f": {tail}" if tail else "")
+                if self.job is not None:
+                    self.job.close()
+                self.on_exit()
+            elif cancelled and not self.closing and self.job is not None:
+                self.job.terminate()
+                self.job.close()
 
     def send(self, message: dict) -> None:
-        self.process.stdin.write(json.dumps(message, separators=(",", ":"), allow_nan=False).encode() + b"\n")
+        if self.process is None or self.process.stdin is None or self.process.stdin.is_closing():
+            return
+        try:
+            self.process.stdin.write(json.dumps(message, separators=(",", ":"), allow_nan=False).encode() + b"\n")
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            LOG.debug("Pine worker stdin closed before send (%s)", self.log.name)
 
     async def describe(self, path: Path, root: Path | None) -> dict:
         request = next(self.requests)

@@ -192,7 +192,10 @@ class QuantHome:
             settings = {**target["settings"], **({"data": data} if data else {}),
                         "inputs": [{"kind": "library", "itemId": version["itemId"], "versionId": version_id, "name": version["name"], "version": version["version"]}]}
             if preset:
-                settings = {**settings, "params": {**(target["settings"].get("params") or {}), "signal": version["name"]},
+                preset_params = {**(target["settings"].get("params") or {}), "signal": version["name"]}
+                if preset == "ranked" and data and not data.get("index") and data.get("symbols") and int(preset_params.get("top_n", 20)) > len(data["symbols"]):
+                    preset_params["top_n"] = max(1, len(data["symbols"]))
+                settings = {**settings, "params": preset_params,
                             "inputs": {"library": {"signal": {"name": version["name"], "versionId": version_id}}, "models": {}}}
             store.save(target, settings=settings)
         target = store.read(target["id"])

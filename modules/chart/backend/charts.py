@@ -37,6 +37,7 @@ from .models import ResearchLayer
 from .store import Store
 
 DEFAULT_INSTRUMENT = "okx:BTC/USDT"  # Market's exact form for a spot pair: VENUE:BASE/QUOTE
+MAX_CHARTS_PER_WORKSPACE = 8
 
 
 @dataclass
@@ -46,13 +47,16 @@ class Entry:
     revision: int
     document: ChartDocument
     saved_revision: int | None
+    saved_document: ChartDocument | None = None
     undo: list[ChartDocument] = field(default_factory=list)
     redo: list[ChartDocument] = field(default_factory=list)
 
 
 class Charts:
-    def __init__(self, store: Store, market: Market, publish: Callable[[str, dict], None]):
+    def __init__(self, store: Store, market: Market, publish: Callable[[str, dict], None],
+                 layer_store: research.LayerStore | None = None):
         self.store, self.market, self.publish = store, market, publish
+        self.layer_store = layer_store or research.LayerStore(store.path.parent / "research_layers")
         self.entries: dict[str, Entry] = {}
         self.listeners: dict[str, list[Callable[[Entry, ChartDocument], None]]] = {}
         self.changed: list[Callable[[str, str, ChartDocument | None], None]] = []  # alerts follow drawings
@@ -63,12 +67,19 @@ class Charts:
             stored = self.store.chart(chart_id)
             if stored is None:
                 raise ContractError("not_found", t("No chart {chart_id}", chart_id=chart_id))
+            saved_doc = ChartDocument.model_validate(stored["savedDocument"]) if stored["savedDocument"] else None
             entry = self.entries[chart_id] = Entry(chart_id, stored["workspace"], stored["revision"],
                                                    ChartDocument.model_validate(stored["document"]),
-                                                   stored["savedRevision"])
+                                                   stored["savedRevision"], saved_doc)
         if entry.workspace != workspace:
             raise ContractError("not_found", t("No chart {chart_id} in this workspace", chart_id=chart_id))
         return entry
+
+    @staticmethod
+    def is_saved(entry: Entry) -> bool:
+        if entry.saved_revision is None:
+            return False
+        return entry.revision == entry.saved_revision or entry.saved_document == entry.document
 
     @staticmethod
     def state(entry: Entry) -> dict:
@@ -91,7 +102,8 @@ class Charts:
             instrument = (await self.market.instrument(instrument_id))[0] if instrument_id else \
                 await self.default_instrument()
             # An indicator drawn below the price (RSI) comes with its own pane, as when added to a chart.
-            panes = [Pane(id=PRICE_PANE, height=3.0), *(Pane(id=item.paneId) for item in indicators or [] if item.paneId != PRICE_PANE)]
+            extra_panes = list(dict.fromkeys(item.paneId for item in indicators or [] if item.paneId != PRICE_PANE))
+            panes = [Pane(id=PRICE_PANE, height=3.0), *(Pane(id=pane_id) for pane_id in extra_panes)]
             saved_layers = [await self.prepare_layer(layer, instrument) for layer in layers]
             series = self.market.default_series(instrument, timeframe or "1d", import_id=import_id,
                                                 **({"adjustment": layers[0].adjustment} if layers else {}))
@@ -101,7 +113,7 @@ class Charts:
                     old = self.entry(workspace, old_id)
                     if any(item.id in ids for item in old.document.layers):
                         return self.commit_resolved(old, [{"type": "selection.set", "instrument": instrument, "series": series},
-                            *({"type": "layer.set", "layer": layer.model_dump(by_alias=True)} for layer in saved_layers)])
+                            *({"type": "layer.set", "layer": layer.model_dump(mode="json", by_alias=True)} for layer in saved_layers)])
             document = ChartDocument(id=chart_id, instrument=instrument, panes=panes,
                                      layers=saved_layers,
                                      series=series,
@@ -109,7 +121,7 @@ class Charts:
                                      indicators=indicators if indicators is not None else [Indicator.model_validate(
                                          {"id": "volume", "definition": {"source": "builtin", "id": "volume"}})])
         self.store.put_chart(chart_id, workspace, 1, document.model_dump(mode="json", by_alias=True))
-        entry = self.entries[chart_id] = Entry(chart_id, workspace, 1, document, None)
+        entry = self.entries[chart_id] = Entry(chart_id, workspace, 1, document, None, None)
         self.published(entry)
         return self.state(entry)
 
@@ -120,7 +132,13 @@ class Charts:
         if count_bars:
             series = self.market.default_series(instrument, layer.timeframe, adjustment=layer.adjustment)
             await research.history(self.market, instrument, series, start, end)
-        return SavedLayer(**layer.model_dump(by_alias=True), symbol=instrument["displaySymbol"], version=uuid.uuid4().hex)
+        digest = self.layer_store.write(layer)
+        return SavedLayer(
+            id=layer.id, label=layer.label, instrumentId=layer.instrumentId,
+            timeframe=layer.timeframe, adjustment=layer.adjustment,
+            window=layer.window, panes=layer.panes,
+            symbol=instrument["displaySymbol"], version=uuid.uuid4().hex, digest=digest,
+        )
 
     async def resolve(self, document: ChartDocument, commands: list) -> list[dict]:
         """The commands as values; ``selection.set`` and ``comparison.add`` with Market's instrument
@@ -210,9 +228,11 @@ class Charts:
 
     def published(self, entry: Entry) -> None:
         self.publish(entry.workspace, {"type": "chart", "chartId": entry.id, "revision": entry.revision,
-                                       "saved": entry.revision == entry.saved_revision})
+                                       "saved": self.is_saved(entry)})
 
     def save(self, workspace: str, charts: list[dict]) -> None:
+        if len(charts) > MAX_CHARTS_PER_WORKSPACE:
+            raise ContractError("invalid_input", t("A workspace can hold at most {limit} charts", limit=MAX_CHARTS_PER_WORKSPACE))
         kept = {}
         for item in charts:
             entry = self.entry(workspace, item["chartId"])
@@ -230,6 +250,7 @@ class Charts:
             self.drawings_changed(workspace, chart_id, None)
         for entry in kept.values():
             entry.saved_revision = entry.revision
+            entry.saved_document = entry.document
             self.published(entry)
 
     def workspace_closed(self, workspace: str) -> None:

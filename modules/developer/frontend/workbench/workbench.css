@@ -33,7 +33,9 @@
 .developer-project-summary > div { display: grid; grid-template-columns: 10rem minmax(0, 1fr); gap: 12px; }
 .developer-project-summary dd { margin: 0; overflow-wrap: anywhere; }
 .developer-project-options { display: flex; flex-wrap: wrap; gap: 12px; padding-block: 12px; }
-.developer-project-output { white-space: pre-wrap; max-height: 18rem; overflow: auto; }
+.developer-project-output { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow: auto; }
+.developer-sheet-body { display: flex; flex-direction: column; gap: var(--tx-space-3); min-width: 0; }
+.developer-sheet-actions { display: flex; justify-content: flex-end; gap: var(--tx-space-2); }
 .developer-recovery-list .tx-section { padding-inline: 0; }
 .developer-recovery-list .tx-settings-row { gap: var(--tx-space-2); }
 .developer-recovery-list .tx-settings-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

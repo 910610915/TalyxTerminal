@@ -57,9 +57,10 @@ def series_rows(market, value: dict) -> list[dict]:
         if query and query not in symbol.upper() and query not in (record.get("name") or "").upper():
             continue
         calendar = record.get("calendarId", "24_7")
-        step = (timeframe_nanoseconds(key.timeframe) or DAY_NS) if key.timeframe else 1
         first, last = int(pointer["first"]), int(pointer["last"])
-        gaps = Spans.missing(pointer["spans"], first, last + step)
+        # Match Panel._detail's end bound (last + 1) so Library and Detail never disagree on gaps
+        # when daily/imported close_time is shorter than first + DAY_NS.
+        gaps = Spans.missing(pointer["spans"], first, last + 1)
         if record.get("active") is False or record.get("delistedAt") or record.get("retiredAt"):
             status = "delisted"
         elif key.import_id:
@@ -79,7 +80,13 @@ def series_rows(market, value: dict) -> list[dict]:
             "last": time_text(calendar, key.timeframe, last), "gaps": len(gaps), "bytes": int(pointer["bytes"]),
             "source": pointer.get("source"), "status": status, "_first": first, "_last": last, "_record": record,
         })
-    rows.sort(key=lambda r: (r["venue"], r["kind"], r["timeframe"] or "", r["symbol"]))
+    rows.sort(key=lambda r: (
+        r["venue"],
+        r["kind"],
+        (timeframe_nanoseconds(r["timeframe"]) or 0) if r["timeframe"] else 0,
+        r["timeframe"] or "",
+        r["symbol"],
+    ))
     return rows
 
 

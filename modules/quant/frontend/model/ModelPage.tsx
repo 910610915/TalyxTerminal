@@ -74,7 +74,7 @@ export function ModelPage({ctx, api, detail, onDetail, state, update, title, men
         if (page.complete || current === null) return page;
         const byId = new Map(current.items.map(item => [item.id, item]));
         for (const item of page.items) byId.set(item.id, item);
-        return {...page, items: [...byId.values()].sort((a, b) => b.number - a.number), batches: page.batches};
+        return {...page, items: [...byId.values()].sort((a, b) => (b.createdAt - a.createdAt) || (b.number - a.number)), batches: page.batches};
       });
     } catch (reason) {fail(reason);} finally {loading.current = false; if (again.current) {again.current = false; void loadRuns();}}
   }, [mapi, detail.id]);
@@ -94,7 +94,7 @@ export function ModelPage({ctx, api, detail, onDetail, state, update, title, men
   const [view, setView] = useState<"table" | "heatmap">("table");
   const [comparing, setComparing] = useState<string[] | null>(null);
   const [filter, setFilter] = useState("all"), [query, setQuery] = useState(""), [sort, setSort] = useState("ric"), [byBatch, setByBatch] = useState(true);
-  const baseRun = runs.find(run => run.id === compareId) ?? runs.find(run => run.status === "completed") ?? null;
+  const baseRun = runs.find(run => run.id === compareId) ?? runs.find(run => run.status === "completed" && run.kind !== "heldout") ?? null;
   const [now, setNow] = useState(Date.now());
   useEffect(() => {if (!active) return; setNow(Date.now()); const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer);}, [active?.id]);
   void now;

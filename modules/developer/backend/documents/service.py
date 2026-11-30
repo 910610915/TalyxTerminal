@@ -10,7 +10,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from talyx_sdk import ContractError
-from talyx_sdk.i18n import t
+from talyx_sdk.atomic import read_bytes_shared
+from talyx_sdk.i18n import mark, t
 
 from ..projects.service import atomic_json, canonical_uri, file_path
 from .changes import DocumentChanges
@@ -121,12 +122,14 @@ class DocumentService:
                                  "rootUri": canonical_uri(file_path(context["rootUri"])) if (context.get("rootUri") or "").startswith("file:") else None,
                                  "languageMaterials": context.get("languageMaterials", [])}
             return loaded
-        located = self.projects.locate(source["uri"], source.get("projectId"))
-        project_id, path = located["project"]["projectId"], located["path"]
-        stat = disk_stat(self.projects.path(project_id, path))
-        if stat is None:
-            return {"content": "", "version": None, "exists": False, "stat": None}
-        return {**self.projects.read(project_id, path), "stat": stat}
+        def _read_file():
+            located = self.projects.locate(source["uri"], source.get("projectId"))
+            project_id, path = located["project"]["projectId"], located["path"]
+            stat = disk_stat(self.projects.path(project_id, path))
+            if stat is None:
+                return {"content": "", "version": None, "exists": False, "stat": None}
+            return {**self.projects.read(project_id, path), "stat": stat}
+        return await asyncio.to_thread(_read_file)
 
     @staticmethod
     def reloaded(record, loaded):
@@ -275,9 +278,10 @@ class DocumentService:
             source, content = record["source"], record["content"]
             if source["kind"] == "file":
                 project_id, path = self.file_location(record)
-                saved = self.projects.write(project_id, path, content, record["baseVersion"])
+                saved = await asyncio.to_thread(self.projects.write, project_id, path, content, record["baseVersion"])
                 # Commit before the watcher can see the new file, so it is not taken for an external change.
-                self.saved(record["documentId"], content, saved, disk_stat(self.projects.path(project_id, path)), call)
+                stat = await asyncio.to_thread(disk_stat, self.projects.path(project_id, path))
+                self.saved(record["documentId"], content, saved, stat, call)
                 if saved["status"] == "saved":
                     self.changes.remember(call, record, self.record(record["documentId"]), "save")
                 return {**result, "status": saved["status"], "message": saved.get("message")}
@@ -301,29 +305,58 @@ class DocumentService:
             self.commit(current, "changed", "source")
 
     async def revert(self, call_id, direction):
-        writes_source, snapshot = self.changes.read(call_id, direction)
+        writes_source, original, changed = self.changes.read_pair(call_id)
+        snapshot = original if direction == "undo" else changed
         source = snapshot["source"]
         opened = await self.open({"source": source})
         async with self.lock:
             record = copy.deepcopy(self.record(opened["documentId"]))
             if record["readOnly"]:
                 raise ContractError("permission_denied", t("This source is read-only."))
+            current = await self.source_read(source) if writes_source else None
+            user_modified = False
+            if direction == "undo":
+                disk_exists = bool(current and current.get("exists", True))
+                disk_modified = bool(writes_source and current is not None and current["version"] != changed["sourceVersion"])
+                buffer_modified = record["content"] != changed["content"]
+                user_modified = disk_modified or buffer_modified
+                if user_modified:
+                    if source["kind"] == "file":
+                        project, relative = self.file_location(record)
+                        path = self.projects.path(project, relative)
+                        if disk_modified and disk_exists and path.is_file():
+                            disk_bytes = await asyncio.to_thread(read_bytes_shared, path)
+                            self.projects._capture_history(project, relative, disk_bytes, mark("Before AI undo"))
+                        if buffer_modified:
+                            self.projects._capture_history(project, relative, record["content"].encode("utf-8"), mark("Before AI undo"))
+                    redo_snapshot = {
+                        "capturedDocumentId": record["documentId"],
+                        "source": copy.deepcopy(record["source"]),
+                        "name": record["name"],
+                        "version": record["version"],
+                        "content": current["content"] if (disk_modified and not buffer_modified and current is not None) else record["content"],
+                        "baseContent": current["content"] if current is not None else record["baseContent"],
+                        "sourceVersion": current["version"] if current is not None else record["baseVersion"],
+                    }
+                    self.changes.update_redo(call_id, redo_snapshot)
             if writes_source:
-                current = await self.source_read(source)
                 content = snapshot["baseContent"]
                 if source["kind"] == "file":
                     project, relative = self.file_location(record)
                     path = self.projects.path(project, relative)
                     if snapshot["sourceVersion"] is None:
-                        path.unlink(missing_ok=True)
+                        if direction == "undo" and user_modified and path.is_file():
+                            await asyncio.to_thread(self.projects.recycle_file, path)
+                        else:
+                            path.unlink(missing_ok=True)
                         version = None
                     else:
                         disk_text = "\ufeff" + content if content_digest("\ufeff" + content) == snapshot["sourceVersion"] else content
-                        result = self.projects.write(project, relative, disk_text, current["version"])
+                        result = await asyncio.to_thread(self.projects.write, project, relative, disk_text, current["version"])
                         if result["status"] != "saved":
                             raise ContractError("conflict", result["message"])
                         version = result["version"]
-                    record["stat"] = disk_stat(path)
+                    record["stat"] = await asyncio.to_thread(disk_stat, path)
                 else:
                     owner, _, provider = source["providerId"].partition(":")
                     result = await self.developer.extension("document_source", owner, provider, "write", {
@@ -335,6 +368,62 @@ class DocumentService:
                 record.update(baseContent=content, baseVersion=version, externalState="deleted" if version is None else "present")
             record.update(content=snapshot["content"], conflict=False, version=record["version"] + 1)
             self.commit(record, "changed", "source")
+
+    async def discard(self, document_id: str) -> dict:
+        """Discard unsaved edits for a document; if its backing source is gone, purge the orphaned recovery entry."""
+        async with self.lock:
+            record = copy.deepcopy(self.record(document_id))
+            try:
+                external = await self.source_read(record["source"])
+            except (ContractError, OSError):
+                self._purge_record(document_id)
+                return {"documentId": document_id, "discarded": True, "removed": True}
+            if not external.get("exists", True):
+                self._purge_record(document_id)
+                return {"documentId": document_id, "discarded": True, "removed": True}
+            record.update(
+                baseContent=external["content"],
+                baseVersion=external["version"],
+                conflict=False,
+                stat=external.get("stat"),
+                externalState="present",
+            )
+            if record["content"] != external["content"]:
+                record.update(content=external["content"], version=record["version"] + 1)
+            self.commit(record, "resolved", "user")
+            return {"documentId": document_id, "discarded": True, "removed": False}
+
+    def _purge_record(self, document_id: str) -> None:
+        self.records.pop(document_id, None)
+        path = self.root / (document_id.split(":")[1] + ".json")
+        path.unlink(missing_ok=True)
+
+    async def forget_workspace(self, workspace: str) -> None:
+        """Remove unsaved recovery entries belonging to a deleted or discarded workspace."""
+        ws_folder: Path | None = None
+        if getattr(self.developer, "ctx", None) is not None and getattr(self.developer.ctx, "platform", None) is not None:
+            try:
+                folder = await self.developer.ctx.platform.workspace_folder(workspace)
+                if folder:
+                    ws_folder = Path(folder).resolve()
+            except (ContractError, OSError, AttributeError):
+                ws_folder = None
+        async with self.lock:
+            stale_ids = []
+            for doc_id, record in list(self.records.items()):
+                source = record.get("source") or {}
+                if source.get("kind") == "contribution":
+                    target = source.get("target") or {}
+                    if isinstance(target, dict) and target.get("workspaceId") == workspace:
+                        stale_ids.append(doc_id)
+                elif ws_folder is not None and record.get("uri", "").startswith("file:"):
+                    try:
+                        if file_path(record["uri"]).resolve().is_relative_to(ws_folder):
+                            stale_ids.append(doc_id)
+                    except (ContractError, OSError):
+                        pass
+            for doc_id in stale_ids:
+                self._purge_record(doc_id)
 
     async def versions(self, document_id):
         record = self.record(document_id)
@@ -366,30 +455,27 @@ class DocumentService:
 
     async def refresh(self):
         """Reread files whose size or modification time changed on disk."""
-        paths = {}
-        for record in list(self.records.values()):
-            if record["source"]["kind"] != "file" or record["source"].get("projectId") in self.projects.removed_projects:
-                continue
-            try:
-                project_id, path = self.file_location(record)
-                paths[record["documentId"]] = self.projects.path(project_id, path)
-            except (ContractError, OSError) as exc:
-                paths[record["documentId"]] = exc
+        candidates = [
+            (record["documentId"], record["uri"], record["source"].get("projectId"))
+            for record in list(self.records.values())
+            if record["source"]["kind"] == "file" and record["source"].get("projectId") not in self.projects.removed_projects
+        ]
 
         def file_stats():
             stats = {}
-            for doc_id, path in paths.items():
-                if isinstance(path, Path):
-                    try:
-                        stats[doc_id] = disk_stat(path)
-                    except OSError as exc:
-                        stats[doc_id] = exc
-                else:
-                    stats[doc_id] = path
+            for doc_id, uri, project_id in candidates:
+                try:
+                    located = self.projects.locate(uri, project_id)
+                    path = self.projects.path(located["project"]["projectId"], located["path"])
+                    stats[doc_id] = disk_stat(path)
+                except (ContractError, OSError) as exc:
+                    stats[doc_id] = exc
             return stats
 
         for document_id, stat in (await asyncio.to_thread(file_stats)).items():
             async with self.lock:
+                if document_id not in self.records:
+                    continue
                 record = self.record(document_id)
                 if stat == record["stat"] and record["error"] is None:
                     continue

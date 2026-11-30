@@ -93,8 +93,10 @@ def test_the_queue_shows_runs_publications_library_updates_and_the_next_round(tm
         world.queue.limit = asyncio.Semaphore(2)  # the machine has places for two
         world.world.gate = asyncio.Event()
         round_ = asyncio.create_task(world.loop.cycle())
-        for _ in range(20):
-            await asyncio.sleep(0)
+        for _ in range(200):
+            if len(quant.queue()["jobs"]) >= 5:
+                break
+            await asyncio.sleep(0.01)
         seen = quant.queue()
         world.world.gate.set()
         await round_

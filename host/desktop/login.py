@@ -6,6 +6,21 @@ import sys
 from pathlib import Path
 
 
+def _ensure_stdio(data_root: Path):
+    if sys.stdin is None:
+        sys.stdin = open(os.devnull, encoding="utf-8")
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            data_root.mkdir(parents=True, exist_ok=True)
+            log = (data_root / "desktop.log").open("a", encoding="utf-8", buffering=1)
+        except OSError:
+            log = open(os.devnull, "w", encoding="utf-8")
+        if sys.stdout is None:
+            sys.stdout = log
+        if sys.stderr is None:
+            sys.stderr = log
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", required=True)
@@ -16,6 +31,7 @@ def main():
     os.chdir(root)
     sys.path.insert(0, str(root))
     data_root = Path(args.data_root).resolve()
+    _ensure_stdio(data_root)
     if data_root == (root / "data/store").resolve():
         os.environ.pop("TALYX_DATA_DIR", None)
     else:

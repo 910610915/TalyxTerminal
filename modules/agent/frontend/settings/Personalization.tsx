@@ -7,6 +7,14 @@ import type { AgentMemory } from "../data/types";
 import { settingsScope } from "./DefaultsPage";
 import { errorText } from "./shared";
 
+const sourceLabels: Record<string, string> = {
+  user: t("Added by you"),
+  inference: t("From chat"),
+  assistant: t("From chat"),
+  conversation: t("From chat"),
+  bot: t("From bot"),
+};
+
 export function Personalization({ctx}:{ctx:ModuleContext}) {
   const client = useMemo(()=>new AgentClient(ctx),[ctx]), scope = settingsScope(ctx);
   const [text,setText] = useState(""), [saved,setSaved] = useState<string|null>(null), [notes,setNotes] = useState<AgentMemory[]>([]);
@@ -24,7 +32,7 @@ export function Personalization({ctx}:{ctx:ModuleContext}) {
     {items.map(note=><div key={note.id} className="sm-note">{editing===note.id
       ? <TxTextarea rows={2} autoFocus className="sm-note-edit" value={body} onChange={e=>setBody(e.target.value)}
           onBlur={()=>{setEditing(null);if(body!==note.body)run(client.memoryEdit(note.id,note.revision,body).then(readNotes));}}/>
-      : <div className="sm-note-copy"><span className="sm-note-text">{note.body}</span><span className="sm-note-from">{note.sourceKind} · {new Date(note.createdAt*1000).toLocaleDateString(intlLocale())}</span></div>}
+      : <div className="sm-note-copy"><span className="sm-note-text">{note.body}</span><span className="sm-note-from">{sourceLabels[note.sourceKind] ?? note.sourceKind} · {new Date(note.createdAt*1000).toLocaleDateString(intlLocale())}</span></div>}
       <TxIconButton size="sm" icon="edit" label={t("Edit")} onClick={()=>{setEditing(note.id);setBody(note.body);}}/>
       <TxIconButton size="sm" icon="trash" label={t("Delete")} onClick={()=>setRemove([note])}/></div>)}</TxSettingsGroup>;
   const currentId = ctx.workspace.identity.get()?.workspaceId;
@@ -42,17 +50,17 @@ export function Personalization({ctx}:{ctx:ModuleContext}) {
         onChange={e=>setText(e.target.value)} onBlur={()=>{if(text!==saved)run(client.settings<string>("instructions",{scope,text}).then(setSaved));}}/></section>
     {scope==="global"&&list(t("About you"),notes.filter(n=>n.workspaceId===null))}
     {list(scope==="workspace"?t("Remembered in this workspace"):t("This workspace")+(workspace?" · "+workspace:""),notes.filter(n=>n.workspaceId!==null))}
-    <TxDialog open={remove!==null} onOpenChange={v=>{if(!v)setRemove(null);}} title={t("Delete these memories?")} footer={<>
+    <TxDialog open={remove!==null} onOpenChange={v=>{if(!v)setRemove(null);}} title={remove?.length === 1 ? t("Delete this memory?") : t("Delete these memories?")} footer={<>
       <TxButton onClick={()=>setRemove(null)}>{t("Cancel")}</TxButton><TxButton variant="primary" onClick={()=>{const rows=remove??[];setRemove(null);
         run((async()=>{try{for(const n of rows)await client.memoryEdit(n.id,n.revision,n.body,true);}finally{await readNotes();}})());}}>{t("Delete")}</TxButton></>}/>
   </TxSettingsPage>;
 }
 
 type Folder = {id:string; path:string; writable:boolean};
-type Folders = {folders:Folder[];workspaceFolder:string|null};
+type Folders = {folders:Folder[];workspaceFolder:string|null;workspaceName?:string|null};
 export function Knowledge({ctx}:{ctx:ModuleContext}) {
   const client=useMemo(()=>new AgentClient(ctx),[ctx]);
-  const [data,setData]=useState<Folders>({folders:[],workspaceFolder:null}),[adding,setAdding]=useState(false),[path,setPath]=useState(""),[error,setError]=useState("");
+  const [data,setData]=useState<Folders>({folders:[],workspaceFolder:null,workspaceName:null}),[adding,setAdding]=useState(false),[path,setPath]=useState(""),[error,setError]=useState("");
   const request=(op:string,args={})=>client.settings<Folders>(op,args).then(v=>{setData(v);setError("");}).catch(e=>setError(errorText(e)));
   useEffect(()=>{void request("folders");},[client]);
   return <TxSettingsPage>{error&&<TxAlert title={t("Knowledge folders")}>{error}</TxAlert>}
@@ -61,7 +69,7 @@ export function Knowledge({ctx}:{ctx:ModuleContext}) {
         <div className="sm-control"><TxSegmented label={t("{path} access", { path: f.path })} size="sm" value={f.writable?"write":"read"}
           onChange={v=>void request("folder_access",{id:f.id,writable:v==="write"})} options={[{value:"read",label:t("Read only")},{value:"write",label:t("Read and write")}]}/>
           <TxIconButton size="sm" icon="trash" label={t("Remove {path}", { path: f.path })} onClick={()=>void request("unbind_folder",{id:f.id})}/></div></TxRow>)}</TxSettingsGroup>
-    {data.workspaceFolder && <TxSettingsGroup title={t("This workspace")}><TxRow icon="folder" title={<span className="sm-path">{data.workspaceFolder}</span>} detail={t("Read and write")}>
+    {data.workspaceFolder && <TxSettingsGroup title={t("This workspace")}><TxRow icon="folder" title={<span className="sm-path" title={data.workspaceFolder}>{data.workspaceName || t("Workspace folder")}</span>} detail={t("Read and write")}>
       <TxButton size="sm" onClick={()=>void request("open_folder")}>{t("Open")}</TxButton></TxRow></TxSettingsGroup>}
     <TxDialog open={adding} onOpenChange={setAdding} title={t("Add folder")} footer={<>
       <TxButton onClick={()=>setAdding(false)}>{t("Cancel")}</TxButton><TxButton variant="primary" disabled={!path.trim()} onClick={()=>{setAdding(false);void request("bind_folder",{path:path.trim(),writable:false});}}>{t("Add folder")}</TxButton></>}>

@@ -18,12 +18,14 @@ const PAGES: { id: Page; label: string }[] = [
 const TEMPLATE_KEYS = ["appearance", "precision", "scales", "statusLine", "alertLine"] as const;
 
 export function ChartSettings({ ctx, panelId, chartId }: { ctx: ModuleContext; panelId: string; chartId: string }) {
-  const display = useStore(state => state.charts[chartId]?.chart?.document.display);
+  const document = useStore(state => state.charts[chartId]?.chart?.document);
+  const display = document?.display;
   const original = useRef(display);
   const [page, setPage] = useState<Page>("symbol");
   const close = () => openOverlay(panelId, null);
-  if (!display) return null;
+  if (!display || !document) return null;
   const update = (patch: Partial<Display>) => void commit(ctx, chartId, [{ type: "display.update", patch }]);
+  const setAnchor = (adjustmentAnchor: "latest" | "earliest") => void commit(ctx, chartId, [{ type: "selection.set", adjustmentAnchor }]);
   const cancel = () => {
     if (JSON.stringify(original.current) !== JSON.stringify(display)) void commit(ctx, chartId, [{ type: "display.replace", display: original.current! }]);
     close();
@@ -41,7 +43,7 @@ export function ChartSettings({ ctx, panelId, chartId }: { ctx: ModuleContext; p
         {PAGES.map(item => <TxButton key={item.id} variant="row" size="sm" aria-current={page === item.id} onClick={() => setPage(item.id)}>{item.label}</TxButton>)}
       </nav>
       <div className="chart-form chart-settings-page">
-        {page === "symbol" && <SymbolPage display={display} update={update} />}
+        {page === "symbol" && <SymbolPage display={display} update={update} series={document.series} onAnchor={setAnchor} />}
         {page === "status" && <Checks values={display.statusLine} onChange={statusLine => update({ statusLine })} items={[
           ["title", t("Symbol")], ["ohlc", t("OHLC values")], ["change", t("Bar change values")], ["volume", t("Volume")],
           ["indicatorArguments", t("Indicator arguments")], ["indicatorValues", t("Indicator values")],
@@ -71,10 +73,15 @@ function ColorPair({ label, up, down, onChange }: { label: string; up: string; d
   </TxField>;
 }
 
-function SymbolPage({ display, update }: { display: Display; update(patch: Partial<Display>): void }) {
+function SymbolPage({ display, update, series, onAnchor }: {
+  display: Display; update(patch: Partial<Display>): void;
+  series: { adjustment?: string; adjustmentAnchor?: string | null };
+  onAnchor(anchor: "latest" | "earliest"): void;
+}) {
   const look = display.appearance ?? {}, colors = chartColorsWith(look);
   const set = (change: Appearance) => update({ appearance: { ...look, ...change } });
   const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const adjustable = series.adjustment === "split" || series.adjustment === "split_dividend";
   return <>
     <ColorPair label={t("Body")} up={colors.up} down={colors.down} onChange={(up, down) => set({ up, down })} />
     <ColorPair label={t("Borders")} up={colors.borderUp} down={colors.borderDown} onChange={(borderUp, borderDown) => set({ borderUp, borderDown })} />
@@ -92,6 +99,13 @@ function SymbolPage({ display, update }: { display: Display; update(patch: Parti
         {[...new Set([local, ...ZONES])].map(zone => <option key={zone} value={zone}>{zone.replace(/_/g, " ")}</option>)}
       </TxSelect>
     </TxField>
+    {adjustable && <TxField label={t("Adjustment anchor")} layout="inline">
+      <TxSelect aria-label={t("Adjustment anchor")} value={series.adjustmentAnchor === "earliest" ? "earliest" : "latest"}
+        onChange={event => onAnchor(event.target.value as "latest" | "earliest")}>
+        <option value="latest">{t("Latest (forward-adjusted)")}</option>
+        <option value="earliest">{t("Earliest (back-adjusted)")}</option>
+      </TxSelect>
+    </TxField>}
   </>;
 }
 

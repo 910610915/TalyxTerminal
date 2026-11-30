@@ -150,8 +150,11 @@ class IdentityStore:
                           "where c.market=? and c.code=? collate nocase order by c.start", (market, code)).fetchall()
         if len(rows) == 1:
             start, end, id_, first_seen = rows[0]
-            if start == first_seen and end is None and not self.record(id_).get("listedFrom") and len(self.codes(id_)) == 1:
-                # A current directory entry with no effective date starts at discovery in the code index.
+            rec = self.record(id_)
+            if end is None and not (rec and rec.get("listedFrom")) and len(self.codes(id_)) == 1 and (
+                start == first_seen or (rec and rec.get("name") is None)
+            ):
+                # A current directory entry or user-imported listing without a fixed listing date accepts earlier history.
                 return [(-FAR, None, self.survivor(id_))]
         return [(lo, hi, self.survivor(id_)) for lo, hi, id_, _ in rows]
 

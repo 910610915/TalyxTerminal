@@ -409,7 +409,7 @@ def _actions_rows(events: dict, calendar: str, raw_daily: bars.Columns) -> list[
     for item in (events.get("dividends") or {}).values():
         day = calendars.trading_day(calendar, np.asarray([int(item["date"]) * NS], dtype=np.int64))
         ex = int(calendars.local_midnight(calendar, day)[0])
-        later = ratios[split_times > ex].prod() if len(ratios) else 1.0
+        later = ratios[split_times >= ex].prod() if len(ratios) else 1.0
         rows.append({"exDate": str(ex), "kind": "cash_dividend", "ratio": None,
                      "amount": _text(round(float(item["amount"]) * later, 6)), "knownAt": str(ex)})
     rows.sort(key=lambda r: (int(r["exDate"]), r["kind"]))

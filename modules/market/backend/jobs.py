@@ -15,7 +15,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import shutil
 import time
 import uuid
@@ -24,6 +23,7 @@ from typing import Any
 
 import numpy as np
 import orjson
+from talyx_sdk.atomic import write_atomic
 from talyx_sdk.i18n import t
 
 from vocabulary.identity import normalize_timeframe
@@ -115,9 +115,7 @@ class Jobs:
 
     def save(self, job: Job) -> None:
         path = self.root / f"{job.id}.json"
-        temporary = path.with_suffix(".tmp")
-        temporary.write_bytes(orjson.dumps(job.record))
-        os.replace(temporary, path)
+        write_atomic(path, orjson.dumps(job.record))
 
     def list(self, workspace_id: str | None) -> list[dict]:
         return [job.record for job in sorted(self.jobs.values(), key=lambda j: j.record["createdAt"], reverse=True)
@@ -155,14 +153,29 @@ class Jobs:
         return self.result(job)
 
     async def create(self, value: dict, key: str, *, workspace_id: str | None) -> Job:
-        job = await self.prepare(value, key, workspace_id=workspace_id)
-        # Planning every item reads its stored pointer: a thousand files, in a worker, not on the event loop.
-        await in_worker(self.check_space, job)
+        # Register a placeholder job before slow index expansion so the panel shows progress immediately.
+        job_id = "job_" + uuid.uuid4().hex
+        placeholder = Job({
+            "jobId": job_id, "key": key, "request": value, "createdAt": now_ns(),
+            "workspaceId": workspace_id, "state": "queued",
+            "start": instant(value.get("start")), "end": instant(value.get("end"), end=True),
+            "environment": value.get("environment", "production"), "items": [],
+            "unmappedMembers": 0, "expansionFailures": [], "waitingFor": None,
+            "waitingUntil": None, "interruption": None,
+        })
+        self.jobs[job_id] = placeholder
+        try:
+            job = await self.prepare(value, key, workspace_id=workspace_id, job_id=job_id)
+            # Planning every item reads its stored pointer: a thousand files, in a worker, not on the event loop.
+            await in_worker(self.check_space, job)
+        except BaseException:
+            self.jobs.pop(job_id, None)
+            raise
         self.jobs[job.id] = job
         self.save(job)
         return job
 
-    async def prepare(self, value: dict, key: str, *, workspace_id: str | None) -> Job:
+    async def prepare(self, value: dict, key: str, *, workspace_id: str | None, job_id: str | None = None) -> Job:
         start = instant(value.get("start"))
         end = instant(value.get("end"), end=True)
         environment = value.get("environment", "production")
@@ -179,7 +192,7 @@ class Jobs:
                 items.append({"id": item_id(instrument["instrumentId"], name), "target": label,
                               "instrument": instrument, "kind": kind, "name": name, "state": "pending",
                               "rows": 0, "bytes": 0, "problem": None})
-        record = {"jobId": "job_" + uuid.uuid4().hex, "key": key, "request": value, "createdAt": now_ns(),
+        record = {"jobId": job_id or ("job_" + uuid.uuid4().hex), "key": key, "request": value, "createdAt": now_ns(),
                   "workspaceId": workspace_id, "state": "queued",
                   "start": start, "end": end, "environment": environment, "items": items,
                   "unmappedMembers": unmapped, "expansionFailures": failures, "waitingFor": None,
@@ -515,8 +528,9 @@ class Jobs:
 
     def resume(self, job_id: str) -> None:
         job = self.get(job_id)
-        if job.record["state"] != "interrupted":
+        if job.record["state"] not in ("interrupted", "cancelled"):
             raise MarketError("conflict", t("Only interrupted downloads can be resumed"))
+        job.done.clear()
         self.start(job)
 
     async def cancel(self, job_id: str) -> None:

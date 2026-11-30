@@ -6,7 +6,7 @@ import json
 import sys
 from datetime import timedelta
 
-from mcp import ClientSession
+from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamablehttp_client
 
 
@@ -17,17 +17,17 @@ async def run(url):
             print(json.dumps({"ready": True}), flush=True)
             while line := await asyncio.to_thread(sys.stdin.readline):
                 request = json.loads(line)
-                if request["op"] == "list":
-                    result = await session.list_tools()
-                    output = result.model_dump(mode="json") if request.get("full") else {"tools": [tool.name for tool in result.tools]}
-                elif request["op"] == "call":
-                    result = await session.call_tool(request["name"], request.get("arguments", {}))
-                    output = result.model_dump(mode="json")
-                elif request["op"] == "resource":
-                    result = await session.read_resource(request["uri"])
-                    output = result.model_dump(mode="json")
-                else:
-                    raise ValueError("op must be list, call or resource")
+                try:
+                    if request["op"] == "list":
+                        result = await session.list_tools()
+                        output = result.model_dump(mode="json") if request.get("full") else {"tools": [tool.name for tool in result.tools]}
+                    elif request["op"] == "call":
+                        result = await session.call_tool(request["name"], request.get("arguments", {}))
+                        output = result.model_dump(mode="json")
+                    else:
+                        output = {"error": "op must be list or call"}
+                except McpError as exc:
+                    output = {"error": str(exc)}
                 print(json.dumps(output, ensure_ascii=False), flush=True)
 
 

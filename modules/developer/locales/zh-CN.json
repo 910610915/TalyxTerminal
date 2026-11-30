@@ -16,7 +16,6 @@
   "Choose a source or an open document.": "选择来源或已打开的文档。",
   "Choose an available document source provider.": "选择可用的文档来源提供方。",
   "Choose an existing file to open in the editor.": "选择要在编辑器中打开的现有文件。",
-  "Choose how to handle unsaved documents in Developer.": "选择如何处理开发工具中未保存的文档。",
   "Choose how to remove this project.": "选择如何移除此项目。",
   "Choose to keep your edits or use the external version.": "选择保留你的修改或使用外部版本。",
   "Close": "关闭",
@@ -151,7 +150,7 @@
   "This application, home or drive directory cannot be moved to the Recycle Bin.": "此应用目录、用户主目录或驱动器根目录不能移到回收站。",
   "This checkpoint submission already captured a different document selection. Use a new submission identity.": "此提交已捕获另一组文档，请使用新的提交标识。",
   "This context grants access only to the selected reference file.": "当前上下文仅可访问选中的参考文件。",
-  "This deletes {directory}, the module's source with it.": "这将删除 {directory} 及其中的模块源码。",
+  "This deletes {name} and its module folder from TALYX.": "这将从 TALYX 中删除 {name} 及其模块文件夹。",
   "This directory contains protected application, installed module or system data.": "此目录包含受保护的应用、已安装模块或系统数据。",
   "This directory is unavailable.": "此目录不可用。",
   "This document is no longer open.": "此文档已关闭。",
@@ -240,5 +239,10 @@
   "No project": "未选择项目",
   "No file": "未打开文件",
   "{project} · {file} · unsaved changes": "{project} · {file} · 未保存的更改",
-  "{project} · {file}": "{project} · {file}"
+  "{project} · {file}": "{project} · {file}",
+  "Before AI undo": "AI 撤销前",
+  "Full output": "完整输出",
+  "Open a folder or create a new TALYX module from the project menu.": "从项目菜单打开文件夹，或新建一个 TALYX 模块。",
+  "Save or discard unsaved documents in Developer before closing.": "关闭前请保存或放弃开发工具中未保存的文档。",
+  "{name} reloaded": "{name} 已重新加载"
 }

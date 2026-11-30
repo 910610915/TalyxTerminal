@@ -169,6 +169,13 @@ class AgentService:
                 "openTargets": [target for panel in shown for target in panel["view"].get("openTargets", [])],
                 "observedAt": time.time()}
 
+    @staticmethod
+    def _is_skill_target(target) -> bool:
+        if not isinstance(target, str) or not target.strip():
+            return False
+        normalized = "/" + target.strip().replace("\\", "/").lstrip("/")
+        return normalized in {"/skills", "/workspace/skills"} or normalized.startswith(("/skills/", "/workspace/skills/"))
+
     def decision(self, turn, action, effects, *, target=None):
         """Apply the conversation's permission to the selected operation."""
         value = proposal(effects)
@@ -177,6 +184,8 @@ class AgentService:
             return "run"
         if conversation.get("planMode"):
             return "refuse"
+        if action in {"write_file", "edit_file", "delete"} and self._is_skill_target(target):
+            return "ask"
         if conversation["permission"] == "full" or self.permissions.allows(self.permission_owner(conversation), action, value):
             return "run"
         if conversation["permission"] == "read_only":
@@ -292,6 +301,7 @@ class AgentService:
         conversation = self.store.conversation(conversation_id, workspace)
         if conversation["modelId"] is None:
             raise ContractError("model_missing", t("Choose a model for this run"))
+        self.catalogue.model(conversation["modelId"])
         identity = self.store.tool_identity("wake", {"text": text, "cause": cause})
         with self.store.transaction():
             previous = self.store.sent_request(conversation_id, request_id, identity)
@@ -394,18 +404,25 @@ class AgentService:
         active = self.store.active(conversation_id)
         if active is not None and supplemental and active["state"] != "stopping":
             with self.store.transaction():
-                if active["state"] == "waiting_approval":
-                    # Typing while an approval waits answers it: the action is denied.
-                    for row in self.store.db.execute("SELECT value FROM approvals WHERE turn_id=? AND state='waiting'", (active["id"],)).fetchall():
-                        approval = json.loads(row[0])
-                        self.store.decide(approval["id"], workspace, approval["version"], "deny", text)
+                waiting = self.store.db.execute(
+                    "SELECT value FROM approvals WHERE turn_id=? AND state='waiting'", (active["id"],)
+                ).fetchall()
+                for row in waiting:
+                    approval = json.loads(row[0])
+                    self.store.decide(
+                        approval["id"],
+                        workspace,
+                        approval["version"],
+                        "deny",
+                        "The user sent a new message instead of approving this action.",
+                    )
                 updated = self.store.supplement(active["id"], text, view=view, attachments=[item["id"] for item in selected])
                 self.record_user({**active, **updated["inbox"][-1]})
-            if active["state"] in {"waiting_business", "waiting_approval"}:
+            if active["state"] in {"waiting_business", "waiting_approval"} or waiting:
                 if active["state"] == "waiting_business":
                     with self.store.transaction():
                         self.store.save_turn({**self.store.turn(active["id"]), "state": "queued", "businessContinuation": True})
-                self.schedule(conversation_id, resume=active["state"] == "waiting_approval")
+                self.schedule(conversation_id, resume=bool(waiting) or active["state"] == "waiting_approval")
             return self.store.turn(active["id"])
         with self.store.transaction():
             turn = self.store.new_turn(conversation_id, workspace, text, view=view, attachments=[item["id"] for item in selected])
@@ -418,12 +435,8 @@ class AgentService:
         self.knowledge.queue_compact(turn, turn)
 
     @staticmethod
-    def input_source(kind, identity, text):
-        from .table_inputs import table_facts
-        source = f"{kind}:{identity}"
-        facts = table_facts(text)
-        return ("Source for run_python stdin_source: " + source +
-                ("\nExact CSV/TSV counts (header excluded): " + encode(facts) if facts else ""))
+    def input_source(kind, identity, text=None):
+        return f"Source for run_python stdin_source: {kind}:{identity}"
 
     async def input_messages(self, turn, conversation, model):
         checkpoint_id = await self.history.checkpoint(conversation["id"])
@@ -566,6 +579,7 @@ class AgentService:
                             current = self.store.turn(turn["id"])
                             self.store.save_turn({**current, "activeSeconds": used_seconds + time.monotonic() - started})
                 if not completed:
+                    self.changes.card(turn)
                     return
                 self.changes.card(turn)
                 self.store.state(turn["id"], "completed")
@@ -579,20 +593,25 @@ class AgentService:
                         queued = self.store.new_turn(conversation_id, turn["workspaceId"], first)
                         self.record_user(queued)
             except TimeoutError:
+                self.store.invalidate_approvals(turn["id"], "This turn timed out; its approval is no longer valid")
                 error = {"code": "run_timeout", "message": t("This background run reached its working time limit.")}
                 self.store.state(turn["id"], "failed", error=error)
                 self.runtime_card(turn, {"id": "error_" + turn["id"], "type": "error", **error})
+                self.changes.card(turn)
             except ContextOverflowError:
                 failure = {"code": "context_window_exceeded", "message": t("The request and selected tools do not fit this model's context window. Reduce the input or choose a larger window.")}
                 self.store.state(turn["id"], "failed", error=failure)
                 self.store.card(conversation_id, turn["id"], {"id": "error_" + turn["id"], "type": "error", **failure})
+                self.changes.card(turn)
             except asyncio.CancelledError:
                 self.store.state(turn["id"], "cancelled" if turn["id"] in self.stopping else "interrupted")
+                self.changes.card(turn)
                 raise
             except ContractError as error:
                 self.store.state(turn["id"], "budget_exceeded" if error.code == "budget_exceeded" else "failed", error=error.to_dict())
                 self.store.card(conversation_id, turn["id"], {"id": "error_" + turn["id"], "type": "error", "code": error.code,
                     "message": error.message, "details": error.details})
+                self.changes.card(turn)
                 if error.code == "budget_exceeded" and self.usage.claim_limit_notification():
                     await self.ctx.call("platform.notifications.toast", {"title": t("Agent spending limit reached"),
                         "message": t("Priced model requests have reached this month's spending limit.")}, workspace=turn["workspaceId"])
@@ -600,10 +619,12 @@ class AgentService:
                 failure = provider_error(error)
                 self.store.state(turn["id"], "failed", error=failure)
                 self.store.card(conversation_id, turn["id"], {"id": "error_" + turn["id"], "type": "error", **failure})
+                self.changes.card(turn)
             except GraphRecursionError:
                 failure = {"code": "step_limit", "message": t("The agent reached its turn step limit; review its completed work before continuing")}
                 self.store.state(turn["id"], "failed", error=failure)
                 self.store.card(conversation_id, turn["id"], {"id": "error_" + turn["id"], "type": "error", **failure})
+                self.changes.card(turn)
             finally:
                 # What this pass of the run kept in memory; a later pass reads its steps back from the card.
                 self.steps.pop(turn["id"], None)
@@ -648,8 +669,22 @@ class AgentService:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        rewind_checkpoint = None
+        should_rewind = False
         for turn in turns:
+            saved = self.store.turn(turn["id"])
+            if not should_rewind and "preCheckpointId" in saved:
+                should_rewind = True
+                rewind_checkpoint = saved["preCheckpointId"]
+            if saved.get("interrupts"):
+                with self.store.transaction():
+                    self.store.save_turn({**saved, "interrupts": {}})
             self.store.state(turn["id"], "cancelled")
+            self.changes.card(saved)
+        if should_rewind:
+            await self.history.rewind_to_checkpoint(conversation_id, rewind_checkpoint)
+        elif turns:
+            await self.history.ensure_clean_head(conversation_id)
         for turn_id in pending:
             await self.stop_turn_business(self.store.turn(turn_id))
         return self.store.turn(pending[-1]) if pending else {"state": "idle"}
@@ -711,6 +746,11 @@ class AgentService:
                 profile = await self.profiles.read(turn)
                 action = next((item for item in profile["tools"] if item["action"] == business["action"]), {})
                 self.result_summary(turn, observed["result"], action.get("summaryPaths", []))
+                if business["status"] == "completed":
+                    try:
+                        await self.changes.collect(turn, business["action"], call_id, record_empty=False)
+                    except Exception:
+                        pass
                 self.completions.put(turn, call_id, observed)
 
         async def read_original():

@@ -90,10 +90,11 @@ def test_deleting_a_workspace_recycles_the_folder_talyx_made_last_and_keeps_a_bo
 
         desk, snapshot = await workspace("Desk")
         own = Path((await app.workspaces.folder(desk))["path"])
+        assert await app.deletion_preview(desk) == []
         (own / "notes").mkdir()
         (own / "AGENTS.md").write_text("Use daily bars", encoding="utf-8")
         (own / "notes" / "btc.md").write_text("Breakout", encoding="utf-8")
-        assert await app.deletion_preview(desk) == [f"Workspace folder · {own} (2 files)"]
+        assert await app.deletion_preview(desk) == ["Workspace folder (2 files)"]
 
         # The folder is only moved once the other cleanup succeeded, and a failed move is reported.
         cleanup = app.settings.delete_workspace

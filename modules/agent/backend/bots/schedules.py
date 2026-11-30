@@ -12,12 +12,21 @@ from talyx_sdk.i18n import t
 def next_due(rule, zone, start, after):
     try:
         tz = ZoneInfo(zone)
-        local_start = datetime.fromtimestamp(start, tz).replace(microsecond=0)
+        local_start = datetime.fromtimestamp(start, tz).replace(tzinfo=None, microsecond=0)
         now = datetime.fromtimestamp(after, UTC).astimezone(tz)
+        now_naive = now.replace(tzinfo=None)
         recurrence = rrulestr(rule, dtstart=local_start)
-        for occurrence in recurrence.xafter(now):
-            if datetime_exists(occurrence) and occurrence.timestamp() > after:
-                return occurrence.timestamp()
+        for occurrence in recurrence.xafter(now_naive, inc=True):
+            for fold in (0, 1):
+                zoned = occurrence.replace(tzinfo=tz, fold=fold)
+                if not datetime_exists(zoned):
+                    break
+                # Avoid emitting twice on non-ambiguous times where fold=1 has the same UTC offset.
+                if fold == 1 and zoned.utcoffset() == occurrence.replace(tzinfo=tz, fold=0).utcoffset():
+                    break
+                ts = zoned.timestamp()
+                if ts > after:
+                    return ts
         return None
     except (ValueError, TypeError, ZoneInfoNotFoundError, OverflowError) as exc:
         raise ContractError(

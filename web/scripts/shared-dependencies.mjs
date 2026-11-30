@@ -24,7 +24,7 @@ export async function sharedAssets(environment = "production") {
   const pending = (async () => {
     const modules = [
       `import value from "react"; export default value; export const {${Object.keys(require("react")).filter(k => k !== "default").join(",")}} = value;`,
-      `import value from "react-dom"; import client from "react-dom/client"; export default value; export const {${Object.keys(require("react-dom")).filter(k => k !== "default" && k !== "createRoot" && k !== "hydrateRoot").join(",")}} = value; export const {createRoot, hydrateRoot} = client;`,
+      `import value from "react-dom"; import client from "react-dom/client"; export default value; export const {${Object.keys(require("react-dom")).filter(k => k !== "default" && k !== "createRoot" && k !== "hydrateRoot").join(",")}} = value; export const {hydrateRoot} = client; const _faultSym = Symbol.for("talyx.panelFaultHandlers"); function _findFault(node) { const map = globalThis[_faultSym]; let cur = node; while (cur && map) { const fn = map.get(cur); if (fn) return fn; cur = cur.parentNode || cur.host || null; } return null; } export function createRoot(container, options) { const report = _findFault(container); if (!report) return client.createRoot(container, options); const prev = options && options.onUncaughtError; return client.createRoot(container, { ...options, onUncaughtError(error, info) { report(error instanceof Error ? error.message : String(error)); if (prev) prev(error, info); } }); }`,
       `import value from "react/jsx-runtime"; export default value; export const {Fragment, jsx, jsxs} = value;`,
       null, null,
     ];

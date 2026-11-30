@@ -150,3 +150,46 @@ def test_per_share_commission_cap_and_same_session_resale(mode):
         commission={'rate': '0', 'perShare': '.005', 'minimum': '1', 'maximumRate': '.01'})
     assert [Decimal(fill['fee']) for fill in result['fills']] == [Decimal('.5'), Decimal('.5')]
     assert Decimal(result['balance']) == 99999
+
+
+@pytest.mark.parametrize('mode', ['backtest', 'sandbox'])
+def test_us_margin_allows_short_while_cn_t1_still_forbids_short(mode):
+    us = scenario(mode, [[0, '100.00', '1000'], [0, '95.00', '1001']],
+        [action(0, 'SELL', 100, 'short'), action(1, 'BUY', 100, 'cover')],
+        resale=0, noLimits=True, taxes=[], minimum=1, increment=1, allowShort=True, accountType='MARGIN',
+        commission={'rate': '0', 'perShare': '.005', 'minimum': '0', 'maximumRate': None})
+    assert [fill['id'] for fill in us['fills']] == ['short', 'cover']
+    assert not any('exceeds owned inventory' in e.get('reason', '') for e in us['events'])
+    assert us['state']['quantity'] == '0'
+
+    # China A-share (resale=1) must strictly forbid shorting even if allowShort=True is passed.
+    cn = scenario(mode, [[0, '100.00', '1000']], [action(0, 'SELL', 100, 'naked-short')],
+        resale=1, allowShort=True, minimum=100, increment=100)
+    assert cn['fills'] == []
+    assert any(event['id'] == 'naked-short' and event['kind'] in {'OrderDenied', 'OrderRejected'} for event in cn['events'])
+
+
+@pytest.mark.parametrize('mode', ['backtest', 'sandbox'])
+def test_forward_split_scales_per_share_commission_and_reverse_split_scales_lot_size(mode):
+    # 40-for-1 forward split (scale=0.025): 4000 adjusted shares = 100 real shares -> $0.005/share = $0.50 (NOT $20.00).
+    fwd = scenario(mode, [[0, '2.50', '10000']], [action(0, 'BUY', 4000, 'buy-split')],
+        resale=0, noLimits=True, taxes=[], minimum=1, increment=1, scale='0.025',
+        commission={'rate': '0', 'perShare': '.005', 'minimum': '0', 'maximumRate': None})
+    assert len(fwd['fills']) == 1
+    assert Decimal(fwd['fills'][0]['fee']) == Decimal('0.5')
+
+    # 10-for-1 reverse split (scale=10): 100-lot stock needs 10 adjusted shares (= 100 real shares), accepted cleanly.
+    rev = scenario(mode, [[0, '100.00', '1000']], [action(0, 'BUY', 10, 'buy-rev')],
+        resale=1, noLimits=True, taxes=[], minimum=100, increment=100, scale='10')
+    assert [fill['id'] for fill in rev['fills']] == ['buy-rev']
+
+
+@pytest.mark.parametrize('mode', ['backtest', 'sandbox'])
+def test_star_market_odd_lot_under_200_sell_all_is_allowed(mode):
+    state = {'sessionDate': '2024-01-02', 'lastMarketAt': 1704153600000000000, 'quantity': '150', 'frozen': '0', 'bills': {}}
+    result = scenario(mode, [[0, '50.00', '1000'], [1, '51.00', '1001']],
+        [action(0, 'BUY', 150, 'internal'), action(1, 'SELL', 150, 'sell-star-odd')],
+        minimum=200, increment=1, resale=1, noLimits=True, taxes=[], state=state,
+        rebuild=[{'orderId': 'internal', 'side': 'BUY', 'quantity': '150'}])
+    assert any(fill['id'] == 'sell-star-odd' and Decimal(fill['quantity']) == 150 for fill in result['fills'])
+    assert result['state']['quantity'] == '0'

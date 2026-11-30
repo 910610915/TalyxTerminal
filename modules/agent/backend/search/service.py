@@ -177,7 +177,8 @@ class SearchService:
                     async for chunk in response.aiter_bytes():
                         body.extend(chunk)
                         if len(body) > 2 * 1024 * 1024:
-                            raise ContractError("invalid_output", t("Search response exceeds the download limit"))
+                            raise ContractError("invalid_output", t("Search response exceeds the download limit"),
+                                                execution="failed", effects="may_have_occurred")
                 data = json.loads(body)
             items = data["results"] if provider == "deepseek" else data["search_results"] if provider == "moonshotai" else data["search_result"]
             sources, text = [], []
@@ -196,7 +197,8 @@ class SearchService:
                 text.append(item["title"] + "\n" + url + "\n" + content)
             return {"provider": provider, "text": "\n\n".join(text), "sources": sources, "billingUnits": {unit: 1}}
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
-            raise ContractError("search_failed", t("The selected search site returned an invalid response or could not be reached")) from error
+            raise ContractError("search_failed", t("The selected search site returned an invalid response or could not be reached"),
+                                execution="unknown", effects="may_have_occurred") from error
 
     async def _exa(self, query, objective, proxy):
         async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=30) as client:
@@ -214,7 +216,8 @@ class SearchService:
                         arguments["contextMaxCharacters"] = 12000
                     response = await session.call_tool(tool.name, arguments)
                     if response.isError:
-                        raise ContractError("search_failed", t("Exa search failed or its free quota was exceeded; choose Tavily in Search settings to change provider"))
+                        raise ContractError("search_failed", t("Exa search failed or its free quota was exceeded; choose Tavily in Search settings to change provider"),
+                                            execution="failed", effects="may_have_occurred")
                     text = "\n".join(block.text for block in response.content if block.type == "text")
                     urls = list(dict.fromkeys(url.rstrip(".,);]") for url in re.findall(r"https?://[^\s<>\"']+", text)))
                     return {"provider": "exa", "text": text, "sources": [self.source(url, url) for url in urls if safe_source(url)],
@@ -238,7 +241,8 @@ class SearchService:
                     "sources": [self.source(item["url"], item["title"]) for item in results if safe_source(item["url"])],
                     "billingUnits": {"tavily_credit": 1}}
         except (httpx.HTTPError, ValueError, KeyError) as error:
-            raise ContractError("search_failed", t("Tavily search failed; check Search settings and the network")) from error
+            raise ContractError("search_failed", t("Tavily search failed; check Search settings and the network"),
+                                execution="unknown", effects="may_have_occurred") from error
 
     @staticmethod
     def source(url, title, published=None):

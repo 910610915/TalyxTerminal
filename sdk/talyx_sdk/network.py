@@ -145,12 +145,36 @@ def _environment_bypass(target, proxies):
 
 
 def _windows_bypass(target, override):
-    host = target.hostname
+    host = (target.hostname or "").casefold()
+    netloc = (target.netloc or "").casefold()
+    host_ip = None
+    try:
+        host_ip = ip_address(host)
+    except ValueError:
+        pass
     for pattern in override.casefold().split(";"):
         pattern = pattern.strip()
-        if pattern == "<local>" and "." not in host and ":" not in host:
+        if not pattern:
+            continue
+        if pattern == "<local>" and (("." not in host and ":" not in host) or (host_ip is not None and host_ip.is_loopback)):
             return True
-        if pattern in {target.netloc, host} or fnmatchcase(host, pattern) or fnmatchcase(target.netloc, pattern):
+        stripped = pattern.strip("[]")
+        if host_ip is not None:
+            if "/" in stripped:
+                try:
+                    if host_ip in ip_network(stripped, strict=False):
+                        return True
+                except ValueError:
+                    pass
+            elif stripped == "127.0.0.1" and host_ip.version == 4 and host_ip.is_loopback:
+                return True
+            else:
+                try:
+                    if host_ip == ip_address(stripped):
+                        return True
+                except ValueError:
+                    pass
+        if pattern in {netloc, host} or stripped == host or fnmatchcase(host, pattern) or fnmatchcase(netloc, pattern):
             return True
     return False
 
@@ -275,34 +299,127 @@ async def network_route_events(
 # A live WS can keep receiving from the previous node after Windows changes route.
 # Keep weak references only; aiohttp still owns and releases each connection.
 _transports = WeakKeyDictionary()
+_route_generations: WeakKeyDictionary = WeakKeyDictionary()
+_BENCHMARK_NET = ip_network("198.18.0.0/15")
+
+
+def is_public_ip(address: str) -> bool:
+    """True only for globally routable unicast IP addresses (blocks loopback, LAN, link-local, and 198.18.0.0/15)."""
+    try:
+        parsed = ip_address(address)
+    except ValueError:
+        return False
+    if parsed.version == 6 and parsed.ipv4_mapped is not None:
+        parsed = parsed.ipv4_mapped
+    if parsed.version == 4 and parsed in _BENCHMARK_NET:
+        return False
+    return (
+        parsed.is_global
+        and not parsed.is_private
+        and not parsed.is_loopback
+        and not parsed.is_link_local
+        and not parsed.is_multicast
+        and not parsed.is_reserved
+        and not parsed.is_unspecified
+    )
+
+
+class _PublicOnlyResolver(aiohttp.ThreadedResolver):
+    """DNS resolver that refuses any non-public IP address (including 198.18.0.0/15 fake-IP ranges)."""
+
+    async def resolve(self, host: str, port: int = 0, family: int = 0):
+        records = await super().resolve(host, port, family)
+        if not records:
+            raise OSError(f"Host {host!r} resolved to no public address")
+        for record in records:
+            if not is_public_ip(record["host"]):
+                raise NetworkConfigurationError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
+        return records
 
 
 def retire_network_connections() -> None:
-    for transport in _transports.pop(asyncio.get_running_loop(), ()):
+    loop = asyncio.get_running_loop()
+    _route_generations[loop] = _route_generations.get(loop, 0) + 1
+    for transport in _transports.pop(loop, ()):
         transport.close()
 
 
 class SystemConnector(aiohttp.TCPConnector):
     """Choose a route per request, including redirects. Route and TLS name are part of the pool key."""
 
+    def __init__(self, *args, public_only: bool = False, **kwargs):
+        self.public_only = public_only
+        if public_only and "resolver" not in kwargs:
+            kwargs["resolver"] = _PublicOnlyResolver()
+        super().__init__(*args, **kwargs)
+
+    async def _check_public_target(self, host: str, port: int) -> str:
+        try:
+            ip_address(host)
+        except ValueError:
+            records = await self._resolver.resolve(host, port)
+            if not records:
+                raise NetworkConfigurationError("Public HTTP(S) destination did not resolve") from None
+            for record in records:
+                if not is_public_ip(str(record["host"])):
+                    raise NetworkConfigurationError(
+                        "Public HTTP(S) connections cannot target local, private, or reserved addresses"
+                    ) from None
+            return str(records[0]["host"])
+        if not is_public_ip(host):
+            raise NetworkConfigurationError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
+        return host
+
     async def connect(self, req, traces, timeout):
+        loop = asyncio.get_running_loop()
+        generation = _route_generations.get(loop, 0)
+        if self.public_only:
+            await self._check_public_target(req.host, req.port or (443 if req.is_ssl() else 80))
         # WebReader pins the resolved IP and keeps the original host for routing and TLS.
         target = req.url.with_host(req.server_hostname) if req.server_hostname else req.url
         route = await asyncio.to_thread(system_route, str(target))
         req.proxy = URL(route.proxy) if route.proxy else None
         connection = await super().connect(req, traces, timeout)
-        _transports.setdefault(asyncio.get_running_loop(), WeakSet()).add(connection.transport)
+        if _route_generations.get(loop, 0) != generation:
+            if connection.transport is not None:
+                connection.transport.close()
+            raise NetworkRouteChanged("System network route changed during connect")
+        _transports.setdefault(loop, WeakSet()).add(connection.transport)
         if req.proxy and req.proxy.scheme == "socks5":
             # SOCKS tunnels carry an origin-form HTTP request, unlike HTTP forward proxies.
             req.proxy = None
         return connection
 
     async def _create_proxy_connection(self, req, traces, timeout):
+        checked_ip = None
+        if self.public_only:
+            checked_ip = await self._check_public_target(req.host, req.port or (443 if req.is_ssl() else 80))
         if req.proxy.scheme != "socks5":
+            if self.public_only and checked_ip and checked_ip != req.host:
+                orig_url = req.url
+                orig_host = req.host
+                host_header = orig_host if orig_url.port in (None, 80, 443) else f"{orig_host}:{orig_url.port}"
+                req.headers.setdefault("Host", host_header)
+                if not req.server_hostname:
+                    req.server_hostname = orig_host
+                # Pin the validated public IP so the HTTP proxy cannot perform a second unvalidated DNS lookup.
+                req.url = orig_url.with_host(checked_ip)
+                try:
+                    return await super()._create_proxy_connection(req, traces, timeout)
+                finally:
+                    if req.is_ssl():
+                        req.url = orig_url
             return await super()._create_proxy_connection(req, traces, timeout)
-        proxy = Proxy.from_url(str(req.proxy), rdns=True)
+        is_literal_ip = False
         try:
-            sock = await proxy.connect(req.host, req.port, timeout=timeout.sock_connect)
+            ip_address(req.host)
+            is_literal_ip = True
+        except ValueError:
+            pass
+        dial_host = checked_ip if (self.public_only and checked_ip) else req.host
+        proxy = Proxy.from_url(str(req.proxy), rdns=not (self.public_only or is_literal_ip))
+        try:
+            sock = await proxy.connect(dial_host, req.port, timeout=timeout.sock_connect)
         except (ProxyError, OSError) as error:
             raise aiohttp.ClientProxyConnectionError(req.connection_key, OSError(str(error))) from error
         tls = self._get_ssl_context(req)
@@ -316,9 +433,13 @@ class SystemConnector(aiohttp.TCPConnector):
             raise
 
 
-def system_client_session(*, ssl: Any = True, **kwargs) -> aiohttp.ClientSession:
-    return aiohttp.ClientSession(connector=SystemConnector(resolver=aiohttp.ThreadedResolver(), ssl=ssl,
-        use_dns_cache=False), trust_env=False, **kwargs)
+def system_client_session(*, ssl: Any = True, public_only: bool = False, **kwargs) -> aiohttp.ClientSession:
+    resolver = _PublicOnlyResolver() if public_only else aiohttp.ThreadedResolver()
+    return aiohttp.ClientSession(
+        connector=SystemConnector(resolver=resolver, ssl=ssl, use_dns_cache=False, public_only=public_only),
+        trust_env=False,
+        **kwargs,
+    )
 
 
 def is_aiohttp_transport_error(exc: BaseException) -> bool:

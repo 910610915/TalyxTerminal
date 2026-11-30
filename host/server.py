@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import mimetypes
 import secrets
 import sys
 import threading
@@ -17,6 +18,7 @@ import orjson
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 from starlette.routing import Route as StarletteRoute
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from talyx_sdk import wire
@@ -28,6 +30,18 @@ from kernel.router import Endpoint
 
 from .app import Host
 from .files import PLATFORM_DIRECTORY, PLATFORM_LOCALES
+
+# Ensure standard ES module / stylesheet MIME types on Windows regardless of registry overrides.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/javascript", ".mjs")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("application/wasm", ".wasm")
+
+_MODULE_ASSET_SUFFIXES = {
+    ".js", ".mjs", ".cjs", ".css", ".map", ".json", ".svg", ".png", ".jpg", ".jpeg",
+    ".webp", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".wasm", ".html",
+}
 
 log = logging.getLogger("talyx.server")
 # The window's frames: an envelope line, then the body (JSON), in one binary WebSocket message.
@@ -132,6 +146,11 @@ def window_workspace(host: Host, session: str, claimed: str | None) -> str | Non
 def create_app(host: Host) -> FastAPI:
     ui = httpx.URL(host.config.ui_url)
     ui_origin = str(ui.copy_with(path="/", query=None, fragment=None, username=None, password=None)).rstrip("/")
+    allowed_origins = {ui_origin}
+    if host.config.web_dist is not None and ui.host in ("127.0.0.1", "localhost"):
+        alt_host = "localhost" if ui.host == "127.0.0.1" else "127.0.0.1"
+        allowed_origins.add(str(ui.copy_with(host=alt_host, path="/", query=None, fragment=None,
+                                             username=None, password=None)).rstrip("/"))
     proxy = httpx.AsyncClient(timeout=None, trust_env=False)
 
     @asynccontextmanager
@@ -152,7 +171,7 @@ def create_app(host: Host) -> FastAPI:
     async def bridge(socket: WebSocket):
         origins = socket.headers.getlist("origin")
         desktop = host.config.desktop_token
-        if origins != [ui_origin] and not (
+        if (len(origins) != 1 or origins[0] not in allowed_origins) and not (
             not origins and desktop and secrets.compare_digest(
                 socket.headers.get("authorization", "").encode(), f"Bearer {desktop}".encode())
         ):
@@ -171,9 +190,24 @@ def create_app(host: Host) -> FastAPI:
                     break
                 data = message.get("bytes") or message.get("text", "").encode()
                 if len(data) > WINDOW_FRAME_LIMIT:
-                    raise ContractError("too_large", t("A window frame is at most 32 MB"))
+                    # Reject oversized frame as a per-call error without dropping the entire window bridge.
+                    head, _, _ = data[:65536].partition(b"\n")
+                    try:
+                        envelope = orjson.loads(head)
+                    except ValueError:
+                        envelope = {}
+                    if isinstance(envelope, dict) and envelope.get("t") in ("call", "sub"):
+                        window.deliver({
+                            "t": "error",
+                            "id": envelope.get("id", envelope.get("sub")),
+                            "err": ContractError("too_large", t("A window frame is at most 32 MB")).to_dict(),
+                        })
+                    continue
                 head, _, body = data.partition(b"\n")
-                envelope = orjson.loads(head)
+                try:
+                    envelope = orjson.loads(head)
+                except ValueError:
+                    continue
                 try:
                     host.router.receive(window, envelope, body)
                 except ContractError as exc:
@@ -218,11 +252,24 @@ def create_app(host: Host) -> FastAPI:
                    and not k.lower().startswith("x-talyx-")}
         upstream = proxy.build_request(request.method, f"http://{address}/{path}", params=request.query_params.multi_items(),
                                        headers={**headers, **extra}, content=await request.body())
-        response = await proxy.send(upstream, stream=True)
-        return StreamingResponse(response.aiter_raw(), status_code=response.status_code,
+        try:
+            response = await proxy.send(upstream, stream=True)
+        except httpx.HTTPError:
+            return failed(ContractError("unavailable", t("{module_id} is not running or has no private routes",
+                                                         module_id=module_id),
+                                        execution="unknown", effects="may_have_occurred"), 503)
+
+        async def stream_body():
+            try:
+                async for chunk in response.aiter_raw():
+                    yield chunk
+            finally:
+                await response.aclose()
+
+        return StreamingResponse(stream_body(), status_code=response.status_code,
                                  headers={k: v for k, v in response.headers.items()
                                           if k.lower() not in ("content-length", "transfer-encoding", "connection")},
-                                 background=None)
+                                 background=BackgroundTask(response.aclose))
 
     @app.websocket("/m/{module_id}/{path:path}")
     async def private_socket(socket: WebSocket, module_id: str, path: str):
@@ -297,14 +344,25 @@ def create_app(host: Host) -> FastAPI:
 
     @app.get("/api/modules/{module_id}/files/{digest}/{path:path}")
     async def module_file(module_id: str, digest: str, path: str):
-        # The digest only names the version: a frontend's files imported from one another all get new addresses when
-        # any of them changed, so a window never keeps an old one it had already loaded.
+        # Only expose declared frontend assets and locale dictionaries, never backend source or private data.
         item = host.catalog.modules.get(module_id)
         if item is None:
             return failed(ContractError("not_found", t("No module {module_id} is installed", module_id=module_id)), 404)
+        root = item.directory.resolve()
         target = (item.directory / path).resolve()
-        if not target.is_relative_to(item.directory.resolve()) or not target.is_file():
+        if not target.is_relative_to(root) or not target.is_file():
             return failed(ContractError("not_found", t("{module_id} has no file {path}", module_id=module_id, path=path)), 404)
+        allowed_locales = {(item.directory / loc).resolve() for loc in item.manifest.get("locales", {}).values()}
+        frontend_entry = item.manifest.get("entries", {}).get("frontend")
+        frontend_root = (item.directory / frontend_entry).resolve().parent if frontend_entry else None
+        in_frontend = (
+            frontend_root is not None
+            and target.is_relative_to(frontend_root)
+            and target.suffix.lower() in _MODULE_ASSET_SUFFIXES
+            and "backend" not in target.relative_to(root).parts
+        )
+        if target not in allowed_locales and not in_frontend:
+            return failed(ContractError("permission_denied", t("Private path must stay inside the module")), 403)
         return FileResponse(target)
 
     @app.get("/api/platform/files/{path:path}")
@@ -315,6 +373,22 @@ def create_app(host: Host) -> FastAPI:
 
     app.router.routes.append(StarletteRoute("/mcp/workspaces/{workspace_id}", host.mcp, methods=["GET", "POST",
                                                                                              "DELETE"]))
+
+    if host.config.web_dist is not None:
+        web_dist = host.config.web_dist.resolve()
+        index_html = web_dist / "index.html"
+        if index_html.is_file():
+            @app.api_route("/{path:path}", methods=["GET", "HEAD"])
+            async def static_ui(path: str):
+                first = path.split("/", 1)[0]
+                if first in ("api", "ws", "m", "mcp"):
+                    return failed(ContractError("not_found", t("The platform has no file {path}", path=path)), 404)
+                if path:
+                    candidate = (web_dist / path).resolve()
+                    if candidate.is_relative_to(web_dist) and candidate.is_file():
+                        return FileResponse(candidate)
+                return FileResponse(index_html)
+
     return app
 
 

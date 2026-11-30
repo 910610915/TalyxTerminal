@@ -37,6 +37,7 @@ from .projection import (
     SOURCE_TIME,
     TIME,
     VOLUME,
+    BarProjectionError,
     CausalBarProjector,
     ProjectionSpec,
     default_box_size,
@@ -62,6 +63,7 @@ class Feed:
         self.cap = cap  # the most bars it holds
         self.columns = empty()
         self.forming: dict | None = None
+        self.forming_seq = 0
         self.status: dict | None = None
         self.realtime = False
         self.price_format = {"precision": 2, "minMove": 0.01}
@@ -131,6 +133,7 @@ class Feed:
             self.append(item["columns"])
         elif kind == "update":
             self.forming = wire_bars.row(item["row"])
+            self.forming_seq += 1
             self.notify("on_forming")
         else:
             self.status = {"type": "status", "state": item["state"], "problem": item["problem"],
@@ -167,6 +170,8 @@ class Feed:
             return
         self.columns = columns
         self.forming = wire_bars.row(page["forming"]) if page["forming"] else None
+        if self.forming is not None:
+            self.forming_seq += 1
         self.set_format(price_format(self.increment, market["close"][-500:]))
         self.has_more_before = page["hasMoreBefore"]
         self.limit_reached = False
@@ -291,7 +296,7 @@ class Feed:
                     self.has_more_before = page["hasMoreBefore"]
                     self.start = self.columns["time"][0]
                 self.notify("on_replaced")
-        self.refill_later(page, start, end)
+            self.refill_later(page, start, end)
 
     async def backfill(self, *, to: int | None, bars: int | None) -> dict:
         result = await self.extend(to=to, bars=bars)
@@ -310,7 +315,10 @@ class Feed:
 
     def notify(self, event: str, *args) -> None:
         for listener in list(self.listeners):
-            getattr(listener, event)(self, *args)
+            try:
+                getattr(listener, event)(self, *args)
+            except Exception:  # noqa: BLE001 -- isolate a failing listener from the shared feed and other consumers
+                LOG.exception("Feed %s listener %s failed on %s", self.key, type(listener).__name__, event)
 
     async def close_subscription(self) -> None:
         if self.task is not None:
@@ -335,20 +343,55 @@ class ProjectedFeed:
 
     def __init__(self, hub: Hub | None, key: str, base: Feed, kind: str, projection: dict):
         self.hub, self.key, self.base, self.kind = hub, key, base, kind
-        box_size = projection["boxSize"]
-        if box_size is None and (kind in ("renko", "kagi", "point_figure") or kind == "range" and projection["rangeTicks"] is None):
-            box_size = default_box_size(kind, [base.columns[name] for name in COLUMNS], base.price_format["minMove"],
-                                        projection["reversalBoxes"])
-        self.spec = ProjectionSpec(kind=kind, source=projection["source"], box_size=box_size,
-                                   reversal_boxes=projection["reversalBoxes"], line_count=projection["lineCount"],
-                                   range_ticks=projection["rangeTicks"], minimum_tick=base.price_format["minMove"])
+        self.projection_cfg = dict(projection)
+        self.auto_box = (
+            projection["boxSize"] is None
+            and (kind in ("renko", "kagi", "point_figure") or kind == "range" and projection["rangeTicks"] is None)
+        )
         self.listeners: list = []
         self.users = 0
         self.columns = empty()
         self.columns["sourceTime"] = []
         self.confirmed = 0
-        self.projector = CausalBarProjector(self.spec)
+        self.spec: ProjectionSpec | None = None
+        self.projector: CausalBarProjector | None = None
+        self.error_status: dict | None = None
         self.ready = asyncio.Event()
+        if base.columns["close"] or not self.auto_box:
+            self._init_projector(base)
+
+    def _init_projector(self, base: Feed) -> None:
+        projection = self.projection_cfg
+        box_size = projection["boxSize"]
+        if self.auto_box:
+            if not base.columns["close"]:
+                self.spec = None
+                self.projector = None
+                return
+            box_size = default_box_size(
+                self.kind, [base.columns[name] for name in COLUMNS],
+                base.price_format["minMove"], projection["reversalBoxes"],
+            )
+        self.spec = ProjectionSpec(
+            kind=self.kind, source=projection["source"], box_size=box_size,
+            reversal_boxes=projection["reversalBoxes"], line_count=projection["lineCount"],
+            range_ticks=projection["rangeTicks"], minimum_tick=base.price_format["minMove"],
+        )
+        self.projector = CausalBarProjector(self.spec)
+
+    def _fail(self, error: Exception) -> None:
+        LOG.warning("Projected feed %s failed: %s", self.key, error)
+        code = "invalid_input" if isinstance(error, BarProjectionError) else "unavailable"
+        self.error_status = {
+            "type": "status", "state": "failed",
+            "problem": {"code": code, "message": str(error)},
+            "since": now_ms(), "delayMinutes": None,
+        }
+        self.columns = empty()
+        self.columns["sourceTime"] = []
+        self.confirmed = 0
+        self.ready.set()
+        self.notify("on_status")
 
     # The raw feed's state and identity.
     @property
@@ -369,7 +412,7 @@ class ProjectedFeed:
 
     @property
     def status(self) -> dict | None:
-        return self.base.status
+        return self.error_status or self.base.status
 
     @property
     def price_format(self) -> dict:
@@ -389,13 +432,26 @@ class ProjectedFeed:
             self.on_replaced(self.base)
 
     def on_replaced(self, base: Feed) -> None:
-        seeded = self.projector.seed([base.columns[name] for name in COLUMNS])
-        self.columns = {name: seeded[index] for name, index in PROJECTED_COLUMNS.items()}
-        if base.forming is not None:
-            self.splice(*self.projector.update(raw_row(base.forming), False))
-        self.confirmed = self.projector.confirmed
-        self.ready.set()
-        self.notify("on_replaced")
+        self.error_status = None
+        try:
+            if self.projector is None:
+                self._init_projector(base)
+            if self.projector is None:
+                self.columns = empty()
+                self.columns["sourceTime"] = []
+                self.confirmed = 0
+                self.ready.set()
+                self.notify("on_replaced")
+                return
+            seeded = self.projector.seed([base.columns[name] for name in COLUMNS])
+            self.columns = {name: seeded[index] for name, index in PROJECTED_COLUMNS.items()}
+            if base.forming is not None:
+                self.splice(*self.projector.update(raw_row(base.forming), False))
+            self.confirmed = self.projector.confirmed
+            self.ready.set()
+            self.notify("on_replaced")
+        except Exception as error:  # noqa: BLE001 -- isolate projection failure from shared raw feed
+            self._fail(error)
 
     def splice(self, start: int, bars: list) -> None:
         for name, index in PROJECTED_COLUMNS.items():
@@ -405,14 +461,29 @@ class ProjectedFeed:
         self.confirmed = self.projector.confirmed
 
     def step(self, row: tuple, closed: bool) -> None:
-        start, bars = self.projector.update(row, closed)
-        self.splice(start, bars)
-        self.notify("on_spliced", start)
+        if self.error_status is not None:
+            return
+        if self.projector is None:
+            self.on_replaced(self.base)
+            return
+        try:
+            start, bars = self.projector.update(row, closed)
+            self.splice(start, bars)
+            self.notify("on_spliced", start)
+        except Exception as error:  # noqa: BLE001 -- isolate projection failure from shared raw feed
+            self._fail(error)
 
     def on_appended(self, base: Feed, count: int) -> None:
+        if self.error_status is not None:
+            return
+        if self.projector is None:
+            self.on_replaced(base)
+            return
         columns = [base.columns[name][-count:] for name in COLUMNS]
         for row in zip(*columns, strict=True):
             self.step(row, True)
+            if self.error_status is not None:
+                return
 
     def on_forming(self, base: Feed) -> None:
         if base.forming is not None:
@@ -422,11 +493,20 @@ class ProjectedFeed:
         self.notify("on_status")
 
     def on_format(self, base: Feed) -> None:
+        if self.auto_box and base.columns["close"] and (
+            self.spec is None or base.price_format["minMove"] != self.spec.minimum_tick
+        ):
+            self.projector = None
+            self.on_replaced(base)
+            return
         self.notify("on_format")
 
     def notify(self, event: str, *args) -> None:
         for listener in list(self.listeners):
-            getattr(listener, event)(self, *args)
+            try:
+                getattr(listener, event)(self, *args)
+            except Exception:  # noqa: BLE001 -- isolate a failing listener from the shared feed and other consumers
+                LOG.exception("Feed %s listener %s failed on %s", self.key, type(listener).__name__, event)
 
     async def close(self) -> None:
         self.base.listeners.remove(self)
@@ -443,12 +523,13 @@ def raw_row(bar: dict) -> tuple:
 
 
 async def syminfo_of(market: Market, instrument: dict, series: dict) -> dict:
-    """Pine's syminfo of a series, in TradingView's form so scripts write
-    request.security("OKX:ETHUSDT", ...); mintick and pricescale follow the price format."""
+    """Pine's syminfo of a series, preserving lossless canonical symbol identity for derivatives
+    so scripts write ``request.security(syminfo.tickerid, ...)`` without losing contract type."""
     return {"prefix": instrument["venueId"].upper(),
             "description": instrument.get("name") or instrument["displaySymbol"],
-            "ticker": instrument["displaySymbol"], "currency": instrument.get("quote") or instrument.get("currency")
-            or "", "basecurrency": instrument.get("base") or "", "period": pine_period(series["timeframe"]),
+            "ticker": instrument.get("symbol") or instrument["displaySymbol"],
+            "currency": instrument.get("quote") or instrument.get("currency") or "",
+            "basecurrency": instrument.get("base") or "", "period": pine_period(series["timeframe"]),
             "type": instrument["assetClass"], "timezone": await market.timezone(instrument["calendarId"])}
 
 
@@ -480,8 +561,8 @@ class Hub:
         key = series["seriesId"] + (f"@{window_of}" if window_of else "") + (f"@from{start}" if start is not None else "")
         if chart_type in ("heikin_ashi", "renko", "kagi", "point_figure", "line_break", "range"):
             base = await self.take(instrument, series, window_of, None, MAX_WINDOW, "candles", None)
-            projected_key = f"{key}|{chart_type}|" + ",".join(f"{k}={projection[k]}" for k in sorted(projection))
             try:
+                projected_key = f"{key}|{chart_type}|" + ",".join(f"{k}={projection[k]}" for k in sorted(projection))
                 async with self.locks.setdefault(projected_key, asyncio.Lock()):
                     feed = self.feeds.get(projected_key)
                     if feed is None:

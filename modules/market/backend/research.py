@@ -637,7 +637,9 @@ def _day(moment: int) -> str:
 
 
 def _text(value: float) -> str:
-    return format(round(value, 12), ".12g")
+    from decimal import Decimal
+    text = format(Decimal(str(round(value, 12))), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def dumps(value: Any) -> str:

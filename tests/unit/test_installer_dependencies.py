@@ -23,8 +23,6 @@ FILES = {
     ".venv/Lib/site-packages/talyx_sdk/__init__.py": "sdk",
     ".venv/Lib/site-packages/talyx-0.2.3.dist-info/RECORD": "host/app.py,sha256=x,4\ntalyx_sdk/__init__.py,sha256=y,3\n",
     ".venv/Lib/site-packages/talyx-0.2.3.dist-info/entry_points.txt": "[pyne.plugin]",
-    "web/node_modules/react/index.js": "react",
-    "web/node_modules/.package-lock.json": '{"version": "0.2.3"}',
     "web/dist/index.html": "page",
     "web/src/main.tsx": "main",
     "modules/quant/runtime/wheels/nautilus_trader.whl": "wheel",
@@ -67,7 +65,6 @@ def test_the_same_dependencies_have_the_same_fingerprint_whatever_the_program(tm
         ".venv/pyvenv.cfg": "home = D:\\build-x\\python", ".venv/Lib/site-packages/pandas-2.3.0.dist-info/RECORD": "other",
         ".venv/Lib/site-packages/pynesys_pynecore-6.10.7.dist-info/uv_cache.json": '{"timestamp": 2}',
         ".venv/Lib/site-packages/pynesys_pynecore-6.10.7.dist-info/direct_url.json": '{"url": "file:///D:/build-y/app/pynecore.whl"}',
-        "web/node_modules/.package-lock.json": '{"version": "0.2.4"}',
         ".venv/Lib/site-packages/pandas/__pycache__/__init__.cpython-313.pyc": "bytecode", "python/Lib/os.pyc": "bytecode",
     }
     assert fingerprint(tmp_path / "program", program) == same
@@ -81,10 +78,9 @@ def test_the_same_dependencies_have_the_same_fingerprint_whatever_the_program(tm
     {".venv/Lib/site-packages/uv/__init__.py": "uv, added by the build"},
     {".venv/Lib/site-packages/talyxx/__init__.py": "a library whose name only starts like the project's"},
     {".venv/Scripts/pythonw.exe": "another launcher"},
-    {"web/node_modules/react/index.js": "react 19"},
     {"modules/quant/runtime/wheels/nautilus_trader.whl": "another wheel"},
     {"modules/quant/runtime/upstream/nautilus_trader.tar.gz": "another source"},
-    {"web/node_modules/react/index.js": None, "web/node_modules/react/main.js": "react"},   # the same content elsewhere
+    {".venv/Lib/site-packages/pandas/__init__.py": None, ".venv/Lib/site-packages/pandas/main.py": "pandas"},   # the same content elsewhere
 ], ids=lambda change: next(iter(change)))
 def test_any_change_in_the_dependencies_changes_the_fingerprint(tmp_path, change):
     assert fingerprint(tmp_path / "changed", change) != fingerprint(tmp_path / "base")

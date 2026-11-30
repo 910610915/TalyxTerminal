@@ -54,7 +54,7 @@ class BuyBoth(q.Strategy):
         if len(self.seen) == 2 and not self.sent:
             self.sent = True
             for instrument in self.instrument_ids:
-                self.submit_order(self.order_factory.market(instrument, OrderSide.BUY, Quantity.from_str('100')))
+                self.submit_order(self.order_factory.market(instrument, OrderSide.BUY, Quantity.from_str('150')))
 ''',encoding='utf8')
     instruments, rows, kinds = [], [], []
     for symbol in ['AAA-XNAS','BBB-XNYS']:

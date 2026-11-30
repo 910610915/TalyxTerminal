@@ -12,10 +12,10 @@ owner does not start, and says so.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from .atomic import write_json_atomic
 from .errors import ContractError
 from .i18n import platform_t as t
 
@@ -29,10 +29,7 @@ def stored_version(folder: Path) -> int:
 
 
 def _write(folder: Path, version: int) -> None:
-    folder.mkdir(parents=True, exist_ok=True)
-    temporary = folder / f"{FILE}.{os.getpid()}.tmp"
-    temporary.write_text(json.dumps({"version": version}), encoding="utf-8")
-    temporary.replace(folder / FILE)
+    write_json_atomic(folder / FILE, {"version": version})
 
 
 def check_steps(current: int, steps: dict[int, Callable]) -> None:

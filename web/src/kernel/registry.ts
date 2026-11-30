@@ -7,7 +7,7 @@ import { createPanelRenderFaultGate } from "../runtime/moduleFault";
 import { WorkspaceContextRuntime } from "../runtime/workspaceContext";
 import { validateView } from "./viewSchemas";
 import {
-  Scope, signalValue, failure, installUiStyles, TX_ROOT_CLASS, createViewUnavailable,
+  Scope, signalValue, failure, installUiStyles, TX_ROOT_CLASS, createViewUnavailable, registerFaultTarget,
   type Json, type Schema, type ModuleDefinition, type ModuleContext, type PanelActionHandler, type Caller,
   type PanelRef, type ViewRef, type Mount, type Instance, type CallOptions, type Contribution, type LeaveDecision,
   type PanelStatus, type BusinessView, type ViewReport, type Subscription, type StreamOptions,
@@ -266,6 +266,27 @@ export class FrontendKernel {
       try { beforeDispose(); } catch (error) { this.reportFault?.(owner, error); }
     };
     const ctx = this.context(live, scope, { ref, state, active, visible, notifications }, undefined, overlay, message => { prepareDispose(); onFault(message); });
+    const reportRenderFault = (message: string) => ctx.reportFault({ phase: "render", message });
+    registerFaultTarget(container, reportRenderFault);
+    registerFaultTarget(overlay, reportRenderFault);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function" && live.definition.assetBase) {
+      // Catch uncaught script errors explicitly originating from this module's asset URL without touching co-tenant panels.
+      let baseHref = "";
+      try {
+        baseHref = new URL(live.definition.assetBase, location.origin).href;
+      } catch {
+        baseHref = live.definition.assetBase;
+      }
+      if (baseHref) {
+        const onWindowError = (event: ErrorEvent) => {
+          if (scope.disposed || !event.filename || !event.filename.startsWith(baseHref)) return;
+          const message = event.error instanceof Error ? event.error.message : event.message || "Module render failed";
+          reportRenderFault(message);
+        };
+        window.addEventListener("error", onWindowError);
+        scope.track(() => window.removeEventListener("error", onWindowError));
+      }
+    }
     scope.track(() => {
       if (this.panels.get(panelId)?.ref.mountId === ref.mountId) {
         this.panels.delete(panelId);
@@ -350,6 +371,9 @@ export class FrontendKernel {
     };
     const emits = Object.fromEntries(Object.entries(spec.emits ?? {}).map(([event, schema]) => [event, withDefinitions(schema, live.definition)]));
     const ctx = this.context(live, scope, undefined, { ref, props: copy(props), on, emits }, overlay, unavailable);
+    const reportViewFault = (message: string) => ctx.reportFault({ phase: "render", message });
+    registerFaultTarget(container, reportViewFault);
+    registerFaultTarget(overlay, reportViewFault);
     let instance: Instance;
     try {
       if (factory.styles) { style = document.createElement("style"); style.textContent = factory.styles; const target = container.getRootNode(); (target instanceof Document ? target.head : target).appendChild(style); }

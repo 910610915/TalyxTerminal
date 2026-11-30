@@ -47,6 +47,6 @@ def test_reload_prepares_the_new_environment_then_generates_the_contract_in_it(t
         await host.reload("late")
         python = str(host.catalog.environment_python(host.catalog.get("late")))
         assert python != sys.executable
-        assert steps[:2] == [("prepare", ["talyx-extra-fixture==1.0"]), ("generate", python)]
+        assert steps == [("restart",), ("prepare", ["talyx-extra-fixture==1.0"]), ("generate", python), ("restart",)]
 
     asyncio.run(scenario())

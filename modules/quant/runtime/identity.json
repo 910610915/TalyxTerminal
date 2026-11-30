@@ -3,8 +3,8 @@
   "qlibCommit": "54355232463878d2eebb91fe0ee5fa7fa1f5976c",
   "qlib": {
     "path": "wheels/pyqlib-0.9.8-1talyx-cp312-cp312-win_amd64.whl",
-    "sha256": "ae0cbc72787ede42ccb295d2eaf369b1660a77402708e536b4b4e3f09950d9b1",
-    "upstreamSha256": "0fe9fc04f39b224079c66de08978365e053697270819a7b722c640fdf69b6c79"
+    "sha256": "2264af80cc08a419ea5ee89ab4bd07e3334cbd03ee42c8674d434cb1df48d475",
+    "upstreamSha256": "7f7d82c5338adc9a1a87c3276f805e20e830d430e920b8185a7d8b7b68ad1f87"
   },
   "alphalens": {
     "path": "wheels/alphalens_reloaded-0.5.1-1talyx-py3-none-any.whl",
@@ -21,7 +21,7 @@
     "wheel": [
       {
         "file": "pyqlib-0.9.8-cp312-cp312-win_amd64.whl",
-        "sha256": "0fe9fc04f39b224079c66de08978365e053697270819a7b722c640fdf69b6c79"
+        "sha256": "7f7d82c5338adc9a1a87c3276f805e20e830d430e920b8185a7d8b7b68ad1f87"
       }
     ]
   },

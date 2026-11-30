@@ -10,11 +10,11 @@ export type Tint = "brown" | "red" | "yellow" | "green" | "teal" | "blue" | "pur
 /** `photo`: the user's own picture (Grok Bot's Upload tab), shown instead of the shape. */
 export interface Look { shape: Shape; tint: Tint; photo?: { name: string; size: string; data: string } }
 
-export type BotState = "idle" | "running" | "approval" | "paused" | "failed";
+export type BotState = "idle" | "running" | "approval" | "paused" | "failed" | "unavailable";
 
 /** What woke a bot for one run; the stream marks each run with it. */
 export type Wake =
-  | { kind: "you" }
+  | { kind: "you"; routine?: string; test?: boolean }
   | { kind: "mention"; name: string; bot: string }
   | { kind: "schedule"; routine: string }
   /** A module event the routine listens for, under the name the module declares ("Chart alert", "Market filing"). */
@@ -36,6 +36,7 @@ export interface Routine {
   /** In words, with its time zone: "Weekdays at 09:00 New York", "Chart alert BTC RSI(14) below 30 · 4h". */
   when: string[];
   active: boolean; instruction: string; next?: string;
+  unavailable?: boolean; unavailableReason?: string | null;
 }
 
 /** This month's spend by what woke the bot: each routine, your messages, other bots. */
@@ -43,6 +44,7 @@ export interface SpendPart { label: string; runs: number; unpriced: boolean; amo
 
 export interface Bot {
   id: string; name: string; look: Look; intro: string; duty: string; state: BotState;
+  unavailableReason?: string | null;
   pinned: boolean; hidden: boolean; unread: boolean; last: { at: string; text: string };
   /** The sidebar section the user put it in, like Grok Bot's; none is the unnamed rest. */
   section?: string;

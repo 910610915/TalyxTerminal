@@ -22,7 +22,9 @@ def main() -> None:
     parser.add_argument("--user-dir", default=None,
                         help="the user's files: default user/ with the daily data (data/store), else the data dir")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--ui-url", default="http://127.0.0.1:5173/")
+    parser.add_argument("--ui-url", default=None)
+    parser.add_argument("--web-dist", default=None,
+                        help="serve the compiled frontend directory directly from the Host")
     parser.add_argument("--dev", action="store_true",
                         help="development: every process logs where its event loop gets stuck, and its lag each minute")
     parser.add_argument("--desktop", action="store_true",
@@ -31,6 +33,12 @@ def main() -> None:
     args = parser.parse_args()
     if args.dev:
         os.environ["TALYX_DEV"] = "1"
+    default_dist = ROOT / "web" / "dist"
+    web_dist: Path | None = Path(args.web_dist).resolve() if args.web_dist else None
+    if web_dist is None and not args.dev and (default_dist / "index.html").is_file() and (default_dist / "entries").is_dir():
+        if args.ui_url is None or args.ui_url.rstrip("/") == f"http://127.0.0.1:{args.port}":
+            web_dist = default_dist.resolve()
+    ui_url = args.ui_url or (f"http://127.0.0.1:{args.port}/" if web_dist is not None else "http://127.0.0.1:5173/")
     data = Path(args.data_dir).resolve()
     user = Path(args.user_dir or (ROOT / "user" if data == DAILY_DATA.resolve() else data)).resolve()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s host %(levelname)s %(name)s: %(message)s")
@@ -43,10 +51,11 @@ def main() -> None:
         from .desktop.instance import HostInstance
 
         instance = HostInstance(data)   # one Host per data root; the desktop finds it here
-        instance.acquire({"port": args.port, "uiUrl": args.ui_url, "desktopToken": desktop_token})
+        instance.acquire({"port": args.port, "uiUrl": ui_url, "desktopToken": desktop_token})
     try:
-        run(Host(HostConfig(data_dir=data, user_dir=user, port=args.port, ui_url=args.ui_url,
-                             desktop=args.desktop, desktop_token=desktop_token)), args.port, stop_on_stdin_close=args.desktop)
+        run(Host(HostConfig(data_dir=data, user_dir=user, port=args.port, ui_url=ui_url,
+                             desktop=args.desktop, desktop_token=desktop_token, web_dist=web_dist)),
+            args.port, stop_on_stdin_close=args.desktop)
     finally:
         if instance is not None:
             instance.close()

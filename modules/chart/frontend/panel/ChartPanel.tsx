@@ -40,6 +40,20 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
       for (const [id, binding] of bindings) if (id !== chartId) binding.view?.showCrosshairAt(time);
       syncing.current = false;
     },
+    visibleRange: range => {
+      const sync = current.current.sync;
+      if (syncing.current || (!sync.dateRange && !sync.time)) return;
+      syncing.current = true;
+      try {
+        for (const [id, binding] of bindings) {
+          if (id === chartId || !binding.view) continue;
+          if (sync.dateRange) binding.view.syncDateRange(range.fromTime, range.toTime);
+          else if (sync.time) binding.view.centerOn(range.centerTime);
+        }
+      } finally {
+        syncing.current = false;
+      }
+    },
   }), []);
   const document = useStore(state => state.charts[layout.active]?.chart?.document);
   const workspaceError = useStore(state => state.workspaceError);

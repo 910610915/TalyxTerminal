@@ -1,7 +1,7 @@
 import { translator } from "../i18n";
 /* Workbench layout parts: one toolbar row, a resizable inspector beside the
    main view and property-row sections. Modules compose these instead of hand-building layout. */
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { TxIcon } from "./icons";
 import { TxFieldLayout, type TxDensity } from "./components";
 
@@ -34,16 +34,36 @@ export function TxSplit({ side, children, width, onWidth, min = 280, max = 840, 
   sidePosition?: "start" | "end";
 }) {
   const container = useRef<HTMLDivElement>(null);
-  const clamp = (value: number) => {
-    const total = container.current?.getBoundingClientRect().width ?? Infinity;
-    return Math.round(Math.max(min, Math.min(max, total - mainMin, value)));
+  const [containerWidth, setContainerWidth] = useState(0);
+  useEffect(() => {
+    const element = container.current;
+    if (!element) return;
+    const update = () => {
+      const measured = element.getBoundingClientRect().width;
+      if (measured > 0) setContainerWidth(measured);
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const clampFor = (value: number, total: number) => {
+    if (!Number.isFinite(total) || total <= 0) return Math.round(Math.max(min, Math.min(max, value)));
+    // Narrow viewports shrink the effective floor so the main pane always keeps usable width.
+    const effectiveMin = Math.min(min, Math.max(120, Math.floor(total * 0.42)));
+    const effectiveMainMin = Math.min(mainMin, Math.floor(total * 0.55));
+    const upper = Math.max(effectiveMin, Math.min(max, total - effectiveMainMin));
+    return Math.round(Math.max(effectiveMin, Math.min(upper, value)));
   };
+  const clamp = (value: number) => clampFor(value, container.current?.getBoundingClientRect().width ?? containerWidth);
+  const renderedWidth = containerWidth > 0 ? clampFor(width, containerWidth) : width;
   return <div className="tx-split" ref={container} data-side={sidePosition}>
     {!sideHidden && <>
-      <aside className="tx-split-side" aria-label={sideLabel} style={{ width }}>{side}</aside>
+      <aside className="tx-split-side" aria-label={sideLabel} style={{ width: renderedWidth }}>{side}</aside>
       <div
         className="tx-split-divider" role="separator" tabIndex={0} aria-label={t("{sideLabel} width", { sideLabel })} aria-orientation="vertical"
-        aria-valuemin={min} aria-valuemax={max} aria-valuenow={width}
+        aria-valuemin={min} aria-valuemax={max} aria-valuenow={renderedWidth}
         onPointerDown={event => { event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); }}
         onPointerMove={event => {
           if (!event.currentTarget.hasPointerCapture(event.pointerId) || !container.current) return;
@@ -54,7 +74,7 @@ export function TxSplit({ side, children, width, onWidth, min = 280, max = 840, 
         onKeyDown={event => {
           if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
           event.preventDefault();
-          onWidth(clamp(width + (event.key === "ArrowRight" ? 24 : -24) * (sidePosition === "end" ? -1 : 1)));
+          onWidth(clamp(renderedWidth + (event.key === "ArrowRight" ? 24 : -24) * (sidePosition === "end" ? -1 : 1)));
         }}
       />
     </>}

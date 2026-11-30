@@ -13,7 +13,7 @@ type Model = MonacoTypes.editor.ITextModel;
 // `snapshot` is the backend content the model's typing builds on. `other` is a newer backend content from another writer,
 // held back because the model has typing not yet sent; `stale` asks for a reread once the current send settles.
 interface Entry { snapshot: DocumentSnapshot; model?: Model; sending?: Promise<void>; queued: boolean; remote: boolean; dirty: boolean; other?: DocumentSnapshot; stale?: boolean }
-interface View { documentId: string | null; group: string; close(): void | Promise<void> }
+interface View { documentId: string | null | (() => string[]); group: string; close(): void | Promise<void> }
 export interface CheckpointConflict { checkpoint: CheckpointReference; sourceKey: string; name: string; documentId: string }
 export interface PendingClose { documentIds: string[]; error: string | null; working: boolean; close(): void | Promise<void> }
 const loadMonaco = () => import("./monaco");
@@ -45,6 +45,7 @@ export class DocumentStore {
       on that version; one that moved on since is refused, so a version the author never saw is not overwritten. */
   private compared = new Map<string, { other: number } | { disk: Json }>();
   private views = new Map<string, View>();
+  private editorJumps = new WeakMap<object, (documentId: string, position?: Position) => void>();
   private allowedClose = new Set<string>();
   private listeners = new Set<() => void>();
   private revision = 0;
@@ -55,6 +56,13 @@ export class DocumentStore {
   context(): ModuleContext { if (!this.ctx) throw failure("unavailable", t("Developer is not active.")); return this.ctx; }
   private client() { return createClient(this.context()); }
   report(error: unknown) { this.error = error instanceof Error ? error.message : String(error); this.changed(); }
+  registerEditorJump(editor: object, handler: (documentId: string, position?: Position) => void) { this.editorJumps.set(editor, handler); }
+  jumpInEditor(editor: object, documentId: string, position?: Position): boolean {
+    const handler = this.editorJumps.get(editor);
+    if (!handler) return false;
+    handler(documentId, position);
+    return true;
+  }
 
   bind(ctx: ModuleContext): () => void {
     this.ctx = ctx;
@@ -68,11 +76,13 @@ export class DocumentStore {
       if (entry.sending) entry.stale = true;
       else void this.read(event.documentId).catch(error => this.report(error));
     });
+    const onSaved = ctx.workspace?.onSaved?.(async () => { await this.saveShown(); });
     ctx.onBeforeStop(() => this.flush());
     const beforeUnload = (event: BeforeUnloadEvent) => { if ([...this.entries.values()].some(entry => entry.sending || entry.queued || entry.other)) event.preventDefault(); };
     window.addEventListener("beforeunload", beforeUnload);
     return () => {
       window.removeEventListener("beforeunload", beforeUnload);
+      onSaved?.();
       void projectsChanged.then(value => value.close());
       void subscription.then(value => value.close());
       if (this.ctx === ctx) this.ctx = undefined;
@@ -116,10 +126,27 @@ export class DocumentStore {
     if (this.activeDocumentId === documentId) this.activeDocumentId = this.tabs.at(-1) ?? null;
     this.changed();
   }
-  /** Closing an unsaved tab asks first; the buffer otherwise stays in the backend and in Recovery. */
+  clearWorkbench() {
+    this.tabs = [];
+    this.activeDocumentId = null;
+    this.activeProjectId = null;
+    this.reveal = null;
+    this.changed();
+  }
+  private isShownOutsideWorkbench(documentId: string): boolean {
+    return [...this.views.values()].some(view => view.documentId !== null && this.shown(view, documentId));
+  }
+  /** Closing an unsaved tab asks first unless another view still shows it. */
   requestCloseTab(documentId: string) {
-    if (!this.isDirty(documentId)) { this.closeTab(documentId); return; }
+    if (!this.isDirty(documentId) || this.isShownOutsideWorkbench(documentId)) { this.closeTab(documentId); return; }
     this.pendingClose = { documentIds: [documentId], error: null, working: false, close: () => this.closeTab(documentId) };
+    this.changed();
+  }
+  requestCloseTabs(documentIds: string[], onClosed: () => void) {
+    const affected = documentIds.filter(id => this.isDirty(id) && !this.isShownOutsideWorkbench(id));
+    const closeAll = () => { for (const id of documentIds) this.closeTab(id); onClosed(); };
+    if (!affected.length) { closeAll(); return; }
+    this.pendingClose = { documentIds: affected, error: null, working: false, close: closeAll };
     this.changed();
   }
   private accept(snapshot: DocumentSnapshot) {
@@ -220,6 +247,27 @@ export class DocumentStore {
     if (!["saved", "clean"].includes(result.status)) throw failure("save_failed", result.message ?? t("The file remains unsaved."));
     return result;
   }
+  async saveShown() {
+    await this.flush();
+    for (const id of this.shownDocuments()) {
+      if (this.isDirty(id)) await this.save(id);
+    }
+  }
+  async discard(documentId: string) {
+    const result = await privateRequest<{ documentId: string; discarded: boolean; removed: boolean }>(this.context(), `/documents/${encodeURIComponent(documentId)}/discard`, { method: "POST" });
+    if (result.removed) {
+      const entry = this.entries.get(documentId);
+      entry?.model?.dispose();
+      this.entries.delete(documentId);
+      this.compared.delete(documentId);
+      this.tabs = this.tabs.filter(id => id !== documentId);
+      if (this.activeDocumentId === documentId) this.activeDocumentId = this.tabs.at(-1) ?? null;
+      this.changed();
+    } else if (this.entries.has(documentId)) {
+      await this.read(documentId);
+    }
+    return result;
+  }
   unsaved() { return privateRequest<{ documents: DocumentSnapshot[] }>(this.context(), "/documents/unsaved"); }
   versions(documentId: string) {
     return privateRequest<{ base: { content: string; version: Json }; disk: { content: string; version: Json }; unsaved: DocumentSnapshot }>(this.context(), `/documents/${encodeURIComponent(documentId)}/versions`);
@@ -243,7 +291,8 @@ export class DocumentStore {
       entry.snapshot = other; entry.other = undefined; this.compared.delete(documentId);
       if (mode === "external") this.replaceModel(entry, other.content);
       else await this.send(documentId);
-      entry.dirty = this.isDirty(documentId); this.changed(); return;
+      entry.dirty = this.isDirty(documentId); this.changed();
+      if (!entry.snapshot.conflict) return;
     }
     const expectedVersion = entry.snapshot.version;
     const sourceVersion = shown && "disk" in shown ? shown.disk : (await this.versions(documentId)).disk.version;
@@ -280,7 +329,7 @@ export class DocumentStore {
   }
 
   /** A closing view asks only for documents no other open view still shows. */
-  registerView(viewId: string, documentId: string | null, close: () => void | Promise<void>, group = viewId): () => void {
+  registerView(viewId: string, documentId: string | null | (() => string[]), close: () => void | Promise<void>, group = viewId): () => void {
     const view = { documentId, group, close }; this.views.set(viewId, view); this.changed();
     return () => { if (this.views.get(viewId) === view) { this.views.delete(viewId); this.allowedClose.delete(viewId); this.changed(); } };
   }
@@ -289,7 +338,10 @@ export class DocumentStore {
     const views = [...this.views.values()];
     return [...this.entries.keys()].filter(id => views.some(view => this.shown(view, id)));
   }
-  private shown(view: View, documentId: string) { return view.documentId ? view.documentId === documentId : this.tabs.includes(documentId); }
+  private shown(view: View, documentId: string) {
+    if (typeof view.documentId === "function") return view.documentId().includes(documentId);
+    return view.documentId ? view.documentId === documentId : this.tabs.includes(documentId);
+  }
   private lastDocuments(viewId: string) {
     const closing = this.views.get(viewId); if (!closing) return [];
     const views = [...this.views.values()];
@@ -299,9 +351,7 @@ export class DocumentStore {
   prepareViewLeave(viewId: string) {
     if (this.allowedClose.has(viewId)) return { decision: "allow" as const };
     const affected = this.lastDocuments(viewId); if (!affected.length) return { decision: "allow" as const };
-    this.pendingClose ??= { documentIds: affected.map(item => item.documentId), error: null, working: false, close: () => { this.allowedClose.add(viewId); return this.views.get(viewId)?.close(); } };
-    this.changed();
-    return { decision: "block" as const, message: t("Choose how to handle unsaved documents in Developer.") };
+    return { decision: "confirm" as const, message: t("Save or discard unsaved documents in Developer before closing.") };
   }
   cancelClose() { this.pendingClose = null; this.changed(); }
   async finishClose(mode: "save" | "discard") {

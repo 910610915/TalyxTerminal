@@ -20,11 +20,15 @@ def test_restoring_a_developer_save_after_restart_replaces_later_disk_edits(tmp_
             saved = await ai("developer.documents.save", {"documentId":doc["documentId"],"expectedVersion":edited["version"]})
             assert saved["result"]["status"] == "saved"
             written = path.read_bytes()
-            path.write_bytes(b"coefficient = 3\n")
+            assert written == b"coefficient = 2\n"
+            user_edit = b"coefficient = 3\n"
+            path.write_bytes(user_edit)
             await restart(platform, "developer")
-            for direction, expected in (("undo",original),("redo",written)):
-                await ai("platform.changes.revert", {"callId":saved["callId"],"direction":direction})
-                assert path.read_bytes() == expected
+            # User Decision #1: Undo preserves post-AI user edit in File History and updates Redo target to user_edit.
+            await ai("platform.changes.revert", {"callId":saved["callId"],"direction":"undo"})
+            assert path.read_bytes() == original
+            await ai("platform.changes.revert", {"callId":saved["callId"],"direction":"redo"})
+            assert path.read_bytes() == user_edit
     run(scenario())
 
 

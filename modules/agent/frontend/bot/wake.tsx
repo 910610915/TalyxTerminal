@@ -12,7 +12,9 @@ const ICON: Record<Wake["kind"], Parameters<typeof TxIcon>[0]["name"]> = {
 
 export function wakeText(wake: Wake): string {
   switch (wake.kind) {
-    case "you": return t("You");
+    case "you":
+      if (wake.routine) return wake.test ? t("Test run: {routine}", { routine: wake.routine }) : wake.routine;
+      return t("You");
     case "mention": return t("Mentioned by {name}", { name: wake.name });
     case "schedule": return wake.routine;
     case "event": return `${wake.event} · ${wake.routine}`;
@@ -22,5 +24,5 @@ export function wakeText(wake: Wake): string {
 }
 
 export function WakeIcon({ wake }: { wake: Wake }) {
-  return <TxIcon name={ICON[wake.kind]} />;
+  return <TxIcon name={wake.kind === "you" && wake.test ? "play" : ICON[wake.kind]} />;
 }

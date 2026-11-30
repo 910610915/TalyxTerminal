@@ -11,20 +11,22 @@ from modules.quant.native import model_check as C
 GIB = 2**20
 TABLE = {"one": "0, NVIDIA GeForce RTX 4090, 24564, 23000, 581.42, 8.9\n",
          "two": "0, NVIDIA GeForce RTX 4090, 24564, 23000, 581.42, 8.9\n1, NVIDIA GeForce RTX 3060, 12288, 11500, 581.42, 8.6\n",
+         "mixed": "0, NVIDIA GeForce GTX 1060, 6144, 5900, 581.42, 6.1\n1, NVIDIA GeForce RTX 4060, 8188, 7600, 610.88, 8.9\n",
+         "rtx4060": "0, NVIDIA GeForce RTX 4060, 8188, 7600, 610.88, 8.9\n",
          "old": "0, NVIDIA GeForce RTX 3060, 12288, 11500, 551.61, 8.6\n",
          "pascal": "0, NVIDIA GeForce GTX 1060, 6144, 5900, 581.42, 6.1\n"}
-HEADER = {"one": "| NVIDIA-SMI 581.42   Driver Version: 581.42   CUDA Version: 13.2 |", "two": "| CUDA Version: 13.2 |", "old": "| CUDA Version: 12.4 |", "pascal": "| CUDA Version: 13.2 |"}
-ARC = "Intel(R) Arc(TM) 140V GPU (16GB)\n"
+HEADER = {"one": "| NVIDIA-SMI 581.42   Driver Version: 581.42   CUDA Version: 13.2 |", "two": "| CUDA Version: 13.2 |",
+          "mixed": "| KMD Version: 610.88   CUDA UMD Version: 13.3 |",
+          "rtx4060": "| NVIDIA-SMI 610.88   KMD Version: 610.88   CUDA UMD Version: 13.3 |",
+          "old": "| CUDA Version: 12.4 |", "pascal": "| CUDA Version: 13.2 |"}
 
 
-def recorded(kind, intel=False):
+def recorded(kind):
     def run(command, **_):
         if command[0] == "nvidia-smi" and len(command) > 1 and kind != "none":
             out = TABLE[kind]
         elif command[0] == "nvidia-smi" and kind != "none":
             out = HEADER[kind]
-        elif command[0] == "powershell":
-            out = ARC if intel else "Microsoft Basic Display\n"
         else:
             raise FileNotFoundError(command[0])
         return SimpleNamespace(returncode=0, stdout=out)
@@ -33,16 +35,21 @@ def recorded(kind, intel=False):
 
 def test_devices_list_what_the_machine_has():
     none = packages.detect_devices(recorded("none"))
-    assert none["nvidia"] == [] and none["intel"] == []
+    assert none["nvidia"] == []
     one = packages.detect_devices(recorded("one"))["nvidia"]
     assert [card["name"] for card in one] == ["NVIDIA GeForce RTX 4090"] and one[0]["cudaMax"] == "13.2" and round(one[0]["memoryTotal"] / 2**30) == 24
     assert len(packages.detect_devices(recorded("two"))["nvidia"]) == 2
-    assert [card["name"] for card in packages.detect_devices(recorded("none", intel=True))["intel"]] == ["Intel(R) Arc(TM) 140V GPU (16GB)"]
+    rtx = packages.detect_devices(recorded("rtx4060"))["nvidia"]
+    assert rtx[0]["name"] == "NVIDIA GeForce RTX 4060" and rtx[0]["cudaMax"] == "13.3"
 
 
 def test_install_picks_the_cuda_lock_when_an_nvidia_card_is_found():
     offer = packages.deep_offer(packages.detect_devices(recorded("one")))
     assert offer["variant"] == "cuda" and offer["size"] == "about 3.4 GB" and "reason" not in offer
+    rtx_offer = packages.deep_offer(packages.detect_devices(recorded("rtx4060")))
+    assert rtx_offer["variant"] == "cuda" and "reason" not in rtx_offer
+    mixed_offer = packages.deep_offer(packages.detect_devices(recorded("mixed")))
+    assert mixed_offer["variant"] == "cuda" and "reason" not in mixed_offer
 
 
 def test_an_old_driver_installs_the_cpu_lock_and_says_why():
@@ -52,15 +59,15 @@ def test_an_old_driver_installs_the_cpu_lock_and_says_why():
     assert pascal["variant"] == "cpu" and "compute capability 6.1" in pascal["reason"]
 
 
-def test_intel_graphics_alone_lets_the_user_choose_cpu_or_xpu():
-    offer = packages.deep_offer(packages.detect_devices(recorded("none", intel=True)))
-    assert offer["variant"] == "cpu" and offer["choices"] == ["cpu", "xpu"]
-    assert "choices" not in packages.deep_offer(packages.detect_devices(recorded("none")))
+def test_no_nvidia_card_offers_cpu_only():
+    offer = packages.deep_offer(packages.detect_devices(recorded("none")))
+    assert offer["variant"] == "cpu" and "choices" not in offer
 
 
 def test_each_deep_lock_is_the_research_lock_plus_one_torch():
     research = packages.lock_blocks((packages.RUNTIME / "research.lock").read_text(encoding="utf-8"))
-    for variant, extra in (("cpu", {"torch"}), ("cuda", {"torch"}), ("xpu", {"torch", "triton-xpu"})):
+    assert not (packages.RUNTIME / "deep-xpu.lock").exists()
+    for variant, extra in (("cpu", {"torch"}), ("cuda", {"torch"})):
         text = (packages.RUNTIME / f"deep-{variant}.lock").read_text(encoding="utf-8")
         assert not [line for line in text.splitlines() if line.startswith("--") and "index" in line], variant
         blocks = packages.lock_blocks(text)
@@ -316,9 +323,9 @@ def test_start_from_a_different_network_is_blocked_before_sending():
     for algorithm in ("gats", "igmtf", "add", "hist"):
         assert C.start_from_row(algorithm, same, base) is None
         row = C.start_from_row(algorithm, {**same, "lookback": 30}, base)
-        assert row[0] == "Start from a run with the same inputs and look back" and row[3] == "block" and row[1] == "run #14 has other look back"
+        assert row[0] == "Start from a run with the same inputs and look back" and row[3] == "block" and row[1] == "run #14 has other look back (30 vs 20)"
     both = C.start_from_row("gats", {**same, "width": 32, "inputs": []}, base)
-    assert both[1] == "run #14 has other inputs, width"
+    assert both[1] == "run #14 has other inputs, width (32 vs 64)"
     assert C.start_from_row("lstm", {**same, "width": 32}, base) is None, "only the networks that start from a run"
     assert C.start_from_row("gats", same, None) is None, "nothing chosen"
 

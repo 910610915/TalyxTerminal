@@ -136,7 +136,7 @@ class ChartChange(Model):
         extra="forbid",
     )
     kind: Literal["selection", "chart_type", "indicator", "drawing", "comparison", "layer"]
-    layer: ResearchLayer | None = None
+    layer: ResearchLayer | FileRef | None = None
     id: Annotated[str | None, Field(min_length=1)] = None
     symbol: Annotated[str | None, Field(min_length=1)] = None
     timeframe: Annotated[str | None, Field(min_length=2)] = None
@@ -145,19 +145,23 @@ class ChartChange(Model):
     """
     priceBasis: Literal["last", "mark", "index"] | None = None
     adjustment: Literal["raw", "split", "split_dividend"] | None = None
+    adjustmentAnchor: Literal["latest", "earliest"] | None = None
     chartType: Literal["candles", "hollow_candles", "bars", "line", "line_markers", "step_line", "area", "hlc_area", "baseline", "columns", "high_low", "heikin_ashi", "renko", "kagi", "point_figure", "line_break", "range"] | None = (
         None
     )
+    projection: dict[str, Any] | None = None
     name: Annotated[str | None, Field(min_length=1)] = None
     params: dict[str, Any] | None = None
     paneId: Annotated[str | None, Field(min_length=1)] = None
     label: Annotated[str | None, Field(min_length=1)] = None
     visible: bool | None = None
+    styles: dict[str, Any] | None = None
     tool: Annotated[str | None, Field(min_length=1)] = None
     points: list[DrawingPoint] | None = None
     text: Annotated[str | None, Field(min_length=1)] = None
     style: dict[str, Any] | None = None
     settings: dict[str, Any] | None = None
+    visibility: dict[str, Any] | None = None
     locked: bool | None = None
     scale: Literal["same_percent", "new_left", "new_right"] | None = None
     color: Annotated[str | None, Field(min_length=1)] = None

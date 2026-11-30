@@ -4,6 +4,7 @@ import type { Platform } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
 import { ShellConfirm, ShellNameDialog } from "./ShellMenus";
 import { loadSaved, restoreWorkspace, writeSaved } from "./workspacePersistence";
+import { workspaceWindowCommand } from "./workspaceWindows";
 type SavedWorkspace = Platform.SavedInfo;
 
 export type { SavedWorkspace };
@@ -76,6 +77,8 @@ export function SavedWorkspaceDialogs({ rename, remove, onClose, onRenamed, onDe
     const item = remove!;
     setBusy(true);
     try {
+      // Tear down the open frame (if any) before deleting the workspace on the Host.
+      await workspaceWindowCommand({ kind: "detach", id: item.workspaceId }).catch(() => undefined);
       await platformRuntime().platform["workspace.delete"]({ snapshotId: item.snapshotId, expectedRevision: item.revision });
       onDeleted(item);
       onClose();

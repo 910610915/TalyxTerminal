@@ -43,20 +43,28 @@ def validated(model, value: dict) -> dict:
 def operand_in(app, operand: dict | None, chart_id: str | None) -> dict | None:
     if operand is None:
         return None
-    kind = operand["kind"]
+    kind = operand.get("kind")
     if kind == "price":
         return {"kind": "price", "field": operand.get("field", "close")}
     if kind == "value":
+        if "value" not in operand or operand["value"] is None:
+            raise ContractError("invalid_input", t("A value operand needs a numeric value"))
         return {"kind": "value", "value": operand["value"]}
     if kind == "drawing":
         chart = operand.get("chartId") or chart_id
         if chart is None:
             raise ContractError("invalid_input", t("A drawing operand names its chartId"))
+        if not operand.get("drawingId"):
+            raise ContractError("invalid_input", t("A drawing operand names its drawingId"))
         return {"kind": "drawing", "chartId": chart, "drawingId": operand["drawingId"]}
     ref = indicator_ref(operand, app.catalog)
     if kind == "alertcondition":
+        if not operand.get("condition"):
+            raise ContractError("invalid_input", t("An alertcondition operand names its condition"))
         return {"kind": "alertcondition", "definition": ref, "params": operand.get("params", {}),
                 "condition": operand["condition"]}
+    if not operand.get("output"):
+        raise ContractError("invalid_input", t("An indicator operand names its output"))
     return {"kind": "indicator", "definition": ref, "params": operand.get("params", {}), "output": operand["output"]}
 
 
@@ -88,7 +96,11 @@ async def target_in(app, workspace: str, target: dict) -> dict:
         return {"kind": "series", "instrument": document.instrument, "series": document.series,
                 "chartId": target["chartId"]}
     if target.get("watchlistId"):
+        if not target.get("timeframe"):
+            raise ContractError("invalid_input", t("The alert target needs a symbol or watchlist and timeframe"))
         return {"kind": "watchlist", "watchlistId": target["watchlistId"], "timeframe": target["timeframe"]}
+    if not target.get("symbol") or not target.get("timeframe"):
+        raise ContractError("invalid_input", t("The alert target needs a symbol or watchlist and timeframe"))
     instrument = await resolve(app, target["symbol"])
     return {"kind": "series", "instrument": instrument,
             "series": app.market.default_series(instrument, target["timeframe"])}
@@ -129,6 +141,8 @@ async def read_alert(app, value: dict, call_ctx) -> dict:
         return paged([alert_out(item) for item in alerts], value, 20, 100,
                      lambda page, cursor: {"view": "list", "alerts": page, "nextCursor": cursor})
     if view == "one":
+        if not value.get("alertId"):
+            raise ContractError("invalid_input", t("view=one needs alertId"))
         return {"view": "one", "alert": alert_out(app.alerts.get(workspace, value["alertId"]))}
     if value.get("alertId"):
         app.alerts.get(workspace, value["alertId"])
@@ -222,6 +236,8 @@ async def read_watchlist(app, value: dict, call_ctx) -> dict:
     if value["view"] == "list":
         return paged([watchlist_out(item) for item in app.watchlists.all(workspace)], value, 50, 200,
                      lambda page, cursor: {"view": "list", "watchlists": page, "nextCursor": cursor})
+    if not value.get("watchlistId"):
+        raise ContractError("invalid_input", t("view=one needs watchlistId"))
     watchlist = app.watchlists.get(workspace, value["watchlistId"])
     members = [(section["name"], member["instrument"]) for section in watchlist["sections"]
                for member in section["members"]]
@@ -304,6 +320,8 @@ async def read_screen(app, value: dict, call_ctx) -> dict:
     if value["view"] == "list":
         return paged([screen_out(item) for item in app.screens.all(workspace)], value, 20, 100,
                      lambda page, cursor: {"view": "list", "screens": page, "nextCursor": cursor})
+    if not value.get("screenId"):
+        raise ContractError("invalid_input", t("view=one needs screenId"))
     screen = app.screens.get(workspace, value["screenId"])
     rows = (screen.get("lastRun") or {}).get("rows", [])
     if value.get("matchedOnly"):
@@ -321,9 +339,14 @@ async def write_screen(app, value: dict, call_ctx) -> dict:
     op = operation["op"]
     if op == "save":
         scope = operation["scope"]
+        if scope.get("watchlistId"):
+            resolved_scope = {"kind": "watchlist", "watchlistId": scope["watchlistId"]}
+        elif scope.get("symbols"):
+            resolved_scope = {"kind": "instruments", "instruments": await app.market.records(scope["symbols"])}
+        else:
+            raise ContractError("invalid_input", t("A screen scope needs watchlistId or symbols"))
         spec = {"name": operation["name"], "timeframe": operation["timeframe"],
-                "scope": {"kind": "watchlist", "watchlistId": scope["watchlistId"]} if scope.get("watchlistId") else
-                {"kind": "instruments", "instruments": await app.market.records(scope["symbols"])},
+                "scope": resolved_scope,
                 "conditions": conditions_in(app, operation["conditions"], None)}
         saved = app.screens.save(workspace, operation.get("screenId"), operation.get("revision"),
                                  validated(ScreenSpec, spec))

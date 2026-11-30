@@ -73,3 +73,18 @@ it("marks a turn the chat's schedule started and says when a waiting approval ex
   expect(items[0].kind === "wake" && items[0].wake).toEqual({kind:"schedule", routine:"Morning check"});
   expect(items[1].kind === "approval" && items[1].expires).toBe(5400);
 });
+
+it("enables Retry on failed error cards carrying turnId and preserves source published dates", () => {
+  const failedTurn: Turn = {id:"turn-err", createdAt:10, startedAt:10, finishedAt:12, state:"failed", conversationId:"chat",
+    workspaceId:"ws", text:"Run", error:null, wake:{kind:"user"}, inbox:[]};
+  const errorCard = {id:"error_turn-err", type:"error", turnId:"turn-err", code:"provider_error", message:"Upstream 500",
+    createdAt:12, updatedAt:12, orderKey:"12"} as unknown as AgentCard;
+  const answerCard = {id:"ans_1", type:"answer", role:"assistant", turnId:"turn-err", text:"See source",
+    references:[], sources:[{id:"s1", url:"https://example.com/news", title:"Report", publishedAt:"2026-11-30"}],
+    view:null, attachments:[], createdAt:11, updatedAt:11, orderKey:"11"} as unknown as AgentCard;
+  const items = chatItems({turns:[failedTurn], cards:[answerCard, errorCard]});
+  const err = items.find(i => i.kind === "error");
+  expect(err && err.kind === "error" && err.retry).toBe(true);
+  const ans = items.find(i => i.kind === "answer");
+  expect(ans && ans.kind === "answer" && ans.sources?.[0]?.published).toBe("2026-11-30");
+});

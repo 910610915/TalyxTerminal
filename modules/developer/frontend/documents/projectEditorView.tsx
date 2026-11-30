@@ -26,27 +26,52 @@ export function marksByFile(markers: Mark[] | undefined): Map<string, Mark[]> {
   return found;
 }
 
-function ProjectEditor({ ctx, props, onEmit }: { ctx: ModuleContext; props: Props; onEmit(name: "changed" | "opened", value: Json): void }) {
+function ProjectEditor({ ctx, props, viewId, onEmit }: { ctx: ModuleContext; props: Props; viewId: string; onEmit(name: "changed" | "opened", value: Json): void }) {
   const tree = Boolean(props.tree);
   const [children, setChildren] = useState(new Map<string, Entry[]>()), [open, setOpen] = useState(new Set<string>()), [error, setError] = useState<string | null>(null);
   const [tabs, setTabs] = useState<{ documentId: string; uri: string; name: string }[]>([]);
   const [active, setActive] = useState<string | null>(null);
   const [, redraw] = useState(0);
   const host = useRef<HTMLDivElement>(null), editor = useRef<Editor | null>(null), marks = useRef<Marks | null>(null);
+  const activeRef = useRef<string | null>(null); activeRef.current = active;
+  const propsRef = useRef(props); propsRef.current = props;
+  const tabsRef = useRef<string[]>([]); tabsRef.current = tabs.map(tab => tab.documentId);
+  const pendingPosition = useRef<{ documentId: string; position: { line: number; column?: number } } | null>(null);
   const marked = useMemo(() => marksByFile(props.markers), [JSON.stringify(props.markers)]);
   useEffect(() => documents.watch(() => redraw(value => value + 1)), []);
+  useEffect(() => {
+    const release = documents.registerView(
+      viewId,
+      () => tabsRef.current,
+      () => { if (ctx.viewRef?.parentPanel) return ctx.platform.panels.close(ctx.viewRef.parentPanel); },
+      ctx.viewRef?.parentPanel?.mountId ?? viewId,
+    );
+    return release;
+  }, [ctx, viewId]);
+  useEffect(() => { documents.changed(); }, [tabs.length, active]);
   const load = async (path: string) => {
     if (!props.projectId) return;
     const found = await privateRequest<{ entries: Entry[] }>(ctx, `/projects/${encodeURIComponent(props.projectId)}/files?path=${encodeURIComponent(path)}`);
     setChildren(previous => new Map(previous).set(path, found.entries.filter(entry => !hidden.has(baseName(entry.path)))));
   };
   useEffect(() => { setChildren(new Map()); setOpen(new Set()); void load("").catch(reason => setError(reason instanceof Error ? reason.message : String(reason))); }, [props.projectId, props.rootUri]);
-  const show = async (uri: string, position?: { line: number; column?: number }) => {
-    const snapshot = await documents.open({ kind: "file", uri, projectId: props.projectId ?? null }, undefined, false);
+  const showDocument = (snapshot: { documentId: string; uri: string; name: string }, position?: { line: number; column?: number }) => {
     setTabs(current => current.some(tab => tab.documentId === snapshot.documentId) ? current : [...current, { documentId: snapshot.documentId, uri: snapshot.uri, name: snapshot.name }]);
     setActive(snapshot.documentId);
     onEmit("opened", { uri: snapshot.uri });
-    if (position && editor.current) { editor.current.revealLineInCenter(position.line); editor.current.setPosition({ lineNumber: position.line, column: position.column ?? 1 }); editor.current.focus(); }
+    if (position) {
+      if (editor.current && activeRef.current === snapshot.documentId) {
+        editor.current.revealLineInCenter(position.line);
+        editor.current.setPosition({ lineNumber: position.line, column: position.column ?? 1 });
+        editor.current.focus();
+      } else {
+        pendingPosition.current = { documentId: snapshot.documentId, position };
+      }
+    }
+  };
+  const show = async (uri: string, position?: { line: number; column?: number }) => {
+    const snapshot = await documents.open({ kind: "file", uri, projectId: props.projectId ?? null }, undefined, false);
+    showDocument(snapshot, position);
   };
   // The file asked for (and the line), once per request.
   const requested = useRef("");
@@ -63,13 +88,31 @@ function ProjectEditor({ ctx, props, onEmit }: { ctx: ModuleContext; props: Prop
     void Promise.all([documents.model(active), import("./monaco")]).then(async ([model, { createEditor }]) => {
       if (cancelled || !host.current) return;
       if (!editor.current) {
-        editor.current = createEditor(host.current, model, { readOnly: Boolean(props.readOnly) || documents.snapshot(active).readOnly, onSave: () => { void documents.save(active).catch(reason => documents.report(reason)); } });
-        marks.current = await showMarks(editor.current, `project:${active}`);
+        editor.current = createEditor(host.current, model, {
+          readOnly: Boolean(propsRef.current.readOnly) || documents.snapshot(active).readOnly,
+          onSave: () => {
+            const currentId = activeRef.current;
+            if (!currentId || propsRef.current.readOnly || documents.snapshot(currentId).readOnly) return;
+            void documents.save(currentId).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
+          },
+        });
+        documents.registerEditorJump(editor.current, (documentId, position) => {
+          const snapshot = documents.snapshot(documentId);
+          showDocument(snapshot, position);
+        });
+        marks.current = await showMarks(editor.current, `project:${viewId}`);
       } else if (editor.current.getModel() !== model) editor.current.setModel(model);
-      editor.current.updateOptions({ readOnly: Boolean(props.readOnly) || documents.snapshot(active).readOnly });
+      editor.current.updateOptions({ readOnly: Boolean(propsRef.current.readOnly) || documents.snapshot(active).readOnly });
+      if (pendingPosition.current && pendingPosition.current.documentId === active) {
+        const pos = pendingPosition.current.position;
+        pendingPosition.current = null;
+        editor.current.revealLineInCenter(pos.line);
+        editor.current.setPosition({ lineNumber: pos.line, column: pos.column ?? 1 });
+        editor.current.focus();
+      }
     }).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
     return () => { cancelled = true; };
-  }, [active]);
+  }, [active, props.readOnly, viewId]);
   useEffect(() => {
     const uri = active ? documents.snapshot(active).uri : null;
     marks.current?.show(uri ? (marked.get(uri.toLowerCase()) ?? []).map(({ uri: _uri, ...mark }) => mark) : []);
@@ -119,10 +162,15 @@ function ProjectEditor({ ctx, props, onEmit }: { ctx: ModuleContext; props: Prop
 /** Mounts the project view; `update` re-renders it with new props. */
 export function mountProjectEditor(node: HTMLElement, ctx: ModuleContext) {
   let props = ctx.props as unknown as Props;
+  const viewId = ctx.viewRef?.viewInstanceId ?? crypto.randomUUID();
   node.style.height = "100%"; node.style.minHeight = "0";
   const root = createRoot(node);
-  const render = () => root.render(<ProjectEditor ctx={ctx} props={props} onEmit={(name, value) => ctx.emit?.(name, value)} />);
+  const render = () => root.render(<ProjectEditor ctx={ctx} props={props} viewId={viewId} onEmit={(name, value) => ctx.emit?.(name, value)} />);
   render();
   ctx.onDispose(() => root.unmount());
-  return { update(value: Json) { props = value as unknown as Props; render(); }, dispose: () => root.unmount() };
+  return {
+    prepareLeave: () => documents.prepareViewLeave(viewId),
+    update(value: Json) { props = value as unknown as Props; render(); },
+    dispose: () => root.unmount(),
+  };
 }

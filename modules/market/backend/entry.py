@@ -108,7 +108,56 @@ async def upgrade_yahoo_prices(ctx):
     await asyncio.to_thread(upgrade)
 
 
-module.data_format(4, {2: upgrade_member_dates, 3: upgrade_databento_dataset, 4: upgrade_yahoo_prices})
+async def upgrade_v5_bad_caches(ctx):
+    """Purge v4 caches affected by contract-unit volumes, 2-col Gate funding, and Bybit OI NaNs.
+
+    Preserves all other market data and all user-imported series.
+    """
+    from .identity import IdentityStore
+    from .store import SeriesStore
+
+    root = Path((await ctx.platform.storage())["dataDir"])
+    contract_volume_venues = {"gate", "kucoin", "mexc", "coinbase"}
+
+    def upgrade():
+        store = SeriesStore(root)
+        identity_path = root / "identity.sqlite"
+        identity = IdentityStore(identity_path) if identity_path.is_file() else None
+        for key in list(store.keys(environment=None)):
+            if key.import_id is not None:
+                continue
+            pointer = store.pointer(key)
+            if pointer is None:
+                continue
+            record = identity.record(key.instrument_id) if identity is not None else None
+            source = pointer.get("source") or (record.get("venueId") if record else None)
+            purge = False
+            if key.capability == "ohlcv" and source in contract_volume_venues:
+                market_type = record.get("marketType") if record else None
+                if market_type in ("swap", "future") or market_type is None:
+                    purge = True
+            elif key.capability == "ohlcv" and source == "binance" and key.timeframe == "1m":
+                if record is not None and record.get("contractOrientation") == "inverse":
+                    purge = True
+            elif key.capability == "funding_rate" and source == "gate":
+                purge = True
+            elif key.capability == "open_interest" and source == "bybit":
+                purge = True
+            if purge:
+                store.delete(key)
+
+    await asyncio.to_thread(upgrade)
+
+
+module.data_format(
+    5,
+    {
+        2: upgrade_member_dates,
+        3: upgrade_databento_dataset,
+        4: upgrade_yahoo_prices,
+        5: upgrade_v5_bad_caches,
+    },
+)
 
 
 @module.changes
@@ -236,7 +285,23 @@ def routes(ctx: Context):
 
     async def failed(_request, error: ContractError):
         """A Market failure as the panel reads it (``panelCall``: code, message, execution, effects at the top)."""
-        status = {"not_found": 404, "conflict": 409, "invalid_input": 400, "permission_denied": 403}.get(error.code, 500)
+        status = {
+            "not_found": 404,
+            "no_data": 404,
+            "conflict": 409,
+            "invalid_input": 400,
+            "invalid_file": 400,
+            "unsupported": 400,
+            "fill_too_large": 400,
+            "unauthorized": 401,
+            "permission_denied": 403,
+            "forbidden": 403,
+            "rate_limited": 429,
+            "source_unavailable": 503,
+            "network_unreachable": 503,
+            "insufficient_space": 507,
+            "disk_full": 507,
+        }.get(error.code, 500)
         return Response(orjson.dumps(error.to_dict()), status_code=status, media_type="application/json")
     app.add_exception_handler(ContractError, failed)
     return app
@@ -318,14 +383,6 @@ async def read_research(input: inputs.Research, call: Call) -> outputs.Research:
     revision of what it read, which moves when the source answered differently or more was stored (as a series'
     revision does). Pages by size: follow nextCursor."""
     return await market.public.research(_value(input))
-
-
-@module.action("read_professional", effects=["read"], examples=[{}, {'materialId': '<materialId>', 'version': '<version>'}])
-async def read_professional(input: inputs.Professional, call: Call) -> outputs.Materials | outputs.MaterialRows:
-    """Professional materials the user imported or a paid source supplies (execution terms, quote files): without
-    materialId, the list (filter by kind, sourceId, symbol, quoteType); with materialId and version, that version's
-    rows a page at a time."""
-    return await market.public.professional(_value(input))
 
 
 @module.action("read_data", effects=["read"], examples=[

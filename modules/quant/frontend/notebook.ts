@@ -29,7 +29,7 @@ export interface Loaded { call: string; what: string; at: string; seconds: numbe
 export interface Variable { name: string; type: string; shape: string | null; size: number | null; fromCell: number | null }
 /** What D's deep-learning environment block reads: installed or not, what will be installed, how far an install is. */
 export interface DeepStatus {
-  installed: boolean; offer: {variant: "cpu" | "cuda" | "xpu"; size: string; label: string; choices?: ("cpu" | "xpu")[]};
+  installed: boolean; offer: {variant: "cpu" | "cuda"; size: string; label: string; gpu?: string; choices?: ("cpu" | "cuda")[]};
   installing: {state: string; fraction: number | null} | null; failure: string | null;
 }
 export interface KernelEnvironment { id: "research" | "deep"; label: string; python: string; installed: boolean; device?: string }

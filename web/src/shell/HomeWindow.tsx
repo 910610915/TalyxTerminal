@@ -45,6 +45,25 @@ function Miniature({ tiles }: { tiles: LayoutTile[] | null }) {
 const cities = () => [[t("New York"), "America/New_York"], [t("London"), "Europe/London"], [t("Frankfurt"), "Europe/Berlin"],
   [t("Hong Kong"), "Asia/Hong_Kong"], [t("Tokyo"), "Asia/Tokyo"], [t("Sydney"), "Australia/Sydney"]] as const;
 
+const localCityNames = (): Record<string, string> => ({
+  "America/New_York": t("New York"),
+  "America/Chicago": t("Chicago"),
+  "America/Los_Angeles": t("Los Angeles"),
+  "America/Toronto": t("Toronto"),
+  "Europe/London": t("London"),
+  "Europe/Berlin": t("Frankfurt"),
+  "Europe/Paris": t("Paris"),
+  "Europe/Zurich": t("Zurich"),
+  "Asia/Hong_Kong": t("Hong Kong"),
+  "Asia/Shanghai": t("Shanghai"),
+  "Asia/Chongqing": t("Shanghai"),
+  "Asia/Taipei": t("Taipei"),
+  "Asia/Singapore": t("Singapore"),
+  "Asia/Seoul": t("Seoul"),
+  "Asia/Tokyo": t("Tokyo"),
+  "Australia/Sydney": t("Sydney"),
+});
+
 /** "Saturday, 21 November" (English) or the language's own long date. */
 const longDate = (date: Date) => language() === "en"
   ? date.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" }).replace(" ", ", ")
@@ -78,7 +97,7 @@ function Clock() {
     <div className="talyx-home-now"><span className="talyx-home-hm">{hours}:{minutes}</span><span className="talyx-home-sec">{seconds}</span></div>
     <div className="talyx-home-today">
       <span className="talyx-home-date">{longDate(now)}</span>
-      <span className="talyx-home-zone">{local.split("/").pop()!.replace(/_/g, " ")} · UTC{signed(here)}</span>
+      <span className="talyx-home-zone">{localCityNames()[local] ?? local.split("/").pop()!.replace(/_/g, " ")} · UTC{signed(here)}</span>
     </div>
     <div className="talyx-home-zones">{cities().map(([name, zone]) => {
       const day = now.toLocaleDateString("en-CA", { timeZone: zone }), ahead = offsetMinutes(zone, minute) - here;
@@ -138,11 +157,25 @@ function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunit
   </div>;
 }
 
+function readSavedScreen(): Screen {
+  try {
+    if (typeof sessionStorage === "undefined") return "home";
+    const stored = sessionStorage.getItem("talyx:shell-screen");
+    if (stored === "home" || stored === "manager" || stored === "community") return stored;
+  } catch { /* storage unavailable */ }
+  return "home";
+}
+
 /** The home window: Home, all workspaces and Community. Each open workspace is a frame beside it (workspaceWindows). */
 export function HomeWindow() {
   const toast = useTxToast();
   const say = useCallback((title: string, failed = false) => toast({ title, tone: failed ? "failed" : "info" }), [toast]);
-  const [screen, setScreen] = useState<Screen>("home");
+  const [screen, setScreen] = useState<Screen>(readSavedScreen);
+  useEffect(() => {
+    try {
+      if (typeof sessionStorage !== "undefined") sessionStorage.setItem("talyx:shell-screen", screen);
+    } catch { /* storage unavailable */ }
+  }, [screen]);
   const catalog = useSavedWorkspaces();
   const [renaming, setRenaming] = useState<SavedWorkspace | null>(null);
   const [deleting, setDeleting] = useState<SavedWorkspace | null>(null);

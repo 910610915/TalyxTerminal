@@ -21,6 +21,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from talyx_sdk import ContractError
+from talyx_sdk.atomic import replace_atomic, write_text_atomic
 from talyx_sdk.i18n import t
 
 from . import library_summary
@@ -280,8 +281,9 @@ class LibraryStore:
 
     # --- values ------------------------------------------------------------------------------------------------------------
     def files(self, version_id):
+        """Value files in commit/revision order (never alphabetical, so 'a*' adjustments sort after earlier 'u*' updates)."""
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM value_files WHERE version_id=? ORDER BY first_datetime, name", (version_id,))]
+            return [dict(row) for row in db.execute("SELECT * FROM value_files WHERE version_id=? ORDER BY created_at, rowid", (version_id,))]
 
     def value_path(self, version_id, name):
         return self.values_root / version_id / f"{name}.parquet"
@@ -296,8 +298,18 @@ class LibraryStore:
         with self.connect() as db:
             return [(row["label"], row["names"]) for row in db.execute("SELECT label, names FROM days WHERE version_id=? ORDER BY label", (version_id,))]
 
-    def frame(self, version_id, *, field=None, instrument=None, start=None, end=None, as_of=None, after=None, datetime=None, columns=None):
-        """Values of one version as a table, read only from the files (and row groups) that can hold matching rows."""
+    @staticmethod
+    def _files_overlap(chosen):
+        """Whether any two selected files cover overlapping datetime spans (e.g. a one-off adjustment overriding a scheduled period)."""
+        if len(chosen) <= 1:
+            return False
+        spans = sorted((item["first_datetime"], item["last_datetime"]) for item in chosen if item["first_datetime"] is not None and item["last_datetime"] is not None)
+        return any(spans[i][0] <= spans[i - 1][1] for i in range(1, len(spans)))
+
+    def frame(self, version_id, *, field=None, instrument=None, start=None, end=None, as_of=None, after=None, datetime=None, columns=None, latest=True):
+        """Values of one version as a table, read only from the files (and row groups) that can hold matching rows.
+        When `latest=True` (the default) and overlapping revision files exist (such as a one-off adjustment), only the newest revision
+        per (datetime, instrument, field) is returned."""
         import pandas as pd
         import pyarrow.compute as pc
         import pyarrow.dataset as ds
@@ -316,6 +328,19 @@ class LibraryStore:
                 continue
             term = getattr(pc, {"eq": "equal", "ge": "greater_equal", "le": "less_equal", "gt": "greater"}[operator])(pc.field(column), value)
             expression = term if expression is None else expression & term
+        if latest and set(wanted) != {"availableAt"} and self._files_overlap(chosen):
+            read_cols = list(dict.fromkeys([*wanted, "datetime", "instrument", "field", "recordedAt", "availableAt"]))
+            parts = []
+            for rev, item in enumerate(chosen):
+                part = ds.dataset([str(self.value_path(version_id, item["name"]))], format="parquet").to_table(columns=read_cols, filter=expression).to_pandas()
+                if len(part):
+                    part["_rev"] = rev
+                    parts.append(part)
+            if not parts:
+                return pd.DataFrame({name: pd.Series(dtype="object" if name in ("instrument", "field", "mode") else "float64" if name == "value" else "int64") for name in wanted})
+            merged = pd.concat(parts, ignore_index=True)
+            merged = merged.sort_values(["recordedAt", "availableAt", "_rev"], kind="stable").drop_duplicates(["datetime", "instrument", "field"], keep="last")
+            return merged[wanted].reset_index(drop=True)
         dataset = ds.dataset([str(self.value_path(version_id, item["name"])) for item in chosen], format="parquet")
         table = dataset.to_table(columns=wanted, filter=expression)
         return table.to_pandas()
@@ -336,7 +361,7 @@ class LibraryStore:
         frame = self.frame(version_id, field=field, as_of=as_of)
         if frame.empty:
             return []
-        frame = frame.sort_values(["datetime", "availableAt"], kind="stable").groupby(["instrument", "field"], as_index=False).tail(1).sort_values(["instrument", "field"])
+        frame = frame.sort_values(["datetime", "recordedAt", "availableAt"], kind="stable").groupby(["instrument", "field"], as_index=False).tail(1).sort_values(["instrument", "field"])
         return [{"datetime": int(row.datetime), "instrument": row.instrument, "field": row.field, "value": float(row.value), "availableAt": int(row.availableAt),
                  "recordedAt": int(row.recordedAt), "mode": row.mode} for row in frame.itertuples(index=False)]
 
@@ -361,7 +386,9 @@ class LibraryStore:
         name = f"{prefix}{self.clock():013d}-{uuid4().hex[:8]}"
         path = self.value_path(version_id, name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(table, path, row_group_size=ROW_GROUP, compression="zstd")
+        tmp = path.with_suffix(".parquet.tmp")
+        pq.write_table(table, tmp, row_group_size=ROW_GROUP, compression="zstd")
+        replace_atomic(tmp, path)
         count = table.num_rows
         days = []
         if count:
@@ -396,7 +423,7 @@ class LibraryStore:
                 if "index" in spec["meta"].get("info", {}):
                     path = self.values_root / spec["versionId"] / EXCLUSIONS
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(json.dumps(spec["meta"]["info"]["index"]["exclusions"]), encoding="utf-8")
+                    write_text_atomic(path, json.dumps(spec["meta"]["info"]["index"]["exclusions"]))
             with self.connect() as db:
                 created = []
                 for spec, entry in zip(specs, written, strict=True):

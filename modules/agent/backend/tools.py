@@ -148,7 +148,7 @@ class ToolExecutor:
             response = await self.service.activities.track(self.turn, action, call_id, result)
         else:
             response = {"status": "completed", "callId": call_id, "result": result}
-        if {"write", "delete"}.intersection(effects):
+        if {"write", "delete"}.intersection(effects) and response["status"] == "completed":
             await self.service.changes.collect(self.turn, action, call_id)
         self.store.finish_call(dispatch_id, host_id=call_id, result=result, response=response)
         step["details"]["result"] = encode(result)[:STEP_INPUT_LIMIT]
@@ -208,7 +208,27 @@ class FixedTools(AgentMiddleware):
 
         async def call(name, input):
             # A long task's result comes to the model when it ends (watch_business), as a completion message.
-            return encode(self.service.model_result(await self.executor.invoke(name, input)))
+            payload = self.service.model_result(await self.executor.invoke(name, input))
+            if name == "platform.panels.capture" and isinstance(payload, dict) and isinstance(payload.get("file"), dict):
+                file_path = payload["file"].get("path")
+                if isinstance(file_path, str):
+                    turn = self.executor.turn
+                    model = self.service.catalogue.resolve(self.service.execution_conversation(turn)["modelId"])
+                    if model.get("images") is True:
+                        import base64
+                        import mimetypes
+                        from pathlib import Path
+
+                        capture = Path(file_path)
+                        if capture.is_file() and capture.stat().st_size <= 10 * 1024 * 1024:
+                            mime = mimetypes.guess_type(capture.name)[0] or "image/png"
+                            if mime.startswith("image/"):
+                                data = await asyncio.to_thread(capture.read_bytes)
+                                return [
+                                    {"type": "text", "text": encode(payload)},
+                                    {"type": "image", "base64": base64.b64encode(data).decode("ascii"), "mime_type": mime},
+                                ]
+            return encode(payload)
 
         self.tools = [
             tool("talyx_find_actions", "Find TALYX actions: without arguments, the modules and how many actions each has; "
@@ -245,14 +265,19 @@ class FixedTools(AgentMiddleware):
         declared = [tool for tool in request.tools if (tool["function"]["name"] if isinstance(tool, dict) else tool.name) not in hidden]
         request = request.override(tools=model_tools(declared))
         if "childRunId" not in turn and self.service.memory.enabled(turn["conversationId"]):
-            common = self.service.memory.common(turn["workspaceId"], turn["conversationId"],
-                token_budget=self.service.store.defaults(turn["workspaceId"])["memoryTokens"])
+            token_budget = self.service.store.defaults(turn["workspaceId"])["memoryTokens"]
+            common = self.service.memory.common(
+                turn["workspaceId"], turn["conversationId"], token_budget=token_budget
+            )
             if common:
                 request = request.override(system_message=append_to_system_message(request.system_message,
                     "Remembered (core entries; search_memory finds the rest):\n" + "\n".join(item["body"] for item in common)))
-        estimated = await asyncio.to_thread(count_tokens_approximately, request.messages) + schema_tokens(request.tools)
-        if request.system_message is not None:
-            estimated += int(count_tokens_approximately([request.system_message]))
+        def _estimate_tokens():
+            total = count_tokens_approximately(request.messages) + schema_tokens(request.tools)
+            if request.system_message is not None:
+                total += int(count_tokens_approximately([request.system_message]))
+            return total
+        estimated = await asyncio.to_thread(_estimate_tokens)
         turn = self.executor.turn
         conversation = self.service.execution_conversation(turn)
         window = self.service.catalogue.resolve(conversation["modelId"])["contextWindow"]

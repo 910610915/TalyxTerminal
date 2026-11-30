@@ -549,7 +549,7 @@ def test_bots_and_groups_the_chat_creates_are_on_its_change_card_and_deleting_th
             model.i = 0
             await service.send(line, WORKSPACE, "Put them in a group", include_view=False)
             view = await settled(service, line)
-            assert [(item["kind"], item["label"]) for item in cards(view, "changes")[-1]["items"]] == [("created", "Desk、Mine")]
+            assert [(item["kind"], item["label"]) for item in cards(view, "changes")[-1]["items"]] == [("created", "Desk, Mine")]
             # Deleting the bot this chat made does not ask in the automatic mode; deleting the user's does.
             model.responses = [native("bot_delete", {"id": made, "kind": "bot"}, "drop"), AIMessage(content="Deleted."),
                                native("bot_delete", {"id": mine, "kind": "bot"}, "drop-mine")]

@@ -15,14 +15,14 @@ import {
 import type { Bars } from "./bars";
 import { ZonedTimeScale, type TimeScaleZone } from "./timeScale";
 import { TimeMap, upperBound, type FutureBars } from "./timeMap";
-import { baselineValue, createMainSeries, isBaseline, mainPoint, type ChartType, type MainSeries } from "./mainSeries";
+import { baselineValue, BRICK_CHART_TYPES, createMainSeries, isBaseline, mainPoint, type ChartType, type MainSeries } from "./mainSeries";
 import { ScaleUnit, seriesFormat, type PriceFormat } from "./precision";
 import type { ChartColors } from "./theme";
 import { tokenValue } from "@talyx/sdk";
 import { DrawingLayer } from "./drawingLayer";
 import { countdownText } from "./countdown";
 import { PriceLabels, lastValueLabel, type PriceLabel, type SeriesLabels } from "./priceLabels";
-import { PaneLayout } from "./paneLayout";
+import { PaneLayout, type PaneRect } from "./paneLayout";
 import type { DrawingSurface, PaneHit } from "../drawings/controller";
 import type { GeometryBar } from "../drawings/types";
 
@@ -44,7 +44,8 @@ export interface ChartViewOptions {
   magnet: boolean;
   /** The box of the bars (a brick type's), null when they have none. */
   box: number | null;
-  panePositions?(tops: Map<string, number>): void;
+  future?: FutureBars;
+  panePositions?(rects: Map<string, PaneRect>): void;
   snapshot?: boolean;
 }
 
@@ -92,10 +93,10 @@ export class ChartView implements DrawingSurface {
   private readonly units = new Map<string, ScaleUnit>();
   private readonly whitespace: ISeriesApi<"Line", number>;
   private bars: Bars;
-  private future: FutureBars = { kind: "continuous", step: 60 };
+  private future: FutureBars = { kind: "continuous", step: 60_000 };
   timeMap: TimeMap;
   private type: ChartType;
-  private barColor: ((index: number) => string | null) | null = null;
+  private readonly barColorSources = new Map<object, (index: number) => string | null>();
   private applied = 0;
   /** First bar index the visible series hold; earlier bars are whitespace on the time scale. */
   firstRow = 0;
@@ -161,6 +162,7 @@ export class ChartView implements DrawingSurface {
     };
     this.type = options.type;
     this.bars = bars;
+    if (options.future) this.future = options.future;
     this.timeMap = new TimeMap(bars, this.future);
     this.main = createMainSeries(this.chart, this.type, colors, options.format, this.side);
     this.labels = new PriceLabels(colors.fontSize, colors.font, {
@@ -242,9 +244,18 @@ export class ChartView implements DrawingSurface {
     scale.fitContent();
   }
 
+  private barColorAt(index: number): string | null {
+    let chosen: string | null = null;
+    for (const source of this.barColorSources.values()) {
+      const color = source(index);
+      if (color) chosen = color;
+    }
+    return chosen;
+  }
+
   private point(index: number) {
     const point = mainPoint(this.type, this.bars, index, this.options.colors, this.options.box);
-    const color = this.barColor?.(index);
+    const color = this.barColorSources.size ? this.barColorAt(index) : null;
     return color ? { ...point, color, wickColor: color, borderColor: color } : point;
   }
 
@@ -315,7 +326,7 @@ export class ChartView implements DrawingSurface {
     this.futureFrom = last;
     const times: { time: number }[] = [];
     for (let index = 0; index < this.firstRow; index++) times.push({ time: this.bars.time[index] });
-    if (!this.options.snapshot) {
+    if (!this.options.snapshot && !BRICK_CHART_TYPES.has(this.type)) {
       if (this.future.kind === "continuous") for (let step = 1; step <= FUTURE_AHEAD; step++) times.push({ time: last + step * this.future.step });
       else for (let index = upperBound(this.future.open, last), end = times.length + FUTURE_AHEAD; index < this.future.open.length && times.length < end; index++) times.push({ time: this.future.open[index] });
     }
@@ -355,8 +366,13 @@ export class ChartView implements DrawingSurface {
 
   setType(type: ChartType, format: PriceFormat): void {
     if (type === this.type) return;
+    const brickChanged = BRICK_CHART_TYPES.has(type) !== BRICK_CHART_TYPES.has(this.type);
     this.type = type;
     this.replaceMain(format);
+    if (brickChanged) {
+      this.futureFrom = Number.NaN;
+      this.extendFuture();
+    }
   }
 
   /** Chart settings › Symbol and Canvas changed colours: the canvas and the main series take them in place
@@ -393,10 +409,13 @@ export class ChartView implements DrawingSurface {
     this.main.applyOptions({ priceFormat: seriesFormat(format) });
   }
 
-  /** Pine `barcolor`: a colour per bar index, or none. */
-  setBarColors(color: ((index: number) => string | null) | null): void {
-    if (color === null && this.barColor === null) return;
-    this.barColor = color;
+  /** Pine `barcolor`: per-indicator colour provider so disposing one indicator never wipes another's bar colours. */
+  setBarColors(owner: object, color: ((index: number) => string | null) | null): void {
+    if (color === null) {
+      if (!this.barColorSources.delete(owner)) return;
+    } else {
+      this.barColorSources.set(owner, color);
+    }
     this.main.setData(this.allPoints());
   }
 
@@ -453,7 +472,7 @@ export class ChartView implements DrawingSurface {
     return new DrawingLayer({
       timeMap: () => this.timeMap, geometryBars: () => this.geometryBars(), colors: this.options.colors,
       formatTime: time => this.scale.formatHorzItem(this.scale.convertHorzItemToInternal(time)),
-      formatPrice: price => this.main.priceFormatter().format(price),
+      formatPrice: price => this.labels.formatValue(this.main, price),
       get pointValue() { return view.pointValue; },
     });
   }
@@ -638,6 +657,13 @@ export class ChartView implements DrawingSurface {
     const start = this.timeMap.toLogical(from), end = this.timeMap.toLogical(to);
     if (start === null || end === null) return;
     this.chart.timeScale().setVisibleLogicalRange({ from: start, to: end + 2 });
+  }
+
+  /** Sync exact visible date range across multi-chart panes without extra padding drift. */
+  syncDateRange(from: number, to: number): void {
+    const start = this.timeMap.toLogical(from), end = this.timeMap.toLogical(to);
+    if (start === null || end === null || end <= start) return;
+    this.chart.timeScale().setVisibleLogicalRange({ from: start, to: end });
   }
 
   /** Puts a time in the middle of the view, keeping how many bars are shown. */

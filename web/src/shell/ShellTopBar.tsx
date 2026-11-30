@@ -1,7 +1,7 @@
 import { t } from "./i18n";
 import { type PointerEvent, type ReactNode, type WheelEvent, useLayoutEffect, useRef, useState } from "react";
 import { TxIcon, TxMenu, TxTooltip, TxTooltipProvider, type TxMenuItem } from "@talyx/sdk";
-import { PlatformControls } from "./PlatformControls";
+import { PlatformControls, ShellStatusStrip } from "./PlatformControls";
 import { UpdateNotice } from "./UpdateNotice";
 import { useDesktop, useWindowMaximized, type ShellAttention, type ShellWorkspaceTab } from "./shellChrome";
 import type { TalyxDesktop } from "../../../host/desktop/preload";
@@ -83,16 +83,22 @@ function WorkspaceTab({ tab, current, onSelect, onMenu }: {
   const name = useRef<HTMLSpanElement>(null);
   const [cut, setCut] = useState(false);
   useLayoutEffect(() => { const span = name.current; setCut(Boolean(span && span.scrollWidth > span.clientWidth)); }, [tab.name, current]);
-  const label = tab.running ? t("{name} · Running", { name: tab.name }) : tab.name;
+  const label = tab.running
+    ? t("{name} · Running", { name: tab.name })
+    : tab.dirty
+      ? t("{name} · Unsaved changes", { name: tab.name })
+      : tab.name;
   const button = <button type="button" className="talyx-ws-tab" aria-pressed={current} aria-haspopup={current && onMenu ? "menu" : undefined}
-    aria-label={label}
+    aria-label={label} data-dirty={tab.dirty || undefined}
     onClick={event => { if (current) onMenu?.(event.currentTarget); else onSelect(tab); }}
     onContextMenu={event => { if (!current || !onMenu) return; event.preventDefault(); onMenu(event.currentTarget); }}>
     <span ref={name} className="talyx-ws-name">{tab.name}</span>
-    {tab.running && <span className="talyx-ws-mark" data-status="running" aria-hidden="true" />}
+    {tab.running
+      ? <span className="talyx-ws-mark" data-status="running" aria-hidden="true" />
+      : tab.dirty && <span className="talyx-ws-mark" data-status="dirty" aria-hidden="true" />}
     {current && onMenu && <TxIcon name="chevron-down" className="talyx-ws-caret" />}
   </button>;
-  return tab.running || cut ? <TxTooltip label={label}>{button}</TxTooltip> : button;
+  return tab.running || tab.dirty || cut ? <TxTooltip label={label}>{button}</TxTooltip> : button;
 }
 
 /** The open workspaces as the library's pill switch, "+" its last item. The current one opens its menu; a name is
@@ -144,6 +150,7 @@ function SettingsGear({ alert }: { alert: boolean }) {
 
 function BarEnd({ settingsAlert, desktop, maximized }: { settingsAlert: boolean; desktop: TalyxDesktop | undefined; maximized: boolean }) {
   return <div className="talyx-topbar-end">
+    <ShellStatusStrip />
     <UpdateNotice />
     <SettingsGear alert={settingsAlert} />
     {desktop && <>

@@ -41,7 +41,7 @@ export function BottomBar({ ctx, panelId, chartId, view }: { ctx: ModuleContext;
     if (document.series.timeframe !== item.timeframe && !await setTimeframe(ctx, panelId, item.timeframe)) return;
     focusChart(chartId, { from, to: null, seriesId: chartEntry(chartId).chart!.document.series.seriesId });
   };
-  const scale = document.display.scale ?? {}, log = scale.mode === "log";
+  const scale = document.display.scale ?? {}, log = scale.mode === "log", percent = scale.mode === "percent";
   const adjustable = document.series.adjustment !== "not_applicable" && document.series.adjustment !== "provider_adjusted";
   const adjusted = document.series.adjustment === "split_dividend";
   return <div className="chart-bottombar" onWheel={wheelSideways}>
@@ -60,6 +60,8 @@ export function BottomBar({ ctx, panelId, chartId, view }: { ctx: ModuleContext;
     {adjustable && <TxTooltip label={adjusted ? t("Adjusted for dividends: on") : t("Adjusted for dividends: off")}>
       <TxButton variant="tool" size="sm" aria-pressed={adjusted} onClick={() => void commit(ctx, chartId, [{ type: "selection.set", adjustment: adjusted ? "split" : "split_dividend" }])}>{t("ADJ")}</TxButton>
     </TxTooltip>}
+    <TxTooltip label={t("Toggle percentage scale")}><TxButton variant="tool" size="sm" aria-pressed={percent}
+      onClick={() => void commit(ctx, chartId, [{ type: "display.update", patch: { scale: { ...scale, mode: percent ? "regular" : "percent" } } }])}>%</TxButton></TxTooltip>
     <TxTooltip label={t("Toggle log scale")}><TxButton variant="tool" size="sm" aria-pressed={log}
       onClick={() => void commit(ctx, chartId, [{ type: "display.update", patch: { scale: { ...scale, mode: log ? "regular" : "log" } } }])}>{t("log")}</TxButton></TxTooltip>
     <TxTooltip label={t("Toggle auto scale")}><TxButton variant="tool" size="sm" aria-pressed={auto} disabled={!view()}

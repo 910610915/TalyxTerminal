@@ -84,7 +84,7 @@ export function ValuesTab({mapi, run, error, onPrice}: {onPrice(symbol: string):
           <td data-align="left" className="mx-ct">{parts.slice(0, 3).map(item => <span key={item.input}>{item.input} <b className={item.value > 0 ? "tx-up" : "tx-down"}>{sgn(item.value, cd)}</b></span>)}</td></tr>}>
           <div className="mx-contrib"><div className="mx-chead"><b className="mx-num">{row.ticker}</b><span className="mx-t3">{t("{sector} · rank {place} · prediction {prediction}", { sector: row.sector ?? "", place: row.place, prediction: ranked ? row.prediction?.toFixed(pd) ?? "" : sgn(row.prediction, pd) })}</span></div>
             {parts.slice(0, 10).map(item => bar(item.input, item.value))}{bar(t("Everything else"), rest)}
-            <div className="mx-chead"><span className="mx-t3">{t("contribution to the prediction, {value}", { value: run.params.label_scale === "zscore" ? t("in standard deviations") : run.mode === "code" || run.params.label_scale === "none" ? t("in the label's units") : t("on the same 0–1 scale") })}</span></div></div></TxPopover>;
+            <div className="mx-chead"><span className="mx-t3">{t("contribution to the prediction, {value}", { value: run.params.label_scale === "zscore" ? t("in standard deviations") : run.mode === "code" || run.params.label_scale === "none" ? t("in the label's units") : t("in centred rank-score units") })}</span></div></div></TxPopover>;
       })}</tbody></table></div>
   </div>;
 }

@@ -32,7 +32,9 @@ class Compaction(SummarizationMiddleware):
         self.manual_ids = []
         summary_model = settings["summaryModelId"] or (settings["childModelId"] if child else None) or service.execution_conversation(turn)["modelId"]
         profile = service.catalogue.resolve(summary_model)
-        budget = int(profile["contextWindow"] * 0.95) - profile["maxOutputTokens"]
+        window = profile["contextWindow"] or 32000
+        output_tokens = profile["maxOutputTokens"] or 0
+        budget = int(window * 0.95) - output_tokens
         # These are separate durable graph tasks: the encompassing model node can still fail
         # after both have completed. Resuming that node replays their saved results.
         self.write_history = task(name="agent_compact_history")(self._write_history)
@@ -44,7 +46,7 @@ class Compaction(SummarizationMiddleware):
         # Ollama uses num_predict, while other providers have different max_tokens aliases.
         # Every lease records the actual wire limit in the same profile field.
         profile = request.model.profile
-        return max(0, int(profile["max_input_tokens"] * 0.95) - profile["max_output_tokens"])
+        return max(0, int((profile.get("max_input_tokens") or 32000) * 0.95) - (profile.get("max_output_tokens") or 0))
 
     def _get_session_id(self, state):
         # The first offload and its replay must reference the same history file.

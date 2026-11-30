@@ -193,6 +193,10 @@ def router(documents):
             raise ContractError("invalid_input", t("Choose to keep your edits or use the external version."))
         return await documents.resolve(document_id, value.mode, value.expectedVersion, value.expectedSourceVersion)
 
+    @routes.post("/{document_id}/discard")
+    async def discard(document_id: str):
+        return await documents.discard(document_id)
+
     @routes.get("/checkpoints/{checkpoint_id}")
     async def checkpoint(checkpoint_id: str, digest: str):
         return documents.checkpoints.read({"checkpointId": checkpoint_id, "digest": digest})

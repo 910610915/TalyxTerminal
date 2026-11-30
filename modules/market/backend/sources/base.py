@@ -11,6 +11,7 @@ planner decides which file or API request answers what (``planner``).
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -58,6 +59,29 @@ class Target:
                     return item["code"]
         return self.instrument["symbol"]
 
+    def code_spans(self, start: int, end: int) -> list[tuple[str, int, int]]:
+        """Split ``[start, end)`` across historical rename boundaries into ``(code, lo, hi)`` spans."""
+        if end <= start:
+            return []
+        if not self.codes:
+            return [(self.instrument["symbol"], start, end)]
+        cuts = {start, end}
+        for item in self.codes:
+            for bound in (item.get("from"), item.get("until")):
+                if bound is not None:
+                    ts = int(bound)
+                    if start < ts < end:
+                        cuts.add(ts)
+        points = sorted(cuts)
+        spans: list[tuple[str, int, int]] = []
+        for lo, hi in zip(points, points[1:], strict=False):
+            code = self.code_at(lo)
+            if spans and spans[-1][0] == code and spans[-1][2] == lo:
+                spans[-1] = (code, spans[-1][1], hi)
+            else:
+                spans.append((code, lo, hi))
+        return spans
+
     def wire(self) -> dict:
         """The target as the extension point declares it (``SourceTarget``)."""
         codes = [{"code": item["code"], "from": item.get("from"), "until": item.get("until")} for item in self.codes]
@@ -81,6 +105,7 @@ class Source:
         self.egress = market.egress
         self.settings: dict[str, Any] = {}
         self.key_configured = False
+        self.secret_digest: str | None = None
 
     @property
     def source_ids(self) -> list[str]:
@@ -116,6 +141,17 @@ class Source:
         """Live events: subscribed, bar (row, closed), ticker (quote), gap. Market fills gaps by history."""
         raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.market.source_ref(source_id)["name"], kind=t(kind.replace("_", " "))), source_id=source_id)
 
+    async def _compute_secret_digest(self, source_id: str) -> str | None:
+        if not self.secret_settings or not self.key_configured:
+            return None
+        parts = []
+        for name in self.secret_settings:
+            val = await self.secret(source_id, name)
+            if not val:
+                return None
+            parts.append(f"{name}={val}")
+        return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
+
     async def configure(self, source_id: str, values: dict) -> dict:
         """Store settings; secrets go to Market's platform secrets, never to disk."""
         secrets = {name: values[name] for name in self.secret_settings if name in values}
@@ -126,6 +162,7 @@ class Source:
         if secrets:
             self.key_configured = all([await self.market.secret_configured(f"source:{source_id}:{name}")
                                        for name in self.secret_settings])
+            self.secret_digest = await self._compute_secret_digest(source_id)
         return {"keyConfigured": self.key_configured}
 
     async def secret(self, source_id: str, name: str) -> str | None:
@@ -135,6 +172,7 @@ class Source:
         if self.secret_settings:
             self.key_configured = all([await self.market.secret_configured(f"source:{source_id}:{name}")
                                        for name in self.secret_settings])
+            self.secret_digest = await self._compute_secret_digest(source_id)
 
     async def research(self, source_id: str, target: Target, kind: str) -> list[dict]:
         """Research rows of one instrument (or, for members, one index); every row carries knownAt."""

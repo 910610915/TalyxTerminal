@@ -133,12 +133,25 @@ type Show = "all" | "attention" | "delisted";
 function Library({ data }: { data: ReturnType<typeof usePanelData> }) {
   const ctx = usePanelContext();
   const names = useMemo(() => Object.fromEntries(data.sources.map(source => [source.id, source.name])), [data.sources]);
-  const updating = useMemo(() => new Set<string>(), []);
+  const updating = useMemo(() => {
+    const ids = new Set<string>();
+    for (const job of data.jobs) {
+      if (!["running", "waiting", "queued"].includes(job.state)) continue;
+      for (const target of job.request.targets) {
+        const value = target as Record<string, unknown>;
+        if (typeof value.symbol === "string") ids.add(value.symbol);
+        const inst = value.instrument as { instrumentId?: string } | undefined;
+        if (inst?.instrumentId) ids.add(inst.instrumentId);
+      }
+    }
+    return ids;
+  }, [data.jobs]);
   const datasets = useMemo(() => data.library ? datasetsOf(data.library, names) : [], [data.library, names]);
-  // Updates started here: how many are still being asked for, and the finished jobs whose result is shown until dismissed.
+  // Updates started here: how many are still being asked for, finished jobs shown until dismissed, and dismissed stopped jobs.
   const [updates, setUpdates] = useState(0);
   const [finished, setFinished] = useState<Set<string>>(new Set());
-  const tasks = useMemo(() => tasksOf(data.jobs, finished), [data.jobs, finished]);
+  const [dismissed, setDismissed] = useState<Set<string>>(new Set());
+  const tasks = useMemo(() => tasksOf(data.jobs, finished, dismissed), [data.jobs, finished, dismissed]);
   const alpaca = data.sources.some(source => source.id === "alpaca" && source.enabled && (source.status === "ok" || source.status === "untested") && source.keySet === true);
   const [place, setPlace] = useState<string>("all");
   const [show, setShow] = useState<Show>("all");
@@ -221,17 +234,20 @@ function Library({ data }: { data: ReturnType<typeof usePanelData> }) {
     run(work.then(results => setFinished(previous => new Set([...previous, ...results.map(result => result.jobId)])))
       .finally(() => setUpdates(count => count - 1)));
   };
-  /** Up to now from where they start: the latest first day among them, so no series reaches back before its own. */
+  /** Up to now from where they end: the earliest latest day among them, so no series gets a gap. */
   const update = (rows: Series[]) => {
     const fetchable = rows.filter(row => !row.importId);
     const groups = new Map<string, Series[]>();
-    for (const row of fetchable) groups.set(`${row.capability}:${row.timeframe}`, [...(groups.get(`${row.capability}:${row.timeframe}`) ?? []), row]);
+    for (const row of fetchable) groups.set(`${row.capability}:${row.timeframe}:${row.priceBasis}`, [...(groups.get(`${row.capability}:${row.timeframe}:${row.priceBasis}`) ?? []), row]);
     startUpdate(Promise.all([...groups.values()].map(items => {
       const first = items[0]!;
+      const barKind = first.priceBasis && first.priceBasis !== "last"
+        ? { kind: "bars", timeframe: first.timeframe ?? "1d", priceBasis: first.priceBasis as "last" | "mark" | "index" }
+        : { kind: "bars", timeframe: first.timeframe ?? "1d" };
       return selectionsOf(ctx, items).then(selections => marketCall(ctx, "fetch", {
         symbols: listOf<NonNullable<FetchInput["symbols"]>>(selections.map(item => item.instrument.instrumentId), 1, 10000),
-        data: [first.capability === "ohlcv" ? { kind: "bars", timeframe: first.timeframe ?? "1d" } : { kind: first.capability }],
-        start: items.reduce((latest, row) => row.from > latest ? row.from : latest, first.from) }));
+        data: [first.capability === "ohlcv" ? barKind : { kind: first.capability }],
+        start: items.reduce((earliest, row) => row.to < earliest ? row.to : earliest, first.to) }));
     })));
   };
   /** Whole datasets (every one when none is named): Market lists what to fetch, its series need not be read here. */
@@ -243,8 +259,12 @@ function Library({ data }: { data: ReturnType<typeof usePanelData> }) {
     for (const importId of imports) await marketCall(ctx, "write_data", { operation: { op: "delete", importId } });
     if (stored.length) await marketCall(ctx, "write_data", { operation: { op: "delete",
       symbols: [...new Set(stored.map(row => `${row.market}:${row.code}`))],
-      kinds: listOf<DeleteKinds>([...new Map(stored.map(row => [`${row.capability}:${row.timeframe}`,
-        row.capability === "ohlcv" ? { kind: "bars", timeframe: row.timeframe ?? "1d" } : { kind: row.capability }])).values()], 0, 20) } });
+      kinds: listOf<DeleteKinds>([...new Map(stored.map(row => [`${row.capability}:${row.timeframe}:${row.priceBasis}`,
+        row.capability === "ohlcv"
+          ? (row.priceBasis && row.priceBasis !== "last"
+            ? { kind: "bars", timeframe: row.timeframe ?? "1d", priceBasis: row.priceBasis as "last" | "mark" | "index" }
+            : { kind: "bars", timeframe: row.timeframe ?? "1d" })
+          : { kind: row.capability }])).values()], 0, 20) } });
   };
 
   const counts = { attention: scope.filter(attention).length, delisted: scope.filter(series => series.status === "delisted").length };
@@ -252,9 +272,14 @@ function Library({ data }: { data: ReturnType<typeof usePanelData> }) {
     id: item.id, label: item.kind, hint: item.instruments.toLocaleString("en-US"), checked: item.id === place, onSelect: () => goTo(item.id),
     group: index === 0 || datasets[index - 1].market !== item.market ? item.market : undefined,
   }));
-  const dismiss = (id: string) => setFinished(previous => new Set([...previous].filter(item => item !== id)));
+  const dismiss = (id: string) => {
+    setFinished(previous => new Set([...previous].filter(item => item !== id)));
+    setDismissed(previous => new Set([...previous, id]));
+  };
   const taskList = tasks.length > 0 && <div className="market-tasks">{tasks.map(task => <TaskRow key={task.id} task={task}
-    onCancel={() => finished.has(task.id) ? dismiss(task.id) : run(panelCall(ctx, "cancel", { jobId: task.id }))} onResume={() => run(panelCall(ctx, "resume", { jobId: task.id }))} />)}</div>;
+    onCancel={() => finished.has(task.id) || task.state === "done" || task.state === "failed" || task.state === "cancelled"
+      ? dismiss(task.id) : run(panelCall(ctx, "cancel", { jobId: task.id }))}
+    onResume={() => { setDismissed(previous => new Set([...previous].filter(item => item !== task.id))); run(panelCall(ctx, "resume", { jobId: task.id })); }} />)}</div>;
   const problemLine = (problem ?? data.problem) && <div className="market-problem" role="alert" title={problem ?? data.problem ?? undefined}>
     <span>{problem ? t("That didn't go through") : t("Couldn't load")}</span>
     {!problem && <TxButton size="sm" onClick={() => void data.reload()}>{t("Retry")}</TxButton>}
@@ -306,7 +331,7 @@ function Library({ data }: { data: ReturnType<typeof usePanelData> }) {
     </TxToolbar>
     {problemLine}
     {taskList}
-    <TxSplit sidePosition="end" sideLabel="Series detail" width={width} onWidth={setWidth} min={400} max={760} mainMin={560} sideHidden={!detail}
+    <TxSplit sidePosition="end" sideLabel="Series detail" width={width} onWidth={setWidth} min={280} max={760} mainMin={320} sideHidden={!detail}
       side={detail && <DataDetail key={detail.id} series={detail} onClose={() => setOpen(null)} onStep={step}
         onFill={() => update([detail])} onChart={date => openInChart(ctx, detail, date)} />}>
       {body}
@@ -439,16 +464,16 @@ function Start({ onPick, onImport }: { onPick: (item?: Pickable) => void; onImpo
 /* ── Fetch jobs ──────────────────────────────────────────────────────────── */
 
 function TaskRow({ task, onCancel, onResume }: { task: Task; onCancel: () => void; onResume: () => void }) {
-  const failed = task.state === "failed", paused = task.state === "interrupted", done = task.state === "done" || task.state === "cancelled";
+  const failed = task.state === "failed", resumable = task.state === "interrupted" || task.state === "cancelled", done = task.state === "done";
   return <div className="market-task" data-state={task.state}>
     <span className="tx-cell-name market-clip" title={task.title}>{task.title}</span>
     <TxProgress value={task.done / task.total * 100} />
     <span className="tx-num tx-secondary market-task-count">{task.done.toLocaleString("en-US")} / {task.total.toLocaleString("en-US")}</span>
     <span className="tx-num tx-muted market-task-size">{task.rows !== undefined ? t("{rows} rows · {bytes}", { rows: formatCount(task.rows), bytes: formatBytes(task.bytes ?? 0) }) : ""}</span>
-    <TxTooltip label={task.detail}><TxStatus tone={failed ? "failed" : paused ? "off" : done ? "done" : task.state === "waiting" ? "review" : "busy"} label={task.text} /></TxTooltip>
+    <TxTooltip label={task.detail}><TxStatus tone={failed ? "failed" : resumable ? "off" : done ? "done" : task.state === "waiting" ? "review" : "busy"} label={task.text} /></TxTooltip>
     <span className="market-task-actions">
       {failed || done ? <TxIconButton size="sm" icon="close" label={t("Dismiss")} onClick={onCancel} />
-        : paused ? <><TxButton size="sm" onClick={onResume}>{t("Continue")}</TxButton><TxIconButton size="sm" icon="close" label={t("Cancel")} onClick={onCancel} /></>
+        : resumable ? <><TxButton size="sm" onClick={onResume}>{t("Continue")}</TxButton><TxIconButton size="sm" icon="close" label={t("Dismiss")} onClick={onCancel} /></>
         : <TxButton size="sm" variant="quiet" onClick={onCancel}>{t("Cancel")}</TxButton>}
     </span>
   </div>;

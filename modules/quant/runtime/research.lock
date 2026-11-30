@@ -2828,7 +2828,7 @@ pyparsing==3.3.3 \
     --hash=sha256:ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4
     # via -r modules/quant/runtime/research.pins.txt
 pyqlib @ file:./modules/quant/runtime/wheels/pyqlib-0.9.8-1talyx-cp312-cp312-win_amd64.whl \
-    --hash=sha256:ae0cbc72787ede42ccb295d2eaf369b1660a77402708e536b4b4e3f09950d9b1
+    --hash=sha256:2264af80cc08a419ea5ee89ab4bd07e3334cbd03ee42c8674d434cb1df48d475
     # via -r modules/quant/runtime/research.pins.txt
 pyscipopt==6.3.0 \
     --hash=sha256:0761e4cda7a0a94c75e6faaefe0b921a117c4cfd7dbd8b7e9bc9665f6c68ef3b \

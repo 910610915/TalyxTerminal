@@ -37,7 +37,10 @@ export interface ModuleEntry {
   dependents: string[];
 }
 
-/** Saved workspaces with a panel of this module, from their layout summaries. Records without one aren't counted. */
+function actionSummary(description: string): string {
+  const firstParagraph = description.split(/\r?\n\s*\r?\n/, 1)[0] ?? description;
+  return firstParagraph.replace(/\s*\r?\n\s*/g, " ").trim();
+}
 export function workspacesUsing(workspaces: readonly { summary?: SavedInfo["summary"] }[], moduleId: string): number {
   return workspaces.filter(item => item.summary?.tiles.some(tile => tile.module === moduleId)).length;
 }
@@ -72,7 +75,7 @@ export function readModules(rows: readonly Listed[]): ModuleEntry[] {
       ...stateOf(row),
       panels: Object.values(manifest?.panels ?? {}).map(panel => translator(row.id)(panel.title)),
       actions: Object.entries(contract?.actions ?? {}).map(([local, spec]) =>
-        ({ name: `${row.id}.${local}`, title: spec.description.split("\n")[0] })),
+        ({ name: `${row.id}.${local}`, title: translator(row.id)(actionSummary(spec.description)) })),
       settings: Object.keys(contract?.settings ?? {}).length ? `settings:${row.id}` : section ? `${row.id}.${section.id}` : null,
       requires: Object.entries(manifest?.requires ?? {}).filter(([, value]) => !value.optional).map(([id]) => nameOf(id)),
       dependents: [...kernel.definitions.values()]
