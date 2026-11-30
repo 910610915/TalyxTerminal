@@ -290,14 +290,20 @@ img.cm-avatar { object-fit: cover; background: none; }
   position: relative;
   isolation: isolate;
   border-color: transparent;
-  background: linear-gradient(180deg, var(--tx-white-07), var(--tx-white-02) 50%, var(--tx-white-035));
+  background: var(--tx-glass-track);
   box-shadow:
-    inset 0 var(--tx-hairline) 0 var(--tx-white-16),
-    inset 0 calc(-1 * var(--tx-space-2)) var(--tx-space-3) calc(-1 * var(--tx-space-2)) var(--tx-white-06),
+    inset 0 var(--tx-hairline) 0 var(--tx-glass-inset-top),
+    inset 0 calc(-1 * var(--tx-space-2)) var(--tx-space-3) calc(-1 * var(--tx-space-2)) var(--tx-glass-inset-bottom),
     0 var(--tx-space-2) var(--tx-space-6) calc(-1 * var(--tx-space-1-half)) var(--tx-black-50),
     0 var(--tx-hairline) var(--tx-space-half) var(--tx-black-40);
   -webkit-backdrop-filter: blur(var(--tx-glass-blur)) saturate(calc(var(--tx-glass-saturate) + 40%)) brightness(1.12);
   backdrop-filter: blur(var(--tx-glass-blur)) saturate(calc(var(--tx-glass-saturate) + 40%)) brightness(1.12);
+}
+:root[data-theme="light"] .cm-glass > .tx-seg,
+:root[data-theme="light"] .cm-featured,
+:root[data-theme="light"] .cm-feature-go {
+  -webkit-backdrop-filter: blur(var(--tx-glass-blur)) saturate(calc(var(--tx-glass-saturate) + 20%));
+  backdrop-filter: blur(var(--tx-glass-blur)) saturate(calc(var(--tx-glass-saturate) + 20%));
 }
 /* The lit rim: brightest at the top left, a second catch at the bottom right. */
 .cm-glass > .tx-seg::before, .cm-glass > .tx-seg button[aria-pressed="true"]::before, .cm-featured::before, .cm-feature-go::before {
@@ -307,7 +313,7 @@ img.cm-avatar { object-fit: cover; background: none; }
   z-index: -1;
   padding: var(--tx-hairline);
   border-radius: inherit;
-  background: linear-gradient(135deg, var(--tx-white-22), var(--tx-white-06) 30%, var(--tx-white-02) 60%, var(--tx-white-14));
+  background: var(--tx-glass-rim);
   -webkit-mask: linear-gradient(var(--tx-text) 0 0) content-box, linear-gradient(var(--tx-text) 0 0);
   -webkit-mask-composite: xor;
   mask: linear-gradient(var(--tx-text) 0 0) content-box, linear-gradient(var(--tx-text) 0 0);
@@ -319,14 +325,14 @@ img.cm-avatar { object-fit: cover; background: none; }
 .cm-glass > .tx-seg button:not(:disabled):not([aria-pressed="true"]):active { background: var(--tx-white-08); }
 .cm-glass > .tx-seg button[aria-pressed="true"] {
   color: var(--tx-text);
-  background: linear-gradient(180deg, var(--tx-white-06), var(--tx-clear) 45%, var(--tx-white-04));
+  background: var(--tx-glass-lens);
   box-shadow:
-    inset 0 var(--tx-hairline) 0 var(--tx-white-20),
-    inset 0 calc(-1 * var(--tx-space-1)) var(--tx-space-2) calc(-1 * var(--tx-space-1)) var(--tx-white-08),
+    inset 0 var(--tx-hairline) 0 var(--tx-glass-inset-lens),
+    inset 0 calc(-1 * var(--tx-space-1)) var(--tx-space-2) calc(-1 * var(--tx-space-1)) var(--tx-glass-inset-lens-bottom),
     0 var(--tx-space-half) var(--tx-space-2) var(--tx-black-35);
 }
-.cm-glass > .tx-seg button[aria-pressed="true"]::before { background: linear-gradient(135deg, var(--tx-white-22), var(--tx-white-08) 35%, var(--tx-white-04) 60%, var(--tx-white-20)); }
-.cm-glass > .tx-seg button[aria-pressed="true"]:hover { background: linear-gradient(180deg, var(--tx-white-08), var(--tx-white-02) 45%, var(--tx-white-05)); }
+.cm-glass > .tx-seg button[aria-pressed="true"]::before { background: var(--tx-glass-rim-strong); }
+.cm-glass > .tx-seg button[aria-pressed="true"]:hover { background: var(--tx-glass-lens-hover); }
 
 /* ── Covers: generated from the item's id (--cm-* set inline), only page colours ─────────────────────────────── */
 
@@ -359,9 +365,13 @@ img.cm-avatar { object-fit: cover; background: none; }
   height: calc(var(--tx-space-8) + var(--tx-space-5));
   border-radius: var(--tx-radius-lg);
   background: linear-gradient(180deg, var(--tx-white-14), var(--tx-white-04));
-  box-shadow: inset 0 var(--tx-hairline) 0 var(--tx-white-22), inset 0 0 0 var(--tx-hairline) var(--tx-white-08), 0 var(--tx-space-2) var(--tx-space-6) var(--tx-black-50);
+  box-shadow: inset 0 var(--tx-hairline) 0 var(--tx-glass-inset-lens), inset 0 0 0 var(--tx-hairline) var(--tx-white-08), 0 var(--tx-space-2) var(--tx-space-6) var(--tx-black-50);
   -webkit-backdrop-filter: blur(var(--tx-button-blur));
   backdrop-filter: blur(var(--tx-button-blur));
+}
+:root[data-theme="light"] .cm-cover-app {
+  background: var(--tx-glass-lens);
+  box-shadow: inset 0 var(--tx-hairline) 0 var(--tx-glass-inset-lens), inset 0 0 0 var(--tx-hairline) var(--tx-glass-edge), 0 var(--tx-space-2) var(--tx-space-5) var(--tx-black-35);
 }
 .cm-cover-app .tx-icon { width: var(--tx-space-6); height: var(--tx-space-6); stroke-width: var(--tx-stroke); }
 .cm-cover-label, .cm-cover-tag {
@@ -381,6 +391,11 @@ img.cm-avatar { object-fit: cover; background: none; }
   font-size: var(--tx-size-xs);
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+:root[data-theme="light"] .cm-cover-label,
+:root[data-theme="light"] .cm-cover-tag {
+  background: var(--tx-glass-fill);
+  box-shadow: inset 0 var(--tx-hairline) 0 var(--tx-glass-inset-top), inset 0 0 0 var(--tx-hairline) var(--tx-glass-edge);
 }
 .cm-cover-label { left: var(--tx-space-2); bottom: var(--tx-space-2); }
 .cm-cover-tag { top: var(--tx-space-2); right: var(--tx-space-2); color: var(--tx-text); }
@@ -495,6 +510,7 @@ img.cm-avatar { object-fit: cover; background: none; }
 }
 .cm-feature > .cm-cover { position: absolute; inset: 0; z-index: -2; aspect-ratio: auto; border-radius: inherit; place-items: center end; padding-right: calc(var(--tx-space-8) * 2 + var(--tx-space-4)); }
 .cm-feature::after { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(90deg, var(--tx-black-50), var(--tx-black-20) 55%, var(--tx-clear)); transition: opacity var(--tx-fast) var(--tx-ease); }
+:root[data-theme="light"] .cm-feature::after { background: linear-gradient(90deg, color-mix(in srgb, var(--tx-panel) 84%, transparent), color-mix(in srgb, var(--tx-panel) 32%, transparent) 55%, var(--tx-clear)); }
 .cm-feature:hover::after { opacity: .7; }
 .cm-feature-text { display: flex; flex-direction: column; gap: var(--tx-space-2); max-width: 68%; }
 .cm-kicker { color: var(--tx-text-3); font-size: var(--tx-size-xs); font-weight: var(--tx-weight-medium); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

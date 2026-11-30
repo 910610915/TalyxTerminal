@@ -16,10 +16,12 @@ from talyx_sdk.jobs import Job
 from host.files import default_data_dir
 
 from .app import ROOT, Desktop
+from .dpi import enable_per_monitor_dpi
 from .instance import DesktopActivation, DesktopInstance, HostAlreadyRunning, HostInstance
 
 
 def main():
+    enable_per_monitor_dpi()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ui-url", help="Use an already running UI server")
     parser.add_argument("--frontend-port", type=int, default=5173)

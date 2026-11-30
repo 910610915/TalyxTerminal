@@ -627,5 +627,19 @@
   "Taipei": "台北",
   "Singapore": "新加坡",
   "Seoul": "首尔",
-  "Its contract could not be generated: {summary}": "无法生成其契约：{summary}"
+  "Its contract could not be generated: {summary}": "无法生成其契约：{summary}",
+  "Theme": "主题",
+  "Dark": "黑橙",
+  "Light": "白橙",
+  "Choose between dark and light surfaces across TALYX.": "在黑橙深色与白橙浅色主题之间切换。",
+  "Contrast": "对比度",
+  "Adjust surface and text contrast continuously from soft to sharp.": "在柔和与锐利之间连续调节界面与文字对比度。",
+  "Custom background": "自定义底色",
+  "Override the base background color; polarity and surface levels adapt automatically.": "覆盖应用底色，深浅极性与表面层次自动适配。",
+  "Custom accent": "自定义强调色",
+  "Override the focus and primary action accent color.": "覆盖焦点与主操作强调色。",
+  "Custom colors": "自定义颜色",
+  "Background": "底色",
+  "Accent": "强调色",
+  "Restore defaults": "恢复默认"
 }

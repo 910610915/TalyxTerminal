@@ -6,7 +6,7 @@ import type { ResearchLayer, ResearchMarker, ResearchPoint } from "../../public/
 import { failure } from "@talyx/sdk";
 import type { Pane, SavedLayer } from "../wire";
 import type { ChartView } from "./ChartView";
-import { chartColors, withAlpha } from "./theme";
+import { chartColors, withAlpha, type ChartColors } from "./theme";
 import { upperBound } from "./timeMap";
 
 export function matchesLayer(layer: Pick<ResearchLayer, "instrumentId" | "adjustment">, instrument: string, adjustment: string) {
@@ -64,9 +64,9 @@ export function alignedMarkers(times: readonly number[], markers: ResearchMarker
 }
 
 /** Render supplied values without recomputing them. The embed and document use this same overlay. */
-export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pane[], times: readonly number[], closeTimes?: readonly number[]) {
+export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pane[], times: readonly number[], closeTimes?: readonly number[], colors?: ChartColors) {
   const indexes = new Map(panes.map((pane, index) => [pane.id, index]));
-  const palette = chartColors(), outputs: ISeriesApi<SeriesType, number>[] = [];
+  const palette = colors ?? chartColors(), outputs: ISeriesApi<SeriesType, number>[] = [];
   const labelStyle = { color: palette.text, fontSize: palette.fontSize, fontFamily: tokenValue("--tx-font") };
   const fills = new Map<number, string[]>(), markers: SeriesMarker<number>[] = [];
   const legends = new Map<string, { title: string; names: string[]; values: Map<number, number | undefined>[] }>();

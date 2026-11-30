@@ -13,6 +13,7 @@ import {
 import { platformRuntime } from "./kernel/runtime";
 import { installDesignSystem } from "./design/installDesignSystem";
 import { followUpColor } from "./design/upColor";
+import { followTheme } from "./design/theme";
 import { workspaceFrameId } from "./shell/workspaceWindows";
 
 const App = lazy(() => import("./shell/App"));
@@ -76,6 +77,7 @@ async function startTalyx(): Promise<void> {
     return;
   }
   void followUpColor(platformRuntime().bridge, workspaceFrameId()).catch((error: unknown) => reportFrontendError("bootstrap", error));
+  void followTheme(platformRuntime().bridge, workspaceFrameId()).catch((error: unknown) => reportFrontendError("bootstrap", error));
   root.render(
     <StrictMode>
       <ApplicationErrorBoundary>

@@ -628,6 +628,17 @@ class SettingsChange(Model):
 module.setting("language", Literal["en", "zh-CN"], "en", title="Language", global_only=True, group="Appearance",
                options={"en": "English", "zh-CN": "简体中文"},
                description="The language of TALYX's words. Windows reload to change it; unsaved work is kept.")
+module.setting("themePreset", Literal["dark", "light"], "dark", title="Theme", group="Appearance",
+               options={"dark": "Dark", "light": "Light"},
+               description="Choose between dark and light surfaces across TALYX.")
+module.setting("themeContrast", Annotated[int, Field(ge=0, le=100)], 50, title="Contrast", group="Appearance",
+               description="Adjust surface and text contrast continuously from soft to sharp.")
+module.setting("themeBackground", Annotated[str, Field(pattern=r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")] | None, None,
+               title="Custom background", group="Appearance",
+               description="Override the base background color; polarity and surface levels adapt automatically.")
+module.setting("themeAccent", Annotated[str, Field(pattern=r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")] | None, None,
+               title="Custom accent", group="Appearance",
+               description="Override the focus and primary action accent color.")
 module.setting("checkForUpdates", bool, True, title="Tell me when a new version is out", global_only=True, group="Updates",
                description="The desktop app asks GitHub for the latest release when it starts and once a day. Nothing "
                "about you is sent.")

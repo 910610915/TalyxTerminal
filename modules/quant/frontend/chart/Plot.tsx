@@ -3,7 +3,7 @@
 import { t } from "../i18n";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { intlLocale, TxSegmented } from "@talyx/sdk";
+import { intlLocale, TxSegmented, useThemeVersion } from "@talyx/sdk";
 import { crosshairLook, hoverMarks, hoverModel, isZoomable, plainLayout, spreadLabels, thinLine, axisUnits, type HoverPoint } from "./look";
 import { drawOrder, drawsNothing, endLabel, figureKeys, paintFigure, type ChartKey, type PlotFigure } from "./paint";
 import { chartGroup, chartSection, offersLog, type ChartGroup, type ChartMember } from "./group";
@@ -164,7 +164,9 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
   const [failed, setFailed] = useState<string | null>(null);
   const handlers = useRef({ onPoint, onRange, onSelect }); handlers.current = { onPoint, onRange, onSelect };
   const settle = useRef<() => void>(() => undefined);
-  const colours = useUpColour();
+  const upColour = useUpColour();
+  const themeVersion = useThemeVersion();
+  const colours = `${upColour}:${themeVersion}`;
   const cross = useRef<HTMLDivElement>(null);
   const marks = useRef<HTMLDivElement>(null);
   // The section this chart sits in: its head carries the key of its charts; those on a time axis move together with the others of the section, or of the

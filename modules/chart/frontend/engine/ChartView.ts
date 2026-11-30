@@ -49,7 +49,7 @@ export interface ChartViewOptions {
   snapshot?: boolean;
 }
 
-export interface CrosshairAt { index: number | null; time: number | null; x: number; y: number; paneIndex: number }
+export interface CrosshairAt { index: number | null; time: number | null; x: number; y: number; paneIndex: number; fromPointer: boolean }
 
 /** Future whitespace kept ahead of the newest bar so the crosshair and ticks reach into the future. */
 const FUTURE_AHEAD = 500;
@@ -75,7 +75,7 @@ function observeSize(element: Element, view: ChartView): void {
     sizeFrame = requestAnimationFrame(() => {
       sizeFrame = 0;
       const due = sizes; sizes = new Map();
-      for (const [owner, size] of due) owner.chart.resize(Math.floor(size.width), Math.floor(size.height));
+      for (const [owner, size] of due) owner.resize(Math.floor(size.width), Math.floor(size.height));
     });
   });
   sizing.set(element, view);
@@ -106,11 +106,16 @@ export class ChartView implements DrawingSurface {
   private readonly frameTasks = new Set<() => void>();
   private readonly crosshairListeners = new Set<(at: CrosshairAt | null) => void>();
   private readonly readoutListeners = new Set<(index: number | null) => void>();
-  private readonly rangeListeners = new Set<(range: LogicalRange | null) => void>();
+  private readonly rangeListeners = new Set<(range: LogicalRange | null, interactive: boolean) => void>();
   /** A new window is being put on the scale. Lightweight Charts moves the scale at its next paint, so until then the
       ranges it reports are old indexes over the new bars: they are not the user's and are not passed on, and a window
       that comes meanwhile takes the place asked for (`keep`, or the newest bar), not the one shown. */
   private placing: { keep: TimeWindow | null; frame: number } | null = null;
+  /** Async suppression for programmatic range changes (multi-chart sync, resize, shift, restore) so deferred rAF
+      callbacks from Lightweight Charts never echo back to other charts. */
+  private syncSuppressed = false;
+  private syncSuppressFrame = 0;
+  private userDriven = false;
   private drawingLayers: { layer: DrawingLayer; host: ISeriesApi<SeriesType, number> | null }[] = [];
   private paneIds: string[] = ["price"];
   get pricePane(): number { return this.paneIds.indexOf("price"); }
@@ -121,6 +126,7 @@ export class ChartView implements DrawingSurface {
   private mainLabels: SeriesLabels;
   private closeTime: number | null = null;
   private watermark: ITextWatermarkPluginApi<number> | null = null;
+  private watermarkText: string | null = null;
   private lastPrice = { label: true, line: true };
   /** The side of the price scale the main series and the price pane's indicators are on. */
   side: ScaleSide = "right";
@@ -179,6 +185,9 @@ export class ChartView implements DrawingSurface {
     this.chart.timeScale().subscribeVisibleLogicalRangeChange(this.range);
     this.chart.timeScale().subscribeVisibleLogicalRangeChange(this.followWindow);
     element.addEventListener("wheel", this.wheel, { capture: true, passive: false });
+    element.addEventListener("pointerdown", this.markUserDriven, { capture: true, passive: true });
+    element.addEventListener("touchstart", this.markUserDriven, { capture: true, passive: true });
+    element.addEventListener("dblclick", this.markUserDriven, { capture: true, passive: true });
     observeSize(element, this);
     element.tabIndex = -1;
     element.style.outline = "none";
@@ -190,8 +199,12 @@ export class ChartView implements DrawingSurface {
     this.paneLayout.dispose();
     cancelAnimationFrame(this.frame);
     if (this.placing) cancelAnimationFrame(this.placing.frame);
+    if (this.syncSuppressFrame) cancelAnimationFrame(this.syncSuppressFrame);
     unobserveSize(this.element, this);
     this.element.removeEventListener("wheel", this.wheel, { capture: true });
+    this.element.removeEventListener("pointerdown", this.markUserDriven, { capture: true });
+    this.element.removeEventListener("touchstart", this.markUserDriven, { capture: true });
+    this.element.removeEventListener("dblclick", this.markUserDriven, { capture: true });
     this.chart.unsubscribeCrosshairMove(this.crosshair);
     this.chart.timeScale().unsubscribeVisibleLogicalRangeChange(this.range);
     this.chart.timeScale().unsubscribeVisibleLogicalRangeChange(this.followWindow);
@@ -223,7 +236,11 @@ export class ChartView implements DrawingSurface {
     if (keep) this.restoreWindow(keep);
     else if (bars.time.length) this.chart.timeScale().scrollToPosition(RIGHT_MARGIN, false);
     // Lightweight Charts asked for its paint during the calls above, so this frame comes after it.
-    placing.frame = requestAnimationFrame(() => { this.placing = null; this.range(this.chart.timeScale().getVisibleLogicalRange()); });
+    placing.frame = requestAnimationFrame(() => {
+      this.placing = null;
+      const range = this.chart.timeScale().getVisibleLogicalRange();
+      for (const listener of this.rangeListeners) listener(range, false);
+    });
   }
 
   /** The bars object grew or its last bar changed in place; drawn on the next frame. */
@@ -340,8 +357,38 @@ export class ChartView implements DrawingSurface {
 
   private shift(bars: number): void {
     const range = this.chart.timeScale().getVisibleLogicalRange();
-    if (range) this.chart.timeScale().setVisibleLogicalRange({ from: range.from + bars, to: range.to + bars });
+    if (!range) return;
+    this.suppressRangeSync();
+    this.chart.timeScale().setVisibleLogicalRange({ from: range.from + bars, to: range.to + bars });
   }
+
+  /** Resize called by the shared ResizeObserver; does not broadcast range changes to other charts. */
+  resize(width: number, height: number): void {
+    this.suppressRangeSync();
+    this.chart.resize(width, height);
+  }
+
+  private suppressRangeSync(): void {
+    this.syncSuppressed = true;
+    this.userDriven = false;
+    if (this.syncSuppressFrame) cancelAnimationFrame(this.syncSuppressFrame);
+    // Two rAFs cover both the engine's deferred paint and any fixLeftEdge clamp that follows it.
+    this.syncSuppressFrame = requestAnimationFrame(() => {
+      this.syncSuppressFrame = requestAnimationFrame(() => {
+        this.syncSuppressFrame = 0;
+        this.syncSuppressed = false;
+      });
+    });
+  }
+
+  private readonly markUserDriven = () => {
+    this.userDriven = true;
+    if (this.syncSuppressFrame) {
+      cancelAnimationFrame(this.syncSuppressFrame);
+      this.syncSuppressFrame = 0;
+    }
+    this.syncSuppressed = false;
+  };
 
   /** The place to keep across a change of the series: the one a window being placed asked for, else the view's. */
   private keptWindow(): TimeWindow | null {
@@ -359,6 +406,7 @@ export class ChartView implements DrawingSurface {
     const last = this.bars.time.length - 1;
     const from = keep.following || keep.from === null ? last - keep.right - keep.width : this.timeMap.toLogical(keep.from);
     if (from === null) return;
+    this.suppressRangeSync();
     this.chart.timeScale().setVisibleLogicalRange({ from, to: from + keep.width });
   }
 
@@ -375,11 +423,24 @@ export class ChartView implements DrawingSurface {
     }
   }
 
-  /** Chart settings › Symbol and Canvas changed colours: the canvas and the main series take them in place
-      (the view keeps its range). What hangs on the main series must be attached again by its owners. */
+  /** Chart settings › Symbol and Canvas, or global theme, changed colours: canvas, scales, panes, crosshair,
+      watermark, drawing layers and the main series all update in place while keeping the visible range. */
   restyle(colors: ChartColors): void {
     this.options = { ...this.options, colors };
-    this.chart.applyOptions({ layout: { background: { color: colors.background } }, grid: { vertLines: { color: colors.vertGrid }, horzLines: { color: colors.horzGrid } } });
+    this.chart.applyOptions({
+      layout: {
+        background: { color: colors.background },
+        textColor: colors.text,
+        panes: { separatorColor: colors.separator, separatorHoverColor: colors.separator },
+      },
+      grid: { vertLines: { color: colors.vertGrid }, horzLines: { color: colors.horzGrid } },
+      crosshair: {
+        vertLine: { color: colors.crosshair, labelBackgroundColor: colors.crosshairLabel },
+        horzLine: { color: colors.crosshair, labelBackgroundColor: colors.crosshairLabel },
+      },
+    });
+    if (this.watermarkText !== null) this.setWatermark(this.watermarkText);
+    for (const entry of this.drawingLayers) entry.layer.redraw();
     this.replaceMain(this.options.format);
   }
 
@@ -449,6 +510,7 @@ export class ChartView implements DrawingSurface {
   }
 
   get font(): string { return this.options.colors.font; }
+  get colors(): ChartColors { return this.options.colors; }
 
   // ── drawings ──────────────────────────────────────────────────────────
 
@@ -470,7 +532,7 @@ export class ChartView implements DrawingSurface {
   private newLayer(): DrawingLayer {
     const view = this;
     return new DrawingLayer({
-      timeMap: () => this.timeMap, geometryBars: () => this.geometryBars(), colors: this.options.colors,
+      timeMap: () => this.timeMap, geometryBars: () => this.geometryBars(), get colors() { return view.options.colors; },
       formatTime: time => this.scale.formatHorzItem(this.scale.convertHorzItemToInternal(time)),
       formatPrice: price => this.labels.formatValue(this.main, price),
       get pointValue() { return view.pointValue; },
@@ -591,6 +653,7 @@ export class ChartView implements DrawingSurface {
 
   /** TradingView's Reset chart view: newest bars at the default spacing, price scale back on auto. */
   resetView(): void {
+    this.markUserDriven();
     this.chart.timeScale().applyOptions({ barSpacing: 6, rightOffset: RIGHT_MARGIN });
     this.chart.timeScale().scrollToPosition(RIGHT_MARGIN, false);
     this.setScale({ auto: true });
@@ -602,6 +665,7 @@ export class ChartView implements DrawingSurface {
       visible bar when scrolled back); sideways wheel scrolls. */
   private readonly wheel = (event: WheelEvent) => {
     event.preventDefault(); event.stopPropagation();
+    this.markUserDriven();
     const time = this.chart.timeScale(), range = time.getVisibleLogicalRange();
     if (!range) return;
     const spacing = time.options().barSpacing, width = time.width();
@@ -620,24 +684,40 @@ export class ChartView implements DrawingSurface {
 
   private readonly crosshair = (param: MouseEventParams<number>) => {
     const at = param.point && param.logical !== undefined
-      ? { index: param.logical >= 0 && param.logical < this.applied ? Math.round(param.logical) : null, time: param.time ?? null, x: param.point.x, y: param.point.y, paneIndex: param.paneIndex ?? 0 }
+      ? {
+          index: param.logical >= 0 && param.logical < this.applied ? Math.round(param.logical) : null,
+          time: param.time ?? null,
+          x: param.point.x,
+          y: param.point.y,
+          paneIndex: param.paneIndex ?? 0,
+          fromPointer: param.sourceEvent !== undefined,
+        }
       : null;
     for (const listener of this.crosshairListeners) listener(at);
     for (const listener of this.readoutListeners) listener(at?.index ?? null);
   };
 
-  private readonly range = (range: LogicalRange | null) => { if (!this.placing) for (const listener of this.rangeListeners) listener(range); };
+  private readonly range = (range: LogicalRange | null) => {
+    if (this.placing) return;
+    const interactive = this.userDriven && !this.syncSuppressed;
+    for (const listener of this.rangeListeners) listener(range, interactive);
+  };
 
   onCrosshair(listener: (at: CrosshairAt | null) => void): () => void { this.crosshairListeners.add(listener); return () => this.crosshairListeners.delete(listener); }
   /** Includes programmatic crosshairs, which never emit a pointer move from Lightweight Charts. */
   onReadout(listener: (index: number | null) => void): () => void { this.readoutListeners.add(listener); return () => this.readoutListeners.delete(listener); }
-  onVisibleRange(listener: (range: LogicalRange | null) => void): () => void { this.rangeListeners.add(listener); return () => this.rangeListeners.delete(listener); }
+  onVisibleRange(listener: (range: LogicalRange | null, interactive: boolean) => void): () => void { this.rangeListeners.add(listener); return () => this.rangeListeners.delete(listener); }
 
   /** Another chart's crosshair, matched by time to the last bar at or before it. */
   showCrosshairAt(time: number | null): void {
     const index = time === null ? -1 : upperBound(this.bars.time, time) - 1;
-    if (index < 0) this.chart.clearCrosshairPosition();
-    else this.chart.setCrosshairPosition(this.bars.close[index], this.bars.time[index], this.main);
+    const price = index >= 0 ? this.bars.close[index] : Number.NaN;
+    const canPlace = index >= 0 && index < this.applied
+      && Number.isFinite(price)
+      && !(this.type === "point_figure" && this.options.box === null)
+      && this.main.priceToCoordinate(price) !== null;
+    if (!canPlace) this.chart.clearCrosshairPosition();
+    else this.chart.setCrosshairPosition(price, this.bars.time[index], this.main);
     for (const listener of this.readoutListeners) listener(index < 0 ? null : index);
   }
 
@@ -656,13 +736,17 @@ export class ChartView implements DrawingSurface {
   showTimes(from: number, to: number): void {
     const start = this.timeMap.toLogical(from), end = this.timeMap.toLogical(to);
     if (start === null || end === null) return;
+    this.markUserDriven();
     this.chart.timeScale().setVisibleLogicalRange({ from: start, to: end + 2 });
   }
 
-  /** Sync exact visible date range across multi-chart panes without extra padding drift. */
+  /** Sync exact visible date range across multi-chart panes without extra padding drift or echo bounce. */
   syncDateRange(from: number, to: number): void {
     const start = this.timeMap.toLogical(from), end = this.timeMap.toLogical(to);
     if (start === null || end === null || end <= start) return;
+    this.suppressRangeSync();
+    const cur = this.chart.timeScale().getVisibleLogicalRange();
+    if (cur && Math.abs(cur.from - start) < 1e-4 && Math.abs(cur.to - end) < 1e-4) return;
     this.chart.timeScale().setVisibleLogicalRange({ from: start, to: end });
   }
 
@@ -671,6 +755,17 @@ export class ChartView implements DrawingSurface {
     const at = this.timeMap.toLogical(time), range = this.chart.timeScale().getVisibleLogicalRange();
     if (at === null || !range) return;
     const half = (range.to - range.from) / 2;
+    this.markUserDriven();
+    this.chart.timeScale().setVisibleLogicalRange({ from: at - half, to: at + half });
+  }
+
+  /** Sync time center across multi-chart panes without echoing back to other charts. */
+  syncCenterOn(time: number): void {
+    const at = this.timeMap.toLogical(time), range = this.chart.timeScale().getVisibleLogicalRange();
+    if (at === null || !range) return;
+    const half = (range.to - range.from) / 2;
+    this.suppressRangeSync();
+    if (Math.abs((range.from + range.to) / 2 - at) < 1e-4) return;
     this.chart.timeScale().setVisibleLogicalRange({ from: at - half, to: at + half });
   }
 
@@ -710,6 +805,7 @@ export class ChartView implements DrawingSurface {
 
   /** The symbol and interval drawn faintly in the middle of the price pane (Canvas › Watermark), or none. */
   setWatermark(text: string | null): void {
+    this.watermarkText = text;
     if (text === null) { this.watermark?.detach(); this.watermark = null; return; }
     const options = { horzAlign: "center" as const, vertAlign: "center" as const, lines: [{ text, color: this.options.colors.watermark, fontSize: 48, fontFamily: tokenValue("--tx-font") }] };
     if (this.watermark) this.watermark.applyOptions(options);
@@ -718,6 +814,7 @@ export class ChartView implements DrawingSurface {
 
   /** The countdown under the last price label to this close time (the forming bar's), or none. Called every second. */
   setCountdown(closeTime: number | null): void {
+    if (closeTime === null && this.closeTime === null) return;
     this.closeTime = closeTime;
     this.mainLabels.update();
   }

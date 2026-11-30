@@ -142,3 +142,210 @@ def test_cancelling_an_inflight_power_request_still_allows_shutdown():
         assert not power.thread.is_alive()
 
     asyncio.run(scenario())
+
+
+DPI_PROCESS_CHECK = """
+import ctypes
+from ctypes import wintypes
+from host.desktop.dpi import DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, enable_per_monitor_dpi
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+user32.AreDpiAwarenessContextsEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.AreDpiAwarenessContextsEqual.restype = wintypes.BOOL
+user32.SetProcessDPIAware.restype = wintypes.BOOL
+
+enable_per_monitor_dpi()
+enable_per_monitor_dpi()
+assert user32.AreDpiAwarenessContextsEqual(
+    user32.GetThreadDpiAwarenessContext(),
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+)
+user32.SetProcessDPIAware()
+assert user32.AreDpiAwarenessContextsEqual(
+    user32.GetThreadDpiAwarenessContext(),
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+)
+"""
+
+
+FRAME_DPI_CHECK = """
+import ctypes
+from ctypes import wintypes
+from host.desktop.app import MIN_SIZE
+from host.desktop.dpi import DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, enable_per_monitor_dpi
+from host.desktop.frame import (
+    Frame,
+    ICON_BIG,
+    ICON_SMALL,
+    MINMAXINFO,
+    WM_DPICHANGED,
+    WM_GETMINMAXINFO,
+    user32,
+)
+
+enable_per_monitor_dpi()
+user32.SetProcessDPIAware()
+
+probe = ctypes.WinDLL("user32", use_last_error=True)
+probe.GetWindowDpiAwarenessContext.argtypes = [wintypes.HWND]
+probe.GetWindowDpiAwarenessContext.restype = ctypes.c_void_p
+probe.AreDpiAwarenessContextsEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+probe.AreDpiAwarenessContextsEqual.restype = wintypes.BOOL
+probe.GetIconInfo.argtypes = [wintypes.HICON, ctypes.c_void_p]
+probe.GetIconInfo.restype = wintypes.BOOL
+gdi32 = ctypes.WinDLL("gdi32")
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+
+
+class ICONINFO(ctypes.Structure):
+    _fields_ = [
+        ("fIcon", wintypes.BOOL),
+        ("xHotspot", wintypes.DWORD),
+        ("yHotspot", wintypes.DWORD),
+        ("hbmMask", wintypes.HBITMAP),
+        ("hbmColor", wintypes.HBITMAP),
+    ]
+
+
+def icon_is_live(handle):
+    info = ICONINFO()
+    ok = bool(probe.GetIconInfo(handle, ctypes.byref(info)))
+    if info.hbmMask:
+        gdi32.DeleteObject(info.hbmMask)
+    if info.hbmColor:
+        gdi32.DeleteObject(info.hbmColor)
+    return ok
+
+
+import clr
+clr.AddReference("System.Windows.Forms")
+clr.AddReference("System.Drawing")
+import System.Windows.Forms as WinForms
+from System.Drawing import Size
+
+
+def make_hidden_form(size, locked_min_size, frame_min_size):
+    form = WinForms.Form()
+    form.Size = Size(*size)
+    form.MinimumSize = Size(*locked_min_size)
+    form.ShowInTaskbar = False
+    form.Opacity = 0.0
+    hwnd = form.Handle.ToInt64()
+    assert probe.AreDpiAwarenessContextsEqual(
+        probe.GetWindowDpiAwarenessContext(hwnd),
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    )
+    form.MinimumSize = Size(0, 0)
+    return form, hwnd, Frame(hwnd, frame_min_size)
+
+
+def send_dpi_changed(hwnd, dpi, left, top, width, height):
+    rect = wintypes.RECT(left, top, left + width, top + height)
+    wparam = (dpi << 16) | dpi
+    return user32.SendMessageW(hwnd, WM_DPICHANGED, wparam, ctypes.addressof(rect))
+
+
+def min_track_size(hwnd):
+    info = MINMAXINFO()
+    user32.SendMessageW(hwnd, WM_GETMINMAXINFO, 0, ctypes.addressof(info))
+    return (info.ptMinTrackSize.x, info.ptMinTrackSize.y)
+
+
+# 1) Scale up 96 -> 192, scale down 192 -> 96 (unclamped by MinimumSize), WM_GETMINMAXINFO scaling, icon cleanup
+form, hwnd, frame = make_hidden_form((1000, 650), (MIN_SIZE[0] * 2, MIN_SIZE[1] * 2), MIN_SIZE)
+try:
+    assert send_dpi_changed(hwnd, 96, 20, 20, 1000, 650) == 0
+    assert min_track_size(hwnd) == (960, 600)
+    icons_96 = dict(frame._icons)
+    assert icons_96[ICON_BIG] and icons_96[ICON_SMALL]
+    assert icon_is_live(icons_96[ICON_BIG]) and icon_is_live(icons_96[ICON_SMALL])
+
+    assert send_dpi_changed(hwnd, 144, 20, 20, 1500, 950) == 0
+    assert min_track_size(hwnd) == (1440, 900)
+    assert not icon_is_live(icons_96[ICON_BIG])
+    assert not icon_is_live(icons_96[ICON_SMALL])
+    icons_144 = dict(frame._icons)
+
+    assert send_dpi_changed(hwnd, 192, 0, 0, 1920, 1200) == 0
+    assert frame._window_size() == (1920, 1200)
+    assert min_track_size(hwnd) == (1920, 1200)
+    assert not icon_is_live(icons_144[ICON_BIG])
+    assert not icon_is_live(icons_144[ICON_SMALL])
+
+    assert send_dpi_changed(hwnd, 96, 20, 20, 1000, 650) == 0
+    assert frame._window_size() == (1000, 650)
+    assert min_track_size(hwnd) == (960, 600)
+
+    icons_before_destroy = dict(frame._icons)
+finally:
+    form.Close()
+    form.Dispose()
+    WinForms.Application.DoEvents()
+
+assert frame._icons == {}
+assert not icon_is_live(icons_before_destroy[ICON_BIG])
+assert not icon_is_live(icons_before_destroy[ICON_SMALL])
+
+# 2) Maximize at 192 DPI -> WM_DPICHANGED to 96 DPI stays maximized -> Restore scales proportionally
+form2, hwnd2, frame2 = make_hidden_form((600, 350), (960, 600), (480, 300))
+try:
+    assert send_dpi_changed(hwnd2, 192, 40, 40, 1200, 700) == 0
+    assert frame2._window_size() == (1200, 700)
+    form2.Show()
+    WinForms.Application.DoEvents()
+    form2.WindowState = WinForms.FormWindowState.Maximized
+    WinForms.Application.DoEvents()
+    assert frame2.maximized()
+
+    assert send_dpi_changed(hwnd2, 96, 0, 0, 1920, 1080) == 0
+    WinForms.Application.DoEvents()
+    assert frame2.maximized()
+    assert frame2._dpi == 96
+
+    form2.WindowState = WinForms.FormWindowState.Normal
+    WinForms.Application.DoEvents()
+    assert not frame2.maximized()
+    assert frame2._window_size() == (600, 350)
+
+    # Same-DPI maximize -> restore preserves height without WinForms caption growth
+    form2.WindowState = WinForms.FormWindowState.Maximized
+    WinForms.Application.DoEvents()
+    assert frame2.maximized()
+    form2.WindowState = WinForms.FormWindowState.Normal
+    WinForms.Application.DoEvents()
+    assert not frame2.maximized()
+    assert frame2._window_size() == (600, 350)
+finally:
+    form2.Close()
+    form2.Dispose()
+    WinForms.Application.DoEvents()
+"""
+
+
+def test_enable_per_monitor_dpi_persists_past_legacy_set_process_dpi_aware():
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(REPO), str(REPO / "sdk")])}
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", DPI_PROCESS_CHECK],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf8",
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_frame_handles_per_monitor_dpi_changes_without_leaking_icons():
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(REPO), str(REPO / "sdk")])}
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", FRAME_DPI_CHECK],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf8",
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr

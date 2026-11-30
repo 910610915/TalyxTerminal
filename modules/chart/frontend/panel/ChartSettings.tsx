@@ -112,8 +112,18 @@ function SymbolPage({ display, update, series, onAnchor }: {
 function CanvasPage({ display, update }: { display: Display; update(patch: Partial<Display>): void }) {
   const look = display.appearance ?? {}, colors = chartColorsWith(look);
   const set = (change: Appearance) => update({ appearance: { ...look, ...change } });
+  const clearBackground = () => {
+    const next = { ...look };
+    delete next.background;
+    update({ appearance: next });
+  };
   return <>
-    <TxField label={t("Background")} layout="inline"><TxColorInput aria-label={t("Background")} value={colors.background} onValueChange={background => set({ background })} /></TxField>
+    <TxField label={t("Background")} layout="inline">
+      <span className="chart-style-row">
+        <TxColorInput aria-label={t("Background")} value={colors.background} onValueChange={background => set({ background })} />
+        {look.background && <TxButton size="sm" variant="quiet" onClick={clearBackground}>{t("Follow global")}</TxButton>}
+      </span>
+    </TxField>
     <TxCheckbox label={t("Vertical grid lines")} checked={look.vertGrid !== false} onCheckedChange={vertGrid => set({ vertGrid })} />
     <TxCheckbox label={t("Horizontal grid lines")} checked={look.horzGrid !== false} onCheckedChange={horzGrid => set({ horzGrid })} />
     <TxCheckbox label={t("Symbol watermark")} checked={look.watermark === true} onCheckedChange={watermark => set({ watermark })} />

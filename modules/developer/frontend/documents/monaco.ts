@@ -4,7 +4,7 @@ import TsWorker from "monaco-editor/esm/vs/language/typescript/ts.worker?worker"
 import JsonWorker from "monaco-editor/esm/vs/language/json/json.worker?worker";
 import CssWorker from "monaco-editor/esm/vs/language/css/css.worker?worker";
 import HtmlWorker from "monaco-editor/esm/vs/language/html/html.worker?worker";
-import { tokenValue } from "@talyx/sdk";
+import { tokenValue, watchTheme } from "@talyx/sdk";
 
 export type Monaco = typeof monaco;
 (self as unknown as { MonacoEnvironment: monaco.Environment }).MonacoEnvironment = { getWorker(_id: string, label: string) {
@@ -45,6 +45,7 @@ function defineTheme() {
   monaco.editor.setTheme("talyx");
 }
 defineTheme();
+watchTheme(() => defineTheme());
 
 /** Monaco draws its own scrollbars, out of reach of the global hiding: a thin dark slider that shows only while the text
     scrolls or the pointer is over it, no track, no shadow, and no overview ruler standing in as a resident bar. */

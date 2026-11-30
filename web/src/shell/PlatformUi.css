@@ -111,6 +111,36 @@ body:has([data-platform-controls]) { background: var(--tx-bg); }
 .talyx-tip-target { display: inline-flex; cursor: default; }
 .talyx-settings-attention .tx-settings-card { border-color: var(--tx-ember-line); background: var(--tx-ember-select); }
 
+/* Appearance controls: continuous contrast slider and two custom color slots. */
+.talyx-contrast-control { gap: var(--tx-space-2-half); }
+.talyx-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 156px;
+  height: 4px;
+  border-radius: var(--tx-radius-pill);
+  background: linear-gradient(90deg, var(--tx-ember) 0%, var(--tx-ember) var(--talyx-range-pct, 50%), var(--tx-line-2) var(--talyx-range-pct, 50%), var(--tx-line-2) 100%);
+  outline: none;
+  cursor: pointer;
+}
+.talyx-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--tx-raised);
+  border: var(--tx-stroke) solid var(--tx-ember);
+  box-shadow: 0 1px 3px var(--tx-black-35);
+  transition: transform var(--tx-fast) var(--tx-ease);
+}
+.talyx-range:hover::-webkit-slider-thumb { transform: scale(1.1); }
+.talyx-range:focus-visible { outline: var(--tx-space-half) solid var(--tx-ember); outline-offset: 4px; }
+.talyx-contrast-value { min-width: 24px; text-align: right; font-size: var(--tx-size-xs); color: var(--tx-text-2); }
+.talyx-theme-custom { gap: var(--tx-space-3); }
+.talyx-theme-slot { display: inline-flex; align-items: center; gap: var(--tx-space-1-half); }
+.talyx-theme-slot-label { font-size: var(--tx-size-xs); color: var(--tx-text-3); }
+
 /* External AI: one row per connection, its recent calls under it. */
 .talyx-connection > .talyx-calls { margin: 0 var(--tx-pad) var(--tx-space-3); }
 .talyx-calls {

@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { createRoot } from "react-dom/client";
-import { language, ModuleContextProvider, TxRoot, failure, type Json, type ModuleContext, type PanelRef } from "@talyx/sdk";
+import { language, ModuleContextProvider, TxRoot, TxToastProvider, failure, type Json, type ModuleContext, type PanelRef } from "@talyx/sdk";
 import { DeveloperWorkbench, type WorkbenchState } from "./workbench/DeveloperWorkbench";
 import { documents } from "./documents/service";
 import { mountProjectEditor } from "./documents/projectEditorView";
@@ -58,7 +58,7 @@ export function mountDeveloperPanel(element: HTMLElement, ctx: ModuleContext) {
   };
   const stopStatus = documents.watch(syncStatus);
   syncStatus();
-  root.render(<ModuleContextProvider.Provider value={ctx}><TxRoot overlay={ctx.overlayRoot} style={{ height: "100%", minHeight: 0 }}><DeveloperWorkbench ctx={ctx} onStateChange={saveWorkbenchState} /></TxRoot></ModuleContextProvider.Provider>);
+  root.render(<ModuleContextProvider.Provider value={ctx}><TxRoot overlay={ctx.overlayRoot} style={{ height: "100%", minHeight: 0 }}><TxToastProvider><DeveloperWorkbench ctx={ctx} onStateChange={saveWorkbenchState} /></TxToastProvider></TxRoot></ModuleContextProvider.Provider>);
   void openTarget(objectId).catch(error => documents.report(error));
   let disposed = false;
   const dispose = () => {

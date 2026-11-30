@@ -29,6 +29,9 @@
   color: var(--tx-text);
   user-select: none;
 }
+:root[data-theme="light"] .talyx-topbar {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tx-bg) 36%, transparent), color-mix(in srgb, var(--tx-bg) 10%, transparent));
+}
 
 /* Home and Community: mark and wordmark at the left, the places centered. */
 .talyx-topbar[data-place="home"] { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
@@ -88,10 +91,10 @@
   position: relative;
   isolation: isolate;
   border-color: transparent;
-  background: linear-gradient(180deg, var(--tx-white-07), var(--tx-white-02) 50%, var(--tx-white-035));
+  background: var(--tx-glass-track);
   box-shadow:
-    inset 0 var(--tx-hairline) 0 var(--tx-white-16),
-    inset 0 calc(-1 * var(--tx-space-2)) var(--tx-space-3) calc(-1 * var(--tx-space-2)) var(--tx-white-06),
+    inset 0 var(--tx-hairline) 0 var(--tx-glass-inset-top),
+    inset 0 calc(-1 * var(--tx-space-2)) var(--tx-space-3) calc(-1 * var(--tx-space-2)) var(--tx-glass-inset-bottom),
     0 var(--tx-space-2) var(--tx-space-6) calc(-1 * var(--tx-space-1-half)) var(--tx-black-50),
     0 var(--tx-hairline) var(--tx-space-half) var(--tx-black-40);
 }
@@ -104,7 +107,7 @@
   z-index: -1;
   padding: var(--tx-hairline);
   border-radius: inherit;
-  background: linear-gradient(135deg, var(--tx-white-22), var(--tx-white-06) 30%, var(--tx-white-02) 60%, var(--tx-white-14));
+  background: var(--tx-glass-rim);
   -webkit-mask: linear-gradient(var(--tx-text) 0 0) content-box, linear-gradient(var(--tx-text) 0 0);
   -webkit-mask-composite: xor;
   mask: linear-gradient(var(--tx-text) 0 0) content-box, linear-gradient(var(--tx-text) 0 0);
@@ -119,17 +122,17 @@
 #talyx-layout-manager-candidate .tx-seg.talyx-capsule button:not(:disabled):not([aria-pressed="true"]):active { background: var(--tx-white-08); }
 #talyx-layout-manager-candidate .tx-seg.talyx-capsule button[aria-pressed="true"] {
   color: var(--tx-text);
-  background: linear-gradient(180deg, var(--tx-white-06), var(--tx-clear) 45%, var(--tx-white-04));
+  background: var(--tx-glass-lens);
   box-shadow:
-    inset 0 var(--tx-hairline) 0 var(--tx-white-20),
-    inset 0 calc(-1 * var(--tx-space-1)) var(--tx-space-2) calc(-1 * var(--tx-space-1)) var(--tx-white-08),
+    inset 0 var(--tx-hairline) 0 var(--tx-glass-inset-lens),
+    inset 0 calc(-1 * var(--tx-space-1)) var(--tx-space-2) calc(-1 * var(--tx-space-1)) var(--tx-glass-inset-lens-bottom),
     0 var(--tx-space-half) var(--tx-space-2) var(--tx-black-35);
 }
 #talyx-layout-manager-candidate .tx-seg.talyx-capsule button[aria-pressed="true"]::before {
-  background: linear-gradient(135deg, var(--tx-white-22), var(--tx-white-08) 35%, var(--tx-white-04) 60%, var(--tx-white-20));
+  background: var(--tx-glass-rim-strong);
 }
 #talyx-layout-manager-candidate .tx-seg.talyx-capsule button[aria-pressed="true"]:is(:hover, [data-state="open"]) {
-  background: linear-gradient(180deg, var(--tx-white-08), var(--tx-white-02) 45%, var(--tx-white-05));
+  background: var(--tx-glass-lens-hover);
 }
 #talyx-layout-manager-candidate .tx-seg.talyx-capsule button[aria-pressed="true"]:active { background: var(--tx-white-04); }
 
@@ -222,7 +225,7 @@
 .talyx-window-btn[data-close] svg { shape-rendering: geometricPrecision; }
 .talyx-window-btn:hover { background: var(--tx-hover); color: var(--tx-text); }
 .talyx-window-btn:active { background: var(--tx-press); }
-.talyx-window-btn[data-close]:hover { background: var(--tx-red); color: var(--tx-text); }
+.talyx-window-btn[data-close]:hover { background: var(--tx-red); color: var(--tx-user-palette-1); }
 .talyx-window-btn:focus-visible { outline: var(--tx-hairline) solid var(--tx-ember); outline-offset: calc(-1 * var(--tx-space-1)); }
 
 /* ── Under the bar: the pages reach up to the window's top, so the glass has something to show ───────────────────

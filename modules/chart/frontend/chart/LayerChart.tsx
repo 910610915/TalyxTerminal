@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { TxButton, TxEmpty, TxFailure, type ModuleContext } from "@talyx/sdk";
+import { TxButton, TxEmpty, TxFailure, watchTheme, type ModuleContext } from "@talyx/sdk";
 import { createClient, type ContractTypes, type ResearchLayer } from "../../public/ts/types";
 import { ChartView } from "../engine/ChartView";
 import { checkLayerSize, drawResearch, layerPanes } from "../engine/researchLayer";
@@ -48,10 +48,12 @@ export function LayerChart({ ctx, layer, focusTime }: LayerProps & { ctx: Module
       view.layoutPanes(panes);
       view.fitSnapshot();
       let clear = drawResearch(view, [data], panes, bars.time, bars.closeTime);
-      const stop = watchUpColor(() => { clear(); view.restyle(chartColors()); clear = drawResearch(view, [data], panes, bars.time, bars.closeTime); });
+      const restyle = () => { clear(); view.restyle(chartColors()); clear = drawResearch(view, [data], panes, bars.time, bars.closeTime); };
+      const stopUp = watchUpColor(restyle);
+      const stopTheme = watchTheme(restyle);
       active.current = { view, times: bars.time };
       view.schedule(() => { focus(view, bars.time, focused.current); setAxis(view.axisWidth()); });
-      release = () => { active.current = null; stop(); clear(); view.dispose(); };
+      release = () => { active.current = null; stopUp(); stopTheme(); clear(); view.dispose(); };
       setReady(true);
     }
     void render().catch(cause => { if (!disposed) setError(message(cause)); });

@@ -1,9 +1,10 @@
 import { t } from "../i18n";
 /* One chart of a layout: the engine's canvas with its legend over it. The binding does the drawing; React only places it. */
 import { useEffect, useRef, useState } from "react";
-import type { ModuleContext } from "@talyx/sdk";
+import { surfacePolarity, type ModuleContext } from "@talyx/sdk";
 import type { PaneRect } from "../engine/paneLayout";
 import { useStore } from "../store";
+import { PRICE_PANE } from "../wire";
 import { ChartBinding, type BindingEvents } from "./binding";
 import { Legend } from "./Legend";
 import { DrawingBar } from "./DrawingBar";
@@ -44,13 +45,15 @@ export function ChartCell({ ctx, panelId, chartId, active, onActivate, events, b
   }, [ready, chartId]);
   useEffect(() => { binding.current?.setUi(ui); }, [ui]);
   const loading = !loaded && !entry?.error && entry?.status?.state !== "failed";
-  return <div className="chart-cell" data-active={active} onMouseDownCapture={onActivate}>
+  const customBg = entry?.chart?.document.display.appearance?.background;
+  const surface = customBg ? surfacePolarity(customBg) : undefined;
+  return <div className="chart-cell" data-active={active} data-tx-surface={surface} onMouseDownCapture={onActivate}>
     <div ref={canvas} className="chart-canvas" />
     {loading && <div className="chart-loading" role="status" aria-live="polite">{t("Loading chart…")}</div>}
     <Legend ctx={ctx} panelId={panelId} chartId={chartId} onIndicatorSettings={id => onIndicatorSettings(chartId, id)} rects={paneRects} />
     <DrawingBar ctx={ctx} panelId={panelId} chartId={chartId} />
     {ui.replayPick === chartId && <ReplayPicker ctx={ctx} panelId={panelId} chartId={chartId} binding={() => binding.current} />}
     <ReplayBar ctx={ctx} panelId={panelId} chartId={chartId} />
-    <PricePlus panelId={panelId} chartId={chartId} binding={() => binding.current} />
+    <PricePlus panelId={panelId} chartId={chartId} binding={() => binding.current} paneTop={paneRects.get(PRICE_PANE)?.top ?? 0} />
   </div>;
 }

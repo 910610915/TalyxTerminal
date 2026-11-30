@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { displayedPanelTitle } from "./workspaceSummary";
-import { TxContextMenu, TxIcon, type TxMenuItem } from "@talyx/sdk";
+import { TxContextMenu, TxIcon, type ThemePolarity, type TxMenuItem } from "@talyx/sdk";
 import { createContext, type CSSProperties, type FunctionComponent, type ReactNode, useContext, useEffect, useState } from "react";
 import type { DockviewApi, DockviewTheme, IDockviewHeaderActionsProps, IDockviewPanel, IDockviewPanelHeaderProps, IDockviewPanelProps } from "dockview-react";
 import type { ShellPanel } from "./workspaceChanges";
@@ -31,18 +31,22 @@ export const ModulePresentationContext = createContext<{ visible: boolean; activ
 
 /* Groups meet on a 1px line (the separator); the sashes only light up while hovered or dragged. Dockview's own drop
    overlays are never shown: the frame draws the one place a drop lands (see the drag below). */
-export const talyxDockTheme: DockviewTheme = {
-  name: "talyx",
-  className: "talyx-dock-theme",
-  colorScheme: "dark",
-  gap: 0,
-  dndOverlayMounting: "absolute",
-  dndPanelOverlay: "group",
-  dndTabIndicator: "line",
-  dndOverlayBorder: "none",
-  tabGroupIndicator: "none",
-  tabAnimation: "default",
-};
+export function talyxDockThemeFor(colorScheme: ThemePolarity): DockviewTheme {
+  return {
+    name: "talyx",
+    className: "talyx-dock-theme",
+    colorScheme,
+    gap: 0,
+    dndOverlayMounting: "absolute",
+    dndPanelOverlay: "group",
+    dndTabIndicator: "line",
+    dndOverlayBorder: "none",
+    tabGroupIndicator: "none",
+    tabAnimation: "default",
+  };
+}
+
+export const talyxDockTheme: DockviewTheme = talyxDockThemeFor("dark");
 
 // Tabs have no context menu. One function for the life of the page: a new one on each render makes dockview apply its options again and lay out the whole dock.
 export const noTabMenu = () => [];

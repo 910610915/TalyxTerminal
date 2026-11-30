@@ -1,5 +1,5 @@
-/* Colours the canvas needs as concrete values, read from the design tokens. Up and down follow the user's choice. */
-import { tokenValue } from "@talyx/sdk";
+/* Colours the canvas needs as concrete values, read from the design tokens. Up/down and surface polarity follow the user's choice. */
+import { surfaceContrastColors, tokenValue } from "@talyx/sdk";
 import type { Appearance } from "../wire";
 
 export interface ChartColors {
@@ -43,13 +43,30 @@ export function newComparisonColor(taken: string[]): string {
   return series.find(color => !taken.includes(color)) ?? comparisonColor(taken.length);
 }
 
-/** The theme's colours with the chart's own settings over them (Chart settings › Symbol and Canvas). */
+/** The theme's colours with the chart's own settings over them (Chart settings › Symbol and Canvas).
+    When the chart overrides its canvas background, foreground text, grid, separator, crosshair, watermark,
+    handles and series palette adapt automatically to that canvas's own polarity. */
 export function chartColorsWith(appearance: Appearance | undefined): ChartColors {
   const base = chartColors(), look = appearance ?? {};
+  const surface = look.background ? surfaceContrastColors(look.background) : null;
+  const vert = surface ? surface.vertGrid : base.vertGrid;
+  const horz = surface ? surface.horzGrid : base.horzGrid;
   return {
-    ...base, up: look.up ?? base.up, down: look.down ?? base.down, borderUp: look.borderUp ?? base.borderUp, borderDown: look.borderDown ?? base.borderDown,
+    ...base,
+    ...(surface ? {
+      text: surface.text,
+      textMuted: surface.textMuted,
+      grid: surface.vertGrid,
+      separator: surface.separator,
+      crosshair: surface.crosshair,
+      crosshairLabel: surface.crosshairLabel,
+      watermark: surface.watermark,
+      handleFill: surface.handleFill,
+      series: surface.series,
+    } : {}),
+    up: look.up ?? base.up, down: look.down ?? base.down, borderUp: look.borderUp ?? base.borderUp, borderDown: look.borderDown ?? base.borderDown,
     wickUp: look.wickUp ?? base.wickUp, wickDown: look.wickDown ?? base.wickDown, background: look.background ?? base.background,
-    vertGrid: look.vertGrid === false ? "transparent" : base.vertGrid, horzGrid: look.horzGrid === false ? "transparent" : base.horzGrid,
+    vertGrid: look.vertGrid === false ? "transparent" : vert, horzGrid: look.horzGrid === false ? "transparent" : horz,
   };
 }
 

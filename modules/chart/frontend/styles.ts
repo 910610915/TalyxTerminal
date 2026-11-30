@@ -140,7 +140,9 @@ export const chartStyles = `
 .chart-grid { flex: 1 1 auto; display: grid; min-width: 0; gap: var(--tx-hairline); min-height: 0; background: var(--tx-line); }
 .chart-grid-cell { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: var(--tx-panel); }
 .chart-cell { position: absolute; inset: 0; }
-.chart-price-plus { position: absolute; z-index: 3; transform: translateY(-50%); }
+.chart-price-plus { position: absolute; z-index: 3; transform: translate(35%, -50%); border-radius: var(--tx-radius-xs); background: var(--tx-raised); box-shadow: 0 0 0 var(--tx-hairline) var(--tx-line-2); }
+.chart-price-plus[data-side="left"] { transform: translate(-35%, -50%); }
+.chart-price-plus > .tx-icon-btn { width: 18px; height: 18px; border-radius: var(--tx-radius-xs); }
 .chart-replay-pick { position: absolute; inset: 0; z-index: 4; cursor: crosshair; }
 .chart-replay-line { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--tx-series-1); pointer-events: none; }
 .chart-replay-shade { position: absolute; top: 0; bottom: 0; right: 0; background: var(--tx-black-25); pointer-events: none; }
@@ -159,7 +161,7 @@ export const chartStyles = `
 .chart-conn-issue { color: var(--tx-state-fix); padding-top: var(--tx-space-1); border-top: var(--tx-hairline) solid var(--tx-line); }
 .chart-conn-actions { display: flex; justify-content: flex-end; padding-top: var(--tx-space-1); }
 .chart-legend-row { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; white-space: nowrap; }
-.chart-legend-row > * { pointer-events: auto; }
+.chart-legend-row :is(button, a, .chart-legend-actions) { pointer-events: auto; }
 /* A legend line that keeps to its pane: parts that don't fit wrap onto a second line that is cut off. */
 .chart-legend-fit { flex-wrap: wrap; align-content: flex-start; height: 22px; overflow: hidden; }
 .chart-legend-fit > * { height: 22px; display: inline-flex; align-items: center; }

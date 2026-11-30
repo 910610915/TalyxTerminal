@@ -198,7 +198,7 @@ export class IndicatorView {
     if (bars.length) this.outputs.push(this.barColors(bars));
     // A hidden indicator draws nothing: its drawings too.
     if (this.data.drawings && this.placement.visible) {
-      this.drawings = new PineDrawings(this.data.drawings, () => this.view.timeMap, this.view.font, this.behind(pane));
+      this.drawings = new PineDrawings(this.data.drawings, () => this.view.timeMap, this.view.font, this.behind(pane), () => this.view.colors.text);
       this.attachTarget().attachPrimitive(this.drawings);
     }
     for (const output of this.outputs) output.all();

@@ -13,7 +13,7 @@ import { createAnchoredVwapAccumulator, regressionValueAt } from "../drawings/st
 import type { Drawing, GeometryBar, Point } from "../drawings/types";
 import { logicalToX, type TimeMap } from "./timeMap";
 import { withAlpha, type ChartColors } from "./theme";
-import { tokenValue } from "@talyx/sdk";
+import { contrastInk, tokenValue } from "@talyx/sdk";
 
 export interface DrawingFocus { selected: string | null; hovered: string | null; hoveredHandle: string | null; dragging: boolean }
 
@@ -213,7 +213,7 @@ class AxisLabel implements ISeriesPrimitiveAxisView {
   constructor(private readonly at: number, private readonly label: string, private readonly back: string) {}
   coordinate() { return this.at; }
   text() { return this.label; }
-  textColor() { return tokenValue("--tx-user-palette-1"); }
+  textColor() { return contrastInk(this.back); }
   backColor() { return this.back; }
   visible() { return true; }
   tickVisible() { return true; }

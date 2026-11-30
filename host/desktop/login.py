@@ -36,6 +36,9 @@ def main():
         os.environ.pop("TALYX_DATA_DIR", None)
     else:
         os.environ["TALYX_DATA_DIR"] = str(data_root)
+    from host.desktop.dpi import enable_per_monitor_dpi
+
+    enable_per_monitor_dpi()
     from host.desktop.__main__ import main as desktop_main
     sys.argv = [sys.argv[0], "--start-in-tray", "--node", args.node]
     desktop_main()

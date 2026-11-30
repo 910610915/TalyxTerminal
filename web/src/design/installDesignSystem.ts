@@ -4,8 +4,10 @@
    before anything renders so values never flash the wrong colour. */
 import { installUiStyles } from "@talyx/sdk";
 import { initUpColor } from "./upColor";
+import { initTheme } from "./theme";
 
 export function installDesignSystem(): void {
   installUiStyles(document);
+  initTheme();
   initUpColor();
 }

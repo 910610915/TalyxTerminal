@@ -1,6 +1,8 @@
 /* TALYX design tokens. Use these variables throughout the application. The --tx- prefix keeps SDK tokens separate from legacy shell variables. */
 
 :root {
+  --tx-color-scheme: dark;
+
   /* Surfaces from darkest to lightest */
   --tx-bg: #050506;            /* Application background */
   --tx-panel: #0B0B0D;         /* Panel */
@@ -50,6 +52,7 @@
 
   /* Controls have a dark input surface and progressively lighter hover, pressed and selected states. */
   --tx-field-fill: rgba(0, 0, 0, .22);
+  --tx-field-focus: rgba(0, 0, 0, .35);
   --tx-hover: rgba(255, 255, 255, .05);
   --tx-press: rgba(255, 255, 255, .085);
   --tx-chosen: rgba(255, 255, 255, .08);
@@ -108,6 +111,16 @@
   --tx-glass-highlight: rgba(255, 255, 255, .16); /* Inner highlight along the top edge */
   --tx-glass-shadow: 0 30px 70px -20px rgba(0, 0, 0, .85), 0 2px 10px rgba(0, 0, 0, .45);
   --tx-glass-solid: #141417;     /* Opaque glass fill when the system asks for reduced transparency */
+  --tx-glass-track: linear-gradient(180deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, .02) 50%, rgba(255, 255, 255, .035));
+  --tx-glass-lens: linear-gradient(180deg, rgba(255, 255, 255, .06), rgba(255, 255, 255, 0) 45%, rgba(255, 255, 255, .04));
+  --tx-glass-lens-hover: linear-gradient(180deg, rgba(255, 255, 255, .08), rgba(255, 255, 255, .02) 45%, rgba(255, 255, 255, .05));
+  --tx-glass-rim: linear-gradient(135deg, rgba(255, 255, 255, .22), rgba(255, 255, 255, .06) 30%, rgba(255, 255, 255, .02) 60%, rgba(255, 255, 255, .14));
+  --tx-glass-rim-strong: linear-gradient(135deg, rgba(255, 255, 255, .22), rgba(255, 255, 255, .08) 35%, rgba(255, 255, 255, .04) 60%, rgba(255, 255, 255, .20));
+  --tx-glass-inset-top: rgba(255, 255, 255, .16);
+  --tx-glass-inset-lens: rgba(255, 255, 255, .20);
+  --tx-glass-inset-bottom: rgba(255, 255, 255, .06);
+  --tx-glass-inset-lens-bottom: rgba(255, 255, 255, .08);
+  --tx-glass-card-top: rgba(255, 255, 255, .08);
 
   /* Home screen shader and fallback gradient use dark amber veins in obsidian. */
   --tx-home-stone: #030202;          /* Stone base */
@@ -327,6 +340,154 @@
   --tx-panel-head-height: 44px;
   --tx-tabs-height: 40px;
   --tx-leading: 1.55;
+}
+
+/* Light theme (warm paper-stone surfaces with deepened ember accents) and local light canvas override */
+:root[data-theme="light"],
+[data-tx-surface="light"] {
+  --tx-color-scheme: light;
+
+  --tx-bg: #F3F1ED;
+  --tx-panel: #FBF9F6;
+  --tx-card: #F5F3EE;
+  --tx-raised: #FFFFFF;
+
+  --tx-line: rgba(24, 21, 18, .085);
+  --tx-line-2: rgba(24, 21, 18, .135);
+  --tx-line-3: rgba(24, 21, 18, .21);
+
+  --tx-text: #1B1917;
+  --tx-text-2: #57534E;
+  --tx-text-3: #78716C;
+  --tx-text-4: #A6A09B;
+
+  --tx-ember: #E05A14;
+  --tx-ember-text: #B84208;
+  --tx-ember-ink: #FFFFFF;
+  --tx-ember-wash: rgba(224, 90, 20, .14);
+  --tx-ember-select: rgba(224, 90, 20, .09);
+  --tx-ember-line: rgba(224, 90, 20, .42);
+  --tx-ember-glow: rgba(224, 90, 20, .28);
+  --tx-ember-backdrop: rgba(224, 90, 20, .17);
+  --tx-ember-14: rgba(224, 90, 20, .11);
+  --tx-ember-20: rgba(224, 90, 20, .17);
+  --tx-ember-30: rgba(224, 90, 20, .25);
+  --tx-ember-40: rgba(224, 90, 20, .42);
+  --tx-ember-55: rgba(224, 90, 20, .58);
+
+  --tx-watch: #A66E08;
+  --tx-watch-line: rgba(166, 110, 8, .42);
+  --tx-watch-wash: rgba(166, 110, 8, .10);
+
+  --tx-field-fill: rgba(24, 21, 18, .04);
+  --tx-field-focus: rgba(255, 255, 255, .94);
+  --tx-hover: rgba(24, 21, 18, .05);
+  --tx-press: rgba(24, 21, 18, .09);
+  --tx-chosen: rgba(24, 21, 18, .085);
+
+  --tx-green: #0E9A6A;
+  --tx-red: #D9304C;
+
+  --tx-series-1: #2563EB;
+  --tx-series-2: #0891B2;
+  --tx-series-3: #C27012;
+  --tx-series-4: #7C3AED;
+  --tx-series-5: #A17A0A;
+
+  --tx-chart-grid: rgba(24, 21, 18, .065);
+  --tx-chart-legend: rgba(251, 249, 246, .84);
+  --tx-chart-warm: #9A5004;
+  --tx-chart-order-1: #2856A8;
+  --tx-chart-order-2: #7652B8;
+  --tx-chart-order-3: #857D63;
+  --tx-chart-order-4: #B88618;
+
+  --tx-glass-saturate: 180%;
+  --tx-glass-fill: rgba(255, 254, 252, .36);
+  --tx-glass-sheen: rgba(255, 255, 255, .24);
+  --tx-glass-edge: rgba(24, 21, 18, .11);
+  --tx-glass-highlight: rgba(255, 255, 255, .94);
+  --tx-glass-shadow: 0 20px 46px -18px rgba(24, 21, 18, .16), 0 2px 10px rgba(24, 21, 18, .06);
+  --tx-glass-solid: #FAF8F4;
+  --tx-glass-track: linear-gradient(180deg, rgba(255, 255, 255, .52), rgba(255, 255, 255, .20) 50%, rgba(255, 255, 255, .32));
+  --tx-glass-lens: linear-gradient(180deg, rgba(255, 255, 255, .82), rgba(255, 255, 255, .30) 48%, rgba(255, 255, 255, .56));
+  --tx-glass-lens-hover: linear-gradient(180deg, rgba(255, 255, 255, .90), rgba(255, 255, 255, .42) 48%, rgba(255, 255, 255, .68));
+  --tx-glass-rim: linear-gradient(135deg, rgba(255, 255, 255, .96), rgba(24, 21, 18, .13) 32%, rgba(24, 21, 18, .06) 62%, rgba(255, 255, 255, .84));
+  --tx-glass-rim-strong: linear-gradient(135deg, rgba(255, 255, 255, 1), rgba(24, 21, 18, .15) 36%, rgba(24, 21, 18, .08) 60%, rgba(255, 255, 255, .92));
+  --tx-glass-inset-top: rgba(255, 255, 255, .92);
+  --tx-glass-inset-lens: rgba(255, 255, 255, .98);
+  --tx-glass-inset-bottom: rgba(255, 255, 255, .56);
+  --tx-glass-inset-lens-bottom: rgba(255, 255, 255, .66);
+  --tx-glass-card-top: rgba(255, 255, 255, .90);
+
+  --tx-home-stone: #F3EFE8;
+  --tx-home-stone-body: #E6D8C5;
+  --tx-home-stone-glow: #E8C5A0;
+  --tx-home-stone-vein: #C97636;
+  --tx-home-stone-sheen: #FFFFFF;
+  --tx-home-stone-sheen-warm: #F6C394;
+  --tx-home-stone-fallback: radial-gradient(120% 90% at 70% 10%, #EFE3D3 0%, #F4F0E9 55%, #EEE9E0 100%);
+
+  --tx-white-015: rgba(24, 21, 18, .018);
+  --tx-white-02: rgba(24, 21, 18, .025);
+  --tx-white-025: rgba(24, 21, 18, .032);
+  --tx-white-035: rgba(24, 21, 18, .042);
+  --tx-white-04: rgba(24, 21, 18, .048);
+  --tx-white-045: rgba(24, 21, 18, .055);
+  --tx-white-05: rgba(24, 21, 18, .062);
+  --tx-white-06: rgba(24, 21, 18, .072);
+  --tx-white-07: rgba(24, 21, 18, .085);
+  --tx-white-08: rgba(24, 21, 18, .095);
+  --tx-white-085: rgba(24, 21, 18, .105);
+  --tx-white-10: rgba(24, 21, 18, .12);
+  --tx-white-11: rgba(24, 21, 18, .135);
+  --tx-white-12: rgba(24, 21, 18, .15);
+  --tx-white-14: rgba(24, 21, 18, .17);
+  --tx-white-16: rgba(24, 21, 18, .20);
+  --tx-white-20: rgba(24, 21, 18, .24);
+  --tx-white-22: rgba(24, 21, 18, .28);
+  --tx-black-20: rgba(24, 21, 18, .05);
+  --tx-black-25: rgba(24, 21, 18, .065);
+  --tx-black-35: rgba(24, 21, 18, .10);
+  --tx-black-40: rgba(24, 21, 18, .12);
+  --tx-black-50: rgba(24, 21, 18, .16);
+  --tx-scrim: rgba(24, 21, 18, .10);
+  --tx-tooltip-fill: rgba(255, 255, 255, .96);
+  --tx-scroll-hint: rgba(24, 21, 18, .26);
+  --tx-select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2357534E' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+/* Local dark canvas override (e.g. a dark chart surface inside a light workspace) */
+[data-tx-surface="dark"] {
+  --tx-color-scheme: dark;
+  --tx-bg: #050506;
+  --tx-panel: #0B0B0D;
+  --tx-card: #111114;
+  --tx-raised: #17171B;
+  --tx-line: rgba(255, 255, 255, .065);
+  --tx-line-2: rgba(255, 255, 255, .11);
+  --tx-line-3: rgba(255, 255, 255, .17);
+  --tx-text: #F4F3F0;
+  --tx-text-2: #A8A6A1;
+  --tx-text-3: #6E6C68;
+  --tx-text-4: #45443F;
+  --tx-ember: #F36B21;
+  --tx-ember-text: #F8A97E;
+  --tx-ember-ink: #160700;
+  --tx-hover: rgba(255, 255, 255, .05);
+  --tx-press: rgba(255, 255, 255, .085);
+  --tx-chosen: rgba(255, 255, 255, .08);
+  --tx-green: #20C08A;
+  --tx-red: #F04760;
+  --tx-chart-grid: rgba(255, 255, 255, .055);
+  --tx-chart-legend: rgba(11, 11, 13, .78);
+  --tx-glass-fill: rgba(16, 16, 19, .62);
+  --tx-glass-sheen: rgba(255, 255, 255, .04);
+  --tx-glass-edge: rgba(255, 255, 255, .10);
+  --tx-glass-highlight: rgba(255, 255, 255, .16);
+  --tx-white-04: rgba(255, 255, 255, .04);
+  --tx-white-07: rgba(255, 255, 255, .07);
+  --tx-white-10: rgba(255, 255, 255, .10);
 }
 
 /* Global preference for red up and green down */

@@ -882,5 +882,6 @@
   "kind=chart_type needs chartType": "kind=chart_type 必须指定 chartType",
   "view=one needs alertId": "view=one 必须指定 alertId",
   "view=one needs screenId": "view=one 必须指定 screenId",
-  "view=one needs watchlistId": "view=one 必须指定 watchlistId"
+  "view=one needs watchlistId": "view=one 必须指定 watchlistId",
+  "Follow global": "跟随全局"
 }

@@ -2,7 +2,11 @@
    `@talyx/sdk` so modules share one React instance with the host. */
 export { TxIcon, txIconNames, type IconName } from "./icons";
 export { installUiStyles, TX_ROOT_CLASS } from "./inject";
-export { applyThemeVariables, isThemeVariable, tokenValue, type ThemeVariables } from "./theme";
+export {
+  applyThemeVariables, contrastInk, deriveThemeTokens, isThemeVariable, normalizeHexColor, surfaceContrastColors,
+  surfacePolarity, tokenValue, useThemeVersion, watchTheme,
+  type SurfaceContrastColors, type ThemeConfig, type ThemePolarity, type ThemeVariables,
+} from "./theme";
 export { createViewUnavailable } from "./unavailable";
 export {
   TxAlert, TxButton, TxCheckbox, TxColorInput, TxDetails, TxDialog, TxDisclosure, TxEmpty, TxField, TxIconButton, TxInput,

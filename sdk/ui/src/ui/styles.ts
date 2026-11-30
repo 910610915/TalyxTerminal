@@ -18,7 +18,7 @@ import { researchCss } from "./research.css";
 const baseCss = `
 .tx-plot { width: 100%; min-width: 0; min-height: 180px; flex: none; }
 .tx-root {
-  color-scheme: dark;
+  color-scheme: var(--tx-color-scheme, dark);
   color: var(--tx-text);
   font-family: var(--tx-font);
   font-size: var(--tx-size);
@@ -158,7 +158,7 @@ const baseCss = `
 .tx-input::placeholder { color: var(--tx-text-4); }
 .tx-textarea { height: auto; padding: var(--tx-space-1-half) var(--tx-space-2); line-height: var(--tx-leading); resize: vertical; }
 .tx-input:hover, .tx-select:hover, .tx-input[data-force~="hover"], .tx-select[data-force~="hover"] { border-color: var(--tx-line-3); }
-.tx-input:focus, .tx-select:focus, .tx-input[data-force~="focus"], .tx-select[data-force~="focus"] { border-color: var(--tx-ember-40); background-color: var(--tx-black-35); outline: none; }
+.tx-input:focus, .tx-select:focus, .tx-input[data-force~="focus"], .tx-select[data-force~="focus"] { border-color: var(--tx-ember-40); background-color: var(--tx-field-focus); outline: none; }
 .tx-input:focus-visible, .tx-select:focus-visible { outline: none; }
 .tx-select:focus-visible { border-color: var(--tx-ember); }
 .tx-input[aria-invalid="true"], .tx-select[aria-invalid="true"] { border-color: var(--tx-ember-line); background-color: var(--tx-ember-select); }
@@ -169,7 +169,7 @@ const baseCss = `
 .tx-multiselect-chevron { transform: rotate(90deg); }
 .tx-multiselect-options { display: flex; flex-direction: column; gap: var(--tx-space-1-half); max-height: calc(var(--tx-control) * 8); overflow: auto; padding: var(--tx-space-2) var(--tx-space-1); }
 .tx-select {
-  color-scheme: dark;
+  color-scheme: var(--tx-color-scheme, dark);
   appearance: none; padding-right: var(--tx-space-6); cursor: pointer;
   background-image: var(--tx-select-arrow);
   background-position: right var(--tx-space-1-half) center;

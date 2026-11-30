@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 /* One chart on screen: its feed and document drive a ChartView, its indicator views and its drawing layers.
    React mounts it; everything that changes every frame stays out of React. */
-import type { ModuleContext } from "@talyx/sdk";
+import { watchTheme, type ModuleContext } from "@talyx/sdk";
 import { createClient as marketClient } from "../../../market/public/ts/types";
 import { ChartView } from "../engine/ChartView";
 import { IndicatorView } from "../engine/indicatorView";
@@ -10,7 +10,7 @@ import { BRICK_CHART_TYPES } from "../engine/mainSeries";
 import type { PaneRect } from "../engine/paneLayout";
 import { drawResearch, layerPanes, matchesLayer } from "../engine/researchLayer";
 import type { ResearchLayer } from "../../public/ts/types";
-import { chartColors, chartColorsWith, comparisonColor, watchUpColor } from "../engine/theme";
+import { chartColorsWith, comparisonColor, watchUpColor } from "../engine/theme";
 import { shownFormat } from "../engine/precision";
 import type { FutureBars } from "../engine/timeMap";
 import { DrawingController } from "../drawings/controller";
@@ -113,17 +113,21 @@ export class ChartBinding {
         void chartAction(this.chartId, () => this.loadCalendar(this.document!, replayNow?.active ? replayNow.at ?? undefined : undefined));
       }
     }));
-    // The user's up and down colours live on the root element; the canvas holds concrete colours, so it is restyled.
-    this.stops.push(watchUpColor(() => {
+    // The user's up/down and global theme live on the root element; the canvas holds concrete colours, so it is restyled.
+    const restyleOnRoot = () => {
       if (!this.view || !this.document) return;
       this.view.restyle(chartColorsWith(this.document.display.appearance));
       for (const { view } of this.indicators.values()) view.rebuild();
+      this.syncIndicators(false);
       this.syncResearch(true);
-    }));
+    };
+    this.stops.push(watchUpColor(restyleOnRoot));
+    this.stops.push(watchTheme(restyleOnRoot));
     if (entry.chart) this.documentChanged(entry.chart);
   }
 
   private pointerInside = false;
+  private pointerCrosshairActive = false;
 
   dispose(): void {
     this.disposed = true;
@@ -137,7 +141,7 @@ export class ChartBinding {
     this.ui = ui;
     this.controller?.arm(ui.tool);
     this.controller?.setOptions(this.drawingOptions());
-    this.view?.setMagnet(ui.magnet !== "off");
+    this.view?.setMagnet(ui.magnet === "strong");
     this.showDrawings();
   }
 
@@ -152,6 +156,7 @@ export class ChartBinding {
   // ── building ──────────────────────────────────────────────────────────
 
   private teardown(): void {
+    this.pointerCrosshairActive = false;
     this.clearResearch?.(); this.clearResearch = null; this.researchDrawn = "";
     for (const { view } of this.indicators.values()) view.dispose();
     this.indicators.clear();
@@ -181,28 +186,34 @@ export class ChartBinding {
     this.barsBrick = BRICK_CHART_TYPES.has(document.chartType);
     const view = new ChartView(this.element, {
       zone: this.zone(document), type: document.chartType, format: this.format(), colors: chartColorsWith(document.display.appearance),
-      magnet: this.ui.magnet !== "off", box: feed.boxSize, future: this.future ?? undefined, panePositions: this.panePositions,
+      magnet: this.ui.magnet === "strong", box: feed.boxSize, future: this.future ?? undefined, panePositions: this.panePositions,
     }, feed.bars);
     this.view = view;
     view.pointValue = positionUnits(document.instrument).pointValue;
     this.applyScale(document);
     this.applyDisplay(document);
+    view.onReadout(index => setHover(this.chartId, index));
     view.onCrosshair(at => {
-      setHover(this.chartId, at?.index ?? null);
       if (this.pointerInside) {
         const price = at && at.paneIndex === view.pricePane ? view.priceAt(at.y) : null;
         setPricePointer(this.chartId, at && price !== null ? { y: at.y, price } : null);
       }
-      this.events.crosshair(at?.time ?? null);
+      if (at?.fromPointer) {
+        this.pointerCrosshairActive = true;
+        this.events.crosshair(at.time);
+      } else if (at === null && this.pointerCrosshairActive) {
+        this.pointerCrosshairActive = false;
+        this.events.crosshair(null);
+      }
     });
-    view.onVisibleRange(range => {
+    view.onVisibleRange((range, interactive) => {
       if (range && range.from < 30) this.backfill();
       setAtStart(this.chartId, range !== null && range.from < 1);
       this.sendView();
-      if (range && this.events.visibleRange) {
-        const fromTime = view.timeAtLogical(Math.floor(range.from));
-        const toTime = view.timeAtLogical(Math.ceil(range.to));
-        const centerTime = view.timeAtLogical(Math.round((range.from + range.to) / 2));
+      if (interactive && range && this.events.visibleRange) {
+        const fromTime = view.timeMap.toTime(range.from);
+        const toTime = view.timeMap.toTime(range.to);
+        const centerTime = view.timeMap.toTime((range.from + range.to) / 2);
         if (fromTime !== null && toTime !== null && centerTime !== null) {
           this.events.visibleRange({ fromTime, toTime, centerTime });
         }
@@ -314,7 +325,9 @@ export class ChartBinding {
     this.clearResearch?.(); this.clearResearch = null;
     this.researchDrawn = key;
     const loaded = visible.flatMap(item => this.snapshots.has(item.version) ? [this.snapshots.get(item.version)!] : []);
-    if (loaded.length && chartEntry(this.chartId).feed.completeWindow) this.clearResearch = drawResearch(view, loaded, layerPanes(document.panes, visible), bars.time, bars.closeTime);
+    if (loaded.length && chartEntry(this.chartId).feed.completeWindow) {
+      this.clearResearch = drawResearch(view, loaded, layerPanes(document.panes, visible), bars.time, bars.closeTime, chartColorsWith(document.display.appearance));
+    }
   }
 
   /** Future bar times and the exchange's zone, from Market's calendar (24/7 markets step by the timeframe). */
@@ -360,13 +373,13 @@ export class ChartBinding {
       this.paneLayout = layout;
     } else if (this.paneSizes !== JSON.stringify(panes)) view.layoutPanes(panes);
     this.paneSizes = JSON.stringify(panes);
-    const palette = chartColors().series;
+    const palette = chartColorsWith(document.display.appearance).series;
     for (const [id, entry] of this.indicators) if (!document.indicators.some(item => item.id === id)) { entry.view.dispose(); this.indicators.delete(id); feed.dropIndicator(id); }
     for (const indicator of document.indicators) {
       const data = feed.indicators.get(indicator.id);
       if (!data) continue;
       const labels = document.display.scales?.indicatorLabels !== false, format = this.format();
-      const side = view.side, scale = view.indicatorScale(), key = JSON.stringify([indicator.paneId, indicator.visible, indicator.styles, labels, format, side, scale]);
+      const side = view.side, scale = view.indicatorScale(), key = JSON.stringify([indicator.paneId, indicator.visible, indicator.styles, palette, labels, format, side, scale]);
       const existing = this.indicators.get(indicator.id);
       if (existing?.key === key) continue;
       existing?.view.dispose();

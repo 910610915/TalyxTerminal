@@ -25,6 +25,7 @@ from host.updates import update_folder
 
 from . import install
 from .bridge import Bridge
+from .dpi import enable_per_monitor_dpi
 from .frame import ICON, Frame
 from .instance import DesktopActivation
 
@@ -32,7 +33,40 @@ ROOT = Path(__file__).resolve().parents[2]
 ADAPTER = Path(__file__).with_name("adapter.js").read_text(encoding="utf8")
 # Below this the top bar and a workspace of a few panels no longer fit.
 MIN_SIZE = (960, 600)
-BACKGROUND = "#0b0b0c"
+DARK_BACKGROUND = "#050506"
+LIGHT_BACKGROUND = "#f3f1ed"
+
+
+def _hex_polarity(color: str | None, fallback: str) -> tuple[str, str]:
+    """Resolve initial window background hex and polarity ('dark' | 'light') before first paint."""
+    if isinstance(color, str):
+        raw = color.strip()
+        if raw.startswith("#") and len(raw) in (4, 7):
+            digits = raw[1:]
+            if len(digits) == 3:
+                digits = "".join(ch * 2 for ch in digits)
+            try:
+                r, g, b = (int(digits[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+            except ValueError:
+                pass
+            else:
+                lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in (r, g, b)]
+                lum = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+                return f"#{digits}", ("light" if lum >= 0.30 else "dark")
+    if fallback == "light":
+        return LIGHT_BACKGROUND, "light"
+    return DARK_BACKGROUND, "dark"
+
+
+def _apply_native_menu_theme(polarity: str) -> None:
+    """Align native Windows tray menu polarity with TALYX via uxtheme SetPreferredAppMode + FlushMenuThemes."""
+    try:
+        uxtheme = ctypes.WinDLL("uxtheme")
+        # 2 = ForceDark, 1 = AllowDark / 3 = ForceLight (Windows 10 1903+)
+        uxtheme[135](3 if polarity == "light" else 2)
+        uxtheme[136]()
+    except (AttributeError, OSError):
+        pass
 
 
 def origin(url):
@@ -172,6 +206,8 @@ class Desktop:
         self.quitting = False
         self.exit_code = 0
         self.running_mutex = None
+        self.background_color = DARK_BACKGROUND
+        self.theme_polarity = "dark"
         self.backend = self.bridge = self.job = self.tray = None
 
     def start_backend(self):
@@ -234,9 +270,17 @@ class Desktop:
         self.bridge = Bridge(f"ws://127.0.0.1:{self.backend_port}/ws/bridge", self.data_root)
 
     def read_language(self):
-        """The tray's words, in the language set when the desktop starts (the platform's dictionary)."""
-        read = self.bridge.call("platform.settings.read", {"module": "platform", "workspaceId": "global", "keys": ["language"]})
-        i18n.configure(platform_locale_files(), read["values"]["language"]["value"])
+        """The tray's words and initial window theme polarity, read once before creating the window and tray."""
+        read = self.bridge.call(
+            "platform.settings.read",
+            {"module": "platform", "workspaceId": "global", "keys": ["language", "themePreset", "themeBackground"]},
+        )
+        values = read["values"]
+        i18n.configure(platform_locale_files(), values["language"]["value"])
+        preset = values["themePreset"]["value"] if "themePreset" in values else "dark"
+        custom_bg = values["themeBackground"]["value"] if "themeBackground" in values else None
+        self.background_color, self.theme_polarity = _hex_polarity(custom_bg, preset)
+        _apply_native_menu_theme(self.theme_polarity)
 
     def _activated(self, state):
         if not self.hiding:
@@ -271,7 +315,7 @@ class Desktop:
             width=1280,
             height=800,
             min_size=MIN_SIZE,
-            background_color=BACKGROUND,
+            background_color=self.background_color,
             hidden=self.start_in_tray and not self.windows,
         )
         self.windows.append(state)
@@ -282,6 +326,17 @@ class Desktop:
                 if self.pending_exit and self.pending_exit.get("deliveredTo") == state.id:
                     self.pending_exit["deliveredTo"] = None
 
+        def before_show():
+            from System.Drawing import Size
+
+            def activated(sender, event):
+                self._activated(state)
+
+            form = state.window.native
+            form.MinimumSize = Size(0, 0)
+            form.Activated += activated
+            state.frame = Frame(form.Handle.ToInt64(), MIN_SIZE)
+
         def loaded():
             if not state.initialized:
                 from System import Func, Object
@@ -290,14 +345,9 @@ class Desktop:
                     if origin(str(event.Uri)) != origin(self.ui_url):
                         event.Cancel = True
 
-                def activated(sender, event):
-                    self._activated(state)
-
                 def setup():
                     core = state.window.native.browser.webview.CoreWebView2
                     core.NavigationStarting += navigating
-                    state.window.native.Activated += activated
-                    state.frame = Frame(state.window.native.Handle.ToInt64())
 
                 state.window.native.Invoke(Func[Object](setup))
                 state.initialized = True
@@ -324,6 +374,7 @@ class Desktop:
         def closed():
             self.windows.remove(state)
 
+        state.window.events.before_show += before_show
         state.window.events.before_load += before_load
         state.window.events.loaded += loaded
         state.window.events.closing += closing
@@ -450,17 +501,15 @@ class Desktop:
             state.window.destroy()
 
     def run(self, workspace_id=None, started=None):
+        enable_per_monitor_dpi()
         # Its own taskbar group, so Windows shows TALYX's icon rather than the Python interpreter's.
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TALYX.Desktop")
         # Hold AppMutex only for installed builds or the default data directory so isolated trial runs
         # do not block Inno Setup upgrades on the same machine.
         if os.environ.get("TALYX_RELEASE_LAUNCHER") or self.data_root.resolve() == (ROOT / "data/store").resolve():
             self.running_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "TALYX.Desktop")
-        # Native menus (the tray's) in the dark, like the app: uxtheme's SetPreferredAppMode(ForceDark), ordinal 135, and
-        # FlushMenuThemes, ordinal 136 (Windows 10 1903 and later; not in the headers).
-        uxtheme = ctypes.WinDLL("uxtheme")
-        uxtheme[135](2)
-        uxtheme[136]()
+        # Default native menus to dark until global theme preferences are read from the backend.
+        _apply_native_menu_theme(self.theme_polarity)
         try:
             # Register activation listener before backend startup so a second launch during startup wakes this instance.
             self.activation = DesktopActivation(self.data_root, self.open_interface)

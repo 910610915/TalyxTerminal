@@ -9,7 +9,7 @@ import {
   type PriceToCoordinateConverter, type SeriesAttachedParameter, type SeriesType,
 } from "lightweight-charts";
 import type { CanvasRenderingTarget2D } from "fancy-canvas";
-import { tokenValue } from "@talyx/sdk";
+import { contrastInk, tokenValue } from "@talyx/sdk";
 import type { TimeMap } from "./timeMap";
 
 /** The script's na colour in meta records and colour rows (the worker's encoding): that output, or that bar of it, draws
@@ -140,7 +140,13 @@ export class PineDrawings implements ISeriesPrimitive<number> {
   private series!: ISeriesApi<SeriesType, number>;
   requestUpdate: () => void = () => undefined;
   /** `behind`: Pine's `behind_chart` on the price pane, the drawings under the bars (tables stay on top). */
-  constructor(private set: PineDrawingSet, private readonly timeMap: () => TimeMap, private readonly font: string, private readonly behind: boolean) {}
+  constructor(
+    private set: PineDrawingSet,
+    private readonly timeMap: () => TimeMap,
+    private readonly font: string,
+    private readonly behind: boolean,
+    private readonly textColor: () => string = () => tokenValue("--tx-text"),
+  ) {}
   attached(param: SeriesAttachedParameter<number>) { this.chart = param.chart; this.series = param.series as ISeriesApi<SeriesType, number>; this.requestUpdate = param.requestUpdate; }
   replace(set: PineDrawingSet) { this.set = set; this.requestUpdate(); }
 
@@ -286,16 +292,18 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     const price = label.yloc === "abovebar" ? this.barPrice(index, "high") : label.yloc === "belowbar" ? this.barPrice(index, "low") : label.y;
     const y = this.y(price);
     if (y === null) return;
-    const size = TEXT_SIZES[label.size] ?? 12, background = pineColor(label.color), text = pineColor(label.textcolor) ?? tokenValue("--tx-user-palette-1");
+    const size = TEXT_SIZES[label.size] ?? 12, background = pineColor(label.color);
+    const style = label.style.replace(/^label_/, "");
+    const hasBg = Boolean(background && style !== "none" && style !== "text_outline");
+    const text = pineColor(label.textcolor) ?? (hasBg ? contrastInk(background!) : this.textColor());
     context.font = `${size}px ${this.font}`;
     const lines = label.text.split("\n"), textWidth = Math.max(...lines.map(line => context.measureText(line).width));
     const boxWidth = textWidth + 12, boxHeight = lines.length * (size + 3) + 6;
-    const style = label.style.replace(/^label_/, "");
     const direction = style === "up" || label.yloc === "belowbar" ? 1 : style === "down" || label.yloc === "abovebar" ? -1 : 0;
     let left = x - boxWidth / 2, top = y - boxHeight / 2;
     if (style === "left") left = x + 6; else if (style === "right") left = x - boxWidth - 6;
     else if (direction !== 0) top = direction > 0 ? y + 6 : y - 6 - boxHeight;
-    if (background && style !== "none" && style !== "text_outline") {
+    if (hasBg && background) {
       context.fillStyle = background; context.beginPath();
       context.roundRect(left, top, boxWidth, boxHeight, 3); context.fill();
       if (direction !== 0 && style !== "center") { context.beginPath(); context.moveTo(x, y); context.lineTo(x - 5, direction > 0 ? top : top + boxHeight); context.lineTo(x + 5, direction > 0 ? top : top + boxHeight); context.closePath(); context.fill(); }
@@ -328,7 +336,8 @@ export class PineDrawings implements ISeriesPrimitive<number> {
       const cellHeight = merge ? (merge[3] - merge[1] + 1) * height : height;
       const x = left + offsets[cell.col], y = top + cell.row * height, fill = pineColor(cell.bgcolor);
       if (fill) { context.fillStyle = fill; context.fillRect(x, y, cellWidth, cellHeight); }
-      context.fillStyle = pineColor(cell.text_color) ?? tokenValue("--tx-user-palette-1");
+      const cellBg = fill ?? background;
+      context.fillStyle = pineColor(cell.text_color) ?? (cellBg ? contrastInk(cellBg) : this.textColor());
       context.textAlign = cell.text_halign === "left" ? "left" : cell.text_halign === "right" ? "right" : "center";
       context.fillText(cell.text, context.textAlign === "left" ? x + 6 : context.textAlign === "right" ? x + cellWidth - 6 : x + cellWidth / 2, y + cellHeight / 2);
     }

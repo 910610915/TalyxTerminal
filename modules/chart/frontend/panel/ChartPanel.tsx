@@ -37,8 +37,11 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
     crosshair: time => {
       if (syncing.current || !current.current.sync.crosshair) return;
       syncing.current = true;
-      for (const [id, binding] of bindings) if (id !== chartId) binding.view?.showCrosshairAt(time);
-      syncing.current = false;
+      try {
+        for (const [id, binding] of bindings) if (id !== chartId) binding.view?.showCrosshairAt(time);
+      } finally {
+        syncing.current = false;
+      }
     },
     visibleRange: range => {
       const sync = current.current.sync;
@@ -48,7 +51,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
         for (const [id, binding] of bindings) {
           if (id === chartId || !binding.view) continue;
           if (sync.dateRange) binding.view.syncDateRange(range.fromTime, range.toTime);
-          else if (sync.time) binding.view.centerOn(range.centerTime);
+          else if (sync.time) binding.view.syncCenterOn(range.centerTime);
         }
       } finally {
         syncing.current = false;

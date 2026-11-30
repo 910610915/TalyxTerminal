@@ -1,16 +1,17 @@
 import { displayedPanelTitle } from "./workspaceSummary";
 import { t } from "./i18n";
 import { TxTooltipProvider } from "@talyx/sdk";
-import { type ReactNode, useCallback, useEffect, useRef } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef } from "react";
 import { type IDockviewReactProps, type DockviewGroupPanel, DockviewReact, type DockviewApi, type DockviewReadyEvent, type SerializedDockview } from "dockview-react";
 import "dockview-react/dist/styles/dockview.css";
 import "./ExperienceDockview.css";
 
+import { useThemePolarity } from "../design/theme";
 import type { ShellPanel } from "./workspaceChanges";
 import type { ShellModuleChoice } from "./shellChrome";
 import { sameArrangement, type DropPlan, type DropTarget } from "./dockLayout";
 import { arrangement, FREE, planFor, useDividers, usePanelDrag, withoutDeclaredMinimums } from "./dockDrag";
-import { DockEmptyWatermark, DockGroupAdd, DockGroupRestore, DockModuleTab, DockPreviewContext, dockComponents, noTabMenu, talyxDockTheme } from "./dockParts";
+import { DockEmptyWatermark, DockGroupAdd, DockGroupRestore, DockModuleTab, DockPreviewContext, dockComponents, noTabMenu, talyxDockThemeFor } from "./dockParts";
 
 interface ExperienceDockviewProps {
   panels: ShellPanel[];
@@ -87,6 +88,8 @@ export function ExperienceDockview({
   modules = [],
   onAddModuleKind,
 }: ExperienceDockviewProps) {
+  const polarity = useThemePolarity();
+  const dockTheme = useMemo(() => talyxDockThemeFor(polarity), [polarity]);
   const apiRef = useRef<DockviewApi | null>(null);
   const disposablesRef = useRef<Array<{ dispose: () => void }>>([]);
   const layoutTimerRef = useRef<number | null>(null);
@@ -302,7 +305,7 @@ export function ExperienceDockview({
           rightHeaderActionsComponent={DockGroupRestore}
           watermarkComponent={DockEmptyWatermark}
           onReady={onReady}
-          theme={talyxDockTheme}
+          theme={dockTheme}
           defaultRenderer="always"
           singleTabMode="default"
           dndStrategy="pointer"

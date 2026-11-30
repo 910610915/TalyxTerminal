@@ -1311,6 +1311,72 @@
     "zh-CN": "简体中文"
    }
   },
+  "themePreset": {
+   "title": "Theme",
+   "description": "Choose between dark and light surfaces across TALYX.",
+   "globalOnly": false,
+   "group": "Appearance",
+   "schema": {
+    "enum": [
+     "dark",
+     "light"
+    ],
+    "type": "string"
+   },
+   "default": "dark",
+   "options": {
+    "dark": "Dark",
+    "light": "Light"
+   }
+  },
+  "themeContrast": {
+   "title": "Contrast",
+   "description": "Adjust surface and text contrast continuously from soft to sharp.",
+   "globalOnly": false,
+   "group": "Appearance",
+   "schema": {
+    "type": "integer",
+    "maximum": 100,
+    "minimum": 0
+   },
+   "default": 50
+  },
+  "themeBackground": {
+   "title": "Custom background",
+   "description": "Override the base background color; polarity and surface levels adapt automatically.",
+   "globalOnly": false,
+   "group": "Appearance",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string",
+      "pattern": "^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "default": null
+  },
+  "themeAccent": {
+   "title": "Custom accent",
+   "description": "Override the focus and primary action accent color.",
+   "globalOnly": false,
+   "group": "Appearance",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "string",
+      "pattern": "^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "default": null
+  },
   "checkForUpdates": {
    "title": "Tell me when a new version is out",
    "description": "The desktop app asks GitHub for the latest release when it starts and once a day. Nothing about you is sent.",

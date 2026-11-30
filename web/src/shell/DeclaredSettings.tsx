@@ -1,8 +1,12 @@
 /* Settings a module (or the platform) declares, drawn by the platform from the declaration: one row per setting, in
    the global layer or one workspace's. A workspace shows each setting as following global or as its own value with
    "Reset to global"; global-only settings follow global there and cannot be changed. */
-import { useCallback, useEffect, useState } from "react";
-import { translator, TxButton, TxInput, TxRow, TxSegmented, TxSelect, TxSettingsGroup, TxSettingsNote, TxSwitch, TxTooltip, type Json, type Translate } from "@talyx/sdk";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  normalizeHexColor, tokenValue, translator, TxButton, TxColorInput, TxInput, TxRow, TxSegmented, TxSelect,
+  TxSettingsGroup, TxSettingsNote, TxSwitch, TxTooltip, useThemeVersion, type Json, type Translate,
+} from "@talyx/sdk";
+import { applyTheme, DEFAULT_THEME, type ThemePolarity } from "../design/theme";
 import { platformRuntime } from "../kernel/runtime";
 import { t } from "./i18n";
 
@@ -61,6 +65,7 @@ function Control({ name, spec, words, value, disabled, onChange }: {
 /** One module's declared settings as they apply in `workspaceId` ("global" for the global layer), under the
     headings their declarations name. */
 export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; workspaceId: string }) {
+  useThemeVersion();
   const runtime = platformRuntime();
   const declared = declaredSettings(moduleId);
   const words = translator(moduleId);   // the declaration is the module's English, translated with its dictionary
@@ -94,8 +99,26 @@ export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; 
     catch (failure) { setError(reason(failure)); }
     await read();
   };
+  const writeMany = async (patch: Record<string, Json>) => {
+    setValues(current => {
+      if (!current) return current;
+      const next = { ...current };
+      for (const [key, value] of Object.entries(patch)) {
+        if (next[key]) next[key] = { ...next[key], value, source: workspaceId === "global" ? "global" : "workspace" };
+      }
+      return next;
+    });
+    try { await runtime.bridge.call("platform.settings.write", { module: moduleId, workspaceId, values: patch }); setError(null); }
+    catch (failure) { setError(reason(failure)); }
+    await read();
+  };
   const reset = async (key: string) => {
     try { await runtime.bridge.call("platform.settings.reset", { module: moduleId, workspaceId, keys: [key] }); setError(null); }
+    catch (failure) { setError(reason(failure)); }
+    await read();
+  };
+  const resetMany = async (keys: string[]) => {
+    try { await runtime.bridge.call("platform.settings.reset", { module: moduleId, workspaceId, keys }); setError(null); }
     catch (failure) { setError(reason(failure)); }
     await read();
   };
@@ -104,13 +127,78 @@ export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; 
   const inWorkspace = workspaceId !== "global";
   const groups = new Map<string, [string, SettingDeclaration][]>();
   for (const entry of declared) groups.set(entry[1].group, [...groups.get(entry[1].group) ?? [], entry]);
+  const tipTitle = (spec: SettingDeclaration) => {
+    const title = words(spec.title);
+    return spec.description
+      ? <TxTooltip label={words(spec.description)}><span className="talyx-tip-target" tabIndex={0}>{title}</span></TxTooltip> : title;
+  };
   const row = ([key, spec]: [string, SettingDeclaration]) => {
     const current = values?.[key];
     if (!current) return null;
+    if (moduleId === "platform" && key === "themePreset") {
+      const own = inWorkspace && current.source === "workspace";
+      const preset = current.value === "light" ? "light" : "dark";
+      const hasBg = typeof values?.themeBackground?.value === "string" && Boolean(values.themeBackground.value);
+      return <TxRow key={key} title={tipTitle(spec)} detail={inWorkspace ? (own ? undefined : t("Following global")) : undefined}>
+        <div className="tx-row tx-nowrap talyx-setting-control" data-setting={key} data-source={current.source}>
+          {own && <TxButton size="sm" variant="quiet" onClick={() => void reset(key)}>{t("Reset to global")}</TxButton>}
+          <TxSegmented label={words(spec.title)} value={preset} onChange={next => {
+            const nextPreset = next === "light" ? "light" : "dark";
+            void writeMany(hasBg ? { themePreset: nextPreset, themeBackground: null } : { themePreset: nextPreset });
+          }} options={[
+            { value: "dark", label: words(spec.options?.dark ?? "Dark") },
+            { value: "light", label: words(spec.options?.light ?? "Light") },
+          ]} />
+        </div>
+      </TxRow>;
+    }
+    if (moduleId === "platform" && key === "themeContrast") {
+      const own = inWorkspace && current.source === "workspace";
+      const preset: ThemePolarity = values?.themePreset?.value === "light" ? "light" : "dark";
+      const bg = typeof values?.themeBackground?.value === "string" ? values.themeBackground.value : null;
+      const accent = typeof values?.themeAccent?.value === "string" ? values.themeAccent.value : null;
+      const contrast = typeof current.value === "number" ? current.value : DEFAULT_THEME.contrast;
+      return <ContrastRow key={key} title={tipTitle(spec)} label={words(spec.title)} value={contrast}
+        inWorkspace={inWorkspace} own={own} source={current.source}
+        preset={preset} background={bg} accent={accent}
+        onCommit={next => void write(key, next)} onReset={() => void reset(key)} />;
+    }
+    if (moduleId === "platform" && key === "themeBackground") {
+      const bgVal = values?.themeBackground;
+      const accVal = values?.themeAccent;
+      const contrastVal = values?.themeContrast;
+      if (!bgVal || !accVal) return null;
+      const own = inWorkspace && (bgVal.source === "workspace" || accVal.source === "workspace");
+      const bgHex = typeof bgVal.value === "string" ? bgVal.value : null;
+      const accHex = typeof accVal.value === "string" ? accVal.value : null;
+      const contrastNum = typeof contrastVal?.value === "number" ? contrastVal.value : DEFAULT_THEME.contrast;
+      const isDefault = contrastNum === DEFAULT_THEME.contrast && !bgHex && !accHex;
+      const effectiveBg = bgHex ?? tokenValue("--tx-bg");
+      const effectiveAccent = accHex ?? tokenValue("--tx-ember");
+      const customLabel = <TxTooltip label={words(spec.description)}><span className="talyx-tip-target" tabIndex={0}>{t("Custom colors")}</span></TxTooltip>;
+      return <TxRow key="themeCustomColors" title={customLabel} detail={inWorkspace ? (own ? undefined : t("Following global")) : undefined}>
+        <div className="tx-row tx-nowrap talyx-setting-control talyx-theme-custom" data-setting="themeCustomColors" data-source={own ? "workspace" : bgVal.source}>
+          {own && <TxButton size="sm" variant="quiet" onClick={() => void resetMany(["themeBackground", "themeAccent"])}>{t("Reset to global")}</TxButton>}
+          <span className="talyx-theme-slot">
+            <span className="talyx-theme-slot-label">{t("Background")}</span>
+            <TxColorInput aria-label={t("Custom background")} value={effectiveBg}
+              onValueChange={hex => { const clean = normalizeHexColor(hex); if (clean) void write("themeBackground", clean); }} />
+          </span>
+          <span className="talyx-theme-slot">
+            <span className="talyx-theme-slot-label">{t("Accent")}</span>
+            <TxColorInput aria-label={t("Custom accent")} value={effectiveAccent}
+              onValueChange={hex => { const clean = normalizeHexColor(hex); if (clean) void write("themeAccent", clean); }} />
+          </span>
+          <TxButton size="sm" variant="quiet" disabled={isDefault} onClick={() => void writeMany({
+            themeContrast: DEFAULT_THEME.contrast, themeBackground: null, themeAccent: null,
+          })}>{t("Restore defaults")}</TxButton>
+        </div>
+      </TxRow>;
+    }
+    if (moduleId === "platform" && key === "themeAccent") return null;
     const own = inWorkspace && current.source === "workspace";
     const title = words(spec.title);
-    const name = spec.description
-      ? <TxTooltip label={words(spec.description)}><span className="talyx-tip-target" tabIndex={0}>{title}</span></TxTooltip> : title;
+    const name = tipTitle(spec);
     return <TxRow key={key} title={name} detail={inWorkspace ? (own ? undefined : spec.globalOnly ? t("Global only") : t("Following global")) : undefined}>
       <div className="tx-row tx-nowrap talyx-setting-control" data-setting={key} data-source={current.source}>
         {own && <TxButton size="sm" variant="quiet" onClick={() => void reset(key)}>{t("Reset to global")}</TxButton>}
@@ -124,4 +212,45 @@ export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; 
     {error && <TxSettingsNote tone="error">{error}</TxSettingsNote>}
     {[...groups].map(([group, entries]) => <TxSettingsGroup key={group} title={group ? words(group) : undefined}>{entries.map(row)}</TxSettingsGroup>)}
   </>;
+}
+
+/** Continuous contrast slider (0..100): previews live on drag and commits cleanly on release/change. */
+function ContrastRow({ title, label, value, inWorkspace, own, source, preset, background, accent, onCommit, onReset }: {
+  title: ReactNode; label: string; value: number; inWorkspace: boolean; own: boolean; source: string;
+  preset: ThemePolarity; background: string | null; accent: string | null;
+  onCommit: (next: number) => void; onReset: () => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  const dragging = useRef(false);
+  useEffect(() => { if (!dragging.current) setDraft(value); }, [value]);
+  const commit = (next: number) => {
+    dragging.current = false;
+    const clamped = Math.min(100, Math.max(0, Math.round(next)));
+    if (clamped !== value) onCommit(clamped);
+  };
+  return <TxRow title={title} detail={inWorkspace ? (own ? undefined : t("Following global")) : undefined}>
+    <div className="tx-row tx-nowrap talyx-setting-control talyx-contrast-control" data-setting="themeContrast" data-source={source}>
+      {own && <TxButton size="sm" variant="quiet" onClick={onReset}>{t("Reset to global")}</TxButton>}
+      <input
+        type="range"
+        min={0}
+        max={100}
+        step={1}
+        value={draft}
+        aria-label={label}
+        className="talyx-range"
+        style={{ "--talyx-range-pct": `${draft}%` } as CSSProperties}
+        onPointerDown={() => { dragging.current = true; }}
+        onChange={event => {
+          const next = Number(event.target.value);
+          setDraft(next);
+          applyTheme({ preset, contrast: next, background, accent });
+          if (!dragging.current) commit(next);
+        }}
+        onPointerUp={event => commit(Number((event.target as HTMLInputElement).value))}
+        onBlur={event => commit(Number(event.target.value))}
+      />
+      <span className="tx-num talyx-contrast-value">{draft}</span>
+    </div>
+  </TxRow>;
 }
