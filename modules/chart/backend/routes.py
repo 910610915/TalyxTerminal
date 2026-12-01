@@ -14,6 +14,8 @@ from collections.abc import AsyncIterator
 
 import orjson
 from fastapi import FastAPI, Request, WebSocket
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from talyx_sdk import ContractError, wire
 from talyx_sdk.i18n import t
 
@@ -70,7 +72,6 @@ def router(app) -> FastAPI:
 
     @routes.exception_handler(ContractError)
     async def failed(_request, error: ContractError):
-        from fastapi.responses import JSONResponse
         status = {
             "invalid_input": 400,
             "unsupported": 400,
@@ -86,6 +87,16 @@ def router(app) -> FastAPI:
             "timeout": 504,
         }.get(error.code, 500)
         return JSONResponse({"error": error.to_dict()}, status_code=status)
+
+    @routes.exception_handler(RequestValidationError)
+    async def invalid_body(_request, error: RequestValidationError):
+        parts = []
+        for item in error.errors()[:5]:
+            loc = ".".join(str(part) for part in item.get("loc", ()) if part != "body")
+            msg = item.get("msg") or "invalid"
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        summary = "; ".join(parts)[:1000] or "Invalid request"
+        return JSONResponse({"error": ContractError("invalid_input", summary).to_dict()}, status_code=422)
 
     async def chart_stream(socket: WebSocket, chart_id: str):
         workspace = _workspace(socket.headers)

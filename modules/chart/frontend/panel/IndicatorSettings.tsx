@@ -9,6 +9,7 @@ import { NA_COLOR } from "../engine/pinePrimitives";
 import { zoneOffset } from "../engine/timeZone";
 import type { IndicatorInput, PlotStyle, Scalar } from "../wire";
 import { DocumentInput } from "./DocumentField";
+import { defaultParams } from "./IndicatorsDialog";
 
 const SOURCES = ["open", "high", "low", "close", "hl2", "hlc3", "ohlc4", "hlcc4"];
 const WIDTHS = [1, 2, 3, 4];
@@ -22,8 +23,8 @@ function pineHex(value: string): string {
 }
 
 /** An input.time param (UTC ms) as a date and time on the chart's clock; 0 is none (an empty field). */
-function TimeInput({ input, value, zone, onChange }: { input: IndicatorInput; value: Scalar; zone: string; onChange(value: Scalar): void }) {
-  const ms = Number(value);
+function TimeInput({ input, value, zone, onChange }: { input: IndicatorInput; value: Scalar | null | undefined; zone: string; onChange(value: Scalar): void }) {
+  const ms = Number(value ?? 0);
   const wall = ms ? new Date(ms + zoneOffset(zone, ms)).toISOString().slice(0, 16) : "";
   return <TxInput type="datetime-local" aria-label={input.title} value={wall} onChange={event => {
     const text = event.target.value;
@@ -33,19 +34,19 @@ function TimeInput({ input, value, zone, onChange }: { input: IndicatorInput; va
   }} />;
 }
 
-function InputControl({ input, value, zone, onChange }: { input: IndicatorInput; value: Scalar; zone: string; onChange(value: Scalar): void }) {
+function InputControl({ input, value, zone, onChange }: { input: IndicatorInput; value: Scalar | null | undefined; zone: string; onChange(value: Scalar): void }) {
   if (input.type === "time") return <TimeInput input={input} value={value} zone={zone} onChange={onChange} />;
   if (input.type === "bool") return <TxCheckbox label={input.title} checked={value === true} onCheckedChange={onChange} />;
-  if (input.type === "color") return <TxColorInput aria-label={input.title} value={String(value)} onValueChange={next => onChange(pineHex(next))} />;
+  if (input.type === "color") return <TxColorInput aria-label={input.title} value={typeof value === "string" ? value : ""} onValueChange={next => onChange(pineHex(next))} />;
   // The chosen option goes back as the script declared it (a number stays a number, an enum member is its value).
   const options = input.type === "source" ? SOURCES : input.options as Scalar[] | null | undefined;
-  if (options?.length) return <TxSelect aria-label={input.title} value={String(value)} onChange={event => onChange(options.find(option => String(option) === event.target.value)!)}>
+  if (options?.length) return <TxSelect aria-label={input.title} value={value == null ? "" : String(value)} onChange={event => { const chosen = options.find(option => String(option) === event.target.value); if (chosen !== undefined) onChange(chosen); }}>
     {options.map(option => <option key={String(option)} value={String(option)}>{String(option)}</option>)}
   </TxSelect>;
-  if (input.type === "int" || input.type === "float") return <DocumentInput numeric type="number" aria-label={input.title} value={String(value)}
+  if (input.type === "int" || input.type === "float") return <DocumentInput numeric type="number" aria-label={input.title} value={value == null ? "" : String(value)}
     min={input.min ?? undefined} max={input.max ?? undefined} step={input.step ?? (input.type === "int" ? 1 : "any")}
     onValue={text => { const next = Number(text); if (text !== "" && Number.isFinite(next)) onChange(input.type === "int" ? Math.round(next) : next); }} />;
-  return <DocumentInput aria-label={input.title} value={String(value)} onValue={onChange} />;
+  return <DocumentInput aria-label={input.title} value={value == null ? "" : String(value)} onValue={onChange} />;
 }
 
 export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx: ModuleContext; panelId: string; chartId: string; indicatorId: string }) {
@@ -72,7 +73,7 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
   const plots = meta.filter(item => item.kind === "plot" || item.kind === "hline" || item.kind === "fill" || item.kind === "bgcolor" || item.kind === "candle" || item.kind === "bar");
   return <TxDialog open dim={false} onOpenChange={open => { if (!open) cancel(); }} title={indicator.name ?? definition?.title ?? indicator.definition.id}
     footer={<>
-      <TxMenu label={t("Defaults")} items={[{ id: "reset", label: t("Reset settings"), onSelect: () => patch({ params: Object.fromEntries(inputs.map(input => [input.id, input.default as Scalar])), styles: {} }) }]}
+      <TxMenu label={t("Defaults")} items={[{ id: "reset", label: t("Reset settings"), onSelect: () => patch({ params: defaultParams(inputs), styles: {} }) }]}
         trigger={<TxButton size="sm">{t("Defaults")}</TxButton>} />
       <span className="chart-tb-spacer" />
       <TxButton size="sm" onClick={cancel}>{t("Cancel")}</TxButton>

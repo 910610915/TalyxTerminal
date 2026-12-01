@@ -135,7 +135,7 @@ class PlotStyle(Model):
 class Indicator(Model):
     id: Id
     definition: IndicatorRef
-    params: Annotated[dict[str, Scalar], Field(max_length=64)] = {}
+    params: Annotated[dict[str, Scalar], Field(max_length=512)] = {}
     paneId: Id = PRICE_PANE
     visible: bool = True
     name: Name | None = None

@@ -2,8 +2,9 @@ import { expect, it, vi } from "vitest";
 import type { ModuleContext } from "@talyx/sdk";
 import { ChartFeed } from "./feed";
 import { reportHealth } from "./health";
+import { defaultParams } from "./panel/IndicatorsDialog";
 import { chartEntry, commit, store, type ChartEntry } from "./store";
-import type { ChartState, Command } from "./wire";
+import type { ChartState, Command, IndicatorInput } from "./wire";
 
 it("folds a typed field's keystrokes that wait behind another change into its newest value", async () => {
   const document = { series: { seriesId: "series" } } as unknown as ChartState["document"];
@@ -58,4 +59,18 @@ it("reports an indicator restart only after 30 seconds and keeps the storage rea
     store.setState({ health: null });
     vi.useRealTimers();
   }
+});
+
+it("defaultParams keeps scalar defaults and omits null or non-finite values", () => {
+  const inputs: IndicatorInput[] = [
+    { id: "len", title: "Len", type: "int", default: 14 },
+    { id: "mult", title: "Mult", type: "float", default: 2.5 },
+    { id: "show", title: "Show", type: "bool", default: true },
+    { id: "src", title: "Src", type: "source", default: "close" },
+    { id: "opt_color", title: "Opt Color", type: "color", default: null },
+    { id: "opt_nan", title: "Opt NaN", type: "float", default: Number.NaN },
+    { id: "opt_inf", title: "Opt Inf", type: "float", default: Number.POSITIVE_INFINITY },
+    { id: "opt_obj", title: "Opt Obj", type: "string", default: { bad: true } },
+  ];
+  expect(defaultParams(inputs)).toEqual({ len: 14, mult: 2.5, show: true, src: "close" });
 });

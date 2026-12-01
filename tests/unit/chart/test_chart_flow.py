@@ -369,8 +369,11 @@ def test_routes_validate_bodies_and_responses(tmp_path):
         assert client.post("/charts/save", json={"charts": [{"chartId": chart_id, "revision": 3}]}).json() == {}
         stale = client.post("/charts/commit", json={"chartId": chart_id, "baseRevision": 1, "commands": []})
         assert stale.status_code >= 400
-        assert client.post("/charts/commit", json={"chartId": chart_id, "baseRevision": 3,
-                                                   "commands": [{"type": "nope"}]}).status_code == 422
+        bad = client.post("/charts/commit", json={"chartId": chart_id, "baseRevision": 3,
+                                                  "commands": [{"type": "nope"}]})
+        assert bad.status_code == 422
+        assert bad.json()["error"]["code"] == "invalid_input"
+        assert bad.json()["error"]["message"]
         catalog = client.post("/indicators/catalog", json={}).json()
         assert catalog["folder"] == str((tmp_path / "indicators").resolve())
         entries = catalog["entries"]
@@ -868,3 +871,70 @@ def test_primary_ticks_keep_flowing_while_a_comparison_subscribes(tmp_path):
             row["close"] for row in rows[:3]]
         await app.close()
     asyncio.run(main())
+
+
+def test_user_indicator_with_many_inputs_and_na_defaults_describes_and_commits(tmp_path):
+    """A user indicator with >64 inputs and NA/inf/None defaults describes without crashing the worker and commits."""
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from modules.chart.backend.routes import router
+
+    indicators_dir = tmp_path / "indicators"
+    indicators_dir.mkdir()
+    many = ",\n".join(f'    p{i}=input.int({i}, "P{i}")' for i in range(70))
+    (indicators_dir / "many_inputs.py").write_text(
+        '"""@pyne"""\n'
+        "from pynecore.lib import close, input, na, plot, script\n"
+        '@script.indicator("Many Inputs Strategy", overlay=True)\n'
+        "def main(\n"
+        f"{many},\n"
+        '    opt_color=input.color(na, "Opt Color"),\n'
+        '    opt_str=input.string(None, "Opt Str"),\n'
+        '    unbounded=input.float(1.5, "Unbounded", minval=0.0, maxval=float("inf")),\n'
+        "):\n"
+        "    plot(close)\n",
+        encoding="utf-8",
+    )
+    market = FakeMarket()
+
+    @asynccontextmanager
+    async def lifespan(api):
+        app = ChartApp(market, tmp_path / "data", indicators_dir)
+        api.mount("/", router(app))
+        yield
+        await app.close()
+
+    api = FastAPI(lifespan=lifespan)
+    with TestClient(api, headers={"x-talyx-workspace": "w1"}) as client:
+        catalog = client.post("/indicators/catalog", json={}).json()["entries"]
+        entry = next(item for item in catalog if item["id"] == "many_inputs.py")
+        assert entry["error"] is None
+        assert len(entry["inputs"]) == 73
+        by_id = {item["id"]: item for item in entry["inputs"]}
+        assert by_id["opt_color"]["default"] is None
+        assert by_id["opt_str"]["default"] is None
+        assert by_id["unbounded"]["max"] is None
+        scalar_params = {item["id"]: item["default"] for item in entry["inputs"] if item["default"] is not None}
+        assert len(scalar_params) == 71
+
+        created = client.post("/charts/create", json={}).json()
+        added = client.post("/charts/commit", json={
+            "chartId": created["chartId"],
+            "baseRevision": created["revision"],
+            "commands": [{
+                "type": "indicator.add",
+                "value": {
+                    "id": "ind-many",
+                    "definition": {"source": "user", "id": "many_inputs.py"},
+                    "params": scalar_params,
+                    "paneId": "price",
+                    "visible": True,
+                    "styles": {},
+                },
+            }],
+        })
+        assert added.status_code == 200, added.text
+        assert any(item["id"] == "ind-many" for item in added.json()["document"]["indicators"])

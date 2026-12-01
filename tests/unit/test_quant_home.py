@@ -94,7 +94,8 @@ def test_the_queue_shows_runs_publications_library_updates_and_the_next_round(tm
         world.world.gate = asyncio.Event()
         round_ = asyncio.create_task(world.loop.cycle())
         for _ in range(200):
-            if len(quant.queue()["jobs"]) >= 5:
+            jobs_now = quant.queue()["jobs"]
+            if len(jobs_now) >= 5 and sum(1 for job in jobs_now if job["what"] == "Library update") == 2:
                 break
             await asyncio.sleep(0.01)
         seen = quant.queue()

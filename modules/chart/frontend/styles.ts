@@ -153,8 +153,8 @@ export const chartStyles = `
 .chart-canvas { position: absolute; inset: 0; outline: none; }
 
 .chart-legend { position: absolute; top: var(--tx-space-1-half); left: calc(var(--tx-space-2) + var(--chart-scale-left, 0px)); z-index: 2; display: flex; flex-direction: column; gap: 2px; max-width: calc(100% - 96px); overflow-y: auto; overflow-x: hidden; font-size: var(--tx-size-sm); color: var(--tx-text-2); pointer-events: none; }
-.chart-legend-title-btn { padding: 0; min-height: 0; height: auto; font-weight: var(--tx-weight-medium); color: var(--tx-text); text-align: left; }
-.chart-legend-title-btn:hover { text-decoration: underline; }
+.chart-legend-main .chart-legend-head .chart-legend-title-btn { padding: 0; min-height: 0; height: auto; font-weight: var(--tx-weight-medium); color: var(--tx-text); text-align: left; }
+.chart-legend-main .chart-legend-head .chart-legend-title-btn:hover { text-decoration: underline; }
 .chart-conn-pop { display: flex; flex-direction: column; gap: var(--tx-space-1); min-width: 240px; padding: var(--tx-space-2); font-size: var(--tx-size-sm); }
 .chart-conn-row { display: flex; justify-content: space-between; gap: var(--tx-space-3); font-variant-numeric: tabular-nums; }
 .chart-conn-row > span:first-child { color: var(--tx-text-3); }
@@ -177,10 +177,13 @@ export const chartStyles = `
 .chart-data-state[data-state="failed"] { color: var(--tx-state-fix); }
 /* A row with hover actions takes the pointer over its whole width, gaps included: otherwise the pointer leaves the row
    between the name and the actions that appear after it, and they go before it gets there (a row without values). */
-.chart-legend-indicator { align-self: flex-start; pointer-events: auto; font-variant-numeric: tabular-nums; }
+.chart-legend-indicator { align-self: flex-start; max-width: 100%; flex-wrap: nowrap; pointer-events: auto; font-variant-numeric: tabular-nums; }
+.chart-legend-indicator > .chart-legend-head { flex: 0 1 auto; }
+.chart-legend-indicator > .chart-legend-actions { flex: none; }
+.chart-legend-indicator > .chart-legend-values { flex: 0 0 auto; max-width: 45%; overflow: hidden; }
 .chart-legend-indicator[data-hidden="true"] { color: var(--tx-text-4); }
 .chart-legend-name { color: var(--tx-text-2); }
-.chart-legend-error { color: var(--tx-state-fix); overflow: hidden; text-overflow: ellipsis; }
+.chart-legend-error { flex: 0 1 auto; min-width: 0; color: var(--tx-state-fix); overflow: hidden; text-overflow: ellipsis; }
 .chart-legend-fit > .chart-legend-actions { display: none; gap: 2px; }
 .chart-legend-row:hover > .chart-legend-actions { display: inline-flex; }
 .chart-legend-toggle { pointer-events: auto; }

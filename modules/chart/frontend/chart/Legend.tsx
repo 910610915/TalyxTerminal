@@ -162,7 +162,8 @@ function IndicatorRow({ ctx, panelId, chartId, entry, indicator, index, precisio
 }) {
   const data = entry.feed.indicators.get(indicator.id), error = entry.indicatorErrors[indicator.id];
   const inputs = definition?.inputs.filter(input => !["source", "color", "bool", "time"].includes(input.type))
-    .map(input => indicator.params[input.id] ?? input.default).join(" ");
+    .map(input => indicator.params[input.id] ?? input.default)
+    .filter(value => value !== null && value !== undefined).join(" ");
   const plots = (data?.meta ?? []).filter(meta => meta.kind === "plot" && meta.display !== "none" && indicator.styles[meta.id]?.visible !== false);
   const precision = definition?.overlay ? pricePrecision : 2;
   const actions = <span className="chart-legend-actions">

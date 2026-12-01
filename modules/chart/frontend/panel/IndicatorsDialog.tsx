@@ -6,13 +6,25 @@ import { t } from "../i18n";
 import { useEffect, useMemo, useState } from "react";
 import { TxButton, TxDialog, TxEmpty, TxIconButton, TxSearch, type ModuleContext } from "@talyx/sdk";
 import { commit, message, openOverlay, openSource, refreshCatalog, store, toggleFavorite, useStore } from "../store";
-import { PRICE_PANE, type CatalogEntry, type Scalar } from "../wire";
+import { PRICE_PANE, type CatalogEntry, type IndicatorInput, type Scalar } from "../wire";
 
 const key = (entry: CatalogEntry) => `${entry.source}:${entry.id}`;
 const fresh = (prefix: string) => `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
 
+function isScalar(value: unknown): value is Scalar {
+  return typeof value === "string" || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value));
+}
+
+export function defaultParams(inputs: IndicatorInput[]): Record<string, Scalar> {
+  const params: Record<string, Scalar> = {};
+  for (const input of inputs) {
+    if (isScalar(input.default)) params[input.id] = input.default;
+  }
+  return params;
+}
+
 export function addIndicator(ctx: ModuleContext, chartId: string, entry: CatalogEntry): Promise<boolean> {
-  const params = Object.fromEntries(entry.inputs.map(input => [input.id, input.default as Scalar]));
+  const params = defaultParams(entry.inputs);
   return commit(ctx, chartId, [{ type: "indicator.add", value: {
     id: fresh("ind"), definition: { source: entry.source, id: entry.id }, params, paneId: entry.overlay ? PRICE_PANE : fresh("pane"), visible: true, styles: {},
   } }]);

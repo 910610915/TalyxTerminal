@@ -495,10 +495,14 @@ def alertcondition(condition=None, title=None, message=None):
 def input_value(value):
     """An input's default or option as JSON, in the form PyneCore takes it back as a param: a colour as
     ``#RRGGBBAA`` (``Color(text)``), an enum member as its value (``Enum(value)``)."""
+    if value is None or isinstance(value, NA):
+        return None
     if isinstance(value, Color):
         return viz.color_str(value)
     if isinstance(value, Enum):
-        return value.value
+        return input_value(value.value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     return value
 
 
@@ -515,11 +519,14 @@ def describe(path: Path, root: Path | None) -> dict:
         choices = value.options or (list(type(value.defval)) if value.input_type == "enum" else None)
         return [input_value(item) for item in choices] if choices else None
 
+    def bound(value):
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
     return {"title": declaration.title, "shortTitle": declaration.shorttitle or declaration.title,
             "overlay": bool(declaration.overlay),
             "inputs": [{"id": key.removesuffix("__global__"), "title": value.title or key, "type": value.input_type,
-                        "default": input_value(value.defval), "min": value.minval, "max": value.maxval,
-                        "step": value.step, "options": options(value), "group": value.group,
+                        "default": input_value(value.defval), "min": bound(value.minval), "max": bound(value.maxval),
+                        "step": bound(value.step), "options": options(value), "group": value.group,
                         "tooltip": value.tooltip} for key, value in declaration.inputs.items()]}
 
 
@@ -620,11 +627,10 @@ def main() -> None:
         elif op == "describe":
             root = Path(message["root"]).resolve() if message["root"] else None
             try:
-                reply = {"reply": message["request"], "ok": describe(Path(message["path"]), root)}
+                emit({"reply": message["request"], "ok": describe(Path(message["path"]), root)})
             except BaseException as error:  # the script cannot load; say why
-                reply = {"reply": message["request"], "error": f"{type(error).__name__}: {error}"[:2000],
-                         "line": script_line(error, Path(message["path"]), root)}
-            emit(reply)
+                emit({"reply": message["request"], "error": f"{type(error).__name__}: {error}"[:2000],
+                      "line": script_line(error, Path(message["path"]), root)})
 
 
 if __name__ == "__main__":
