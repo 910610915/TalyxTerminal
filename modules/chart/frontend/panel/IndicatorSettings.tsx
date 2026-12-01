@@ -5,12 +5,14 @@ import { t } from "../i18n";
 import { Fragment, useRef, useState } from "react";
 import { TxButton, TxCheckbox, TxColorInput, TxDialog, TxField, TxInput, TxMenu, TxSelect, TxTabs, type ModuleContext } from "@talyx/sdk";
 import { commit, openOverlay, shownZone, useStore } from "../store";
+import { useFeedVersion } from "../chart/feedVersion";
 import { NA_COLOR } from "../engine/pinePrimitives";
 import { zoneOffset } from "../engine/timeZone";
 import type { IndicatorInput, PlotStyle, Scalar } from "../wire";
 import { DocumentInput } from "./DocumentField";
 import { defaultParams } from "./IndicatorsDialog";
 
+const EMPTY_META: never[] = [];
 const SOURCES = ["open", "high", "low", "close", "hl2", "hlc3", "ohlc4", "hlcc4"];
 const WIDTHS = [1, 2, 3, 4];
 const LINE_STYLES: NonNullable<PlotStyle["lineStyle"]>[] = ["solid", "dashed", "dotted"];
@@ -50,10 +52,12 @@ function InputControl({ input, value, zone, onChange }: { input: IndicatorInput;
 }
 
 export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx: ModuleContext; panelId: string; chartId: string; indicatorId: string }) {
-  const indicator = useStore(state => state.charts[chartId]?.chart?.document.indicators.find(item => item.id === indicatorId));
+  const entry = useStore(state => state.charts[chartId]);
+  const indicator = entry?.chart?.document.indicators.find(item => item.id === indicatorId);
   const catalogEntry = useStore(state => indicator && state.catalog?.find(item => item.source === indicator.definition.source && item.id === indicator.definition.id));
-  const meta = useStore(state => state.charts[chartId]?.feed.indicators.get(indicatorId)?.meta ?? []);
-  const zone = useStore(state => shownZone(state.charts[chartId]));
+  useFeedVersion(entry);
+  const meta = entry?.feed.indicators.get(indicatorId)?.meta ?? EMPTY_META;
+  const zone = shownZone(entry);
   const original = useRef(indicator);
   const definition = catalogEntry && displayIndicator(catalogEntry);
   const [tab, setTab] = useState<"inputs" | "style">("inputs");

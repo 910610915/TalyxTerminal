@@ -131,9 +131,9 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
       if (layout?.charts.some(chartId => !opensChart(ctx, chartId))) return;
       for (const chartId of layout?.charts ?? []) closeChart(chartId);
       store.setState(state => {
-        const layouts = { ...state.layouts }, ui = { ...state.ui };
-        delete layouts[panelId]; delete ui[panelId];
-        return { layouts, ui };
+        const layouts = { ...state.layouts }, ui = { ...state.ui }, overlays = { ...state.overlays };
+        delete layouts[panelId]; delete ui[panelId]; delete overlays[panelId];
+        return { layouts, ui, overlays };
       });
     },
   };
