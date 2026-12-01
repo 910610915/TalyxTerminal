@@ -3,7 +3,7 @@ import type { ModuleContext } from "@talyx/sdk";
 import { ChartFeed } from "./feed";
 import { reportHealth } from "./health";
 import { defaultParams } from "./panel/IndicatorsDialog";
-import { chartEntry, commit, store, type ChartEntry } from "./store";
+import { chartEntry, closeChart, commit, store, switchSymbol, type ChartEntry } from "./store";
 import type { ChartState, Command, IndicatorInput } from "./wire";
 
 it("folds a typed field's keystrokes that wait behind another change into its newest value", async () => {
@@ -73,4 +73,51 @@ it("defaultParams keeps scalar defaults and omits null or non-finite values", ()
     { id: "opt_obj", title: "Opt Obj", type: "string", default: { bad: true } },
   ];
   expect(defaultParams(inputs)).toEqual({ len: 14, mult: 2.5, show: true, src: "close" });
+});
+
+it("switchSymbol coalesces rapid clicks and closeChart discards queued commits cleanly", async () => {
+  const mkChart = (id: string, revision: number, instrumentId = "okx:BTC/USDT") => ({
+    chartId: id, revision, drawingGroup: "group", canUndo: false, canRedo: false,
+    document: { instrument: { instrumentId }, series: { seriesId: `${instrumentId}:1h`, timeframe: "1h" } },
+  }) as unknown as ChartState;
+  store.setState({
+    charts: {
+      c1: { chart: mkChart("c1", 1), feed: new ChartFeed() } as ChartEntry,
+      c2: { chart: mkChart("c2", 1), feed: new ChartFeed() } as ChartEntry,
+    },
+    layouts: {
+      p1: { layout: "two-col", active: "c1", charts: ["c1", "c2"], sync: { crosshair: true, time: false, symbol: true, timeframe: false } },
+    },
+  });
+  const sent: Record<string, string[]> = { c1: [], c2: [] };
+  const answers: Record<string, (() => void)[]> = { c1: [], c2: [] };
+  const ctx = {
+    routes: {
+      fetch: (_path: string, init: { body: string }) => new Promise(resolve => {
+        const body = JSON.parse(init.body);
+        const target = body.commands[0].instrumentId as string;
+        sent[body.chartId].push(target);
+        answers[body.chartId].push(() => resolve({ ok: true, json: async () => mkChart(body.chartId, body.baseRevision + 1, target) }));
+      }),
+    },
+  } as unknown as ModuleContext;
+
+  switchSymbol(ctx, "p1", "okx:ETH/USDT");
+  await new Promise(resolve => setTimeout(resolve));
+  expect(sent.c1).toEqual(["okx:ETH/USDT"]);
+  expect(sent.c2).toEqual(["okx:ETH/USDT"]);
+
+  // Rapid switches while ETH is in flight fold into DOGE; closing c2 drops its queued switch cleanly.
+  switchSymbol(ctx, "p1", "okx:SOL/USDT");
+  switchSymbol(ctx, "p1", "okx:DOGE/USDT");
+  closeChart("c2");
+  answers.c1[0]();
+  answers.c2[0]();
+  await new Promise(resolve => setTimeout(resolve));
+  expect(sent.c1).toEqual(["okx:ETH/USDT", "okx:DOGE/USDT"]);
+  expect(sent.c2).toEqual(["okx:ETH/USDT"]);
+  answers.c1[1]();
+  await new Promise(resolve => setTimeout(resolve));
+  expect(chartEntry("c1").chart!.document.instrument.instrumentId).toBe("okx:DOGE/USDT");
+  store.setState({ charts: {}, layouts: {} });
 });

@@ -36,15 +36,18 @@ function TimeInput({ input, value, zone, onChange }: { input: IndicatorInput; va
   }} />;
 }
 
-function InputControl({ input, value, zone, onChange }: { input: IndicatorInput; value: Scalar | null | undefined; zone: string; onChange(value: Scalar): void }) {
+export function InputControl({ source, input, value, zone, onChange }: { source: string; input: IndicatorInput; value: Scalar | null | undefined; zone: string; onChange(value: Scalar): void }) {
   if (input.type === "time") return <TimeInput input={input} value={value} zone={zone} onChange={onChange} />;
   if (input.type === "bool") return <TxCheckbox label={input.title} checked={value === true} onCheckedChange={onChange} />;
   if (input.type === "color") return <TxColorInput aria-label={input.title} value={typeof value === "string" ? value : ""} onValueChange={next => onChange(pineHex(next))} />;
   // The chosen option goes back as the script declared it (a number stays a number, an enum member is its value).
   const options = input.type === "source" ? SOURCES : input.options as Scalar[] | null | undefined;
-  if (options?.length) return <TxSelect aria-label={input.title} value={value == null ? "" : String(value)} onChange={event => { const chosen = options.find(option => String(option) === event.target.value); if (chosen !== undefined) onChange(chosen); }}>
-    {options.map(option => <option key={String(option)} value={String(option)}>{String(option)}</option>)}
-  </TxSelect>;
+  if (options?.length) {
+    const selected = options.some(option => String(option) === String(value)) ? value : (input.default as Scalar | null | undefined);
+    return <TxSelect aria-label={input.title} value={selected == null ? "" : String(selected)} onChange={event => { const chosen = options.find(option => String(option) === event.target.value); if (chosen !== undefined) onChange(chosen); }}>
+      {options.map(option => <option key={String(option)} value={String(option)}>{indicatorLabel(source, String(option))}</option>)}
+    </TxSelect>;
+  }
   if (input.type === "int" || input.type === "float") return <DocumentInput numeric type="number" aria-label={input.title} value={value == null ? "" : String(value)}
     min={input.min ?? undefined} max={input.max ?? undefined} step={input.step ?? (input.type === "int" ? 1 : "any")}
     onValue={text => { const next = Number(text); if (text !== "" && Number.isFinite(next)) onChange(input.type === "int" ? Math.round(next) : next); }} />;
@@ -89,9 +92,9 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
         {/* A group's title above its first input (Pine's input group). */}
         {input.group && input.group !== inputs[index - 1]?.group && <div className="chart-settings-group">{indicatorLabel(indicator.definition.source, input.group)}</div>}
         {input.type === "bool"
-          ? <InputControl input={input} value={indicator.params[input.id] ?? input.default as Scalar} zone={zone} onChange={value => setParam(input.id, value)} />
+          ? <InputControl source={indicator.definition.source} input={input} value={indicator.params[input.id] ?? input.default as Scalar} zone={zone} onChange={value => setParam(input.id, value)} />
           : <TxField label={input.title} hint={input.tooltip ?? undefined} layout="inline">
-            <InputControl input={input} value={indicator.params[input.id] ?? input.default as Scalar} zone={zone} onChange={value => setParam(input.id, value)} />
+            <InputControl source={indicator.definition.source} input={input} value={indicator.params[input.id] ?? input.default as Scalar} zone={zone} onChange={value => setParam(input.id, value)} />
           </TxField>}
       </Fragment>) : <p className="chart-muted">{t("This indicator has no inputs.")}</p>)}
       {tab === "style" && plots.map(item => {

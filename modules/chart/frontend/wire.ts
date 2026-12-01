@@ -142,8 +142,9 @@ export interface Routes {
   "/charts/redo": [{ chartId: string }, ChartState];
   "/charts/save": [{ charts: { chartId: string; revision: number }[] }, Empty];
   "/charts/backfill": [{ chartId: string; to?: number; bars?: number }, { loaded: number; reachedStart: boolean; limitReached: boolean }];
-  /** The visible range for indicators that read it: first and last visible bar times, or the newest `bars` while the right edge is on the newest bar. */
-  "/charts/view": [{ chartId: string; left: number; right: number } | { chartId: string; bars: number }, Empty];
+  /** The visible range for indicators that read it: first and last visible bar times, or the newest `bars` while the
+      right edge is on the newest bar, plus empty bar slots visible to the right of the last bar. */
+  "/charts/view": [{ chartId: string; left: number; right: number; rightMargin?: number } | { chartId: string; bars: number; rightMargin?: number }, Empty];
   "/charts/export": [{ chartId: string; format: "csv" | "json" | "parquet" }, { filename: string; mediaType: string; data: string; rows: number }];
   "/replay/start": [{ chartId: string; at: number }, Empty];
   "/replay/step": [{ chartId: string; bars?: number }, Empty];

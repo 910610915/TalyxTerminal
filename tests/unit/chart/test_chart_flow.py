@@ -463,6 +463,17 @@ def test_after_a_document_only_its_series_items_follow_through_fast_switches(tmp
                 await asyncio.sleep(0.01)
             raise AssertionError(f"no {timeframe} session")
 
+        # Both feeds open only when the test lets them; every binding made is kept.
+        gates = {"30m": asyncio.Event(), "15m": asyncio.Event()}
+        entered = {"30m": asyncio.Event(), "15m": asyncio.Event()}
+        made = []
+        bind = flows.IndicatorBinding.bind
+
+        async def kept(self, feed):
+            made.append(self)
+            await bind(self, feed)
+        monkeypatch.setattr(flows.IndicatorBinding, "bind", kept)
+
         quarter = bars(300, 5)
         half = [{**row, "time": row["time"] + 10**9, "closeTime": row["closeTime"] + 10**9} for row in bars(300, 6)]
         times = {"15m": {row["time"] for row in quarter}, "30m": {row["time"] for row in half}}
@@ -472,23 +483,16 @@ def test_after_a_document_only_its_series_items_follow_through_fast_switches(tmp
             "id": "rsi", "definition": {"source": "builtin", "id": "rsi"}, "paneId": "pane-rsi"}}))
         await reader.until(lambda item: item["type"] == "indicator" and item["op"] == "replace")
 
-        # Both feeds open only when the test lets them; every binding made is kept.
-        gates = {"30m": asyncio.Event(), "15m": asyncio.Event()}
         acquire = app.hub.acquire
 
         async def slow_acquire(instrument, series, **options):
+            entered[series["timeframe"]].set()
             await gates[series["timeframe"]].wait()
             return await acquire(instrument, series, **options)
         monkeypatch.setattr(app.hub, "acquire", slow_acquire)
-        made = []
-        bind = flows.IndicatorBinding.bind
-
-        async def kept(self, feed):
-            made.append(self)
-            await bind(self, feed)
-        monkeypatch.setattr(flows.IndicatorBinding, "bind", kept)
 
         await app.commit("w1", commit(chart_id, 2, {"type": "selection.set", "timeframe": "30m"}))
+        await entered["30m"].wait()
         await app.commit("w1", commit(chart_id, 3, {"type": "selection.set", "timeframe": "15m"}))
         await reader.until(lambda item: item["type"] == "document" and item["revision"] == 4)
 
@@ -496,11 +500,11 @@ def test_after_a_document_only_its_series_items_follow_through_fast_switches(tmp
         gates["30m"].set()
         thirty = await session_of("30m")
         thirty.replace(half[:290], forming=half[290])
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.1)
         thirty.append(half[290:292])
         thirty.update(half[292])
-        await asyncio.sleep(1)
-        late = next(binding for binding in made if binding.feed is not None and binding.feed.series["timeframe"] == "30m")
+        await asyncio.sleep(0.1)
+        late = made[0]
 
         # The 15m switch: a new subscription, its replace and its rows.
         gates["15m"].set()
@@ -938,3 +942,85 @@ def test_user_indicator_with_many_inputs_and_na_defaults_describes_and_commits(t
         })
         assert added.status_code == 200, added.text
         assert any(item["id"] == "ind-many" for item in added.json()["document"]["indicators"])
+
+
+def test_failed_feed_before_first_replace_does_not_deadlock_switches(tmp_path):
+    """A chart with indicators switching to a feed that fails or ends before its first replace must not deadlock
+    ChartFlow.lock; switching again loads the next series and its indicators cleanly."""
+    async def main():
+        market = FakeMarket()
+        app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
+        chart_id = (await app.create_chart("w1", ChartCreate(instrumentId=BTC["instrumentId"], timeframe="15m")))["chartId"]
+        reader = Reader(await app.chart_stream("w1", chart_id))
+
+        async def session_of(timeframe, count=1):
+            for _ in range(500):
+                found = [item for item in market.sessions if item.params["series"]["timeframe"] == timeframe]
+                if len(found) >= count:
+                    return found[count - 1]
+                await asyncio.sleep(0.01)
+            raise AssertionError(f"no {timeframe} session")
+
+        rows_15m = bars(60, 5)
+        rows_1h = bars(60, 7)
+        (await session_of("15m")).replace(rows_15m)
+        await reader.until(lambda item: item["type"] == "bars")
+        await app.commit("w1", commit(chart_id, 1, {"type": "indicator.add", "value": {
+            "id": "rsi", "definition": {"source": "builtin", "id": "rsi"}, "paneId": "pane-rsi"}}))
+        await reader.until(lambda item: item["type"] == "indicator" and item["op"] == "replace")
+
+        # Switch to 30m whose feed fails and ends before ever delivering a replace.
+        await app.commit("w1", commit(chart_id, 2, {"type": "selection.set", "timeframe": "30m"}))
+        thirty = await session_of("30m")
+        thirty.status("failed", {"code": "upstream", "message": "timeout"})
+        thirty.queue.put_nowait(None)
+        await reader.until(lambda item: item["type"] == "status" and item["state"] == "failed")
+
+        # Switching to 1h must proceed immediately without hanging on the failed 30m feed.
+        await app.commit("w1", commit(chart_id, 3, {"type": "selection.set", "timeframe": "1h"}))
+        hourly = await session_of("1h")
+        hourly.replace(rows_1h)
+        await reader.until(lambda item: item["type"] == "bars" and item["op"] == "replace"
+                           and item["time"][-1] == rows_1h[-1]["time"])
+        await reader.until(lambda item: item["type"] == "indicator" and item["op"] == "replace"
+                           and item["time"][-1] == rows_1h[-1]["time"])
+        await app.close()
+    asyncio.run(main())
+
+
+def test_fast_roundtrip_switch_emits_replace_before_update_and_replays_indicators(tmp_path):
+    """Coalesced 15m -> 30m -> 15m must never leak a live update before bars replace for the new revision,
+    and must re-emit the full window and indicator snapshot."""
+    async def main():
+        market = FakeMarket()
+        app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
+        chart_id = (await app.create_chart("w1", ChartCreate(instrumentId=BTC["instrumentId"], timeframe="15m")))["chartId"]
+        reader = Reader(await app.chart_stream("w1", chart_id))
+
+        rows = bars(80, 5)
+        session = await market.session(BTC["instrumentId"])
+        session.replace(rows[:70])
+        await reader.until(lambda item: item["type"] == "bars" and item["op"] == "replace")
+        await app.commit("w1", commit(chart_id, 1, {"type": "indicator.add", "value": {
+            "id": "rsi", "definition": {"source": "builtin", "id": "rsi"}, "paneId": "pane-rsi"}}))
+        await reader.until(lambda item: item["type"] == "indicator" and item["op"] == "replace")
+
+        # Rapid round-trip 15m -> 30m -> 15m while a forming tick lands on the still-attached 15m feed.
+        await app.commit("w1", commit(chart_id, 2, {"type": "selection.set", "timeframe": "30m"}))
+        await app.commit("w1", commit(chart_id, 3, {"type": "selection.set", "timeframe": "15m"}))
+        session.update(rows[70])
+
+        await reader.until(lambda item: item["type"] == "document" and item["revision"] == 4)
+        rev4_index = next(i for i, item in enumerate(reader.items)
+                          if item["type"] == "document" and item["revision"] == 4)
+        await reader.until(lambda item: item["type"] == "indicator" and item["op"] == "replace"
+                           and len(reader.items) > rev4_index + 1)
+        session.update(rows[71])
+        await reader.until(lambda item: item["type"] == "update" and item["bar"]["time"] == rows[71]["time"])
+
+        after_rev4 = reader.items[rev4_index + 1:]
+        first_bars = next(i for i, item in enumerate(after_rev4)
+                          if item["type"] == "bars" and item["op"] == "replace")
+        assert all(item["type"] != "update" for item in after_rev4[:first_bars]), after_rev4[:first_bars + 1]
+        await app.close()
+    asyncio.run(main())

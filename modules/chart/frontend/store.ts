@@ -179,6 +179,8 @@ export function retryChart(ctx: ModuleContext, chartId: string): void {
 export function closeChart(chartId: string): void {
   void streams.get(chartId)?.subscription.then(subscription => subscription?.close());
   streams.delete(chartId);
+  commitQueues.delete(chartId);
+  for (const key of waitingCommits.keys()) if (key.startsWith(`${chartId}\n`)) waitingCommits.delete(key);
   store.setState(state => { const charts = { ...state.charts }; delete charts[chartId]; return { charts }; });
 }
 
@@ -219,8 +221,10 @@ export function commit(ctx: ModuleContext, chartId: string, commands: Command[],
   const previous = commitQueues.get(chartId) ?? Promise.resolve(true);
   change.done = previous.then(async () => {
     if (slot !== null) waitingCommits.delete(slot);
+    const current = chartEntry(chartId)?.chart;
+    if (!current) return false;
     try {
-      takeChart(chartId, await post(ctx, "/charts/commit", { chartId, baseRevision: chartEntry(chartId).chart!.revision, commands: change.commands }));
+      takeChart(chartId, await post(ctx, "/charts/commit", { chartId, baseRevision: current.revision, commands: change.commands }));
       return true;
     } catch (error) {
       reportChartError(chartId, message(error), () => { void commit(ctx, chartId, commands, field); });
@@ -258,7 +262,7 @@ export function removeObjects(ctx: ModuleContext, chartId: string, what: "drawin
 /** The active chart shows this symbol; with symbol sync on, every chart of the layout follows (TradingView's layout sync). */
 export function switchSymbol(ctx: ModuleContext, panelId: string, instrumentId: string): void {
   const layout = store.getState().layouts[panelId];
-  for (const chartId of layout.sync.symbol ? layout.charts : [layout.active]) void commit(ctx, chartId, [{ type: "selection.set", instrumentId }]);
+  for (const chartId of layout.sync.symbol ? layout.charts : [layout.active]) void commit(ctx, chartId, [{ type: "selection.set", instrumentId }], "selection.symbol");
 }
 
 export async function undo(ctx: ModuleContext, chartId: string, redo = false): Promise<void> {

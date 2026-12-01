@@ -47,6 +47,15 @@ class Range:
     def right(self) -> int:
         return int(_lib.last_bar_time) if "bars" in self.view else self.view["right"]
 
+    def right_margin(self) -> int:
+        return int(self.view.get("rightMargin") or 0)
+
+
+def right_margin() -> int:
+    """Empty bar slots visible to the right of the last visible bar (0 when scrolled into history)."""
+    visible = getattr(_local, "range", None)
+    return 0 if visible is None else visible.right_margin()
+
 
 def install() -> None:
     """Once per process, before any script is imported: the names read the thread's range, or

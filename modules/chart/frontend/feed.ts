@@ -61,6 +61,7 @@ export class ChartFeed {
   }
 
   takeBars(item: BarsItem): void {
+    if (item.op !== "replace" && !this.loaded) return;
     const wasComplete = this.completeWindow;
     const rows: Bars = { time: item.time, closeTime: item.closeTime, open: item.open, high: item.high, low: item.low, close: item.close, volume: item.volume };
     let insertedBeforeForming = false;
@@ -131,6 +132,7 @@ export class ChartFeed {
 
   takeUpdate(item: Extract<ChartItem, { type: "update" }>): void {
     this.lastReceivedAt = Date.now();
+    if (!this.loaded) return;
     const lastClosedIndex = this.hasForming ? this.bars.time.length - 2 : this.bars.time.length - 1;
     if (lastClosedIndex >= 0 && item.bar.time <= this.bars.time[lastClosedIndex]) return;
     this.stripForming();

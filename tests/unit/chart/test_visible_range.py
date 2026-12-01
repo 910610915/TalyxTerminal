@@ -150,19 +150,19 @@ def test_the_visible_range_volume_profile_is_fixed_range_volume_profiles_over_th
 
         times = [bar["time"] for bar in five]
         ranged = await drawn("visible_range_volume_profile",
-                             {VIEW: {"left": times[20], "right": times[59]}, "placement": "Left"})
+                             {VIEW: {"left": times[20], "right": times[59]}, "placement": "Left", "width_pct": 70})
         fixed = await drawn("fixed_range_volume_profile", {"start_time": times[20], "end_time": times[60]})
         same_shapes(shapes(ranged.items[0]), shapes(fixed.items[0]))
         assert shapes(ranged.items[0])["lines"][0][:2] == (times[20], five[59]["closeTime"])
-        # The default placement (TradingView's): the same rows against the range's right edge.
+        # The default placement ("Chart right") with no right margin sits against the range's right edge.
         right = shapes((await drawn("visible_range_volume_profile",
-                                    {VIEW: {"left": times[20], "right": times[59]}})).items[0])
+                                    {VIEW: {"left": times[20], "right": times[59]}, "width_pct": 70})).items[0])
         end = five[59]["closeTime"]
         widths = sorted(round(box[1] - box[0]) for box in shapes(ranged.items[0])["boxes"])
         assert sorted(round(box[1] - box[0]) for box in right["boxes"]) == widths
         assert max(box[1] for box in right["boxes"]) == end and all(box[0] >= times[20] for box in right["boxes"])
 
-        newest = await drawn("visible_range_volume_profile", {VIEW: {"bars": 40}, "placement": "Left"})
+        newest = await drawn("visible_range_volume_profile", {VIEW: {"bars": 40}, "placement": "Left", "width_pct": 70})
         following = await drawn("fixed_range_volume_profile", {"start_time": times[-41]})
         same_shapes(shapes(newest.items[0]), shapes(following.items[0]))
 
@@ -331,4 +331,80 @@ def test_chart_bars_before_the_intrabars_begin_are_empty_and_not_logged(tmp_path
         await engine.close()
         logs = "".join(path.read_text(encoding="utf-8", errors="replace") for path in (tmp_path / "logs").glob("*.log"))
         assert "missing its final intrabar" not in logs
+    run(main())
+
+
+def test_vrvp_placement_modes_width_pct_and_legacy_right(tmp_path):
+    """VRVP supports Chart right (with rightMargin on continuous and gapped series), Right of bars, Left,
+    custom width_pct (default 30%), and legacy saved placement='Right'."""
+    async def main():
+        minute, five = minutes_and_fives()
+        engine = PineEngine(tmp_path / "logs")
+        engine.supply = lambda symbol, timeframe, start: (
+            asyncio.get_running_loop().call_soon(engine.set_secondary, (symbol, timeframe), columns(minute), None)
+            or (lambda: None))
+        engine.set_series("s", {**SYMINFO, "period": "5"}, columns(five), None)
+
+        async def drawn(series_id, params):
+            collector = Collector()
+            await engine.attach(series_id, builtin("visible_range_volume_profile"), params, collector)
+            await collector.wait(1)
+            assert collector.items[0]["op"] == "replace", collector.items[0]
+            return collector.items[0]
+
+        times = [bar["time"] for bar in five]
+        step = times[1] - times[0]
+        margin = 10
+        view = {"left": times[20], "right": times[59], "rightMargin": margin}
+
+        def max_row_width(drawings):
+            by_row = {}
+            for box in drawings["boxes"]:
+                key = (box["top"], box["bottom"])
+                left, right = by_row.get(key, (box["left"], box["right"]))
+                by_row[key] = (min(left, box["left"]), max(right, box["right"]))
+            return max(right - left for left, right in by_row.values())
+
+        # Default: Chart right, width_pct=30%, continuous series uses bar_time extending into rightMargin.
+        chart_right = await drawn("s", {VIEW: view})
+        boxes = chart_right["drawings"]["boxes"]
+        assert boxes and all(box["xloc"] == "bar_time" for box in boxes)
+        expected_end = times[59] + margin * step
+        assert max(box["right"] for box in boxes) == expected_end
+        max_width_30 = max_row_width(chart_right["drawings"])
+        assert math.isclose(max_width_30, (expected_end - times[20]) * 0.30, rel_tol=0.01)
+
+        # Legacy saved placement="Right" maps to Chart right.
+        legacy = await drawn("s", {VIEW: view, "placement": "Right"})
+        same_shapes(shapes(chart_right), shapes(legacy))
+
+        # Custom width_pct=60% doubles the profile width.
+        wider = await drawn("s", {VIEW: view, "width_pct": 60})
+        max_width_60 = max_row_width(wider["drawings"])
+        assert math.isclose(max_width_60, max_width_30 * 2, rel_tol=0.01)
+
+        # Right of bars ignores rightMargin and anchors at the last visible bar's closeTime.
+        on_bars = await drawn("s", {VIEW: view, "placement": "Right of bars"})
+        on_bars_boxes = on_bars["drawings"]["boxes"]
+        assert max(box["right"] for box in on_bars_boxes) == five[59]["closeTime"]
+
+        # Left anchors at the left edge of the visible range.
+        on_left = await drawn("s", {VIEW: view, "placement": "Left"})
+        assert min(box["left"] for box in on_left["drawings"]["boxes"]) == times[20]
+
+        # Non-uniform/gapped series with Chart right + rightMargin falls back to bar_index so gaps don't collapse it.
+        gapped = [dict(row) for row in five]
+        for row in gapped[40:]:
+            row["time"] += 48 * 3600 * 1000
+            row["closeTime"] += 48 * 3600 * 1000
+        engine.set_series("gapped", {**SYMINFO, "period": "5"}, columns(gapped), None)
+        gapped_view = {"left": gapped[20]["time"], "right": gapped[59]["time"], "rightMargin": margin}
+        gapped_res = await drawn("gapped", {VIEW: gapped_view})
+        gapped_boxes = gapped_res["drawings"]["boxes"]
+        assert gapped_boxes and all(box["xloc"] == "bar_index" for box in gapped_boxes)
+        assert max(box["right"] for box in gapped_boxes) == 59 + margin
+        assert gapped_res["drawings"]["lines"][0]["xloc"] == "bar_index"
+        assert (gapped_res["drawings"]["lines"][0]["x1"], gapped_res["drawings"]["lines"][0]["x2"]) == (20, 59 + margin)
+
+        await engine.close()
     run(main())

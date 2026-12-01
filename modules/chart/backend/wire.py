@@ -115,11 +115,13 @@ class VisibleRange(Model):
     """The chart's visible range, for the indicators that read it (Pine's ``chart.left_visible_bar_time``
     and ``chart.right_visible_bar_time``): the times of the first and last visible bars, or ``bars``,
     the newest bars when the right edge is on the newest bar (a new bar then moves the range without
-    computing again). Exactly one of the two."""
+    computing again). Exactly one of the two. ``rightMargin`` is the number of empty bar slots visible
+    to the right of the last bar."""
     chartId: Id
     left: Ms | None = None
     right: Ms | None = None
     bars: Annotated[int, Field(ge=1, le=MAX_WINDOW)] | None = None
+    rightMargin: Annotated[int, Field(ge=0, le=MAX_WINDOW)] = 0
 
 
 class BackfillResult(Model):

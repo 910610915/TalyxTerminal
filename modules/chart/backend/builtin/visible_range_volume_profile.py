@@ -1,5 +1,6 @@
 """@pyne"""
 from pynecore.lib import (
+    bar_index,
     barstate,
     box,
     chart,
@@ -21,18 +22,20 @@ from pynecore.lib import (
 )
 from pynecore.types import Persistent
 
+from modules.chart.backend.pine.visible import right_margin
 from modules.chart.backend.pine.volume_profile import distribution, lower_timeframe
 
 DESCRIPTION = ("Visible Range Volume Profile: volume by price over the bars on screen from intrabars, up and "
                "down volume, the value area and the point of control, drawn against the right edge of the "
-               "range (or its left edge). It is computed again as the chart scrolls.")
+               "chart, the right edge of the bars, or the left edge. It is computed again as the chart scrolls.")
 CATEGORY = 'Volume'
 
-def profile(start, end, highs, lows, opens, closes, volumes, rows, value_area, colors, right=False):
+
+def profile(start, end, highs, lows, opens, closes, volumes, rows, value_area, colors, right=False,
+            width_pct=30, loc=xloc.bar_time):
     """Boxes (up and down volume per price row) and the point-of-control line of one range (``colors``: up, down,
-    point of control): Fixed Range
-    Volume Profile's, with the volume per row counted by numpy; ``right`` draws the rows from the range's
-    right edge leftwards, up volume against the edge (TradingView's default placement)."""
+    point of control): Fixed Range Volume Profile's, with the volume per row counted by numpy; ``right`` draws
+    the rows from the range's right edge leftwards, up volume against the edge (TradingView's default placement)."""
     up, down, bottom, step = distribution(highs, lows, opens, closes, volumes, rows)
     totals = [up[row] + down[row] for row in range(rows)]
     peak = max(totals)
@@ -50,33 +53,37 @@ def profile(start, end, highs, lows, opens, closes, volumes, rows, value_area, c
             low_row -= 1
             inside += below
     up_color, down_color, poc_color = colors
-    width = (end - start) * 0.7
+    width = (end - start) * (width_pct / 100.0)
+    by_index = loc == xloc.bar_index
     boxes = []
     for row in range(rows):
         strength = 30 if low_row <= row <= high_row else 70
-        up_width, down_width = int(width * up[row] / peak), int(width * down[row] / peak)
+        up_width = round(width * up[row] / peak) if by_index else int(width * up[row] / peak)
+        down_width = round(width * down[row] / peak) if by_index else int(width * down[row] / peak)
         if right:
             up_span, down_span = (end - up_width, end), (end - up_width - down_width, end - up_width)
         else:
             up_span, down_span = (start, start + up_width), (start + up_width, start + up_width + down_width)
         row_bottom, row_top = bottom + row * step, bottom + (row + 1) * step
-        if up[row] > 0:
+        if up[row] > 0 and up_width > 0:
             boxes.append(box.new(up_span[0], row_top, up_span[1], row_bottom, border_color=color.new(up_color, 100),
-                                 bgcolor=color.new(up_color, strength), xloc=xloc.bar_time))
-        if down[row] > 0:
+                                 bgcolor=color.new(up_color, strength), xloc=loc))
+        if down[row] > 0 and down_width > 0:
             boxes.append(box.new(down_span[0], row_top, down_span[1], row_bottom, border_color=color.new(down_color, 100),
-                                 bgcolor=color.new(down_color, strength), xloc=xloc.bar_time))
+                                 bgcolor=color.new(down_color, strength), xloc=loc))
     middle = bottom + (poc + 0.5) * step
-    return boxes, [line.new(start, middle, end, middle, xloc=xloc.bar_time, color=poc_color, width=2)]
+    return boxes, [line.new(start, middle, end, middle, xloc=loc, color=poc_color, width=2)]
 
 
 @script.indicator('Visible Range Volume Profile', shorttitle='VRVP', overlay=True, max_boxes_count=500,
                   max_lines_count=500)
 def main(rows: int = input.int(24, "Row size", minval=1, maxval=100),
          value_area: float = input.float(70.0, "Value area volume %", minval=1.0, maxval=100.0),
+         width_pct: int = input.int(30, "Width %", minval=5, maxval=100),
          custom: bool = input.bool(False, "Use custom timeframe"),
          chosen: str = input.timeframe("1", "Timeframe"),
-         placement: str = input.string("Right", "Placement", options=("Right", "Left")),
+         placement: str = input.string("Chart right", "Placement",
+                                       options=("Chart right", "Right of bars", "Left")),
          up_volume: color.Color = input.color(color.rgb(41, 98, 255), "Up Volume"),
          down_volume: color.Color = input.color(color.rgb(251, 192, 45), "Down Volume"),
          poc: color.Color = input.color(color.rgb(242, 54, 69), "POC")):
@@ -91,19 +98,23 @@ def main(rows: int = input.int(24, "Row size", minval=1, maxval=100),
     range_closes: Persistent[list[float]] = []
     range_volumes: Persistent[list[float]] = []
     bar_times: Persistent[list[int]] = []
+    bar_indices: Persistent[list[int]] = []
     bar_starts: Persistent[list[int]] = []
+    last_open: Persistent[int] = 0
     end: Persistent[int] = 0
     drawn_boxes: Persistent[list] = []
     drawn_lines: Persistent[list] = []
     left, right = chart.left_visible_bar_time, chart.right_visible_bar_time
     if left <= time <= right:
         bar_times.append(time)
+        bar_indices.append(bar_index)
         bar_starts.append(len(range_highs))
         range_highs.extend(highs)
         range_lows.extend(lows)
         range_opens.extend(opens)
         range_closes.extend(closes)
         range_volumes.extend(volumes)
+        last_open = time
         end = time_close
     if barstate.islast:
         for item in drawn_boxes:
@@ -118,8 +129,18 @@ def main(rows: int = input.int(24, "Row size", minval=1, maxval=100),
         if first < len(bar_times):
             offset = bar_starts[first]
             if offset < len(range_highs):
-                boxes, lines = profile(bar_times[first], end, range_highs[offset:], range_lows[offset:],
+                mode = "Chart right" if placement == "Right" else placement
+                margin = right_margin() if mode == "Chart right" else 0
+                count = len(bar_times) - first
+                step = end - last_open
+                if margin > 0 and step > 0 and end - bar_times[first] == count * step:
+                    start_x, end_x, loc = bar_times[first], last_open + margin * step, xloc.bar_time
+                elif margin > 0:
+                    start_x, end_x, loc = bar_indices[first], bar_indices[-1] + margin, xloc.bar_index
+                else:
+                    start_x, end_x, loc = bar_times[first], end, xloc.bar_time
+                boxes, lines = profile(start_x, end_x, range_highs[offset:], range_lows[offset:],
                                        range_opens[offset:], range_closes[offset:], range_volumes[offset:], rows,
-                                       value_area, (up_volume, down_volume, poc), placement == "Right")
+                                       value_area, (up_volume, down_volume, poc), mode != "Left", width_pct, loc)
                 drawn_boxes.extend(boxes)
                 drawn_lines.extend(lines)

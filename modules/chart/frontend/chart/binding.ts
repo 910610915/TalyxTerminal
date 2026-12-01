@@ -63,7 +63,7 @@ export class ChartBinding {
   private backfilling = false;
   /** The visible range as the backend has it, and one on its way after the request in flight. */
   private viewSent = "";
-  private viewNext: { left: number; right: number } | { bars: number } | null = null;
+  private viewNext: { left: number; right: number; rightMargin?: number } | { bars: number; rightMargin?: number } | null = null;
   private viewPosting = false;
   /** The series and chart-type projection mode the engine's bars belong to. */
   private barsSeries = "";
@@ -533,7 +533,8 @@ export class ChartBinding {
   private sendView(): void {
     const shown = this.view?.visibleBars(), times = chartEntry(this.chartId)?.feed.bars.time;
     if (!shown || !times) return;
-    this.viewNext = shown.following ? { bars: shown.to - shown.from + 1 } : { left: times[shown.from], right: times[shown.to] };
+    const margin = shown.rightMargin > 0 ? { rightMargin: shown.rightMargin } : {};
+    this.viewNext = shown.following ? { bars: shown.to - shown.from + 1, ...margin } : { left: times[shown.from], right: times[shown.to], ...margin };
     this.postView();
   }
 
@@ -557,23 +558,28 @@ export class ChartBinding {
   /** Scrolled near the oldest bar: Market's older bars come back as a replace of a longer window. */
   private backfill(): void {
     const feed = chartEntry(this.chartId).feed;
-    if (!feed.hasMoreBefore || feed.limitReached) return;
+    if (!feed.loaded || !feed.current || !feed.hasMoreBefore || feed.limitReached) return;
     this.fetchOlder({ bars: BACKFILL_BARS });
   }
 
   private fetchOlder(range: {to: number} | {bars: number}): void {
     if (this.backfilling) return;
-    this.backfilling = true;
     const feed = chartEntry(this.chartId).feed;
+    if (!feed.loaded || !feed.current) return;
+    this.backfilling = true;
+    const seriesId = this.document?.series.seriesId;
     post(this.ctx, "/charts/backfill", { chartId: this.chartId, ...range }).then(result => {
-      if (this.disposed || feed !== chartEntry(this.chartId)?.feed) return;
+      if (this.disposed || feed !== chartEntry(this.chartId)?.feed || seriesId !== this.document?.series.seriesId) return;
       if (!result.loaded) {
         feed.hasMoreBefore = !result.reachedStart;
         feed.limitReached = result.limitReached;
         if ("to" in range) focusChart(this.chartId, null);
       }
     }).catch(error => {
-      if (!this.disposed) reportChartError(this.chartId, message(error), () => this.fetchOlder(range));
+      const current = chartEntry(this.chartId)?.feed;
+      if (!this.disposed && current === feed && current.loaded && seriesId === this.document?.series.seriesId) {
+        reportChartError(this.chartId, message(error), () => this.fetchOlder(range));
+      }
     }).finally(() => { this.backfilling = false; });
   }
 }

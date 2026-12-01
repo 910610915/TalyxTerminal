@@ -23,7 +23,7 @@ const longName = (timeframe: string) => {
 /** The active chart changes timeframe; with interval sync on, every chart of the layout does. False when one refused. */
 export async function setTimeframe(ctx: ModuleContext, panelId: string, timeframe: string): Promise<boolean> {
   const layout = store.getState().layouts[panelId];
-  const done = await Promise.all((layout.sync.interval ? layout.charts : [layout.active]).map(chartId => commit(ctx, chartId, [{ type: "selection.set", timeframe }])));
+  const done = await Promise.all((layout.sync.interval ? layout.charts : [layout.active]).map(chartId => commit(ctx, chartId, [{ type: "selection.set", timeframe }], "selection.timeframe")));
   return done.every(Boolean);
 }
 

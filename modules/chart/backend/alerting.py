@@ -264,7 +264,8 @@ class SeriesWatch:
         """Bar times up to ``until`` past the last closed bar, from Market's calendar."""
         if until is None:
             return
-        await self.feed.ready.wait()
+        if not await self.feed.wait_ready():
+            return
         if self.future[0] and self.future[0][-1] >= until:
             return
         closes = self.feed.columns["closeTime"]

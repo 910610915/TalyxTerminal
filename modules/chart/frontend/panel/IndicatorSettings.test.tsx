@@ -6,7 +6,7 @@ import type { ModuleContext } from "@talyx/sdk";
 import { ChartFeed } from "../feed";
 import { store, type ChartEntry } from "../store";
 import type { ChartState } from "../wire";
-import { IndicatorSettings } from "./IndicatorSettings";
+import { IndicatorSettings, InputControl } from "./IndicatorSettings";
 
 afterEach(() => {
   store.setState({ charts: {}, catalog: null, overlays: {} });
@@ -46,5 +46,18 @@ describe("IndicatorSettings", () => {
   it("clears open panel overlays on dispose so Retry does not reopen a failing dialog", () => {
     const module = readFileSync(new URL("../module.tsx", import.meta.url), "utf8");
     expect(module).toMatch(/delete overlays\[panelId\]/);
+  });
+
+  it("maps legacy VRVP placement='Right' to the default option and keeps raw option values", () => {
+    const html = renderToStaticMarkup(createElement(InputControl, {
+      source: "builtin",
+      input: { id: "placement", title: "Placement", type: "string", default: "Chart right", options: ["Chart right", "Right of bars", "Left"] },
+      value: "Right",
+      zone: "UTC",
+      onChange: () => {},
+    }));
+    expect(html).toContain('value="Chart right" selected=""');
+    expect(html).toContain('value="Right of bars"');
+    expect(html).toContain('value="Left"');
   });
 });

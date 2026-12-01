@@ -723,13 +723,15 @@ export class ChartView implements DrawingSurface {
 
   visibleRange(): LogicalRange | null { return this.chart.timeScale().getVisibleLogicalRange(); }
 
-  /** The first and last visible bars (indexes), and whether the view follows the newest bar. Counted on the bars applied
-      to the engine: a new bar is in the data a frame before the view follows it. */
-  visibleBars(): { from: number; to: number; following: boolean } | null {
+  /** The first and last visible bars (indexes), whether the view follows the newest bar, and empty bar slots visible to
+      the right of the last bar. Counted on the bars applied to the engine: a new bar is in the data a frame before the
+      view follows it. */
+  visibleBars(): { from: number; to: number; following: boolean; rightMargin: number } | null {
     const range = this.chart.timeScale().getVisibleLogicalRange(), last = this.applied - 1;
     if (!range || last < 0) return null;
     const from = Math.min(last, Math.max(0, Math.ceil(range.from)));
-    return { from, to: Math.max(from, Math.min(last, Math.floor(range.to))), following: this.isFollowing() };
+    const to = Math.max(from, Math.min(last, Math.floor(range.to)));
+    return { from, to, following: this.isFollowing(), rightMargin: Math.max(0, Math.floor(range.to) - to) };
   }
 
   /** Show the bars between two times (time range buttons, go to date). */

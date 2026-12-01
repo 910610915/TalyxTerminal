@@ -342,7 +342,10 @@ class Indicators:
         definition = definition or self.catalog.definition(ref)
         link = self.links.get(feed.key)
         if link is None:
-            await feed.ready.wait()
+            if not await feed.wait_ready():
+                problem = (feed.status or {}).get("problem") or {}
+                raise ContractError(problem.get("code", "unavailable"),
+                                    problem.get("message") or t("That didn't go through"), execution="failed")
             link = self.links.get(feed.key) or PineLink(feed, self.engine)
             self.links[feed.key] = link
         link.users += 1

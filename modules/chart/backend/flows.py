@@ -208,9 +208,15 @@ class ChartFlow:
         self.out = Outbox()
         self.feed: Feed | ProjectedFeed | None = None
         self.feed_spec: tuple | None = None
-        # The spec of the newest document on the stream. Its document goes out at once and its feed follows, so until
-        # the feed is that spec's, what the old feed sends is another series' and stays off the stream.
+        # The spec and revision of the newest series change on the stream. Its document goes out at once and its feed
+        # follows, so until the feed is switched for that revision, what the old feed sends stays off the stream.
         self.wanted_spec: tuple | None = None
+        self.wanted_revision: int = 0
+        self.feed_revision: int = 0
+        self.replaced_sent: bool = False
+        self.latest_document: ChartDocument | None = None
+        self.latest_revision: int = 0
+        self.reload_requested: bool = False
         self.extended = False
         self.bindings: dict[str, IndicatorBinding] = {}
         self.comparisons: dict[str, ComparisonBinding] = {}
@@ -228,7 +234,9 @@ class ChartFlow:
 
     @property
     def current(self) -> bool:
-        return self.feed is not None and self.feed_spec == self.wanted_spec
+        return (self.feed is not None
+                and self.feed_spec == self.wanted_spec
+                and self.feed_revision == self.wanted_revision)
 
     @property
     def shown(self):
@@ -238,10 +246,14 @@ class ChartFlow:
     def start(self) -> None:
         """The document goes out at once; bars, indicators and comparisons follow as they arrive."""
         entry = self.charts.entry(self.workspace, self.chart_id)
+        self.latest_document = entry.document
+        self.latest_revision = entry.revision
         self.wanted_spec = series_spec(entry.document)
+        self.wanted_revision = entry.revision
+        self.replaced_sent = False
         self.out.put(self.document_item(entry))
         self.unlisten = self.charts.listen(self.chart_id, self.document_changed)
-        self.following = self.spawn(self.follow(entry.document))
+        self.schedule_follow()
 
     def document_item(self, entry: Entry) -> dict:
         return {"type": "document", "revision": entry.revision,
@@ -250,14 +262,26 @@ class ChartFlow:
                 "canRedo": bool(entry.redo)}
 
     def document_changed(self, entry: Entry, previous: ChartDocument) -> None:
-        self.wanted_spec = series_spec(entry.document)
+        spec = series_spec(entry.document)
+        if spec != self.wanted_spec:
+            self.wanted_spec = spec
+            self.wanted_revision = entry.revision
+            self.replaced_sent = False
+        self.latest_document = entry.document
+        self.latest_revision = entry.revision
         self.out.put(self.document_item(entry))
-        self.following = self.spawn(self.follow(entry.document))
+        self.schedule_follow()
 
     def reload_indicators(self) -> None:
         """Re-check user indicator code digests and rebind any changed indicator instances."""
-        if self.document is not None and not self._closed:
-            self.following = self.spawn(self.follow(self.document))
+        if self.latest_document is not None and not self._closed:
+            self.reload_requested = True
+            self.schedule_follow()
+
+    def schedule_follow(self) -> None:
+        """One coalescing follower task tracks the newest document instead of piling up stale switches on the lock."""
+        if not self._closed and (self.following is None or self.following.done()):
+            self.following = self.spawn(self.follow_latest())
 
     def spawn(self, work) -> asyncio.Task:
         """Following runs beside the stream; a failure shows as the series' ``failed`` status."""
@@ -287,27 +311,66 @@ class ChartFlow:
 
     # ── following the document ──
 
-    async def follow(self, document: ChartDocument) -> None:
-        async with self.lock:
-            if self._closed:
+    async def follow_latest(self) -> None:
+        while not self._closed:
+            document = self.latest_document
+            revision = self.latest_revision
+            wanted_revision = self.wanted_revision
+            self.reload_requested = False
+            if document is None:
                 return
-            self.document = document
-            spec = series_spec(document)
-            if spec != self.feed_spec:
-                self.end_replay(announce=True)  # another series or chart type ends the replay
-                if spec[0] != (self.feed_spec or (None,))[0]:
-                    self.extended = False  # a new series starts from the shared window
-                await self.switch_feed(document, spec)
-            await self.follow_indicators(document)
-            if self.replay is not None:
-                await self.follow_indicators(document, replay=True)
-            await self.follow_comparisons(document)
+            try:
+                async with self.lock:
+                    if self._closed:
+                        return
+                    self.document = document
+                    spec = series_spec(document)
+                    if spec != self.feed_spec:
+                        self.end_replay(announce=True)  # another series or chart type ends the replay
+                        if spec[0] != (self.feed_spec or (None,))[0]:
+                            self.extended = False  # a new series starts from the shared window
+                        await self.switch_feed(document, spec, wanted_revision)
+                    elif self.feed_revision != wanted_revision:
+                        # A -> B -> A coalesced before leaving A: the frontend reset on the new revision,
+                        # so re-emit the window, indicator and comparison snapshots for this revision.
+                        self.end_replay(announce=True)
+                        self.feed_revision = wanted_revision
+                        self.replaced_sent = False
+                        if self.feed is not None and self.feed.ready.is_set():
+                            self.on_replaced(self.feed)
+                            for binding in self.bindings.values():
+                                binding.resend()
+                            for binding in self.comparisons.values():
+                                binding.replace()
+                        if self.feed is not None and self.feed.status is not None:
+                            self.on_status(self.feed)
+                        if self.current and self.feed is not None:
+                            await self.feed.raw.retry()
+                    # Only attach indicators once the feed has its first replace so ChartFlow.lock never blocks
+                    # on feed.ready.wait(); on_replaced schedules follow_latest() as soon as the feed is ready.
+                    if self.feed is not None and self.feed.ready.is_set() and self.current:
+                        await self.follow_indicators(document)
+                    if self.replay is not None:
+                        await self.follow_indicators(document, replay=True)
+                    await self.follow_comparisons(document)
+            except ContractError as error:
+                if self.latest_revision == revision:
+                    self.failed(error.code, error.message)
+                    return
+            except Exception as error:  # noqa: BLE001 -- the reader must hear why nothing comes
+                if self.latest_revision == revision:
+                    LOG.exception("Chart %s could not follow its document", self.chart_id)
+                    self.failed("unavailable", str(error))
+                    return
+            if self.latest_revision == revision and not self.reload_requested:
+                return
 
-    async def switch_feed(self, document: ChartDocument, spec: tuple) -> None:
+    async def switch_feed(self, document: ChartDocument, spec: tuple, wanted_revision: int) -> None:
         """The old feed is let go of whether or not the new one opens: a failed switch leaves no feed,
         and the next document switches from none. It is released after the new one is held, which
         may share its raw feed."""
-        old, self.feed, self.feed_spec = self.feed, None, None
+        old, self.feed, self.feed_spec, self.feed_revision = self.feed, None, None, 0
+        self.replaced_sent = False
         for binding in self.bindings.values():
             binding.unbind()
         self.bindings.clear()
@@ -321,14 +384,15 @@ class ChartFlow:
         finally:
             if old is not None:
                 await self.hub.release(old)
-        self.feed_spec, self.failure = spec, None
+        self.feed_spec, self.feed_revision, self.failure = spec, wanted_revision, None
         self.feed.listeners.append(self)
         if self.feed.ready.is_set():
             self.on_replaced(self.feed)
         if self.feed.status is not None:
             self.on_status(self.feed)
-        base = self.feed.raw
-        await base.retry()  # opening a chart on a failed series is the user's retry
+        if self.current:
+            base = self.feed.raw
+            await base.retry()  # opening a chart on a failed series is the user's retry
 
     def _current_digest(self, ref: dict) -> str | None:
         try:
@@ -458,8 +522,9 @@ class ChartFlow:
                 return {"loaded": 0, "reachedStart": not base.has_more_before, "limitReached": base.limit_reached}
             if not self.extended:
                 self.extended = True
-                await self.switch_feed(self.document, self.feed_spec)
-                await self.follow_indicators(self.document)
+                await self.switch_feed(self.document, self.feed_spec, self.feed_revision)
+                if self.feed is not None and self.feed.ready.is_set() and self.current:
+                    await self.follow_indicators(self.document)
             base = self.feed.raw
             await base.wait_whole(latest_rows=1)
             return await base.backfill(to=to, bars=bars)
@@ -469,13 +534,18 @@ class ChartFlow:
     def on_replaced(self, feed) -> None:
         if self.replay is not None or not self.current:
             return
+        self.replaced_sent = True
         self.out.put(bars_item(feed, "replace", 0))
         for binding in self.comparisons.values():
             binding.replace()
         self.on_forming(feed)  # the window's forming bar goes out before rows computed from it
+        if (self.latest_document is not None and not self._closed
+                and any(item.id not in self.bindings for item in self.latest_document.indicators)):
+            self.reload_requested = True
+            self.schedule_follow()
 
     def on_appended(self, feed, count: int) -> None:
-        if self.replay is not None or not self.current:
+        if self.replay is not None or not self.current or not self.replaced_sent:
             return
         start = len(feed.columns["time"]) - count
         self.out.put(bars_item(feed, "append", start))
@@ -483,11 +553,11 @@ class ChartFlow:
             binding.main_appended(start)
 
     def on_spliced(self, feed, start: int) -> None:
-        if self.replay is None and self.current:
+        if self.replay is None and self.current and self.replaced_sent:
             self.out.put(bars_item(feed, "splice", start))
 
     def on_forming(self, feed) -> None:
-        if self.replay is None and self.current and not feed.projected and feed.forming is not None:
+        if self.replay is None and self.current and self.replaced_sent and not feed.projected and feed.forming is not None:
             self.out.put({"type": "update", "replay": False, "bar": feed.forming})
             for binding in self.comparisons.values():
                 binding.latest()

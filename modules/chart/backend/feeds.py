@@ -79,6 +79,8 @@ class Feed:
         self.terms: asyncio.Task | None = None
         self.whole = asyncio.Event()  # Market's replace no longer says "filling", and the window reached back
         self.news = asyncio.Event()  # set (and renewed) at each replace and status: ``wait_whole`` looks again
+        self._closed = False
+        self._ended = False
         self.refills: set[asyncio.Task] = set()  # older spans Market could not give yet, asked again at its retryAt
 
     @property
@@ -111,6 +113,7 @@ class Feed:
         self.syminfo.update(mintick=value["minMove"], pricescale=round(1 / value["minMove"]))
 
     async def subscribe(self) -> None:
+        self._ended = False
         self.subscription = await self.hub.market.subscribe(self.instrument, self.series, DEFAULT_WINDOW)
         self.task = asyncio.create_task(self.run())
 
@@ -124,6 +127,8 @@ class Feed:
             LOG.exception("Series %s stopped", self.key)
             problem = {"code": getattr(error, "code", "unavailable"), "message": error.message if isinstance(error, ContractError) else t("That didn't go through")}
             await self.take({"type": "status", "state": "failed", "problem": problem, "since": str(now_ms() * 1_000_000)})
+        self._ended = True
+        self.renew()
 
     async def take(self, item: dict) -> None:
         kind = item["type"]
@@ -146,6 +151,14 @@ class Feed:
         self.news.set()
         self.news = asyncio.Event()
 
+    async def wait_ready(self) -> bool:
+        """Wait until the first replace arrives; return False if the feed failed, ended or closed first."""
+        while not self.ready.is_set():
+            if self._closed or self._ended or (self.status is not None and self.status["state"] == "failed"):
+                return False
+            await self.news.wait()
+        return True
+
     async def wait_whole(self, *, latest_rows: int | None = None) -> None:
         """Wait for the complete window, or enough recent closed bars for a bounded raw read."""
         while not self.whole.is_set():
@@ -153,6 +166,8 @@ class Feed:
                 problem = self.status["problem"] or {}
                 raise ContractError(problem.get("code", "unavailable"),
                                     problem.get("message") or t("That didn't go through"), execution="failed")
+            if self._closed or self._ended:
+                raise ContractError("unavailable", t("That didn't go through"), execution="failed")
             if latest_rows is not None and len(self.columns["time"]) >= latest_rows:
                 return
             await self.news.wait()
@@ -327,6 +342,8 @@ class Feed:
             await self.subscription.close()
 
     async def close(self) -> None:
+        self._closed = True
+        self.renew()
         if self.terms is not None:
             self.terms.cancel()
         for task in self.refills:
@@ -430,6 +447,14 @@ class ProjectedFeed:
         self.base.listeners.append(self)
         if self.base.ready.is_set():
             self.on_replaced(self.base)
+
+    async def wait_ready(self) -> bool:
+        if self.ready.is_set():
+            return self.error_status is None
+        if not await self.base.wait_ready():
+            return False
+        await self.ready.wait()
+        return self.error_status is None
 
     def on_replaced(self, base: Feed) -> None:
         self.error_status = None
@@ -566,7 +591,10 @@ class Hub:
                 async with self.locks.setdefault(projected_key, asyncio.Lock()):
                     feed = self.feeds.get(projected_key)
                     if feed is None:
-                        await base.ready.wait()
+                        if not await base.wait_ready():
+                            problem = (base.status or {}).get("problem") or {}
+                            raise ContractError(problem.get("code", "unavailable"),
+                                                problem.get("message") or t("That didn't go through"), execution="failed")
                         feed = self.feeds[projected_key] = ProjectedFeed(self, projected_key, base, chart_type,
                                                                          projection)
                         await feed.open()  # holds the base from now on

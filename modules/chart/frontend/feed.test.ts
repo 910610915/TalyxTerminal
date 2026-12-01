@@ -66,4 +66,23 @@ describe("ChartFeed", () => {
     feed.streamReached(6);
     expect(feed.current).toBe(true);
   });
+
+  it("ignores forming updates and non-replace bar deltas before the window replace arrives", () => {
+    const feed = new ChartFeed();
+    const events: unknown[] = [];
+    feed.listen(event => events.push(event));
+    feed.takeUpdate({ type: "update", bar: { time: 60_000, closeTime: 120_000, open: 1, high: 2, low: 0.5, close: 1.5, volume: 10 } });
+    feed.takeBars({ ...bars([60_000]), op: "append" });
+    expect(feed.loaded).toBe(false);
+    expect(feed.bars.time).toEqual([]);
+    expect(events).toEqual([]);
+
+    feed.takeBars(bars([60_000]));
+    feed.reset(2);
+    events.length = 0;
+    feed.takeUpdate({ type: "update", bar: { time: 120_000, closeTime: 180_000, open: 1, high: 2, low: 0.5, close: 1.5, volume: 10 } });
+    expect(feed.loaded).toBe(false);
+    expect(feed.bars.time).toEqual([]);
+    expect(events).toEqual([]);
+  });
 });

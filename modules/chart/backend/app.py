@@ -222,10 +222,11 @@ class ChartApp:
 
     async def set_view(self, workspace, body):
         self.charts.entry(workspace, body.chartId)
+        margin = {"rightMargin": body.rightMargin} if body.rightMargin else {}
         if body.bars is not None and body.left is None and body.right is None:
-            view = {"bars": body.bars}
+            view = {"bars": body.bars, **margin}
         elif body.bars is None and body.left is not None and body.right is not None and body.left <= body.right:
-            view = {"left": body.left, "right": body.right}
+            view = {"left": body.left, "right": body.right, **margin}
         else:
             raise ContractError("invalid_input", t("Give left and right (left first), or bars"))
         self.flow(workspace, body.chartId).set_view(view)

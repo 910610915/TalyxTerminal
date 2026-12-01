@@ -45,6 +45,9 @@ class ReplayFeed:
     def raw(self) -> ReplayFeed:
         return self
 
+    async def wait_ready(self) -> bool:
+        return True
+
     def step(self, count: int) -> int:
         count = min(count, len(self.all["time"]) - self.shown)
         if count:
