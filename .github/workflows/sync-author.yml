@@ -1,0 +1,36 @@
+name: Sync author branch
+
+on:
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-author-branch
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fast-forward upstream-main to the author's main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init --bare mirror.git
+          cd mirror.git
+          git remote add upstream https://github.com/TalyxTerminal/TalyxTerminal.git
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git config credential.https://github.com.helper '!gh auth git-credential'
+          latest=$(git ls-remote --exit-code upstream refs/heads/main | cut -f1)
+          current=$(git ls-remote --exit-code origin refs/heads/upstream-main | cut -f1)
+          if [[ "$latest" == "$current" ]]; then
+            echo "Already synchronized at $current"
+            exit 0
+          fi
+          git fetch --no-tags upstream refs/heads/main:refs/heads/author-main
+          git push origin refs/heads/author-main:refs/heads/upstream-main
