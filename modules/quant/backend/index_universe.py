@@ -96,15 +96,18 @@ def check(selection):
 async def freeze(ctx, selection, since, until, *, progress=None, timeframe="1d"):
     from .materials import run_task
     check(selection)
+    def step(name):
+        return (lambda value: progress({**value, "step": name})) if progress else None
+
     fetched = await run_task(ctx, 'market.fetch', {'symbols': [selection['instrument']['instrumentId']],
-        'data': [{'kind': 'members'}], 'start': timestamp(since), 'end': timestamp(until)}, progress=progress)
+        'data': [{'kind': 'members'}], 'start': timestamp(since), 'end': timestamp(until)}, progress=step("members"))
     if fetched['failures']:
         problem = fetched['failures'][0]['problem']
         raise ContractError(problem['code'], problem['message'], problem)
     # Fresh listing catalogs cannot map old codes until price history establishes listedFrom.
     prices = await run_task(ctx, 'market.fetch', {'index': {'symbol': selection['instrument']['instrumentId'], **({'at': selection['at']} if selection.get('at') else {})},
         'data': [{'kind': 'bars', 'timeframe': timeframe}], 'start': timestamp(since),
-        'end': timestamp(until)}, progress=progress)
+        'end': timestamp(until)}, progress=step("indexPrices"))
     identity_failure = next((item for item in prices['failures'] if item['kind'] == 'identity'), None)
     if identity_failure is not None:
         problem = identity_failure['problem']

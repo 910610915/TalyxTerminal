@@ -1,5 +1,6 @@
 /* A factor's page: one row on top, the settings column, the formula box (or the code bar) over the selected run's Work, and under it
    the runs, the values of one day and the library factors most like it; for a factor in code, its code beside. Results come later. */
+import { RunActivity, dataActivity } from "../RunActivity";
 import { t } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
@@ -55,6 +56,7 @@ function progressOf(run: FactorRun): {stage: string; count?: string; value: numb
   if (!now) return {stage: t("Starting"), value: null};
   const words: Record<string, string> = {code: t("Saving the code"), data: t("Fetching prices"), facts: t("Fetching industry and shares"), environment: t("Starting the research process"),
     compute: t("Computing values"), numbers: run.kind === "sweep" ? t("Testing combinations") : t("Groups, IC, checks"), future: t("Checking for future data")};
+  if (now.step) return dataActivity(now);
   const count = now.total ? `${now.done ?? 0} / ${now.total}` : undefined;
   return {stage: words[now.name] ?? now.name, count, value: now.total ? (now.done ?? 0) / now.total : null};
 }
@@ -327,6 +329,9 @@ export function FactorPage({ctx, api, detail, onDetail, state, update, title, me
   const steps: TxRunStep[] | undefined = active?.progress?.steps.map(step => ({label: stepLabel(step.name), state: step.state === "done" ? "done" : "now",
     time: step.seconds != null ? elapsed(step.seconds) : step.startedAt ? elapsed(Math.max(0, now - step.startedAt) / 1000) : undefined}));
   const progress = active ? progressOf(active) : null;
+  const activeStep = active?.progress?.steps?.slice().reverse().find(step => step.state === "running");
+  const nextStage: Record<string, string> = {queued: "prices", code: "prices", data: "environment", facts: "environment",
+    environment: "compute", compute: "numbers", numbers: "results", future: "results"};
   /** A finished run whose Results are still building in the background: Work's numbers are final, the head says the rest is coming. */
   const building = list.find(item => item.resultsProgress != null && item.state === "completed") ?? null;
 
@@ -531,6 +536,7 @@ export function FactorPage({ctx, api, detail, onDetail, state, update, title, me
         <TxIcon name="code" /><span>{codeShown ? t("Hide code") : t("Show code")}</span></button>}
       <TxMenu label={t("Actions")} align="end" items={pageMenu} trigger={<TxIconButton label={t("Actions")} icon="more" />} />
     </div>
+    {active && progress && <RunActivity current={progress} data={activeStep} next={nextStage[activeStep?.name ?? active.stage] ?? "results"} />}
     {restored?.note && restored.id === selected?.id && <div className="qx-note" role="status">{restored.note}</div>}
     {error && <div className="qx-page-error" role="alert"><span>{error}</span><TxButton size="sm" variant="quiet" onClick={() => setError(null)}>{t("Dismiss")}</TxButton></div>}
     <div className="fx-desk" style={{["--fx-side" as string]: `${side * 100}%`}}>

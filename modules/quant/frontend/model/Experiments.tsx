@@ -1,4 +1,5 @@
 /* The experiment table: one row a training run, a batch folded together, sorted by the test Rank IC; what a run that is not done shows in place of its numbers. */
+import { dataActivity, type DataProgress } from "../RunActivity";
 import { t } from "../i18n";
 import { TxButton, TxHeatmap, TxIcon, TxInput, TxMenu, TxRunTable, TxSegmented, TxTag, type TxRunColumn, type TxRunGroup, type TxRunRow } from "@talyx/sdk";
 import type { ModelRun, RunList, Running } from "./api";
@@ -16,7 +17,11 @@ const GB = 1024 ** 3;
 const STEP: Record<string, string> = {check: t("Checking"), data: t("Preparing the data"), compute: t("Starting")};
 
 /** How far the data of a check has come (" · 120 of 585 · waiting for Yahoo"), after "Preparing the data". */
-export function dataCount(progress: {stage?: string; done?: number; total?: number; waitingFor?: string | null}): string {
+export function dataCount(progress: DataProgress): string {
+  if (progress.step) {
+    const {stage, count} = dataActivity(progress);
+    return " · " + [stage, count].filter(Boolean).join(" · ");
+  }
   const done = progress.done ?? 0, total = progress.total ?? 0;
   if (progress.stage === "facts") return progress.waitingFor ? t(" · facts {done} of {total} · waiting for {waitingFor}", { done, total, waitingFor: progress.waitingFor }) : t(" · facts {done} of {total}", { done, total });
   return progress.waitingFor ? t(" · {done} of {total} · waiting for {waitingFor}", { done, total, waitingFor: progress.waitingFor }) : t(" · {done} of {total}", { done, total });

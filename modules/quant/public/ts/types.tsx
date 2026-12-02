@@ -1984,6 +1984,10 @@ workspaceId: (string | null)
 data: (ModelCheckData | null)
 }
 export interface ModelCheckData {
+step?: (string | null)
+activity?: (string | null)
+nextStep?: (string | null)
+providers?: (string[] | null)
 stage: ("prices" | "facts")
 done: number
 total: number

@@ -32,6 +32,7 @@ from talyx_sdk.i18n import t
 from ..native import model_algorithms as A
 from ..native.model_data import quick_formula
 from . import model_prep as P
+from .data_progress import every_half_second
 from .library_publish import universe_text
 from .model_work_figure import compare_figure, epoch_figure, work_figure
 from .object_data import day_ms, resolve_until
@@ -75,28 +76,6 @@ def label_of(params):
     """The label as the table says it: "5D rank" for one of the twelve quick choices, the formula itself for any other."""
     source = (params.get("label") or "").strip() if params.get("label") else quick_formula(params.get("label_days", 5), params.get("label_form", "rank"))
     return QUICK.get(source, source)
-
-
-def data_step(rows, stage, done=None, progress=None):
-    """Where a check fetching its data is (`FactorData.prepare`'s report): {stage: prices or facts, done, total, waitingFor}, None once it is ready."""
-    if stage == "ready":
-        return None
-    total = progress["total"] if progress is not None else len(rows)
-    count = done if done is not None else sum(1 for row in rows if row.get("result") not in (None, "waiting"))
-    return {"stage": "facts" if stage == "facts" else "prices", "done": count, "total": total, "waitingFor": (progress or {}).get("waitingFor")}
-
-
-def every_half_second(show):
-    """A data report passing its step to `show` at most twice a second (each a save or an event), and always the step that the data is ready."""
-    last = {"at": 0.0, "stage": None}
-
-    def report(rows, stage, done=None, progress=None):
-        now = time.time()
-        if now - last["at"] < .5 and stage == last["stage"] and stage != "ready":
-            return
-        last.update(at=now, stage=stage)
-        show(data_step(rows, stage, done, progress))
-    return report
 
 
 def summary(record):
@@ -511,10 +490,12 @@ class ModelRuns:
             alone = bool(record.get("alone"))
             async with self.queue.slot(owner=identity, label=f"{record['name']} #{record['number']}", interactive=alone, memory=memory, gpu=self.card_of(record),
                                        on_wait=lambda position: self.queued(identity, position)):
-                self.update(identity, state="preparing", stage="data", startedAt=self.read(identity).get("startedAt") or int(time.time() * 1000), queue=None)
-                ready = await self.ready_data(identity)
+                self.update(identity, state="preparing", stage="data", progress={}, startedAt=self.read(identity).get("startedAt") or int(time.time() * 1000), queue=None)
+                report = every_half_second(lambda step: self.update(identity, progress=step or {}))
+                ready = await self.ready_data(identity, report=report)
+                self.update(identity, progress={"step": "inputs"})
                 job = await self.job(identity, ready)
-                self.update(identity, state="running", stage="compute")
+                self.update(identity, state="running", stage="compute", progress={})
                 answer = await self.compute(identity, job, ready)
             ending = self.finish(identity, answer, started)
         except asyncio.CancelledError:
@@ -569,18 +550,19 @@ class ModelRuns:
         return {**{key: ready[key] for key in ("key", "fingerprint", "dataFrom", "dataTo", "names", "requested", "notes", "frozenAt")},
                 "annualization": ready["info"]["annualization"], "bars":ready.get("bars")}
 
-    async def ready_data(self, identity):
+    async def ready_data(self, identity, *, report=None):
         """The run's frozen data: frozen from its settings on its first start. Data recycled since is frozen again and used only when it is
         the same (its fingerprint; a run kept from before fingerprints counts as different)."""
         record = self.read(identity)
         data = record["data"]
+        progress_args = {"report": report} if report is not None else {}
         if data is None:
-            ready = await self.data.prepare(record["settings"]["data"])
+            ready = await self.data.prepare(record["settings"]["data"], **progress_args)
             self.update(identity, data=self.frozen_data(ready))
             return ready
         ready = await asyncio.to_thread(self.data.ready, data["key"])
         if ready is None:
-            ready = await self.data.prepare(record["settings"]["data"])
+            ready = await self.data.prepare(record["settings"]["data"], **progress_args)
             if ready["fingerprint"] != data.get("fingerprint"):
                 raise ContractError("unavailable", t("This run's frozen data is no longer available."))
             self.update(identity, data={**data, "key": ready["key"]})

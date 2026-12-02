@@ -126,7 +126,7 @@ async def prepare(ctx, data, owner, directory, *, progress=None, calendars="one"
     selected, skipped = [], []
     for position, symbol in enumerate(symbols):
         if progress is not None:
-            progress({"done": position, "total": len(symbols), "waitingFor": None, "waitingUntil": None, "message": t("checking names")})
+            progress({"done": position, "total": len(symbols), "waitingFor": None, "waitingUntil": None, "step": "names", "message": t("checking names")})
         try:
             instrument, series = await resolve_series(ctx, symbol["instrument"], timeframe, adjusted)
             await preflight(ctx, instrument, series)
@@ -171,7 +171,7 @@ async def prepare(ctx, data, owner, directory, *, progress=None, calendars="one"
         expected = {key: np.asarray([opened for opened, closed in found if closed <= now], dtype=np.int64) for key, (_, found) in schedules.items()}
         for position, choice in enumerate(selected):
             if progress is not None:   # the minute after the export was a count standing at its end; this step has its own
-                progress({"done": position, "total": len(selected), "waitingFor": None, "waitingUntil": None, "message": t("checking prices")})
+                progress({"done": position, "total": len(selected), "waitingFor": None, "waitingUntil": None, "step": "checking", "message": t("checking prices")})
             item = by_series[choice["series"]["seriesId"]]
             instrument = item["instrument"]
             if not item["coverage"]["exportedRows"] or not raw_by_id[instrument["instrumentId"]]["coverage"]["exportedRows"]:

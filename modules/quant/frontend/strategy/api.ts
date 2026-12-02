@@ -98,7 +98,7 @@ export interface StrategyRunRow {
 export const ACTIVE = ["queued", "preparing", "running", "cancel_requested"];
 export const isActive = (run: {state: string}) => ACTIVE.includes(run.state);
 /** The data stage's steps in the order they run; a step with a total counts names (prices: names fetched; export: series written, two a stock). */
-export const FETCH_STEPS = {names: t("Checking names"), prices: t("Fetching prices"), export: t("Exporting series"), terms: t("Reading trading terms"), coverage: t("Checking coverage"),
+export const FETCH_STEPS = {members: t("Fetching index members"), indexPrices: t("Fetching constituent prices"), names: t("Checking names"), prices: t("Fetching prices"), export: t("Exporting series"), terms: t("Reading trading terms"), coverage: t("Checking coverage"),
   inputs: t("Writing backtest inputs"), library: t("Reading library inputs"), benchmark: t("Reading the benchmark and risk-free rate"), extras: t("Reading extra series")} as const;
 /** How far fetching a run's data is: the step, how many of its total are done, and the names left out so far. */
 export interface Fetching {waitingFor?: string | null; waitingUntil?: string | null; message?: string; step: keyof typeof FETCH_STEPS; done: number; total: number; leftOut: string[]}

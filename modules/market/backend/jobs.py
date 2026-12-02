@@ -77,6 +77,8 @@ class Job:
         self.done = asyncio.Event()
         self.done.set()
         self.saved_at = 0.0
+        self.activity = {}
+        self.activity_at = 0.0
 
     @property
     def id(self) -> str:
@@ -143,6 +145,8 @@ class Jobs:
             job = await self.create(value, key, workspace_id=workspace_id)
         if progress is not None:
             job.listeners.append(progress)
+            if job.task is not None and not job.task.done():
+                self.notify(job)
         try:
             if job.task is None or job.task.done():
                 self.start(job)
@@ -442,6 +446,17 @@ class Jobs:
                 await data.fill_actions(plan, start, end, None, job.record["environment"])
             pointer = await in_worker(data.store.pointer, plan.key)
             return int(pointer["rows"]) if pointer and pointer.get("rows") is not None else 0
+        if kind in ("shares", "classification"):
+            def progress(source, part):
+                provider = self.market.source_ref(source)
+                job.activity = {"providers": [provider["name"] if provider else source],
+                                "activity": " · ".join(filter(None, (item["target"], part)))}
+                now = time.monotonic()
+                if now - job.activity_at >= .5:
+                    job.activity_at = now
+                    self.notify(job)
+            return await self.market.research.fetch(item["instrument"], item["kind"], job.record["start"],
+                                                    job.record["end"], job.record["environment"], progress=progress)
         return await self.market.research.fetch(item["instrument"], item["kind"], job.record["start"],
                                                 job.record["end"], job.record["environment"])
 
@@ -478,6 +493,8 @@ class Jobs:
                  "waitingFor": record["waitingFor"],
                  "waitingUntil": str(record["waitingUntil"]) if record["waitingUntil"] else None,
                  "message": message or record["state"]}
+        if record["state"] == "running":
+            event.update(job.activity)
         for listener in list(job.listeners):
             with suppress(Exception):
                 listener(event)

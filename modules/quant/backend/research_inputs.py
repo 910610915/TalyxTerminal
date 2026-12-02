@@ -90,8 +90,16 @@ async def industries(ctx, instruments, since, until, *, progress=None, gate=4):
     for failure in result["failures"]:
         problems[failure["instrumentId"]] = failure["problem"]
     limit = asyncio.Semaphore(gate)
+    finished = 0
 
+    def reading():
+        if progress:
+            progress({"step": "readIndustry", "done": finished, "total": len(instruments),
+                      "waitingFor": None, "waitingUntil": None})
+
+    reading()
     async def one(instrument):
+        nonlocal finished
         async with limit:
             page = await read_pages(ctx, {**request, "symbols": [instrument["instrumentId"]], "asOf": timestamp(int(time.time() * 1000)), "fill": "none"})
         frozen["revisions"].update(revisions_of(page["coverage"]))
@@ -104,6 +112,9 @@ async def industries(ctx, instruments, since, until, *, progress=None, gate=4):
                       key=lambda row: -1 if row[0] is None else row[0])
         if rows:
             found[instrument["instrumentId"]] = [row for row in rows if (row[1] is None or row[1] > since) and (row[0] is None or row[0] <= until)]
+
+        finished += 1
+        reading()
 
     await asyncio.gather(*(one(item) for item in instruments))
     return {key: value for key, value in found.items() if value}, problems, frozen
@@ -141,7 +152,7 @@ def price_labels():
     return {key: prices[key] if key in prices else t(label) for key, label in PRICE_FIELDS.items()}
 
 
-async def describe(ctx, instruments):
+async def describe(ctx, instruments, *, field_sources=None):
     """The fields Quant implements, with Market's current source availability."""
     kinds, sources = {}, {}
     for first in range(0, len(instruments), 500):
@@ -150,6 +161,8 @@ async def describe(ctx, instruments):
                 if kind not in kinds or item["source"] is not None:
                     kinds[kind] = item
                 if item["source"] is not None:
+                    if field_sources is not None:
+                        field_sources.setdefault(kind, set()).add(item["source"].get("name") or item["source"]["sourceId"])
                     sources[item["source"]["sourceId"]] = {**item["source"], "instruments": len(instruments)}
     fields = [{'key': key.removeprefix('$'), 'label': label, 'group': 'prices', 'basis': 'bars',
                'from': None, 'note': None, 'unavailable': None} for key, label in price_labels().items()]

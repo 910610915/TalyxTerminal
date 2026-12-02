@@ -1,4 +1,5 @@
 /* A model's page: the private routes of backend/model_routes.py and the shapes they return. */
+import type { DataProgress } from "../RunActivity";
 import type { RestoredObject } from "../shared/restored";
 import type { ModuleContext } from "@talyx/sdk";
 import { at, route } from "../types";
@@ -43,7 +44,7 @@ export interface ModelRun {
   id: string; objectId: string; name?: string; number: number; kind: "train" | "heldout" | "combine"; batch: string | null; group: number | null;
   status: "queued" | "running" | "completed" | "failed" | "stopped"; state: string; stage: string; createdAt: number; started: number | null; finished: number | null; time: number | null;
   mode: "standard" | "code"; algo: string | null; label: string; inputs: string[]; params: Record<string, ParamValue>; values: Record<string, ParamValue>; run: RunSettings;
-  progress: {stage?: string; window?: number; round?: number; rounds?: number; epoch?: number; epochs?: number; trainLoss?: number; validLoss?: number; bestLoss?: number; bestEpoch?: number; pretrain?: number; pretrains?: number; fraction?: number; windows?: number; left?: number | null; used?: number | null; done?: number; total?: number; waitingFor?: string | null} | null;
+  progress: DataProgress & {stage?: string; window?: number; round?: number; rounds?: number; epoch?: number; epochs?: number; trainLoss?: number; validLoss?: number; bestLoss?: number; bestEpoch?: number; pretrain?: number; pretrains?: number; fraction?: number; windows?: number; left?: number | null; used?: number | null; done?: number; total?: number; waitingFor?: string | null} | null;
   queue: {position?: number} | number | null; failure: {internalDetails?: Record<string, unknown>; window?: number; title: string; detail?: string; message?: string; resumeFrom?: number | null; epoch?: number; kind?: "memory" | "gpu-memory"; saved?: number; batch?: number; tryBatch?: number; windowsTotal?: number | null; checkpoint?: number | null; file?: string; line?: number; need?: number; free?: number} | null;
   stopped: {window: number; auto: boolean} | null; windowsTotal: number | null; windowsDone: number; windows: WindowRow[]; perWindow: boolean;
   metrics: Record<string, number | null> | null; baselines: {bestInput: {name: string; ic: number | null}; equalWeight: {mean: number | null}; ridge: number | null} | null;

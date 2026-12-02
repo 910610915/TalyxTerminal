@@ -1,3 +1,4 @@
+import { RunActivity } from "./RunActivity";
 import { t } from "./i18n";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ContractError, ModuleView, TxButton, TxCheckbox, TxDialog, TxIcon, TxIconButton, TxInput, TxMenu, TxSelect, type Json, type LeaveDecision, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
@@ -371,6 +372,7 @@ export function NotebookPage({ctx, host, api, detail, title, menu, panelKey, onP
   const busy = running.length > 0;
   const source = (detail.settings as {openedFrom?: OpenedFrom} | undefined)?.openedFrom;
   const opened: OpenedFrom | null = source === undefined ? null : {...source, deleted: runGone, objectName: detail.name.replace(/ #\d+$/, ''), number: Number(/#(\d+)$/.exec(detail.name)?.[1]) || undefined};
+  const cellLabel = (id: string) => t("Cell {number}", {number: doc.cells.findIndex(cell => cell.id === id) + 1});
   const kernelBase = kernelLabel(doc, environments.find(item => item.id === (doc.kernel.environmentId ?? "research"))?.device, now);
   const kernel = deepWork === null ? kernelBase : {text: deepWork.text, tone: deepWork.failed ? "off" as const : "wait" as const};
   return <WidgetBusContext.Provider value={bus}><OpenRunContext.Provider value={onOpenObject}><RunStateContext.Provider value={readRun}><div className="qx-page">
@@ -392,6 +394,7 @@ export function NotebookPage({ctx, host, api, detail, title, menu, panelKey, onP
     <Toolbar status={<span className="qx-nb-kernel" data-state={kernel.tone}>{kernel.tone === "wait" ? <span className="qx-spin" /> : <span className="qx-nb-dot" />}{kernel.text}</span>} busy={busy} canRestart={doc.kernel.state !== "restarting" && doc.connected} selected={ticked.length}
       onRunAll={runAll} onInterrupt={() => send({op: "interrupt"})} onRestart={() => {if (busy) setRestartAsk(true); else restart();}}
       onAdd={type => insertAfter(null, type)} onExtract={() => openExtract()} onClear={() => setTicked([])} />
+    {busy && <RunActivity current={{stage: doc.sent ? cellLabel(doc.sent.cell) : kernel.text}} next={doc.queue[0] ? cellLabel(doc.queue[0].cell) : t("Kernel idle")} />}
     {opened !== null && <RunBand from={opened} onOpen={() => onOpenObject(opened.objectId, opened.runId)} />}
     {doc.kernel.state === "dead" && doc.kernel.message !== null && <div className="qx-page-error" role="alert"><span>{doc.kernel.message}</span>
       <TxButton size="sm" onClick={() => send({op: "restart"})}>{t("Restart kernel")}</TxButton></div>}

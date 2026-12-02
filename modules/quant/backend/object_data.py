@@ -608,7 +608,7 @@ async def prepare(ctx, settings, params_run_id, directory, *, report=None):
     """Freeze selections through Market, then prepare native input off the Host event loop."""
     report = report or (lambda *_args, **_kwargs: None)
     def member_progress(value):
-        report("names", value["done"], value["total"], [],
+        report(value.get("step", "names"), value["done"], value["total"], [],
                waitingFor=value["waitingFor"], waitingUntil=value["waitingUntil"],
                # Market's bare task state ("running") is not a step; the step's own words stand then ("Checking names: 0 of 585")
                message=value["message"] if value.get("message") not in (None, "", "queued", "running", "pending") else None)

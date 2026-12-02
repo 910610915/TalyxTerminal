@@ -252,7 +252,9 @@ def test_shares_by_quarter_resume_after_the_workspace_closes_with_one_login(tmp_
             value = {"targets": [{"instrument": r} for r in records], "kinds": [{"kind": "shares"}],
                      "start": "2023-01-01", "end": "2023-12-31"}
             replay.before = before
-            first = await market.jobs.fetch(value, workspace_id="w")
+            events = []
+            first = await market.jobs.fetch(value, workspace_id="w", progress=events.append)
+            assert any(e.get("providers") == ["Baostock"] and e.get("activity") for e in events)
             await closed.wait()
             assert first["state"] == "interrupted"
             # Each stock commits its own quarters. Starting the sixth source request does not order

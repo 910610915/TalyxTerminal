@@ -1,4 +1,5 @@
 /* A factor's Work: the private routes of backend/factor_runs.py and the shapes they return. */
+import type { DataProgress } from "../RunActivity";
 import type { RestoredObject } from "../shared/restored";
 import type { ModuleContext } from "@talyx/sdk";
 
@@ -39,9 +40,9 @@ export type FactorGo = {to: "results"; id: string} | {to: "tab"; id: string; ord
 export interface FactorCheck { id: string; name: string; value: string; need: string; state: "ok" | "watch" | "notrun"; title: string; go: FactorGo | null;
   /** "Every year": each whole year's rank IC and long–short net of cost, beside the count. */
   years?: {year: number; rankIc: number; longShortNet: number | null}[] }
-export interface FactorStep { name: string; state: "running" | "done" | "failed"; startedAt?: number; seconds?: number; done?: number; total?: number; counts?: Record<string, number>; detail?: string | null;
+export interface FactorStep extends DataProgress { name: string; state: "running" | "done" | "failed"; startedAt?: number; seconds?: number; done?: number; total?: number; counts?: Record<string, number>; detail?: string | null;
   /** The data step's count now (each has its own total): names checked, prices fetched, series exported, prices checked; and when it began. */
-  phase?: "names" | "prices" | "export" | "checking"; phaseStartedAt?: number }
+  phase?: "members" | "indexPrices" | "names" | "prices" | "export" | "checking"; phaseStartedAt?: number }
 export interface FactorFailure {
   internalDetails?: Record<string, unknown>;
   stage: "data" | "code" | "compute"; title: string; message: string; retry?: number; kept?: number;

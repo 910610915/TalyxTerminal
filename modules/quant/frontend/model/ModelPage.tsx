@@ -1,5 +1,6 @@
 /* A model's page: the preparation on the left, the experiments and the selected run on the right (Work), or one run's Results. The preparation is the
    standard pipeline's settings; changing one saves it and, 400 ms after the last change, asks for the check before training (stale answers are dropped). */
+import { RunActivity, dataActivity } from "../RunActivity";
 import { t } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { TxButton, TxDialog, TxEmpty, TxSkeleton, TxIcon, TxIconButton, TxMenu, TxRunButton, TxRunProgress, TxSegmented, TxSheet, useTxToast, type Json, type ModuleContext, type TxMenuItem, type TxRunKind } from "@talyx/sdk";
@@ -238,8 +239,22 @@ export function ModelPage({ctx, api, detail, onDetail, state, update, title, men
     if (override?.nn_device === "cpu") toast({title: (run.failure?.window && run.failure.window > 1 ? t("Window {window} starts over on the CPU; windows 1–{window2} are kept", { window: run.failure?.window ?? "", window2: run.failure.window - 1 }) : t("Window {window} starts over on the CPU", { window: run.failure?.window ?? "" }))});
     void loadRuns();
   }, fail);
-  const progress = active ? {stage: active.status === "queued" ? t("Waiting in the queue") : `${active.progress?.window ? (active.windowsTotal ? t("Window {window} of {total}", { window: active.progress.window, total: active.windowsTotal }) : t("Window {window}", { window: active.progress.window })) : t("Preparing")}${active.progress?.round ? t(" · round {round}", { round: active.progress.round }) : ""}`,
-    count: active.progress?.left ? t("about {time} left", { time: minutes(active.progress.left) }) : undefined, value: active.progress?.fraction ?? null} : null;
+  const dataPhase = active?.stage === "data" ? active.progress ?? {stage: "prices"} : null;
+  const worker = active?.progress;
+  const windowLabel = worker?.window && (active?.windowsTotal
+    ? t("Window {window} of {total}", {window: worker.window, total: active.windowsTotal})
+    : t("Window {window}", {window: worker.window}));
+  const afterCompute = worker?.stage === "inputs" || worker?.stage === "windows" ? "train"
+    : worker?.stage === "window" ? t("Calculate model metrics") : "results";
+  const trainingStage = worker?.stage === "numbers" ? t("Calculating model metrics")
+    : worker?.stage === "inputs" ? t("Preparing model inputs") : windowLabel || t("Training the model");
+  const progress = dataPhase ? dataActivity(dataPhase) : active ? {
+    stage: active.status === "queued" ? t("Waiting in the queue") : active.stage === "check" ? t("Checking") : trainingStage,
+    count: worker?.epochs ? t(" · epoch {epoch}/{total}", {epoch: worker.epoch ?? 0, total: worker.epochs})
+      : worker?.round ? t(" · round {round}", {round: worker.round})
+      : worker?.left ? t("about {time} left", {time: minutes(worker.left)}) : undefined,
+    value: worker?.fraction ?? null,
+  } : null;
     // ---------------------------------------------------------------- the code area: only a model written as code has a file
   const ownCode = detail.hasCode === true && prep?.mode === "code";
   // The code of a run that is not the newest (own code), or of any run (the standard pipeline's file as that run ran it): read-only, with its own head.
@@ -311,6 +326,7 @@ export function ModelPage({ctx, api, detail, onDetail, state, update, title, men
       <TxSegmented label={t("Work or Results")} value={pageView} options={[{value: "work", label: t("Work")}, {value: "results", label: t("Results")}]} onChange={next => update({modelView: next === "results" ? "results" : undefined} as Partial<ShellState>)} />
       <TxMenu label={t("Actions")} align="end" items={pageMenu} trigger={<TxIconButton label={t("Actions")} icon="more" />} />
     </div>
+    {active && progress && <RunActivity current={progress} data={dataPhase} next={active.status === "queued" ? "prices" : active.stage === "compute" ? afterCompute : "train"} />}
     {restored?.note && restored.id === selected?.id && <div className="qx-note" role="status">{restored.note}</div>}
     {error && <div className="qx-page-error" role="alert"><span>{error}</span><TxButton size="sm" variant="quiet" onClick={() => setError(null)}>{t("Dismiss")}</TxButton></div>}
     {blocked !== null && check?.blocked && kind !== "check" && <div className="mx-blocked" role="status">{t("Blocked by {blocked}", { blocked })}</div>}

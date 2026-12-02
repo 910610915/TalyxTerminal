@@ -514,6 +514,10 @@ class ModelCheckData(Model):
     model_config = ConfigDict(
         extra="forbid",
     )
+    step: str | None = None
+    activity: str | None = None
+    nextStep: str | None = None
+    providers: list[str] | None = None
     stage: Literal["prices", "facts"]
     done: int
     total: int

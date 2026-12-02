@@ -23,6 +23,7 @@ from talyx_sdk.i18n import t
 
 from . import allocation_prep as P
 from . import allocation_sweep as S
+from .data_progress import every_half_second
 from .library_summary import reviewable
 from .native_environment import frozen_environment
 from .object_data import resolve_text, resolve_until
@@ -306,10 +307,10 @@ class AllocationRuns:
         pd.concat([bars, *added], ignore_index=True).to_parquet(path)
         return {**ready, "barsPath": str(path)}
 
-    async def prepare_data(self, data, params, pool, code):
+    async def prepare_data(self, data, params, pool, code, *, report=None):
         """`self.data.prepare(data)` with what the pool's rows ask of Market added to the frozen bars (`with_pool_market`)."""
         # An allocation's pool may span calendars (stocks and crypto, a rate on its own): each asset keeps its own.
-        return await with_pool_market(self.ctx, data, params, pool, lambda wanted: self.data.prepare(wanted, calendars="many"), code=code)
+        return await with_pool_market(self.ctx, data, params, pool, lambda wanted: self.data.prepare(wanted, calendars="many", **({"report": report} if report else {})), code=code)
 
     # ------------------------------------------------------------------------------------------------------- preparation
     async def prep(self, object_id):
@@ -775,7 +776,9 @@ class AllocationRuns:
                     job = {**original, "output": str(output), "kind": record["runKind"]}
                     pool = job["settings"]["pool"]
                 else:
-                    ready, extras = await self.prepare_data(record["settings"]["data"], record["settings"]["params"], record["settings"]["pool"], bool(record.get("allocationCode")))
+                    report = every_half_second(lambda step: self.update(identity, progress=step or {}))
+                    ready, extras = await self.prepare_data(record["settings"]["data"], record["settings"]["params"],
+                                                           record["settings"]["pool"], bool(record.get("allocationCode")), report=report)
                     columns = {item.get("instrumentId"): item["column"] for item in ready["info"].get("instruments", [])}
                     pool = [{**row, "ticker": columns.get(row.get("instrumentId"), row["ticker"])} for row in record["settings"]["pool"]]
                     ready = await self.with_links(ready, pool, output)

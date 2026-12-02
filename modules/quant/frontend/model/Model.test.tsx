@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
+import { dataActivity, RunActivity } from "../RunActivity";
 import { CheckBand } from "./CheckBand";
 import { ComparePane } from "./ComparePane";
 import { COLUMNS, Experiments, tiers } from "./Experiments";
@@ -29,6 +30,15 @@ const table = (runs: ModelRun[], extra: Record<string, unknown> = {}) => renderT
   onTick: noop, onStar: noop, onNext: noop, onRemove: noop, onResume: noop, onOpen: noop, onCompare: noop, onCombine: noop, ...extra}));
 
 describe("model page", () => {
+  it("shows share download counts, actual provider, reporting quarter and the following stage", () => {
+    const data = {step: "shares", nextStep: "readShares", providers: ["Baostock"], activity: "600519.SH · 2023Q2", done: 164, total: 637};
+    const current = dataActivity(data);
+    expect(current.value).toBe(164 / 637);
+    const markup = renderToStaticMarkup(createElement(RunActivity, {current, data, next: "train"}));
+    for (const label of ["Downloading shares outstanding", "164 of 637", "Baostock", "2023Q2", "Next: Reading stored share counts"]) {
+      expect(markup).toContain(label);
+    }
+  });
   it("new model", () => {
     const markup = renderToStaticMarkup(createElement(CheckBand, {check: null, checking: false, width: "wide", onGo: noop}));
     expect(markup).toContain("waiting for a universe, inputs and an algorithm");

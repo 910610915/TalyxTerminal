@@ -75,7 +75,7 @@ class Research:
             raise asyncio.CancelledError
 
     async def ensure(self, instrument: dict, kind: str, environment: str = "production", *, refresh: bool = False,
-                     start: int | None = None, end: int | None = None) -> dict | None:
+                     start: int | None = None, end: int | None = None, progress=None) -> dict | None:
         """The stored document, fetched once from the ranked source when there is none. A source that
         answers in parts (Baostock's shares, one quarter a request) is asked only for the parts in
         [start, end) not stored yet, and each part is stored as it arrives, so an interrupted fetch resumes."""
@@ -87,8 +87,10 @@ class Research:
             target = self.market.data.target(instrument, environment, source) if source else None
             parts_of = getattr(self.market.registry.entry(source).source, "research_parts", None) if source else None
             parts = parts_of(source, target, kind, start, end) if parts_of else None
+            if progress and source:
+                progress(source, None)
             if parts is not None:
-                return await self._parts(instrument_id, kind, source, target, parts, doc)
+                return await self._parts(instrument_id, kind, source, target, parts, doc, progress)
             if doc is not None and not refresh:
                 return doc
             if source is None:
@@ -104,7 +106,7 @@ class Research:
             await self._commit(instrument_id, kind, doc)
             return doc
 
-    async def _parts(self, instrument_id: str, kind: str, source: str, target, parts: list[str], doc: dict | None
+    async def _parts(self, instrument_id: str, kind: str, source: str, target, parts: list[str], doc: dict | None, progress=None
                      ) -> dict:
         if doc is None or doc.get("source") != source:
             doc = {"source": source, "fetchedAt": now_ns(), "rows": [], "revision": 0, "parts": []}
@@ -112,6 +114,8 @@ class Research:
         for part in parts:
             if part in done:
                 continue
+            if progress:
+                progress(source, part)
             rows = await self.market.registry.call(source, "research_part", target, kind, part)
             if kind in ("members", "weights"):
                 combined = member_periods([*doc["rows"], *rows])
@@ -126,7 +130,7 @@ class Research:
             await self._commit(instrument_id, kind, doc)
         return doc
 
-    async def fetch(self, instrument: dict, kind: dict, start, end, environment) -> int:
+    async def fetch(self, instrument: dict, kind: dict, start, end, environment, *, progress=None) -> int:
         """A fetch job item of a research kind; returns the rows now stored."""
         name = kind["kind"]
         if name in ("actions", "factors"):
@@ -144,13 +148,15 @@ class Research:
         if name == "classification" and self._market_sources(instrument["venueId"], name):
             days = self._classification_days(instrument, start, end)
             for day in days:
+                if progress:
+                    progress(self._market_sources(instrument["venueId"], name)[0], _day(day))
                 await self._market_doc(instrument["venueId"], name, day)
             return len(days)
         # Only what is missing, as for bars: a stored document holds what the source knew when it was fetched, so
         # it is asked again only when the request reaches past that (or names no end, i.e. up to now).
         stored = await in_worker(self.stored, instrument["instrumentId"], name)
         refresh = stored is None or end is None or int(stored["fetchedAt"]) < end
-        doc = await self.ensure(instrument, name, environment, refresh=refresh, start=start, end=end)
+        doc = await self.ensure(instrument, name, environment, refresh=refresh, start=start, end=end, progress=progress)
         if name == "members" and self.source_for(instrument, "weights"):
             await self.ensure(instrument, "weights", environment, start=start, end=end)
         return len(doc["rows"]) if doc else 0

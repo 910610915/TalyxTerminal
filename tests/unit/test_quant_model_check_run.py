@@ -68,10 +68,14 @@ def test_a_run_says_how_far_its_data_is_while_the_check_fetches_it(tmp_path):
 
     async def check(report):
         report([{"result": "fetched"}, {"result": None}], "prices", 120, {"total": 503, "waitingFor": None})
+        report(rows=[], stage="facts", done=164, progress={"total": 637, "step": "shares", "providers": ["Baostock"],
+                                                            "nextStep": "readShares", "activity": "600519.SH · 2023Q2"})
         report([], "ready")
         raise ContractError("unavailable", "stop here")
     asyncio.run(runs.check_then_queue(check, ["r1"]))
     assert seen[0] == {"stage": "data", "progress": {"stage": "prices", "done": 120, "total": 503, "waitingFor": None}}
+    assert seen[1]["progress"] == {"stage": "facts", "step": "shares", "providers": ["Baostock"], "nextStep": "readShares",
+                                   "done": 164, "total": 637, "waitingFor": None, "activity": "600519.SH · 2023Q2"}
     assert seen[-1] == {"stage": "check", "progress": {}}
 
 
@@ -136,3 +140,33 @@ def test_the_pages_check_says_how_far_its_data_is(monkeypatch):
         pass
     assert published == [("model_check_progress", {"objectId": "m1", "workspaceId": "ws",
                                                    "data": {"stage": "prices", "done": 120, "total": 503, "waitingFor": "Yahoo"}})]
+
+
+def test_share_fetch_reports_completed_names_and_source_before_local_read(tmp_path, monkeypatch):
+    from modules.quant.backend import factor_data
+
+    async def describe(_ctx, _instruments, *, field_sources):
+        field_sources["shares"] = {"Baostock"}
+        return {"fields": [{"key": "industry", "basis": None}, {"key": "shares", "basis": "available"}]}
+
+    async def fetch(_ctx, _name, _request, *, progress):
+        for done in (1, 2):
+            progress({"done": done, "total": 2, "providers": ["Baostock"], "activity": "600000.SH"})
+        return {"failures": []}
+
+    async def read(_ctx, _request):
+        return {"rows": [], "coverage": []}
+
+    monkeypatch.setattr(factor_data.research_inputs, "describe", describe)
+    monkeypatch.setattr(factor_data, "run_task", fetch)
+    monkeypatch.setattr(factor_data.research_inputs, "read_pages", read)
+    data = factor_data.FactorData(None, tmp_path, None, None)
+    names = [{"assetClass": "equity", "instrumentId": name} for name in ("A", "B")]
+    rows = [{"ticker": name["instrumentId"]} for name in names]
+    reports = []
+    asyncio.run(data._facts(names, rows, rows, tmp_path, 0, 1000, False, "D",
+                            lambda _, stage, done, event: reports.append((event["step"], done, event))))
+    downloads = [(done, event) for step, done, event in reports if step == "shares"]
+    assert [done for done, _ in downloads] == [0, 1, 2]
+    assert all(event["providers"] == ["Baostock"] and event["nextStep"] == "readShares" for _, event in downloads)
+    assert reports[-1][:2] == ("readShares", 2)

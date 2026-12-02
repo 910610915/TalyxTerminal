@@ -1,6 +1,7 @@
 import { intlLocale } from "@talyx/sdk";
 /* An allocation's page: one row on top (name, data, Run, Work or Results), the settings column, and in the middle either Work (key numbers, this period beside every period's stack, checks,
    runs) or Results (tabs). The state of every run comes from the backend; this period is a trial of the newest period whenever the settings differ from the run shown. */
+import { RunActivity, dataActivity } from "../RunActivity";
 import { t } from "../i18n";
 import { restoreNotice } from "../shared/restored";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -34,8 +35,8 @@ export const proxiedAt = (notes: string[], date: string) => new Set(notes.flatMa
   return found && date < new Date(Date.parse(`1 ${found[2]} UTC`)).toISOString().slice(0, 10) ? [found[1]] : [];
 }));
 const RUN_ONLY = new Set(["frequency", "costs", "cost_multiple", "cost_aware", "pool", "capital"]);
-const progressText = (run: AllocationRun | null) => run?.progress?.of ? {stage: t("Optimizing period"), count: `${run.progress.done}/${run.progress.of}`, value: run.progress.done / run.progress.of}
-  : {stage: run?.state === "queued" ? t("Waiting in the queue") : t("Fetching prices"), count: undefined, value: null};
+const progressText = (run: AllocationRun | null) => run?.stage === "data" && run.progress ? dataActivity(run.progress) : run?.progress?.of ? {stage: t("Optimizing period"), count: `${run.progress.done}/${run.progress.of}`, value: run.progress.done / run.progress.of}
+  : {stage: run?.state === "queued" ? t("Waiting in the queue") : run?.stage === "environment" ? t("Preparing the environment") : run?.stage === "backtest" ? t("Optimizing period") : t("Fetching prices"), count: undefined, value: null};
 
 /** When the newest period is worked out fresh rather than read from the shown run: no run yet, settings changed since it (a trial), a held weight, a failed run, or a
     published period (waiting for review or decided); the version's period is compared with this method's weights for that same period, never with the run's last one. */
@@ -392,6 +393,7 @@ export function AllocationPage({ctx, api, detail, onDetail, state, update, title
       {(ownCode || snapRun !== null) && <button type="button" className="tx-codetoggle" aria-pressed={codeShown} onClick={() => update({side: codeShown ? undefined : "code"})}><TxIcon name="code" /><span>{codeShown ? t("Hide code") : t("Show code")}</span></button>}
       <TxMenu label={t("Allocation actions")} align="end" items={[...(selected?.state === "completed" ? [{id: "apply", label: t("Use this version"), onSelect: () => void useVersion(selected.id).catch(fail)}] : []), ...menu]} trigger={<TxIconButton label={t("Allocation actions")} icon="more" />} />
     </div>
+    {active && progress && <RunActivity current={progress} data={active.stage === "data" ? active.progress : null} next={active.state === "queued" ? "prices" : active.stage === "data" ? "environment" : active.stage === "environment" ? "optimize" : "results"} />}
     {restored?.note && restored.id === selected?.id && <div className="qx-note2" role="status">{restored.note}</div>}
     {error && <div className="qx-page-error" role="alert"><span>{error}</span><TxButton size="sm" variant="quiet" onClick={() => setError(null)}>{t("Dismiss")}</TxButton></div>}
     <div className="fx-desk"><div className="fx-view">

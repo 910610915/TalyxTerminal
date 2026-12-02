@@ -624,7 +624,8 @@ class FactorRuns:
                 detail = f"Waiting for {progress['waitingFor']}" + (f" until {deadline}" if deadline else "")
             self.step(identity, name, "running" if stage != "ready" else "done", done=len(rows) - counts.get("waiting", 0) if done is None else done,
                       total=progress["total"] if progress is not None else len(rows), counts=counts, detail=detail,
-                      **({"phase": phase, "phaseStartedAt": last["phaseAt"]} if name == "data" and phase else {}))
+                      **({key: progress.get(key) for key in ("step", "nextStep", "providers", "activity", "waitingFor")} if progress else {}),
+                      **({"phase": phase, "phaseStartedAt": last["phaseAt"]} if name == "data" and phase in {"members", "indexPrices", "names", "prices", "export", "checking"} else {}))
 
         facts = reads_facts(record)
         key = self.data.key(record["settings"]["data"], facts=facts)

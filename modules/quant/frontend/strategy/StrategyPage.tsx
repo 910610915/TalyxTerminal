@@ -1,5 +1,6 @@
 /* A strategy's page: one row on top (name, data, Run), the settings column (the code's own, then the platform's), Work or Results in the middle, the code area beside, and
    under Work the runs, the trades or the portfolio's tables and the log. The state of every run comes from the backend; what the page keeps is what the user is looking at. */
+import { RunActivity } from "../RunActivity";
 import { t } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { TxButton, TxCompare, TxFailure, TxRunPicker, TxSkeleton, TxTag, TxIcon, TxIconButton, TxMenu, TxRunButton, TxRunProgress, TxSegmented, useTxToast, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
@@ -273,6 +274,12 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
   };
   const blocked = !codeDirty && detail.errors.length > 0 ? t("Fix the code error shown next to the settings first") : null;
   const progress = active !== null && run?.id === active.id ? progressText(run) : rowProgress(active);
+  const fetchStep = active?.stage === "data" && run?.id === active.id ? run.progress?.fetch?.step : undefined;
+  const fetchNext: Partial<Record<keyof typeof FETCH_STEPS, string>> = {
+    members: FETCH_STEPS.indexPrices, indexPrices: FETCH_STEPS.names, names: FETCH_STEPS.prices, prices: FETCH_STEPS.export,
+    export: FETCH_STEPS.terms, terms: FETCH_STEPS.coverage, coverage: FETCH_STEPS.inputs,
+    library: FETCH_STEPS.benchmark, benchmark: FETCH_STEPS.extras,
+  };
   const goSection = (section: string) => update({strategyView: "results", strategyResults: section});
   const [ranges, setRanges] = useState<Record<string, string>>({});
   useEffect(() => setRanges({}), [detail.id]);
@@ -379,6 +386,7 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
       <button type="button" className="tx-codetoggle" aria-pressed={codeShown} onClick={() => update({side: codeShown ? undefined : "code"})}><TxIcon name="code" /><span>{codeShown ? t("Hide code") : t("Show code")}</span></button>
       <TxMenu label={t("Strategy actions")} align="end" items={menuItems} trigger={<TxIconButton label={t("Strategy actions")} icon="more" />} />
     </div>
+    {active && progress && <RunActivity current={progress} next={(fetchStep && fetchNext[fetchStep]) ?? (active.state === "queued" || active.stage === "code" ? "prices" : active.stage === "data" ? "environment" : active.stage === "environment" ? "backtest" : "results")} />}
     {restored?.note && restored.id === selected?.id && <div className="qx-note2" role="status">{restored.note}</div>}
     {error && <div className="qx-page-error" role="alert"><span>{error}</span><TxButton size="sm" variant="quiet" onClick={() => setError(null)}>{t("Dismiss")}</TxButton></div>}
     <div className="fx-desk">

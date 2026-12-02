@@ -70,6 +70,7 @@ class FactorData:
         self.root.mkdir(parents=True, exist_ok=True)
         self.locks = {}
         self.listening = {}  # key -> the reports of every caller asking for that freeze: one preparation, everyone hears where it is
+        self.last_reports = {}
         self.in_use = {}
         self.renamed = None
         self.pruned_at = 0
@@ -128,9 +129,16 @@ class FactorData:
         listening = self.listening.setdefault(key, [])
         if report is not None:
             listening.append(report)
+            if key in self.last_reports:
+                report(*self.last_reports[key])
+
+        def broadcast(*args):
+            self.last_reports[key] = args
+            for listener in list(listening):
+                listener(*args)
         try:
             return await self._prepared(
-                key, resolved, lambda *args, **kwargs: [heard(*args, **kwargs) for heard in list(listening)],
+                key, resolved, broadcast,
                 calendars, facts, retry=retry, refresh_after=refresh_after,
             )
         finally:
@@ -138,6 +146,7 @@ class FactorData:
                 listening.remove(report)
             if not listening:
                 self.listening.pop(key, None)
+                self.last_reports.pop(key, None)
 
     async def _prepared(self, key, resolved, report, calendars, facts, *, retry=False, refresh_after=None):
         async with self.locks.setdefault(key, asyncio.Lock()):
@@ -199,6 +208,8 @@ class FactorData:
         def progress(payload):
             for row in rows:
                 row["waitingFor"], row["waitingUntil"] = payload["waitingFor"], payload["waitingUntil"]
+            if payload.get("step") == "checking":
+                payload = {**payload, "nextStep": "facts" if facts else "snapshot"}
             report(rows, "prices", payload["done"], payload)
         owner = f"qfactor-data:{key}:{uuid4().hex}"
         prepared = await research_data.prepare(self.ctx, data, owner, directory, progress=progress, calendars=calendars)
@@ -215,6 +226,8 @@ class FactorData:
             else:
                 extras = {"industry": None, "shares": None, "describe": await research_inputs.describe(self.ctx, instruments), "kinds": [], "notes": [],
                           "reads": []}
+            report(rows, "facts" if facts else "prices", 0, {"step": "snapshot", "done": 0, "total": 0,
+                                                        "waitingFor": None, "waitingUntil": None})
             info["research"] = extras["reads"]
             notes = [*extras["notes"], *fact_notes(rows, extras["kinds"])]
             stopped = await asyncio.to_thread(ended_names, prepared["research"]["barsPath"])
@@ -265,17 +278,33 @@ class FactorData:
     async def _facts(self, instruments, priced_rows, rows, directory, since, until, adjusted, timeframe, report):
         """Industry and shares as Market knew them on each date: an industry history per name (`{ticker: [[from, until, name], ...]}`,
         times in ms, None where open) and each name's share counts by announcement."""
-        described = await research_inputs.describe(self.ctx, instruments)
+        field_sources = {}
+        described = await research_inputs.describe(self.ctx, instruments, field_sources=field_sources)
         fields = {item["key"]: item for item in described["fields"]}
         industry, shares, notes, reads = {}, {}, [], []
         eligible = [(instrument, row) for instrument, row in zip(instruments, priced_rows, strict=True)
                     if instrument["assetClass"] in INDUSTRY_CLASSES]
         kinds = [kind for field, kind in (("industry", "classification"), ("shares", "shares")) if fields[field]["basis"] is not None] if eligible else []
         ticker_of = {instrument["instrumentId"]: row for instrument, row in eligible}
+
+        def fact_progress(phase, value, next_phase):
+            providers = sorted(field_sources.get(phase, ()))
+            report(rows, "facts", value["done"], {**value, "step": phase, "nextStep": next_phase,
+                                                  "providers": value.get("providers") or providers})
+
+        initial = {"done": 0, "total": len(eligible), "waitingFor": None, "waitingUntil": None}
+        after_industry = "shares" if "shares" in kinds else "snapshot"
         if "classification" in kinds:
+            fact_progress("classification", initial, "readIndustry")
             # Market reads A shares' industry on each quarter's date (one request a date for the whole market) and keeps what it read.
-            found, problems, frozen = await research_inputs.industries(self.ctx, [instrument for instrument, _ in eligible], since, until,
-                                                                      progress=lambda value: report(rows, "facts", 0, value))
+            def industry_progress(value):
+                if value.get("step") == "readIndustry":
+                    fact_progress("readIndustry", value, after_industry)
+                else:
+                    fact_progress("classification", value, "readIndustry")
+
+            found, problems, frozen = await research_inputs.industries(
+                self.ctx, [instrument for instrument, _ in eligible], since, until, progress=industry_progress)
             reads.append(frozen)
             for identity, problem in problems.items():
                 if problem["code"] not in {"unsupported", "no_data", "not_found"}:
@@ -288,9 +317,10 @@ class FactorData:
         if "shares" in kinds:
             # One Market fetch for every name: Market keeps what it has (fetches only facts it lacks up to this end) and
             # limits the requests to its sources itself.
+            fact_progress("shares", initial, "readShares")
             result = await run_task(self.ctx, "market.fetch", {"symbols": [instrument["instrumentId"] for instrument, _ in eligible],
                 "data": [{"kind": "shares"}], "start": "1970-01-01", "end": research_inputs.timestamp(until)},
-                progress=lambda value: report(rows, "facts", 0, value))
+                progress=lambda value: fact_progress("shares", value, "readShares"))
             for failure in result["failures"]:
                 problem = failure["problem"]
                 if problem["code"] not in {"unsupported", "no_data", "not_found"}:
@@ -312,7 +342,7 @@ class FactorData:
                 if counts:
                     shares[row["ticker"]] = sorted(set(counts))
                 finished += 1
-                report(rows, "facts", finished)
+                fact_progress("readShares", {**initial, "done": finished}, "snapshot")
         tasks = [asyncio.create_task(one(instrument, row)) for instrument, row in eligible] if "shares" in kinds else []
         try:
             await asyncio.gather(*tasks)
