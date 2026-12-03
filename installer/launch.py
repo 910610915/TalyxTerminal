@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import hashlib
 import os
 import socket
 import sys
@@ -71,7 +72,8 @@ def main(data):
         desktop()
         return
     backend_port = pick_backend_port()
-    url = f"http://127.0.0.1:{backend_port}/"
+    build = hashlib.sha256((ROOT / "web/dist/index.html").read_bytes()).hexdigest()
+    url = f"http://127.0.0.1:{backend_port}/?build={build}"
     sys.argv.extend(["--ui-url", url, "--backend-port", str(backend_port)])
     desktop()
 
