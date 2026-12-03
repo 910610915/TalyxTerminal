@@ -8,6 +8,7 @@ import time
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from ..quant_reviews import SOURCE as QUANT_FACTS, QuantReviews
 from ..store import TERMINAL, encode
 from .records import MENTION, decode_rows, group_handoff, identity, recipients, stamp
 from .schedules import due_run
@@ -22,6 +23,7 @@ class BotWorker:
         self.tasks, self.signals, self.subs = {}, {}, {}
         self.open = set()
         self.listeners = []
+        self.quant_reviews = QuantReviews(self.agent)
 
     async def start(self):
         ctx = self.agent.ctx
@@ -50,6 +52,10 @@ class BotWorker:
             if spec["trigger"]
         }
         for ws in self.open:
+            if QUANT_FACTS in self.bots.sources:
+                self.quant_reviews.start(ws)
+            else:
+                await self.quant_reviews.stop(ws)
             self.signal(ws)
 
     async def modules(self, stream):
@@ -61,9 +67,12 @@ class BotWorker:
             ws = change["workspaceId"]
             if change["kind"] == "opened":
                 self.open.add(ws)
+                if QUANT_FACTS in self.bots.sources:
+                    self.quant_reviews.start(ws)
                 self.ensure(ws)
             elif change["kind"] == "closed":
                 self.open.discard(ws)
+                await self.quant_reviews.stop(ws)
                 self.bots.visible.pop(ws, None)
                 if ws in self.tasks:
                     task = self.tasks[ws]

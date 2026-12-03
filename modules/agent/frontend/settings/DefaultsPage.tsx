@@ -13,7 +13,7 @@ export function settingsScope(ctx: ModuleContext): Scope {
   return (ctx.props as {scope?: string} | null)?.scope === "workspace" ? "workspace" : "global";
 }
 interface Defaults extends AgentDefaults {
-  autoCompact:boolean; compactAt:number; memoryTokens:number; botApprovalMinutes:number; botRunMinutes:number;
+  quantRunAnalysis:boolean; autoCompact:boolean; compactAt:number; memoryTokens:number; botApprovalMinutes:number; botRunMinutes:number;
   botFailureLimit:number; botRoundLimit:number; chatNotification:string; notifyNeedsYou:boolean; notifyResults:boolean; notifyChannel:string;
 }
 type Data = { defaults: Defaults; overrides: Partial<Defaults>; channels: {id:string; name:string}[] };
@@ -58,6 +58,7 @@ function DefaultsForm({scope,kind,settings,client}:{scope:Scope;kind:Kind;settin
         {row("modelThinking",t("Thinking"),<TxSelect aria-label={t("Thinking")} className="sm-select" value={d.modelThinking[current?.id ?? ""] ?? current?.defaultLevel ?? ""} onChange={e=>current&&save("modelThinking",{...d.modelThinking,[current.id]:e.target.value})}>
           {current?.levels.map(v=><option key={v} value={v}>{thinkingLabel(v)}</option>)}</TxSelect>)}
         {select("defaultPermission",t("Permission"),[["read_only",t("Read only")],["auto",t("Auto")],["full",t("Full access")]],t("Read only asks before changes. Auto asks before deleting your things. Python runs with your local account's permissions."))}
+        {kind==="chat" && toggle("quantRunAnalysis",t("Analyze completed Quant runs in a new chat"))}
         {toggle("childrenEnabled",t("Subagents"))}</TxSettingsGroup>
       {kind==="chat" ? <TxSettingsGroup title={t("Notifications")}>{select("chatNotification",t("When a chat finishes"),[["never",t("Never")],["background",t("Only when TALYX is in the background")],["always",t("Always")]])}</TxSettingsGroup> : <>
         <TxSettingsGroup title={t("Notifications for new bots")}>{toggle("notifyNeedsYou",t("When it needs you"))}{toggle("notifyResults",t("With results"))}

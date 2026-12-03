@@ -1,4 +1,9 @@
 {
+  "Analyze the attached image(s).": "请分析所附图片。",
+  "Paste a PNG, JPEG or WebP image.": "请粘贴 PNG、JPEG 或 WebP 格式的图片。",
+  "Analyze completed Quant runs in a new chat": "量化完成后在新对话中解析结果",
+  "Choose whether to analyze completed Quant runs": "请选择是否自动解析量化结果",
+  "Quant analysis · {name} #{number}": "量化解析 · {name} #{number}",
   " · added": "· 已添加",
   " · can't use tools": "· 不支持工具",
   "\"{title}\" and its messages are deleted. What it changed in TALYX stays.": "将删除“{title}”及其消息。它在 TALYX 中所做的更改会保留。",

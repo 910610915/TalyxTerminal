@@ -827,6 +827,7 @@ class Bots:
         values = self.entries(ws)
         if preview:
             return [("Group" if "members" in b else "Bot") + " · " + b["name"] for b in values]
+        await self.worker.quant_reviews.stop(ws)
         if ws in self.worker.tasks:
 
             task = self.worker.tasks[ws]
@@ -844,6 +845,8 @@ class Bots:
                 "bot_entries",
                 "bot_sections",
                 "bot_edits",
+                "quant_review_cursor",
+                "quant_review_runs",
             ):
                 self.db.execute(f"DELETE FROM {table} WHERE workspace=?", (ws,))
         self.agent.usage.delete_groups(ws)

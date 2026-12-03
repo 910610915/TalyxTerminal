@@ -52,6 +52,23 @@ export interface ComposerProps {
   onManageModels(): void;
 }
 
+export function pastedImages(data: DataTransfer): File[] {
+  const files = Array.from(data.files);
+  if (!files.length) {
+    for (const item of Array.from(data.items)) {
+      if (item.kind === "file") {
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+  }
+  return files.filter(file => file.type.startsWith("image/")).map(file => {
+    const ext = ({"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"} as Record<string, string>)[file.type];
+    if (!ext || file.name.toLowerCase().endsWith("." + ext) || (ext === "jpg" && /\.jpeg$/i.test(file.name))) return file;
+    return new File([file], (file.name || "image") + "." + ext, {type: file.type});
+  });
+}
+
 export function Composer(props: ComposerProps) {
   const { choices, models, running, queued } = props;
   const [text, setText] = useState("");
@@ -103,13 +120,13 @@ export function Composer(props: ComposerProps) {
     : [];
   useEffect(() => setPick(0), [slash?.[1], at?.[1]]);
 
-  const ready = text.trim() !== "";
+  const ready = text.trim() !== "" || uploads.some(file => file.type.startsWith("image/"));
   const send = () => {
     if (!ready) return;
     const sent = { text, files, uploads };
     setUploads([]);
     setText(""); setFiles([]);
-    props.onSend(text.trim(), viewOn, files, uploads).catch(() => {
+    props.onSend(text.trim() || t("Analyze the attached image(s)."), viewOn, files, uploads).catch(() => {
       // Nothing typed since: put the message back as it was, so no words are lost.
       setText(now => now || sent.text); setFiles(now => now.length ? now : sent.files); setUploads(now => now.length ? now : sent.uploads);
     });
@@ -118,7 +135,8 @@ export function Composer(props: ComposerProps) {
 
   return <div className="chat-composer">
     <input hidden ref={upload} type="file" multiple onChange={event => {
-      setUploads(items => [...items, ...Array.from(event.target.files ?? [])]); event.target.value="";
+      const picked = Array.from(event.currentTarget.files ?? []);
+      setUploads(items => [...items, ...picked]); event.currentTarget.value="";
     }} />
     {queued.length > 0 && <div className="chat-queue">{queued.map((item, index) => <div key={index} className="chat-queued">
       <span className="chat-queued-text">{item}</span>
@@ -148,11 +166,19 @@ export function Composer(props: ComposerProps) {
         </TxButton></Fragment>)}</div>}
       <textarea ref={input} className="chat-input" rows={1} value={text} aria-label={t("Message")}
         placeholder={props.notice ?? (running ? t("Add to this task") : props.placeholder ?? t("Ask anything · @ files · / commands"))}
+        onPaste={event => {
+          const images = pastedImages(event.clipboardData);
+          if (!images.length) return;
+          if (!event.clipboardData.getData("text/plain")) event.preventDefault();
+          const supported = images.filter(file => ["image/png", "image/jpeg", "image/webp"].includes(file.type));
+          if (supported.length !== images.length) toast({title: t("Paste a PNG, JPEG or WebP image."), tone: "failed"});
+          if (supported.length) setUploads(items => [...items, ...supported]);
+        }}
         onChange={event => setText(event.target.value)}
         onKeyDown={event => {
           if (suggestions.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) { event.preventDefault(); setPick(index => (index + (event.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length); return; }
           if (suggestions.length && (event.key === "Tab" || event.key === "Enter")) { event.preventDefault(); suggestions[pick].apply(); return; }
-          if (event.key === "Tab" && running && ready) { event.preventDefault(); props.onQueue(text.trim()); setText(""); return; }
+          if (event.key === "Tab" && running && text.trim() && !uploads.length && !files.length) { event.preventDefault(); props.onQueue(text.trim()); setText(""); return; }
           if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); }
         }} />
       <div className="chat-tools">

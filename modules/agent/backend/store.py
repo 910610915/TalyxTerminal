@@ -122,7 +122,7 @@ class ConversationStore:
     def defaults(self, workspace=None, *, kind="chat"):
         base = {"defaultPermission": "auto", "autoCompact": True, "compactAt": 80, "botRoundLimit": 200, "botFailureLimit": 3,
                 "botApprovalMinutes": 30, "botRunMinutes": 180, "notifyNeedsYou": True, "notifyResults": True,
-                "notifyChannel": "", "chatNotification": "background", "memoryTokens": 2000,
+                "notifyChannel": "", "chatNotification": "background", "quantRunAnalysis": True, "memoryTokens": 2000,
                 **json.loads(self.db.execute("SELECT value FROM runtime_defaults WHERE id=1").fetchone()[0])}
         if kind in {"group", "bot"}:
             base.update(self.overrides(None, "bot"))
@@ -147,6 +147,8 @@ class ConversationStore:
             raise ContractError("invalid_input", t("Choose a chat notification preference"))
         if "compactAt" in changes and (type(changes["compactAt"]) is not int or not 0 < changes["compactAt"] <= 100):
             raise ContractError("invalid_input", t("Choose a compaction percentage between 1 and 100"))
+        if "quantRunAnalysis" in changes and type(changes["quantRunAnalysis"]) is not bool:
+            raise ContractError("invalid_input", t("Choose whether to analyze completed Quant runs"))
         if "autoCompact" in changes and type(changes["autoCompact"]) is not bool:
             raise ContractError("invalid_input", t("Automatic compaction takes a boolean"))
         value = self.defaults()
