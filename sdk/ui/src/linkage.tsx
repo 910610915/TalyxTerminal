@@ -36,6 +36,7 @@ export type PanelActionHandler = (input: Json, call: { caller: Caller; signal: A
 export interface SignalValue<T> { get(): T; watch(callback: (value: T) => void): () => void }
 export interface LeaveDecision { decision: "allow" | "block" | "confirm"; message?: string }
 export interface Instance {
+  openTarget?(objectId: string): Promise<boolean>;
   captureState?(): Json; update?(props: Json): void; prepareLeave?(reason: string): LeaveDecision;
   /** Return this save attempt's confirmed JSON after preparing recovery material. */
   prepareSave?(): Promise<void | Json>;

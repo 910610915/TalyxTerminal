@@ -82,7 +82,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
           ...(from !== null && to !== null ? { from, to } : {}) },
         facts: visible,
         // The chart on screen, as the open target (the manifest's) that leads here.
-        openTargets: [{ kind: "instrument", key: `instrument:${document.instrument.instrumentId}/${document.series.timeframe!}`, label: document.instrument.displaySymbol },
+        openTargets: [{ kind: "instrument", key: `instrument:${document.instrument.instrumentId}/${document.series.timeframe!}${document.series.importId ? `;import=${document.series.importId}` : ""}`, label: document.instrument.displaySymbol },
           ...layout.charts.map(id => ({ kind: "chart", key: `chart:${id}`, label: chartEntry(id)?.chart?.document.instrument.displaySymbol ?? t("Chart") }))],
       });
     };

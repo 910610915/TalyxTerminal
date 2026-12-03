@@ -400,6 +400,7 @@ class SelectionSet(Model):
     a new instrument takes Market's default price basis, adjustment and session for it.
     Indicators stay and recompute; the drawings shown become the new group's."""
     type: Literal["selection.set"]
+    importId: str | None = Field(default=None, min_length=1)
     instrumentId: str | None = None
     timeframe: str | None = None
     priceBasis: Literal["last", "mark", "index"] | None = None

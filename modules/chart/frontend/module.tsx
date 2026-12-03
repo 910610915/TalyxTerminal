@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { ModuleContextProvider, TxRoot, TxToastProvider, failure, type Json, type ModuleContext } from "@talyx/sdk";
 import { post } from "./api";
-import { DEFAULT_FAVORITES, MAX_WORKSPACE_CHARTS, createChart, closeChart, focusChart, newPanelUi, openChart, opensChart, openOverlay, store, watchWorkspace, workspaceChartCount, type Layout } from "./store";
+import { DEFAULT_FAVORITES, MAX_WORKSPACE_CHARTS, commit, createChart, closeChart, focusChart, newPanelUi, openChart, opensChart, openOverlay, store, watchWorkspace, workspaceChartCount, type Layout } from "./store";
 import { ChartPanel } from "./panel/ChartPanel";
 import { chartStyles } from "./styles";
 import { reportHealth } from "./health";
@@ -110,6 +110,18 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
   });
 
   return {
+    openTarget: async (objectId: string) => {
+      const target = parseTarget(objectId);
+      const layout = store.getState().layouts[panelId];
+      if (!target || !layout || !store.getState().charts[layout.active]?.chart) return false;
+      const changed = await commit(ctx, layout.active, [{
+        type: "selection.set", instrumentId: target.instrumentId,
+        timeframe: target.timeframe, importId: target.importId ?? null,
+      }]);
+      if (changed && target.date) focusChart(layout.active, { at: Date.parse(`${target.date}T12:00:00Z`) });
+      // A failed commit already shows its error and retry action on this chart.
+      return true;
+    },
     captureState: (): Json => {
       const state = store.getState(), layout = state.layouts[panelId];
       if (!layout) return ctx.initialState;

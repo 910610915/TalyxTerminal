@@ -163,6 +163,8 @@ class Charts:
                 choice.update({key: value for key, value in (
                     ("price_basis", command.priceBasis), ("adjustment", command.adjustment),
                     ("adjustment_anchor", command.adjustmentAnchor)) if value is not None})
+                if "importId" in command.model_fields_set:
+                    choice["import_id"] = command.importId
                 if choice.get("adjustment_anchor") == "latest":
                     choice["adjustment_anchor"] = None
                 series = self.market.default_series(instrument, command.timeframe or selected_series["timeframe"],

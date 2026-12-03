@@ -83,7 +83,7 @@ export type Command =
   | { type: "comparison.delete"; id: string }
   | { type: "display.update"; patch: Record<string, unknown> }
   | { type: "display.replace"; display: Display }
-  | { type: "selection.set"; instrumentId?: string; timeframe?: string; priceBasis?: "last" | "mark" | "index"; adjustment?: "raw" | "split" | "split_dividend"; adjustmentAnchor?: "latest" | "earliest" }
+  | { type: "selection.set"; importId?: string | null; instrumentId?: string; timeframe?: string; priceBasis?: "last" | "mark" | "index"; adjustment?: "raw" | "split" | "split_dividend"; adjustmentAnchor?: "latest" | "earliest" }
   | { type: "chart_type.set"; chartType: ChartType; projection?: Projection };
 
 // ── objects ──────────────────────────────────────────────────────────────

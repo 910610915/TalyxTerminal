@@ -148,6 +148,25 @@ describe("panels", () => {
     ].map(panel => ({ ...panel, panelId: undefined })));
   });
 
+  it("routes a new instrument to the most recently focused chart that accepts it", async () => {
+    const kernel = new FrontendKernel();
+    const definitionChart = definition("chart", { panels: { main: { title: "Chart" } } });
+    kernel.setDefinitions([definitionChart]);
+    const acceptInstrument = vi.fn(async (id: string) => id.startsWith("instrument:"));
+    await kernel.activate(definitionChart, ctx => ctx.panels.provide("main", () => ({ dispose() {}, openTarget: acceptInstrument })));
+    const open = vi.fn(async () => mount(kernel, "chart.main", "new").ref);
+    kernel.shell = { open, activate: vi.fn(), close: vi.fn(async () => undefined), settings: vi.fn() };
+    mount(kernel, "chart.main", "first");
+    const second = mount(kernel, "chart.main", "second");
+    second.setPresentation(true, true);
+    const target = { module: "chart", panelType: "main", objectId: "instrument:other/1d" };
+    expect(await kernel.openTarget(target)).toEqual(second.ref);
+    expect(acceptInstrument).toHaveBeenCalledWith(target.objectId);
+    expect(open).not.toHaveBeenCalled();
+    await kernel.openTarget({ ...target, objectId: "watchlist:other" });
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
   it("a target goes to the panel that shows it now, as the panel last reported", async () => {
     const { kernel } = await running(definition("table", { panels }), definition("agent"));
     let count = 0;

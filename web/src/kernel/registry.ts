@@ -214,6 +214,14 @@ export class FrontendKernel {
     };
     const existing = [...this.panels.values()].find(panel => panel.type === type && shows(panel));
     if (existing) { this.shell?.activate(existing.ref); return existing.ref; }
+    const candidates = [...this.panels.values()].filter(panel => panel.type === type && panel.instance.openTarget)
+      .sort((a, b) => b.focusedAt - a.focusedAt);
+    for (const panel of candidates) {
+      if (await panel.instance.openTarget!(target.objectId)) {
+        this.shell?.activate(panel.ref);
+        return panel.ref;
+      }
+    }
     return this.mountable(type).open(type, { objectId: target.objectId });
   }
   private mountable(type: string): PanelShell {
