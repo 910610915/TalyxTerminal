@@ -88,3 +88,18 @@ it("enables Retry on failed error cards carrying turnId and preserves source pub
   const ans = items.find(i => i.kind === "answer");
   expect(ans && ans.kind === "answer" && ans.sources?.[0]?.published).toBe("2026-11-30");
 });
+
+it("clears the retried turn's terminal card while preserving other errors and showing a fresh failure", () => {
+  const turn: Turn = {id:"t", state:"failed", startedAt:1, createdAt:1, finishedAt:2, conversationId:"c",
+    workspaceId:"ws", text:"Analyze", error:null, wake:{kind:"user"}, inbox:[]};
+  const card: AgentCard = {id:"error_t", type:"error", turnId:"t", code:"provider_error", message:"Balance exhausted",
+    createdAt:2, updatedAt:2, orderKey:"2", details:null};
+  const other = {...turn, id:"prior"};
+  const prior = {...card, id:"error_prior", turnId:"prior"};
+  for (const state of ["queued", "running", "waiting_approval", "completed", "cancelled"] as const) {
+    const items = chatItems({turns:[other, {...turn, state}], cards:[prior, card]});
+    expect(items.map(item => item.id)).toEqual(["error_prior"]);
+  }
+  const items = chatItems({turns:[turn], cards:[{...card, message:"New failure"}]});
+  expect(items).toMatchObject([{id:"error_t", title:"New failure", retry:true}]);
+});

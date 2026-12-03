@@ -147,7 +147,10 @@ export function chatItems(snapshot: Pick<ConversationSnapshot, "cards" | "turns"
     if (card.type !== "process_group" && card.type !== "thinking") {
       const turn = turns.get(card.turnId ?? "");
       const state = turn?.state;
-      const described = describe(card,!busy && card.id === "error_"+card.turnId && (state === "failed" || state === "budget_exceeded"));
+      const turnError = card.type === "error" && turn && card.id === "error_" + turn.id;
+      // Retry requeues the same turn. Its stored terminal card can outlive the failed attempt.
+      if (turnError && state !== "failed" && state !== "budget_exceeded") continue;
+      const described = describe(card, !busy && !!turnError);
       if (card.type === "answer" && card.role === "user" && turn && card.id !== "user_" + turn.id) {
         added.set(turn.id, [...added.get(turn.id) ?? [], {id: card.id, at: card.createdAt}]);
         if (state === "cancelled" && turn.inbox.some(message => message.messageId === card.id))
