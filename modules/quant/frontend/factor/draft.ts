@@ -1,6 +1,6 @@
 /* The settings column's values: the factor's current ones (as last run or edited), and how they differ from the selected run. */
 import { t } from "../i18n";
-import type { Parameter, ParamValue } from "../objects";
+import type { DataSettings, Parameter, ParamValue } from "../objects";
 import { DEFAULT_RUN, type FactorRun, type FactorRunSettings, type SweepAxis } from "./api";
 
 /** What the page edits: the formula, the platform's run settings and the code's settings. Number fields are kept as typed, so
@@ -13,6 +13,23 @@ export const SWEEPABLE: Record<string, string> = {holding: "holding", groups: "g
 export function runSettings(value: Partial<FactorRunSettings> | undefined): FactorRunSettings {
   const run = value ?? {};
   return {...DEFAULT_RUN, ...run, leaveOut: {...DEFAULT_RUN.leaveOut, ...(run.leaveOut ?? {})}, grouping: {...DEFAULT_RUN.grouping, ...(run.grouping ?? {})}};
+}
+
+/** A changed symbol count starts one equal group per name, up to the engine's limit.
+ * An index starts with quintiles. Loading an older draft also repairs an impossible group count. */
+export function fitGroups(draft: Draft, data: DataSettings, previous?: DataSettings): Draft {
+  const group = draft.run.grouping;
+  if (group.method !== "equal") return draft;
+  const names = data.symbols?.length;
+  const changed = previous !== undefined && (names !== previous.symbols?.length ||
+    data.index?.instrument.instrumentId !== previous.index?.instrument.instrumentId);
+  let count = group.count;
+  if (changed) count = names ? Math.max(2, Math.min(names, 50)) : DEFAULT_RUN.grouping.count;
+  else if (names && names >= 2 && count > names) count = names;
+  if (!changed && count === group.count) return draft;
+  const text = {...draft.text};
+  delete text.groups;
+  return {...draft, text, run: {...draft.run, grouping: {...group, count}}};
 }
 
 /** The number a run setting holds, by its field key. */

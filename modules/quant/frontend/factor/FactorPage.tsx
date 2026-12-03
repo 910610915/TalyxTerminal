@@ -19,7 +19,7 @@ import { FormulaBox, highlight } from "./FormulaBox";
 import { dayText, elapsed, mdy, monthText, my, when } from "./format";
 import { ResultArea, heldOutUsedLine, runUniverse, stepLabel } from "./Result";
 import { RESULT_TABS, ResultsSkeleton, ResultsView, type ResultsHandlers } from "./Results";
-import { changedFields, runSettings, sweepAxes, sweepCount, type Draft } from "./draft";
+import { changedFields, fitGroups, runSettings, sweepAxes, sweepCount, type Draft } from "./draft";
 import { SettingsColumn } from "./Settings";
 import { at, route } from "../types";
 import { PublishSheet } from "./PublishSheet";
@@ -32,7 +32,7 @@ const isActive = (run: FactorRun) => ACTIVE.includes(run.state);
 const DAY = 86_400_000;
 
 function draftOf(detail: ObjectDetail, text: Record<string, string> = {}): Draft {
-  return {formula: detail.settings.formula ?? "", run: runSettings(detail.settings.run as never), params: {...detail.settings.params}, text: {...text}};
+  return fitGroups({formula: detail.settings.formula ?? "", run: runSettings(detail.settings.run as never), params: {...detail.settings.params}, text: {...text}}, detail.settings.data);
 }
 
 /** Now, once a second while something runs (for elapsed times). */
@@ -299,6 +299,10 @@ export function FactorPage({ctx, api, detail, onDetail, state, update, title, me
     if (active) return;
     if (blocked !== null) {setError(blocked); return;}   // Run is never greyed: pressed before the formula or settings can run, it says what to fix
     if (kind === "validate") {setConfirming(true); return;}
+    if (data.symbols?.length === 1) {
+      setError(t("A factor is scored by ranking names against each other each day, and these data have one name ({shown}). Choose at least two: several symbols, a research list with more members, or an index.", {shown: data.symbols[0].instrument.displaySymbol}));
+      return;
+    }
     const seconds = count > 1 ? sweepSeconds(list.filter(item => item.kind === "run"), count) : null;
     if (isLong(seconds)) {setLong(seconds); return;}
     void start().catch(fail);
@@ -502,7 +506,19 @@ export function FactorPage({ctx, api, detail, onDetail, state, update, title, me
     <div className="tx-panelhead fx-head">
       {title}<span className="fx-kind">{t("Factor")}</span>
       <DataSettingsChip ctx={ctx} api={api} kind="factor" data={data} defaults={null} defaultsError={null} boundary={null} open={dataOpen} onOpenChange={setDataOpen}
-        onSave={async next => onDetail(await api.settings(detail.id, {data: next}))} trigger={chip}>
+        onSave={async next => {
+          const fitted = fitGroups(draft, next, data);
+          if (fitted === draft && !saving.current) {
+            onDetail(await api.settings(detail.id, {data: next}));
+            return;
+          }
+          if (saving.current) {clearTimeout(saving.current.timer); saving.current = null;}
+          const params = Object.fromEntries(Object.entries(fitted.params).filter(([name]) => detail.parameters.some(item => item.name === name)));
+          const saved = await api.settings(detail.id, {data: next, run: fitted.run, ...(mode === "formula" ? {formula: fitted.formula} : {params})});
+          if (fitted.text.groups !== draft.text.groups) update({factorText: fitted.text});
+          setDraftState(draftOf(saved, fitted.text));
+          onDetail(saved);
+        }} trigger={chip}>
         <div className="fx-dpop">
           <div className="fx-dr"><span>{t("Held out")}</span><span className="fx-ro">{heldOut ? <><TxIcon name="lock" />{t("from {heldOut}", { heldOut: dayText(heldOut) })}</> : <span className="fx-t3">{t("none")}</span>}</span></div>
           <div className="fx-dr"><span>{t("Data to")}</span><span className="fx-ro">{dataTo !== null ? mdy(dataTo) : <span className="fx-t3">{t("known after a run")}</span>}</span></div>
