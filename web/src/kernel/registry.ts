@@ -28,7 +28,7 @@ export interface Remote {
 }
 /** What the workspace frame does for the kernel: panels are its layout's. */
 export interface PanelShell {
-  open(type: string, state: Json): Promise<PanelRef>;
+  open(type: string, state: Json, tabBeside?: string): Promise<PanelRef>;
   activate(ref: PanelRef): void; close(ref: PanelRef): Promise<void>; settings(section?: string): void;
 }
 
@@ -203,19 +203,27 @@ export class FrontendKernel {
   /** Opens one object in the panel its module declares for it; the caller needs no dependency on that module. A panel
       already showing it is brought forward: what a panel shows is what its last view report lists as open targets,
       or, before it has reported them, what it was opened for. */
-  async openTarget(target: { module: string; panelType: string; objectId: string }): Promise<PanelRef> {
+  async openTarget(target: { module: string; panelType: string; objectId: string; tabKey?: string }): Promise<PanelRef> {
     const type = `${target.module}.${target.panelType}`;
     const declared = this.panelType(type);
     if (!declared || declared.spec.visibility === "private") throw failure("invalid_input", t("{type} is not a public panel", { type }));
-    const shows = (panel: LivePanel) => {
+    const shows = (panel: LivePanel, key = target.objectId) => {
       const reported = this.viewReports.get(panel.ref.panelId)?.openTargets;
-      return reported ? reported.some(item => item.key === target.objectId)
-        : (panel.ctx.initialState as { objectId?: unknown } | null)?.objectId === target.objectId;
+      return reported ? reported.some(item => item.key === key)
+        : (panel.ctx.initialState as { objectId?: unknown } | null)?.objectId === key;
     };
     const existing = [...this.panels.values()].find(panel => panel.type === type && shows(panel));
     if (existing) { this.shell?.activate(existing.ref); return existing.ref; }
     const candidates = [...this.panels.values()].filter(panel => panel.type === type && panel.instance.openTarget)
       .sort((a, b) => b.focusedAt - a.focusedAt);
+    if (target.tabKey) {
+      const sameTab = candidates.find(panel => shows(panel, target.tabKey));
+      if (sameTab && await sameTab.instance.openTarget!(target.objectId)) {
+        this.shell?.activate(sameTab.ref);
+        return sameTab.ref;
+      }
+      return this.mountable(type).open(type, { objectId: target.objectId }, candidates[0]?.ref.panelId);
+    }
     for (const panel of candidates) {
       if (await panel.instance.openTarget!(target.objectId)) {
         this.shell?.activate(panel.ref);

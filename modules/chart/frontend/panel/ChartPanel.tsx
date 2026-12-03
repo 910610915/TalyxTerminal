@@ -63,6 +63,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
   // The current view: the active chart's symbol, timeframe and visible range; refreshed before Agent reads it.
   useEffect(() => {
     if (!document) return;
+    ctx.panel?.setTitle(`${document.instrument.displaySymbol} · ${timeframeLabel(document.series.timeframe!)}`);
     const report = () => {
       const binding = bindings.get(layout.active), range = binding?.view?.visibleRange();
       const times = chartEntry(layout.active).feed.bars.time;

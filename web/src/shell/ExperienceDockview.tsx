@@ -229,7 +229,8 @@ export function ExperienceDockview({
           existing.api.updateParameters({ panel });
           return;
         }
-        const referencePanel = api.activePanel ?? api.panels[api.panels.length - 1];
+        const tabAnchor = panel.tabBeside ? api.getPanel(panel.tabBeside) : undefined;
+        const referencePanel = tabAnchor ?? api.activePanel ?? api.panels[api.panels.length - 1];
         api.addPanel({
           id: panel.id,
           component: "module",
@@ -240,7 +241,7 @@ export function ExperienceDockview({
         const group = api.getPanel(panel.id)!.group;
         // A new panel takes the right half of the group it is added to, unless either half would be too narrow to
         // use (then it waits there as a tab).
-        if (referencePanel) added.push({ id: panel.id, group });
+        if (referencePanel && !tabAnchor) added.push({ id: panel.id, group });
       });
       const bounds = hostRef.current?.getBoundingClientRect();
       for (const item of added) {

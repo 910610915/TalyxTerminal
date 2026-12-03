@@ -125,6 +125,7 @@ export function openInChart(ctx: ModuleContext, series: Series, date?: string): 
   const period = series.timeframe ? `/${series.timeframe}` : "";
   const imported = series.importId ? `;import=${series.importId}` : "";
   void ctx.platform.panels.openTarget({ module: "chart", panelType: "main",
+    tabKey: `instrument:${series.instrumentId}${period}${imported}`,
     objectId: `instrument:${series.instrumentId}${period}${date ? `@${date.slice(0, 10)}` : ""}${imported}` });
 }
 

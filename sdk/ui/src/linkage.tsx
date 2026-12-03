@@ -76,7 +76,7 @@ export interface ModuleContext {
   routes: { fetch(path: string, init?: RequestInit): Promise<Response>; websocket(path: string): WebSocket };
   /** The window this module is shown in: its panels, and the settings window. */
   platform: {
-    panels: { open(input: { type: string; state?: Json }): Promise<PanelRef>; openTarget(target: { module: string; panelType: string; objectId: string }): Promise<PanelRef>; list(type?: string): PanelRef[]; active(type?: string): PanelRef | null; activate(ref: PanelRef): void; close(ref: PanelRef): Promise<void>; setStatus(ref: PanelRef, value: PanelStatus): void };
+    panels: { open(input: { type: string; state?: Json }): Promise<PanelRef>; openTarget(target: { module: string; panelType: string; objectId: string; tabKey?: string }): Promise<PanelRef>; list(type?: string): PanelRef[]; active(type?: string): PanelRef | null; activate(ref: PanelRef): void; close(ref: PanelRef): Promise<void>; setStatus(ref: PanelRef, value: PanelStatus): void };
     settings: { open(section?: string): void };
   };
   onDispose(dispose: () => void | Promise<void>): void;

@@ -55,11 +55,11 @@ export function useFramePanels(ref: MutableRefObject<WorkspaceState | null>, com
     if (!ready) return;
     const mounted = (ref: PanelRef) => { if (kernel.panels.get(ref.panelId)?.ref.mountId !== ref.mountId) throw failure("target_gone"); };
     kernel.shell = {
-      open: async (type: string, state: Json): Promise<PanelRef> => {
+      open: async (type: string, state: Json, tabBeside?: string): Promise<PanelRef> => {
         const declared = kernel.panelType(type);
         if (!declared) throw failure("unavailable");
         const id = `module-${crypto.randomUUID()}`;
-        const panel: ShellPanel = { id, kind: `module:${declared.owner}`, title: declared.spec.title, state: { panelType: type, state } };
+        const panel: ShellPanel = { id, tabBeside, kind: `module:${declared.owner}`, title: declared.spec.title, state: { panelType: type, state } };
         const before = ref.current!;
         let stop = () => undefined as void;
         let timer: ReturnType<typeof setTimeout> | undefined;

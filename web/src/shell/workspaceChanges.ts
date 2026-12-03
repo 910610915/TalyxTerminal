@@ -8,7 +8,8 @@ export interface ShellPanel {
   kind: string;
   title: string;
   state?: unknown;
-  /** Placement asked for by an AI opening the panel; read once, when it is added. */
+  /** Existing panel whose tab strip receives this panel on first insertion. */
+  tabBeside?: string;
 }
 
 /** An open workspace as its frame holds it. */

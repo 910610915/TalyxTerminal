@@ -154,7 +154,7 @@ describe("panels", () => {
     kernel.setDefinitions([definitionChart]);
     const acceptInstrument = vi.fn(async (id: string) => id.startsWith("instrument:"));
     await kernel.activate(definitionChart, ctx => ctx.panels.provide("main", () => ({ dispose() {}, openTarget: acceptInstrument })));
-    const open = vi.fn(async () => mount(kernel, "chart.main", "new").ref);
+    const open = vi.fn(async (_type: string, state: Json) => mount(kernel, "chart.main", crypto.randomUUID(), state).ref);
     kernel.shell = { open, activate: vi.fn(), close: vi.fn(async () => undefined), settings: vi.fn() };
     mount(kernel, "chart.main", "first");
     const second = mount(kernel, "chart.main", "second");
@@ -163,6 +163,11 @@ describe("panels", () => {
     expect(await kernel.openTarget(target)).toEqual(second.ref);
     expect(acceptInstrument).toHaveBeenCalledWith(target.objectId);
     expect(open).not.toHaveBeenCalled();
+    const newTab = await kernel.openTarget({ ...target, tabKey: target.objectId });
+    expect(open).toHaveBeenCalledWith("chart.main", { objectId: target.objectId }, second.ref.panelId);
+    expect(await kernel.openTarget({ ...target, tabKey: target.objectId })).toEqual(newTab);
+    expect(open).toHaveBeenCalledTimes(1);
+    open.mockClear();
     await kernel.openTarget({ ...target, objectId: "watchlist:other" });
     expect(open).toHaveBeenCalledTimes(1);
   });
