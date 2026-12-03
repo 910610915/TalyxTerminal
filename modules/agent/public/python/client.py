@@ -26,6 +26,10 @@ class AgentClient:
         """Read or change Agent connections, models, search, defaults, instructions, memories and budgets. Returns the result."""
         return await self.ctx.call("agent.configure", input, workspace=workspace)
 
+    async def review_quant_run(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Open or create the Agent analysis of a finished Quant run in this workspace. Returns the result."""
+        return await self.ctx.call("agent.review_quant_run", input, workspace=workspace)
+
     async def search_web(self, input: dict, *, workspace: str | None = None) -> Any:
         """Search current sources or read an exact HTTP(S) page. mode=search requires query and optionally objective; Returns the result."""
         return await self.ctx.call("agent.search_web", input, workspace=workspace)

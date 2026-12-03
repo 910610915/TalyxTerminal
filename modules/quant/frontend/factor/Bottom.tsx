@@ -1,3 +1,4 @@
+import { ReviewRunButton } from "../shared/ReviewRunButton";
 /* Under the result on a factor's Work: every run, the values of one day, and the library factors most like this one. */
 import { t } from "../i18n";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -85,7 +86,7 @@ export function RunsView({runs, mode, selected, compared, ticked, futureOf, onSe
           {numbers && !future && numbers.rankIc != null && <span className="fx-hz" data-on={numbers.holding !== 5 ? "" : undefined}>{numbers.holding}D</span>}</>,
         t: show(numbers?.t, value => nf(value, 2)), longShortNet: <span className={future ? undefined : tone(numbers?.longShortNet)}>{show(numbers?.longShortNet, value => pc(value, 2))}</span>,
         turnover: run.kind === "heldout" ? "" : show(numbers?.turnover, value => pct(value, 0)), names: show(numbers?.names, value => nf(value, 0)),
-        tags: TAGS(run, future),
+        tags: <>{TAGS(run, future)} <ReviewRunButton runId={run.id} state={run.state} /></>,
         star: <button type="button" className="fx-star" data-on={run.starred ? "" : undefined} title={run.starred ? t("Kept: its values by day stay") : t("Keep")}
           onClick={event => {event.stopPropagation(); onStar(run);}}><TxIcon name="star" /></button>,
       },

@@ -1,3 +1,4 @@
+import { ReviewRunButton } from "../shared/ReviewRunButton";
 /* A strategy's Work: one row of key numbers (each with its change against the run it is compared with), the main picture with the checks folded into its head, and what the run says
    when it did nothing, stopped or failed. The tables under it belong to the page. */
 import { t } from "../i18n";
@@ -152,7 +153,7 @@ export function runRows(runs: StrategyRunRow[], selected: string | null, compare
     // The number stands alone in its column so the numbers line up; what kind of run it is leads its change.
     n: <>{run.starred ? "★ " : ""}#{run.number}</>,
     when: when(run.createdAt), changes: <>{run.tags.includes("notebook") && <TxTag tone="muted">{t("Notebook")}</TxTag>}{run.kind !== "backtest" && <TxTag tone="muted">{run.kind === "heldout" ? t("Held-out") : run.kind}</TxTag>}
-      {run.sweep ? sweepLine(run.sweep, run.kind, run.state) : run.changes.length ? run.changes.map(change => what(change, parameters)).join(", ") : run.number === 1 ? t("first run") : t("no changes")}</>,
+      <ReviewRunButton runId={run.id} state={run.state} /> {run.sweep ? sweepLine(run.sweep, run.kind, run.state) : run.changes.length ? run.changes.map(change => what(change, parameters)).join(", ") : run.number === 1 ? t("first run") : t("no changes")}</>,
     total: run.stats?.totalReturn == null ? "" : <span className={tone(run.stats.totalReturn)}>{pc(run.stats.totalReturn, 1)}</span>,
     costs: run.stats?.costsAYear == null ? "" : (run.stats.costsAYear ? "−" : "") + pct(run.stats.costsAYear, 1),
     cagr: run.stats?.cagr == null ? "" : <span className={tone(run.stats.cagr)}>{pc(run.stats.cagr, 1)}</span>, sharpe: run.stats?.sharpe == null ? "" : nf(run.stats.sharpe, 2),

@@ -1,3 +1,4 @@
+import { ReviewRunButton } from "../shared/ReviewRunButton";
 import { UnexpectedRun } from "../shared/UnexpectedRun";
 /* The selected run on a factor's Work: its key numbers, the groups chart, IC by holding days and the checks; or, in its place,
    the run in progress, a run that stopped, a sweep or a held-out validation. */
@@ -150,7 +151,7 @@ export function NormalBlock({run, numbers, checks, figures, notes, compared, run
     {head ?? <div className="fx-lhead"><b>#{run.number}</b>{run.version !== null && <TxTag tone="version">v{run.version}</TxTag>}<span>{when(run.createdAt)}</span>
       <span className="fx-t3">{secondsText(run.seconds)}</span>{run.resultsProgress != null && <span className="fx-livetag"><TxLive label={t("Results")} value={run.resultsProgress} /></span>}
       <VsPicker run={run} compared={comparedRun} runs={runs} onCompare={handlers.compare} missing={comparisonMissing} /><DataNotes notes={notes} />
-      <span className="tx-spacer" /><UseMenu run={run} label={`#${run.number}`} onCreate={handlers.create} onNotebook={handlers.notebook} /><PublishButton run={run} onPublish={handlers.publish} /></div>}
+      <ReviewRunButton runId={run.id} state={run.state} /><span className="tx-spacer" /><UseMenu run={run} label={`#${run.number}`} onCreate={handlers.create} onNotebook={handlers.notebook} /><PublishButton run={run} onPublish={handlers.publish} /></div>}
     {numbers.days === 0 && <div className="fx-note" role="status"><span className="fx-dot" /><span>{t("Too few names a day for a cross-sectional test: {names}", { names: nf(numbers.names, 0) })}</span></div>}
     <div className="fx-stats" data-void={voided ? "" : undefined}><TxKeyNumbers columns={6} items={keyNumbers(numbers, comparedRun, run, handlers.go, comparison)} /></div>
     <div className="fx-frow">

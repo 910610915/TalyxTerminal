@@ -45,6 +45,10 @@ configure: {
 input: SettingsInput
 output: (OperationResult | ResultFile)
 }
+review_quant_run: {
+input: QuantReviewInput
+output: QuantReviewResult
+}
 search_web: {
 input: SearchWebInput
 output: {
@@ -356,6 +360,12 @@ op: "memory_delete"
 memoryId: string
 expectedRevision: number
 }
+export interface QuantReviewInput {
+runId: string
+}
+export interface QuantReviewResult {
+conversationId: string
+}
 export interface SearchWebInput {
 mode: ("search" | "page")
 query?: (string | null)
@@ -372,7 +382,7 @@ export interface Empty {
 }
 
 export const MODULE = "agent";
-export const ACTIONS = ["bot", "chat", "configure", "search_web"] as const;
+export const ACTIONS = ["bot", "chat", "configure", "review_quant_run", "search_web"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = [] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

@@ -436,6 +436,25 @@
     }
    ]
   },
+  "review_quant_run": {
+   "description": "Open or create the Agent analysis of a finished Quant run in this workspace.",
+   "effects": [
+    "write",
+    "external"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/QuantReviewInput"
+   },
+   "output": {
+    "$ref": "#/$defs/QuantReviewResult"
+   },
+   "examples": [
+    {
+     "runId": "run-example"
+    }
+   ]
+  },
   "search_web": {
    "description": "Search current sources or read an exact HTTP(S) page. mode=search requires query and optionally objective;\nmode=page requires url. Uses the configured search source or supported provider search and records its actual\nusage; errors never switch sources. Cite observed URLs directly as Markdown links. Oversized results include a\nfile reference for the full payload. Examples: {\"mode\":\"search\",\"query\":\"BTC market news\"};\n{\"mode\":\"page\",\"url\":\"https://example.org/report\"}.",
    "effects": [
@@ -1690,6 +1709,35 @@
     "op"
    ],
    "title": "PutModel",
+   "type": "object"
+  },
+  "QuantReviewInput": {
+   "additionalProperties": false,
+   "properties": {
+    "runId": {
+     "minLength": 1,
+     "title": "Runid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "runId"
+   ],
+   "title": "QuantReviewInput",
+   "type": "object"
+  },
+  "QuantReviewResult": {
+   "additionalProperties": false,
+   "properties": {
+    "conversationId": {
+     "title": "Conversationid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "conversationId"
+   ],
+   "title": "QuantReviewResult",
    "type": "object"
   },
   "ReadChat": {

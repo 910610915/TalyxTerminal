@@ -40,6 +40,23 @@ class SearchWebInput(Model):
     url: Annotated[str, Field(min_length=1)] | None = None
 
 
+class QuantReviewInput(Model):
+    runId: Annotated[str, Field(min_length=1)]
+
+
+class QuantReviewResult(Model):
+    conversationId: str
+
+
+@module.action(effects=["write", "external"], examples=[{"runId": "run-example"}])
+async def review_quant_run(input: QuantReviewInput, call: Call) -> QuantReviewResult:
+    """Open or create the Agent analysis of a finished Quant run in this workspace."""
+    if not call.workspace_id:
+        raise ContractError("invalid_target", t("Open a workspace before using a conversation"))
+    chat_id = await service.bots.worker.quant_reviews.manual(call.workspace_id, input.runId)
+    return QuantReviewResult(conversationId=chat_id)
+
+
 class ConversationChanged(Model):
     conversationId: Annotated[str, Field(min_length=1)]
     workspaceId: Annotated[str, Field(min_length=1)]

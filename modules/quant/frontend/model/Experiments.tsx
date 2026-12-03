@@ -1,3 +1,4 @@
+import { ReviewRunButton } from "../shared/ReviewRunButton";
 /* The experiment table: one row a training run, a batch folded together, sorted by the test Rank IC; what a run that is not done shows in place of its numbers. */
 import { dataActivity, type DataProgress } from "../RunActivity";
 import { t } from "../i18n";
@@ -68,7 +69,7 @@ export function Experiments({list, runs, selectedId, compareId, ticked, filter, 
     const m = run.metrics ?? {};
     const what = <span className="mx-what"><span>{algoLabel(run.algo)} · {run.label}</span>{differences(run, base(compareId)) && <span className="mx-diff"> {differences(run, base(compareId))}</span>}
       {run.overrideFrom && Object.keys(run.overrides).length > 0 && <span className="mx-t3">{t(" changed from window {overrideFrom}: {changes}", { overrideFrom: run.overrideFrom, changes: Object.entries(run.overrides).map(([key, value]) => `${key.replace(/^(lgb|xgb|cat)_/, "")} ${String(value)}`).join(", ") })}</span>}
-      {run.published && <TxTag tone="version">v{run.published.version}</TxTag>}{run.heldOut && <TxTag tone="muted">{t("Held-out")}</TxTag>}
+      <ReviewRunButton runId={run.id} state={run.state} />{run.published && <TxTag tone="version">v{run.published.version}</TxTag>}{run.heldOut && <TxTag tone="muted">{t("Held-out")}</TxTag>}
       {run.kind === "combine" && <span className="mx-t3">{t(" mean of {combinedFromCount}", { combinedFromCount: run.combinedFrom?.length ?? 0 })}</span>}</span>;
     const isIc = run.algo === "igmtf" || run.algo === "hist" || run.algo === "tra"
       || (run.algo === "add" && (!run.params?.nn_metric || run.params.nn_metric === "ic" || run.params.nn_metric === "ric"))

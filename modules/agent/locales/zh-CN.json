@@ -1,4 +1,5 @@
 {
+  "Wait for the Quant run to finish before requesting analysis.": "请等待量化运行结束后再请求解析。",
   "Analyze the attached image(s).": "请分析所附图片。",
   "Paste a PNG, JPEG or WebP image.": "请粘贴 PNG、JPEG 或 WebP 格式的图片。",
   "Analyze completed Quant runs in a new chat": "量化完成后在新对话中解析结果",

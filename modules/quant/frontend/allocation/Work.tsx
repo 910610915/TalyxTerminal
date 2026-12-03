@@ -1,3 +1,4 @@
+import { ReviewRunButton } from "../shared/ReviewRunButton";
 import { UnexpectedRun } from "../shared/UnexpectedRun";
 /** The allocation's Work view: the run shown and its key numbers, this period beside every period, the allocation's own checks and the runs. A failed run shows its reason with the way to
     the setting; a stopped run the periods kept. Everything comes from the run record and its work.json. */
@@ -81,7 +82,7 @@ export function RunsTable({ runs, selected, compared, onRow, onStar, write }: { 
   };
   const rows: TxRunRow[] = runs.map(standing).filter((run): run is AllocationRun => run !== null).map(run => {
     const sweep = run.sweep ? sweeps.get(run.sweep.id)! : null;
-    const tags = <span className="al-tags">{sweep && <TxTag>{t("Sweep")}</TxTag>}{run.runKind === "heldout" && <TxTag icon="lock">{t("Held-out")}</TxTag>}{onStar && <button type="button" className="al-starbtn" aria-pressed={run.starred} title={run.starred ? t("Kept") : t("Keep")} onClick={event => {event.stopPropagation(); onStar(run);}}><TxIcon name="star" className={run.starred ? "al-star" : undefined} /></button>}</span>;
+    const tags = <span className="al-tags"><ReviewRunButton runId={run.id} state={run.state} />{sweep && <TxTag>{t("Sweep")}</TxTag>}{run.runKind === "heldout" && <TxTag icon="lock">{t("Held-out")}</TxTag>}{onStar && <button type="button" className="al-starbtn" aria-pressed={run.starred} title={run.starred ? t("Kept") : t("Keep")} onClick={event => {event.stopPropagation(); onStar(run);}}><TxIcon name="star" className={run.starred ? "al-star" : undefined} /></button>}</span>;
     const values = ["queued", "preparing", "running"].includes(run.state) && run.progress?.of ? { cagr: <TxLive label={t("{done} of {of} periods", { done: run.progress.done, of: run.progress.of })} value={run.progress.done / run.progress.of} /> } : run.metrics ? metricCells(run.metrics) : {};
     return { id: run.id, selected: run.id === selected, compared: run.id === compared, checked: run.id === compared, cells: { n: sweep ? t("Sweep #{number}", { number: run.number }) : `#${run.number}`, t: when(run.createdAt), chg: sweep ? (sweepSummary(runs, run) ?? t("{count} cells", { count: sweep.length })) : changeText(run, write), ...values, tags,
       // One word for the state, its reason on hover (the backend's generic failure title "stopped" read as a run stopped by hand, beside a second "Failed" tag).

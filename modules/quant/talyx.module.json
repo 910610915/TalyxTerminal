@@ -12,6 +12,7 @@
   },
   "requires": {
     "market": {},
+    "agent": {"optional": true},
     "chart": {"optional": true},
     "developer": {
       "optional": true

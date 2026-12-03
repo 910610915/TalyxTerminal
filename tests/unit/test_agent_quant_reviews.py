@@ -1,5 +1,8 @@
 import asyncio
 
+import pytest
+from talyx_sdk import ContractError
+
 from langchain_core.messages import AIMessage
 
 from tests.unit.test_agent_runtime import WORKSPACE, agent, settled
@@ -12,9 +15,9 @@ def test_quant_result_creates_one_completed_chat(tmp_path):
             event = {"type": "quant.research_completed", "workspaceId": WORKSPACE,
                      "payload": {"state": "completed", "runId": "run-example"}}
             async def read(name, value, *, workspace=None):
-                if name == "quant.read_run":
-                    assert workspace == WORKSPACE and value == {"runId": "run-example"}
-                    return {"objectName": "Momentum", "number": 4, "runId": value["runId"], "numbers": {"rankIc": 0.0198}}
+                if name == "platform.ai.call" and value["action"] == "quant.read_run":
+                    assert value["workspaceId"] == WORKSPACE and value["input"] == {"runId": "run-example"}
+                    return {"result": {"objectName": "Momentum", "number": 4, "runId": "run-example", "numbers": {"rankIc": 0.0198}}}
                 return await platform.call(name, value, workspace=workspace)
             service.ctx.call = read
             await reviews.consume(WORKSPACE, {**event, "payload": {"state": "failed", "runId": "failed"}}, "a")
@@ -31,4 +34,44 @@ def test_quant_result_creates_one_completed_chat(tmp_path):
             await reviews.consume(WORKSPACE, {**event, "payload": {"state": "completed", "runId": "off"}}, "c")
             assert len(service.store.list(WORKSPACE)["items"]) == 1
             assert reviews.store.db.execute("SELECT cursor FROM quant_review_cursor").fetchone()[0] == "c"
+    asyncio.run(check())
+
+
+def test_history_uses_selected_run_once_and_reopens_legacy_chat(tmp_path):
+    async def check():
+        async with agent(tmp_path, [AIMessage(content="Historical analysis")]) as (service, _):
+            reviews = service.bots.worker.quant_reviews
+            service.store.configure_defaults({"quantRunAnalysis": False}, WORKSPACE)
+            async def read(name, args, *, workspace=None):
+                assert name == "platform.ai.call" and args["action"] == "quant.read_run"
+                assert args["workspaceId"] == WORKSPACE and args["input"] == {"runId": "history-4"}
+                return {"result": {"state": "completed", "runId": "history-4", "number": 4, "objectName": "Momentum",
+                                   "numbers": {"rankIc": 0.0198}}}
+            service.ctx.call = read
+            first, second = await asyncio.gather(*(reviews.manual(WORKSPACE, "history-4") for _ in range(2)))
+            assert first == second
+            snapshot = await settled(service, first)
+            assert "0.0198" in str(snapshot)
+            with service.store.transaction():
+                service.store.db.execute("UPDATE quant_review_runs SET conversation=NULL")
+            assert await reviews.manual(WORKSPACE, "history-4") == first
+            assert len(service.store.list(WORKSPACE)["items"]) == 1
+    asyncio.run(check())
+
+
+def test_history_explains_failure_and_waits_for_running_task(tmp_path):
+    async def check():
+        async with agent(tmp_path, [AIMessage(content="Failure explained")]) as (service, _):
+            reviews = service.bots.worker.quant_reviews
+            async def read(name, args, *, workspace=None):
+                assert name == "platform.ai.call" and args["action"] == "quant.read_run"
+                run_id = args["input"]["runId"]
+                return {"result": {"state": run_id, "runId": run_id, "failure": {"message": "too few symbols"}}}
+            service.ctx.call = read
+            with pytest.raises(ContractError):
+                await reviews.manual(WORKSPACE, "running")
+            cid = await reviews.manual(WORKSPACE, "failed")
+            snapshot = await settled(service, cid)
+            assert "too few symbols" in str(snapshot) and "未完成" in str(snapshot)
+            assert len(service.store.list(WORKSPACE)["items"]) == 1
     asyncio.run(check())
