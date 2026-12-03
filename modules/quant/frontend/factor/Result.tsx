@@ -232,14 +232,25 @@ function Stages({run, rows, failed}: {run: FactorRun; rows: FetchRow[]; failed: 
   // The time left is the current count's own (one estimate over four counts went 0:43 -> 7:23 -> 0:09).
   const inPhase = data?.phaseStartedAt ? (Date.now() - data.phaseStartedAt) / 1000 : seconds;
   const left = data && data.state === "running" && done > 0 && total > done ? inPhase / done * (total - done) : null;
+  const phase = data?.step ?? data?.phase;
+  const pricePass = phase === "indexPrices" || phase === "prices";
+  const showPass = pricePass && data?.state !== "done";
+  const passHint = phase === "indexPrices"
+    ? t("Price history helps identify past constituents. Next, check which instruments can be used in the run.")
+    : run.settings.data.index
+      ? t("Constituents have been checked. This stage counts instruments again, reuses local bars and fills gaps before export.")
+      : t("This stage reuses local bars and fills gaps before export.");
   const counted = {members: t("Index membership"), indexPrices: t("names fetched"), names: t("names checked"), prices: t("names fetched"), export: t("series exported"), checking: t("names' prices checked")}[data?.phase ?? "prices"];
   const state = (step: typeof data, fail = false): "on" | "done" | "fail" | "next" => !step ? "next" : step.state === "done" ? "done" : step.state === "failed" || fail ? "fail" : "on";
   return <div className="fx-stages">
     {run.progress?.queue ? <Stage state="on" name={t("Queued")} what={<span>{run.progress.queue === 1 ? t("next in Quant's queue") : t("{queue} in Quant's queue", { queue: run.progress.queue })}</span>} /> : null}
-    <Stage state={failed ? "fail" : state(data)} name={t("Fetch prices")} what={<>{total ? (failed ? t.rich("{done} of {total} {counted}, stopped", { done: <span className="fx-num">{done}</span>, total, counted }) : t.rich("{done} of {total} {counted} through Market", { done: <span className="fx-num">{done}</span>, total, counted })) : failed ? t("stopped") : t("through Market")}
+    <Stage state={failed ? "fail" : state(data)} name={showPass ? dataActivity({step: phase}).stage : t("Fetch prices")} what={<>{pricePass && total > 0
+      ? t.rich("Processed {done} / {total} instruments in this stage", {done: <span className="fx-num">{done}</span>, total})
+      : total ? (failed ? t.rich("{done} of {total} {counted}, stopped", { done: <span className="fx-num">{done}</span>, total, counted }) : t.rich("{done} of {total} {counted} through Market", { done: <span className="fx-num">{done}</span>, total, counted })) : failed ? t("stopped") : t("through Market")}
       {none > 0 && <><span className="fx-t4">·</span><span className="fx-watch">{t("{none} without prices", { none })}</span></>}{data?.detail && !failed && <span className="fx-t3">{data.detail}</span>}</>}
       side={!failed && data && data.state === "running" ? <><span className="fx-bar"><i style={{width: `${total ? Math.round(done / total * 100) : 0}%`}} /></span>
         <span className="fx-num fx-t3">{elapsed(seconds)}</span>{left !== null && <span className="fx-t3">{t("about {left} left", { left: elapsed(left) })}</span>}</> : data?.seconds ? <span className="fx-num fx-t3">{elapsed(data.seconds)}</span> : null} />
+    {showPass && data?.state === "running" && !failed && <p className="fx-t3">{passHint}</p>}
     {facts && <Stage state={state(facts)} name={facts.step ? dataActivity(facts).stage : t("Industry and shares")} what={facts.state === "running" ? <>{t.rich("{done} of {total}", { done: <span className="fx-num">{facts.done ?? 0}</span>, total: facts.total ?? total })}<span className="fx-t3">{facts.providers?.join(", ") || t("from Market's research facts")}</span></> : null}
       side={facts.seconds ? <span className="fx-num fx-t3">{elapsed(facts.seconds)}</span> : facts.startedAt ? <span className="fx-num fx-t3">{elapsed((Date.now() - facts.startedAt) / 1000)}</span> : null} />}
     <Stage state={failed ? "next" : state(compute)} name={t("Compute values")} what={failed ? <span className="fx-t4">{t("not run")}</span> : null} side={compute?.seconds ? <span className="fx-num fx-t3">{secondsText(compute.seconds)}</span> : null} />

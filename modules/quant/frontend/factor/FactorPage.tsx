@@ -56,7 +56,7 @@ function progressOf(run: FactorRun): {stage: string; count?: string; value: numb
   if (!now) return {stage: t("Starting"), value: null};
   const words: Record<string, string> = {code: t("Saving the code"), data: t("Fetching prices"), facts: t("Fetching industry and shares"), environment: t("Starting the research process"),
     compute: t("Computing values"), numbers: run.kind === "sweep" ? t("Testing combinations") : t("Groups, IC, checks"), future: t("Checking for future data")};
-  if (now.step) return dataActivity(now);
+  if (now.step || now.phase) return dataActivity({...now, step: now.step ?? now.phase});
   const count = now.total ? `${now.done ?? 0} / ${now.total}` : undefined;
   return {stage: words[now.name] ?? now.name, count, value: now.total ? (now.done ?? 0) / now.total : null};
 }
@@ -330,7 +330,7 @@ export function FactorPage({ctx, api, detail, onDetail, state, update, title, me
     if (id === "run") setDraft({...draft, text: {}});
   };
   const now = useNow(active !== null);
-  const steps: TxRunStep[] | undefined = active?.progress?.steps.map(step => ({label: stepLabel(step.name), state: step.state === "done" ? "done" : "now",
+  const steps: TxRunStep[] | undefined = active?.progress?.steps.map(step => ({label: step.name === "data" && (step.step || step.phase) ? dataActivity({...step, step: step.step ?? step.phase}).stage : stepLabel(step.name), state: step.state === "done" ? "done" : "now",
     time: step.seconds != null ? elapsed(step.seconds) : step.startedAt ? elapsed(Math.max(0, now - step.startedAt) / 1000) : undefined}));
   const progress = active ? progressOf(active) : null;
   const activeStep = active?.progress?.steps?.slice().reverse().find(step => step.state === "running");

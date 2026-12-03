@@ -12,8 +12,8 @@ export interface DataProgress {
 }
 
 const phases: Record<string, string> = {
-  inputs: t("Preparing model inputs"), members: t("Fetching index members"), indexPrices: t("Fetching constituent prices"),
-  names: t("Checking instruments"), prices: t("Fetching prices"), checking: t("Checking price coverage"),
+  inputs: t("Preparing model inputs"), members: t("Fetching index members"), indexPrices: t("Checking historical constituent identities"),
+  names: t("Checking instruments"), prices: t("Checking bars and filling gaps"), checking: t("Checking price coverage"),
   export: t("Exporting data"), facts: t("Fetching industry and shares"), classification: t("Downloading industry classifications"),
   readIndustry: t("Reading stored classifications"), shares: t("Downloading shares outstanding"), readShares: t("Reading stored share counts"), snapshot: t("Verifying the data snapshot"),
   environment: t("Preparing the environment"), compute: t("Computing values"), numbers: t("Groups, IC, checks"),

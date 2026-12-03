@@ -94,6 +94,16 @@ describe("Factor Work: the page says nothing the data does not", () => {
     expect(heldOutUsedLine(0)).toBeNull();
     expect(heldOutUsedLine(null)).toBeNull();
   });
+  it("explains why index price preparation has a fresh instrument counter", () => {
+    for (const phase of ["indexPrices", "prices"] as const) {
+      const current = run({state: "running", stage: "data", settings: {...run().settings, data: {index: {instrument: {} as never}}},
+        progress: {startedAt: 0, steps: [{name: "data", state: "running", phase, total: 637, done: 108}]}});
+      const markup = html(createElement(RunningBlock, {run: current, rows: [], universe: () => "CSI 300", last: null, handlers: handlers()}));
+      expect(markup).toContain(phase === "indexPrices" ? "Checking historical constituent identities" : "Checking bars and filling gaps");
+      expect(markup).toContain(phase === "indexPrices" ? "Price history helps identify past constituents" : "This stage counts instruments again");
+      expect(markup).toContain("637 instruments in this stage");
+    }
+  });
   it("a running run shows the universe it runs, not the factor's current one", () => {
     const lists = [{id: "watch", name: "Watch", count: 5}] as never;  // the list has 5 names now
     const running = run({state: "running", settings: {...run().settings, data: {list: "watch", timeframe: "1d", since: "2024-01-01", until: "2026-11-05"}}, data: {requested: 12}});
