@@ -188,7 +188,11 @@ function Library({ data }: { data: ReturnType<typeof usePanelData> }) {
     && (show === "all" || (show === "attention" ? attention(series) : series.status === "delisted")));
   const listing = set !== null || words.length > 0;
   const detail = scope.find(series => series.id === open);
-  const chosen = scope.filter(series => selected.has(series.id));
+  const chosen = filtered.filter(series => selected.has(series.id));
+  const selectVisible = () => {
+    setSelected(new Set(filtered.map(row => row.id)));
+    setOpen(null);
+  };
   const exportScope = chosen.length > 1 ? chosen : set ? scope : chosen;
   const updatable = chosen.length ? chosen.some(row => !row.importId) : set ? set.group !== "imported" : datasets.some(item => item.group !== "imported");
 
@@ -215,6 +219,11 @@ function Library({ data }: { data: ReturnType<typeof usePanelData> }) {
   };
   const keys = (event: KeyboardEvent) => {
     if (!listing) return;
+    if (set && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      selectVisible();
+      return;
+    }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); step(event.key === "ArrowDown" ? 1 : -1); }
     if (event.key === "Escape" && open !== null) setOpen(null);
   };
@@ -305,6 +314,12 @@ function Library({ data }: { data: ReturnType<typeof usePanelData> }) {
           ...(counts.delisted ? [{ value: "delisted" as const, label: t("Delisted {delisted}", { delisted: counts.delisted }) }] : []),
         ]} />
       </div> : null}
+      {set && filtered.length > 0 && <div className="market-show">
+        <TxButton size="sm" onClick={chosen.length === filtered.length ? () => setSelected(new Set()) : selectVisible}>
+          {chosen.length === filtered.length ? t("Clear selection") : t("Select all {count}", {count: filtered.length})}
+        </TxButton>
+        {chosen.length > 0 && <span role="status">{t("{count} selected", {count: chosen.length})}</span>}
+      </div>}
       <SeriesTable rows={filtered} all={scope} set={set} narrow={!!detail} selected={selected} onPick={pick} onChart={series => openInChart(ctx, series)} />
       {filtered.length === 0 && (loaded?.key === key ? <TxEmpty title={words.length ? t("Nothing matches “{query}”", { query: query.trim() }) : t("Nothing here")} />
         : <TxEmpty title={t("Reading the local library")} />)}

@@ -1,4 +1,7 @@
 {
+  "Select all {count}": "全选 {count} 项",
+  "Clear selection": "取消选择",
+  "{count} selected": "已选 {count} 项",
   " · former code {code}": "· 曾用代码 {code}",
   " · former code {code}, until {until}": "· 曾用代码 {code}，截至 {until}",
   " · from {date}": "· 自 {date} 起",
