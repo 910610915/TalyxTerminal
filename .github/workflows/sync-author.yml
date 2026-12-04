@@ -5,8 +5,7 @@ on:
     - cron: '3-58/5 * * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: sync-author-branch
@@ -14,23 +13,152 @@ concurrency:
 
 jobs:
   sync:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      author: ${{ steps.plan.outputs.author }}
+      verify: ${{ steps.plan.outputs.verify }}
+      publish: ${{ steps.plan.outputs.publish }}
     steps:
-      - name: Fast-forward upstream-main to the author's main
+      - id: plan
+        name: Fast-forward the mirror and check what main still needs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git init --bare mirror.git
+          git init --bare --quiet mirror.git
           cd mirror.git
           git remote add upstream https://github.com/TalyxTerminal/TalyxTerminal.git
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           git config credential.https://github.com.helper '!gh auth git-credential'
-          latest=$(git ls-remote --exit-code upstream refs/heads/main | cut -f1)
-          current=$(git ls-remote --exit-code origin refs/heads/upstream-main | cut -f1)
-          if [[ "$latest" == "$current" ]]; then
-            echo "Already synchronized at $current"
+          refs=$(git ls-remote --exit-code origin refs/heads/main refs/heads/upstream-main)
+          base=$(awk '$2 == "refs/heads/main" {print $1}' <<< "$refs")
+          mirror=$(awk '$2 == "refs/heads/upstream-main" {print $1}' <<< "$refs")
+          author=$(git ls-remote --exit-code upstream refs/heads/main | cut -f1)
+          test -n "$base"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "author=$author" >> "$GITHUB_OUTPUT"
+          if [[ "$author" != "$mirror" ]]; then
+            git fetch --no-tags upstream refs/heads/main
+            author=$(git rev-parse FETCH_HEAD)
+            echo "author=$author" >> "$GITHUB_OUTPUT"
+            git push origin "$author:refs/heads/upstream-main"
+          fi
+          common=$(gh api "repos/$GITHUB_REPOSITORY/compare/$author...$base" --jq '.merge_base_commit.sha')
+          if [[ "$common" == "$author" ]]; then
+            echo "main already contains $author" >> "$GITHUB_STEP_SUMMARY"
+            # A manual run also exercises the checks on the installed workflow.
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then echo "verify=true" >> "$GITHUB_OUTPUT"; fi
             exit 0
           fi
-          git fetch --no-tags upstream refs/heads/main:refs/heads/author-main
-          git push origin refs/heads/author-main:refs/heads/upstream-main
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            marker="<!-- talyx-sync:$base:$author -->"
+            reported=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$base/comments" |
+              jq -sr --arg marker "$marker" 'any(.[][]; .user.login == "github-actions[bot]" and (.body | contains($marker)))')
+            if [[ "$reported" == true ]]; then
+              echo "Already reported this blocked merge. Run manually to retry." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "verify=true" >> "$GITHUB_OUTPUT"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: sync
+    if: needs.sync.outputs.verify == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      tree: ${{ steps.merge.outputs.tree }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: merge
+        name: Trial merge (stop on any conflict)
+        shell: bash
+        env:
+          AUTHOR_SHA: ${{ needs.sync.outputs.author }}
+        run: |
+          set -euo pipefail
+          git -c user.name=sync -c user.email=sync@localhost merge --no-ff --no-edit "$AUTHOR_SHA"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check frontend types and workspace behaviour
+        working-directory: web
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npx --no-install playwright install chromium
+          node scripts/typecheck.mjs
+          node scripts/test.mjs src/kernel/registry.test.ts src/shell/ExperienceDockview.test.ts --no-file-parallelism
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: Check incremental daily bars and windowless desktop startup
+        run: uv run --locked --python 3.13 python -m pytest tests/unit/test_market_cn.py tests/platform/test_desktop.py::test_windowless_desktop_passes_its_log_to_the_owned_host
+
+  publish:
+    needs: [sync, verify]
+    if: needs.sync.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.base }}
+          fetch-depth: 0
+      - name: Publish exactly the tested tree
+        env:
+          BASE: ${{ needs.sync.outputs.base }}
+          AUTHOR_SHA: ${{ needs.sync.outputs.author }}
+          TESTED_TREE: ${{ needs.verify.outputs.tree }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main upstream-main
+          if [[ $(git rev-parse origin/main) != "$BASE" || $(git rev-parse origin/upstream-main) != "$AUTHOR_SHA" ]]; then
+            echo "A branch advanced during the checks. The next run will use the new heads." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          tree=$(git merge-tree --write-tree "$BASE" "$AUTHOR_SHA")
+          test "$tree" = "$TESTED_TREE"
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit-tree "$tree" -p "$BASE" -p "$AUTHOR_SHA" -m "Merge upstream-main into main")
+          git push origin "$commit:refs/heads/main"
+          echo "Merged $AUTHOR_SHA as $commit." >> "$GITHUB_STEP_SUMMARY"
+
+  notify:
+    needs: [sync, verify, publish]
+    if: failure() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Notify the repository owner once per pair of commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.sync.outputs.base || github.sha }}
+          AUTHOR_SHA: ${{ needs.sync.outputs.author || 'unknown' }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          path="repos/$GITHUB_REPOSITORY/commits/$BASE/comments"
+          marker="<!-- talyx-sync:$BASE:$AUTHOR_SHA -->"
+          reported=$(gh api --paginate "$path" |
+            jq -sr --arg marker "$marker" 'any(.[][]; .user.login == "github-actions[bot]" and (.body | contains($marker)))')
+          if [[ "$reported" != true ]]; then
+            body=$(printf '@%s 上游自动合并已暂停。请查看[本次运行日志](%s/%s/actions/runs/%s)，检查冲突文件或失败的步骤。修复后可在 Actions 手动重试。\n\n主分支 `%s`，作者提交 `%s`。\n\n%s' \
+              "$OWNER" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$BASE" "$AUTHOR_SHA" "$marker")
+            gh api --method POST "$path" -f body="$body" --silent
+          fi
