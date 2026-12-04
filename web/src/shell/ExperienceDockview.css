@@ -48,6 +48,13 @@
 
 /* ── Dividers: a 1px line; the grip lights only while hovered or dragged ─────────────────────── */
 .talyx-dock-theme .dv-sash { position: absolute; }
+.talyx-divider-guide {
+  position: fixed;
+  z-index: 10000;
+  pointer-events: none;
+  background: var(--tx-text-3);
+  will-change: transform;
+}
 .talyx-dock-theme .dv-sash::after {
   content: "";
   position: absolute;

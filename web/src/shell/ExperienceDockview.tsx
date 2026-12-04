@@ -229,7 +229,18 @@ export function ExperienceDockview({
           existing.api.updateParameters({ panel });
           return;
         }
-        const tabAnchor = panel.tabBeside ? api.getPanel(panel.tabBeside) : undefined;
+        let tabAnchor = panel.tabBeside ? api.getPanel(panel.tabBeside) : undefined;
+        const target = (panel.state as { state?: { objectId?: string } } | null)?.state?.objectId;
+        if (panel.kind === "module:chart" && (tabAnchor || (typeof target === "string" && target.startsWith("chart:")))) {
+          // Prefer the existing chart strip even if an older result left a lone chart in another split.
+          // Equally populated strips retain the kernel's most recently focused chart.
+          const chartsIn = (group: DockviewGroupPanel) => group.panels.filter(p => p.params?.panel?.kind === panel.kind);
+          let count = tabAnchor ? chartsIn(tabAnchor.group).length : 0;
+          for (const group of api.groups) {
+            const charts = chartsIn(group);
+            if (charts.length > count) { tabAnchor = charts[0]; count = charts.length; }
+          }
+        }
         const referencePanel = tabAnchor ?? api.activePanel ?? api.panels[api.panels.length - 1];
         api.addPanel({
           id: panel.id,

@@ -162,28 +162,90 @@ export function usePanelDrag(hostRef: RefObject<HTMLDivElement | null>, land: (a
   return { hint, beginDrag };
 }
 
-/** Dividers: held at the minimum while dragged, evened out on a double-click. */
+/** The minimum along the dragged axis adds across a split and takes the widest/tallest child across the other axis. */
+function dividerMinimum(view: HTMLElement, horizontal: boolean): number {
+  const extent = horizontal ? view.clientWidth : view.clientHeight;
+  if (!extent) return 0;
+  const split = view.querySelector(":scope > .dv-branch-node > .dv-split-view-container");
+  if (!split) return Math.min(extent, horizontal ? DOCK_MIN.width : DOCK_MIN.height);
+  const children = split.querySelectorAll<HTMLElement>(":scope > .dv-view-container > .dv-view");
+  const minima = Array.from(children, child => dividerMinimum(child, horizontal));
+  return split.classList.contains("dv-horizontal") === horizontal
+    ? minima.reduce((total, n) => total + n, 0) : Math.max(0, ...minima);
+}
+
 export function useDividers(hostRef: RefObject<HTMLDivElement | null>, apiRef: RefObject<DockviewApi | null>) {
+  const cancelDrag = useRef<(() => void) | null>(null);
   /* ── Dividers ─────────────────────────────────────────────────────────────────────────────────────────────────
      While a divider is dragged each group is held at the minimum (or its size, if already smaller), so nothing can be
      dragged out of sight; afterwards they are free again so the window scales the layout by proportion. Double-click
      shares the space between the two sides evenly. */
   const holdGroupsForDivider = useCallback((event: PointerEvent) => {
     const api = apiRef.current;
-    if (!api || !(event.target instanceof Element) || !event.target.closest(".dv-sash")) return;
+    const sash = event.target instanceof Element ? event.target.closest<HTMLElement>(".dv-sash.dv-enabled") : null;
+    const split = sash?.parentElement?.parentElement;
+    if (!api || !sash || !split || event.button !== 0 || !event.isPrimary) return;
+    cancelDrag.current?.();
+    const doc = sash.ownerDocument, win = doc.defaultView!;
+    const horizontal = split.classList.contains("dv-horizontal");
+    const start = horizontal ? event.clientX : event.clientY;
+    const index = Array.from(sash.parentElement!.children).indexOf(sash);
+    const views = Array.from(split.querySelectorAll<HTMLElement>(":scope > .dv-view-container > .dv-view"));
+    const slack = views.map(view => (horizontal ? view.clientWidth : view.clientHeight) - dividerMinimum(view, horizontal));
+    const sum = (a: number[]) => a.reduce((total, n) => total + n, 0);
+    const min = -sum(slack.slice(0, index + 1)), max = sum(slack.slice(index + 1));
+    const bounds = sash.getBoundingClientRect();
+    const guide = doc.createElement("div");
+    guide.className = "talyx-divider-guide";
+    guide.setAttribute("aria-hidden", "true");
+    Object.assign(guide.style, {
+      left: `${bounds.left + (horizontal ? (bounds.width - 2) / 2 : 0)}px`,
+      top: `${bounds.top + (horizontal ? 0 : (bounds.height - 2) / 2)}px`,
+      width: horizontal ? "2px" : `${bounds.width}px`, height: horizontal ? `${bounds.height}px` : "2px",
+    });
+    doc.body.appendChild(guide);
     for (const group of api.groups) {
       group.api.setConstraints({
         minimumWidth: Math.min(DOCK_MIN.width, Math.floor(group.api.width)),
         minimumHeight: Math.min(DOCK_MIN.height, Math.floor(group.api.height)),
       });
     }
-    const release = () => {
-      window.removeEventListener("pointerup", release, true);
-      window.removeEventListener("pointercancel", release, true);
+    // Dockview installs its drag on this pointerdown. Hold its document-level move handler until release:
+    // resizing panel content here would remeasure every Plotly axis on the renderer's input thread.
+    const move = (pointer: PointerEvent) => {
+      if (pointer.pointerId !== event.pointerId) return;
+      if (!(pointer.buttons & 1)) { cancel(); return; }
+      pointer.stopImmediatePropagation();
+      const delta = Math.max(min, Math.min(max, (horizontal ? pointer.clientX : pointer.clientY) - start));
+      guide.style.transform = horizontal ? `translateX(${delta}px)` : `translateY(${delta}px)`;
+    };
+    const finish = (pointer?: PointerEvent) => {
+      if (pointer && pointer.pointerId !== event.pointerId) return;
+      doc.removeEventListener("pointermove", move, true);
+      win.removeEventListener("pointerup", finish, true);
+      win.removeEventListener("pointercancel", finish, true);
+      win.removeEventListener("blur", cancel);
+      cancelDrag.current = null;
+      guide.remove();
+      if (pointer?.type === "pointerup") {
+        if ((horizontal ? pointer.clientX : pointer.clientY) !== start) {
+          doc.dispatchEvent(new PointerEvent("pointermove", { pointerId: event.pointerId, pointerType: event.pointerType,
+            clientX: pointer.clientX, clientY: pointer.clientY, isPrimary: true, buttons: 1, bubbles: true }));
+        }
+      } else if (!pointer) {
+        // A blur or a release outside the document can arrive without a native cancel.
+        doc.dispatchEvent(new PointerEvent("pointercancel", { pointerId: event.pointerId, bubbles: true }));
+      }
+      if (sash.hasPointerCapture(event.pointerId)) sash.releasePointerCapture(event.pointerId);
       for (const group of api.groups) group.api.setConstraints(FREE);
     };
-    window.addEventListener("pointerup", release, true);
-    window.addEventListener("pointercancel", release, true);
+    const cancel = () => finish();
+    cancelDrag.current = cancel;
+    doc.addEventListener("pointermove", move, true);
+    win.addEventListener("pointerup", finish, true);
+    win.addEventListener("pointercancel", finish, true);
+    win.addEventListener("blur", cancel);
+    sash.setPointerCapture(event.pointerId);
   }, [apiRef]);
 
   const evenOutDivider = useCallback((event: MouseEvent) => {
@@ -206,6 +268,7 @@ export function useDividers(hostRef: RefObject<HTMLDivElement | null>, apiRef: R
     host?.addEventListener("pointerdown", holdGroupsForDivider, true);
     host?.addEventListener("dblclick", evenOutDivider, true);
     return () => {
+      cancelDrag.current?.();
       host?.removeEventListener("pointerdown", holdGroupsForDivider, true);
       host?.removeEventListener("dblclick", evenOutDivider, true);
     };

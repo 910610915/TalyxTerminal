@@ -165,6 +165,31 @@ const near = (actual: Box, expected: Box, tolerance = 3) => {
   for (const key of ["x", "y", "width", "height"] as const) expect(Math.abs(actual[key] - expected[key]), `${key}: ${JSON.stringify(actual)} vs ${JSON.stringify(expected)}`).toBeLessThanOrEqual(tolerance);
 };
 
+describe("divider resizing", () => {
+  it("follows a held pointer without resizing the panels, commits the release, and still double-clicks to equal widths", async () => {
+    const ids = ["A", "B"];
+    await mount(ids.map(id => panel(id)), layoutOf(branch([leaf("g1", ["A"], 700), leaf("g2", ["B"], 740)], 760), 1440, 760, ids), 1440, 760);
+    const before = (await groups()).B;
+    await page.mouse.move(before.x, 320);
+    await page.mouse.down();
+    try {
+      for (const delta of [-110, 90]) {
+        await page.mouse.move(before.x + delta, 320, { steps: 8 });
+        const guide = await page.locator(".talyx-divider-guide").boundingBox();
+        expect(Math.abs(guide!.x + guide!.width / 2 - before.x - delta)).toBeLessThanOrEqual(2);
+        near((await groups()).B, before);
+      }
+    } finally { await page.mouse.up(); }
+    await frames(3);
+    const moved = (await groups()).B;
+    expect(Math.abs(moved.x - before.x - 90)).toBeLessThanOrEqual(2);
+    expect(await page.locator(".talyx-divider-guide").count()).toBe(0);
+    await page.mouse.dblclick(moved.x, 320);
+    await frames(3);
+    expect(Math.abs((await groups()).B.x - 720)).toBeLessThanOrEqual(2);
+  });
+});
+
 describe("layout scales only by proportion", () => {
   it("keeps three columns, one split, through every workspace size, and returns to the same arrangement without a change", async () => {
     const ids = ["A", "B", "C", "D"];
@@ -288,6 +313,20 @@ describe("a dropped panel lands where the highlight was", () => {
 });
 
 describe("a panel opened from another one", () => {
+  it.each(["old", undefined])("adds a research chart to the chart strip with anchor %s", async tabBeside => {
+    const ids = ["A", "B", "old", "result"];
+    const columns = layoutOf(branch([leaf("g1", ["A", "B"], 700), leaf("g2", ["old"], 400),
+      leaf("g3", ["result"], 500)], 760), 1600, 760, ids);
+    await mount([panel("A"), panel("B"), panel("old"), panel("result", "trade")], columns, 1600, 760);
+    await page.evaluate(value => (window as unknown as { openPanel(p: unknown): void }).openPanel(value),
+      { ...panel("research"), tabBeside, state: { panelType: "chart.main", state: { objectId: "chart:research" } } });
+    await page.waitForSelector('.talyx-tab[title="research"]');
+    const placed = await groups();
+    expect(placed.research.views).toEqual(expect.arrayContaining(["A", "B", "research"]));
+    expect(placed.old.views).toEqual(["old"]);
+    expect(placed.result.views).toEqual(["result"]);
+  });
+
   async function open(width: number) {
     const columns = layoutOf(branch([leaf("g1", ["A"], width / 2), leaf("g2", ["B"], width / 2)], 760), width, 760, ["A", "B"]);
     await mount([panel("B", "agent"), panel("A")], columns, width, 760);

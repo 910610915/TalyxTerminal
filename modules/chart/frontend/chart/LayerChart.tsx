@@ -64,7 +64,8 @@ export function LayerChart({ ctx, layer, focusTime }: LayerProps & { ctx: Module
     setBusy(true); setError("");
     try {
       const result = await createClient(ctx).write_chart({ operation: { op: "create", layers: [layer] } });
-      await ctx.platform.panels.openTarget({ module: "chart", panelType: "main", objectId: `chart:${result.chartId}` });
+      const objectId = `chart:${result.chartId}`;
+      await ctx.platform.panels.openTarget({ module: "chart", panelType: "main", objectId, tabKey: objectId });
     } catch (cause) { setError(message(cause)); } finally { setBusy(false); }
   }
   return <section className="chart-research" aria-label={t("Research chart")} style={{ "--chart-research-axis": `${axis}px` } as CSSProperties}>

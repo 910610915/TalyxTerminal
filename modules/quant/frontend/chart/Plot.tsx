@@ -12,7 +12,7 @@ import "./chart.css";
 type PlotlyModule = {
   react(element: HTMLElement, data: unknown[], layout: Record<string, unknown>, config: Record<string, unknown>): Promise<unknown>;
   purge(element: HTMLElement): void;
-  Plots: { resize(element: HTMLElement): void };
+  Plots: { resize(element: HTMLElement): Promise<unknown> };
   relayout(element: HTMLElement, update: Record<string, unknown>): Promise<unknown>;
   restyle(element: HTMLElement, update: Record<string, unknown>, traces: number[]): Promise<unknown>;
   Fx: { hover(element: HTMLElement, event: Record<string, unknown>, subplot?: string): void; unhover(element: HTMLElement): void };
@@ -164,6 +164,7 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
   const [failed, setFailed] = useState<string | null>(null);
   const handlers = useRef({ onPoint, onRange, onSelect }); handlers.current = { onPoint, onRange, onSelect };
   const settle = useRef<() => void>(() => undefined);
+  const scheduleResize = useRef<() => void>(() => undefined);
   const upColour = useUpColour();
   const themeVersion = useThemeVersion();
   const colours = `${upColour}:${themeVersion}`;
@@ -385,7 +386,6 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
     const leave = () => { reset(); linkNow.current?.cursor(member.current, null); };
     const box = root.current!;
     // End labels keep apart: each moves as little as it must from where its line ends.
-    let applied = "";
     const spreadEnds = () => {
       const full = (node as any)._fullLayout, y = full?.yaxis, notes = full?.annotations as Record<string, any>[] | undefined;
       if (!y || !notes?.length || !y.d2p) return;
@@ -393,12 +393,12 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
       if (ends.length < 2) return;
       const where = ends.map(({ item }) => y.d2p(item.y));
       const shifts = spreadLabels(where, 15, 0, y._length);
-      const key = shifts.map(value => Math.round(value)).join(",");
-      if (key === applied) return;
-      applied = key;
       const patch: Record<string, number> = {};
-      ends.forEach(({ index }, at) => { patch[`annotations[${index}].yshift`] = -Math.round(shifts[at]); });
-      void loadPlotly().then(Plotly => active && (Plotly as any).relayout(node, patch));
+      ends.forEach(({ item, index }, at) => {
+        const shift = -Math.round(shifts[at]);
+        if (shift !== (item.yshift ?? 0)) patch[`annotations[${index}].yshift`] = shift;
+      });
+      if (Object.keys(patch).length) void loadPlotly().then(Plotly => active && Plotly.relayout(node, patch));
     };
     // Zooming in on time shows the values of the window: the vertical range follows what is in it.
     let fitting = false;
@@ -532,7 +532,7 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
       const patch = reset ? { "yaxis.autorange": true } : event["xaxis.range[0]"] !== undefined ? fitY(event["xaxis.range[0]"], event["xaxis.range[1]"]) : null;
       if (patch) { fitting = true; void loadPlotly().then(Plotly => (Plotly as any).relayout(node, patch)).finally(() => { fitting = false; }); }
     };
-    settle.current = () => { applied = ""; spreadEnds(); };
+    settle.current = spreadEnds;
     // The x range the wheel has reached (milliseconds) and the wait for it to stop.
     let wheeled: [number, number] | null = null, wheelStop = 0;
     const wheelEnd = () => {
@@ -675,15 +675,7 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
       events.on?.("plotly_deselect", () => handlers.current.onSelect?.(null));
       spreadEnds();
       if (zoomable && active) { member.current.right = (node as any)._fullLayout?._size?.r ?? 0; groupNow.current?.changed(); }
-      // If the container resized while Plotly was loading or mounting, sync the canvas once on the next frame.
-      requestAnimationFrame(() => {
-        const holder = root.current;
-        if (!active || !holder || !node.isConnected || holder.clientWidth <= 0 || holder.clientHeight <= 0 || !(node as any)._fullLayout) return;
-        const size = (node as any)._fullLayout?._size;
-        if (!size || Math.abs((size.w ?? 0) - holder.clientWidth) > 2 || Math.abs((size.h ?? 0) - holder.clientHeight) > 2) {
-          try { Plotly.Plots.resize(node); settle.current(); } catch { /* detached or hidden */ }
-        }
-      });
+      scheduleResize.current();
     }).catch(failure => { if (active) setFailed(String(failure)); });
     // The time charts of a section end at the same x: one whose value axis or end labels need less room takes the widest one's right margin.
     const alignRight = () => {
@@ -785,26 +777,34 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
   useEffect(() => {
     const holder = root.current, node = element.current;
     if (!holder || !node || typeof ResizeObserver === "undefined") return;
-    let frame = 0, last = "";
-    const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        if (!node.isConnected || holder.clientWidth <= 0) return;
-        const size = `${holder.clientWidth}x${holder.clientHeight}`;
-        if (size === last) return;
-        last = size;
-        // A box with no height of its own (its parent sizes to content) gets the figure's own, or a usual one.
+    let timer = 0, generation = 0;
+    // A divider can move every frame. Fit the figure and its end labels to the settled box together.
+    const schedule = () => {
+      const ticket = ++generation;
+      clearTimeout(timer);
+      timer = window.setTimeout(async () => {
+        if (!node.isConnected || !holder.clientWidth) return;
         if (holder.clientHeight < 8) { holder.style.height = `${height ?? 340}px`; return; }
-        if ((node as any)._fullLayout) void loadPlotly().then(Plotly => {
-          if (node.isConnected && holder.clientWidth > 0 && holder.clientHeight > 0 && (node as any)._fullLayout) {
-            Plotly.Plots.resize(node);
-            settle.current();
-          }
-        }).catch(() => undefined);
-      });
-    });
+        const layout = (node as any)._fullLayout;
+        if (!layout) return;
+        if (Math.round(layout.width) === holder.clientWidth && Math.round(layout.height) === holder.clientHeight) {
+          settle.current();
+          return;
+        }
+        try {
+          const Plotly = await loadPlotly();
+          if (ticket !== generation) return;
+          await Plotly.Plots.resize(node);
+          if (ticket === generation && node.isConnected) settle.current();
+        } catch { /* The figure can be hidden or purged while resizing. */ }
+      }, 100);
+    };
+    scheduleResize.current = schedule;
+    const observer = new ResizeObserver(schedule);
     observer.observe(holder);
-    return () => { cancelAnimationFrame(frame); observer.disconnect(); };
+    return () => {
+      generation++; clearTimeout(timer); observer.disconnect(); scheduleResize.current = () => undefined;
+    };
   }, [height]);
   useEffect(() => {
     const node = element.current;
