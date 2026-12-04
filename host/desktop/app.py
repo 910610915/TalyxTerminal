@@ -248,6 +248,9 @@ class Desktop:
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
+            # pythonw has no native stderr handle. Pass the launcher's open log explicitly:
+            # inheriting the absent handle leaves Python flushing a broken pipe at exit (120).
+            stderr=sys.stderr if sys.stderr is not None else subprocess.DEVNULL,
             text=True,
             encoding="utf8",
             creationflags=subprocess.CREATE_NO_WINDOW,

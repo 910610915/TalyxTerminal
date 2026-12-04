@@ -81,6 +81,38 @@ def test_host_does_not_announce_the_desktop_url_if_listening_fails(tmp_path):
     assert "TALYX UI: " not in result.stdout
 
 
+def test_windowless_desktop_passes_its_log_to_the_owned_host(tmp_path):
+    # A small Host with the production handoff and shutdown protocol. The last write is flushed at interpreter exit.
+    (tmp_path / "host.py").write_text(
+        "import sys\nprint('TALYX UI: ready', flush=True)\nsys.stdin.read()\nsys.stderr.write('backend stopped')\n",
+        encoding="utf8",
+    )
+    driver = '''
+import sys
+from pathlib import Path
+from installer.launch import _configure_stdio
+root = Path(sys.argv[1])
+_configure_stdio(root / "desktop.log")
+from host.desktop import app
+app.ROOT = root
+app.Bridge = lambda *args: None
+desktop = app.Desktop("http://localhost:1/", 1, data_root=app.ROOT)
+desktop.stop_interface = lambda: None
+desktop.start_backend()
+try:
+    desktop.confirmed_exit()
+    desktop.stdout_thread.join(10)
+    sys.exit(desktop.exit_code)
+finally:
+    desktop.job.close()
+'''
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(REPO), str(REPO / "sdk")])}
+    result = subprocess.run([Path(sys.executable).with_name("pythonw.exe"), "-B", "-X", "utf8", "-c", driver,
+                             str(tmp_path)], env=env, cwd=REPO, creationflags=subprocess.DETACHED_PROCESS, timeout=45)
+    log = (tmp_path / "desktop.log").read_text(encoding="utf8")
+    assert result.returncode == 0 and "backend stopped" in log, log
+
+
 def test_quitting_lists_what_stops_then_stops_the_host(tmp_path):
     from host.desktop.app import Desktop
     from host.desktop.bridge import Bridge
