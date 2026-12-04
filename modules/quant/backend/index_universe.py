@@ -113,17 +113,24 @@ async def freeze(ctx, selection, since, until, *, progress=None, timeframe="1d")
         problem = identity_failure['problem']
         raise ContractError(problem['code'], problem['message'], problem)
     # Individual price failures remain Market's missing members/prices; the Quant freeze records their exclusions.
+    request, found, identities = await read_member_identities(ctx, selection, since, until, fill='none')
+    rows = found['rows']
+    index = await asyncio.to_thread(freeze_rows, selection, since, until, rows, identities, unmapped=found['unmapped'], note=found['note'])
+    index['research'] = frozen_read(request, found['coverage'])  # a freeze of these members is reused only while Market's are the same
+    return index
+
+
+async def read_member_identities(ctx, selection, since, until, *, fill):
     request = {'data': 'members', 'index': {'symbol': selection['instrument']['instrumentId'], **({'at': selection['at']} if selection.get('at') else {})},
                'start': timestamp(since), 'end': timestamp(until)}
-    found = await read_pages(ctx, {**request, 'asOf': timestamp(selection.get('asOf', until)), 'fill': 'none'})
+    found = await read_pages(ctx, {**request, 'asOf': timestamp(selection.get('asOf', until)), 'fill': fill})
     problem = source_problem(found['coverage'])
     if problem is not None:
         raise ContractError(problem['code'], problem['message'], problem)
     rows = found['rows']
     identities = await instruments_by_id(ctx, [row['instrumentId'] for row in rows if row['instrumentId'] is not None])
-    index = await asyncio.to_thread(freeze_rows, selection, since, until, rows, identities, unmapped=found['unmapped'], note=found['note'])
-    index['research'] = frozen_read(request, found['coverage'])  # a freeze of these members is reused only while Market's are the same
-    return index
+    return request, found, identities
+
 
 
 def freeze_rows(selection, since, until, rows, identities, *, unmapped, note=None):

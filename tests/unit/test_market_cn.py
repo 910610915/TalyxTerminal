@@ -573,3 +573,66 @@ def test_baostock_eof_leaves_the_read_loop_and_reconnects(monkeypatch):
         assert len(logins) == 2 and len(reads) == 1
     finally:
         client.close()
+
+
+def test_repeat_panel_update_uses_published_sessions_and_joins_inflight_plan(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from modules.market.backend import data, jobs
+    from modules.market.backend.common import DAY_NS
+
+    BaostockReplay(monkeypatch, "cn")
+
+    async def scenario():
+        market = await open_cn(tmp_path)
+        try:
+            record = await stock(market, "600519.SH")
+            date = "2024-06-21"  # Friday
+            clock = [day_ns(date) + 21 * DAY_NS // 24]
+            monkeypatch.setattr(data, "now_ns", lambda: clock[0])
+            monkeypatch.setattr(jobs, "now_ns", lambda: clock[0])
+            calls = []
+            available = True
+            async def query(name, code, *args):
+                calls.append((name, args))
+                if name == "query_history_k_data_plus":
+                    return [], [[date, "10", "10", "10", "10", "100", "1"]] if available else []
+                assert name == "query_adjust_factor"
+                return [], []
+            monkeypatch.setattr(market.registry.entry("baostock").source.client, "query", query)
+            call = SimpleNamespace(workspace_id="desk", progress=lambda _: None)
+            async def update(request):
+                return await market.public.fetch(request, call)
+            request = {"symbols": [record["instrumentId"]], "start": date, "data": [{"kind": "bars", "timeframe": "1d"}]}
+            first, second = await asyncio.gather(update(request), update(request))
+            assert first["jobId"] == second["jobId"] and first["completed"] == second["completed"] == 1
+            assert [x[0] for x in calls] == ["query_history_k_data_plus", "query_adjust_factor"]
+            calls.clear()
+            [request] = (await market.panel.call({"op": "updates"}))["requests"]
+            for elapsed in (1, 24, 48):
+                clock[0] = day_ns(date) + (21 + elapsed) * DAY_NS // 24
+                assert (await update(request))["completed"] == 1
+                assert calls == []
+            date = "2024-06-24"
+            clock[0] = day_ns(date) + 20 * DAY_NS // 24
+            assert (await update(request))["completed"] == 1
+            assert calls[0][0] == "query_history_k_data_plus" and calls[0][1][1:3] == (date, date)
+            assert len(calls) == 2 and calls[1][0] == "query_adjust_factor"
+            assert calls[1][1][-1] == date and calls[1][1][0] >= "2024-06-22"
+            calls.clear()
+            clock[0] += DAY_NS // 24
+            assert (await update(request))["completed"] == 1 and calls == []
+            # A late Tuesday publication must stay retryable until its bar actually arrives.
+            date = "2024-06-25"
+            clock[0] = day_ns(date) + 21 * DAY_NS // 24
+            available = False
+            await update(request)
+            available = True
+            calls.clear()
+            await update(request)
+            assert len(calls) == 1 and calls[0][1][1:3] == (date, date)
+            calls.clear()
+            await update(request)
+            assert not calls
+        finally:
+            await market.close()
+    run(scenario())

@@ -297,6 +297,16 @@ class BaostockReplay:
         if self.before is not None:
             self.before(key)
         prefix, _sep, last = key.rpartition("\x01")
+        if key.startswith("query_adjust_factor\x01"):
+            code, first, last_day = key.split("\x01")[-3:]
+            for request, response in self.answers.items():
+                if request.startswith("query_adjust_factor\x01") and request.split("\x01")[-3] == code:
+                    # Replay the inclusive date filter of the wire API over its recorded cumulative factors.
+                    fields = response.split("\x01")
+                    body = next(i for i, field in enumerate(fields) if field.startswith('{"record":'))
+                    records = json.loads(fields[body])["record"]
+                    fields[body] = json.dumps({"record": [r for r in records if first <= r[1] <= last_day]})
+                    return "\x01".join(fields)
         if key not in self.answers and re.fullmatch(r"\d{4}-\d{2}-\d{2}", last) and prefix in self.open_ended:
             return self.open_ended[prefix]
         if key not in self.answers:

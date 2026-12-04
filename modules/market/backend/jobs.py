@@ -18,6 +18,7 @@ import logging
 import shutil
 import time
 import uuid
+import weakref
 from contextlib import suppress
 from typing import Any
 
@@ -91,6 +92,7 @@ class Jobs:
         self.root = market.root / "jobs"
         self.root.mkdir(parents=True, exist_ok=True)
         self.jobs: dict[str, Job] = {}
+        self._planning = weakref.WeakValueDictionary()
         # A started job's task is registered as its workspace's background work (entry.py).
         self.on_started = lambda job: None
         self.open_workspaces: set[str] | None = None   # None: the host does not report workspaces (tests)
@@ -102,6 +104,8 @@ class Jobs:
             if record["state"] in ("running", "waiting", "queued"):
                 record["state"] = "interrupted"
                 record["interruption"] = "host_stopped"
+            if record["state"] == "interrupted":
+                record["key"] = self.key(record["request"])
             self.jobs[record["jobId"]] = Job(record)
 
     # ── persistence ─────────────────────────────────────────────────────────
@@ -133,23 +137,39 @@ class Jobs:
 
     def key(self, value: dict) -> str:
         wanted = {name: value.get(name) for name in ("targets", "kinds", "start", "end")}
-        wanted["environment"] = value.get("environment", "production")
+        # Display metadata and selection order do not change which series the job fetches.
+        targets = []
+        for entry in value["targets"]:
+            target = dict(entry)
+            for name in ("index", "instrument"):
+                if name in target:
+                    target[name] = target[name]["instrumentId"]
+            if "kinds" in target:
+                target["kinds"] = sorted(map(canonical, target["kinds"]))
+            targets.append(canonical(target))
+        wanted.update(targets=sorted(set(targets)), kinds=sorted(map(canonical, value["kinds"])),
+                      environment=value.get("environment", "production"))
         return hashlib.sha256(canonical(wanted).encode()).hexdigest()
 
     async def fetch(self, value: dict, *, workspace_id: str | None, progress=None) -> dict:
         """Start, join or resume the job for this request and wait for it."""
         key = self.key(value)
-        job = next((j for j in self.jobs.values() if j.record["key"] == key and j.record["workspaceId"] == workspace_id
-                    and j.record["state"] not in ("completed", "cancelled", "failed")), None)
-        if job is None:
-            job = await self.create(value, key, workspace_id=workspace_id)
+        # create() publishes an empty placeholder before it awaits index expansion. Another caller
+        # must wait for the real plan instead of starting that placeholder as an empty successful job.
+        async with self._planning.setdefault((workspace_id, key), asyncio.Lock()):
+            job = next((j for j in self.jobs.values() if j.record["key"] == key and j.record["workspaceId"] == workspace_id
+                        and j.record["state"] not in ("completed", "cancelled", "failed")), None)
+            if job is None:
+                job = await self.create(value, key, workspace_id=workspace_id)
+                if job.record["state"] == "interrupted":
+                    return self.result(job)
+            if job.record["state"] != "cancelled" and (job.task is None or job.task.done()):
+                self.start(job)
         if progress is not None:
             job.listeners.append(progress)
             if job.task is not None and not job.task.done():
                 self.notify(job)
         try:
-            if job.task is None or job.task.done():
-                self.start(job)
             await asyncio.shield(job.done.wait())
         finally:
             if progress is not None and progress in job.listeners:
@@ -175,6 +195,8 @@ class Jobs:
         except BaseException:
             self.jobs.pop(job_id, None)
             raise
+        if placeholder.record["state"] in ("cancelled", "interrupted"):
+            job.record.update(state=placeholder.record["state"], interruption=placeholder.record["interruption"])
         self.jobs[job.id] = job
         self.save(job)
         return job

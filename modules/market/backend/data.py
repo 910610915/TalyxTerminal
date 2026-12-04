@@ -68,6 +68,7 @@ class Data:
         self.market = market
         self.store = market.store
         self._locks: dict[SeriesKey, asyncio.Lock] = {}
+        self._action_locks: dict[str, asyncio.Lock] = {}
 
     # ── planning ────────────────────────────────────────────────────────────
 
@@ -200,6 +201,11 @@ class Data:
         calendar = instrument["calendarId"]
         if calendars.canonical(calendar) == calendars.CONTINUOUS and step is not None:
             return moment - moment % step if step < DAY_NS else moment - moment % DAY_NS
+        if timeframe == "1d":
+            closes = calendars._schedule(calendar)[2]
+            count = closes.searchsorted(moment, side="right")
+            if count:
+                return int(closes[count - 1])
         opens, closes = calendars.bar_grid(calendar, timeframe if bars.is_intraday(timeframe) else "1d",
                                            moment - 10 * DAY_NS, moment + DAY_NS)
         forming = np.flatnonzero((opens <= moment) & (closes > moment))
@@ -272,8 +278,23 @@ class Data:
         waiting = [] if retry_unavailable or pointer is None else \
             [[a, b, "have"] for a, b, retry, _problem in pointer.get("unavailable", []) if int(retry) > now]
         held = sorted(spans + waiting) if waiting else spans
-        return [(max(a, lo), min(b, hi)) for lo, hi in reach for a, b in Spans.missing(held, start, end)
+        gaps = [(max(a, lo), min(b, hi)) for lo, hi in reach for a, b in Spans.missing(held, start, end)
                 if a < hi and lo < b]
+        if (gaps and pointer and pointer["last"] is not None and plan.kind == "bars" and plan.base == "1d"
+                and calendars.canonical(plan.instrument["calendarId"]) != calendars.CONTINUOUS):
+            # A legacy pointer can end mid-session; between Friday's close and Monday's label
+            # there is no daily row to fetch. Keep genuine holes within the historical series too.
+            daily = calendars._session_midnights(plan.instrument["calendarId"])
+            needed = []
+            for a, b in gaps:
+                if daily[0] <= a and b <= daily[-1] + DAY_NS:
+                    pos = daily.searchsorted(a)
+                    if pos == len(daily) or daily[pos] >= b:
+                        continue
+                    a = int(daily[pos])
+                needed.append((a, b))
+            return needed
+        return gaps
 
     # ── filling ─────────────────────────────────────────────────────────────
 
@@ -755,6 +776,13 @@ class Data:
         return ranked[0][0], gaps
 
     async def fill_actions(self, plan: Plan, start: int, end: int, request_limit, environment) -> None:
+        # Different bar series of a stock share the same corporate-action document.
+        async with self._action_locks.setdefault(plan.key.instrument_id, asyncio.Lock()):
+            await self._fill_action_gaps(plan, start, end, request_limit, environment)
+        if plan.series.adjustment == "split_dividend":
+            await self.fill_reference_closes(plan, request_limit, start, self.base_end(plan, start, end))
+
+    async def _fill_action_gaps(self, plan, start, end, request_limit, environment):
         instrument = plan.instrument
         source, gaps = await in_worker(self.action_gaps, plan, start, end)
         if gaps:
@@ -766,8 +794,6 @@ class Data:
             rows = [row for row in history.extra.get("actions", []) if int(row["exDate"]) >= 0]
             await in_worker(self.market.actions.write, instrument["instrumentId"], rows, start=gap_start,
                             end=gap_end, source=source, revision=revision)
-        if plan.series.adjustment == "split_dividend":
-            await self.fill_reference_closes(plan, request_limit, start, self.base_end(plan, start, end))
 
     async def fill_reference_closes(self, plan, request_limit, start=None, end=None):
         from .actions import reference_close

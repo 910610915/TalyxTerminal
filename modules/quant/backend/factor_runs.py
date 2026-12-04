@@ -312,17 +312,23 @@ class FactorRuns:
         if declared is None:
             if selection is not None:
                 if selection.get("index"):
-                    from .index_universe import freeze
+                    from .index_universe import read_member_identities
+                    from .research_calendar import date_window
                     try:
                         last = (await resolve_until(self.ctx, data, instruments=await self.data.calendar_items(data)))["until"]
-                        index = await freeze(self.ctx, selection["index"], day_ms(data["since"], False), day_ms(last, True))
+                        index = selection["index"]
+                        start, end = await date_window(self.ctx, index["instrument"]["calendarId"], data["timeframe"],
+                                                       day_ms(data["since"], False), day_ms(last, True))
+                        _, _, members = await read_member_identities(self.ctx, index, start, end, fill="await")
+                        if not members:
+                            raise ContractError("no_data", t("The index has no mapped members in the selected range."))
                     except ContractError as error:
                         if error.code == "no_data":
                             return {"operators": formula.declared_operators(), "fields": self.formula_fields(None, object_id),
                                     "limits": [error.message], "sources": [], "industries": self.data.industries(data),
                                     "neutralizeDefault": self.data.default_neutralize(data)}
                         raise
-                    instruments = index["instruments"][:400]
+                    instruments = list(members.values())[:400]
                 else:
                     instruments = selection["instruments"]
             from .research_inputs import describe

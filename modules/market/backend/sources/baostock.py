@@ -330,9 +330,29 @@ class BaostockSource(Source):
     async def _actions(self, code: str, start: int, end: int) -> History:
         """Ex-dates with Baostock's own factor, split from its dividend details: ``factor`` rows carry the
         stock-dividend ratio and the remaining (cash) factor; cash and stock dividend rows are kept for reading."""
-        _f, factors = await self.client.query("query_adjust_factor", code, "1990-01-01", _date_text(now_ns()))
+        # Ex-dates are stamped at Beijing midnight. The wire API takes inclusive dates.
+        first = date.fromisoformat(_date_text(start + DAY_NS - 1))
+        last = date.fromisoformat(_date_text(min(end, now_ns() + 1) - 1))
         rows: list[dict] = []
+        factors = []
+        if first <= last:
+            _, factors = await self.client.query("query_adjust_factor", code, first.isoformat(), last.isoformat())
         previous = None
+        if factors:
+            # The feed returns cumulative back factors. An event at the left edge needs one predecessor.
+            # Ordinary days without an event never enter this lookup.
+            stop = first
+            floor = date(1990, 1, 1)
+            stride = 366
+            while stop > floor:
+                begin = max(floor, stop - timedelta(days=stride))
+                _, prior = await self.client.query("query_adjust_factor", code, begin.isoformat(),
+                                                   (stop - timedelta(days=1)).isoformat())
+                if prior:
+                    previous = float(prior[-1][3])
+                    break
+                stop = begin
+                stride *= 2
         events = []
         for item in factors:
             back = float(item[3])
