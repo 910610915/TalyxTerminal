@@ -348,7 +348,7 @@ table.fx-g tr[data-unmapped] td { color: var(--tx-text-4); }
 .fx-datenav .fx-dayfield:focus { background: var(--tx-white-04); }
 
 @container qx (max-width: 620px) {
-  .fx-head { height: auto; min-height: var(--tx-panel-tabs-height); flex-wrap: wrap; gap: var(--tx-space-1) var(--tx-space-2); padding-block: var(--tx-space-1); }
+  .tx-panelhead.fx-head { height: auto; min-height: var(--tx-panel-tabs-height); flex-wrap: wrap; gap: var(--tx-space-1) var(--tx-space-2); padding-block: var(--tx-space-1); }
   .fx-view:has(> .tx-params) { flex-direction: column; }
   .fx-view > .tx-params { width: 100%; max-height: 30%; }
 }
