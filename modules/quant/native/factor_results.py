@@ -384,10 +384,14 @@ class Results:
             z = [[None] * 12 for _ in years_]
             for stamp, value in means.items():
                 z[years_.index(stamp.year)][stamp.month - 1] = num(value, 4)
-            names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            names = [
+                i18n.t("Jan"), i18n.t("Feb"), i18n.t("Mar"), i18n.t("Apr"),
+                i18n.t("May"), i18n.t("Jun"), i18n.t("Jul"), i18n.t("Aug"),
+                i18n.t("Sep"), i18n.t("Oct"), i18n.t("Nov"), i18n.t("Dec"),
+            ]
             self.put(tab, "monthly", "Monthly mean rank IC", figure("factor.results.ic-monthly", [
                 trace("heatmap", "updown", "monthly", x=names, y=[str(year) for year in years_], z=z, texttemplate="%{z:.3f}", showscale=False, xgap=1, ygap=1,
-                      hovertemplate="%{x} %{y}<br>Mean rank IC %{z:+.4f}<extra></extra>")],
+                      hovertemplate="%{x} %{y}<br>" + i18n.t("Mean rank IC") + " %{z:+.4f}<extra></extra>")],
                 xaxis={"side": "top", "type": "category"}, yaxis={"autorange": "reversed", "type": "category"}, margin={"l": 44, "r": 8, "t": 24, "b": 8}))
         self.section(tab, "monthly", monthly, figure_keys=[("monthly", "Monthly mean rank IC")])
 

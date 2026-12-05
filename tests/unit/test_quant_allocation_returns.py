@@ -40,29 +40,40 @@ def test_returns_cross_gaps_of_the_pool_only():
 
 
 def test_the_benchmark_follows_its_own_closes_on_the_pools_days_in_the_pool_or_not():
-    """The tracking benchmark is any frozen columns with weights: on each of the pool's days, each column's last close on or before it, close to close, mixed."""
+    """The unified composite benchmark resets weights at calendar month-end close, drifts naturally intra-month, and has zero transaction cost."""
     bars = bars_with_gaps()
     returns, info = A.daily_returns(bars, ["IEF"])
     bench = A.W.benchmark_daily(bars, {"SPY": 60.0, "BIL": 40.0}, info["closes"].index)   # neither benchmark column is in the pool
     assert bench.index.equals(returns.index)
     frame = bars.assign(day=pd.to_datetime(bars["label"], unit="ms")).pivot_table(index="day", columns="column", values="close")
     levels = frame.reindex(frame.index.union(info["closes"].index)).ffill().reindex(info["closes"].index)
-    expected = .6 * levels["SPY"].pct_change().iloc[1:] + .4 * levels["BIL"].pct_change().iloc[1:]
-    assert np.allclose(bench.to_numpy(), expected.to_numpy())
-    days = pd.bdate_range("2020-01-01", periods=60)
-    # BIL's missing close is crossed: its return over the gap is counted on the day after, not lost
-    assert np.isclose(bench[days[31]], .6 * (frame.loc[days[31], "SPY"] / frame.loc[days[30], "SPY"] - 1) + .4 * (frame.loc[days[31], "BIL"] / frame.loc[days[29], "BIL"] - 1))
+    # Hand-compute month-end close reset + intra-month drift + zero cost
+    w = np.array([0.6, 0.4], dtype=float)
+    idx = levels.index
+    expected = []
+    for i in range(1, len(idx)):
+        r = np.array([levels["SPY"].iloc[i] / levels["SPY"].iloc[i - 1] - 1, levels["BIL"].iloc[i] / levels["BIL"].iloc[i - 1] - 1])
+        ret = float(w @ r)
+        expected.append(ret)
+        w = w * (1 + r) / (1 + ret)
+        if i == len(idx) - 1 or (idx[i + 1].year, idx[i + 1].month) != (idx[i].year, idx[i].month):
+            w = np.array([0.6, 0.4], dtype=float)
+    assert np.allclose(bench.to_numpy(), np.array(expected), atol=1e-12)
     weekly, info = A.daily_returns(bars, ["SPY", "IEF"], {"align": "weekly"})
     assert A.W.benchmark_daily(bars, {"BIL": 100.0}, info["closes"].index).index.equals(weekly.index)
     assert A.W.benchmark_daily(bars, {}, info["closes"].index) is None
 
 
 def test_a_benchmark_without_a_price_where_the_pool_starts_is_named():
+    """A benchmark starting later than the pool does not crash: days before its start are NaN and overlap days compute cleanly."""
     bars = bars_with_gaps()
     _, info = A.daily_returns(bars, ["SPY"])
-    with pytest.raises(A.W.SettingsError) as error:
-        A.W.benchmark_daily(bars, {"IEF": 100.0}, info["closes"].index)
-    assert error.value.fields == ["benchmark"] and "IEF" in str(error.value)
+    bench = A.W.benchmark_daily(bars, {"IEF": 100.0}, info["closes"].index)
+    assert bench.isna().any() and bench.notna().any()
+    valid = bench.dropna()
+    frame = bars.assign(day=pd.to_datetime(bars["label"], unit="ms")).pivot_table(index="day", columns="column", values="close")
+    ief_ret = frame["IEF"].reindex(info["closes"].index).dropna().pct_change().dropna()
+    assert np.allclose(valid.to_numpy(), ief_ret.reindex(valid.index).to_numpy(), atol=1e-12)
 
 
 def test_a_fixed_risk_free_rate_is_its_percent_over_the_year():

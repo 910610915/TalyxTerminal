@@ -1,0 +1,281 @@
+/* Event marks, research layers, and active alert line extraction for ChartBinding. */
+import { language, type ModuleContext } from "@talyx/sdk";
+import { createClient as marketClient } from "../../../market/public/ts/types";
+import type { ChartView } from "../engine/ChartView";
+import { drawResearch, layerPanes, matchesLayer } from "../engine/researchLayer";
+import type { ResearchLayer } from "../../public/ts/types";
+import { chartColorsWith } from "../engine/theme";
+import type { FutureBars } from "../engine/timeMap";
+import {
+  bucketEventsToBars,
+  EventMarksPrimitive,
+  isMacroEventsEnabled,
+  type ChartEventItem,
+  type EventBadgeHit,
+} from "../engine/eventMarksPrimitive";
+import { post } from "../api";
+import { chartEntry, focusChart, message, reportChartError } from "../store";
+import type { Alert, ChartDocument } from "../wire";
+import { isDailyOrLonger } from "./timeframes";
+
+const warmedEarningsInstruments = new Set<string>();
+
+export interface EventMarkCallbacks {
+  onHover(hit: EventBadgeHit | null): void;
+  onClick(hit: EventBadgeHit | null): void;
+}
+
+/** Active alerts on this chart's symbol that compare the price with a value: their values as lines. */
+export function extractActiveAlertPrices(alerts: Record<string, Alert>, instrumentId: string): number[] {
+  const prices = Object.values(alerts)
+    .filter(alert => alert.state === "active" && alert.target.kind === "series" && alert.target.instrument.instrumentId === instrumentId)
+    .flatMap(alert => alert.conditions.flatMap(condition => [condition.right, condition.right2]
+      .filter(operand => condition.left.kind === "price" && operand?.kind === "value")
+      .map(operand => (operand as { value: number }).value)));
+  return [...new Set(prices)];
+}
+
+export interface EventQueryWindow {
+  daily: boolean;
+  start: string | null;
+  macroStart: string | null;
+  end: string;
+}
+
+export function computeEventQueryWindow(
+  bars: { time: readonly number[]; closeTime: readonly number[] } | undefined,
+  timeframe: string,
+  nowMs = Date.now(),
+): EventQueryWindow {
+  const daily = isDailyOrLonger(timeframe);
+  const firstMs = bars?.time[0];
+  const lastStart = bars?.time[bars.time.length - 1];
+  const lastMs = bars?.closeTime[bars.closeTime.length - 1] ?? lastStart;
+  const futureHorizonMs = daily ? 30 * 86_400_000 : 7 * 86_400_000;
+  const start = firstMs ? new Date(firstMs - 86_400_000).toISOString().slice(0, 10) : null;
+  const end = new Date(Math.max(lastMs ?? nowMs, nowMs) + futureHorizonMs).toISOString().slice(0, 10);
+  const macroStart = daily
+    ? new Date(Math.min(lastStart ?? nowMs, nowMs) - 86_400_000).toISOString().slice(0, 10)
+    : start;
+  return { daily, start, macroStart, end };
+}
+
+export class BindingEventsManager {
+  private primitive: EventMarksPrimitive | null = null;
+  private loadedEvents: ChartEventItem[] = [];
+  private eventsKey = "";
+  private reqSeq = 0;
+
+  constructor(
+    private readonly ctx: ModuleContext,
+    private readonly chartId: string,
+    private readonly callbacks: EventMarkCallbacks | undefined,
+    private readonly isDisposed: () => boolean,
+    private readonly getDocument: () => ChartDocument | null,
+    private readonly getFuture: () => FutureBars | null,
+  ) {}
+
+  attach(view: ChartView, document: ChartDocument, future: FutureBars | null): void {
+    const colors = chartColorsWith(document.display.appearance);
+    this.primitive = new EventMarksPrimitive(colors);
+    this.primitive.configure({ enabled: document.display.events?.enabled !== false, colors });
+    view.attachMainPrimitive(this.primitive);
+    this.sync(document, true, future);
+  }
+
+  detach(view: ChartView | null): void {
+    if (this.primitive && view) view.detachMainPrimitive(this.primitive);
+    this.primitive = null;
+  }
+
+  restyle(document: ChartDocument): void {
+    this.primitive?.configure({
+      enabled: document.display.events?.enabled !== false,
+      colors: chartColorsWith(document.display.appearance),
+    });
+  }
+
+  setSelectedKey(key: string | null): void { this.primitive?.setSelectedKey(key); }
+  badgeAt(x: number, y: number): EventBadgeHit | null { return this.primitive?.badgeAt(x, y) ?? null; }
+  hasLoadedEvents(): boolean { return this.loadedEvents.length > 0; }
+
+  clearCallbacks(): void {
+    this.callbacks?.onHover(null);
+    this.callbacks?.onClick(null);
+  }
+
+  sync(document: ChartDocument | null, reload: boolean, future: FutureBars | null): void {
+    if (!document || !this.primitive) return;
+    const enabled = document.display.events?.enabled !== false;
+    this.primitive.configure({ enabled, colors: chartColorsWith(document.display.appearance) });
+    if (!enabled) {
+      this.loadedEvents = [];
+      this.eventsKey = "";
+      this.primitive.setEvents([]);
+      this.clearCallbacks();
+      return;
+    }
+    const bars = chartEntry(this.chartId)?.feed?.bars;
+    if (bars?.time.length) {
+      const inst = document.instrument;
+      const { standing } = bucketEventsToBars(
+        this.loadedEvents,
+        bars.time,
+        bars.closeTime,
+        document.display.events,
+        {
+          instrumentId: inst.instrumentId, symbol: inst.symbol, venueId: inst.venueId,
+          assetClass: inst.assetClass, calendarId: inst.calendarId,
+          base: inst.base, quote: inst.quote, currency: inst.currency,
+          lang: language(), timeframe: document.series.timeframe ?? "1d", future,
+        },
+      );
+      this.primitive.setEvents(standing);
+    } else {
+      this.primitive.setEvents([]);
+    }
+    if (reload) void this.loadEvents(document);
+  }
+
+  private async fetchPaged(
+    client: ReturnType<typeof marketClient>,
+    instrumentId: string,
+    end: string,
+    kinds: ("actions" | "earnings" | "macro" | "central_bank")[],
+    minImportance: number,
+    rangeStart: string | null,
+    isStale: () => boolean,
+  ): Promise<ChartEventItem[]> {
+    const out: ChartEventItem[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 10; page++) {
+      const res = await client.read_events({
+        instrumentId, start: rangeStart, end, kinds, minImportance,
+        intradayMacroOnly: false, limit: 500, ...(cursor ? { cursor } : {}),
+      });
+      if (isStale()) return [];
+      if (res.events?.length) out.push(...res.events);
+      cursor = res.nextCursor ?? null;
+      if (!cursor) break;
+    }
+    return out;
+  }
+
+  private async loadEvents(document: ChartDocument): Promise<void> {
+    const bars = chartEntry(this.chartId)?.feed.bars;
+    const { daily, start, macroStart, end } = computeEventQueryWindow(bars, document.series.timeframe ?? "1d");
+    const evCfg = document.display.events;
+    const wantCorp = evCfg?.corporate !== false;
+    const wantEarn = evCfg?.earnings !== false;
+    const wantMacro = isMacroEventsEnabled(evCfg, document.instrument.assetClass);
+    const uiLang = language();
+    const key = JSON.stringify([document.instrument.instrumentId, uiLang, daily, start, macroStart, end, wantCorp, wantEarn, wantMacro]);
+    if (key === this.eventsKey) return;
+    this.eventsKey = key;
+    const seq = ++this.reqSeq;
+    const isStale = () => this.isDisposed() || seq !== this.reqSeq || this.eventsKey !== key;
+
+    try {
+      const client = marketClient(this.ctx);
+      const instId = document.instrument.instrumentId;
+      const tasks: Promise<ChartEventItem[]>[] = [];
+      if (wantCorp) tasks.push(this.fetchPaged(client, instId, end, ["actions"], 1, start, isStale));
+      if (wantEarn) {
+        tasks.push((async () => {
+          const initial = await this.fetchPaged(client, instId, end, ["earnings"], 1, start, isStale);
+          if (initial.length > 0 || document.instrument.assetClass !== "equity") return initial;
+          if (warmedEarningsInstruments.has(instId)) return initial;
+          warmedEarningsInstruments.add(instId);
+          try { await client.read_data({ symbols: [instId], data: "earnings_dates", limit: 100 }); } catch { return initial; }
+          if (isStale()) return [];
+          return this.fetchPaged(client, instId, end, ["earnings"], 1, start, isStale);
+        })());
+      }
+      if (wantMacro) tasks.push(this.fetchPaged(client, instId, end, ["macro", "central_bank"], 3, macroStart, isStale));
+
+      const batches = await Promise.all(tasks);
+      if (isStale()) return;
+      this.loadedEvents = batches.flat();
+      this.sync(this.getDocument(), false, this.getFuture());
+    } catch {
+      if (!isStale()) {
+        this.loadedEvents = [];
+        this.sync(this.getDocument(), false, this.getFuture());
+      }
+    }
+  }
+}
+
+export class BindingResearchManager {
+  private snapshots = new Map<string, ResearchLayer>();
+  private researchRequest = "";
+  private clearResearch: (() => void) | null = null;
+  private researchDrawn = "";
+  private readonly shownLayers = new Set<string>();
+
+  constructor(
+    private readonly ctx: ModuleContext,
+    private readonly chartId: string,
+    private readonly isDisposed: () => boolean,
+    private readonly getDocument: () => ChartDocument | null,
+  ) {}
+
+  visibleLayers(document: ChartDocument) {
+    return document.layers.filter(layer => layer.visible && matchesLayer(layer, document.instrument.instrumentId, document.series.adjustment));
+  }
+
+  clearRendered(): void {
+    this.clearResearch?.();
+    this.clearResearch = null;
+    this.researchDrawn = "";
+  }
+
+  load(document: ChartDocument, getView: () => ChartView | null): void {
+    const visible = this.visibleLayers(document), key = JSON.stringify(visible.map(item => item.version));
+    if (key === this.researchRequest) return;
+    this.researchRequest = key;
+    const versions = new Set(visible.map(layer => layer.version));
+    for (const version of this.snapshots.keys()) if (!versions.has(version)) this.snapshots.delete(version);
+    // A layer new to this view opens on its own window; Market's older bars are read back to it like any focus.
+    const added = visible.filter(layer => !this.shownLayers.has(layer.version));
+    added.forEach(layer => this.shownLayers.add(layer.version));
+    if (added.length) {
+      focusChart(this.chartId, {
+        from: Math.min(...added.map(layer => Date.parse(layer.window.from))),
+        to: Math.max(...added.map(layer => Date.parse(layer.window.to))),
+        seriesId: document.series.seriesId,
+      });
+    }
+    void Promise.all(visible.filter(item => !this.snapshots.has(item.version)).map(async item => {
+      const layer = await post(this.ctx, "/layers/stored", { chartId: this.chartId, id: item.id });
+      if (this.researchRequest === key && !this.isDisposed()) this.snapshots.set(item.version, layer);
+    })).then(() => {
+      const view = getView();
+      const latest = this.getDocument();
+      if (this.researchRequest === key && !this.isDisposed() && view && latest) this.sync(view, latest, true);
+    }, error => {
+      if (!this.isDisposed() && key === this.researchRequest) {
+        reportChartError(this.chartId, message(error), () => {
+          const latest = this.getDocument();
+          if (latest) { this.researchRequest = ""; this.load(latest, getView); }
+        });
+      }
+    });
+  }
+
+  sync(view: ChartView, document: ChartDocument, force = false): void {
+    const visible = this.visibleLayers(document);
+    const bars = chartEntry(this.chartId).feed.bars;
+    const key = JSON.stringify([this.researchRequest, bars.time.length, view.side, this.snapshots.size]);
+    if (!force && key === this.researchDrawn) return;
+    this.clearRendered();
+    this.researchDrawn = key;
+    const loaded = visible.flatMap(item => (this.snapshots.has(item.version) ? [this.snapshots.get(item.version)!] : []));
+    if (loaded.length && chartEntry(this.chartId).feed.completeWindow) {
+      this.clearResearch = drawResearch(
+        view, loaded, layerPanes(document.panes, visible),
+        bars.time, bars.closeTime, chartColorsWith(document.display.appearance),
+      );
+    }
+  }
+}

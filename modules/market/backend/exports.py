@@ -39,6 +39,16 @@ MAX_FAILURES = 200
 EXPORT_CHUNK = 100
 
 
+def _export_filename(content: str, file_format: str) -> str:
+    """Clean export filename skipping 'not_applicable' and empty segments while keeping unique keys."""
+    base, sep, suffix = content.partition("@")
+    parts = [segment for segment in base.split(":") if segment and segment != "not_applicable"]
+    stem = "_".join(parts) if parts else "export"
+    if sep:
+        stem = f"{stem}@{suffix}"
+    return stem + (".parquet" if file_format == "parquet" else ".csv")
+
+
 def content_of(series: MarketSeries) -> str:
     """The file a series goes to: trade-price bars are ``ohlcv:<timeframe>:<adjustment>``, other price bases add theirs
     (``ohlcv:1m:mark:not_applicable``), an imported series adds ``@<importId>``."""
@@ -192,23 +202,38 @@ class Exports:
                         failed.add(series.seriesId)
         writers: dict[str, Writer] = {}
         gaps: list[dict] = []
+        quote_files: list[dict] = []
         try:
             # Series go to a worker thread a chunk at a time: one hop per series made each wait for the Host's busy event
             # loop (595 daily series took 12 s in the Host against 4 s alone); between chunks a cancel still lands.
             todo = [item for item in series_items if item[1].seriesId not in failed]
-            for chunk_start in range(0, len(todo), EXPORT_CHUNK):
-                chunk = todo[chunk_start:chunk_start + EXPORT_CHUNK]
+            quote_todo = [item for item in todo if item[1].capability == "quotes"]
+            other_todo = [item for item in todo if item[1].capability != "quotes"]
+            for chunk_start in range(0, len(other_todo), EXPORT_CHUNK):
+                chunk = other_todo[chunk_start:chunk_start + EXPORT_CHUNK]
                 await _write_worker(self.write_series, chunk, writers, folder, file_format,
                                 value.get("allowEmpty", False), failures, gaps, environment)
                 if progress:
                     progress({"done": chunk_start + len(chunk), "total": len(todo), "waitingFor": None,
                               "waitingUntil": None, "message": t("exporting")})
+            if quote_todo:
+                quote_files = await _write_worker(
+                    self._prepare_quote_files, quote_todo, folder, file_format,
+                    value.get("allowEmpty", False), failures, gaps, environment,
+                )
             for selection in research_items:
                 await self.research_file(selection, folder, file_format, writers, value)
         finally:
             for writer in writers.values():
                 writer.close()
         files = []
+        for qf in quote_files:
+            staged_path = Path(qf.pop("_path"))
+            artifact = None
+            path = str(staged_path) if destination else None
+            if not destination:
+                artifact = await self.market.handoff.publish(staged_path, "market-data", staged_path.name)
+            files.append({**qf, "artifact": artifact, "path": path})
         for content, writer in writers.items():
             if writer.rows == 0:
                 continue
@@ -225,6 +250,100 @@ class Exports:
                               details={"failures": failures[:20]})
         return {"files": files, "gaps": gaps[:MAX_GAPS], "failures": failures[:MAX_FAILURES]}
 
+    def _prepare_quote_files(
+        self,
+        items: list,
+        folder: Path,
+        file_format: str,
+        allow_empty: bool,
+        failures: list[dict],
+        gaps: list[dict],
+        environment: str,
+    ) -> list[dict]:
+        """Emit one immutable monthly Parquet/CSV file per (instrument, YYYY-MM) with fixed columns
+        ``time`` (int64 ns), ``bid`` (float64), ``ask`` (float64), ``flags`` (int32)."""
+        import shutil
+
+        from .store import partition_bounds
+
+        out: list[dict] = []
+        for instrument, series, start, end in items:
+            inst_id = instrument["instrumentId"]
+            plan = self.market.data.plan(instrument, series, start, local_only=True, environment=environment)
+            parts = self.market.store.part_paths(plan.key, start, end)
+            pointer = self.market.store.pointer(plan.key)
+            source_id = (pointer or {}).get("source") or plan.source_id
+            source_ref = self.market.source_ref(source_id)
+            sources = [source_ref] if source_ref else []
+            emitted = 0
+            for label, part_path in parts:
+                lo, hi = partition_bounds("month", label)
+                full_month = (start is None or start <= lo) and (end is None or end >= hi)
+                safe_inst = inst_id.replace(":", "_")
+                ext = ".parquet" if file_format == "parquet" else ".csv"
+                target_path = folder / f"quotes_{safe_inst}_{label}{ext}"
+                if file_format == "parquet" and full_month:
+                    shutil.copy2(part_path, target_path)
+                    meta = pq.read_metadata(target_path)
+                    nrows = meta.num_rows
+                    if nrows == 0:
+                        target_path.unlink(missing_ok=True)
+                        continue
+                    stats0 = meta.row_group(0).column(0).statistics
+                    stats_last = meta.row_group(meta.num_row_groups - 1).column(0).statistics
+                    first_ns = int(stats0.min) if stats0 and stats0.has_min_max else lo
+                    last_ns = int(stats_last.max) if stats_last and stats_last.has_min_max else hi - 1
+                else:
+                    tbl = pq.read_table(part_path)
+                    times = tbl.column("time").to_numpy()
+                    i0 = 0 if start is None else int(times.searchsorted(start))
+                    i1 = len(times) if end is None else int(times.searchsorted(end))
+                    tbl = tbl.slice(i0, max(0, i1 - i0))
+                    if tbl.num_rows == 0:
+                        continue
+                    # Enforce exact agreed schema: time int64, bid float64, ask float64, flags int32.
+                    tbl = pa.table({
+                        "time": pc.cast(tbl.column("time"), pa.int64()),
+                        "bid": pc.cast(tbl.column("bid"), pa.float64()),
+                        "ask": pc.cast(tbl.column("ask"), pa.float64()),
+                        "flags": pc.cast(tbl.column("flags"), pa.int32()),
+                    })
+                    if file_format == "parquet":
+                        pq.write_table(tbl, target_path, compression="zstd", compression_level=6)
+                    else:
+                        with target_path.open("wb") as fh:
+                            fh.write(b"time,bid,ask,flags\n")
+                            writer = pa_csv.CSVWriter(fh, tbl.schema, write_options=pa_csv.WriteOptions(include_header=False))
+                            writer.write_table(tbl)
+                            writer.close()
+                    nrows = tbl.num_rows
+                    first_ns = int(tbl.column("time")[0].as_py())
+                    last_ns = int(tbl.column("time")[-1].as_py())
+                emitted += 1
+                out.append({
+                    "_path": str(target_path),
+                    "content": f"quotes:{inst_id}:{label}",
+                    "series": [series.seriesId],
+                    "rows": nrows,
+                    "instruments": 1,
+                    "columns": ["time", "bid", "ask", "flags"],
+                    "range": time_range(first_ns, last_ns + 1),
+                    "sources": sources,
+                })
+            if not emitted and not allow_empty:
+                failures.append({
+                    "instrumentId": inst_id,
+                    "seriesId": series.seriesId,
+                    "problem": {
+                        "code": "no_data",
+                        "message": t("No stored rows for {symbol}", symbol=instrument["symbol"]),
+                        "sourceId": source_id,
+                        "status": None,
+                        "retryAt": None,
+                    },
+                })
+        return out
+
     def write_series(self, chunk, writers: dict, folder: Path, file_format: str, allow_empty: bool,
                      failures: list[dict], gaps: list[dict], environment: str) -> None:
         """Some series into their content's file (one file per content), in a worker thread."""
@@ -232,7 +351,7 @@ class Exports:
             content = content_of(series)
             writer = writers.get(content)
             if writer is None:
-                name = content.replace(":", "_") + (".parquet" if file_format == "parquet" else ".csv")
+                name = _export_filename(content, file_format)
                 writer = writers[content] = Writer(folder / name, file_format)
             try:
                 table, source, series_gaps = self.table(instrument, series, start, end, environment)

@@ -31,12 +31,18 @@ export function PublishSheet({mapi, run, open, onClose, onPublished, published}:
   const nameField = useRef<HTMLInputElement>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [publication, setPublication] = useState<string | null>(null);
-  useEffect(() => {if (open) {setName(published ?? run.name ?? ""); setProgress(null); setPublication(null); setNameAsked(false);}}, [open, run.id]);
+  const userEditedName = useRef(false);
+  useEffect(() => {if (open) {userEditedName.current = false; setName(published ?? run.name ?? ""); setPlan(null); setProgress(null); setPublication(null); setNameAsked(false);}}, [open, run.id]);
   useEffect(() => {
     if (!open) return;
     let live = true;
-    const timer = setTimeout(() => void mapi.plan(run.id, name.trim() || undefined).then(next => {if (live) {setPlan(next); setPlanError(null);}},
-      reason => {if (live) setPlanError(reason instanceof Error ? reason.message : String(reason));}), 200);
+    const timer = setTimeout(() => void mapi.plan(run.id, userEditedName.current ? (name.trim() || undefined) : (published ?? undefined)).then(next => {
+      if (!live) return;
+      setPlan(next);
+      setPlanError(null);
+      if (!userEditedName.current && next.name && next.name !== name) setName(next.name);
+    },
+      reason => {if (live) setPlanError(reason instanceof Error ? reason.message : String(reason));}), userEditedName.current ? 200 : 0);
     return () => {live = false; clearTimeout(timer);};
   }, [open, run.id, name]);
   useEffect(() => {
@@ -82,7 +88,7 @@ export function PublishSheet({mapi, run, open, onClose, onPublished, published}:
   return <TxSheet open={open} onOpenChange={next => {if (!next) cancel();}} title={t("Publish to library")} label={t("Publish")} footer={footer}>
     {plan === null ? planError !== null ? <div className="pb-blocked" role="alert">{planError}</div> : <TxSkeleton width="60%" /> : <div className="pb">
       <div className="pb-row"><span>{t("Name")}</span><div><TxInput ref={nameField} autoFocus aria-label={t("Name")} value={name} disabled={progress !== null} aria-invalid={nameAsked && !name.trim() || undefined}
-        onChange={event => setName(event.target.value)} onKeyDown={event => {if (event.key === "Enter") submit();}} />
+        onChange={event => {userEditedName.current = true; setName(event.target.value);}} onKeyDown={event => {if (event.key === "Enter") submit();}} />
         {stop && stop.field === "name" && <div className="pb-block" role="alert">{stop.reason}</div>}</div></div>
       {stop && stop.field === "inputs" && <div className="pb-row" data-solo=""><div className="pb-block" role="alert">{stop.reason}</div></div>}
       <div className="pb-row"><span>{t("Version")}</span><span>{t("v{version} from run #{number}", { version: plan.version, number: plan.number })}</span></div>

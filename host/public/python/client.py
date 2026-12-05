@@ -82,6 +82,18 @@ class PlatformClient:
         """Whether an observed proxy script error still affects a requested destination. Returns the result."""
         return await self.ctx.call("platform.network.pac_problem", input, workspace=workspace)
 
+    async def network_proxy_configure(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Save the platform's global outbound proxy settings, store optional password in Credential Manager, Returns the result."""
+        return await self.ctx.call("platform.network.proxy_configure", input, workspace=workspace)
+
+    async def network_proxy_read(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read the platform's global outbound network proxy settings (never returns the stored password). Returns the result."""
+        return await self.ctx.call("platform.network.proxy_read", input, workspace=workspace)
+
+    async def network_test_proxy(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Test outbound connectivity through the active (or provided) proxy route without falling back to direct. Returns the result."""
+        return await self.ctx.call("platform.network.test_proxy", input, workspace=workspace)
+
     async def notifications_channels(self, input: dict, *, workspace: str | None = None) -> Any:
         """The user's push channels (Telegram, Feishu, Discord); credentials are never returned. Returns the result."""
         return await self.ctx.call("platform.notifications.channels", input, workspace=workspace)

@@ -110,8 +110,27 @@ class BotLists(Model):
 
 
 class BotById(Model):
-    op: Literal["read", "inspect", "stop", "delete", "delete_routine", "test_routine"]
+    op: Literal["read", "inspect", "stop", "delete", "delete_routine", "test_routine", "experience_read"]
     id: Text
+
+
+class ExperienceSaveFile(Model):
+    op: Literal["experience_save_file"]
+    id: Text
+    file: Literal["lessons", "ledger"]
+    content: str
+
+
+class ExperienceConsolidate(Model):
+    op: Literal["experience_consolidate"]
+    id: Text
+    force: bool = True
+
+
+class ExperienceRollback(Model):
+    op: Literal["experience_rollback"]
+    id: Text
+    backupId: Text | None = None
 
 
 class CreateBot(Model):
@@ -123,6 +142,8 @@ class CreateBot(Model):
     skills: list[str] = []
     knowledge: list[str] = []
     look: dict[str, Any] | None = None
+    experienceMode: Literal["off", "ask", "auto"] = "off"
+    experienceFolder: str | None = None
 
 
 class CreateGroup(Model):
@@ -201,7 +222,8 @@ class ToggleRoutine(Model):
 class BotInput(Model):
     operation: Annotated[
         BotLists | BotById | CreateBot | CreateGroup | PatchBot | Section | Recipients
-        | SendBot | Upload | RetryBot | RevertRun | SaveRoutine | ToggleRoutine, Field(discriminator="op")]
+        | SendBot | Upload | RetryBot | RevertRun | SaveRoutine | ToggleRoutine
+        | ExperienceSaveFile | ExperienceConsolidate | ExperienceRollback, Field(discriminator="op")]
 
 
 class SettingsList(Model):

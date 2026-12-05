@@ -383,7 +383,7 @@ def test_routes_validate_bodies_and_responses(tmp_path):
         rsi = next(entry for entry in entries if entry["id"] == "rsi")
         assert (rsi["title"], rsi["shortTitle"], rsi["category"]) == ("Relative Strength Index", "RSI", "Oscillators")
         assert {entry["category"] for entry in entries if entry["source"] == "builtin"} == {"Trend", "Oscillators", "Volume", "Volatility",
-                                                            "Moving Averages"}
+                                                            "Moving Averages", "Order flow"}
 
         # Alert defaults: Chart's settings as they apply in each open workspace, in its snapshot; a change is sent.
         client.portal.call(composed["app"].read_alert_defaults, "w2")
@@ -418,21 +418,6 @@ def test_routes_validate_bodies_and_responses(tmp_path):
         assert client.post("/alerts/state", json={"alertId": made["id"], "revision": 1, "state": "paused"}).json()["state"] == "paused"
         assert client.post("/alerts/log", json={"alertId": made["id"]}).json() == {"events": [], "next": None}
         assert client.post("/alerts/delete", json={"alertId": made["id"]}).json() == {}
-
-        # Screens through the routes.
-        screen = client.post("/screens/save", json={"spec": {
-            "name": "S", "scope": {"kind": "instruments", "instruments": [BTC]}, "timeframe": "1m",
-            "conditions": [{"left": {"kind": "price"}, "op": "greater", "right": {"kind": "value", "value": 1}}]}}).json()
-        assert screen["revision"] == 1 and screen["lastRun"] is None
-        assert client.post("/screens/delete", json={"screenId": screen["id"]}).json() == {}
-
-        # Watchlists through the routes.
-        listed = client.post("/watchlists/create", json={"name": "Mine", "sections": [
-            {"id": "a", "name": "", "members": [{"instrument": BTC}]}]}).json()
-        assert listed["revision"] == 1 and listed["sections"][0]["members"][0]["instrument"] == BTC
-        renamed = client.post("/watchlists/update", json={"watchlistId": listed["id"], "revision": 1, "name": "Ours"})
-        assert renamed.json()["name"] == "Ours"
-        assert client.post("/watchlists/delete", json={"watchlistId": listed["id"]}).json() == {}
 
         # An imported series: the import set is part of the series and stays when the timeframe changes.
         imported = client.post("/charts/create", json={"instrumentId": ETH["instrumentId"], "timeframe": "1h",
@@ -493,12 +478,13 @@ def test_after_a_document_only_its_series_items_follow_through_fast_switches(tmp
 
         await app.commit("w1", commit(chart_id, 2, {"type": "selection.set", "timeframe": "30m"}))
         await entered["30m"].wait()
+        # Let the 30m subscription attach so it has an active feed, then fast-switch back to 15m before 30m sends bars.
+        gates["30m"].set()
+        thirty = await session_of("30m")
         await app.commit("w1", commit(chart_id, 3, {"type": "selection.set", "timeframe": "15m"}))
         await reader.until(lambda item: item["type"] == "document" and item["revision"] == 4)
 
-        # The 30m switch finishes now, after the 15m document: its feed fills and moves on.
-        gates["30m"].set()
-        thirty = await session_of("30m")
+        # Late events from the superseded 30m session must stay off the stream after the 15m document.
         thirty.replace(half[:290], forming=half[290])
         await asyncio.sleep(0.1)
         thirty.append(half[290:292])

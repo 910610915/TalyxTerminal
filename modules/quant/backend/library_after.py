@@ -13,13 +13,13 @@ import pandas as pd
 from ..native import factor_work as W
 from ..native import metrics as M
 from ..native.allocation_holdings import (
-    benchmark_returns,
     book_period,
+    composite_benchmark_from_closes,
     cost_bps,
     new_period,
     trade_spans,
 )
-from ..native.allocation_prices import aligned_lookback, period_returns, risk_free_per_bar
+from ..native.allocation_prices import period_returns, risk_free_per_bar
 
 DAY = 86_400_000
 
@@ -99,11 +99,17 @@ PER_YEAR = {"week": 52, "month": 12, "quarter": 4, "year": 1}
 
 
 def benchmark_of(meta):
-    """What an allocation's return is measured against, as its run was: 60/40 when SPY and IEF are in its pool, else its pool in equal weights."""
-    ids = {row.get("ticker"): row.get("instrumentId") for row in (meta.get("allocation") or {}).get("pool") or []}
+    """What an allocation's return is measured against, as its run was: the run's recorded composite benchmark (or equal weight), with fallback for older published metadata."""
+    alloc = meta.get("allocation") or {}
+    bm = alloc.get("benchmark")
+    if isinstance(bm, dict):
+        is_equal = bm.get("mode") == "equal" or not bm.get("weights")
+        return {"name": bm.get("label") or "Equal weight", "key": "vsEqualWeight" if is_equal else "vsBenchmark",
+                "weights": None if is_equal else bm.get("weights"), "mode": "equal" if is_equal else "symbols"}
+    ids = {row.get("ticker"): row.get("instrumentId") for row in alloc.get("pool") or []}
     if (meta.get("published") or {}).get("vs6040") is not None and ids.get("SPY") and ids.get("IEF"):
-        return {"name": "60/40", "key": "vs6040", "weights": {ids["SPY"]: 0.6, ids["IEF"]: 0.4}}
-    return {"name": "equal weight", "key": "vsEqualWeight", "weights": None}
+        return {"name": "60/40", "key": "vs6040", "weights": {ids["SPY"]: 0.6, ids["IEF"]: 0.4}, "mode": "symbols"}
+    return {"name": "equal weight", "key": "vsEqualWeight", "weights": None, "mode": "equal"}
 
 
 def rate_per_bar(spec, labels, annualization):
@@ -172,7 +178,16 @@ def allocation(values, prices, *, scheduled, published_through, published, annua
         turnover = float(np.mean(changes)) * PER_YEAR[every] if every in PER_YEAR else (sum(changes) / years if years > 0 else None)
     figures.update(turnover=turnover, rebalances=len(changes))
     if benchmark is not None and len(since):
-        other = benchmark_returns(returns, trades, {**settings, "lookback": aligned_lookback(settings)}, benchmark["weights"]).loc[since.index]
-        mine, theirs = float((1 + since).prod() - 1), float((1 + other).prod() - 1)
-        figures["benchmark"] = {"name": benchmark["name"], "published": (published or {}).get(benchmark["key"]), "since": mine - theirs}
+        bm_weights = benchmark.get("weights") or {col: 1.0 / len(weights.columns) for col in weights.columns}
+        all_closes = prices.sort_index()
+        bm_closes = all_closes.reindex(all_closes.index.union(closes.index)).ffill().reindex(closes.index)
+        other, _ = composite_benchmark_from_closes(bm_closes, bm_weights)
+        if other is not None:
+            if returns.index[0] == bm_closes.index[0]:
+                other = pd.concat([pd.Series([0.0], index=[bm_closes.index[0]]), other])
+            aligned_other = other.reindex(since.index).dropna()
+            if len(aligned_other):
+                mine = float((1 + since.loc[aligned_other.index]).prod() - 1)
+                theirs = float((1 + aligned_other).prod() - 1)
+                figures["benchmark"] = {"name": benchmark["name"], "published": (published or {}).get(benchmark["key"]), "since": mine - theirs}
     return figures, points

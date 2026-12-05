@@ -26,6 +26,36 @@ function Contributors({items, selected, pick, attribution}: {attribution: LayerA
     {attribution.remainder !== 0 && <tfoot><tr><th>{t("Unattributed")}</th><td>{nf(attribution.remainder, 2)}</td><td colSpan={3} /></tr></tfoot>}</TxTable>;
 }
 
+const LAYER_PANES: Record<string, () => string> = {
+  Equity: () => t("Equity"),
+  Drawdown: () => t("Drawdown"),
+  Price: () => t("Price"),
+};
+const LAYER_NAMES: Record<string, () => string> = {
+  "BTC breakout": () => t("BTC breakout"),
+  "Rebalance to weights": () => t("Rebalance to weights"),
+};
+
+function localizeLayer(layer: RunChartLayer["layer"]): Json {
+  const raw = layer as Record<string, unknown>;
+  const panes = Array.isArray(raw.panes)
+    ? raw.panes.map((p: Record<string, unknown>) => ({
+        ...p,
+        title: typeof p.title === "string" ? (LAYER_PANES[p.title]?.() ?? p.title) : p.title,
+      }))
+    : raw.panes;
+  const series = Array.isArray(raw.series)
+    ? raw.series.map((s: Record<string, unknown>) => {
+        if (typeof s.name !== "string") return s;
+        let name = LAYER_NAMES[s.name]?.() ?? s.name;
+        const held = /^(.+?) hold$/.exec(name);
+        if (held) name = t("{name} hold", { name: held[1] });
+        return { ...s, name };
+      })
+    : raw.series;
+  return { ...raw, ...(panes !== undefined ? { panes } : {}), ...(series !== undefined ? { series } : {}) } as Json;
+}
+
 /** `head`: the page's own title bar for the chart; the instrument picker and the shown period join it. */
 export function RunPrice({runId, compareTo, trade, initialSymbol, portfolio = false, head}: {
   runId: string; compareTo?: string; trade?: Trade | null; initialSymbol?: string; portfolio?: boolean;
@@ -54,7 +84,7 @@ export function RunPrice({runId, compareTo, trade, initialSymbol, portfolio = fa
     }, reason => {if (active) setError(reason.message);});
     return () => {active = false;};
   }, [ctx, runId, compareTo, request]);
-  const props = useMemo(() => snapshot ? {layer: snapshot.layer as Json, ...(focus ? {focusTime: focus} : {})} : null, [snapshot, focus]);
+  const props = useMemo(() => snapshot ? {layer: localizeLayer(snapshot.layer), ...(focus ? {focusTime: focus} : {})} : null, [snapshot, focus]);
   if (error) return <TxFailure title={t("Could not open the run on price")} message={error} />;
   if (!snapshot || !props) return <TxSkeleton width="45%" />;
   const items = snapshot.instruments!, selected = items.find(item => item.instrumentId === snapshot.instrumentId)!;

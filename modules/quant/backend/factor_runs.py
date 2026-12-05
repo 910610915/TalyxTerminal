@@ -551,8 +551,11 @@ class FactorRuns:
                 ready = await self.prepare_data(identity, obj)
                 self.update(identity, stage="environment")
                 job = await self.job(identity, ready)
-                self.step(identity, "environment", "running")
-                self.update(identity, state="running", stage="compute")
+                if self.engine.lease is None:
+                    self.step(identity, "environment", "running", detail=t("Preparing the research environment…"))
+                else:
+                    self.step(identity, "environment", "done")
+                    self.update(identity, state="running", stage="compute")
                 answer = await self.compute(identity, job, ready)
             ending = await self.finish(identity, answer, started)
         except asyncio.CancelledError:
@@ -676,15 +679,25 @@ class FactorRuns:
         progress_file = Path(job["output"]) / "progress.jsonl"
         stop = asyncio.Event()
 
+        last_env = {"at": 0.0, "state": None, "message": None}
+
         def publish(state):
-            self.step(identity, "environment", "running" if state.get("state") not in {"completed"} else "done", detail=state.get("message"))
+            env_state = "done" if state.get("state") == "completed" else "running"
+            msg = state.get("message")
+            now_mono = time.monotonic()
+            if env_state == last_env["state"] and msg == last_env["message"] and (now_mono - last_env["at"]) < 0.4:
+                return
+            last_env["at"], last_env["state"], last_env["message"] = now_mono, env_state, msg
+            self.step(identity, "environment", env_state, detail=msg)
+            if env_state == "done":
+                self.update(identity, state="running", stage="compute")
 
         async def follow():
             # The worker appends a line per step; the record follows it once a second.
             seen = 0
             while not stop.is_set():
                 with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(stop.wait(), 1)
+                    await asyncio.wait_for(stop.wait(), 0.5)
                 if progress_file.is_file():
                     lines = progress_file.read_text(encoding="utf-8").splitlines()
                     for line in lines[seen:]:
@@ -692,8 +705,10 @@ class FactorRuns:
                         if item["stage"] in {"compute", "numbers", "future"}:
                             if item["stage"] == "compute" and item["state"] == "running":
                                 self.step(identity, "environment", "done")
-                            values = {key: item[key] for key in ("done", "total") if key in item}
+                            values = {key: item[key] for key in ("done", "total", "detail") if key in item}
                             self.step(identity, item["stage"], item["state"], **values)
+                            if item["state"] == "running":
+                                self.update(identity, stage=item["stage"])
                             if item["stage"] == "numbers" and "done" in item and record["runKind"] == "sweep":
                                 self.update(identity, sweep={**self.read(identity)["sweep"], "done": item["done"]})
                     seen = len(lines)

@@ -85,7 +85,7 @@ class NativeCallbackObserver:
                                 closed_count = len(component.cache.positions_closed()) + len(getattr(component.cache, "position_snapshots", lambda: [])())
                                 error._talyx_snapshot = {"simulatedAt": component.clock.timestamp_ns() // 1_000_000, "tradesBefore": closed_count,
                                                          "equityBefore": float(component.equity())}
-                            except Exception:
+                            except (ArithmeticError, AttributeError, RuntimeError, TypeError, ValueError):
                                 pass
                         if self.active_engine is not None and self.callback_depth == 1:
                             self._record(self.active_engine, name, callback, error)
@@ -195,7 +195,7 @@ class NativeCallbackObserver:
                                 run_id = str(engine.get_result().run_id)
                                 for row in affected:
                                     row["nativeRunId"] = run_id
-                            except Exception:
+                            except (ArithmeticError, AttributeError, RuntimeError, TypeError, ValueError):
                                 pass
                 return run
 

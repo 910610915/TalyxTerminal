@@ -2,8 +2,14 @@
 
 import asyncio
 import json
+import logging
+import sqlite3
+
+from talyx_sdk import ContractError
 
 from .store import encode
+
+log = logging.getLogger("talyx.agent.activities")
 
 
 class Activities:
@@ -91,8 +97,8 @@ class Activities:
             if completed_turn is not None:
                 try:
                     await self.service.changes.collect(completed_turn, completed_action, completed_call, record_empty=False)
-                except Exception:
-                    pass
+                except (ContractError, OSError, sqlite3.Error, ValueError):
+                    log.debug("Could not collect activity changes for %s", completed_call, exc_info=True)
 
     async def progress(self, subscription):
         async for _ in subscription:

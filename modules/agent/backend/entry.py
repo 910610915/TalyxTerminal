@@ -196,7 +196,7 @@ async def conversation(operation: str, args: dict, workspace: str | None):
         return await service.history.fork(args["conversationId"], workspace, args["itemId"])
     if operation == "rewrite":
         return await service.history.rewrite(args["conversationId"], workspace, args["itemId"], args["text"], args["undoChanges"])
-    if operation in {"retry", "plan_decision", "memory_decision"}:
+    if operation in {"retry", "plan_decision", "memory_decision", "experience_decision"}:
         return await service.card_decision(operation, args, workspace)
     if operation == "queue":
         return service.queue(args["conversationId"], workspace, args)
@@ -345,7 +345,7 @@ async def settings(operation: str, args: dict, workspace: str | None):
 async def bots(operation, args, workspace):
     from .bots.api import dispatch as bot_request
     value = await bot_request(service.bots, workspace, operation, args)
-    if operation not in {"list","read","library","schedules","presence"}:
+    if operation not in {"list", "read", "library", "schedules", "presence", "experience_read", "experience_open_folder"}:
         service.bots.changed(workspace)
     return value
 
@@ -398,8 +398,8 @@ async def chat(input: ChatInput, call: Call) -> OperationResult | ResultFile:
 
 @module.action(effects=effects(
     ("read", None, "list library schedules sources"),
-    ("read", "id", "read inspect"),
-    ("write", "id", "stop patch recipients upload toggle_routine"),
+    ("read", "id", "read inspect experience_read"),
+    ("write", "id", "stop patch recipients upload toggle_routine experience_save_file experience_consolidate experience_rollback"),
     ("delete", "id", "delete delete_routine"),
     ("write delete", "id", "revert_run"),
     ("write code external", "id", "test_routine send retry"),

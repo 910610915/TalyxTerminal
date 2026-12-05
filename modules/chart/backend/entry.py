@@ -12,7 +12,7 @@ from talyx_sdk.declare import Module
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Call, Context
 
-from . import actions, authoring, changes, exports, object_actions, research
+from . import actions, authoring, changes, exports, migration, object_actions, research
 from . import models as m
 from . import wire as w
 from .app import ChartApp
@@ -73,6 +73,7 @@ async def start(ctx: Context) -> None:
     directories = await ctx.platform.storage()
     app = ChartApp(ctx, Path(directories["dataDir"]), Path(directories["userDir"]) / "indicators")
     app.warm()  # the Pine worker pool and the catalog, before the frontend asks
+    await migration.start_migration(app)
     # subscribed before the open workspaces are listed, so one opening in between is not missed
     changes = await ctx.subscribe("platform.workspace.changes")
     for workspace in await ctx.platform.open_workspaces():
@@ -286,61 +287,10 @@ async def write_alert(input: m.WriteAlertInput, call: Call) -> Answer:
         return await object_actions.write_alert(app, _value(input), call)
 
 
-@module.action(effects=["read"], errors=["not_found", "invalid_input", "too_large"],
-               examples=[{"view": "list"}])
-async def read_watchlist(input: m.ReadWatchlistInput, call: Call) -> Answer:
-    """The workspace's watchlists. view=list: name, revision and sections. view=one: members in order with their
-    section and current quote (price, change and percent with its basis, delayed, as of), 50 per page. Example:
-    {"view":"one","watchlistId":"wl-1a2b"}."""
-    return await object_actions.read_watchlist(app, _value(input), call)
-
-
-@module.action(effects={"path": "operation.op", "branches": {
-    "create": {"effects": ["write"]},
-    "update": {"effects": ["write"], "target": "operation.watchlistId"},
-    "delete": {"effects": ["delete"], "target": "operation.watchlistId"},
-}}, errors=["not_found", "invalid_input", "conflict"],
-               examples=[{"operation": {"op": "create", "name": "Banks", "sections": [{"name": "US", "symbols": ["JPM", "BAC", "WFC", "C"]}]}},
-                         {"operation": {"op": "update", "watchlistId": "wl-1a2b", "revision": 3, "add": [{"symbol": "okx:ETH/USDT"}]}}])
-async def write_watchlist(input: m.WriteWatchlistInput, call: Call) -> Answer:
-    """Create and change watchlists (at most 200 symbols each). op=create {name, sections [{name, symbols}]};
-    op=update at its revision: name, sections (replaces all), add [{symbol, section}] (a new section name creates
-    it), remove [symbol]; op=delete. Symbols as Market writes them (okx:BTC/USDT, AAPL, 600519.SH)."""
-    with changes.recording(call):
-        return await object_actions.write_watchlist(app, _value(input), call)
-
-
-@module.action(effects=["read"], errors=["not_found", "invalid_input", "too_large"],
-               examples=[{"view": "list"}])
-async def read_screen(input: m.ReadScreenInput, call: Call) -> Answer:
-    """The workspace's screens. view=list: name, scope, timeframe, conditions and the last run (state, done of total,
-    how many matched). view=one: the last run's rows (symbol, matched, the values compared, bar time, error),
-    matchedOnly to keep matches, 50 per page. Example: {"view":"one","screenId":"sc-1a2b","matchedOnly":true}."""
-    return await object_actions.read_screen(app, _value(input), call)
-
-
-@module.action(effects={"path": "operation.op", "branches": {
-    "save": {"effects": ["write"], "target": "operation.screenId"},
-    "run": {"effects": ["write"], "target": "operation.screenId"},
-    "delete": {"effects": ["delete"], "target": "operation.screenId"},
-}}, task=True, errors=["not_found", "invalid_input", "conflict"],
-               examples=[{"operation": {"op": "save", "name": "RSI under 30", "scope": {"watchlistId": "wl-1a2b"}, "timeframe": "1d", "conditions": [{"left": {"kind": "indicator", "name": "rsi", "output": "rsi"}, "op": "less", "right": {"kind": "value", "value": 30}}]}}])
-async def write_screen(input: m.WriteScreenInput, call: Call) -> Answer:
-    """Screens find the symbols whose latest closed bar meets every condition. op=save {name, scope {watchlistId} or
-    {symbols}, timeframe, conditions} creates one, or with screenId and revision changes it; conditions as alerts'
-    with price, indicator and value operands. op=run computes it on each member's latest
-    10,000 bars and finishes with the matches; op=delete. Every op returns a task: read it with platform.tasks.get,
-    cancel a run with platform.tasks.cancel. Example: {"operation":{"op":"save","name":"RSI under 30","scope":
-    {"watchlistId":"wl-1a2b"},"timeframe":"1d","conditions":[{"left":{"kind":"indicator","name":"rsi",
-    "output":"rsi"},"op":"less","right":{"kind":"value","value":30}}]}}."""
-    with changes.recording(call):
-        return await object_actions.write_screen(app, _value(input), call)
-
-
 @module.action(effects=["write"],
                examples=[{}])
 async def restart_indicators(input: m.RestartIndicatorsInput, call: Call) -> m.RestartIndicatorsInput:
-    """Start Chart's indicator processes anew; the indicators on charts, alerts and screens start again (the health
+    """Start Chart's indicator processes anew; the indicators on charts and alerts start again (the health
     status item's Restart)."""
     if app is None:
         raise ContractError("unavailable", t("Chart is starting"))

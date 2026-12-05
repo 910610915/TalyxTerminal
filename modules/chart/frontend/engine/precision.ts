@@ -20,14 +20,28 @@ export function formatPrice(value: number, precision: number): string {
 }
 
 /** Volume and other unbounded counts: `1.23K`, `45.6M`, `19.07Q`. */
-export function formatCompact(value: number): string {
+export function formatCompact(value: number, decimals = 2): string {
   const size = Math.abs(value);
-  if (size >= 1e15) return `${(value / 1e15).toFixed(2)}Q`;
-  if (size >= 1e12) return `${(value / 1e12).toFixed(2)}T`;
-  if (size >= 1e9) return `${(value / 1e9).toFixed(2)}B`;
-  if (size >= 1e6) return `${(value / 1e6).toFixed(2)}M`;
-  if (size >= 1e3) return `${(value / 1e3).toFixed(2)}K`;
+  const d = Math.max(0, Math.min(5, Math.floor(decimals)));
+  if (size >= 1e15) return `${(value / 1e15).toFixed(d)}Q`;
+  if (size >= 1e12) return `${(value / 1e12).toFixed(d)}T`;
+  if (size >= 1e9) return `${(value / 1e9).toFixed(d)}B`;
+  if (size >= 1e6) return `${(value / 1e6).toFixed(d)}M`;
+  if (size >= 1e3) return `${(value / 1e3).toFixed(d)}K`;
+  if (d > 2) return value.toFixed(d - 2);
   return size >= 100 || Number.isInteger(value) ? value.toFixed(0) : value.toFixed(2);
+}
+
+/** Extra decimal places for compact axis ticks when a series oscillates narrowly (avoids repeating `-7.04K`). */
+export function compactDecimalsForRange(min: number, max: number): number {
+  const span = Math.abs(max - min);
+  const maxAbs = Math.max(Math.abs(min), Math.abs(max));
+  if (!Number.isFinite(span) || !Number.isFinite(maxAbs) || span <= 0 || maxAbs < 1e3) return 2;
+  const unit = maxAbs >= 1e15 ? 1e15 : maxAbs >= 1e12 ? 1e12 : maxAbs >= 1e9 ? 1e9 : maxAbs >= 1e6 ? 1e6 : 1e3;
+  const approxStep = (span / unit) / 4;
+  if (approxStep <= 0) return 2;
+  const needed = Math.ceil(-Math.log10(approxStep));
+  return Math.max(2, Math.min(5, needed));
 }
 
 const SUBSCRIPT = "₀₁₂₃₄₅₆₇₈₉";
@@ -93,5 +107,21 @@ export function formatValue(value: number, format: string | undefined, precision
 }
 
 /** The engine's price format for a plot declared `format.volume`: axis and price labels compact too. */
-export const VOLUME_FORMAT = { type: "custom" as const, minMove: 1, formatter: formatCompact };
+export const VOLUME_FORMAT = { type: "custom" as const, minMove: 1, formatter: (value: number) => formatCompact(value) };
+
+/** Dynamic compact format for `format.volume` series (e.g. CVD/Delta) that adapts decimals to the visible range. */
+export function dynamicVolumeFormat(
+  rangeOf: () => { min: number; max: number } | null,
+  unit = 1,
+) {
+  return {
+    type: "custom" as const,
+    minMove: unit === 1 ? 0.01 : 1 / unit,
+    formatter: (price: number) => {
+      const range = rangeOf();
+      const decimals = range ? compactDecimalsForRange(range.min * unit, range.max * unit) : 2;
+      return formatCompact(price * unit, decimals);
+    },
+  };
+}
 

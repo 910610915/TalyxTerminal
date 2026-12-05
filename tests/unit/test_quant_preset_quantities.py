@@ -29,7 +29,11 @@ class Instrument:
 
 def preset(monkeypatch, kind, increment):
     q = ModuleType('talyx_quant')
-    q.Strategy = type('Strategy', (), {'rebalance_to': talyx_quant._rebalance_to})
+    q.Strategy = type('Strategy', (), {
+        'rebalance_to': talyx_quant._rebalance_to,
+        'price_in_account_currency': lambda self, identity, price=None: self.last_close(identity) if price is None else price,
+        'amount_in_account_currency': lambda self, _identity, amount, ref_price=None: amount,
+    })
     q.library_param = lambda _name, _default, **_kw: 'signal'
     q.param = lambda _name, default, **_kw: default
     q.choice = lambda _name, default, _options, **_kw: default

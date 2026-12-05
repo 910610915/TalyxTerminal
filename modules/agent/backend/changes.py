@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -273,8 +274,8 @@ class Changes:
             _, project_id, root = match
             relative = resolved.relative_to(root).as_posix()
             await dev_call("developer.projects.file_history", {"projectId": project_id, "path": relative})
-        except Exception:
-            pass
+        except (ContractError, OSError, ValueError):
+            logging.getLogger("talyx.agent.changes").debug("Optional developer file_history sync skipped", exc_info=True)
 
     async def revert(self, workspace, conversation, turn_id, direction, *, since=0):
         self.store.conversation(conversation, workspace)

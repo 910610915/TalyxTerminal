@@ -7,8 +7,16 @@ import { post } from "../api";
 import { message, openOverlay, useStore } from "../store";
 import type { Alert, Fired } from "../wire";
 import { timeframeLabel } from "../chart/timeframes";
+import { watchlistDisplayName } from "./watchlists";
 
-const STATES: Record<Alert["state"], string> = { active: t("Active"), paused: t("Paused"), triggered: t("Triggered"), expired: t("Expired") };
+function alertStateLabel(state: Alert["state"]): string {
+  switch (state) {
+    case "active": return t("Active");
+    case "paused": return t("Paused");
+    case "triggered": return t("Triggered");
+    case "expired": return t("Expired");
+  }
+}
 
 export function AlertsPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const [tab, setTab] = useState<"alerts" | "log">("alerts");
@@ -32,7 +40,7 @@ function AlertList({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
       {list.map(alert => {
         const target = alert.target.kind === "series"
           ? `${alert.target.instrument.displaySymbol}, ${timeframeLabel(alert.target.series.timeframe!)}`
-          : `${watchlists[alert.target.watchlistId]?.name ?? t("Watchlist")}, ${timeframeLabel(alert.target.timeframe)}`;
+          : `${watchlists[alert.target.watchlistId] ? watchlistDisplayName(watchlists[alert.target.watchlistId].name) : t("Watchlist")}, ${timeframeLabel(alert.target.timeframe)}`;
         const running = alert.state === "active";
         // A source that failed pauses the alert with its reason; Retry starts it again.
         const failed = alert.state === "paused" && alert.reason;
@@ -44,7 +52,7 @@ function AlertList({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
           </div>
           <span className="chart-alert-tags">
             {alert.outdated && <TxTag tone="watch">{t("Uses an older version")}</TxTag>}
-            <TxTag tone={running ? undefined : alert.state === "triggered" ? "watch" : "muted"}>{STATES[alert.state]}</TxTag>
+            <TxTag tone={running ? undefined : alert.state === "triggered" ? "watch" : "muted"}>{alertStateLabel(alert.state)}</TxTag>
           </span>
           <span className="chart-alert-actions">
             {(alert.state === "active" || alert.state === "paused") && <TxIconButton size="sm" icon={running ? "pause" : failed ? "refresh" : "play"} label={running ? t("Pause") : failed ? t("Retry") : t("Resume")}

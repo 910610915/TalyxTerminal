@@ -1,10 +1,15 @@
 import { t } from "./i18n";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ContractError, ModuleView, TxButton, TxParamRow, TxDialog, TxIcon, TxIconButton, TxInput, TxMenu, TxPopover, TxSegmented, TxSelect, TxSkeleton, type Json, type ModuleContext } from "@talyx/sdk";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { ContractError, TxButton, TxEmpty, TxParamRow, TxDialog, TxIcon, TxIconButton, TxInput, TxMenu, TxPopover, TxSearch, TxSegmented, TxSelect, TxSkeleton, TxTabs, TxTag, type ModuleContext } from "@talyx/sdk";
 import { createClient as marketClient, type ContractTypes as MarketTypes } from "../../market/public/ts/types";
 import { RESEARCH_KINDS, TIMEFRAMES, dataSummary, monthsBack, plain, rangeLabel, lastFullDay, untilDay, useEvent, type Api, type DataDefaults, type DataSettings, type IndexMaterial,
   type CoverageItem, type IndexSelection, type Instrument, type Kind, type ResearchList, type ResearchListSummary, type Timeframe } from "./objects";
 import { DayInput, dayShown } from "./shared/DayInput";
+
+/** Public spot precious metals (FX:XAUUSD, FX:XAGUSD) have no execution terms and are omitted from Quant's instrument picker. */
+export function isQuantSelectableInstrument(instrument: Pick<Instrument, "venueId" | "marketType" | "assetClass" | "identityVersion">): boolean {
+  return !(instrument.assetClass === "precious_metal" && instrument.marketType === "spot" && (instrument.venueId === "FX" || instrument.identityVersion === 2));
+}
 
 type Universe = "symbols" | "list" | "index" | "code";
 const RANGES = [["6M", 6], ["1Y", 12], ["2Y", 24], ["5Y", 60], ["10Y", 120]] as const;
@@ -176,7 +181,7 @@ export function DataSettingsChip({ctx, api, kind, data, defaults, defaultsError,
   const {rows: capabilities, error: capabilityError} = useCapabilities(ctx, research ? undefined : first);
   const verified = capabilities === null || first === undefined ? null : verifiedTimeframes(capabilities);
   const [searching, setSearching] = useState<"symbols" | "list" | null>(null);
-  const [listDialog, setListDialog] = useState<"create" | "rename" | "delete" | null>(null);
+  const [listDialog, setListDialog] = useState<"create" | "import" | "rename" | "delete" | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Saves go one after another, each from the settings the one before left: symbols added in quick succession all stay (four of eleven were lost,
   // each add starting again from settings that did not have the one before).
@@ -201,21 +206,16 @@ export function DataSettingsChip({ctx, api, kind, data, defaults, defaultsError,
   const listRef = useRef(list); listRef.current = list;
   const apiRef = useRef(api); apiRef.current = api;
   const onOpenRef = useRef(onOpenChange); onOpenRef.current = onOpenChange;
-  const searchProps = useMemo<Json>(() => ({placeholder: t("Search symbol")}), []);
-  const searchEvents = useMemo(() => ({
-    selected: (raw: Json) => {
-      const {instrument, series} = raw as unknown as MarketTypes["view:search_box:selected"];
-      if (series !== null) {setError(t("Choose a Market instrument; research does not use imported or derived series.")); setSearching(null); onOpenRef.current(true); return;}
-      const target = searchingRef.current;
-      // Symbols: the search stays open for the next one (an eleven-asset pool took eleven round trips); a list member closes it as before.
-      if (target === "symbols") {save(withSymbol(latest.current, instrument)); setAdded(current => current.includes(instrument.displaySymbol) ? current : [...current, instrument.displaySymbol]); return;}
-      setSearching(null); onOpenRef.current(true);
-      const currentList = listRef.current;
-      if (currentList !== null && !currentList.members.some(member => member.instrument.instrumentId === instrument.instrumentId))
-        void apiRef.current.updateList(currentList.id, {members: [...currentList.members.map(member => ({instrument: member.instrument})), {instrument}]}).catch(reason => setError(message(reason)));
-    },
-    closed: () => {setSearching(null); onOpenRef.current(true);},
-  }), []);
+  const onSelectInstrument = useMemo(() => (instrument: Instrument) => {
+    const target = searchingRef.current;
+    // Symbols: the search stays open for the next one (an eleven-asset pool took eleven round trips); a list member closes it as before.
+    if (target === "symbols") {save(withSymbol(latest.current, instrument)); setAdded(current => current.includes(instrument.displaySymbol) ? current : [...current, instrument.displaySymbol]); return;}
+    setSearching(null); onOpenRef.current(true);
+    const currentList = listRef.current;
+    if (currentList !== null && !currentList.members.some(member => member.instrument.instrumentId === instrument.instrumentId))
+      void apiRef.current.updateList(currentList.id, {members: [...currentList.members.map(member => ({instrument: member.instrument})), {instrument}]}).catch(reason => setError(message(reason)));
+  }, []);
+  const onCloseSearch = useMemo(() => () => {setSearching(null); onOpenRef.current(true);}, []);
   const universes: {value: Universe; label: string}[] = [{value: "symbols", label: t("Symbols")}, {value: "list", label: t("Research list")}, {value: "index", label: t("Index")},
     ...(research ? [{value: "code" as const, label: t("Rule in the code")}] : [])];
   const pickUniverse = (value: Universe) => {
@@ -257,6 +257,7 @@ export function DataSettingsChip({ctx, api, kind, data, defaults, defaultsError,
             </TxSelect>
             <TxButton size="sm" onClick={() => setListDialog("create")}><TxIcon name="plus" />{t("New list")}</TxButton>
             <TxMenu label={t("List actions")} align="end" items={[
+              {id: "import", label: t("Import from watchlist…"), icon: "download", onSelect: () => setListDialog("import")},
               {id: "rename", label: t("Rename…"), icon: "edit", onSelect: () => setListDialog("rename")},
               {id: "delete", label: t("Delete…"), icon: "trash", tone: "danger", onSelect: () => setListDialog("delete")},
             ]} trigger={<TxIconButton size="sm" label={t("List actions")} icon="more" />} />
@@ -311,7 +312,11 @@ export function DataSettingsChip({ctx, api, kind, data, defaults, defaultsError,
           <span className="qx-data-key">{t("Venue")}</span>
           <span className="qx-data-defaults">{defaults ? <>
             {[...new Set(defaults.instruments.map(item => `${item.venueLabel} ${item.marketType === "swap" ? "perpetual" : item.marketType}`))].join(", ")}
-            {" · "}{defaults.account.fee === null ? (defaults.instruments.some(item => item.assetClass !== "equity" && item.assetClass !== "fund") ? t("Fees per symbol, from Market") : t("Stock commission and taxes follow instrument rules")) : <>{t("Fees {maker} maker / {taker} taker", { maker: fee(defaults.account.fee.maker), taker: fee(defaults.account.fee.taker) })}</>}
+            {" · "}{defaults.instruments.some(item => item.marketType === "cfd")
+              ? t("Commission per lot, configured in Run settings")
+              : defaults.account.fee === null
+              ? (defaults.instruments.some(item => item.assetClass !== "equity" && item.assetClass !== "fund") ? t("Fees per symbol, from Market") : t("Stock commission and taxes follow instrument rules"))
+              : <>{t("Fees {maker} maker / {taker} taker", { maker: fee(defaults.account.fee.maker), taker: fee(defaults.account.fee.taker) })}</>}
           </> : boundary !== null ? "—" : defaultsError}</span>
         </>}
       </div>
@@ -325,10 +330,15 @@ export function DataSettingsChip({ctx, api, kind, data, defaults, defaultsError,
     <TxDialog open={searching !== null} onOpenChange={value => {if (!value) {setSearching(null); onOpenChange(true);}}} title={searching === "list" && list !== null ? t("Add to {name}", { name: list.name }) : t("Add symbols")} size="standard"
       footer={searching === "symbols" ? <><span className="qx-muted">{added.length ? t("Added {added}", { added: added.join(", ") }) : ""}</span><span className="tx-spacer" />
         <TxButton size="sm" variant="primary" onClick={() => {setSearching(null); onOpenChange(true);}}>{t("Done")}</TxButton></> : undefined}>
-      <div className="qx-search-host">{searching !== null && <ModuleView id="market.search_box" context={ctx} props={searchProps} on={searchEvents} />}</div>
+      <div className="qx-search-host">{searching !== null && <QuantSymbolSearch ctx={ctx} onSelected={onSelectInstrument} onClosed={onCloseSearch} />}</div>
     </TxDialog>
     {/* A dialog opened from the data settings goes back to them when it closes, as the symbol search does. */}
-    {listDialog !== null && <ListDialog action={listDialog} api={api} list={list} names={(lists ?? []).map(item => item.name)} onClose={() => {setListDialog(null); onOpenChange(true);}}
+    {listDialog === "import" && <ImportWatchlistDialog ctx={ctx} api={api} names={(lists ?? []).map(item => item.name)}
+      onClose={() => {setListDialog(null); onOpenChange(true);}}
+      onCreated={created => {setListDialog(null); onOpenChange(true); save(choose(data, "list", created.id));}} />}
+    {listDialog !== null && listDialog !== "import" && <ListDialog action={listDialog} api={api} list={list} names={(lists ?? []).map(item => item.name)}
+      onImport={() => setListDialog("import")}
+      onClose={() => {setListDialog(null); onOpenChange(true);}}
       onCreated={created => {setListDialog(null); onOpenChange(true); save(choose(data, "list", created.id));}}
       onDelete={async () => {
         // This page selects the list, so it lets go of it first; if something else still selects it, the deletion is refused and the choice comes back.
@@ -345,7 +355,7 @@ function indexLabel(item: IndexMaterial) {
   return (item.index.name ?? item.index.displaySymbol) + " · " + item.source.name + range;
 }
 /** The universe, the members and the range as rows in a page's own settings group (the wide and full model layouts): the same state and saving as the popover. */
-export function DataInline({ctx, api, data, onSave}: {ctx: ModuleContext; api: Api; data: DataSettings; onSave(data: DataSettings): Promise<void>}) {
+export function DataInline({ctx, api, data, onSave, onOpenData}: {ctx: ModuleContext; api: Api; data: DataSettings; onSave(data: DataSettings): Promise<void>; onOpenData?(): void}) {
   const {items: lists} = useResearchLists(ctx, api);
   const indexes = useIndexMaterials(ctx);
   const [error, setError] = useState<string | null>(null);
@@ -355,14 +365,27 @@ export function DataInline({ctx, api, data, onSave}: {ctx: ModuleContext; api: A
   const universe = universeOf(picked ?? data);
   const pick = (value: Universe) => {
     if (value === universe) return;
-    if (value === "list") {if (lists !== null && lists.length > 0) save(choose(data, "list", lists[0].id)); return;}
-    if (value === "index") {if (indexes.items !== null && indexes.items.length > 0) save({...choose(data, "index", undefined, selectionOf(indexes.items[0])), timeframe: "1d"}); return;}
+    if (value === "list") {
+      if (lists !== null && lists.length > 0) save(choose(data, "list", lists[0].id));
+      else onOpenData?.();
+      return;
+    }
+    if (value === "index") {
+      if (indexes.items !== null && indexes.items.length > 0) save({...choose(data, "index", undefined, selectionOf(indexes.items[0])), timeframe: "1d"});
+      else onOpenData?.();
+      return;
+    }
     save(choose(data, value));
   };
   const index = indexes.items === null ? undefined : indexes.items.find(item => sameIndex(item, (picked ?? data).index));
   const options: {value: Universe; label: string}[] = [{value: "symbols", label: t("Symbols")}, {value: "list", label: t("Research list")}, {value: "index", label: t("Index")}];
+  const symbolCount = (data.symbols ?? []).length;
   return <>
     <TxParamRow label={t("Universe")}><TxSegmented label={t("Universe")} value={universe} options={options} onChange={pick} /></TxParamRow>
+    {universe === "symbols" && <TxParamRow label={t("Symbols")}><span className="qx-data-symbols">
+      <span className="qx-muted">{symbolCount > 0 ? t("{count} names", { count: symbolCount }) : t("No symbols yet")}</span>
+      {onOpenData && <TxButton size="sm" variant="quiet" onClick={onOpenData}>{t("Choose symbols…")}</TxButton>}
+    </span></TxParamRow>}
     {universe === "index" && <TxParamRow label={t("Members")}>{indexes.items === null && !indexes.error ? <TxSkeleton width="60%" /> : index === undefined ? <span className="qx-muted">{indexes.error ?? t("Not found in Market")}</span> : <IndexFacts ctx={ctx} item={index} at={untilDay(data) ?? lastFullDay()} asOf={data.index?.asOf} />}</TxParamRow>}
     {universe === "list" && <TxParamRow label={t("Members")}><span className="qx-muted">{t("{count} names", { count: (lists ?? []).find(item => item.id === data.list)?.count ?? "—" })}</span></TxParamRow>}
     <TxParamRow label={t("From")}><DayInput label={t("From")} value={data.since ?? null} max={untilDay(data)} onChange={day => {if (day) save({...data, since: day});}} /></TxParamRow>
@@ -428,8 +451,8 @@ export const nextListName = (names: string[]) => {
 };
 
 /** Create, rename or delete a research list. Deleting one that something's data settings still select is refused, with who selects it. */
-function ListDialog({action, api, list, names, onClose, onCreated, onDelete}: {
-  action: "create" | "rename" | "delete"; api: Api; list: ResearchList | null; names: string[]; onClose(): void; onCreated(list: ResearchList): void; onDelete(): Promise<void>;
+function ListDialog({action, api, list, names, onImport, onClose, onCreated, onDelete}: {
+  action: "create" | "rename" | "delete"; api: Api; list: ResearchList | null; names: string[]; onImport(): void; onClose(): void; onCreated(list: ResearchList): void; onDelete(): Promise<void>;
 }) {
   const [name, setName] = useState(action === "rename" && list !== null ? list.name : "");
   // An empty name creates the next "List N" (shown as the placeholder); an emptied rename keeps the name it had.
@@ -448,8 +471,13 @@ function ListDialog({action, api, list, names, onClose, onCreated, onDelete}: {
   };
   const title = action === "create" ? t("New research list") : action === "rename" ? t("Rename research list") : t("Delete research list");
   return <TxDialog open onOpenChange={value => {if (!value) onClose();}} title={title}
-    footer={<><TxButton onClick={onClose}>{t("Cancel")}</TxButton><TxButton variant="primary" onClick={() => {if (!busy) void submit();}}>
-      {action === "create" ? t("Create") : action === "rename" ? t("Rename") : t("Delete")}</TxButton></>}>
+    footer={<>
+      {action === "create" && <TxButton variant="quiet" onClick={onImport}>{t("Import from watchlist…")}</TxButton>}
+      <span className="tx-spacer" />
+      <TxButton onClick={onClose}>{t("Cancel")}</TxButton>
+      <TxButton variant="primary" onClick={() => {if (!busy) void submit();}}>
+        {action === "create" ? t("Create") : action === "rename" ? t("Rename") : t("Delete")}</TxButton>
+    </>}>
     {action === "delete" ? <p>{t("Delete {value}? This page stops using it; runs that used it keep the members they ran with.", { value: list === null ? t("this list") : list.name })}</p>
       : <>
         <TxInput autoFocus aria-label={t("Name")} placeholder={fallback} value={name} onChange={event => setName(event.target.value)}
@@ -457,5 +485,214 @@ function ListDialog({action, api, list, names, onClose, onCreated, onDelete}: {
       </>}
     {error && <p role="alert" className="qx-error">{error}</p>}
   </TxDialog>;
+}
+
+/** Import an independent research list copy from a Market watchlist. */
+export async function importMarketWatchlist(ctx: ModuleContext, api: Api, watchlistId: string, name: string): Promise<ResearchList> {
+  const market = marketClient(ctx);
+  const members: {instrument: Instrument}[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const page = await market.read_watchlist({view: "one", watchlistId, includeQuotes: false, limit: 500, cursor});
+    if (page.view === "one") {
+      for (const row of page.members) {
+        const inst = row.instrument as Instrument;
+        if (!isQuantSelectableInstrument(inst)) continue;
+        if (!seen.has(inst.instrumentId)) {
+          seen.add(inst.instrumentId);
+          members.push({instrument: inst});
+        }
+      }
+      cursor = page.nextCursor ?? null;
+    } else {
+      cursor = null;
+    }
+  } while (cursor !== null);
+  return api.createList(name, members);
+}
+
+function uniqueImportName(base: string, existing: string[]): string {
+  const taken = new Set(existing.map(item => item.trim().toLowerCase()));
+  const cleaned = base.trim() || "Watchlist";
+  if (!taken.has(cleaned.toLowerCase())) return cleaned;
+  let suffix = 2;
+  while (taken.has(`${cleaned} ${suffix}`.toLowerCase())) suffix += 1;
+  return `${cleaned} ${suffix}`;
+}
+
+function ImportWatchlistDialog({ctx, api, names, onClose, onCreated}: {
+  ctx: ModuleContext; api: Api; names: string[]; onClose(): void; onCreated(list: ResearchList): void;
+}) {
+  const market = useMemo(() => marketClient(ctx), [ctx]);
+  const [watchlists, setWatchlists] = useState<Extract<MarketTypes["read_watchlist"]["output"], { view: "list" }>["watchlists"][number][] | null>(null);
+  const [selectedId, setSelectedId] = useState("");
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    const loadAll = async () => {
+      const items: Extract<MarketTypes["read_watchlist"]["output"], { view: "list" }>["watchlists"][number][] = [];
+      const seen = new Set<string>();
+      let cursor: string | null = null;
+      do {
+        const res = await market.read_watchlist({view: "list", limit: 200, cursor});
+        if (!live) return;
+        if (res.view !== "list") break;
+        for (const row of res.watchlists) {
+          if (!seen.has(row.id)) {
+            seen.add(row.id);
+            items.push(row);
+          }
+        }
+        cursor = res.nextCursor ?? null;
+      } while (cursor !== null);
+      if (!live) return;
+      setWatchlists(items);
+      if (items.length > 0) {
+        setSelectedId(items[0].id);
+        setName(uniqueImportName(items[0].name, names));
+      }
+    };
+    void loadAll().catch(reason => { if (live) setError(message(reason)); });
+    return () => { live = false; };
+  }, [market]);
+
+  const submit = async () => {
+    if (!selectedId) return;
+    setBusy(true); setError(null);
+    try {
+      const picked = watchlists?.find(item => item.id === selectedId);
+      const targetName = name.trim() || uniqueImportName(picked?.name ?? nextListName(names), names);
+      onCreated(await importMarketWatchlist(ctx, api, selectedId, targetName));
+    } catch (reason) {
+      setError(message(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return <TxDialog open onOpenChange={value => {if (!value) onClose();}} title={t("Import from watchlist")}
+    footer={<>
+      <TxButton onClick={onClose}>{t("Cancel")}</TxButton>
+      <TxButton variant="primary" disabled={busy || !selectedId} onClick={() => {if (!busy) void submit();}}>{t("Import")}</TxButton>
+    </>}>
+    {watchlists === null ? <TxSkeleton width="70%" /> : watchlists.length === 0 ? (
+      <p className="qx-muted">{t("No watchlists in this workspace.")}</p>
+    ) : (
+      <div className="qx-data-grid">
+        <span className="qx-data-key">{t("Watchlist")}</span>
+        <TxSelect aria-label={t("Watchlist")} value={selectedId} onChange={event => {
+          const id = event.target.value;
+          setSelectedId(id);
+          const picked = watchlists.find(item => item.id === id);
+          if (picked) setName(uniqueImportName(picked.name, names));
+        }}>
+          {watchlists.map(item => <option key={item.id} value={item.id}>{item.name} · {item.memberCount}</option>)}
+        </TxSelect>
+        <span className="qx-data-key">{t("Name")}</span>
+        <TxInput aria-label={t("Name")} value={name} onChange={event => setName(event.target.value)}
+          onKeyDown={event => {if (event.key === "Enter" && !busy) void submit();}} />
+      </div>
+    )}
+    {error && <p role="alert" className="qx-error">{error}</p>}
+  </TxDialog>;
+}
+
+const SEARCH_ASSETS = [
+  { value: "", label: t("All") }, { value: "crypto", label: t("Crypto") }, { value: "equity", label: t("Stocks") },
+  { value: "fund", label: t("Funds") }, { value: "index", label: t("Indices") }, { value: "fx", label: t("Forex") },
+];
+const SEARCH_KINDS: Record<string, string> = {
+  equity: t("Stock"), fund: t("Fund"), index: t("Index"), fx: t("Forex"), commodity: t("Commodity"), precious_metal: t("Metal"),
+  spot: t("Spot"), swap: t("Perpetual"), cfd: t("CFD"), future: t("Futures"), option: t("Options"),
+};
+
+/** Quant's own instrument picker over Market's search action, omitting public spot precious metals without execution terms. */
+export function QuantSymbolSearch({ctx, onSelected, onClosed}: {
+  ctx: ModuleContext; onSelected(instrument: Instrument): void; onClosed(): void;
+}) {
+  const [query, setQuery] = useState("");
+  const [asset, setAsset] = useState("");
+  const [results, setResults] = useState<MarketTypes["instruments.search"]["output"]["results"]>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [active, setActive] = useState<string | null>(null);
+  const latest = useRef(0);
+  const listId = useId();
+  const market = useMemo(() => marketClient(ctx), [ctx]);
+
+  const buildRequest = (after: string | null): MarketTypes["instruments.search"]["input"] => ({
+    query: query.trim(), limit: 50, cursor: after,
+    ...(asset ? { assetClass: asset === "crypto" ? ["crypto", "tokenized_equity"] : asset === "fx" ? ["fx", "precious_metal", "commodity"] : [asset] } : {}),
+  } as MarketTypes["instruments.search"]["input"]);
+
+  useEffect(() => {
+    const id = ++latest.current;
+    setActive(null); setError(null);
+    if (!query.trim()) { setResults([]); setCursor(null); setLoading(false); return; }
+    setLoading(true);
+    const timer = setTimeout(async () => {
+      try {
+        const page = await market["instruments.search"](buildRequest(null));
+        if (latest.current !== id) return;
+        setResults(page.results.filter(item => isQuantSelectableInstrument(item.instrument)));
+        setCursor(page.nextCursor);
+      } catch (reason) {
+        if (latest.current === id) setError(message(reason));
+      } finally { if (latest.current === id) setLoading(false); }
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [query, asset, market]);
+
+  const loadMore = async () => {
+    const id = latest.current;
+    try {
+      const page = await market["instruments.search"](buildRequest(cursor));
+      if (latest.current !== id) return;
+      setResults(prev => [...prev, ...page.results.filter(item => isQuantSelectableInstrument(item.instrument))]);
+      setCursor(page.nextCursor);
+    } catch (reason) { setError(message(reason)); }
+  };
+
+  return <div className="qx-search">
+    <TxSearch value={query} onValueChange={setQuery} autoFocus placeholder={t("Search symbol")} aria-label={t("Search symbol")}
+      role="combobox" aria-autocomplete="list" aria-expanded={results.length > 0} aria-controls={listId}
+      onKeyDown={event => {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          if (!results.length) return;
+          const idx = results.findIndex(item => item.instrument.instrumentId === active);
+          const step = event.key === "ArrowDown" ? 1 : -1;
+          setActive(results[idx < 0 ? (step > 0 ? 0 : results.length - 1) : (idx + step + results.length) % results.length].instrument.instrumentId);
+        } else if (event.key === "Enter") {
+          const chosen = results.find(item => item.instrument.instrumentId === active) ?? results[0];
+          if (chosen) { event.preventDefault(); onSelected(chosen.instrument); }
+        } else if (event.key === "Escape") onClosed();
+      }} />
+    <TxTabs value={asset} options={SEARCH_ASSETS} onChange={setAsset} />
+    {loading && !results.length && <TxSkeleton width="70%" />}
+    {error && <p role="alert" className="qx-error">{error}</p>}
+    {!query.trim() && <TxEmpty title={t("Search for a symbol")} text={t("Type a code or a name, such as BTCUSDT, AAPL or 00700.")} />}
+    {!loading && !error && query.trim() && !results.length && <TxEmpty title={t("No matches")} text={t("Nothing matches \"{query}\".", { query: query.trim() })} />}
+    {results.length > 0 && <div id={listId} role="listbox" aria-label={t("Instruments")} className="qx-search-results">
+      {results.map(item => {
+        const inst = item.instrument;
+        const kindTag = inst.marketType === "cfd" ? SEARCH_KINDS.cfd : inst.identityVersion === 2 ? (SEARCH_KINDS[inst.assetClass] ?? inst.assetClass) : (SEARCH_KINDS[inst.marketType] ?? inst.marketType);
+        return <TxButton key={inst.instrumentId} variant="quiet" role="option" aria-selected={inst.instrumentId === active}
+          className="qx-search-row" data-active={inst.instrumentId === active || undefined}
+          onClick={() => onSelected(inst)} onFocus={() => setActive(inst.instrumentId)}>
+          <span className="qx-search-sym">{inst.displaySymbol}</span>
+          <span className="qx-search-name">{inst.name ?? inst.base ?? inst.symbol}</span>
+          <TxTag tone="muted">{kindTag}</TxTag>
+          <span className="qx-search-venue">{inst.venueName ?? inst.venueId}</span>
+        </TxButton>;
+      })}
+      {cursor !== null && <TxButton size="sm" variant="quiet" onClick={() => void loadMore()}>{t("More matches")}</TxButton>}
+    </div>}
+  </div>;
 }
 

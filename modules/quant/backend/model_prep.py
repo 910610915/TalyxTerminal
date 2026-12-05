@@ -298,11 +298,29 @@ async def offers(services, obj):
     """What the inputs table can add: library factors and values at their newest version, factor runs not yet published (the newest
     completed run of each factor), the built-in sets, the Market series this model's data can give, and features written in code."""
     out = []
-    for item in services.library.store.catalog():
-        if item["state"] == "delisted" or item["kind"] not in ("factor", "prediction", "model"):
+    selected_refs = {
+        row.get("ref")
+        for row in ((obj.get("settings") or {}).get("params") or {}).get("inputs") or []
+        if isinstance(row, dict) and row.get("source") in ("library", "value") and isinstance(row.get("ref"), str)
+    }
+    catalog = [item for item in services.library.store.catalog() if item["kind"] in ("factor", "prediction", "model")]
+    by_item: dict[str, list[dict]] = {}
+    for item in catalog:
+        by_item.setdefault(item["item_id"], []).append(item)
+    for item in catalog:
+        is_stopped = item["state"] in ("delisted", "stopped")
+        if is_stopped and item["version_id"] not in selected_refs:
             continue
-        out.append({"source": "library" if item["kind"] == "factor" else "value", "name": item["name"], "ref": item["version_id"], "version": item["version"], "state": item["state"],
-                    "kind": item["kind"], **({"unavailable": "Update failed: " + item["failure"]["message"]} if item["state"] == "failed" and item.get("failure") else {})})
+        siblings = by_item.get(item["item_id"], [])
+        all_stopped = bool(siblings) and all(v["state"] in ("delisted", "stopped") for v in siblings)
+        out.append({
+            "source": "library" if item["kind"] == "factor" else "value",
+            "name": item["name"], "ref": item["version_id"], "itemId": item["item_id"],
+            "version": item["version"], "state": item["state"], "kind": item["kind"],
+            **({"stopped": True} if is_stopped else {}),
+            **({"allStopped": True} if all_stopped else {}),
+            **({"unavailable": "Update failed: " + item["failure"]["message"]} if item["state"] == "failed" and item.get("failure") else {}),
+        })
     rows = services.records.db.execute("""SELECT content FROM records WHERE kind='qrun' AND json_extract(content,'$.objectKind')='factor'
         AND json_extract(content,'$.state')='completed' AND json_extract(content,'$.runKind')='run' ORDER BY json_extract(content,'$.createdAt') DESC LIMIT 200""").fetchall()
     seen = set()

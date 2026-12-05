@@ -29,6 +29,24 @@ _KEEP = {
 _SUB = {"Depositary Receipts": ("equity", "depositary_receipt"), "Investment Companies": ("fund", "closed_end_fund"),
         "Leveraged and Inverse": ("fund", "leveraged_etf")}
 _CURRENCY = {"RMB": "CNY"}
+_SPREAD_TABLE = {
+    "01": "01", "1": "01", "PART A": "01", "A": "01",
+    "03": "03", "3": "03", "PART B": "03", "B": "03",
+    "05": "05", "5": "05", "PART D": "05", "D": "05",
+}
+
+
+def _normalize_spread(raw) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip().upper()
+    if not text:
+        return None
+    if text in _SPREAD_TABLE:
+        return _SPREAD_TABLE[text]
+    if text.isdigit():
+        return _SPREAD_TABLE.get(text.zfill(2))
+    return None
 
 
 def parse(body: bytes) -> tuple[list[dict], dict]:
@@ -38,28 +56,34 @@ def parse(body: bytes) -> tuple[list[dict], dict]:
         book = openpyxl.load_workbook(io.BytesIO(body), read_only=True, data_only=True)
     except Exception as exc:  # noqa: BLE001 - any unreadable workbook is the source's problem
         raise MarketError("source_unavailable", t("HKEX list is unreadable: {exc}", exc=exc), source_id="hkex") from exc
-    sheet = book.active
-    sheet.reset_dimensions()  # the file declares a smaller range than it holds
-    candidates, lots = [], {}
-    rows = sheet.iter_rows(values_only=True)
-    next(rows)
-    updated = datetime.strptime(next(rows)[0].split()[-1], "%d/%m/%Y").date().isoformat()
-    for values in rows:
-        code, name, category, sub = (values + (None,) * 4)[:4]
-        if not code or not str(code).strip().isdigit() or category not in _KEEP:
-            continue
-        asset, security = _SUB.get(sub) or _KEEP[category]
-        currency = values[16] if len(values) > 16 and values[16] else "HKD"
-        candidates.append({
-            "type": "listing", "market": "HK", "code": f"{str(code).strip().zfill(5)}.HK",
-            "name": str(name).strip() if name else None, "assetClass": asset, "securityType": security,
-            "currency": _CURRENCY.get(str(currency).strip(), str(currency).strip()), "mic": "XHKG",
-            "calendarId": "XHKG"})
-        if values[4]:
-            lots[candidates[-1]["code"]] = {"size": int(str(values[4]).replace(",", "")),
-                                            "stampDuty": values[7] == "Y"}
-    book.close()
-    return candidates, {"date": updated, "listings": lots}
+    try:
+        sheet = book.active
+        sheet.reset_dimensions()  # the file declares a smaller range than it holds
+        candidates, lots = [], {}
+        rows = sheet.iter_rows(values_only=True)
+        next(rows)
+        updated = datetime.strptime(next(rows)[0].split()[-1], "%d/%m/%Y").date().isoformat()
+        for values in rows:
+            code, name, category, sub = (values + (None,) * 4)[:4]
+            if not code or not str(code).strip().isdigit() or category not in _KEEP:
+                continue
+            asset, security = _SUB.get(sub) or _KEEP[category]
+            currency = values[16] if len(values) > 16 and values[16] else "HKD"
+            spread_table = _normalize_spread(values[15]) if len(values) > 15 else None
+            if spread_table is None:
+                spread_table = "05" if security in ("etf", "leveraged_etf") else "01"
+            candidates.append({
+                "type": "listing", "market": "HK", "code": f"{str(code).strip().zfill(5)}.HK",
+                "name": str(name).strip() if name else None, "assetClass": asset, "securityType": security,
+                "currency": _CURRENCY.get(str(currency).strip(), str(currency).strip()), "mic": "XHKG",
+                "calendarId": "XHKG"})
+            if values[4]:
+                lots[candidates[-1]["code"]] = {"size": int(str(values[4]).replace(",", "")),
+                                                "stampDuty": values[7] == "Y",
+                                                "spreadTable": spread_table}
+        return candidates, {"date": updated, "listings": lots}
+    finally:
+        book.close()
 
 
 class HkexListings(Source):

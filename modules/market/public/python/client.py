@@ -35,7 +35,7 @@ class MarketClient:
         return await self.ctx.call("market.export", input, workspace=workspace)
 
     async def fetch(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Download what is missing locally for symbols or an index's members (every member for its time in the index; Returns a task id."""
+        """Download what is missing locally for symbols, an index's members, or a whole market over start..end, both Returns a task id."""
         return await self.ctx.call("market.fetch", input, workspace=workspace)
 
     async def instruments_get(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -50,6 +50,10 @@ class MarketClient:
         """Trading terms of each instrument: maker and taker fees, minimum quantity, quantity and price increments, Returns the result."""
         return await self.ctx.call("market.instruments.terms", input, workspace=workspace)
 
+    async def launch_source(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Start a local program configured for a data source (such as MetaTrader 5), detached so it keeps running if Returns the result."""
+        return await self.ctx.call("market.launch_source", input, workspace=workspace)
+
     async def read_coverage(self, input: dict, *, workspace: str | None = None) -> Any:
         """What exists for these symbols: per data kind and timeframe, what is stored locally, what the source offers, Returns the result."""
         return await self.ctx.call("market.read_coverage", input, workspace=workspace)
@@ -57,6 +61,18 @@ class MarketClient:
     async def read_data(self, input: dict, *, workspace: str | None = None) -> Any:
         """Candles (data "bars", the default) or a crypto series of one or many instruments, or of an index's members, Returns the result."""
         return await self.ctx.call("market.read_data", input, workspace=workspace)
+
+    async def read_event_body(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Fetch full text of an announcement, filing, or news item on demand (bounded local LRU cache). Returns the result."""
+        return await self.ctx.call("market.read_event_body", input, workspace=workspace)
+
+    async def read_events(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Query corporate actions (D/S), earnings (E with actual/estimate EPS, revenue, net income, YoY), Returns the result."""
+        return await self.ctx.call("market.read_events", input, workspace=workspace)
+
+    async def read_footprint(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Build footprint cluster bars (price levels, buy/sell volume, POC, Delta, diagonal imbalances and continuous Returns the result."""
+        return await self.ctx.call("market.read_footprint", input, workspace=workspace)
 
     async def read_intelligence(self, input: dict, *, workspace: str | None = None) -> Any:
         """Read shared A-share market intelligence: sector movers, attention, news and daily main flows. Returns the result."""
@@ -78,6 +94,10 @@ class MarketClient:
         """Reference data as one table: actions (splits with ratio, cash dividends with amount; exDate, recordDate and Returns the result."""
         return await self.ctx.call("market.read_research", input, workspace=workspace)
 
+    async def read_screen(self, input: dict, *, workspace: str | None = None) -> Any:
+        """view=list: saved screens in this workspace. view=one: one saved screen's full definition (conditions, Returns the result."""
+        return await self.ctx.call("market.read_screen", input, workspace=workspace)
+
     async def read_series(self, input: dict, *, workspace: str | None = None) -> Any:
         """For modules that move whole series (charts, frozen research data): one column-encoded page of one exact Returns the result."""
         return await self.ctx.call("market.read_series", input, workspace=workspace)
@@ -86,20 +106,42 @@ class MarketClient:
         """view=list: data sources with state (working, untested: nothing has reached it yet since Market started, not Returns the result."""
         return await self.ctx.call("market.read_source", input, workspace=workspace)
 
+    async def read_watchlist(self, input: dict, *, workspace: str | None = None) -> Any:
+        """view=list: watchlists in this workspace with section counts. view=one: one watchlist's members with Returns the result."""
+        return await self.ctx.call("market.read_watchlist", input, workspace=workspace)
+
     async def scan_import(self, input: dict, *, workspace: str | None = None) -> Any:
         """Preview CSV and Parquet files in a folder before write_data import. Use an absolute path or a path Returns the result."""
         return await self.ctx.call("market.scan_import", input, workspace=workspace)
+
+    async def screen(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Run a full-market screen by conditions, formula, or Python script (or presetId/screenId). Technical Returns the result."""
+        return await self.ctx.call("market.screen", input, workspace=workspace)
 
     async def write_data(self, input: dict, *, workspace: str | None = None) -> Any:
         """op=import reads CSV or Parquet files (named paths or a folder, absolute or workspace-relative) of price bars (a time or date column, open, high, Returns a task id."""
         return await self.ctx.call("market.write_data", input, workspace=workspace)
 
+    async def write_screen(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Save a condition/formula/draft screen (op=save), save a Python screen script (op=save_script), migrate Returns the result."""
+        return await self.ctx.call("market.write_screen", input, workspace=workspace)
+
     async def write_source(self, input: dict, *, workspace: str | None = None) -> Any:
         """op=enable / op=disable turns one source on or off; stored data affected by the change is fetched again Returns a task id."""
         return await self.ctx.call("market.write_source", input, workspace=workspace)
+
+    async def write_watchlist(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Create, update (rename, replace sections, or add/remove symbols with revision), delete, or idempotently Returns the result."""
+        return await self.ctx.call("market.write_watchlist", input, workspace=workspace)
+
+    async def subscribe_footprint_session(self, params: dict, *, workspace: str | None = None, cursor=None):
+        return await self.ctx.subscribe("market.footprint_session", params, workspace=workspace, cursor=cursor)
 
     async def subscribe_quotes(self, params: dict, *, workspace: str | None = None, cursor=None):
         return await self.ctx.subscribe("market.quotes", params, workspace=workspace, cursor=cursor)
 
     async def subscribe_session(self, params: dict, *, workspace: str | None = None, cursor=None):
         return await self.ctx.subscribe("market.session", params, workspace=workspace, cursor=cursor)
+
+    async def subscribe_watchlists(self, params: dict, *, workspace: str | None = None, cursor=None):
+        return await self.ctx.subscribe("market.watchlists", params, workspace=workspace, cursor=cursor)

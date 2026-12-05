@@ -63,11 +63,17 @@ export function PublishSheet({ctx, runId, runName, open, onClose, onPublished}: 
   const [publication, setPublication] = useState<{id: string; name: string} | null>(null);  // the publication run and the name it published under
   const [nameAsked, setNameAsked] = useState(false);
   const nameField = useRef<HTMLInputElement>(null);
-  useEffect(() => {if (open) {setName(runName); setProgress(null); setPublication(null); setNameAsked(false);}}, [open, runId]);
+  const userEditedName = useRef(false);
+  useEffect(() => {if (open) {userEditedName.current = false; setName(runName); setPlan(null); setProgress(null); setPublication(null); setNameAsked(false);}}, [open, runId]);
   useEffect(() => {
     if (!open) return;
     let live = true;
-    const timer = setTimeout(() => void route<PublishPlan>(ctx, "GET", at`/object-runs/${runId}/publish-plan`, {name: name.trim() || runName}).then(value => {if (live) setPlan(value);}, () => undefined), 200);
+    const query = userEditedName.current ? {name: name.trim() || runName} : {};
+    const timer = setTimeout(() => void route<PublishPlan>(ctx, "GET", at`/object-runs/${runId}/publish-plan`, query).then(value => {
+      if (!live) return;
+      setPlan(value);
+      if (!userEditedName.current && value.name && value.name !== name) setName(value.name);
+    }, () => undefined), userEditedName.current ? 200 : 0);
     return () => {live = false; clearTimeout(timer);};
   }, [open, runId, name]);
   useEffect(() => {
@@ -106,6 +112,6 @@ export function PublishSheet({ctx, runId, runName, open, onClose, onPublished}: 
     route(ctx, "POST", at`/object-runs/${publication.id}/cancel`).then(onClose, reason => setProgress({state: "failed", message: reason instanceof Error ? reason.message : String(reason)}));
   };
   return <TxSheet open={open} onOpenChange={value => {if (!value) cancel();}} title={t("Publish to library")} label={t("Publish")} footer={plan ? <PublishFooter plan={plan} progress={progress} onCancel={cancel} onPublish={submit} /> : undefined}>
-    {plan ? <PublishBody plan={plan} name={name} onName={setName} auto={auto} onAuto={setAuto} busy={progress !== null} onSubmit={submit} nameField={nameField} nameAsked={nameAsked} /> : <TxSkeleton width="60%" />}
+    {plan ? <PublishBody plan={plan} name={name} onName={value => {userEditedName.current = true; setName(value);}} auto={auto} onAuto={setAuto} busy={progress !== null} onSubmit={submit} nameField={nameField} nameAsked={nameAsked} /> : <TxSkeleton width="60%" />}
   </TxSheet>;
 }

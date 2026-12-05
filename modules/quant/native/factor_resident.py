@@ -239,7 +239,7 @@ def run_job(job):
     started = time.perf_counter()
     output = Path(job["output"])
     output.mkdir(parents=True, exist_ok=True)
-    progress(output, "compute", state="running")
+    progress(output, "compute", state="running", detail=i18n.t("Loading price panel…"))
     roots = {}
     if job.get("code"):
         roots["source"] = Path(job["code"]["source"]).resolve()
@@ -257,6 +257,7 @@ def run_job(job):
     held = job.get("heldOutFrom")
     panel = full if kind == "heldout" or held is None else full.truncate(held)
     formula = job.get("formula") is not None
+    progress(output, "compute", state="running", detail=i18n.t("Computing factor values…"))
     raw, inputs = values_of(job, panel, roots)
     if kind != "heldout":
         # The raw values, for the Results built afterwards in their own process (removed once they are built).

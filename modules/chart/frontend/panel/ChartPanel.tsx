@@ -7,10 +7,12 @@ import { chartEntry, openOverlay, setLayout, setUi, store, undo, useStore, chart
 import { ChartCell } from "../chart/ChartCell";
 import type { ChartBinding, BindingEvents } from "../chart/binding";
 import { arrangement } from "../chart/layouts";
+import { useInstrumentCapabilities } from "../chart/capabilities";
 import { timeframeLabel } from "../chart/timeframes";
 import type { OverlayType } from "../drawings/registry";
 import { TopBar } from "./TopBar";
 import { RightPanelSplit, RightRail } from "../rail/RightRail";
+import { DomPanel } from "../rail/DomPanel";
 import { BottomBar } from "./BottomBar";
 import { BottomPanel } from "../bottom/BottomPanel";
 import { DrawingToolbar, TOOL_SHORTCUTS } from "./DrawingToolbar";
@@ -60,6 +62,12 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
   }), []);
   const document = useStore(state => state.charts[layout.active]?.chart?.document);
   const workspaceError = useStore(state => state.workspaceError);
+  const domOpen = useStore(state => Boolean(state.ui[panelId]?.dom));
+  const caps = useInstrumentCapabilities(ctx, document?.instrument.instrumentId);
+  const domUnsupported = caps.loaded && !caps.liveOrderBook;
+  useEffect(() => {
+    if (domOpen && domUnsupported) setUi(panelId, { dom: false });
+  }, [panelId, domOpen, domUnsupported]);
   // The current view: the active chart's symbol, timeframe and visible range; refreshed before Agent reads it.
   useEffect(() => {
     if (!document) return;
@@ -83,7 +91,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
           ...(from !== null && to !== null ? { from, to } : {}) },
         facts: visible,
         // The chart on screen, as the open target (the manifest's) that leads here.
-        openTargets: [{ kind: "instrument", key: `instrument:${document.instrument.instrumentId}/${document.series.timeframe!}${document.series.importId ? `;import=${document.series.importId}` : ""}`, label: document.instrument.displaySymbol },
+        openTargets: [{ kind: "instrument", key: `instrument:${document.instrument.instrumentId}/${document.series.timeframe!}${document.series.priceBasis && document.series.priceBasis !== "last" ? `;basis=${document.series.priceBasis}` : ""}${document.series.importId ? `;import=${document.series.importId}` : ""}`, label: document.instrument.displaySymbol },
           ...layout.charts.map(id => ({ kind: "chart", key: `chart:${id}`, label: chartEntry(id)?.chart?.document.instrument.displaySymbol ?? t("Chart") }))],
       });
     };
@@ -105,6 +113,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
       setUi(panelId, { tool: SHORTCUT_TOOLS[keys] });
     } else if (event.key === "Escape" && store.getState().ui[panelId].tool) setUi(panelId, { tool: null });
     else if (!event.ctrlKey && !event.metaKey && !event.altKey && /^[a-z0-9]$/i.test(event.key)) {
+      if (target.closest(".chart-rail-panel, .chart-rail, .chart-bottom, .chart-bottom-panel")) return;
       event.preventDefault();
       openOverlay(panelId, { kind: "symbol", mode: "symbol", query: event.key });
     }
@@ -119,18 +128,21 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
             <DrawingToolbar ctx={ctx} panelId={panelId} />
             <div className="chart-grid" style={{ gridTemplateColumns: shape.columns, gridTemplateRows: shape.rows }} data-count={layout.charts.length}>
               {layout.charts.map((chartId, index) => <div key={chartId} className="chart-grid-cell" style={{ gridArea: shape.areas[index] }}>
-                <ChartCell ctx={ctx} panelId={panelId} chartId={chartId} active={layout.charts.length > 1 && chartId === layout.active}
+                <ChartCell ctx={ctx} panelId={panelId} chartId={chartId}
+                  active={chartId === layout.active}
+                  showActiveBorder={layout.charts.length > 1 && chartId === layout.active}
                   onActivate={() => { if (current.current.active !== chartId) setLayout(panelId, value => ({ ...value, active: chartId })); }}
                   events={events(chartId)} bindings={bindings}
                   onIndicatorSettings={(id, indicatorId) => openOverlay(panelId, { kind: "indicatorSettings", chartId: id, indicatorId })} />
               </div>)}
             </div>
+            {domOpen && !domUnsupported && <DomPanel ctx={ctx} panelId={panelId} chartId={layout.active} />}
           </div>
           <BottomBar ctx={ctx} panelId={panelId} chartId={layout.active} view={() => bindings.get(current.current.active)?.view ?? null} />
           <BottomPanel ctx={ctx} panelId={panelId} />
         </div>
       </RightPanelSplit>
-      <RightRail panelId={panelId} />
+      <RightRail ctx={ctx} panelId={panelId} />
     </div>
     <Overlays ctx={ctx} panelId={panelId} />
     {menu && <ChartMenu ctx={ctx} panelId={panelId} at={menu} onClose={() => setMenu(null)} view={chartId => bindings.get(chartId)?.view ?? null} />}

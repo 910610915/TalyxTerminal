@@ -60,13 +60,13 @@ output: {
 "point:open_file": Empty
 }
 export interface BotInput {
-operation: (BotLists | BotById | CreateBot | CreateGroup | PatchBot | Section | Recipients | SendBot | Upload | RetryBot | RevertRun | SaveRoutine | ToggleRoutine)
+operation: (BotLists | BotById | CreateBot | CreateGroup | PatchBot | Section | Recipients | SendBot | Upload | RetryBot | RevertRun | SaveRoutine | ToggleRoutine | ExperienceSaveFile | ExperienceConsolidate | ExperienceRollback)
 }
 export interface BotLists {
 op: ("list" | "library" | "schedules" | "sources")
 }
 export interface BotById {
-op: ("read" | "inspect" | "stop" | "delete" | "delete_routine" | "test_routine")
+op: ("read" | "inspect" | "stop" | "delete" | "delete_routine" | "test_routine" | "experience_read")
 id: string
 }
 export interface CreateBot {
@@ -80,6 +80,8 @@ knowledge?: string[]
 look?: ({
 [k: string]: unknown
 } | null)
+experienceMode?: ("off" | "ask" | "auto")
+experienceFolder?: (string | null)
 }
 export interface CreateGroup {
 op: "create_group"
@@ -153,6 +155,22 @@ export interface ToggleRoutine {
 op: "toggle_routine"
 id: string
 active: boolean
+}
+export interface ExperienceSaveFile {
+op: "experience_save_file"
+id: string
+file: ("lessons" | "ledger")
+content: string
+}
+export interface ExperienceConsolidate {
+op: "experience_consolidate"
+id: string
+force?: boolean
+}
+export interface ExperienceRollback {
+op: "experience_rollback"
+id: string
+backupId?: (string | null)
 }
 export interface OperationResult {
 /**

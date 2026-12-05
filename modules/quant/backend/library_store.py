@@ -279,6 +279,25 @@ class LibraryStore:
                                                       "state": library_summary.public_state({"archived_at": row["archived_at"], "state": row["state"]})})
         return out
 
+    def last_published_name(self, object_id, kind=None):
+        """The library item name this Quant object was most recently published under, or None."""
+        if not object_id:
+            return None
+        with self.connect() as db:
+            if kind:
+                row = db.execute(
+                    """SELECT items.name FROM versions JOIN items ON items.id=versions.item_id
+                    WHERE versions.object_id=? AND items.kind=? ORDER BY versions.created_at DESC LIMIT 1""",
+                    (object_id, item_kind(kind)),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    """SELECT items.name FROM versions JOIN items ON items.id=versions.item_id
+                    WHERE versions.object_id=? ORDER BY versions.created_at DESC LIMIT 1""",
+                    (object_id,),
+                ).fetchone()
+        return row["name"] if row else None
+
     # --- values ------------------------------------------------------------------------------------------------------------
     def files(self, version_id):
         """Value files in commit/revision order (never alphabetical, so 'a*' adjustments sort after earlier 'u*' updates)."""
@@ -643,12 +662,12 @@ class LibraryStore:
             self._summarize(db, found["item_id"])
 
     # --- use, stop, archive ------------------------------------------------------------------------------------------------------
-    def acquire(self, version_id, owner_id, workspace_id, *, kind=None, name=None, how=None):
+    def acquire(self, version_id, owner_id, workspace_id, *, kind=None, name=None, how=None, allow_stopped=False):
         with self.connect() as db:
             version = db.execute("SELECT state, archived_at, item_id FROM versions WHERE id=?", (version_id,)).fetchone()
             if version is None:
                 raise ContractError("not_found", t("This library version does not exist."))
-            if version["state"] == "delisted" or version["archived_at"] is not None:
+            if version["archived_at"] is not None or (not allow_stopped and version["state"] == "delisted"):
                 raise ContractError("conflict", t("A stopped version cannot be used by anything new."))
             db.execute("INSERT OR REPLACE INTO occupancy VALUES (?,?,?,?,?,?,?)", (version_id, owner_id, workspace_id, kind, name, how, self.clock()))
             self._summarize(db, version["item_id"])

@@ -11,7 +11,7 @@ import time
 import pytest
 
 from modules.chart.backend.app import ChartApp
-from modules.chart.backend.wire import AlertCreate, WatchlistCreate
+from modules.chart.backend.wire import AlertCreate
 from tests.unit.chart.fake_market import BTC, FakeMarket, series_of
 from tests.unit.chart.test_pine_engine import bars
 from vocabulary.identity import instrument_id
@@ -36,10 +36,8 @@ def test_500_alerts_keep_the_event_loop_lag_under_20_ms(tmp_path):
         app.alerts.notifier = Quiet()
         app.store.put_object("seeded", {"id": "w1"}, "w1")
         app.workspace_opened("w1")
-        everyone = await app.create_watchlist("w1", WatchlistCreate.model_validate({"name": "All", "sections": [
-            {"id": "a", "name": "", "members": [{"instrument": item} for item in coins]}]}))
-        some = await app.create_watchlist("w1", WatchlistCreate.model_validate({"name": "Some", "sections": [
-            {"id": "a", "name": "", "members": [{"instrument": item} for item in coins[:50]]}]}))
+        everyone = market.add_watchlist("w1", "All", [{"id": "a", "name": "", "members": [{"instrument": item} for item in coins]}])
+        some = market.add_watchlist("w1", "Some", [{"id": "a", "name": "", "members": [{"instrument": item} for item in coins[:50]]}])
         price = [{"left": {"kind": "price"}, "op": "crossing", "right": {"kind": "value", "value": 100}}]
         await app.create_alert("w1", AlertCreate.model_validate({"spec": {
             "target": {"kind": "watchlist", "watchlistId": everyone["id"], "timeframe": "1m"},

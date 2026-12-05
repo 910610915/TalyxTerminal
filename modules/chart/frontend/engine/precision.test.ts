@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ENGINE_LIMIT, ScaleUnit, compactZeros, formatCompact, formatValue, seriesFormat, unitFormat, valueUnit } from "./precision";
+import { ENGINE_LIMIT, ScaleUnit, compactDecimalsForRange, compactZeros, dynamicVolumeFormat, formatCompact, formatValue, seriesFormat, unitFormat, valueUnit } from "./precision";
 
 describe("compactZeros", () => {
   it("counts four or more zeros after the point in a subscript, keeping the digits and the sign", () => {
@@ -35,6 +35,15 @@ describe("formatCompact", () => {
     expect(formatCompact(221_351_160_000_000)).toBe("221.35T");
     expect(formatCompact(19_074_735_181_981_530)).toBe("19.07Q");
     expect(formatCompact(-2.5e12)).toBe("-2.50T");
+  });
+
+  it("increases compact precision for narrow CVD/Delta oscillation ranges so adjacent ticks stay distinct", () => {
+    expect(compactDecimalsForRange(-7048, -7036)).toBe(3);
+    expect(compactDecimalsForRange(-7000, -5000)).toBe(2);
+    const fmt = dynamicVolumeFormat(() => ({ min: -7048, max: -7036 }));
+    const labels = [-7048, -7044, -7040, -7036].map(v => fmt.formatter(v));
+    expect(labels).toEqual(["-7.048K", "-7.044K", "-7.040K", "-7.036K"]);
+    expect(new Set(labels).size).toBe(4);
   });
 });
 

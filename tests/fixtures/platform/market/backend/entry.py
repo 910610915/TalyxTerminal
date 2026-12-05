@@ -6,11 +6,15 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from talyx_sdk.declare import Model, Module
-from talyx_sdk.process import Call
+from talyx_sdk.process import Call, Context
 
+from modules.market.backend.screens import Screens
+from modules.market.backend.watchlists import Watchlists
+from modules.market.backend.workspace_store import WorkspaceStore
 from vocabulary.identity import instrument_id
 
 module = Module("market")
@@ -24,6 +28,83 @@ START = int(time.time() * 1000) // MINUTE * MINUTE - 50 * MINUTE   # the last ho
 HISTORY = [{"time": START + i * MINUTE, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0}
            for i in range(50)]
 SESSIONS: list[asyncio.Queue] = []
+
+
+class _FixturePublic:
+    async def match(self, text: str, _opts: dict) -> dict:
+        if text in ("okx:BTC/USDT", BTC["instrumentId"]):
+            return {"status": "found", "instrument": BTC}
+        return {"status": "not_found"}
+
+    async def record(self, text: str) -> dict:
+        if text in ("okx:BTC/USDT", BTC["instrumentId"]):
+            return BTC
+        from talyx_sdk.errors import ContractError
+        raise ContractError("not_found", f"Unknown symbol {text}")
+
+    def spelling(self, inst: dict) -> str:
+        return f"{inst['venueId']}:{inst['symbol']}"
+
+    async def quotes(self, value: dict) -> dict:
+        return {"items": [{"instrumentId": sym, "quote": None} for sym in value.get("symbols", [])]}
+
+
+class _FixtureMarket:
+    public = _FixturePublic()
+
+    def instrument_record(self, value: dict) -> dict:
+        return value if value.get("instrumentId") else BTC
+
+
+workspace_store: WorkspaceStore | None = None
+watchlists_svc: Watchlists | None = None
+screens_svc: Screens | None = None
+
+
+@module.on_start
+async def start(ctx: Context) -> None:
+    global workspace_store, watchlists_svc, screens_svc
+    root = Path((await ctx.platform.storage())["dataDir"])
+    workspace_store = WorkspaceStore(root / "workspace.sqlite")
+    stub = _FixtureMarket()
+    stub.root = root
+    watchlists_svc = Watchlists(stub, workspace_store)
+    screens_svc = Screens(stub, workspace_store)
+    stub.watchlists = watchlists_svc
+
+
+@module.changes
+class FixtureChanges:
+    @staticmethod
+    async def list(call_ids, run_id):
+        return workspace_store.list_changes(call_ids, run_id)
+
+    @staticmethod
+    async def revert(call_id, direction):
+        applied = workspace_store.revert_change(call_id, direction)
+        for workspace, kind, object_id, value in applied:
+            if kind == "watchlist":
+                if value is None:
+                    watchlists_svc.publish(workspace, {"type": "watchlist_removed", "id": object_id})
+                else:
+                    watchlists_svc.publish(workspace, {"type": "watchlist", "value": value})
+
+
+@module.on_copy_workspace
+async def copy_workspace(source: str, copy: str) -> None:
+    wl_map = watchlists_svc.copy_workspace(source, copy)
+    screens_svc.copy_workspace(source, copy, wl_map)
+
+
+@module.on_delete_workspace
+async def delete_workspace(workspace: str, *, preview: bool) -> list[str]:
+    if preview:
+        return [*watchlists_svc.delete_workspace(workspace, preview=True),
+                *screens_svc.delete_workspace(workspace, preview=True)]
+    watchlists_svc.delete_workspace(workspace, preview=False)
+    screens_svc.delete_workspace(workspace, preview=False)
+    workspace_store.clear_workspace(workspace)
+    return []
 
 
 class Empty(Model):
@@ -104,6 +185,37 @@ async def push(input: Bar, call: Call) -> Json:
     for queue in SESSIONS:
         queue.put_nowait({"type": "append", "columns": columns([row]), "revision": 1})
     return {"sessions": len(SESSIONS)}
+
+
+@module.action("read_watchlist", effects=["read"])
+async def read_watchlist(input: Json, call: Call) -> Json:
+    """Read workspace watchlists."""
+    return await watchlists_svc.read_action(input, call.workspace_id)
+
+
+@module.action("write_watchlist", effects=["write"])
+async def write_watchlist(input: Json, call: Call) -> Json:
+    """Write workspace watchlists."""
+    return await watchlists_svc.write_action(input, call.workspace_id, call=call)
+
+
+@module.action("read_screen", effects=["read"])
+async def read_screen(input: Json, call: Call) -> Json:
+    """Read workspace saved screens."""
+    return await screens_svc.read_action(input, call.workspace_id)
+
+
+@module.action("write_screen", effects=["write"])
+async def write_screen(input: Json, call: Call) -> Json:
+    """Write workspace saved screens."""
+    return await screens_svc.write_action(input, call.workspace_id, call=call)
+
+
+@module.stream()
+async def watchlists(params: Json, call: Call) -> AsyncIterator[Json]:
+    """Workspace watchlists stream."""
+    async for item in watchlists_svc.stream(call.workspace_id):
+        yield item
 
 
 @module.stream()

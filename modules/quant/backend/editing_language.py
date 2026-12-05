@@ -18,7 +18,7 @@ async def prepare(ctx, records_root, kind, environment):
     receipt = directory / "receipt.json"
     if not receipt.is_file():
         directory.mkdir(parents=True, exist_ok=True)
-        await command(ctx, [environment["interpreterPath"], str(script), str(directory)], script.parent, directory, "python-language", read_roots=[script.parent])
+        await command(ctx, [environment["interpreterPath"], str(script), str(directory)], script.parent, directory, "python-language")
     # This is an editor search path only. It never enters Python's execution
     # environment, and the original wheel and its generated stubs stay intact.
     manifest = json.loads(receipt.read_text(encoding="utf-8"))

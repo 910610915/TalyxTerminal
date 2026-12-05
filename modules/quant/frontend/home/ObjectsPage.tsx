@@ -51,7 +51,7 @@ export function KindTable({kind, rows, sort, onSort, onOpen, showWorkspace}: {ki
       <tbody>{sortRows(kind, rows, sort).map(row => <tr key={row.id} onClick={() => onOpen(row)}>
         <td className="l qv-objects-name">{row.name}</td><td className="l qv-objects-dim">{row.folder ?? ""}</td>
         {showWorkspace && <td className="l qv-objects-dim">{row.inThisWorkspace ? t("This workspace") : row.workspace ?? ""}</td>}
-        {notebook ? <td className="l qv-objects-dim">{row.reads ?? ""}</td> : <>{library && <td className="l">{row.library ? <span className="qv-objects-dim2">{row.library.text}</span> : <span className="qv-objects-dim">{t("candidate")}</span>}</td>}<td className="l"><RepCell o={row} /></td></>}
+        {notebook ? <td className="l qv-objects-dim">{row.reads ?? ""}</td> : <>{library && <td className="l">{row.library ? <span className="qv-objects-dim2">{row.library.text}</span> : <span className="qv-objects-dim">{(row.runsCount ?? 0) === 0 ? t("draft") : t("candidate")}</span>}</td>}<td className="l"><RepCell o={row} /></td></>}
         {columns.map(item => <td key={item.label}>{item.show(row)}</td>)}{!notebook && <td><ChecksCell o={row} /></td>}{!notebook && <td className="qv-objects-dim">{row.runsCount}</td>}
         <td className="qv-objects-dim">{whenText(row.changedAt)}</td></tr>)}</tbody></table></section>;
 }

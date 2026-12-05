@@ -57,6 +57,8 @@ class IntelligenceResult(Model):
 class SearchResult(m.SearchResult):
     symbol: str
     instrumentId: str
+    capabilities: list[str] | None = None
+    hasLocalData: bool | None = None
 
 
 class Search(Model):
@@ -220,6 +222,62 @@ class FetchEstimate(Model):
     items: int
     unmappedMembers: int
     failures: list[m.Failure]
+    estimatedSeconds: float | None = None
+    estimatedCostUsd: float | None = None
+    paidRequired: bool = False
+
+
+class LaunchSourceResult(Model):
+    source: str
+    launched: bool
+    alreadyRunning: bool
+    pid: int | None = None
+    message: str
+
+
+class FootprintLevel(Model):
+    price: float
+    buyVolume: float
+    sellVolume: float
+    totalVolume: float
+    delta: float
+    buyImbalance: bool
+    sellImbalance: bool
+
+
+class FootprintImbalanceRun(Model):
+    fromPrice: float
+    toPrice: float
+    count: int
+
+
+class FootprintBar(Model):
+    time: str
+    closeTime: str
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    buyVolume: float
+    sellVolume: float
+    delta: float
+    poc: float
+    sideKind: Literal["exchange", "inferred"]
+    buyImbalanceRuns: list[FootprintImbalanceRun]
+    sellImbalanceRuns: list[FootprintImbalanceRun]
+    levels: list[FootprintLevel]
+
+
+class FootprintResult(Model):
+    symbol: str
+    instrumentId: str
+    timeframe: str
+    priceStep: float | None
+    sideKind: Literal["exchange", "inferred"]
+    bars: list[FootprintBar]
+    total: int | None = None
+    nextCursor: str | None = None
 
 
 class DownloadState(Model):
@@ -243,3 +301,155 @@ class Download(DownloadState):
 class Downloads(Model):
     jobs: list[Download]
     nextCursor: str | None
+
+
+# ── watchlists & saved screens ──────────────────────────────────────────────
+
+
+class WatchlistSectionSummary(Model):
+    id: str
+    name: str
+    members: int
+
+
+class WatchlistSummary(Model):
+    id: str
+    name: str
+    revision: int
+    sections: list[WatchlistSectionSummary]
+    memberCount: int
+
+
+class WatchlistMemberQuote(Model):
+    price: m.Decimal | None = None
+    change: m.Decimal | None = None
+    changePercent: m.Decimal | None = None
+    changeBasis: str | None = None
+    delayed: bool = False
+    asOf: str | None = None
+
+
+class WatchlistMemberRow(Model):
+    symbol: str
+    instrumentId: str
+    section: str
+    sectionId: str
+    name: str | None = None
+    instrument: m.Instrument
+    quote: WatchlistMemberQuote | None = None
+
+
+class WatchlistList(Model):
+    view: Literal["list"]
+    watchlists: list[WatchlistSummary]
+    nextCursor: str | None = None
+
+
+class WatchlistDetail(Model):
+    view: Literal["one"]
+    watchlist: WatchlistSummary
+    members: list[WatchlistMemberRow]
+    nextCursor: str | None = None
+
+
+class WriteWatchlist(Model):
+    watchlist: WatchlistSummary | None = None
+    migrated: int | None = None
+    skipped: int | None = None
+
+
+class SavedScreenSummary(Model):
+    id: str
+    name: str
+    revision: int
+    mode: Literal["conditions", "formula", "script", "draft"]
+    scope: dict[str, Any]
+    timeframe: str
+    formula: str | None = None
+    scriptPath: str | None = None
+    scriptMeta: dict[str, Any] | None = None
+    draftNote: str | None = None
+    updatedAt: int | None = None
+
+
+class SavedScreenRecord(SavedScreenSummary):
+    conditions: list[dict[str, Any]] | None = None
+    script: str | None = None
+    legacyConditions: list[str] | None = None
+
+
+class ScreenList(Model):
+    view: Literal["list"]
+    screens: list[SavedScreenSummary]
+    nextCursor: str | None = None
+
+
+class ScreenDetail(Model):
+    view: Literal["one"]
+    screen: SavedScreenRecord
+
+
+class WriteScreen(Model):
+    screen: SavedScreenRecord | None = None
+    migrated: int | None = None
+    skipped: int | None = None
+
+
+class ScreenMissingHistory(Model):
+    needed: int
+    have: int
+    total: int
+    lookbackDays: int
+    estimatedBytes: int
+    estimatedSeconds: float
+    start: str
+    end: str
+    symbols: list[str]
+
+
+class ScreenResult(TablePage):
+    scanned: int
+    elapsedMs: float
+    conditionCounts: list[int] = Field(default_factory=list)
+    groupBy: str | None = None
+    missingHistory: ScreenMissingHistory | None = None
+
+
+class ScreenFileResult(TableFile):
+    scanned: int
+    elapsedMs: float
+    conditionCounts: list[int] = Field(default_factory=list)
+    missingHistory: ScreenMissingHistory | None = None
+
+
+class EventItem(Model):
+    id: str
+    kind: Literal["action", "earnings", "filing", "news", "macro", "central_bank"]
+    mark: Literal["D", "S", "E", "F", "N", "M"]
+    provider: str
+    title: str
+    summary: str
+    time: str
+    publishedAt: str | None = None
+    importance: int
+    instrumentId: str | None = None
+    symbol: str | None = None
+    coin: str | None = None
+    url: str | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class EventsPage(Model):
+    events: list[EventItem]
+    total: int
+    nextCursor: str | None = None
+
+
+class EventBody(Model):
+    eventId: str
+    title: str
+    url: str | None = None
+    contentType: str
+    body: str
+    truncated: bool
+    cached: bool

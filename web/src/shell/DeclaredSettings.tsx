@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   normalizeHexColor, tokenValue, translator, TxButton, TxColorInput, TxInput, TxRow, TxSegmented, TxSelect,
-  TxSettingsGroup, TxSettingsNote, TxSwitch, TxTooltip, useThemeVersion, type Json, type Translate,
+  TxSettingsGroup, TxSettingsNote, TxStatus, TxSwitch, TxTooltip, useThemeVersion, type Json, type Platform, type Translate,
 } from "@talyx/sdk";
 import { applyTheme, DEFAULT_THEME, type ThemePolarity } from "../design/theme";
 import { platformRuntime } from "../kernel/runtime";
@@ -73,17 +73,31 @@ export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; 
   const [loadedKey, setLoadedKey] = useState<string>("");
   const scopeKey = `${moduleId}:${workspaceId}`;
   const [error, setError] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const reason = (failure: unknown) => failure instanceof Error ? failure.message : String(failure);
 
   const read = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
+    const key = `${moduleId}:${workspaceId}`;
     try {
       const result = await runtime.bridge.call("platform.settings.read", { module: moduleId, workspaceId }) as { values: Record<string, Value> };
-      setValues(result.values); setLoadedKey(`${moduleId}:${workspaceId}`); setError(null);
-    } catch (failure) { setError(reason(failure)); }
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
+      setValues(result.values); setLoadedKey(key); setError(null);
+    } catch (failure) {
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
+      setError(reason(failure));
+    }
   }, [runtime, moduleId, workspaceId]);
 
   useEffect(() => {
+    reqIdRef.current += 1;
     setValues(null);
+    setError(null);
     void read();
     let closed = false, close: (() => Promise<void>) | null = null;
     void runtime.bridge.subscribe("platform.settings.changes", {}, item => {
@@ -210,8 +224,277 @@ export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; 
   if (!values || loadedKey !== scopeKey) return <TxSettingsGroup>{error ? <TxSettingsNote tone="error">{error}</TxSettingsNote> : <TxSettingsNote>{t("Loading…")}</TxSettingsNote>}</TxSettingsGroup>;
   return <>
     {error && <TxSettingsNote tone="error">{error}</TxSettingsNote>}
-    {[...groups].map(([group, entries]) => <TxSettingsGroup key={group} title={group ? words(group) : undefined}>{entries.map(row)}</TxSettingsGroup>)}
+    {[...groups].map(([group, entries]) =>
+      moduleId === "platform" && group === "Network"
+        ? <NetworkProxyGroup key={group} title={words(group)} inWorkspace={inWorkspace} words={words} />
+        : <TxSettingsGroup key={group} title={group ? words(group) : undefined}>{entries.map(row)}</TxSettingsGroup>
+    )}
   </>;
+}
+
+const PROXY_KEYS = new Set(["proxyMode", "proxyProtocol", "proxyHost", "proxyPort", "proxyUsername"]);
+type ProxyMode = Platform.ProxySettingsView["mode"];
+type ProxyProtocol = Platform.ProxySettingsView["protocol"];
+
+/** Platform global outbound network proxy settings (System / Local proxy / Direct) + live connectivity test. */
+function NetworkProxyGroup({ title, inWorkspace, words }: { title: string; inWorkspace: boolean; words: Translate }) {
+  const runtime = platformRuntime();
+  const [saved, setSaved] = useState<Platform.ProxySettingsView | null>(null);
+  const [mode, setMode] = useState<ProxyMode>("system");
+  const [protocol, setProtocol] = useState<ProxyProtocol>("http");
+  const [host, setHost] = useState("127.0.0.1");
+  const [port, setPort] = useState("7890");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [clearPassword, setClearPassword] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<Platform.ProxyTestResult | null>(null);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const savingRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const syncFrom = useCallback((cfg: Platform.ProxySettingsView) => {
+    setSaved(cfg);
+    setMode(cfg.mode);
+    setProtocol(cfg.protocol);
+    setHost(cfg.host);
+    setPort(String(cfg.port));
+    setUsername(cfg.username);
+    setPassword("");
+    setClearPassword(false);
+  }, []);
+
+  const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    try {
+      const cfg = await runtime.platform["network.proxy_read"]({});
+      if (!mountedRef.current || seq !== loadSeqRef.current || savingRef.current) return;
+      syncFrom(cfg);
+      setError(null);
+    } catch (failure) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      setError(failure instanceof Error ? failure.message : String(failure));
+    }
+  }, [runtime, syncFrom]);
+
+  useEffect(() => {
+    void load();
+    let closed = false, close: (() => Promise<void>) | null = null;
+    void runtime.bridge.subscribe("platform.settings.changes", {}, item => {
+      const change = item as { module: string; workspaceId: string; keys?: string[] };
+      if (change.module === "platform" && change.workspaceId === "global" && (change.keys ?? []).some(k => PROXY_KEYS.has(k))) {
+        void load();
+      }
+    }).then(sub => { if (closed) void sub.close(); else close = sub.close; }, () => undefined);
+    return () => { closed = true; void close?.(); };
+  }, [runtime, load]);
+
+  const parsedPort = (): number | null => {
+    const n = Number(port.trim());
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+  };
+
+  const loading = saved === null;
+  const controlsLocked = inWorkspace || loading || saving;
+
+  const dirty = saved !== null && (
+    mode !== saved.mode
+    || (mode === "custom" && (
+      protocol !== saved.protocol
+      || host.trim() !== saved.host
+      || parsedPort() !== saved.port
+      || username.trim() !== saved.username
+      || password.length > 0
+      || clearPassword
+    ))
+  );
+
+  const saveConfig = async (nextMode: ProxyMode) => {
+    if (saved === null || savingRef.current) return;
+    setError(null);
+    setTestResult(null);
+    let payload: Platform.ProxyConfigureInput;
+    if (nextMode === "custom") {
+      const p = parsedPort();
+      if (!host.trim()) { setError(t("Enter a proxy host address, such as 127.0.0.1.")); return; }
+      if (p === null) { setError(t("Port must be an integer between 1 and 65535.")); return; }
+      payload = {
+        mode: "custom",
+        protocol,
+        host: host.trim(),
+        port: p,
+        username: username.trim(),
+        clearPassword,
+        ...(password ? { password } : {}),
+      };
+    } else {
+      payload = { mode: nextMode };
+    }
+    const seq = ++saveSeqRef.current;
+    loadSeqRef.current += 1;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const updated = await runtime.platform["network.proxy_configure"](payload);
+      if (!mountedRef.current || seq !== saveSeqRef.current) return;
+      syncFrom(updated);
+    } catch (failure) {
+      if (!mountedRef.current || seq !== saveSeqRef.current) return;
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      if (seq === saveSeqRef.current) {
+        savingRef.current = false;
+        if (mountedRef.current) setSaving(false);
+      }
+    }
+  };
+
+  const runTest = async () => {
+    if (saved === null || savingRef.current) return;
+    setError(null);
+    setTestResult(null);
+    const input: Platform.ProxyTestInput = { mode };
+    if (mode === "custom") {
+      const p = parsedPort();
+      if (!host.trim()) { setError(t("Enter a proxy host address, such as 127.0.0.1.")); return; }
+      if (p === null) { setError(t("Port must be an integer between 1 and 65535.")); return; }
+      input.protocol = protocol;
+      input.host = host.trim();
+      input.port = p;
+      input.username = username.trim();
+      input.clearPassword = clearPassword;
+      if (password) input.password = password;
+    }
+    setTesting(true);
+    try {
+      const res = await runtime.platform["network.test_proxy"](input);
+      if (!mountedRef.current) return;
+      setTestResult(res);
+    } catch (failure) {
+      if (!mountedRef.current) return;
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      if (mountedRef.current) setTesting(false);
+    }
+  };
+
+  const modeTip = <TxTooltip label={words("Outbound network route for modules, notifications, and updates.")}>
+    <span className="talyx-tip-target" tabIndex={0}>{words("Proxy mode")}</span>
+  </TxTooltip>;
+
+  return <TxSettingsGroup title={title}>
+    {error && <TxSettingsNote tone="error">{error}</TxSettingsNote>}
+    <TxRow title={modeTip} detail={inWorkspace ? t("Global only") : undefined}>
+      <div className="tx-row tx-nowrap talyx-setting-control" data-setting="proxyMode">
+        <TxSegmented
+          label={words("Proxy mode")}
+          value={mode}
+          onChange={next => {
+            if (controlsLocked) return;
+            const nextMode = next as ProxyMode;
+            setMode(nextMode);
+            setTestResult(null);
+            setError(null);
+            if (nextMode !== "custom") void saveConfig(nextMode);
+          }}
+          options={[
+            { value: "system", label: words("Follow system proxy"), disabled: controlsLocked && (loading || saving || mode !== "system") },
+            { value: "custom", label: words("Local proxy"), disabled: controlsLocked && (loading || saving || mode !== "custom") },
+            { value: "direct", label: words("Direct"), disabled: controlsLocked && (loading || saving || mode !== "direct") },
+          ]}
+        />
+      </div>
+    </TxRow>
+    {!inWorkspace && mode === "custom" && <>
+      <TxRow title={words("Protocol")}>
+        <div className="tx-row tx-nowrap talyx-setting-control" data-setting="proxyProtocol">
+          <TxSegmented
+            label={words("Protocol")}
+            value={protocol}
+            onChange={next => { if (!controlsLocked) setProtocol(next as ProxyProtocol); }}
+            options={[
+              { value: "http", label: "HTTP", disabled: controlsLocked },
+              { value: "socks5", label: "SOCKS5", disabled: controlsLocked },
+            ]}
+          />
+        </div>
+      </TxRow>
+      <TxRow title={t("Address")}>
+        <div className="tx-row tx-nowrap talyx-setting-control talyx-proxy-address">
+          <TxInput
+            aria-label={words("Host")}
+            className="talyx-proxy-host"
+            placeholder="127.0.0.1"
+            disabled={controlsLocked}
+            value={host}
+            onChange={event => setHost(event.target.value)}
+          />
+          <TxInput
+            aria-label={words("Port")}
+            className="talyx-proxy-port"
+            type="number"
+            placeholder="7890"
+            disabled={controlsLocked}
+            value={port}
+            onChange={event => setPort(event.target.value)}
+          />
+        </div>
+      </TxRow>
+      <TxRow title={t("Authentication (optional)")}>
+        <div className="tx-row tx-nowrap talyx-setting-control talyx-proxy-auth">
+          <TxInput
+            aria-label={words("Username")}
+            placeholder={t("Username")}
+            autoComplete="off"
+            disabled={controlsLocked}
+            value={username}
+            onChange={event => setUsername(event.target.value)}
+          />
+          <TxInput
+            aria-label={t("Password")}
+            type="password"
+            autoComplete="new-password"
+            disabled={controlsLocked}
+            placeholder={saved?.passwordConfigured && !clearPassword ? t("•••••••• (set)") : t("Password")}
+            value={password}
+            onChange={event => { setPassword(event.target.value); setClearPassword(false); }}
+          />
+          {saved?.passwordConfigured && !clearPassword && (
+            <TxButton size="sm" variant="quiet" disabled={controlsLocked} onClick={() => { setPassword(""); setClearPassword(true); }}>
+              {t("Clear")}
+            </TxButton>
+          )}
+        </div>
+      </TxRow>
+    </>}
+    {!inWorkspace && (
+      <TxRow title={t("Connectivity")}>
+        <div className="tx-row tx-nowrap talyx-setting-control talyx-proxy-actions">
+          {testResult && (
+            <TxStatus
+              tone={testResult.ok ? "done" : "failed"}
+              label={testResult.message}
+            />
+          )}
+          {mode === "custom" && (
+            <TxButton size="sm" variant="primary" loading={saving} disabled={loading || saving || (!dirty && saved?.mode === "custom")} onClick={() => void saveConfig("custom")}>
+              {t("Save")}
+            </TxButton>
+          )}
+          <TxButton size="sm" variant="default" loading={testing} disabled={loading || saving} onClick={() => void runTest()}>
+            {t("Test connection")}
+          </TxButton>
+        </div>
+      </TxRow>
+    )}
+  </TxSettingsGroup>;
 }
 
 /** Continuous contrast slider (0..100): previews live on drag and commits cleanly on release/change. */

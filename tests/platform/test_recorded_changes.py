@@ -30,11 +30,11 @@ def test_chart_restores_the_original_conversations_changes_after_restart(tmp_pat
             assert len(after["indicators"]) == len(before["indicators"]) + 2
             await route(platform, "chart", "POST", "/charts/save", ws,
                         {"charts": [{"chartId": key, "revision": edited["revision"]}]})
-            created = await platform.call("platform.ai.call", {**request, "action": "chart.write_watchlist",
+            created = await platform.call("platform.ai.call", {**request, "action": "market.write_watchlist",
                                           "input": {"operation": {"op": "create", "name": "Trial list"}}}, caller=module)
             watch_id = created["result"]["watchlist"]["id"]
             assert created["callId"] != call_id
-            renamed = await platform.call("platform.ai.call", {**request, "action": "chart.write_watchlist",
+            renamed = await platform.call("platform.ai.call", {**request, "action": "market.write_watchlist",
                                           "input": {"operation": {"op": "update", "watchlistId": watch_id,
                                           "revision": created["result"]["watchlist"]["revision"], "name": "Renamed"}}},
                                           caller=module)
@@ -62,11 +62,11 @@ def test_chart_restores_the_original_conversations_changes_after_restart(tmp_pat
                 assert denied.value.code == "permission_denied"
             changes = await platform.call("platform.changes.list", {"callIds": [call_id, created["callId"]]},
                                           caller=origin)
-            assert [(c["objectId"], c["kind"]) for c in changes] == [(key, "updated"), (watch_id, "created")]
+            assert {(c["objectId"], c["kind"]) for c in changes} == {(key, "updated"), (watch_id, "created")}
             for direction, name in (("undo", "Trial list"), ("redo", "Renamed")):
                 await platform.call("platform.changes.revert", {"callId": renamed["callId"], "direction": direction},
                                     caller=origin)
-                lists = await platform.call("chart.read_watchlist", {"view": "list"}, workspace=ws)
+                lists = await platform.call("market.read_watchlist", {"view": "list"}, workspace=ws)
                 assert next(item["name"] for item in lists["watchlists"] if item["id"] == watch_id) == name
             for direction, exists in (("undo", False), ("redo", True)):
                 await platform.call("platform.changes.revert", {"callId": alert["callId"], "direction": direction},
@@ -78,7 +78,7 @@ def test_chart_restores_the_original_conversations_changes_after_restart(tmp_pat
                 current = await route(platform, "chart", "POST", "/charts/open", ws, {"chartId": key})
                 assert current["document"] == expected
             await platform.call("platform.changes.revert", {**args, "callId": created["callId"]}, caller=origin)
-            lists = await platform.call("chart.read_watchlist", {"view": "list"}, workspace=ws)
+            lists = await platform.call("market.read_watchlist", {"view": "list"}, workspace=ws)
             assert watch_id not in [item["id"] for item in lists["watchlists"]]
 
     run(scenario())

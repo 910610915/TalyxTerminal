@@ -25,6 +25,8 @@ def main():
     plot(close, "Close")
 `;
 
+const NATIVE_BUILTINS = new Set(["cvd", "delta", "liquidity_heatmap", "footprint"]);
+
 /** Chart's read-only indicator documents (backend/authoring.py): a built-in's code is `builtin/<id>`. */
 const builtinSource = (id: string) => ({ kind: "contribution" as const, providerId: "chart:indicator-docs", sourceKey: `builtin/${id}` });
 
@@ -127,7 +129,7 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
       {picker}
       {(problem || unplaced) && <span className="chart-alert-error" role="alert">{problem ?? unplaced!.message}</span>}
       <span className="chart-tb-spacer" />
-      {builtin && <TxButton size="sm" loading={busy} disabled={!project} onClick={() => void makeCopy()}>{t("Make a copy")}</TxButton>}
+      {builtin && !NATIVE_BUILTINS.has(builtin.id) && <TxButton size="sm" loading={busy} disabled={!project} onClick={() => void makeCopy()}>{t("Make a copy")}</TxButton>}
       {script && <TxButton size="sm" loading={busy} disabled={!file} onClick={() => void addToChart()}>{t("Add to chart")}</TxButton>}
     </div>
     {builtinProps

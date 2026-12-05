@@ -145,9 +145,14 @@ def year_rows(daily_lines):
 def monthly(daily):
     m = ((1 + daily).groupby([daily.index.year, daily.index.month]).prod() - 1) * 100
     table = m.unstack()
-    return figure("allocation.results.monthly", [trace("heatmap", "updown", "monthly", x=["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+    months = [
+        i18n.t("Jan"), i18n.t("Feb"), i18n.t("Mar"), i18n.t("Apr"),
+        i18n.t("May"), i18n.t("Jun"), i18n.t("Jul"), i18n.t("Aug"),
+        i18n.t("Sep"), i18n.t("Oct"), i18n.t("Nov"), i18n.t("Dec"),
+    ]
+    return figure("allocation.results.monthly", [trace("heatmap", "updown", "monthly", x=months,
                                                        y=[str(y) for y in table.index], z=[nums(row, 2) for row in table.reindex(columns=range(1, 13)).to_numpy()],
-                                                       texttemplate="%{z:+.1f}", hovertemplate="%{x} %{y}<br>Return %{z:+.2f}%<extra></extra>")])
+                                                       texttemplate="%{z:+.1f}", hovertemplate="%{x} %{y}<br>" + i18n.t("Return") + " %{z:+.2f}%<extra></extra>")])
 
 
 def rolling(daily_lines, annual, risk_free=0.0):
@@ -285,39 +290,138 @@ def guarded(builder, *args):
         return {"why": reason_of(error)}
 
 
-def brinson(held, returns, groups, annual=252):
-    """By group against the 60/40 of SPY and IEF (the benchmark of the run; the caller asks only when both are in the pool): SPY's group is 60% of the benchmark
-    and earns SPY's return, IEF's group 40% and IEF's, the rest 0. Allocation effect (the weight difference times the group's return over the benchmark total),
-    selection effect (the benchmark weight times what the portfolio's picks added within the group), total; annualized from daily means. `held` is what the
-    backtest held through each day."""
-    held = held[held.sum(axis=1) > 0]
-    r = returns.loc[held.index]
-    names = list(dict.fromkeys(groups.get(a, "Other") for a in returns.columns))
-    anchors = {groups.get("SPY", "Other"): "SPY", groups.get("IEF", "Other"): "IEF"} if groups.get("SPY", "Other") != groups.get("IEF", "Other") else {}
-    bench_w = {g: {"SPY": 0.6, "IEF": 0.4}.get(anchors.get(g), 0.0) for g in names}
-    if not anchors:  # SPY and IEF in one group: the group is the whole benchmark
-        bench_w[groups.get("SPY", "Other")] = 1.0
-    port_w, port_r, bench_r = {}, {}, {}
-    for g in names:
+def _carino_factor(rp, rb):
+    """Cariño logarithmic linking factor for single or cumulative returns (exact limit 1/(1+rp) when rp == rb).
+
+    Clamps returns strictly above -1.0 so a total-loss day/period never yields -inf/NaN and nulls out the table.
+    """
+    rp_c = max(float(rp), -1.0 + 1e-12)
+    rb_c = max(float(rb), -1.0 + 1e-12)
+    diff = rp_c - rb_c
+    if abs(diff) > 1e-12:
+        val = (np.log1p(rp_c) - np.log1p(rb_c)) / diff
+        return float(val) if np.isfinite(val) else 1.0
+    val = 1.0 / (1.0 + rp_c)
+    return float(val) if np.isfinite(val) else 1.0
+
+
+def brinson(held, returns, groups, bench_weights=None, bench_returns=None):
+    """Daily-drifted Brinson-Fachler three-term attribution (allocation, selection, interaction) chained over the period via Cariño linking.
+
+    - `held`: daily opening portfolio weights DataFrame (indexed by day, columns = pool assets).
+    - `returns`: daily asset returns DataFrame (columns = pool assets).
+    - `groups`: {asset: group_name}.
+    - `bench_weights`: daily opening benchmark weights DataFrame (indexed by day, columns = benchmark assets).
+    - `bench_returns`: optional daily benchmark return Series (used when any benchmark constituent is outside `returns.columns`).
+
+    When every benchmark constituent is in `returns.columns`, returns:
+        {"outOfPool": False, "rows": [{group, allocation, selection, interaction, total}, ...],
+         "total": {allocation, selection, interaction, excess}}
+    with `sum(allocation + selection + interaction) == R_p - R_b` to machine precision (< 1e-12).
+    When any benchmark constituent is outside the pool, returns total excess return only:
+        {"outOfPool": True, "rows": [], "total": {allocation: None, selection: None, interaction: None, excess}}.
+    """
+    if held is None or held.empty:
+        return None
+    held = held.reindex(columns=list(returns.columns)).fillna(0.0)
+    r_pool = returns.reindex(held.index).fillna(0.0)
+    port_daily = (held * r_pool).sum(axis=1)
+    if bench_weights is None or bench_weights.empty:
+        if bench_returns is None:
+            return None
+        b_series = bench_returns.reindex(held.index).dropna()
+        if b_series.empty:
+            return None
+        p_sub = port_daily.loc[b_series.index]
+        rp = float(np.prod(1.0 + p_sub.to_numpy(float)) - 1.0)
+        rb = float(np.prod(1.0 + b_series.to_numpy(float)) - 1.0)
+        return {"outOfPool": True, "rows": [], "total": {"allocation": None, "selection": None, "interaction": None, "excess": rp - rb}}
+
+    bench_cols = list(bench_weights.columns)
+    out_of_pool = any(col not in returns.columns for col in bench_cols)
+    if out_of_pool:
+        b_series = bench_returns.reindex(held.index).dropna() if bench_returns is not None else pd.Series(dtype=float)
+        if b_series.empty:
+            return None
+        p_sub = port_daily.loc[b_series.index]
+        rp = float(np.prod(1.0 + p_sub.to_numpy(float)) - 1.0)
+        rb = float(np.prod(1.0 + b_series.to_numpy(float)) - 1.0)
+        return {"outOfPool": True, "rows": [], "total": {"allocation": None, "selection": None, "interaction": None, "excess": rp - rb}}
+
+    bw = bench_weights.reindex(held.index).dropna(how="any")
+    if bw.empty:
+        return None
+    common = bw.index
+    wp_assets = held.loc[common]
+    wb_assets = bw.reindex(columns=list(returns.columns), fill_value=0.0)
+    r = returns.loc[common].fillna(0.0)
+
+    group_names = list(dict.fromkeys(groups.get(a, "Other") for a in returns.columns))
+    p_cash = 1.0 - wp_assets.sum(axis=1).to_numpy(float)
+    b_cash = 1.0 - wb_assets.sum(axis=1).to_numpy(float)
+    has_cash = bool(np.max(np.abs(p_cash)) > 1e-12 or np.max(np.abs(b_cash)) > 1e-12)
+    cash_label = "Uninvested cash" if "Cash" in group_names else "Cash"
+    all_entries = [(g, False) for g in group_names] + ([(cash_label, True)] if has_cash else [])
+
+    n_days = len(common)
+    n_groups = len(all_entries)
+    wp = np.zeros((n_days, n_groups), dtype=float)
+    wb = np.zeros((n_days, n_groups), dtype=float)
+    p_contrib = np.zeros((n_days, n_groups), dtype=float)
+    b_contrib = np.zeros((n_days, n_groups), dtype=float)
+    rp_g = np.zeros((n_days, n_groups), dtype=float)
+    rb_g = np.zeros((n_days, n_groups), dtype=float)
+
+    for j, (g, is_uninvested_cash) in enumerate(all_entries):
+        if is_uninvested_cash:
+            wp[:, j] = p_cash
+            wb[:, j] = b_cash
+            continue
         members = [a for a in returns.columns if groups.get(a, "Other") == g]
-        w = held[members].sum(axis=1)
-        port_w[g] = float(w.mean())
-        contribution = (held[members] * r[members]).sum(axis=1)
-        port_r[g] = float((contribution / w.where(w > 1e-9)).dropna().mean() * annual) if (w > 1e-9).any() else 0.0
-        anchor = anchors.get(g)
-        if anchor:
-            bench_r[g] = float(r[anchor].mean() * annual)
-        elif not anchors and g == groups.get("SPY", "Other"):
-            bench_r[g] = float((0.6 * r["SPY"] + 0.4 * r["IEF"]).mean() * annual)
-        else:
-            bench_r[g] = float(r[members].mean(axis=1).mean() * annual)
-    total_b = sum(bench_w[g] * bench_r[g] for g in names)
-    rows = []
-    for g in names:
-        allocation = (port_w[g] - bench_w[g]) * (bench_r[g] - total_b)
-        selection = bench_w[g] * (port_r[g] - bench_r[g])
-        rows.append({"group": g, "allocation": allocation, "selection": selection, "total": allocation + selection})
-    return rows
+        wp_m = wp_assets[members].to_numpy(float)
+        wb_m = wb_assets[members].to_numpy(float)
+        r_m = r[members].to_numpy(float)
+        wp_sum = wp_m.sum(axis=1)
+        wb_sum = wb_m.sum(axis=1)
+        wp[:, j] = wp_sum
+        wb[:, j] = wb_sum
+        b_c = (wb_m * r_m).sum(axis=1)
+        p_c = (wp_m * r_m).sum(axis=1)
+        b_contrib[:, j] = b_c
+        p_contrib[:, j] = p_c
+        ew_r = r_m.mean(axis=1) if len(members) else np.zeros(n_days, dtype=float)
+        has_wb = np.abs(wb_sum) > 1e-12
+        has_wp = np.abs(wp_sum) > 1e-12
+        rb_g[:, j] = np.where(has_wb, b_c / np.where(has_wb, wb_sum, 1.0), ew_r)
+        rp_g[:, j] = np.where(has_wp, p_c / np.where(has_wp, wp_sum, 1.0), rb_g[:, j])
+
+    rp_t = p_contrib.sum(axis=1)
+    rb_t = b_contrib.sum(axis=1)
+    rp_total = float(np.prod(1.0 + rp_t) - 1.0)
+    rb_total = float(np.prod(1.0 + rb_t) - 1.0)
+    k_total = _carino_factor(rp_total, rb_total)
+    if not np.isfinite(k_total) or abs(k_total) <= 1e-15:
+        alpha = np.ones(n_days, dtype=float)
+    else:
+        alpha = np.array([_carino_factor(float(rp_t[t]), float(rb_t[t])) / k_total for t in range(n_days)], dtype=float)
+        alpha = np.where(np.isfinite(alpha), alpha, 1.0)
+
+    has_wp_mat = np.abs(wp) > 1e-12
+    has_wb_mat = np.abs(wb) > 1e-12
+    # Preserve exact group P&L when long/short weights cancel out (wp_sum ≈ 0 or wb_sum ≈ 0).
+    alloc_t = (wp - wb) * (rb_g - rb_t[:, None]) - np.where(has_wb_mat, 0.0, b_contrib - wb * rb_g)
+    residual_p = p_contrib - wp * rb_g
+    selec_t = np.where(has_wp_mat, wb * (rp_g - rb_g), np.where(has_wb_mat, residual_p, 0.0))
+    inter_t = np.where(has_wp_mat, (wp - wb) * (rp_g - rb_g), np.where(has_wb_mat, 0.0, residual_p))
+
+    alloc = (alpha[:, None] * alloc_t).sum(axis=0)
+    selec = (alpha[:, None] * selec_t).sum(axis=0)
+    inter = (alpha[:, None] * inter_t).sum(axis=0)
+    rows = [{"group": g, "allocation": float(alloc[j]), "selection": float(selec[j]), "interaction": float(inter[j]),
+             "total": float(alloc[j] + selec[j] + inter[j])} for j, (g, _is_cash) in enumerate(all_entries)]
+    return {"outOfPool": False, "rows": rows,
+            "total": {"allocation": float(alloc.sum()), "selection": float(selec.sum()), "interaction": float(inter.sum()),
+                      "excess": float(rp_total - rb_total)}}
 
 
 class PoolPanel:
@@ -382,9 +486,9 @@ def style_exposures(returns, held, groups=None, amount=None, annual=252, daily=N
 PERIOD_OF = {12: i18n.mark("Monthly"), 52: i18n.mark("Weekly")}   # observations a year of an aligned pool; any other count is Market's calendar of days
 
 
-def risk_measures(daily, benchmark=None, annual=None, vol_figure=None):
+def risk_measures(daily, benchmark=None, annual=None, vol_figure=None, benchmark_label=None):
     """Whole-run risk numbers of the run's returns: historical value at risk and CVaR at 95% of one observation (`native/metrics.py`; a day, or a week or a month
-    when the pool is aligned so, and the label says which), CDaR at 95% (drawdown), the tracking error against 60/40, the average predicted and realized volatility
+    when the pool is aligned so, and the label says which), CDaR at 95% (drawdown), the tracking error against the benchmark, the average predicted and realized volatility
     (read off the calibration chart). `plain` rows are unsigned figures."""
     r = daily.to_numpy(float)
     var, cvar = M.value_at_risk(r, 0.95)
@@ -395,7 +499,10 @@ def risk_measures(daily, benchmark=None, annual=None, vol_figure=None):
     rows = [{"label": i18n.t("{period} VaR 95%", period=period), "value": var}, {"label": i18n.t("{period} CVaR 95%", period=period), "value": cvar},
             {"label": i18n.t("CDaR 95%"), "value": float(depth[depth <= deep].mean())}]
     if benchmark is not None and len(daily) > 2:
-        rows.append({"label": i18n.t("Tracking error vs 60/40"), "value": float((daily - benchmark).std() * np.sqrt(annual)), "plain": True})
+        aligned = benchmark.reindex(daily.index).dropna()
+        if len(aligned) > 2:
+            te_label = i18n.t("Tracking error vs {benchmark}", benchmark=benchmark_label) if benchmark_label else i18n.t("Tracking error vs 60/40")
+            rows.append({"label": te_label, "value": float((daily.loc[aligned.index] - aligned).std() * np.sqrt(annual)), "plain": True})
     traces = {t.get("meta", {}).get("key"): t for t in (vol_figure or {}).get("data", [])} if isinstance(vol_figure, dict) else {}
     for key, label in (("predicted", i18n.mark("Predicted volatility, average")), ("realized", i18n.mark("Realized next month, average"))):
         values = [v for v in (traces.get(key) or {}).get("y", []) if v is not None]

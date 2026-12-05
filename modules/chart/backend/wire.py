@@ -78,6 +78,7 @@ class ChartCreate(Model):
     spot."""
     instrumentId: str | None = None
     timeframe: str | None = None
+    priceBasis: Literal["last", "mark", "index"] | None = None
     importId: str | None = None
     copyOf: Id | None = None
 
@@ -377,103 +378,6 @@ class AlertLogPage(Model):
     next: Ms | None
 
 
-# ── Watchlists ──
-
-
-class Member(Model):
-    instrument: Json
-
-
-class Section(Model):
-    id: Id
-    name: Annotated[str, Field(max_length=64)]
-    members: list[Member]
-
-
-class Watchlist(Model):
-    """Members in order, grouped in sections (the first one may have an empty name). At most
-    200 members in all."""
-    id: str
-    name: Name
-    revision: int
-    sections: list[Section]
-
-
-class WatchlistCreate(Model):
-    name: Name
-    sections: list[Section] = []
-
-
-class WatchlistUpdate(Model):
-    watchlistId: Id
-    revision: int
-    name: Name | None = None
-    sections: list[Section] | None = None
-
-
-class WatchlistId(Model):
-    watchlistId: Id
-
-
-# ── Screens ──
-
-
-class InstrumentsScope(Model):
-    kind: Literal["instruments"]
-    instruments: Annotated[list[Json], Field(min_length=1, max_length=200)]
-
-
-class WatchlistScope(Model):
-    kind: Literal["watchlist"]
-    watchlistId: Id
-
-
-class ScreenSpec(Model):
-    """Members whose latest closed bar on ``timeframe`` meets every condition (price, indicator
-    and value operands, not drawings)."""
-    name: Name
-    scope: Annotated[InstrumentsScope | WatchlistScope, Field(discriminator="kind")]
-    timeframe: str
-    conditions: Annotated[list[Condition], Field(min_length=1, max_length=5)]
-
-
-class ScreenRow(Model):
-    instrument: Json
-    matched: bool
-    values: dict[str, float | None]
-    barTime: Ms | None
-    error: str | None = None
-
-
-class ScreenRun(Model):
-    """``state`` running (``done`` of ``total``), completed, cancelled or failed (``error``)."""
-    runId: str
-    state: Literal["running", "completed", "cancelled", "failed"]
-    startedAt: Ms
-    finishedAt: Ms | None
-    done: int
-    total: int
-    rows: list[ScreenRow]
-    error: str | None = None
-
-
-class Screen(ScreenSpec):
-    id: str
-    revision: int
-    lastRun: ScreenRun | None = None
-
-
-class ScreenSave(Model):
-    """A new screen without ``screenId``; otherwise a change of that one at ``revision``."""
-    screenId: Id | None = None
-    revision: int | None = None
-    spec: ScreenSpec
-
-
-class ScreenId(Model):
-    screenId: Id
-
-
 # ── Templates (global, every workspace) ──
 
 
@@ -525,13 +429,6 @@ ROUTES = {
     "/alerts/state": (AlertState, Alert),
     "/alerts/delete": (AlertTargetId, Empty),
     "/alerts/log": (AlertLog, AlertLogPage),
-    "/watchlists/create": (WatchlistCreate, Watchlist),
-    "/watchlists/update": (WatchlistUpdate, Watchlist),
-    "/watchlists/delete": (WatchlistId, Empty),
-    "/screens/save": (ScreenSave, Screen),
-    "/screens/run": (ScreenId, Screen),
-    "/screens/cancel": (ScreenId, Screen),
-    "/screens/delete": (ScreenId, Empty),
     "/templates/save": (TemplateSave, Template),
     "/templates/delete": (TemplateId, Empty),
 }
@@ -705,12 +602,9 @@ class Health(TypedDict):
 
 
 class SnapshotItem(TypedDict):
-    """First item: this workspace's alerts, watchlists, screens, the global templates, the
-    global alert defaults and Chart's health."""
+    """First item: this workspace's alerts, the global templates, the global alert defaults and Chart's health."""
     type: Literal["snapshot"]
     alerts: list[dict]
-    watchlists: list[dict]
-    screens: list[dict]
     templates: list[dict]
     alertDefaults: dict  # AlertDefaults
     health: Health
@@ -727,12 +621,12 @@ class ChartChangedItem(TypedDict):
 
 class ObjectItem(TypedDict):
     """An object was created or changed (the whole object), or removed (``id`` only)."""
-    type: Literal["alert", "watchlist", "screen", "template"]
+    type: Literal["alert", "template"]
     value: dict
 
 
 class RemovedItem(TypedDict):
-    type: Literal["alert_removed", "watchlist_removed", "screen_removed", "template_removed"]
+    type: Literal["alert_removed", "template_removed"]
     id: str
 
 

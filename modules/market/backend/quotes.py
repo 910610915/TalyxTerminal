@@ -80,12 +80,15 @@ class Feed:
             try:
                 if row.get("live", "none") != "none" and "live" in entry.descriptor["supports"]:
                     async for event in entry.source.live(source_id, target, "quotes", None):
-                        if event["type"] == "ticker":
+                        if event["type"] == "subscribed":
+                            attempt = 0
+                            market.registry.reached(source_id)
+                        elif event["type"] == "ticker":
                             attempt = 0
                             market.registry.reached(source_id)
                             self.set(event["quote"], None)
                         elif event["type"] == "gap" and event.get("problem"):
-                            self.problem = event["problem"]
+                            self.set(self.quote, event["problem"])
                     raise MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.", Source=market.source_ref(source_id)["name"]),
                                       source_id=source_id)
                 result = await market.registry.call(source_id, "quotes", [target], "rolling_24h")

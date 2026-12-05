@@ -1,11 +1,11 @@
 import { t } from "../i18n";
 /* The one top bar (TradingView): symbol and compare, timeframes, chart type, indicators, alert, undo and redo; layout,
    settings and snapshot on the right. Saving is the workspace's Save, not here. */
-import type { WheelEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type WheelEvent } from "react";
 import type { ModuleContext } from "@talyx/sdk";
 import { TxButton, TxIcon, TxIconButton, TxTooltip } from "@talyx/sdk";
 import { post } from "../api";
-import { commit, openOverlay, setUi, undo, useStore, chartAction } from "../store";
+import { commit, openOverlay, setUi, toggleChartLock, undo, useStore, chartAction } from "../store";
 import { PRICE_PANE, type Indicator, type Pane } from "../wire";
 import { TemplateMenu } from "./TemplateMenu";
 import { ChartGlyph } from "../chart/icons";
@@ -20,20 +20,89 @@ export function wheelSideways(event: WheelEvent<HTMLElement>): void {
   if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY;
 }
 
+/** Smooth horizontal overflow bar with edge scroll chevrons when controls exceed narrow/half-screen widths. */
+export function ScrollableBar({
+  wrapClassName,
+  className,
+  role,
+  ariaLabel,
+  children,
+}: {
+  wrapClassName: string;
+  className: string;
+  role?: string;
+  ariaLabel?: string;
+  children: ReactNode;
+}) {
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const [overflow, setOverflow] = useState({ left: false, right: false });
+
+  const measure = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 2;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setOverflow(prev => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  useEffect(() => {
+    measure();
+    const el = scrollerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [measure, children]);
+
+  const nudge = (delta: number) => {
+    scrollerRef.current?.scrollBy({ left: delta, behavior: "smooth" });
+  };
+
+  return <div className={`chart-bar-wrap ${wrapClassName}`}>
+    {overflow.left && <div className="chart-bar-scroll chart-bar-scroll-left">
+      <TxIconButton variant="tool" size="sm" icon="chevron" label={t("Scroll toolbar left")} onClick={() => nudge(-180)} />
+    </div>}
+    <div ref={scrollerRef} className={className} role={role} aria-label={ariaLabel} onWheel={wheelSideways} onScroll={measure}>
+      {children}
+    </div>
+    {overflow.right && <div className="chart-bar-scroll chart-bar-scroll-right">
+      <TxIconButton variant="tool" size="sm" icon="chevron" label={t("Scroll toolbar right")} onClick={() => nudge(180)} />
+    </div>}
+  </div>;
+}
+
+/** Only futures and perpetual/swap contracts carry distinct Last / Mark / Index price bases. */
+export function supportsPriceBasis(instrument: { marketType?: string | null }): boolean {
+  const mt = (instrument.marketType ?? "").toLowerCase();
+  return mt === "swap" || mt === "future" || mt === "perpetual";
+}
+
 export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext; panelId: string; chartId: string; binding: () => ChartBinding | undefined }) {
   const chart = useStore(state => state.charts[chartId]?.chart);
   const replaying = useStore(state => Boolean(state.charts[chartId]?.replay));
   const picking = useStore(state => state.ui[panelId]?.replayPick === chartId);
-  if (!chart) return <div className="chart-topbar" />;
+  const locked = useStore(state => Boolean(state.layouts[panelId]?.lockedCharts?.[chartId]));
+  if (!chart) return <div className="chart-bar-wrap chart-topbar-wrap"><div className="chart-topbar" /></div>;
   const { document } = chart;
   const step = (redo: boolean) => chartAction(chartId, () => undo(ctx, chartId, redo));
-  return <div className="chart-topbar" role="toolbar" aria-label={t("Chart")} onWheel={wheelSideways}>
+  return <ScrollableBar wrapClassName="chart-topbar-wrap" className="chart-topbar" role="toolbar" ariaLabel={t("Chart")}>
     <TxButton variant="tool" size="sm" className="chart-tb-symbol" onClick={() => openOverlay(panelId, { kind: "symbol", mode: "symbol", query: "" })}>
       <TxIcon name="search" />{document.instrument.displaySymbol}
     </TxButton>
     <TxIconButton variant="tool" size="sm" icon="plus" label={t("Compare or add symbol")} onClick={() => openOverlay(panelId, { kind: "symbol", mode: "compare", query: "" })} />
     <span className="chart-tb-divider" />
     <Timeframes ctx={ctx} panelId={panelId} current={document.series.timeframe!} />
+    {supportsPriceBasis(document.instrument) && <>
+      <span className="chart-tb-divider" />
+      <div className="chart-basis-group" role="group" aria-label={t("Price basis")}>
+        {(["last", "mark", "index"] as const).map(basis => (
+          <TxButton key={basis} variant="tool" size="sm" aria-pressed={(document.series.priceBasis ?? "last") === basis}
+            onClick={() => void commit(ctx, chartId, [{ type: "selection.set", priceBasis: basis }])}>
+            {basis === "last" ? t("Last") : basis === "mark" ? t("Mark") : t("Index")}
+          </TxButton>
+        ))}
+      </div>
+    </>}
     <span className="chart-tb-divider" />
     <ChartTypes ctx={ctx} panelId={panelId} chartId={chartId} current={document.chartType} />
     <span className="chart-tb-divider" />
@@ -54,8 +123,14 @@ export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext;
     <TxTooltip label={t("Undo (Ctrl+Z)")}><TxIconButton variant="tool" size="sm" icon="undo" label={t("Undo")} disabled={!chart.canUndo} onClick={() => void step(false)} /></TxTooltip>
     <TxTooltip label={t("Redo (Ctrl+Y)")}><TxIconButton variant="tool" size="sm" icon="redo" label={t("Redo")} disabled={!chart.canRedo} onClick={() => void step(true)} /></TxTooltip>
     <span className="chart-tb-spacer" />
+    <TxTooltip label={locked ? t("Unlock active chart (allow symbol jumps)") : t("Lock active chart (prevent symbol jumps)")}>
+      <TxButton variant="tool" size="sm" aria-label={locked ? t("Unlock active chart") : t("Lock active chart")} aria-pressed={locked}
+        onClick={() => toggleChartLock(panelId, chartId)}>
+        {locked ? <TxIcon name="lock" /> : <ChartGlyph name="unlock" />}
+      </TxButton>
+    </TxTooltip>
     <LayoutMenu ctx={ctx} panelId={panelId} />
     <TxIconButton variant="tool" size="sm" icon="settings" label={t("Settings")} onClick={() => openOverlay(panelId, { kind: "settings", chartId })} />
     <SnapshotMenu ctx={ctx} chartId={chartId} binding={binding} name={document.instrument.displaySymbol} />
-  </div>;
+  </ScrollableBar>;
 }

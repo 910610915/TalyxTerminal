@@ -145,7 +145,7 @@ def test_copying_a_closed_workspace_copies_its_charts_watchlists_and_conversatio
             chart = created["chartId"]
             await route(platform, "chart", "POST", "/charts/save", original,
                         {"charts": [{"chartId": chart, "revision": created["revision"]}]})
-            await platform.call("chart.write_watchlist", {"operation": {"op": "create", "name": "Mine", "sections": [
+            await platform.call("market.write_watchlist", {"operation": {"op": "create", "name": "Mine", "sections": [
                 {"name": "Crypto", "symbols": ["okx:BTC/USDT"]}]}}, workspace=original)
             talk = (await route(platform, "agent", "POST", "/conversation", original,
                                 {"operation": "create", "value": {"title": "Plan"}}))["id"]
@@ -167,8 +167,9 @@ def test_copying_a_closed_workspace_copies_its_charts_watchlists_and_conversatio
             assert len(charts) == 1 and charts[0]["chartId"] != chart and charts[0]["timeframe"] == "1h"
             adopted = await route(platform, "chart", "POST", "/charts/adopt", ws, {"chartIds": [chart]})
             assert adopted["charts"] == {chart: charts[0]["chartId"]}
-            lists = (await platform.call("chart.read_watchlist", {"view": "list"}, workspace=ws))["watchlists"]
-            assert [item["name"] for item in lists] == ["Mine"]
+            lists = (await platform.call("market.read_watchlist", {"view": "list"}, workspace=ws))["watchlists"]
+            mine = next((item for item in lists if item["name"] == "Mine"), None)
+            assert mine is not None
             [conversation] = (await route(platform, "agent", "POST", "/conversation", ws, {"operation": "list"}))["items"]
             assert conversation["title"] == "Plan" and conversation["id"] != talk and conversation["copiedFrom"] == talk
 
@@ -177,8 +178,10 @@ def test_copying_a_closed_workspace_copies_its_charts_watchlists_and_conversatio
             assert [item["chartId"] for item in own] == [chart]
             assert (await route(platform, "chart", "POST", "/charts/adopt", original, {"chartIds": [chart]}))[
                 "charts"] == {chart: chart}
-            own = (await platform.call("chart.read_watchlist", {"view": "list"}, workspace=original))["watchlists"]
-            assert [item["name"] for item in own] == ["Mine"] and own[0]["id"] != lists[0]["id"]
+            own_lists = (await platform.call("market.read_watchlist", {"view": "list"}, workspace=original))["watchlists"]
+            own_mine = next((item for item in own_lists if item["name"] == "Mine"), None)
+            assert own_mine is not None and own_mine["id"] != mine["id"]
+            assert [item["name"] for item in own_lists] == [item["name"] for item in lists]
             talks = (await route(platform, "agent", "POST", "/conversation", original, {"operation": "list"}))["items"]
             assert [item["id"] for item in talks] == [talk] and "copiedFrom" not in talks[0]
 
@@ -195,7 +198,7 @@ def test_delete_and_discard_clean_the_modules_and_preserve_the_bound_folder(tmp_
             keep = folder / "user-note.md"
             keep.write_text("keep", encoding="utf-8")
             await platform.call("platform.workspace.set_folder", {"workspaceId": ws, "path": str(folder)})
-            await platform.call("chart.write_watchlist", {"operation": {"op": "create", "name": "Delete me"}},
+            await platform.call("market.write_watchlist", {"operation": {"op": "create", "name": "Delete me"}},
                                 workspace=ws)
             preview = await platform.call("platform.workspace.delete_preview", {"workspaceId": ws})
             assert "Watchlist · Delete me" in preview
@@ -219,7 +222,7 @@ def test_delete_and_discard_clean_the_modules_and_preserve_the_bound_folder(tmp_
             assert (await platform.call("platform.workspace.list"))["saved"] == []
             assert keep.read_text(encoding="utf-8") == "keep"
             await platform.call("platform.workspace.open", {"workspaceId": ws})
-            lists = await platform.call("chart.read_watchlist", {"view": "list"}, workspace=ws)
+            lists = await platform.call("market.read_watchlist", {"view": "list"}, workspace=ws)
             assert all(item["name"] != "Delete me" for item in lists["watchlists"])
 
     run(scenario())

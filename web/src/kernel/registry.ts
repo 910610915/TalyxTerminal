@@ -63,6 +63,7 @@ export class FrontendKernel {
   private viewFlushers = new Map<string, Set<() => void | Promise<void>>>();
   private panelTitles = new Map<string, string>();
   private lastBusinessPanel: PanelRef | null = null;
+  private focusClock = 0;
   private stopGuards = new Map<string, Set<(reason: string) => void | Promise<void>>>();
 
   bindSession(sessionId: string): void {
@@ -214,23 +215,21 @@ export class FrontendKernel {
     };
     const existing = [...this.panels.values()].find(panel => panel.type === type && shows(panel));
     if (existing) { this.shell?.activate(existing.ref); return existing.ref; }
-    const candidates = [...this.panels.values()].filter(panel => panel.type === type && panel.instance.openTarget)
+    const candidates = [...this.panels.values()]
+      .filter(panel => panel.type === type && !panel.scope.disposed && (panel.instance.acceptTarget || panel.instance.openTarget))
       .sort((a, b) => b.focusedAt - a.focusedAt);
-    if (target.tabKey) {
-      const sameTab = candidates.find(panel => shows(panel, target.tabKey));
-      if (sameTab && await sameTab.instance.openTarget!(target.objectId)) {
-        this.shell?.activate(sameTab.ref);
-        return sameTab.ref;
+    const eligible = target.tabKey ? candidates.filter(panel => shows(panel, target.tabKey)) : candidates;
+    for (const candidate of eligible) {
+      const accepted = await (candidate.instance.acceptTarget ?? candidate.instance.openTarget)!.call(candidate.instance, target.objectId);
+      if (accepted === true) {
+        this.shell?.activate(candidate.ref);
+        return candidate.ref;
       }
-      return this.mountable(type).open(type, { objectId: target.objectId }, candidates[0]?.ref.panelId);
-    }
-    for (const panel of candidates) {
-      if (await panel.instance.openTarget!(target.objectId)) {
-        this.shell?.activate(panel.ref);
-        return panel.ref;
+      if (accepted && typeof accepted === "object" && "panelId" in accepted) {
+        return accepted;
       }
     }
-    return this.mountable(type).open(type, { objectId: target.objectId });
+    return this.mountable(type).open(type, { objectId: target.objectId }, target.tabKey ? candidates[0]?.ref.panelId : undefined);
   }
   private mountable(type: string): PanelShell {
     if (!this.modules.get(type.split(".", 1)[0])?.ready || !this.factories.has(type)) throw failure("unavailable", t("{type} is not available", { type }));
@@ -341,7 +340,11 @@ export class FrontendKernel {
     return { ref, instance: { ...instance, dispose: () => { prepareDispose(); this.disposeScope(scope, owner); } }, setPresentation: (a, v) => {
       if (scope.disposed || this.presentations.get(panelId)?.ref.mountId !== ref.mountId) return;
       active.set(a); visible.set(v);
-      if (a && v) { panel.focusedAt = Date.now(); this.lastBusinessPanel = { ...ref }; }
+      if (a && v) {
+        this.focusClock = Math.max(Date.now(), this.focusClock + 1);
+        panel.focusedAt = this.focusClock;
+        this.lastBusinessPanel = { ...ref };
+      }
     } };
   }
   /** Where a module draws: a third-party module's in its own shadow root, with the design system installed there. */

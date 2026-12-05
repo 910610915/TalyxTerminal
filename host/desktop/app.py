@@ -1,5 +1,6 @@
 """WebView2 windows, a Windows tray loop and the owned backend process."""
 
+import contextlib
 import ctypes
 import json
 import os
@@ -166,7 +167,9 @@ class WindowAPI:
             self._desktop.check_confirmation(self._state, request_id)
             self._desktop.pending_exit = None
             self._desktop.quitting = True
-        threading.Thread(target=self._desktop.confirmed_exit, name="desktop-exit").start()
+            thread = threading.Thread(target=self._desktop.confirmed_exit, name="desktop-exit")
+            self._desktop.exit_thread = thread
+        thread.start()
 
 
 class WindowState:
@@ -204,11 +207,13 @@ class Desktop:
         self.pending_activate = False
         self.previewing = False
         self.quitting = False
+        self.started = False
         self.exit_code = 0
+        self.exit_thread = None
         self.running_mutex = None
         self.background_color = DARK_BACKGROUND
         self.theme_polarity = "dark"
-        self.backend = self.bridge = self.job = self.tray = None
+        self.backend = self.bridge = self.job = self.tray = self.stdout_thread = None
 
     def start_backend(self):
         if self.attach:
@@ -242,6 +247,8 @@ class Desktop:
         # Always spawn console-less python.exe (not pythonw.exe) so the Host and module children receive real stdio pipes.
         python = Path(sys.executable).with_name("python.exe")
         executable = str(python) if python.is_file() else sys.executable
+        suspended = sys.platform == "win32"
+        creationflags = subprocess.CREATE_NO_WINDOW | (0x00000004 if suspended else 0)
         self.backend = subprocess.Popen(
             [executable, *args],   # this environment's Python (the repository's .venv)
             cwd=ROOT,
@@ -253,9 +260,13 @@ class Desktop:
             stderr=sys.stderr if sys.stderr is not None else subprocess.DEVNULL,
             text=True,
             encoding="utf8",
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=creationflags,
         )
-        self.job = Job(self.backend)
+        try:
+            self.job = Job(self.backend, suspended=suspended, allow_breakaway=True)
+        except BaseException:
+            self.backend.kill()
+            raise
         launches = queue.Queue()
 
         def stdout():
@@ -447,8 +458,8 @@ class Desktop:
                 self.pending_exit = {"requestId": uuid4().hex, "preview": self.exit_preview()}
             state = self.open_interface()
             with self.lock:
-                payload = self.delivery(state) if state.listening else None
-            if payload:
+                payload = self.delivery(state) if state is not None and state.listening else None
+            if payload and state is not None:
                 state.js(
                     "window.dispatchEvent(new CustomEvent('talyx-desktop-exit',{detail:"
                     + json.dumps(payload)
@@ -486,24 +497,32 @@ class Desktop:
 
     def confirmed_exit(self):
         """Quit: the Host this desktop started stops (closing its standard input asks it to, as Ctrl+C would); a Host
-        it only attached to keeps running."""
+        it only attached to keeps running. Close windows and bridge first so open WebSockets do not stall shutdown."""
+        self.stop_interface()
+        if self.bridge is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                self.bridge.close()
         try:
             if self.backend is not None:
-                self.backend.stdin.close()
+                if self.backend.stdin is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        self.backend.stdin.close()
                 code = self.backend.wait(timeout=90)
                 if code != 0:
                     raise RuntimeError(f"Backend exit code: {code}")
         except Exception:
             self.exit_code = 1
             traceback.print_exc()
-        self.stop_interface()
 
     def stop_interface(self):
-        self.tray.stop()
+        if self.tray is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                self.tray.stop()
         for state in self.windows.copy():
-            state.window.destroy()
+            with contextlib.suppress(KeyError, OSError, RuntimeError):
+                state.window.destroy()
 
-    def run(self, workspace_id=None, started=None):
+    def run(self, workspace_id=None, started=None, *, on_ready=None):
         enable_per_monitor_dpi()
         # Its own taskbar group, so Windows shows TALYX's icon rather than the Python interpreter's.
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TALYX.Desktop")
@@ -513,6 +532,7 @@ class Desktop:
             self.running_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "TALYX.Desktop")
         # Default native menus to dark until global theme preferences are read from the backend.
         _apply_native_menu_theme(self.theme_polarity)
+        tray_thread = None
         try:
             # Register activation listener before backend startup so a second launch during startup wakes this instance.
             self.activation = DesktopActivation(self.data_root, self.open_interface)
@@ -532,27 +552,43 @@ class Desktop:
             )
             tray_thread = threading.Thread(target=self.tray.run, name="TALYX-tray")
             tray_thread.start()
+            self.started = True
+            if on_ready is not None:
+                on_ready(self)
             webview.settings["OPEN_DEVTOOLS_IN_DEBUG"] = False
             webview.start(
                 started, gui="edgechromium", private_mode=False, storage_path=str(self.profile)
             )
-            tray_thread.join(10)
         finally:
+            if self.exit_thread is not None and self.exit_thread is not threading.current_thread():
+                self.exit_thread.join(timeout=100)
             if self.activation:
                 self.activation.close()
             if self.tray:
-                self.tray.stop()
+                with contextlib.suppress(OSError, RuntimeError):
+                    self.tray.stop()
+            if tray_thread is not None and tray_thread is not threading.current_thread():
+                tray_thread.join(timeout=10)
             if self.bridge:
-                self.bridge.close()
+                with contextlib.suppress(OSError, RuntimeError):
+                    self.bridge.close()
+            if self.backend is not None and self.backend.poll() is None:
+                if self.backend.stdin is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        self.backend.stdin.close()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.backend.wait(timeout=30)
             if self.job:
                 self.job.close()
-            if self.backend:
-                self.backend.wait(timeout=30)
-                self.stdout_thread.join(10)
+            if self.backend is not None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.backend.wait(timeout=10)
+                if self.stdout_thread is not None:
+                    self.stdout_thread.join(10)
             if self.running_mutex:
                 ctypes.windll.kernel32.CloseHandle(self.running_mutex)
                 self.running_mutex = None
-        if self.quitting and self.pending_update is not None:
+        if self.quitting and self.exit_code == 0 and self.pending_update is not None:
             installer, version = self.pending_update
             install.start(installer, version, update_folder(self.data_root))
         return self.exit_code

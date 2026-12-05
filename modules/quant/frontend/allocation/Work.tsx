@@ -16,7 +16,23 @@ const shown = (value: unknown): string => Array.isArray(value) ? (value.length ?
 /** How a setting reads in a run's "what changed": its label, and its values in words and units, as the draft writes them ("lookback 252d → 126d"). */
 export interface ChangeWriter { (change: Change): { label: string; from: string; to: string } | null }
 const UNIT: Record<string, string> = { lookback: "d", max_weight: "%", min_weight: "%", threshold: "%", max_turnover: "%", max_tracking: t("% a year"), min_return: t("% a year"), risk_cap: "%", cost_multiple: "×", confidence: "%", net: "%", long_cap: "%", short_cap: "%" };
-const LABEL: Record<string, string> = { group_limits: t("group limits"), frequency: "rebalance", cost_multiple: "costs", cost_aware: "cost-aware", objective_parameters: t("objective options"), covariance_parameters: t("estimator options") };
+const LABEL: Record<string, string> = {
+  group_limits: t("group limits"), frequency: t("rebalance"), cost_multiple: t("costs"), cost_aware: t("cost-aware"),
+  objective_parameters: t("objective options"), covariance_parameters: t("estimator options"),
+  start: t("start"), end: t("end"), "held out from": t("held out from"), "up to the latest": t("up to the latest"),
+  prices: t("prices"), assets: t("assets"), risk_free: t("risk-free"), risk_free_pct: t("risk-free rate"),
+  benchmark: t("benchmark"), objective: t("objective"), risk_measure: t("risk measure"),
+  lookback: t("lookback"), covariance: t("covariance"), align: t("align"), currency: t("currency"),
+  capital: t("capital"), max_weight: t("max weight"), min_weight: t("min weight"),
+};
+const OPTION_WORDS: Record<string, string> = {
+  "13-week t-bill": t("13-week T-bill"),
+  "zero": t("zero"),
+  "fixed": t("Fixed"),
+  "none": t("none"),
+  "true": t("on"),
+  "false": t("off"),
+};
 export function changeWriter(declared: Parameter[] = []): ChangeWriter {
   const byName = new Map(declared.map(item => [item.name, item]));
   return change => {
@@ -24,9 +40,13 @@ export function changeWriter(declared: Parameter[] = []): ChangeWriter {
     const item = byName.get(change.name);
     const say = (value: unknown): string => {
       const option = item?.options?.find(entry => entry.value === value);
-      if (option) return option.label.toLowerCase().replace(/^./, c => c.toLowerCase());
+      if (option) {
+        const lower = option.label.toLowerCase();
+        return OPTION_WORDS[lower] ?? lower;
+      }
       if (typeof value === "boolean") return value ? t("on") : t("off");
       if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return mdy(new Date(value + "T00:00:00Z"));   // a day as the app writes days, not 2016-11-12
+      if (typeof value === "string" && OPTION_WORDS[value.toLowerCase()]) return OPTION_WORDS[value.toLowerCase()];
       const text = shown(value);
       return typeof value === "number" && UNIT[change.name] ? `${text}${UNIT[change.name]}` : text;
     };
@@ -42,30 +62,58 @@ export const changeText = (run: AllocationRun, write: ChangeWriter = changeWrite
 export const changePlain = (run: AllocationRun, write: ChangeWriter = changeWriter()) => run.runKind === "heldout" ? t("held-out check") : written(run, write).length === 0 ? unchanged(run)
   : written(run, write).map(change => `${change.label} ${change.from} → ${change.to}`).join(", ");
 
-/** The seven headline numbers of a whole backtest, with the change against the compared run. */
-export function keyNumbers(metrics: Metrics | undefined, compared: AllocationRun | null, onOpen: (tab: string) => void, pending?: string): TxKeyNumber[] {
+/** The headline numbers of a whole backtest, with the change against the compared run. */
+export function keyNumbers(metrics: Metrics | undefined, compared: AllocationRun | null, onOpen: (tab: string) => void, pending?: string, benchmark?: { mode?: string; label?: string } | null): TxKeyNumber[] {
   const c = compared?.metrics, d = (text: string) => (c ? txDelta(text, `#${compared?.number}`) : undefined);
-  const list: [string, (m: Metrics) => ReactNode, (m: Metrics, o: Metrics) => string, string?, string?, string?][] = [
-    ["CAGR", x => pc(x.cagr, 2), (x, o) => pp(x.cagr - o.cagr, 2), "summary"], [t("Volatility"), x => pct(x.vol, 2), (x, o) => pp(x.vol - o.vol, 2), "risk"],
-    [t("Sharpe"), x => x.sharpe == null ? "" : nf(x.sharpe, 2), (x, o) => x.sharpe == null || o.sharpe == null ? "" : sgn(x.sharpe - o.sharpe, 2), "summary", t("Over the run's risk-free rate")], [t("Max drawdown"), x => pc(x.maxDrawdown, 1), (x, o) => pp(x.maxDrawdown - o.maxDrawdown, 1), "summary"],
-    [t("vs 60/40"), x => x.vs6040 == null ? "—" : pp(x.vs6040, 2), (x, o) => pp((x.vs6040 ?? 0) - (o.vs6040 ?? 0), 2), "summary", t("Return a year over 60/40, net of costs"), t("a year")],
+  const isNewBench = metrics != null && (metrics.benchmarkLabel != null || metrics.vsBenchmark !== undefined);
+  const benchIsEqual = metrics != null ? Boolean(metrics.benchmarkIsEqual) : benchmark?.mode === "equal";
+  const resolvedBenchName = isNewBench
+    ? (metrics.benchmarkLabel || t("Benchmark"))
+    : metrics == null
+    ? (benchmark?.label || t("Benchmark"))
+    : null;
+  const benchLabel = resolvedBenchName !== null ? t("vs {benchmark}", { benchmark: resolvedBenchName }) : t("vs 60/40");
+  const benchVal = (m: Metrics) => (m.vsBenchmark !== undefined ? m.vsBenchmark : m.vs6040) ?? null;
+  const list: [string, (m: Metrics) => ReactNode, (m: Metrics, o: Metrics) => string, string?, string?, string?, boolean?][] = [
+    ["CAGR", x => pc(x.cagr, 2), (x, o) => pp(x.cagr - o.cagr, 2), "summary"],
+    [t("Volatility"), x => pct(x.vol, 2), (x, o) => pp(x.vol - o.vol, 2), "risk"],
+    [t("Sharpe"), x => x.sharpe == null ? "" : nf(x.sharpe, 2), (x, o) => x.sharpe == null || o.sharpe == null ? "" : sgn(x.sharpe - o.sharpe, 2), "summary", t("Over the run's risk-free rate")],
+    [t("Max drawdown"), x => pc(x.maxDrawdown, 1), (x, o) => pp(x.maxDrawdown - o.maxDrawdown, 1), "summary"],
+  ];
+  if (!benchIsEqual) {
+    list.push([benchLabel, x => benchVal(x) == null ? "—" : pp(benchVal(x)!, 2), (x, o) => pp((benchVal(x) ?? 0) - (benchVal(o) ?? 0), 2), "summary",
+      resolvedBenchName !== null ? t("Return a year over {benchmark}, net of costs", { benchmark: resolvedBenchName }) : t("Return a year over 60/40, net of costs"), t("a year"), true]);
+  }
+  list.push(
     [t("vs equal weight"), x => x.vsEqualWeight == null ? "—" : pp(x.vsEqualWeight, 2), (x, o) => pp((x.vsEqualWeight ?? 0) - (o.vsEqualWeight ?? 0), 2), "summary", t("Return a year over equal weight, net of costs"), t("a year")],
     [t("Turnover"), x => pct(x.turnover, 0), (x, o) => pp(x.turnover - o.turnover, 0), "weights", t("One-way, a year")],
-  ];
-  return list.map(([label, value, delta, tab, title, unit]) => {
+  );
+  return list.map(([label, value, delta, tab, title, unit, isBench]) => {
     if (!metrics) return { label, pending: pending ?? "" };
-    // A comparison with no benchmark to compare with (no 60/40 in the pool) is a dash: no colour, no unit.
-    const signed = label === "CAGR" ? metrics.cagr : label === t("vs 60/40") ? metrics.vs6040 : label === t("vs equal weight") ? metrics.vsEqualWeight : undefined;
-    return { label, value: value(metrics), unit: signed == null && label.startsWith("vs") ? undefined : unit, title, onClick: tab ? () => onOpen(tab) : undefined,
-      delta: c && (label !== t("vs 60/40") || metrics.vs6040 != null && c.vs6040 != null) ? d(delta(metrics, c)) : undefined,
+    const signed = label === "CAGR" ? metrics.cagr : isBench ? benchVal(metrics) : label === t("vs equal weight") ? metrics.vsEqualWeight : undefined;
+    const hasCompare = !isBench || (benchVal(metrics) != null && c != null && benchVal(c) != null);
+    return { label, value: value(metrics), unit: signed == null && (isBench || label === t("vs equal weight")) ? undefined : unit, title, onClick: tab ? () => onOpen(tab) : undefined,
+      delta: c && hasCompare ? d(delta(metrics, c)) : undefined,
       tone: signed == null ? undefined : signed >= 0 ? "up" : "down" };
   });
 }
 
 const NOT_RUN: [string, string][] = [["beats_equal", t("Beats equal weight, net")], ["binding", t("Limits that bind")], ["effective", t("Effective assets, largest")], ["solver", t("Solver failed or fell back")], ["sensitivity", t("Lookback or covariance, one step")]];
+const CHECK_NAMES: Record<string, string> = {
+  beats_equal: t("Beats equal weight, net"),
+  binding: t("Limits that bind"),
+  effective: t("Effective assets, largest"),
+  solver: t("Solver failed or fell back"),
+  sensitivity: t("Lookback or covariance, one step"),
+  history: t("History cut short"),
+};
+const CHECK_NEEDS: Record<string, string> = {
+  "≥ equal weight": t("≥ equal weight"),
+  "none": t("none"),
+};
 const WHERE: Record<string, string> = {beats_equal: "r:summary", binding: "set:limits", effective: "r:weights", solver: "r:weights", sensitivity: "set:risk", history: "set:pool"};
 export function allocationChecks(checks: Check[], go: (where: string) => void): TxCheck[] {
-  return checks.map(item => ({ name: item.name, value: item.value ?? "", need: item.need, state: item.state === "pass" ? "ok" : item.state === "fail" ? "watch" : "notrun", onClick: () => go(item.at?.fix ? `set:${item.at.fix}` : item.at ? `p:${item.at.date}:${item.at.asset ?? ""}` : WHERE[item.id] ?? "r:summary") }) as TxCheck);
+  return checks.map(item => ({ name: CHECK_NAMES[item.id] ?? item.name, value: item.value ?? "", need: item.need ? (CHECK_NEEDS[item.need] ?? item.need) : item.need, state: item.state === "pass" ? "ok" : item.state === "fail" ? "watch" : "notrun", onClick: () => go(item.at?.fix ? `set:${item.at.fix}` : item.at ? `p:${item.at.date}:${item.at.asset ?? ""}` : WHERE[item.id] ?? "r:summary") }) as TxCheck);
 }
 
 // ---------------------------------------------------------------- the runs, newest first
@@ -105,13 +153,13 @@ export function failedWhere(run: AllocationRun): string {
 
 export interface WorkProps {
   onRetry(id: string): void;
-  run: AllocationRun | null; metrics: Metrics | undefined; checks: Check[] | undefined; runs: AllocationRun[]; compared: AllocationRun | null; review: ReactNode; period: ReactNode; notes: string[];
+  run: AllocationRun | null; metrics: Metrics | undefined; benchmark?: { mode?: string; label?: string } | null; checks: Check[] | undefined; runs: AllocationRun[]; compared: AllocationRun | null; review: ReactNode; period: ReactNode; notes: string[];
   onRow: (id: string) => void; onStar?: (run: AllocationRun) => void; onGo: (where: string) => void; write?: ChangeWriter; held?: ReactNode; lead?: ReactNode;
 }
-export function Work({ onRetry, run, metrics, checks, runs, compared, review, period, notes, onRow, onStar, onGo, write, held, lead }: WorkProps) {
+export function Work({ onRetry, run, metrics, benchmark, checks, runs, compared, review, period, notes, onRow, onStar, onGo, write, held, lead }: WorkProps) {
   const running = run !== null && ["queued", "preparing", "running", "cancel_requested"].includes(run.state);
   const failed = run?.state === "failed";
-  const numbers = keyNumbers(running || failed || !run ? undefined : metrics, compared, tab => onGo(`r:${tab}`), failed ? t("not run") : undefined);
+  const numbers = keyNumbers(running || failed || !run ? undefined : metrics, compared, tab => onGo(`r:${tab}`), failed ? t("not run") : undefined, benchmark);
   return <div className="qv-scroll al-work">
     {lead}
     {failed && run?.failure && <div className="qv-pad al-failure">{run.failure.internalDetails ? <UnexpectedRun details={run.failure.internalDetails} onRetry={() => onRetry(run.id)} /> : <TxFailure title={run.failure.message.startsWith("Limits") ? t("Limits can't add up to 100%") : run.failure.title === "stopped" ? run.failure.message : run.failure.title} message={run.failure.title === "stopped" && !run.failure.message.startsWith("Limits") ? "" : run.failure.message}

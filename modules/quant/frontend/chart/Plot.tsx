@@ -26,11 +26,24 @@ export interface PlotPoint { trace?: string; key?: string; x: unknown; y: unknow
 
 export type { PlotFigure } from "./paint";
 
+const SERIES_LABELS: Record<string, string> = {
+  "Equal weight": t("Equal weight"),
+  "Drawdown": t("Drawdown"),
+  "Allocation": t("Allocation"),
+  "Benchmark": t("Benchmark"),
+  "Equity": t("Equity"),
+  "Leverage": t("Leverage"),
+  "Balance": t("Balance"),
+  "Maintenance margin": t("Maintenance margin"),
+  "Margin at 1× leverage": t("Margin at 1× leverage"),
+};
+const seriesLabel = (name: string) => SERIES_LABELS[name] ?? name;
+
 /** A chart's key as the draft draws it beside a section's title: a short line (solid, dashed or dotted) or a small box, and the name. */
 function Keys({ keys }: { keys: ChartKey[] }) {
   if (!keys.length) return null;
   return <span className="qc-keys">{keys.map(key => <span key={key.name} className="qc-key" data-weak={key.weak ? "" : undefined}>
-    <i data-mark={key.mark} style={key.mark === "box" ? { background: key.colour } : { borderColor: key.colour }} />{key.name}</span>)}</span>;
+    <i data-mark={key.mark} style={key.mark === "box" ? { background: key.colour } : { borderColor: key.colour }} />{seriesLabel(key.name)}</span>)}</span>;
 }
 
 const plotLocale = intlLocale();
@@ -107,7 +120,7 @@ function nameLineEnds(painted: PlotFigure, text: string): void {
     let at = trace.y.length - 1;
     while (at >= 0 && typeof trace.y[at] !== "number") at--;
     if (at < 0) return;
-    const label = { name: key, showarrow: false, text: endLabel(String(trace.name).trim(), String(trace.line?.color ?? text)), font: { size: 11, color: text } };
+    const label = { name: key, showarrow: false, text: endLabel(seriesLabel(String(trace.name).trim()), String(trace.line?.color ?? text)), font: { size: 11, color: text } };
     const end = utcTime(trace.x[at]);
     if (whole && Number.isFinite(end) && end < whole.high - (whole.high - whole.low) * .02) {
       // A line that stops inside the plot (the in-sample part before a held-out one, a compared run over other years) is named just before its end,
@@ -193,9 +206,24 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
   useEffect(() => {
     const holder = root.current;
     if (!holder || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(entries => setNear(entries[entries.length - 1].isIntersecting), { root: scrollingParent(holder), rootMargin: "100% 0px" });
+    const scroller = scrollingParent(holder);
+    const checkVisible = () => {
+      const rect = holder.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+      const rootRect = scroller ? scroller.getBoundingClientRect() : { top: 0, bottom: window.innerHeight || 900, height: window.innerHeight || 900 };
+      const margin = Math.max(rootRect.height, 400);
+      if (rect.bottom >= rootRect.top - margin && rect.top <= rootRect.bottom + margin) setNear(true);
+    };
+    checkVisible();
+    const raf = requestAnimationFrame(checkVisible);
+    const observer = new IntersectionObserver(entries => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      if (entry.isIntersecting) setNear(true);
+      else if (entry.rootBounds && entry.rootBounds.height > 0) setNear(false);
+    }, { root: scroller, rootMargin: "100% 0px" });
     observer.observe(holder);
-    return () => observer.disconnect();
+    return () => { cancelAnimationFrame(raf); observer.disconnect(); };
   }, []);
   const [shown, setShown] = useState<{ figure: PlotFigure; keepTitle: boolean; colours: string; log: boolean } | null>(null);
   useEffect(() => setShown(current => current && current.figure === figure && current.keepTitle === keepTitle && current.colours === colours && current.log === log ? current
@@ -811,10 +839,14 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
     return () => { if (node) void loadPlotly().then(Plotly => Plotly.purge(node)).catch(() => undefined); };
   }, []);
   if (failed) return <p className="qc-plot-note" role="alert">{t("This chart could not be drawn. {failed}", { failed })}</p>;
-  if ((figure.data ?? []).length > 0 && (figure.data ?? []).every(drawsNothing)) return <p className="qc-plot-note">{t("No values to draw.")}</p>;
+  const drawableTraces = (figure.data ?? []).filter(raw => {
+    const tr = raw as { hoverinfo?: unknown; meta?: { pad?: boolean } };
+    return tr.hoverinfo !== "skip" && !tr.meta?.pad;
+  });
+  if (drawableTraces.length === 0 || drawableTraces.every(drawsNothing)) return <p className="qc-plot-note">{t("No values to draw.")}</p>;
   const slot = section?.slot ?? null;
   const scale = (value: boolean, change: (log: boolean) => void) => <TxSegmented label={t("Value scale")} value={value ? "log" : "linear"} onChange={next => change(next === "log")}
-    options={[{ value: "linear", label: t("Linear") }, { value: "log", label: t("Log") }]} />;
+    options={[{ value: "linear", label: t("Linear") }, { value: "log", label: t.c("scale", "Log") }]} />;
   const head = group && slot ? (group.members[0] === member.current ? createPortal(<>
     <Keys keys={group.keys()} />{group.scales() && scale(group.log, next => group.setLog(next))}</>, slot) : null) : null;
   return <div ref={root} className="qc-plot" role="img" aria-label={ariaLabel} style={height ? { height } : undefined}>

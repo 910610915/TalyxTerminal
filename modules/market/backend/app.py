@@ -4,20 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 from pathlib import Path
 
 from talyx_sdk.i18n import t
 from talyx_sdk.network import (
+    NetworkConfigurationError,
     NetworkRouteChanged,
+    ProxyPolicy,
     await_network_route,
     proxy_fingerprint,
     retire_network_connections,
+    validate_proxy_policy,
 )
 
 from vocabulary.instruments import MarketInstrument
 
 from .actions import Actions
 from .admin import SourceAdmin
+from .board_data import BoardService
 from .common import MarketError
 from .data import Data
 from .display import place_name
@@ -26,27 +31,39 @@ from .handoff import Handoff
 from .identity import IdentityStore
 from .imports import WriteData
 from .instruments import Instruments
+from .intel import IntelService
 from .jobs import Jobs
 from .live import Sessions
+from .merged_store import MergedStore
+from .microstructure import Microstructure
 from .network import Egress
 from .panel import Panel
 from .public_actions import PublicActions
 from .quotes import Quotes
 from .research import Research
 from .routing import Registry, in_worker
+from .screener import Screener
+from .screens import Screens
 from .store import DocumentStore, SeriesStore
 from .terms import Terms
+from .watchlists import Watchlists
+from .workspace_store import WorkspaceStore
+
+logger = logging.getLogger(__name__)
 
 
 class Market:
-    def __init__(self, ctx, root: Path, *, egress: Egress | None = None, sources=None):
+    def __init__(self, ctx, root: Path, *, egress: Egress | None = None, sources=None, user_dir: Path | None = None):
         self.ctx, self.root = ctx, root
+        self.user_dir = Path(user_dir) if user_dir is not None else (root / "user")
         root.mkdir(parents=True, exist_ok=True)
         self.egress = egress or Egress()
         from .intelligence import Intelligence
         self.intelligence = Intelligence(root, self.egress)
         self.identity = IdentityStore(root / "identity.sqlite")
+        self.workspace_store = WorkspaceStore(root / "workspace.sqlite")
         self.store = SeriesStore(root)
+        self.identity.seed_builtin_precious_metals(store=self.store)
         self.actions = Actions(DocumentStore(root, "actions"), self.store)
         self.registry = Registry(root)
         self.data = Data(self)
@@ -56,17 +73,32 @@ class Market:
         self.quotes = Quotes(self)
         self.research = Research(self)
         self.jobs = Jobs(self)
+        self.watchlists = Watchlists(self, self.workspace_store)
+        self.screens = Screens(self, self.workspace_store, user_dir=self.user_dir)
         self.workspace_watch = None
         self.exports = Exports(self)
         self.admin = SourceAdmin(self)
         self.terms = Terms(self)
         self.write_data = WriteData(self)
+        self.microstructure = Microstructure(self)
+        self.merged = MergedStore(self)
+        self.store.on_commit = self.merged.on_series_commit
+        self.store.on_delete = self.merged.on_series_delete
+        self.actions.on_commit = self.merged.on_actions_commit
+        self.research.on_financials_commit = self.merged.on_financials_commit
+        self.screener = Screener(self)
+        self.intel = IntelService(self)
+        self.board = BoardService(self)
         self.panel = Panel(self)
         self.public = PublicActions(self)
         self._tasks: set[asyncio.Task] = set()
         self._secrets: dict[str, str] = {}
+        self._source_proxy_passwords: dict[str, str] = {}
+        self._auto_update_override: bool | None = None
         for source in sources if sources is not None else _official(self):
             self.registry.add(source)
+        for source_id in self.registry.entries:
+            self._apply_source_network(source_id)
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -89,12 +121,102 @@ class Market:
                 seen.add(id(entry.source))
             await entry.source.load_secrets(source_id)
             self.registry.restore_rejected(source_id)
+            if not entry.descriptor.get("localGateway"):
+                pwd = await self.secret_get(f"source:{source_id}:proxyPassword")
+                if pwd:
+                    self._source_proxy_passwords[source_id] = pwd
+            self._apply_source_network(source_id)
         await asyncio.gather(*(self.registry.refresh(sid) for sid in self.registry.entries))
         if load_catalogs:
+            await in_worker(self.identity.seed_builtin_benchmarks)
             self.instruments.start_loading()
             self.track_task(asyncio.ensure_future(self._after_loading()))
         self.track_task(asyncio.ensure_future(self._housekeeping()))
+        self.track_task(asyncio.ensure_future(self._auto_update_loop()))
         self.track_task(asyncio.create_task(self._watch_routes()))
+        self.watchlists.check_migration_pending()
+        await self.microstructure.resume_recordings()
+
+    async def auto_update_enabled(self) -> bool:
+        """True when background auto-updating of stored series is enabled (Market setting ``autoUpdate``)."""
+        if self._auto_update_override is not None:
+            return self._auto_update_override
+        if self.ctx is None:
+            return True
+        from talyx_sdk.errors import ContractError
+
+        try:
+            platform = getattr(self.ctx, "platform", None)
+            if platform is not None and hasattr(platform, "setting"):
+                value = await platform.setting("autoUpdate", workspace="global")
+                return bool(value)
+            if hasattr(self.ctx, "call"):
+                read = await self.ctx.call(
+                    "platform.settings.read",
+                    {"module": "market", "workspaceId": "global", "keys": ["autoUpdate"]},
+                )
+                entry = (read.get("values") or {}).get("autoUpdate")
+                if isinstance(entry, dict) and "value" in entry:
+                    return bool(entry["value"])
+                if entry is not None:
+                    return bool(entry)
+        except (AttributeError, KeyError, RuntimeError, OSError, ContractError) as exc:
+            logger.debug("Failed to read autoUpdate setting: %s", exc)
+        return True
+
+    async def auto_update_once(self) -> int:
+        """Fill small recent gaps for stored free series when ``autoUpdate`` is enabled.
+        Never touches usage-billed sources or live recordings. Returns number of series updated."""
+        if not await self.auto_update_enabled():
+            return 0
+        from vocabulary.instruments import MarketInstrument, ohlcv_series
+
+        from .common import DAY_NS, now_ns
+
+        now = now_ns()
+        updated = 0
+        keys = await in_worker(self.store.keys)
+        for key in keys:
+            if key.import_id is not None or key.capability != "ohlcv" or key.timeframe not in ("1d", "1h", "1m"):
+                continue
+            pointer = await in_worker(self.store.pointer, key)
+            if not pointer or pointer.get("last") is None:
+                continue
+            source_id = pointer.get("source")
+            entry = self.registry.entries.get(source_id) if source_id else None
+            if entry is None or not self.registry.usable(entry) or getattr(entry.source, "usage_billed", False):
+                continue
+            record = await in_worker(self.identity.record, key.instrument_id)
+            if record is None or record.get("active") is False or record.get("delistedAt"):
+                continue
+            last_ns = int(pointer["last"])
+            # Only fill recent tails (<= 30 days behind) in background auto-update.
+            if now - last_ns > 30 * DAY_NS:
+                continue
+            series = ohlcv_series(MarketInstrument.from_wire(record), key.timeframe, price_basis=key.price_basis,
+                                  session_scope=key.session_scope, adjustment="raw")
+            plan = await in_worker(self.data.plan, record, series, last_ns, environment=key.environment)
+            if plan.source_id is None:
+                continue
+            gaps = await in_worker(self.data.missing, plan, last_ns, now)
+            if not gaps:
+                continue
+            try:
+                await self.data.fill(plan, last_ns, now, limit=10)
+                updated += 1
+            except MarketError:
+                continue
+        return updated
+
+    async def _auto_update_loop(self) -> None:
+        while True:
+            await asyncio.sleep(300)
+            try:
+                await self.auto_update_once()
+            except asyncio.CancelledError:
+                raise
+            except (MarketError, OSError, RuntimeError) as exc:
+                logger.warning("Background auto-update failed: %s", exc)
 
     async def _watch_routes(self) -> None:
         while True:
@@ -104,10 +226,117 @@ class Market:
             except NetworkRouteChanged:
                 await self.route_changed()
 
+    def source_network_view(self, source_id: str) -> dict:
+        saved = self.registry.saved.get(source_id, {}).get("network")
+        cfg = saved if isinstance(saved, dict) else {}
+        mode = cfg.get("mode") if cfg.get("mode") in ("global", "direct", "custom") else "global"
+        protocol = cfg.get("protocol") if cfg.get("protocol") in ("http", "socks5") else "http"
+        host = str(cfg.get("host") or "127.0.0.1")
+        raw_port = cfg.get("port")
+        port = raw_port if isinstance(raw_port, int) and 1 <= raw_port <= 65535 else 7890
+        username = str(cfg.get("username") or "")
+        return {
+            "mode": mode,
+            "protocol": protocol,
+            "host": host,
+            "port": port,
+            "username": username,
+            "passwordConfigured": bool(self._source_proxy_passwords.get(source_id)),
+        }
+
+    def _apply_source_network(self, source_id: str) -> None:
+        cfg = self.source_network_view(source_id)
+        mode = cfg["mode"]
+        if mode == "global":
+            self.egress.set_source_policy(source_id, None)
+            return
+        policy = ProxyPolicy(
+            mode=mode,
+            protocol=cfg["protocol"],
+            host=cfg["host"],
+            port=cfg["port"],
+            username=cfg["username"],
+            password=self._source_proxy_passwords.get(source_id),
+        )
+        try:
+            self.egress.set_source_policy(source_id, policy)
+        except NetworkConfigurationError as exc:
+            logger.warning("Invalid network route saved for source %s: %s", source_id, exc)
+
+    async def configure_source_network(self, source_id: str, values: dict) -> dict:
+        entry = self.registry.entry(source_id)
+        if entry.descriptor.get("localGateway"):
+            raise MarketError("invalid_input", t("{source} connects to a local program and does not use a network proxy", source=self.source_ref(source_id)["name"]))
+        current = self.source_network_view(source_id)
+        mode = str(values.get("mode") or current["mode"]).strip().lower()
+        if mode not in ("global", "direct", "custom"):
+            raise MarketError("invalid_input", t("Network route mode must be global, direct, or custom"))
+        protocol = str(values.get("protocol") or current["protocol"]).strip().lower()
+        host = str(values.get("host") if values.get("host") is not None else current["host"]).strip()
+        raw_port = values.get("port") if values.get("port") is not None else current["port"]
+        if isinstance(raw_port, bool):
+            raise MarketError("invalid_input", t("Port must be an integer between 1 and 65535"))
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError) as exc:
+            raise MarketError("invalid_input", t("Port must be an integer between 1 and 65535")) from exc
+        if not (1 <= port <= 65535):
+            raise MarketError("invalid_input", t("Port must be an integer between 1 and 65535"))
+        username = str(values.get("username") if values.get("username") is not None else current["username"]).strip()
+        clear_password = bool(values.get("clearPassword", False))
+        if clear_password:
+            next_password: str | None = None
+        elif "password" in values:
+            raw_pwd = values["password"]
+            next_password = str(raw_pwd) if raw_pwd not in (None, "") else None
+        else:
+            next_password = self._source_proxy_passwords.get(source_id)
+
+        if mode == "custom":
+            try:
+                validated = validate_proxy_policy(ProxyPolicy(
+                    mode="custom",
+                    protocol=protocol,
+                    host=host,
+                    port=port,
+                    username=username,
+                    password=next_password,
+                ))
+            except NetworkConfigurationError as exc:
+                raise MarketError("invalid_input", str(exc)) from exc
+            protocol, host, port, username = validated.protocol, validated.host, validated.port or port, validated.username
+
+        if clear_password or ("password" in values):
+            await self.secrets_set(f"source:{source_id}:proxyPassword", next_password)
+            if next_password:
+                self._source_proxy_passwords[source_id] = next_password
+            else:
+                self._source_proxy_passwords.pop(source_id, None)
+
+        stored = {
+            "mode": mode,
+            "protocol": protocol,
+            "host": host,
+            "port": port,
+            "username": username,
+        }
+        self.registry.preferences.write(source_id, "network", stored.keys(), stored)
+        self._apply_source_network(source_id)
+        await self.egress.reset_source(source_id)
+        await entry.source.reset_network(source_id)
+        retire_network_connections()
+        if entry.failed is not None:
+            entry.failed = None
+        self.admin.last_tests.pop(source_id, None)
+        return self.source_network_view(source_id)
+
     async def route_changed(self) -> None:
         retire_network_connections()
+        await self.egress.reset_global()
         await in_worker(self.store.clear_region_refusals)
         for source_id, entry in self.registry.entries.items():
+            if not entry.descriptor.get("localGateway") and self.source_network_view(source_id)["mode"] == "global":
+                await entry.source.reset_network(source_id)
             if entry.failed and entry.failed.get("status") in (403, 451):
                 entry.failed = None
             tested = self.admin.last_tests.get(source_id)
@@ -124,6 +353,7 @@ class Market:
     async def _housekeeping(self) -> None:
         while True:
             await self.handoff.sweep()
+            await in_worker(self.intel.store.purge_expired)
             await asyncio.sleep(3600)
 
     async def load_code_history(self, *, force: bool = False) -> int:
@@ -164,6 +394,9 @@ class Market:
             await changes.close()
             self.workspace_watch = None
         await self.jobs.close()
+        await self.screener.close()
+        await self.microstructure.close()
+        await self.watchlists.close()
         await self.sessions.close()
         await self.quotes.close()
         for task in list(self._tasks):
@@ -175,6 +408,12 @@ class Market:
                 closed.add(id(entry.source))
                 await entry.source.close()
         await self.egress.close()
+        try:
+            await in_worker(self.merged.sync)
+        except OSError as exc:
+            logger.warning("Failed to flush merged store on close: %s", exc)
+        self.intel.close()
+        self.workspace_store.close()
 
     def track_task(self, task: asyncio.Task) -> asyncio.Task:
         self._tasks.add(task)
@@ -320,6 +559,56 @@ class Market:
                 values.append(pointer["revision"])
         return max(values) + 1
 
+    async def launch_source(self, source_id: str, *, terminal_path: str | None = None) -> dict:
+        """Launch a local program for a source that declares one (detached from TALYX's Job object)."""
+        from talyx_sdk.jobs import spawn_detached
+
+        entry = self.registry.entry(source_id)
+        if not entry.descriptor.get("localGateway"):
+            raise MarketError("unsupported", t("{source} is not a local program source", source=source_id),
+                              source_id=source_id)
+        launcher = getattr(entry.source, "launch_plan", None)
+        if launcher is None:
+            raise MarketError("unsupported", t("{source} does not support launching its local program", source=source_id),
+                              source_id=source_id)
+        plan = await launcher(source_id, terminal_path=terminal_path)
+        probe_fn = getattr(entry.source, "probe", None)
+        if plan.get("alreadyRunning"):
+            if probe_fn is not None:
+                try:
+                    await probe_fn(source_id)
+                except MarketError:
+                    pass
+            return {
+                "source": source_id,
+                "launched": False,
+                "alreadyRunning": True,
+                "pid": plan.get("pid"),
+                "message": plan.get("message") or t("{source} is already running", source=entry.descriptor["name"]),
+            }
+        argv = plan.get("argv")
+        if not argv:
+            raise MarketError("not_found", plan.get("message") or t("Program executable for {source} was not found", source=source_id),
+                              source_id=source_id)
+        proc = await in_worker(spawn_detached, argv, cwd=plan.get("cwd"))
+        if probe_fn is not None:
+            async def _poll_after_launch() -> None:
+                for _ in range(20):
+                    await asyncio.sleep(1.5)
+                    try:
+                        await probe_fn(source_id)
+                        return
+                    except MarketError:
+                        continue
+            self.track_task(asyncio.create_task(_poll_after_launch()))
+        return {
+            "source": source_id,
+            "launched": True,
+            "alreadyRunning": False,
+            "pid": proc.pid,
+            "message": plan.get("message") or t("Started {source}", source=entry.descriptor["name"]),
+        }
+
     def source_ref(self, source_id: str | None) -> dict | None:
         if source_id is None:
             return None
@@ -338,15 +627,22 @@ def _official(market: Market) -> list:
     from .sources.coingecko import CoinGecko
     from .sources.crypto import CryptoSource
     from .sources.databento import DatabentoSource
+    from .sources.eastmoney import EastmoneySource
     from .sources.gateways import FutuSource, IbSource
     from .sources.hkex import HkexListings
     from .sources.indices import Sp500History
     from .sources.listings import NasdaqListings
+    from .sources.mt5 import Mt5Source
+    from .sources.precious import DukascopySource
     from .sources.sec import SecFilings
     from .sources.sharadar import SharadarSource
+    from .sources.sina import SinaSource
+    from .sources.tardis import TardisSource
+    from .sources.tencent import TencentSource
     from .sources.tushare import TushareSource
     from .sources.yahoo import YahooSource
-    return [YahooSource(market), CryptoSource(market), NasdaqListings(market), Sp500History(market), SecFilings(market),
-            CoinGecko(market), BaostockSource(market), TushareSource(market), HkexListings(market),
-            AlpacaSource(market), SharadarSource(market), DatabentoSource(market), IbSource(market),
-            FutuSource(market)]
+    return [YahooSource(market), CryptoSource(market), DukascopySource(market), Mt5Source(market),
+            SinaSource(market), TencentSource(market), EastmoneySource(market), TardisSource(market),
+            NasdaqListings(market), Sp500History(market), SecFilings(market), CoinGecko(market),
+            BaostockSource(market), TushareSource(market), HkexListings(market), AlpacaSource(market),
+            SharadarSource(market), DatabentoSource(market), IbSource(market), FutuSource(market)]

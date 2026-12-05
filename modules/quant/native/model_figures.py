@@ -11,6 +11,8 @@ import math
 
 import numpy as np
 
+from . import i18n
+
 ROLES = {"main", "benchmark", "compare", "group", "updown", "drawdown", "attention", "detail"}
 
 
@@ -204,9 +206,14 @@ def _own_monthly(pred_label, key):
         z = [[None] * 12 for _ in years]
         for (year, month), value in means.items():
             z[years.index(year)][month - 1] = round(float(value), 4)
-        names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-        return figure(key, [{"type": "heatmap", "x": names, "y": [str(year) for year in years], "z": z, "showscale": False, "xgap": 1, "ygap": 1, "name": "Mean Rank IC",
-                             "meta": {"role": "updown", "key": "monthly"}, "hovertemplate": "%{x} %{y}<br>Mean Rank IC %{z:+.4f}<extra></extra>"}],
+        names = [
+            i18n.t("Jan"), i18n.t("Feb"), i18n.t("Mar"), i18n.t("Apr"),
+            i18n.t("May"), i18n.t("Jun"), i18n.t("Jul"), i18n.t("Aug"),
+            i18n.t("Sep"), i18n.t("Oct"), i18n.t("Nov"), i18n.t("Dec"),
+        ]
+        mean_label = i18n.t("Mean Rank IC")
+        return figure(key, [{"type": "heatmap", "x": names, "y": [str(year) for year in years], "z": z, "showscale": False, "xgap": 1, "ygap": 1, "name": mean_label,
+                             "meta": {"role": "updown", "key": "monthly"}, "hovertemplate": f"%{{x}} %{{y}}<br>{mean_label} %{{z:+.4f}}<extra></extra>"}],
                       xaxis={"side": "top", "type": "category"}, yaxis={"autorange": "reversed", "type": "category"}, margin={"l": 44, "r": 8, "t": 24, "b": 8})
     except Exception:  # noqa: BLE001 - a figure that cannot be drawn says why where it is shown
         return None

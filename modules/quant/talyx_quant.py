@@ -1,7 +1,6 @@
 """What research and strategy code imports as `q`: parameters, the object's data, standard reports and the platform's data and library."""
 from __future__ import annotations
 
-import functools
 import json
 import sys
 
@@ -66,14 +65,14 @@ def _period_name(text):
 
 
 def can_short(instrument):
-    """Whether this run may sell `instrument` short: perpetuals always; stocks when shorting is allowed in the run settings (a margin account
-    that pays borrow); crypto spot never."""
+    """Whether this run may sell `instrument` short: perpetuals and CFDs always (unless shorting is off); stocks when shorting is allowed in
+    the run settings (a margin account that pays borrow); crypto spot never."""
     if type(instrument).__name__ == "InstrumentId" and _strategy is not None:
         instrument = _strategy.cache.instrument(instrument)
     kind = type(instrument).__name__
     if _run_settings.get("shorting") == "off":
         return False
-    return kind == "CryptoPerpetual" or kind == "Equity" and _run_settings.get("shorting") == "allowed"
+    return kind in ("CryptoPerpetual", "Cfd") or (kind == "Equity" and _run_settings.get("shorting") == "allowed")
 
 
 def _now_ms():
@@ -300,6 +299,32 @@ def library_param(name, default="", *, label=None):
 
 
 _lot_rules = {}  # instrument id -> (step, least, odd_lot_sell_all) of a stock's whole lots, or None: read once from its execution terms
+_instrument_calendars = {}  # instrument id -> (timezone, day_start) for exchange-local trading day calculation
+
+
+def _bind_calendars(calendars):
+    global _instrument_calendars
+    _instrument_calendars = dict(calendars or {})
+
+
+def trading_day(moment_ns, *, timezone="UTC", day_start="00:00"):
+    """Exchange-local trading day (datetime.date) for an epoch nanosecond timestamp using `vocabulary.trading_day`."""
+    from vocabulary.trading_day import trading_day as _trading_day
+    return _trading_day(int(moment_ns), timezone=timezone or "UTC", day_start=day_start or "00:00")
+
+
+def rebalance_period_key(day, schedule):
+    """Calendar bucket key for a trading day (`datetime.date`) under `week` / `month` / `quarter` / `year`."""
+    if schedule == "week":
+        iso = day.isocalendar()
+        return (iso.year, iso.week)
+    if schedule == "month":
+        return (day.year, day.month)
+    if schedule == "quarter":
+        return (day.year, (day.month - 1) // 3 + 1)
+    if schedule == "year":
+        return day.year
+    return day
 
 
 def _effective_step(value, share_scale):
@@ -640,8 +665,9 @@ def _load_extras(bars, info, extras_path):
             sh = W.shares_table(labels, columns, raw["shares"], clocks=clocks)
             if sh is not None:
                 result["shares"] = ResearchData._named(pd.DataFrame(sh, index=dates, columns=columns))
-    except Exception:
-        pass
+    except (ImportError, KeyError, ValueError, TypeError, OSError) as exc:
+        import logging as _logging
+        _logging.getLogger(__name__).debug("Could not load research extras from %s: %s", extras_path, exc)
     return result
 
 
@@ -1470,738 +1496,31 @@ def feature(function=None, *, ready="close"):
     return mark(function) if function is not None else mark
 
 
-class _StepOrders:
-    """A strategy's order factory that puts each limit and trigger price on the price step the venue takes (`Strategy.on_step`): code and
-    presets work out prices from bars (`make_price` only rounds to the decimal places), and a price off the step is refused by the venue.
-    Everything else is Nautilus' factory as it is."""
-
-    def __init__(self, strategy, native):
-        self._strategy, self._native = strategy, native
-
-    def __getattr__(self, name):
-        return getattr(self._native, name)
-
-    def _put(self, instrument_id, side, price, kind):
-        from nautilus_trader.model import OrderSide
-        return self._strategy.on_step(instrument_id, price, side == OrderSide.BUY, kind)
-
-    def limit(self, instrument_id, order_side, quantity, price, *args, **kwargs):
-        return self._native.limit(instrument_id, order_side, quantity, self._put(instrument_id, order_side, price, "limit"), *args, **kwargs)
-
-    def stop_market(self, instrument_id, order_side, quantity, trigger_price, *args, **kwargs):
-        return self._native.stop_market(instrument_id, order_side, quantity, self._put(instrument_id, order_side, trigger_price, "stop"), *args, **kwargs)
-
-    def stop_limit(self, instrument_id, order_side, quantity, price, trigger_price, *args, **kwargs):
-        return self._native.stop_limit(instrument_id, order_side, quantity, self._put(instrument_id, order_side, price, "limit"),
-                                       self._put(instrument_id, order_side, trigger_price, "stop"), *args, **kwargs)
-
-    def market_if_touched(self, instrument_id, order_side, quantity, trigger_price, *args, **kwargs):
-        return self._native.market_if_touched(instrument_id, order_side, quantity, self._put(instrument_id, order_side, trigger_price, "touch"), *args, **kwargs)
-
-    def limit_if_touched(self, instrument_id, order_side, quantity, price, trigger_price, *args, **kwargs):
-        return self._native.limit_if_touched(instrument_id, order_side, quantity, self._put(instrument_id, order_side, price, "limit"),
-                                             self._put(instrument_id, order_side, trigger_price, "touch"), *args, **kwargs)
-
-    def bracket(self, instrument_id, order_side, quantity, *args, **kwargs):
-        """The entry on the entry's side; the take-profit and the stop-loss on the other side."""
-        from nautilus_trader.model import OrderSide, OrderType
-        exit_side = OrderSide.SELL if order_side == OrderSide.BUY else OrderSide.BUY
-        entry = str(kwargs.get("entry_order_type", OrderType.MARKET)).rsplit(".", 1)[-1]
-        for key, side, kind in (("entry_price", order_side, "limit"), ("entry_trigger_price", order_side, "touch" if entry.endswith("IF_TOUCHED") else "stop"),
-                                ("tp_price", exit_side, "limit"), ("tp_trigger_price", exit_side, "touch"), ("sl_trigger_price", exit_side, "stop")):
-            if kwargs.get(key) is not None:
-                kwargs[key] = self._put(instrument_id, side, kwargs[key], kind)
-        return self._native.bracket(instrument_id, order_side, quantity, *args, **kwargs)
+def _strategy_base_module():
+    if __package__:
+        from . import strategy_base as mod
+    else:
+        import strategy_base as mod
+    return mod
 
 
 def _step_size(instrument):
-    increment = getattr(instrument, "size_increment", None)
-    if increment is None:
-        return 0.0
-    return float(increment.as_double() if hasattr(increment, "as_double") else increment)
+    return _strategy_base_module()._step_size(instrument)
 
 
 def _submit_trade(strategy, instrument_id, change, tags, *, reduce_only=False):
-    from decimal import Decimal
-
-    from nautilus_trader.model import OrderSide
-    instrument = strategy.cache.instrument(instrument_id)
-    scale = strategy._scale_of(instrument) if hasattr(strategy, "_scale_of") else Decimal(1)
-    step = _step_size(instrument)
-    if (_run_settings.get("exchange") or {}).get("positionMode") != "hedge":
-        quantity = _order_quantity(instrument, change, strategy.position_size(instrument_id), share_scale=scale)
-        if quantity is None:
-            return []
-        order = strategy.order_factory.market(instrument_id, OrderSide.BUY if change > 0 else OrderSide.SELL, quantity, reduce_only=reduce_only, tags=tags)
-        strategy.submit_order(order)
-        return [order]
-    positions = [(position, float(str(position.signed_qty))) for position in strategy.cache.positions_open(instrument_id=instrument_id)]
-    target = sum(size for _, size in positions) + change
-    orders = []
-
-    def send(size, position=None, reduce=False):
-        quantity = _order_quantity(instrument, size, float(str(position.signed_qty)) if reduce and position is not None else 0.0, share_scale=scale)
-        if quantity is None:
-            return 0.0
-        order = strategy.order_factory.market(instrument_id, OrderSide.BUY if size > 0 else OrderSide.SELL, quantity, reduce_only=reduce, tags=tags)
-        strategy.submit_order(order, **({"position_id": position.id} if position is not None else {}))
-        orders.append(order)
-        qty_value = quantity.as_double() if hasattr(quantity, "as_double") else float(quantity)
-        return qty_value * (1 if size > 0 else -1)
-
-    kept = []
-    for position, size in positions:
-        if abs(target) < step or (size > 0) != (target > 0):
-            send(-size, position, reduce=True)
-        else:
-            kept.append([position, size])
-    rest = target - sum(size for _, size in kept)
-    for item in kept:
-        if abs(rest) < step or (rest > 0) == (target > 0):
-            break
-        part = -min(abs(item[1]), abs(rest)) if item[1] > 0 else min(abs(item[1]), abs(rest))
-        rest -= send(part, item[0], reduce=True)
-    if abs(rest) >= step and abs(target) >= step and not reduce_only:
-        send(rest, kept[0][0] if kept else None)
-    return orders
+    return _strategy_base_module()._submit_trade(sys.modules[__name__], strategy, instrument_id, change, tags, reduce_only=reduce_only)
 
 
 def _rebalance_to(strategy, weights, *, tag="rebalance"):
-    if hasattr(strategy, "warming_up") and strategy.warming_up():
-        return []
-    equity = strategy.equity()
-    if _strategy is not None:
-        _rebalances.append({"t": _now_ms(), "targets": {str(key): float(weight) for key, weight in weights.items()}})
-    reducing, increasing = [], []
-    for key, weight in weights.items():
-        instrument_id = next((item for item in strategy.instrument_ids if str(item) == str(key)), None)
-        if instrument_id is None:
-            raise ValueError(f"{key} is not one of this strategy's instruments.")
-        close = strategy.last_close(instrument_id)
-        if close is None or close <= 0:
-            continue
-        held = strategy.position_size(instrument_id)
-        change = float(weight) * equity / close - held
-        instrument = strategy.cache.instrument(instrument_id)
-        step = _step_size(instrument)
-        if step > 0 and abs(change) < step:
-            continue
-        if held != 0 and (change > 0) != (held > 0):
-            if abs(change) - abs(held) >= step and abs(change) > abs(held):
-                # Flipping side: close existing exposure in the reducing stage, open the opposite side in the increasing stage.
-                reducing.append((instrument_id, -held, True))
-                increasing.append((instrument_id, change + held, False))
-            else:
-                reducing.append((instrument_id, change, True))
-        else:
-            increasing.append((instrument_id, change, False))
-    orders = []
-    tags = ["entry:" + str(tag)]
-    trade_fn = strategy._trade if hasattr(strategy, "_trade") else lambda iid, chg, tgs, *, reduce_only=False: _submit_trade(strategy, iid, chg, tgs, reduce_only=reduce_only)
-    if reducing and increasing and hasattr(strategy, "_stage_rebalance"):
-        for instrument_id, change, reduce_only in reducing:
-            orders.extend(trade_fn(instrument_id, change, tags, reduce_only=reduce_only))
-        strategy._stage_rebalance(increasing, tags, strategy.clock.timestamp_ns())
-        return orders
-    for instrument_id, change, reduce_only in (*reducing, *increasing):
-        orders.extend(trade_fn(instrument_id, change, tags, reduce_only=reduce_only))
-    return orders
+    return _strategy_base_module()._rebalance_to(sys.modules[__name__], strategy, weights, tag=tag)
 
 
 def __getattr__(name):
+    if name == "_StepOrders":
+        return _strategy_base_module()._StepOrders
     if name != "Strategy":
         raise AttributeError(name)
-    from nautilus_trader.model import StrategyId
-    from nautilus_trader.trading import Strategy, StrategyConfig
-
-    class TalyxStrategy(Strategy):
-        """Base for strategies written in TALYX: the data settings supply `instrument_ids` and `bar_types`."""
-
-        def __init__(self):
-            super().__init__(StrategyConfig(strategy_id=StrategyId("TALYX-001")))
-            self.instrument_ids = []
-            self.bar_types = []
-            self.failure = None
-            self._universe_key = None
-            self._universe_ids = ()
-            self._staged_rebalance = None
-            self._rebalance_inflight = set()
-            self._rebalance_flushing = False
-            self._deferred_events = []
-            self._liquidation_orders = {}  # instrument id -> the liquidation stop this strategy keeps there
-            self._recent_bars = {}  # instrument id -> the last two bars seen: [(ts_event, high, low)]
-            self._stops_checked = set()  # positions whose opening bar was checked against their stop
-            self._halted = None  # the run's (prices, ids of the closes sent for halted names), bound when it runs
-            self._halted_checked = None  # the moment halted names were last looked for
-            self._halted_closing = {}  # instrument -> the order closing it at its next price
-            self._delisted_checked = None  # the moment names whose prices stopped were last looked for
-            self._delisted_closing = {}  # instrument -> the order selling what is held of it at its last close
-            self._ledger = None  # the run's cost ledger, bound when it runs: its funding and borrow entries change the balance
-            self._balances = {}  # (venue, currency) -> (when it was read, the account's total balance)
-            self._balance_changed = -1  # the moment a fill, funding or borrow last changed a balance
-            self._entries_seen = 0
-            self._fills = 0
-            self._liquidation_seen = None  # what the liquidation stops were last set from
-            self._perpetual_ids = (None, [])
-            self._crowded = False  # a venue holds more than one instrument
-            self._price_steps = None  # the run's price steps (`strategy_costs.PriceSteps`), bound when it runs
-
-        def subscribe_bars(self, bar_type, *args, **kwargs):
-            """Nautilus' own subscription, noting a bar type built from smaller bars so the run can say which periods it built."""
-            text = str(bar_type)
-            if "INTERNAL@" in text:
-                built, source = text.split("@")[0], text.split("@")[1]
-                _built[_period_name(built)] = _period_name(source)
-            return super().subscribe_bars(bar_type, *args, **kwargs)
-
-        def warming_up(self):
-            """Whether the run is still only warming its indicators up (before its `tradeFrom`): no order is placed, and the log says so once."""
-            if _trade_from is None or self.clock.timestamp_ns() // 1_000_000 >= _trade_from:
-                return False
-            if not _skipped:
-                _skipped.append(True)
-                log("Skip: warm-up (orders are placed from the start of the period)", kind="Skip")
-            return True
-
-        def submit_order(self, order, *args, **kwargs):
-            """Nautilus' own, except that nothing is placed while the run warms up."""
-            if self.warming_up():
-                return None
-            return super().submit_order(order, *args, **kwargs)
-
-        @property
-        def order_factory(self):
-            """Nautilus' order factory, with every limit and trigger price put on the price step the venue takes then (`on_step`)."""
-            return _StepOrders(self, super().order_factory)
-
-        def modify_order(self, client_order_id, quantity=None, price=None, trigger_price=None, *args, **kwargs):
-            """Nautilus' own, with the new limit and trigger prices put on the price step the venue takes then (`on_step`)."""
-            from nautilus_trader.model import OrderSide
-            order = self.cache.order(client_order_id)
-            buy, kind = order.side == OrderSide.BUY, str(order.order_type).rsplit(".", 1)[-1]
-            return super().modify_order(client_order_id, quantity, self.on_step(order.instrument_id, price, buy, "limit"),
-                                        self.on_step(order.instrument_id, trigger_price, buy, "touch" if kind.endswith("IF_TOUCHED") else "stop"),
-                                        *args, **kwargs)
-
-        def on_step(self, instrument_id, price, buy, kind):
-            """`price` (a number or Price; None stays None) on the price step the venue takes for this instrument now: a stock's session tick in
-            the run's adjusted prices, any other instrument's own increment. `kind` is "limit", "stop" or "touch" (a take-profit's trigger);
-            rounded the way `strategy_costs.order_rounding` explains, so the order acts exactly as the unrounded price would on the exchange."""
-            if price is None:
-                return None
-            from native.strategy_costs import on_step, order_rounding
-            instrument = self.cache.instrument(instrument_id)
-            return on_step(instrument, price, self._price_steps.at(instrument, self.clock.timestamp_ns()), order_rounding(buy, kind))
-
-        @property
-        def instrument_id(self):
-            return self.instrument_ids[0]
-
-        @property
-        def bar_type(self):
-            return self.bar_types[0]
-
-        def reports(self, engine, frame):
-            return {}
-
-        def last_close(self, instrument_id):
-            """The close of the newest bar the strategy has seen for this instrument, or None before its first bar."""
-            bar_type = next(item for item in self.bar_types if item.instrument_id == instrument_id)
-            bar = self.cache.bar(bar_type)
-            return None if bar is None else float(bar.close)
-
-        def position_size(self, instrument_id):
-            """What the strategy holds of this instrument in base units: more than zero long, less than zero short."""
-            return sum(float(str(position.signed_qty)) for position in self.cache.positions_open(instrument_id=instrument_id))
-
-        def affordable(self, instrument_id, price):
-            """The largest new position in this instrument the account's free balance pays for at `price`, its margin and taker fee
-            included: an entry sized above it is refused by the venue whole."""
-            instrument = self.cache.instrument(instrument_id)
-            account = self.cache.account_for_venue(instrument.id.venue)
-            currency = getattr(instrument, "settlement_currency", None) or instrument.quote_currency
-            free = float(account.balance_free(currency).as_double())
-            margin = 1.0 if str(account.account_type).endswith("CASH") else float(getattr(instrument, "margin_init", 0) or 0) or 1.0
-            fee = (_run_settings.get("costs") or {}).get("feePct")
-            fee = float(fee) / 100 if fee is not None else float((getattr(instrument, "info", None) or {}).get("taker_fee", 0) or 0)
-            return fit_size(free, price, margin, fee)
-
-        def equity(self):
-            """The accounts' value in the first instrument's quote currency: each venue's cash, plus every open position's worth (a spot position at the
-            last close; a margin position's open profit or loss from its own entry, so the two sides of a hedge each count). An account in another
-            currency is converted at the run's latest known daily rate, as the report converts it."""
-            first = self.cache.instrument(self.instrument_ids[0]).quote_currency
-            total, venues = 0.0, {}  # venue -> whether its account is a margin account, read once a call (an account read is slow)
-            for instrument_id in self.instrument_ids:
-                instrument = self.cache.instrument(instrument_id)
-                venue, currency = instrument.id.venue, instrument.quote_currency
-                value = 0.0
-                if venue not in venues:
-                    venues[venue] = "MARGIN" in str(self.cache.account_for_venue(venue).account_type)
-                    value += self._balance(instrument, currency)
-                close = self.last_close(instrument_id)
-                # A margin account's cash does not fall when it buys, so only the open profit or loss counts; a cash account paid for what it holds.
-                margin = type(instrument).__name__ == "CryptoPerpetual" or venues[venue]
-                for position in self.cache.positions_open(instrument_id=instrument_id):
-                    size = float(str(position.signed_qty))
-                    value += size * (close - float(position.avg_px_open)) if margin else size * close
-                total += value if str(currency) == str(first) else value * self._rate(str(currency)) / self._rate(str(first))
-            return total
-
-        def _rate(self, currency):
-            """One unit of `currency` in the run's report currency at the latest observed close (1 for the report currency)."""
-            import numpy as np
-            import pandas as pd
-            if currency == _accounts.get("reportCurrency"):
-                return 1.0
-            if currency not in _rates:
-                found = next((item for item in _accounts.get("conversions") or [] if item["currency"] == currency), None)
-                if found is None:
-                    raise ValueError(f"equity() adds accounts in {currency} and {_accounts.get('reportCurrency')}; the run has no {currency} rate to convert with.")
-                table = pd.read_parquet(found["path"]).sort_values("time")
-                _rates[currency] = (table["time"].astype("int64").to_numpy(), table["close"].astype(float).to_numpy())
-            times, closes = _rates[currency]
-            index = int(np.searchsorted(times, self.clock.timestamp_ns() // 1_000_000, side="right")) - 1
-            if index < 0:
-                raise ValueError(f"No known {currency} conversion at this simulation time.")
-            return float(closes[index])
-
-        def open_orders(self):
-            """This strategy's orders that have not finished, those still on their way to the venue included (not the liquidation stop TALYX
-            keeps for a leveraged perpetual)."""
-            orders = self.cache.orders_inflight(strategy_id=self.strategy_id) + self.cache.orders_open(strategy_id=self.strategy_id)
-            return [order for order in orders if "exit:liquidation" not in [str(tag) for tag in order.tags or []]]
-
-        def __init_subclass__(cls, **kwargs):
-            """After the author's `on_bar` and `on_order_filled`, the liquidation stop is brought in line with the position and the balance, and a
-            name an order found halted is closed at its next price when the run says so. During a staged D+1 rebalance continuation, `on_bar` and
-            `on_data` for that bar are deferred until the D+1 increasing legs have settled."""
-            super().__init_subclass__(**kwargs)
-            for name in ("on_bar", "on_data", "on_order_filled"):
-                original = cls.__dict__.get(name)
-                if original is None:
-                    continue
-
-                def make(original, name=name):
-                    @functools.wraps(original)
-                    def wrapped(self, *args, **kw):
-                        if name in ("on_bar", "on_data") and self._defer_rebalance_event(name, args, kw):
-                            return None
-                        if name == "on_order_filled":
-                            self._filled()
-                        result = original(self, *args, **kw)
-                        if name == "on_bar" and args:
-                            self._stop_in_entry_bar(args[0])
-                        if name in ("on_bar", "on_order_filled"):
-                            self._sync_liquidation()
-                            self._close_delisted()
-                            self._close_halted()
-                        return result
-                    return wrapped
-                setattr(cls, name, make(original))
-
-        def on_order_filled(self, event):
-            self._filled()
-            self._sync_liquidation()
-
-        def on_data(self, data):
-            if self._defer_rebalance_event("on_data", (data,), {}):
-                return
-
-        def on_bar(self, bar):
-            """A strategy without its own `on_bar` (one that trades on library values) still has the run's upkeep after each bar: entry-bar
-            stops, liquidation checks, delisted closes and halted closes."""
-            if self._defer_rebalance_event("on_bar", (bar,), {}):
-                return
-            self._stop_in_entry_bar(bar)
-            self._sync_liquidation()
-            self._close_delisted()
-            self._close_halted()
-
-        def _ended(self, name, moment):
-            """Whether `name`'s prices stopped before the run's (delisted, or the source has none after) and `moment` (ns) is past its last bar."""
-            if self._halted is None:
-                return False
-            prices = self._halted[0]
-            last = prices.ended(name)
-            return last is not None and moment > int(prices.by[name]["known"][last])
-
-        def _close_delisted(self):
-            """A name whose prices stop before the run's cannot be traded again: once its peers trade past its last bar, what is held of
-            it is sold at its last close with a market order (tag exit:delisted) the fill model prices at that bar. This is the usual
-            treatment of a delisting without a delisting price (CRSP's when it has none): the move up to the last close counts, the
-            money is free again, and nothing after is earned or lost."""
-            if self._halted is None:
-                return
-            now = self.clock.timestamp_ns()
-            if now == self._delisted_checked:
-                return
-            self._delisted_checked = now
-            from nautilus_trader.model import OrderSide
-            prices = self._halted[0]
-            for position in self.cache.positions_open():
-                name = str(position.instrument_id)
-                pending = self._delisted_closing.get(name)
-                if not self._ended(name, now) or (pending is not None and not self.cache.order(pending).is_closed):
-                    continue
-                size = float(str(position.signed_qty))
-                order = self.order_factory.market(position.instrument_id, OrderSide.SELL if size > 0 else OrderSide.BUY,
-                                                  self.cache.instrument(position.instrument_id).make_qty(abs(size)), reduce_only=True, tags=["exit:delisted"])
-                _delisted_exits[str(order.client_order_id)] = int(prices.by[name]["times"][prices.ended(name)])
-                self._delisted_closing[name] = order.client_order_id
-                self.submit_order(order, position_id=position.id)
-
-        def _balance(self, instrument, currency=None):
-            """The total balance of the instrument's venue account in `currency` (its settlement currency by default). Read from the account
-            again only when a fill, a funding or a borrow may have changed it: at that moment, and once at the next."""
-            currency = currency or getattr(instrument, "settlement_currency", None) or instrument.quote_currency
-            now = self.clock.timestamp_ns()
-            entries = len(self._ledger.entries) if self._ledger is not None else 0
-            if entries != self._entries_seen:
-                self._entries_seen, self._balance_changed = entries, now
-            key = (str(instrument.id.venue), str(currency))
-            kept = self._balances.get(key)
-            if kept is None or kept[0] <= self._balance_changed:
-                kept = (now, float(str(self.cache.account_for_venue(instrument.id.venue).balance_total(currency).as_decimal())))
-                self._balances[key] = kept
-            return kept[1]
-
-        def _filled(self):
-            self._fills += 1
-            self._balance_changed = self.clock.timestamp_ns()
-
-        def _stop_in_entry_bar(self, bar):
-            """an order sent on a bar reaches the venue after the next bar's prices have gone by, so a stop placed when the entry fills at
-            that bar's open only works from the bar after. When the bar the position opened in went through its stop, the position is closed
-            now with an order the fill model prices at the stop, in that bar: as the venue would have, the stop being there from the fill on."""
-            from nautilus_trader.model import OrderSide
-            instrument_id = bar.bar_type.instrument_id
-            recent = self._recent_bars.setdefault(instrument_id, [])
-            recent.append((int(bar.ts_event), float(bar.high), float(bar.low)))
-            del recent[:-2]
-            for position in self.cache.positions_open(instrument_id=instrument_id):
-                key = str(position.id) + "@" + str(position.ts_opened)
-                opened = next((item for item in recent if item[0] == int(position.ts_opened)), None)
-                if key in self._stops_checked or opened is None:
-                    continue
-                self._stops_checked.add(key)
-                long = float(str(position.signed_qty)) > 0
-                orders = self.cache.orders_inflight(instrument_id=instrument_id, strategy_id=self.strategy_id) + self.cache.orders_open(instrument_id=instrument_id, strategy_id=self.strategy_id)
-                for order in orders:
-                    tags = [str(tag) for tag in order.tags or []]
-                    if "exit:liquidation" in tags or str(order.order_type).rsplit(".", 1)[-1] != "STOP_MARKET" or (order.side == OrderSide.SELL) != long:
-                        continue
-                    trigger = float(order.trigger_price.as_double())
-                    if opened[2] <= trigger if long else opened[1] >= trigger:
-                        self.cancel_order(order.client_order_id)
-                        close = self.order_factory.market(instrument_id, order.side, order.quantity, reduce_only=True, tags=tags)
-                        _entry_bar_stops[str(close.client_order_id)] = (trigger, opened[0])
-                        self.submit_order(close)
-                    break
-
-        def _close_halted(self):
-            """Halted names: close at next price. Once a moment, a held name whose peers have a bar and it has none is halted: its position is
-            closed with a market order (tag exit:halted) that waits for the name's next bar and fills at that bar's price by the run's fill
-            timing."""
-            if _run_settings.get("halted") != "close" or self._halted is None:
-                return
-            now = self.clock.timestamp_ns()
-            if now == self._halted_checked:
-                return
-            self._halted_checked = now
-            from nautilus_trader.model import OrderSide
-            prices, closing = self._halted
-            for position in self.cache.positions_open():
-                name = str(position.instrument_id)
-                pending = self._halted_closing.get(name)
-                if not prices.halted_at(name, now) or self._ended(name, now) or (pending is not None and not self.cache.order(pending).is_closed):
-                    continue
-                size = float(str(position.signed_qty))
-                order = self.order_factory.market(position.instrument_id, OrderSide.SELL if size > 0 else OrderSide.BUY,
-                                                  self.cache.instrument(position.instrument_id).make_qty(abs(size)), reduce_only=True, tags=["exit:halted"])
-                self._halted_closing[name] = order.client_order_id
-                closing.add(str(order.client_order_id))
-                self.submit_order(order, position_id=position.id)
-
-        def _maintenance_rate(self):
-            return float((_run_settings.get("exchange") or {}).get("maintenancePct", 0.5)) / 100
-
-        def _perpetuals(self):
-            ids = tuple(self.instrument_ids)
-            if self._perpetual_ids[0] != ids:
-                self._perpetual_ids = (ids, [item for item in ids if type(self.cache.instrument(item)).__name__ == "CryptoPerpetual"])
-            return self._perpetual_ids[1]
-
-        def liquidation_price(self, instrument_id):
-            """Where a leveraged perpetual position is closed out: the price at which the account's equity (balance, plus the open profit of the other
-            positions at their last close, plus this one's) falls to the account's maintenance margin (the rate times every position's value, the
-            others' at their last close). None when there is no position or it cannot be reached."""
-            held = self.position_size(instrument_id)
-            if not held:
-                return None
-            maintenance = self._maintenance_rate()
-            instrument = self.cache.instrument(instrument_id)
-            equity = self._balance(instrument)
-            for other in self._perpetuals():
-                close = self.last_close(other)
-                if other != instrument_id and close is not None and self.cache.instrument(other).id.venue == instrument.id.venue:
-                    for item in self.cache.positions_open(instrument_id=other):
-                        size = float(str(item.signed_qty))
-                        equity += size * (close - float(item.avg_px_open)) - maintenance * abs(size) * close
-            average = float(self.cache.positions_open(instrument_id=instrument_id)[0].avg_px_open)
-            price = (average - equity / held) / (1 - maintenance) if held > 0 else (average + equity / -held) / (1 + maintenance)
-            return price if price > 0 else None
-
-        def _under_maintenance(self):
-            """The venues whose account, its perpetual positions valued at their last close, has equity at or under its maintenance margin. Notes
-            whether a venue holds more than one instrument, whose liquidation prices then move with each other's closes."""
-            maintenance, found = self._maintenance_rate(), {}
-            for instrument_id in self._perpetuals():
-                positions = self.cache.positions_open(instrument_id=instrument_id)
-                instrument = self.cache.instrument(instrument_id)
-                venue = instrument.id.venue
-                if venue not in found:
-                    found[venue] = [self._balance(instrument), 0.0, 0]
-                if not positions:
-                    continue
-                close = self.last_close(instrument_id)
-                for item in positions:
-                    size = float(str(item.signed_qty))
-                    found[venue][0] += size * (close - float(item.avg_px_open))
-                    found[venue][1] += maintenance * abs(size) * close
-                found[venue][2] += 1
-            self._crowded = any(held > 1 for _, _, held in found.values())
-            return {venue for venue, (equity, margin, held) in found.items() if held and equity <= margin}
-
-        def _sync_liquidation(self):
-            """Liquidation, as a venue does it on one margin account. Each leveraged perpetual position keeps one reduce-only stop-market order at its
-            liquidation price (tag exit:liquidation), moved when the positions or the balance change and filled by the venue's bar matching (at the
-            open when the bar gaps through it), so a position is closed inside the bar that reaches the price. An account whose equity is at or
-            under its maintenance margin at a close (positions falling together, or a stop that could not be moved because the price had passed
-            it) has every position closed out at the next price. In Hedge mode, whose two sides have no one price to stop at, only that check
-            applies."""
-            exchange = _run_settings.get("exchange") or {}
-            if not exchange.get("liquidation"):
-                return
-            from nautilus_trader.model import OrderSide
-            under = self._under_maintenance()
-            perpetuals = self._perpetuals()
-            orders = {item: self.cache.order(self._liquidation_orders[item]) for item in perpetuals if item in self._liquidation_orders}
-            # The stops follow the positions, the balance and their own orders, and the other instruments' closes on a venue holding more than one:
-            # with none of these changed since the last time, they stand.
-            seen = (self._fills, tuple(value for _, value in self._balances.values()), frozenset(under),
-                    tuple(order is None or order.is_closed for order in orders.values()), self.clock.timestamp_ns() if self._crowded else None)
-            if seen == self._liquidation_seen:
-                return
-            self._liquidation_seen = seen
-            for instrument_id in perpetuals:
-                instrument = self.cache.instrument(instrument_id)
-                order = orders.get(instrument_id)
-                mine = [order] if order is not None and not order.is_closed else []
-                if instrument.id.venue in under:
-                    if mine and str(mine[0].order_type).rsplit(".", 1)[-1] != "MARKET":
-                        self.cancel_order(mine[0].client_order_id)
-                    elif mine:
-                        continue  # being closed out already
-                    for position in self.cache.positions_open(instrument_id=instrument_id):
-                        size = float(str(position.signed_qty))
-                        close = self.order_factory.market(instrument_id, OrderSide.SELL if size > 0 else OrderSide.BUY, instrument.make_qty(abs(size)),
-                                                          reduce_only=True, tags=["exit:liquidation"])
-                        self._liquidation_orders[instrument_id] = close.client_order_id
-                        self.submit_order(close, position_id=position.id)
-                    continue
-                if mine and str(mine[0].order_type).rsplit(".", 1)[-1] == "MARKET":
-                    continue
-                closing_inflight = any(
-                    getattr(o, "is_reduce_only", False)
-                    and str(o.order_type).rsplit(".", 1)[-1] == "MARKET"
-                    and "exit:liquidation" not in [str(tag) for tag in o.tags or []]
-                    for o in (self.cache.orders_inflight(instrument_id=instrument_id, strategy_id=self.strategy_id)
-                              + self.cache.orders_open(instrument_id=instrument_id, strategy_id=self.strategy_id))
-                )
-                if closing_inflight:
-                    for order in mine:
-                        self.cancel_order(order.client_order_id)
-                    continue
-                price = self.liquidation_price(instrument_id) if exchange.get("positionMode") != "hedge" else None
-                if price is None:
-                    for order in mine:
-                        self.cancel_order(order.client_order_id)
-                    continue
-                held = self.position_size(instrument_id)
-                target, quantity = self.on_step(instrument_id, price, held < 0, "stop"), instrument.make_qty(abs(held))
-                if mine:
-                    current = mine[0]
-                    if abs(float(current.trigger_price) - float(target)) < float(instrument.price_increment) / 2 and float(current.quantity) == float(quantity):
-                        continue
-                    if (current.side == OrderSide.SELL) == (held > 0):
-                        self.modify_order(current.client_order_id, quantity=quantity, trigger_price=target)
-                        continue
-                    self.cancel_order(current.client_order_id)
-                stop = self.order_factory.stop_market(instrument_id, OrderSide.SELL if held > 0 else OrderSide.BUY, quantity, target, trigger_type=self.stop_trigger,
-                                                      reduce_only=True, tags=["exit:liquidation"])
-                self._liquidation_orders[instrument_id] = stop.client_order_id
-                self.submit_order(stop)
-
-        @property
-        def max_position(self):
-            """The largest position as a share of equity in this run's settings (Max position)."""
-            return float(_run_settings.get("maxPosition", 1))
-
-        @property
-        def stop_trigger(self):
-            """The price a stop is triggered by in this run's settings (last, mark or index), as a Nautilus TriggerType for stop orders."""
-            from nautilus_trader.model import TriggerType
-            return {"last": TriggerType.LAST_PRICE, "mark": TriggerType.MARK_PRICE, "index": TriggerType.INDEX_PRICE}[
-                (_run_settings.get("exchange") or {}).get("stopTrigger", "last")]
-
-        def close(self, instrument_id=None, reason="signal"):
-            """Close the position in one instrument (all when left out); `reason` is the exit shown with each trade (stop, trail, signal ...)."""
-            tags = ["exit:" + str(reason)]
-            for item in [instrument_id] if instrument_id is not None else self.instrument_ids:
-                if self.cache.positions_open(instrument_id=item):
-                    self.close_all_positions(item, tags=tags)
-
-        def order_target_weight(self, instrument_id, weight, reason="rebalance"):
-            """Trade one instrument to `weight` of the account's equity (negative is short) with a market order; returns the order or None (in Hedge
-            mode, the last of the orders it takes)."""
-            close = self.last_close(instrument_id)
-            if close is None or close <= 0 or self.warming_up():
-                return None
-            instrument = self.cache.instrument(instrument_id)
-            change = float(weight) * self.equity() / close - self.position_size(instrument_id)
-            if abs(change) < float(instrument.size_increment) / 2:
-                return None
-            orders = self._trade(instrument_id, change, ["entry:" + str(reason)])
-            return orders[-1] if orders else None
-
-        def _scale_of(self, instrument):
-            from decimal import Decimal
-            if self._price_steps is not None:
-                return self._price_steps.share_scale(instrument, self.clock.timestamp_ns())
-            return Decimal(1)
-
-        def _trade(self, instrument_id, change, tags, *, reduce_only=False):
-            """Market orders that change what is held of one instrument by `change` (base units). One order in One-way mode. In Hedge mode an order
-            without a position opens a new one beside the old, so a position on the side away from the target is closed, and the rest is taken
-            from, or added to, the positions on the target's side: the gross held is never more than the target asks."""
-            return _submit_trade(self, instrument_id, change, tags, reduce_only=reduce_only)
-
-        def _stage_rebalance(self, increasing, tags, submitted_at):
-            """Stage increasing rebalance legs until D+1 bars run TradingConditions::observe and reducing sells credit cash/margin."""
-            self._staged_rebalance = {
-                "increasing": list(increasing),
-                "tags": list(tags),
-                "submitted_at": int(submitted_at),
-                "bar_ts": None,
-            }
-
-        def _defer_rebalance_event(self, kind, args, kw):
-            staged = self._staged_rebalance
-            if staged is None and not self._rebalance_flushing:
-                return False
-            now = self.clock.timestamp_ns()
-            if staged is not None and now <= staged["submitted_at"]:
-                return False
-            self._deferred_events.append((kind, args, kw))
-            if staged is not None and staged["bar_ts"] is None:
-                staged["bar_ts"] = now
-                self._schedule_rebalance_timers(now)
-            return True
-
-        def _schedule_rebalance_timers(self, now):
-            timers = self.clock.timer_names()
-            open_name = f"talyx-rebalance-open-{now}"
-            if open_name not in timers:
-                self.clock.set_time_alert_ns(open_name, now, callback=self._flush_staged_increasing, allow_past=True)
-            settle_name = f"talyx-rebalance-settle-{now + 1}"
-            if settle_name not in timers:
-                self.clock.set_time_alert_ns(settle_name, now + 1, callback=lambda _event: None, allow_past=False)
-            resume_name = f"talyx-rebalance-resume-{now + 2}"
-            if resume_name not in timers:
-                self.clock.set_time_alert_ns(resume_name, now + 2, callback=self._resume_deferred_events, allow_past=False)
-
-        def _flush_staged_increasing(self, _event=None):
-            staged = self._staged_rebalance
-            if staged is None:
-                return
-            self._staged_rebalance = None
-            self._rebalance_flushing = True
-            origin_ns = staged["submitted_at"]
-            bar_ts = staged["bar_ts"] if staged["bar_ts"] is not None else self.clock.timestamp_ns()
-            by_venue = {}
-            for idx, (instrument_id, change, _reduce_only) in enumerate(staged["increasing"]):
-                if change <= 0:
-                    continue
-                instrument = self.cache.instrument(instrument_id)
-                account = self.cache.account_for_venue(instrument.id.venue)
-                if not str(account.account_type).endswith("CASH"):
-                    continue
-                close = self.last_close(instrument_id)
-                if close is None or close <= 0:
-                    continue
-                currency = getattr(instrument, "settlement_currency", None) or instrument.quote_currency
-                by_venue.setdefault((instrument.id.venue, currency), []).append((idx, instrument, close, change))
-            scales = {}
-            for (venue, currency), items in by_venue.items():
-                account = self.cache.account_for_venue(venue)
-                free = float(account.balance_free(currency).as_double())
-                fee_pct = (_run_settings.get("costs") or {}).get("feePct")
-                comm_bps = (_run_settings.get("costs") or {}).get("commissionBps")
-                fee_rate = float(fee_pct) / 100.0 if fee_pct is not None else (float(comm_bps) / 1e4 if comm_bps is not None else 0.001)
-                needed = sum(change * close * (1.0 + max(fee_rate, 0.001) + 0.002) for _, _, close, change in items)
-                if needed > free and free > 0:
-                    ratio = free / needed
-                    for idx, *_ in items:
-                        scales[idx] = ratio
-            for idx, (instrument_id, change, _reduce_only) in enumerate(staged["increasing"]):
-                adjusted = change * scales.get(idx, 1.0)
-                for order in self._trade(instrument_id, adjusted, staged["tags"], reduce_only=False):
-                    cid = str(order.client_order_id)
-                    _rebalance_continuations[cid] = (origin_ns, bar_ts)
-                    _rebalance_origins[cid] = origin_ns
-                    self._rebalance_inflight.add(cid)
-
-        def _resume_deferred_events(self, _event=None):
-            self._rebalance_flushing = False
-            for cid in self._rebalance_inflight:
-                _rebalance_continuations.pop(cid, None)
-            self._rebalance_inflight.clear()
-            events = list(self._deferred_events)
-            self._deferred_events.clear()
-            for kind, args, kw in events:
-                getattr(self, kind)(*args, **kw)
-
-        def rebalance_to(self, weights, *, tag="rebalance"):
-            """Trade to target weights of the account's equity, `{instrument id: weight}` (negative is short; instruments left out are not touched).
-            Position-reducing orders (long sells and short covers) are submitted before position-increasing orders so freed cash and margin are
-            available on the same next bar regardless of symbol order. Returns the orders."""
-            return _rebalance_to(self, weights, tag=tag)
-
-        def universe(self, at=None):
-            """Members with prices at this UTC millisecond; explicit symbol lists retain every symbol."""
-            if _index is None:
-                return list(self.instrument_ids)
-            from native.index_data import eligible
-            moment = self.clock.timestamp_ns() // 1_000_000 if at is None else at
-            key = id(_index), moment
-            if self._universe_key != key:
-                self._universe_ids = tuple(item for item in self.instrument_ids if eligible(_index, str(item), moment))
-                self._universe_key = key
-            return list(self._universe_ids)
-
-        def is_tradable(self, instrument_id, at=None):
-            """False before the name's first bar (listed during the run), after its last one when its prices stop before the run's (delisted:
-            what was held was sold at that close), and for the disclosed missing-price intervals of an index member."""
-            if self.last_close(instrument_id) is None:
-                return False
-            if self._ended(str(instrument_id), self.clock.timestamp_ns() if at is None else int(at) * 1_000_000):
-                return False
-            if _index is None:
-                return True
-            from native.index_data import can_trade
-            moment = self.clock.timestamp_ns() // 1_000_000 if at is None else at
-            return can_trade(_index, str(instrument_id), moment)
-
-    globals()["Strategy"] = TalyxStrategy
-    return TalyxStrategy
+    cls = _strategy_base_module().build_strategy_class(sys.modules[__name__])
+    globals()["Strategy"] = cls
+    return cls

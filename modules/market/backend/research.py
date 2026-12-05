@@ -29,8 +29,9 @@ from .routing import in_worker
 from .store import DocumentStore
 
 KINDS = ("actions", "factors", "members", "classification", "shares", "financials", "earnings_dates", "market_cap",
-         "categories")
-STORED = ("members", "classification", "shares", "financials", "earnings_dates", "market_cap", "categories")
+         "categories", "st", "dragon_tiger", "margin")
+STORED = ("members", "classification", "shares", "financials", "earnings_dates", "market_cap", "categories",
+          "st", "dragon_tiger", "margin")
 COLUMNS = {
     "actions": ("instrumentId", "exDate", "kind", "ratio", "amount", "currency", "recordDate", "payDate", "knownAt",
                 "sourceId"),
@@ -43,6 +44,12 @@ COLUMNS = {
     "earnings_dates": ("instrumentId", "date", "time", "epsEstimate", "epsActual", "knownAt"),
     "market_cap": ("instrumentId", "date", "value", "currency", "knownAt"),
     "categories": ("instrumentId", "category", "name", "knownAt"),
+    "st": ("instrumentId", "date", "isST", "knownAt"),
+    "dragon_tiger": ("instrumentId", "date", "code", "tradeId", "reason", "buyAmount", "sellAmount", "netAmount",
+                     "dealAmount", "close", "changePct", "turnoverRate", "buySeats", "sellSeats", "knownAt"),
+    "margin": ("instrumentId", "date", "code", "financingBalance", "financingBuy", "financingRepay", "financingNetBuy",
+               "lendingVolume", "lendingBalance", "lendingSell", "lendingRepay", "lendingNetSell", "totalBalance",
+               "knownAt"),
 }
 
 
@@ -50,6 +57,7 @@ class Research:
     def __init__(self, market):
         self.market = market
         self.documents = {kind: DocumentStore(market.root / "research", kind) for kind in (*STORED, "weights")}
+        self.on_financials_commit = None
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     # ── sources and storage ─────────────────────────────────────────────────
@@ -61,6 +69,12 @@ class Research:
     def stored(self, instrument_id: str, kind: str) -> dict | None:
         return self.documents[kind].read(instrument_id)
 
+    def write_financials(self, instrument_id: str, document: dict) -> None:
+        """Synchronously write a financials document and notify ``on_financials_commit``."""
+        self.documents["financials"].write(instrument_id, document)
+        if self.on_financials_commit is not None:
+            self.on_financials_commit(instrument_id)
+
     async def _commit(self, instrument_id: str, kind: str, document: dict) -> None:
         """Keep this instrument's fetch lock until its accepted answer is on disk, even when the job is stopped."""
         writing = asyncio.create_task(in_worker(self.documents[kind].write, instrument_id, document))
@@ -71,6 +85,8 @@ class Research:
             except asyncio.CancelledError:
                 cancelled = True
         writing.result()
+        if kind == "financials" and self.on_financials_commit is not None:
+            self.on_financials_commit(instrument_id)
         if cancelled:
             raise asyncio.CancelledError
 

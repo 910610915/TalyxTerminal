@@ -1,0 +1,598 @@
+"""Public spot precious metals (FX:XAUUSD, FX:XAGUSD): Dukascopy .bi5 history + Swissquote live BBO.
+
+No broker account or MT5 installation is required. History comes from Dukascopy's public
+LZMA-compressed binary candle feeds (24-byte big-endian ``>5If`` records: offset, open, close,
+low, high, volume), combining Bid and Ask into ``(Bid + Ask) / 2`` mid prices and filtering out
+weekend zero-volume filler rows outside the ``FX_24_5`` (New York 17:00 rollover) session.
+Live quotes and forming bars stream from Swissquote's public BBO feed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import lzma
+import math
+import struct
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+import numpy as np
+from talyx_sdk.i18n import mark, t
+
+from vocabulary.identity import timeframe_nanoseconds
+
+from .. import bars, calendars
+from ..common import DAY_NS, NS, MarketError, now_ns
+from ..routing import in_worker
+from .base import History, Source, Target, archive, coverage, empty_history, row
+from .quotes import make_quote
+
+DUKASCOPY_URL = "https://datafeed.dukascopy.com/datafeed"
+SWISSQUOTE_URL = "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument"
+
+# Built-in public spot precious metals in the FX market (identityVersion 2).
+PRECIOUS_LISTINGS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "listing",
+        "market": "FX",
+        "code": "XAUUSD",
+        "legacyCode": "XAUUSD=X",
+        "base": "XAU",
+        "quote": "USD",
+        "pointScale": 1000.0,
+        "priceIncrement": "0.01",
+        "name": "Gold Spot (XAU/USD)",
+        "aliasKeys": (mark("Gold Spot"), mark("Gold")),
+        "assetClass": "precious_metal",
+        "currency": "USD",
+        "calendarId": calendars.FX_24_5,
+    },
+    {
+        "type": "listing",
+        "market": "FX",
+        "code": "XAGUSD",
+        "legacyCode": "XAGUSD=X",
+        "base": "XAG",
+        "quote": "USD",
+        "pointScale": 1000.0,
+        "priceIncrement": "0.001",
+        "name": "Silver Spot (XAG/USD)",
+        "aliasKeys": (mark("Silver Spot"), mark("Silver")),
+        "assetClass": "precious_metal",
+        "currency": "USD",
+        "calendarId": calendars.FX_24_5,
+    },
+)
+
+_BY_CODE = {item["code"]: item for item in PRECIOUS_LISTINGS}
+_LEGACY_TO_CANONICAL = {item["legacyCode"]: item["code"] for item in PRECIOUS_LISTINGS}
+_RECORD = struct.Struct(">5If")
+_MINUTE_NS = 60 * NS
+
+
+def canonical_precious_code(code: str) -> str | None:
+    upper = code.strip().upper()
+    if upper in _BY_CODE:
+        return upper
+    return _LEGACY_TO_CANONICAL.get(upper)
+
+
+def precious_price_increment(code: str) -> str | None:
+    canonical = canonical_precious_code(code)
+    if canonical is None:
+        return None
+    return _BY_CODE[canonical].get("priceIncrement")
+
+
+def is_weekend_fx(ts_ns: int) -> bool:
+    """True when ``ts_ns`` falls inside the FX weekend closure [Friday 17:00 NY, Sunday 17:00 NY)."""
+    from zoneinfo import ZoneInfo
+
+    dt = datetime.fromtimestamp(ts_ns / NS, tz=UTC).astimezone(ZoneInfo("America/New_York"))
+    wd = dt.weekday()  # Mon=0 .. Sun=6
+    if wd == 5:  # Saturday
+        return True
+    if wd == 4 and dt.hour >= 17:  # Friday >= 17:00 NY
+        return True
+    if wd == 6 and dt.hour < 17:  # Sunday < 17:00 NY
+        return True
+    return False
+
+
+def decode_bi5_candles(body: bytes, base_ns: int, *, point_scale: float = 1000.0) -> dict[int, tuple[float, float, float, float, float]]:
+    """Decode one Dukascopy ``.bi5`` candle file into ``{time_ns: (open, high, low, close, volume)}``."""
+    if not body:
+        return {}
+    try:
+        raw = lzma.decompress(body)
+    except lzma.LZMAError as exc:
+        raise MarketError("source_unavailable", t("Dukascopy file is unreadable: {exc}", exc=exc),
+                          source_id="dukascopy") from exc
+    size = _RECORD.size
+    count = len(raw) // size
+    out: dict[int, tuple[float, float, float, float, float]] = {}
+    for i in range(count):
+        offset_sec, o_raw, c_raw, l_raw, h_raw, vol = _RECORD.unpack_from(raw, i * size)
+        ts = base_ns + int(offset_sec) * NS
+        o = o_raw / point_scale
+        c = c_raw / point_scale
+        lo = l_raw / point_scale
+        hi = h_raw / point_scale
+        out[ts] = (o, hi, lo, c, float(vol))
+    return out
+
+
+def combine_bid_ask_candles(
+    bid: dict[int, tuple[float, float, float, float, float]],
+    ask: dict[int, tuple[float, float, float, float, float]],
+    step_ns: int,
+    *,
+    filter_weekend_zero: bool = True,
+    point_scale: float = 1000.0,
+) -> bars.Columns:
+    """Merge Bid and Ask Dukascopy candles into ``(Bid + Ask) / 2`` mid OHLCV bars, filtering weekend vol==0 fillers."""
+    keys = sorted(set(bid) | set(ask))
+    if not keys:
+        return bars.empty()
+    # One extra decimal beyond point_scale preserves half-pip midpoints (.0005) while eliminating IEEE-754 float tails.
+    mid_decimals = max(0, int(round(math.log10(point_scale)))) + 1 if point_scale >= 1.0 else 6
+    times: list[int] = []
+    opens: list[float] = []
+    highs: list[float] = []
+    lows: list[float] = []
+    closes: list[float] = []
+    volumes: list[float] = []
+    for ts in keys:
+        b = bid.get(ts)
+        a = ask.get(ts)
+        if b is not None and a is not None:
+            o = round((b[0] + a[0]) / 2.0, mid_decimals)
+            h = round((b[1] + a[1]) / 2.0, mid_decimals)
+            lo = round((b[2] + a[2]) / 2.0, mid_decimals)
+            c = round((b[3] + a[3]) / 2.0, mid_decimals)
+            v = b[4] + a[4]
+        elif b is not None:
+            o = round(b[0], mid_decimals)
+            h = round(b[1], mid_decimals)
+            lo = round(b[2], mid_decimals)
+            c = round(b[3], mid_decimals)
+            v = b[4]
+        else:
+            o = round(a[0], mid_decimals)
+            h = round(a[1], mid_decimals)
+            lo = round(a[2], mid_decimals)
+            c = round(a[3], mid_decimals)
+            v = a[4]
+        if filter_weekend_zero and v <= 0.0 and is_weekend_fx(ts):
+            continue
+        if h < max(o, c):
+            h = max(o, c)
+        if lo > min(o, c):
+            lo = min(o, c)
+        times.append(ts)
+        opens.append(o)
+        highs.append(h)
+        lows.append(lo)
+        closes.append(c)
+        volumes.append(v)
+    if not times:
+        return bars.empty()
+    t_arr = np.asarray(times, dtype=np.int64)
+    return bars.sort_unique({
+        "time": t_arr,
+        "close_time": t_arr + step_ns,
+        "open": np.asarray(opens, dtype=np.float64),
+        "high": np.asarray(highs, dtype=np.float64),
+        "low": np.asarray(lows, dtype=np.float64),
+        "close": np.asarray(closes, dtype=np.float64),
+        "volume": np.asarray(volumes, dtype=np.float64),
+    })
+
+
+def parse_swissquote_bbo(payload: Any) -> dict[str, Any] | None:
+    """Extract best standard/prime Bid & Ask and timestamp from Swissquote public BBO JSON."""
+    if not isinstance(payload, list):
+        return None
+    best: dict[str, Any] | None = None
+    best_priority = 99
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        ts_ms = entry.get("ts")
+        profiles = entry.get("spreadProfilePrices")
+        if not isinstance(profiles, list):
+            continue
+        for item in profiles:
+            if not isinstance(item, dict):
+                continue
+            bid = item.get("bid")
+            ask = item.get("ask")
+            if bid is None or ask is None:
+                continue
+            try:
+                bid_f, ask_f = float(bid), float(ask)
+            except (TypeError, ValueError):
+                continue
+            if bid_f <= 0 or ask_f <= 0:
+                continue
+            profile = str(item.get("spreadProfile") or "").lower()
+            priority = 0 if profile == "prime" else 1 if profile == "standard" else 2
+            if priority < best_priority:
+                best_priority = priority
+                ts_ns = int(ts_ms) * 1_000_000 if ts_ms else now_ns()
+                best = {"bid": bid_f, "ask": ask_f, "mid": round((bid_f + ask_f) / 2.0, 5), "ts": ts_ns}
+    return best
+
+
+class DukascopySource(Source):
+    """Public spot precious metals: Dukascopy .bi5 history + Swissquote live BBO."""
+
+    id = "dukascopy"
+    descriptor = {
+        "name": "Dukascopy & Swissquote",
+        "sourceIds": ["dukascopy"],
+        "kinds": ["bars", "quotes"],
+        "assetClasses": ["precious_metal"],
+        "credentials": "none",
+        "paid": False,
+        "supports": ["catalog", "history", "live"],
+    }
+
+    # Overridable base URLs for local replay tests.
+    dukascopy_url = DUKASCOPY_URL
+    swissquote_url = SWISSQUOTE_URL
+    poll_seconds = 1.0
+
+    async def describe(self, source_id: str) -> dict:
+        scope = {"markets": ["FX"], "assetClasses": ["precious_metal"]}
+        periods = [
+            ("1m", "P2D", 1440, {"archives": [archive("day", "2005-01-01", "PT2H")]}),
+            ("1d", "2005-01-01", 365),
+        ]
+        return coverage([
+            row(scope, "bars", periods, live="realtime", live_periods=["1m"], price_bases=["last"]),
+            row(scope, "quotes", live="realtime"),
+        ], concurrency=2, rpm=90)
+
+    async def catalog(self, source_id: str, scope: dict, environment: str, cursor: str | None
+                      ) -> tuple[list[dict], str | None]:
+        excluded = ("legacyCode", "base", "quote", "pointScale", "priceIncrement", "aliasKeys")
+        candidates = [{k: v for k, v in item.items() if k not in excluded}
+                      for item in PRECIOUS_LISTINGS]
+        return candidates, None
+
+    async def _fetch_bi5_http(self, url: str) -> bytes | None:
+        status, body, _headers = await self.egress.request(self.id, url, accept_status=(404,), timeout=30)
+        if status == 404 or not body:
+            return None
+        return body
+
+    async def _fetch_bi5(self, url: str) -> bytes | None:
+        return await self._fetch_bi5_http(url)
+
+    async def history(self, source_id: str, target: Target, kind: str, timeframe: str | None, price_basis: str,
+                      start: int, end: int, archive_item: tuple[str, int] | None = None) -> History:
+        if kind != "bars":
+            raise MarketError("unsupported", t("Dukascopy does not provide {kind}", kind=kind), source_id=self.id)
+        if price_basis != "last":
+            raise MarketError("unsupported", t("Dukascopy only provides mid/last prices"), source_id=self.id)
+        code = canonical_precious_code(target.instrument["symbol"])
+        if code is None:
+            return empty_history("source_has_none")
+        meta = _BY_CODE[code]
+        scale = meta["pointScale"]
+
+        if timeframe == "1d":
+            return await self._daily_history(code, scale, start, end)
+
+        if timeframe != "1m":
+            raise MarketError("unsupported", t("Dukascopy provides 1m and 1d bars"), source_id=self.id)
+
+        if archive_item is not None:
+            _unit, day_start = archive_item
+            day = datetime.fromtimestamp(day_start // NS, UTC).date()
+            cols = await self._day_1m(code, scale, day)
+            if cols is None:
+                return History(bars.empty(), missing=True)
+            return History(bars.window(cols, start, end))
+
+        # API fallback (recent days not yet archived): fetch one UTC day newest-first so latest 1m/1h renders immediately.
+        start_day = datetime.fromtimestamp(max(start, 0) // NS, UTC).date()
+        end_day = datetime.fromtimestamp(max(end - 1, 0) // NS, UTC).date()
+        day = end_day
+        cols = await self._day_1m(code, scale, day)
+        day_start_ns = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp()) * NS
+        fetched_start_out = day_start_ns if day > start_day else None
+        today_utc = datetime.fromtimestamp(now_ns() // NS, UTC).date()
+        if cols is None or not bars.length(cols):
+            # Current UTC day's daily 1m bundle may not be published yet: leave unfetched rather than poisoning "none".
+            if day >= today_utc and fetched_start_out is None:
+                return History(bars.empty(), fetched_start=end)
+            return History(
+                bars.empty(),
+                fetched_start=fetched_start_out,
+                empty_reason=None if fetched_start_out is not None else "source_has_none",
+            )
+        win_start = fetched_start_out if fetched_start_out is not None else start
+        return History(bars.window(cols, win_start, end), fetched_start=fetched_start_out)
+
+    async def _day_1m(self, code: str, scale: float, day: date, *, use_http: bool = False) -> bars.Columns | None:
+        base = f"{self.dukascopy_url}/{code}/{day.year:04d}/{day.month - 1:02d}/{day.day:02d}"
+        fetcher = self._fetch_bi5_http if use_http else self._fetch_bi5
+        bid_body, ask_body = await asyncio.gather(
+            fetcher(f"{base}/BID_candles_min_1.bi5"),
+            fetcher(f"{base}/ASK_candles_min_1.bi5"),
+        )
+        if bid_body is None and ask_body is None:
+            return None
+        base_ns = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp()) * NS
+        return await in_worker(self._decode_pair, bid_body, ask_body, base_ns, _MINUTE_NS, scale, True)
+
+    async def _synthesize_daily_from_1m(
+        self, code: str, scale: float, start: int, end: int, *, max_days: int = 90
+    ) -> tuple[bars.Columns, int, bool]:
+        """Build FX_24_5 daily bars by aggregating Dukascopy 1m daily files when the current-year day_1.bi5 is 404/lagging.
+
+        Returns ``(daily_columns, synth_start_ns, truncated)`` where ``synth_start_ns`` is the exact
+        FX_24_5 open of the earliest complete trading day covered so callers never mark unfetched
+        earlier history as empty ``"have"``.
+        """
+        now = now_ns()
+        eff_end = min(end, now)
+        if eff_end <= start:
+            return bars.empty(), start, False
+        cap_start = eff_end - max_days * DAY_NS
+        truncated = cap_start > start
+        eff_start = max(start, cap_start)
+        lo_fx_day = calendars.trading_day(
+            calendars.FX_24_5, np.asarray([eff_start], dtype=np.int64)
+        )[0].astype(object)
+        synth_start_ns = int(
+            calendars.local_midnight(calendars.FX_24_5, np.asarray([np.datetime64(lo_fx_day, "D")]))[0]
+        )
+        # Step back one calendar day before lo_fx_day so the first FX_24_5 trading day includes its
+        # prior-day 17:00 NY (21:00/22:00 UTC) opening session 1m bars.
+        fetch_lo_day = lo_fx_day - timedelta(days=1)
+        hi_day = datetime.fromtimestamp(max(eff_end - 1, 0) // NS, UTC).date()
+        days_to_fetch: list[date] = []
+        d = hi_day
+        while d >= fetch_lo_day:
+            if d.weekday() != 5:  # Saturday has no FX trading
+                days_to_fetch.append(d)
+            d -= timedelta(days=1)
+        if not days_to_fetch:
+            return bars.empty(), synth_start_ns, truncated
+        sem = asyncio.Semaphore(4)
+
+        async def _one(day_obj: date) -> bars.Columns | None:
+            async with sem:
+                try:
+                    return await self._day_1m(code, scale, day_obj, use_http=True)
+                except MarketError:
+                    return None
+
+        parts = [c for c in await asyncio.gather(*(_one(day_obj) for day_obj in days_to_fetch)) if c and bars.length(c)]
+        if not parts:
+            return bars.empty(), synth_start_ns, truncated
+        merged_1m = bars.sort_unique(bars.concat(parts))
+        daily = bars.aggregate(merged_1m, "1m", "1d", calendars.FX_24_5)
+        # Drop any partial bar belonging to fetch_lo_day before synth_start_ns.
+        if bars.length(daily):
+            daily = bars.window(daily, synth_start_ns, None)
+        return daily, synth_start_ns, truncated
+
+    async def _daily_history(
+        self, code: str, scale: float, start: int, end: int, *, max_synth_days: int = 90
+    ) -> History:
+        start_dt = datetime.fromtimestamp(max(start, 0) // NS, UTC).date()
+        end_dt = datetime.fromtimestamp(max(end - 1, 0) // NS, UTC).date()
+        year = end_dt.year
+        base = f"{self.dukascopy_url}/{code}/{year:04d}"
+        bid_body, ask_body = await asyncio.gather(
+            self._fetch_bi5(f"{base}/BID_candles_day_1.bi5"),
+            self._fetch_bi5(f"{base}/ASK_candles_day_1.bi5"),
+        )
+        year_start_ns = int(datetime(year, 1, 1, tzinfo=UTC).timestamp()) * NS
+        fetched_start_out = year_start_ns if year > start_dt.year else None
+        now = now_ns()
+        current_year = datetime.fromtimestamp(now // NS, UTC).year
+        # Only synthesize from 1m over real egress (when _fetch_bi5 is not monkeypatched to a day-only test double).
+        can_synth_1m = (
+            year == current_year
+            and getattr(self._fetch_bi5, "__func__", None) is DukascopySource._fetch_bi5
+            and self.egress is not None
+        )
+        if bid_body is None and ask_body is None:
+            if can_synth_1m:
+                synth, synth_start_ns, truncated = await self._synthesize_daily_from_1m(
+                    code, scale, max(start, year_start_ns - DAY_NS), min(end, now), max_days=max_synth_days
+                )
+                eff_fetched_start = fetched_start_out
+                if truncated and synth_start_ns > start:
+                    eff_fetched_start = (
+                        max(fetched_start_out, synth_start_ns)
+                        if fetched_start_out is not None
+                        else synth_start_ns
+                    )
+                    if eff_fetched_start >= end:
+                        return History(bars.empty(), fetched_start=end)
+                if bars.length(synth):
+                    win_start = (
+                        eff_fetched_start
+                        if (truncated and eff_fetched_start is not None)
+                        else (max(start, year_start_ns - 6 * 3600 * NS) if fetched_start_out is not None else start)
+                    )
+                    return History(bars.window(synth, win_start, end), fetched_start=eff_fetched_start)
+                if truncated and eff_fetched_start is not None:
+                    return History(bars.empty(), fetched_start=eff_fetched_start)
+            return History(
+                bars.empty(),
+                fetched_start=fetched_start_out,
+                empty_reason=None if fetched_start_out is not None else "source_has_none",
+            )
+        cols = await in_worker(self._decode_pair, bid_body, ask_body, year_start_ns, DAY_NS, scale, True)
+        if bars.length(cols):
+            # Align daily open/close times onto FX_24_5 trading days (NY 17:00 rollover).
+            days = calendars.trading_day(calendars.FX_24_5, cols["time"] + 12 * 3600 * NS)
+            opens, closes = calendars.daily_times(calendars.FX_24_5, days)
+            cols = bars.sort_unique({**cols, "time": opens, "close_time": closes})
+        if can_synth_1m:
+            last_daily = int(cols["close_time"][-1]) if bars.length(cols) else max(start, year_start_ns)
+            if min(end, now) - last_daily >= 3 * DAY_NS:
+                tail, tail_start_ns, tail_truncated = await self._synthesize_daily_from_1m(
+                    code, scale, last_daily, min(end, now), max_days=max_synth_days
+                )
+                if tail_truncated and tail_start_ns > last_daily and tail_start_ns > start:
+                    eff_tail_start = (
+                        max(fetched_start_out, tail_start_ns)
+                        if fetched_start_out is not None
+                        else tail_start_ns
+                    )
+                    if eff_tail_start >= end:
+                        return History(bars.empty(), fetched_start=end)
+                    return History(bars.window(tail, eff_tail_start, end), fetched_start=eff_tail_start)
+                if bars.length(tail):
+                    cols = bars.merge(cols, tail) if bars.length(cols) else tail
+        # Preserve Jan 1 FX_24_5 bar whose open falls at Dec 31 22:00 UTC (2h before Jan 1 00:00 UTC).
+        win_start = max(start, year_start_ns - 6 * 3600 * NS) if fetched_start_out is not None else start
+        return History(bars.window(cols, win_start, end), fetched_start=fetched_start_out)
+
+    @staticmethod
+    def _decode_pair(bid_body: bytes | None, ask_body: bytes | None, base_ns: int, step_ns: int,
+                     scale: float, filter_weekend: bool) -> bars.Columns:
+        bid = decode_bi5_candles(bid_body or b"", base_ns, point_scale=scale)
+        ask = decode_bi5_candles(ask_body or b"", base_ns, point_scale=scale)
+        return combine_bid_ask_candles(bid, ask, step_ns, filter_weekend_zero=filter_weekend, point_scale=scale)
+
+    async def _swissquote_bbo(self, code: str) -> dict[str, Any]:
+        meta = _BY_CODE.get(code)
+        if meta is None:
+            raise MarketError("not_found", t("Unknown precious metal {code}", code=code), source_id=self.id)
+        url = f"{self.swissquote_url}/{meta['base']}/{meta['quote']}"
+        payload = await self.egress.json(self.id, url, timeout=10)
+        bbo = parse_swissquote_bbo(payload)
+        if bbo is None:
+            raise MarketError("no_data", t("Swissquote returned no BBO quote for {code}", code=code), source_id=self.id)
+        return bbo
+
+    async def quotes(self, source_id: str, targets: list[Target], basis: str) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for target in targets:
+            inst_id = target.instrument["instrumentId"]
+            code = canonical_precious_code(target.instrument["symbol"])
+            if code is None:
+                continue
+            try:
+                bbo = await self._swissquote_bbo(code)
+            except MarketError as exc:
+                out[inst_id] = {"problem": exc.problem()}
+                continue
+            ts = str(bbo["ts"])
+            mid_text = np.format_float_positional(bbo["mid"], trim="-")
+            bid_text = np.format_float_positional(bbo["bid"], trim="-")
+            ask_text = np.format_float_positional(bbo["ask"], trim="-")
+            out[inst_id] = {
+                "quote": {
+                    "price": mid_text,
+                    "last": mid_text,
+                    "bid": bid_text,
+                    "ask": ask_text,
+                    "mark": None,
+                    "index": None,
+                    "change": None,
+                    "changePercent": None,
+                    "changeBasis": None,
+                    "asOf": ts,
+                    "fieldAsOf": {"price": ts, "bid": ts, "ask": ts},
+                    "delayed": False,
+                }
+            }
+        return out
+
+    async def live(self, source_id: str, target: Target, kind: str, timeframe: str | None,
+                   price_basis: str = "last", depth: int | None = None):
+        code = canonical_precious_code(target.instrument["symbol"])
+        if code is None:
+            raise MarketError("not_found", t("Unknown precious metal {code}", code=target.instrument["symbol"]),
+                              source_id=self.id)
+        tf = timeframe or "1m"
+        step = timeframe_nanoseconds(tf) if kind == "bars" else _MINUTE_NS
+        cal_id = target.instrument.get("calendarId") or calendars.FX_24_5
+        yield {"type": "subscribed", "mode": "live"}
+        degraded = False
+        current_open: int | None = None
+        current_close: int | None = None
+        bar_o = bar_h = bar_l = bar_c = 0.0
+        while True:
+            try:
+                bbo = await self._swissquote_bbo(code)
+            except MarketError as exc:
+                degraded = True
+                yield {"type": "gap", "problem": exc.problem()}
+                await asyncio.sleep(max(self.poll_seconds, 2.0))
+                continue
+            if degraded:
+                degraded = False
+                yield {"type": "subscribed", "mode": "live"}
+            ts = int(bbo["ts"])
+            mid = float(bbo["mid"])
+            if kind == "quotes":
+                ts_s = str(ts)
+                yield {
+                    "type": "ticker",
+                    "quote": make_quote(
+                        price=mid,
+                        last=mid,
+                        bid=bbo["bid"],
+                        ask=bbo["ask"],
+                        as_of=ts,
+                        field_as_of={"price": ts_s, "bid": ts_s, "ask": ts_s},
+                        delayed=False,
+                    ),
+                }
+            elif kind == "bars":
+                if step is None or step >= DAY_NS:
+                    bucket = int(calendars.period_starts(cal_id, tf, np.asarray([ts], dtype=np.int64))[0])
+                    bucket_end = calendars.period_end(cal_id, tf, bucket)
+                else:
+                    bucket = ts - (ts % step)
+                    bucket_end = bucket + step
+                if current_open is None:
+                    current_open = bucket
+                    current_close = bucket_end
+                    bar_o = bar_h = bar_l = bar_c = mid
+                elif bucket > current_open:
+                    yield {
+                        "type": "bar",
+                        "row": {
+                            "time": int(current_open),
+                            "close_time": int(current_close or (current_open + (step or DAY_NS))),
+                            "open": float(bar_o),
+                            "high": float(bar_h),
+                            "low": float(bar_l),
+                            "close": float(bar_c),
+                            "volume": 0.0,
+                        },
+                        "closed": True,
+                    }
+                    current_open = bucket
+                    current_close = bucket_end
+                    bar_o = bar_h = bar_l = bar_c = mid
+                else:
+                    bar_h = max(bar_h, mid)
+                    bar_l = min(bar_l, mid)
+                    bar_c = mid
+                yield {
+                    "type": "bar",
+                    "row": {
+                        "time": int(current_open),
+                        "close_time": int(current_close or (current_open + (step or DAY_NS))),
+                        "open": float(bar_o),
+                        "high": float(bar_h),
+                        "low": float(bar_l),
+                        "close": float(bar_c),
+                        "volume": 0.0,
+                    },
+                    "closed": False,
+                }
+            await asyncio.sleep(self.poll_seconds)

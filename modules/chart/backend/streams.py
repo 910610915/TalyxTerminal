@@ -7,9 +7,10 @@ larger than a bridge frame goes out as a replace and appends (``split``)."""
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 from collections import deque
+
+import orjson
 
 FRAME_BUDGET = 1536 * 1024  # the kernel bridge carries frames up to 2 MiB, envelope included
 ROW_KEYS = ("type", "instanceId", "comparisonId", "replay")  # what every piece of a split item carries
@@ -34,7 +35,7 @@ def split(item: dict) -> list[dict]:
     everything else (meta, drawings, price format) stays on the first piece."""
     if item.get("op") != "replace" or "time" not in item:
         return [item]
-    size = len(json.dumps(item, separators=(",", ":")))
+    size = len(orjson.dumps(item))
     if size <= FRAME_BUDGET:
         return [item]
     count = len(item["time"])

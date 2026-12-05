@@ -142,8 +142,8 @@ def group_caps(params, changes):
 
 async def with_pool_market(ctx, data, params, pool, prepare, info_of=lambda ready: ready["info"], code=False):
     """`prepare(data)` with what the pool's rows ask of Market added to the frozen bars: each row's proxy, the exchange rate of each currency that is not
-    the allocation's, and the benchmark's symbols (in the pool or not) when the settings track it or the allocation is code (its estimator may). Returns (ready, extras): the maps `proxyColumns` and `fxColumns` the worker's
-    `daily_returns` reads, keyed by the pool's own columns, and `benchmarkColumns` (column: percent) its `benchmark_daily` reads.
+    the allocation's, and the resolved benchmark's symbols (plus their FX rates when quoted in another currency). Returns (ready, extras): the maps
+    `proxyColumns` and `fxColumns` the worker's `daily_returns` and `composite_benchmark` read, plus `benchmarkColumns`, `benchmarkMode`, `benchmarkLabel`.
     A run, its publication and every update of the published version prepare their bars through this one function."""
     data = copy.deepcopy(data)
     base = P.money(params.get("currency") or "USD")
@@ -157,15 +157,50 @@ async def with_pool_market(ctx, data, params, pool, prepare, info_of=lambda read
             resolved_proxy = await resolve_text(ctx, proxy)
             wanted[("proxy", row["instrumentId"])] = (resolved_proxy, False)
             proxy_instruments[row["instrumentId"]] = resolved_proxy
-    fx_currencies = {P.money(row.get("currency")) for row in pool if row.get("currency") and P.money(row.get("currency")) != base}
+    benchmark_spec = P.resolved_benchmark(data, params, pool) if "benchmark" in params else None
+    auto_fallback = bool(benchmark_spec and benchmark_spec.get("auto") and not P.tracks(params))
+    bench_missing = []
+    benchmark_instruments = {}
+    if benchmark_spec and benchmark_spec["mode"] == "symbols":
+        for symbol, weight in benchmark_spec["parts"]:
+            try:
+                resolved_bench = await resolve_text(ctx, symbol)
+            except ContractError:
+                if auto_fallback:
+                    bench_missing.append(symbol)
+                    continue
+                raise
+            wanted[("benchmark", symbol)] = (resolved_bench, weight)
+            benchmark_instruments[symbol] = resolved_bench
+        if bench_missing and auto_fallback:
+            for key in [item for item in wanted if item[0] == "benchmark"]:
+                wanted.pop(key, None)
+            benchmark_instruments.clear()
+    pool_fx_currencies = {P.money(row.get("currency")) for row in pool if row.get("currency") and P.money(row.get("currency")) != base}
     for inst in proxy_instruments.values():
-        code = P.money(inst.get("currency") or inst.get("quote"))
-        if code and code != base:
-            fx_currencies.add(code)
-    for currency in sorted(fx_currencies):
-        wanted[("fx", currency)] = (await resolve_text(ctx, f"{currency}{base}=X"), False)
-    for symbol, weight in P.benchmark_parts(params["benchmark"]) if code or P.tracks(params) else ():
-        wanted[("benchmark", symbol)] = (await resolve_text(ctx, symbol), weight)
+        code_ccy = P.money(inst.get("currency") or inst.get("quote"))
+        if code_ccy and code_ccy != base:
+            pool_fx_currencies.add(code_ccy)
+    bench_only_fx = set()
+    for inst in benchmark_instruments.values():
+        code_ccy = P.money(inst.get("currency") or inst.get("quote"))
+        if code_ccy and code_ccy != base and code_ccy not in pool_fx_currencies:
+            bench_only_fx.add(code_ccy)
+    for currency in sorted(pool_fx_currencies | bench_only_fx):
+        try:
+            wanted[("fx", currency)] = (await resolve_text(ctx, f"{currency}{base}=X"), False)
+        except ContractError as direct_err:
+            try:
+                wanted[("fx", currency)] = (await resolve_text(ctx, f"{base}{currency}=X"), True)
+            except ContractError:
+                if auto_fallback and currency in bench_only_fx:
+                    bench_missing.append(f"{currency}/{base}")
+                    for key in [item for item in wanted if item[0] == "benchmark"]:
+                        wanted.pop(key, None)
+                    benchmark_instruments.clear()
+                    bench_only_fx.discard(currency)
+                    continue
+                raise direct_err from None
     have = {item["instrument"].get("instrumentId") for item in symbols}
     for instrument, _ in wanted.values():
         if instrument["instrumentId"] not in have:
@@ -174,7 +209,48 @@ async def with_pool_market(ctx, data, params, pool, prepare, info_of=lambda read
     data["symbols"] = symbols
     ready = await prepare(data)
     columns = {item.get("instrumentId"): item["column"] for item in info_of(ready).get("instruments", [])}
+    missing_direct_fx = [
+        currency
+        for (kind, currency), (instrument, inverted) in list(wanted.items())
+        if kind == "fx" and not inverted and instrument["instrumentId"] not in columns
+    ]
+    if missing_direct_fx:
+        retried = False
+        for currency in missing_direct_fx:
+            try:
+                inv_inst = await resolve_text(ctx, f"{base}{currency}=X")
+            except ContractError:
+                continue
+            wanted[("fx", currency)] = (inv_inst, True)
+            if inv_inst["instrumentId"] not in have:
+                symbols.append({"instrument": inv_inst})
+                have.add(inv_inst["instrumentId"])
+            retried = True
+        if retried:
+            data["symbols"] = symbols
+            ready = await prepare(data)
+            columns = {item.get("instrumentId"): item["column"] for item in info_of(ready).get("instruments", [])}
     extras = {"proxyColumns": {}, "fxColumns": {}, "benchmarkColumns": {}}
+    if benchmark_spec is not None:
+        extras["benchmarkMode"] = benchmark_spec["mode"]
+        extras["benchmarkLabel"] = benchmark_spec["label"]
+    if auto_fallback:
+        for (kind, key), (instrument, _) in list(wanted.items()):
+            if kind == "benchmark" and instrument["instrumentId"] not in columns:
+                bench_missing.append(instrument.get("displaySymbol") or instrument.get("symbol") or key)
+            elif kind == "fx" and key in bench_only_fx and instrument["instrumentId"] not in columns:
+                bench_missing.append(instrument.get("displaySymbol") or instrument.get("symbol") or f"{key}/{base}")
+        if bench_missing:
+            for item in [k for k in wanted if k[0] == "benchmark" or (k[0] == "fx" and k[1] in bench_only_fx)]:
+                wanted.pop(item, None)
+            benchmark_instruments.clear()
+            extras["benchmarkMode"] = "equal"
+            extras["benchmarkLabel"] = t("Equal weight")
+            extras["benchmarkUnavailable"] = t(
+                "Benchmark {label} unavailable (Market has no prices for {missing}); comparing against equal weight instead.",
+                label=benchmark_spec["label"],
+                missing=", ".join(dict.fromkeys(bench_missing)),
+            )
     for (kind, key), (instrument, extra) in wanted.items():
         if instrument["instrumentId"] not in columns:
             raise ContractError("invalid_input", t("Market has no prices for {displaySymbol}", displaySymbol=instrument.get('displaySymbol') or instrument.get('symbol')),
@@ -190,7 +266,7 @@ async def with_pool_market(ctx, data, params, pool, prepare, info_of=lambda read
                     col = columns.get(row.get("instrumentId")) if row.get("instrumentId") else row.get("ticker")
                     if col:
                         extras["fxColumns"][col] = {"column": column, "invert": extra}
-            for inst in proxy_instruments.values():
+            for inst in (*proxy_instruments.values(), *benchmark_instruments.values()):
                 if P.money(inst.get("currency") or inst.get("quote")) == key and inst["instrumentId"] in columns:
                     extras["fxColumns"][columns[inst["instrumentId"]]] = {"column": column, "invert": extra}
     return ready, extras
@@ -322,7 +398,7 @@ class AllocationRuns:
             params = {**params, "costs": P.costs_of(params, pool)}
         return {"objectId": obj["id"], "name": obj["name"], "mode": obj["settings"].get("mode", "standard"), "groups": P.groups_view(declared), "values": params,
                 "errors": declared["errors"], "pool": pool, "capabilities": P.capabilities(), "data": obj["settings"].get("data") or {}, "version": obj["version"],
-                "limits": [], "running": {"running": len(self.tasks)}, "engineWarm": self.engine.lease is not None}
+                "defaultBenchmark": P.default_benchmark(obj, pool), "limits": [], "running": {"running": len(self.tasks)}, "engineWarm": self.engine.lease is not None}
 
     # ------------------------------------------------------------------------------------------------------- trial
     async def trial(self, object_id, args=None):
@@ -332,7 +408,7 @@ class AllocationRuns:
         obj = self.allocation(object_id)
         params = P.values_of(self.store, obj, args.get("changes"))
         pool = P.pool_of(obj, params)
-        P.check_values_before_run(params, pool)
+        P.check_values_before_run(params, pool, auto_benchmark=True)
         ticket = self.trials[object_id] = self.trials.get(object_id, 0) + 1
         data = copy.deepcopy(obj["settings"].get("data") or {})
         data = await resolve_until(self.ctx, data, instruments=await self.data.calendar_items(data))
@@ -403,7 +479,7 @@ class AllocationRuns:
         if run["state"] != "completed" or run["runKind"] != "backtest":
             raise ContractError("conflict", t("Publish a completed backtest; a held-out check or a stopped run cannot be published."))
         store = self.library.store
-        name = (name or run["name"]).strip()
+        name = (name or store.last_published_name(run.get("objectId"), "allocation") or run["name"]).strip()
         existing = store.find_item(name)
         # `field` says which row of the sheet the reason belongs to: the name, or the run as a whole
         blocked = {"reason": t("{name} is already a {kind} in the library; choose another name.", name=name, kind=existing[0]['kind']), "field": "name"} if existing and existing[0]["kind"] != "allocation" else None
@@ -419,11 +495,17 @@ class AllocationRuns:
         output = self.directory(run_id) / "output"
         work = json.loads((output / "work.json").read_text(encoding="utf-8"))
         now = run["metrics"]
+        bench_label = now.get("benchmarkLabel") or "60/40"
+        bench_is_equal = bool(now.get("benchmarkIsEqual"))
+        before_bench = before.get("vsBenchmark") if "vsBenchmark" in before else before.get("vs6040")
+        now_bench = now.get("vsBenchmark") if "vsBenchmark" in now else now.get("vs6040")
         # (measure, previous, current, unit, signed, digits): a measure with no direction (volatility, turnover, a ratio) is written without a sign
         measures = [("CAGR", before.get("cagr"), now["cagr"], "pct", True, 2), ("Volatility", before.get("vol", before.get("value")), now["vol"], "pct", False, 2),
-                    ("Sharpe", before.get("sharpe"), now["sharpe"], "ratio", False, 2), ("Max drawdown", before.get("maxDrawdown"), now["maxDrawdown"], "pct", True, 1),
-                    ("vs 60/40", before.get("vs6040"), now.get("vs6040"), "pt", True, 2), ("vs equal weight", before.get("vsEqualWeight"), now.get("vsEqualWeight"), "pt", True, 2),
-                    ("Turnover", before.get("turnover"), now["turnover"], "pct", False, 0)]
+                    ("Sharpe", before.get("sharpe"), now["sharpe"], "ratio", False, 2), ("Max drawdown", before.get("maxDrawdown"), now["maxDrawdown"], "pct", True, 1)]
+        if not bench_is_equal:
+            measures.append((f"vs {bench_label}", before_bench, now_bench, "pt", True, 2))
+        measures += [("vs equal weight", before.get("vsEqualWeight"), now.get("vsEqualWeight"), "pt", True, 2),
+                     ("Turnover", before.get("turnover"), now["turnover"], "pct", False, 0)]
         if last:  # the settings that differ from the last version, as the draft writes them ("252d → 126d")
             was = store.version(last["versionId"])["meta"].get("allocation", {}).get("settings", {})
             for change in changes_of(was, run["settings"]["params"]):
@@ -493,8 +575,19 @@ class AllocationRuns:
         newest = pd.read_parquet(self.directory(run_id) / "output" / "periods.parquet").iloc[-1]
         ids = {row["ticker"]: row["instrumentId"] for row in pool}
         shares = {ids[column[2:]]: float(newest[column]) for column in newest.index if column.startswith("r:")}
-        extra = {"value": metrics["vol"], "riskShares": shares, "cagr": metrics["cagr"], "vol": metrics["vol"], "sharpe": metrics["sharpe"], "maxDrawdown": metrics["maxDrawdown"], "turnover": metrics["turnover"], "vs6040": metrics.get("vs6040"), "vsEqualWeight": metrics.get("vsEqualWeight"), "objective": params.get("objective"), "heldCagr": held["cagr"] if held else None,
+        vs_benchmark = metrics["vsBenchmark"] if metrics.get("vsBenchmark") is not None else metrics.get("vs6040")
+        benchmark_label = metrics.get("benchmarkLabel") or ("60/40" if "vsBenchmark" not in metrics and metrics.get("vs6040") is not None else None)
+        extra = {"value": metrics["vol"], "riskShares": shares, "cagr": metrics["cagr"], "vol": metrics["vol"], "sharpe": metrics["sharpe"], "maxDrawdown": metrics["maxDrawdown"], "turnover": metrics["turnover"],
+                 "vsBenchmark": vs_benchmark, "benchmarkLabel": benchmark_label, "benchmarkIsEqual": bool(metrics.get("benchmarkIsEqual")),
+                 "vsEqualWeight": metrics.get("vsEqualWeight"), "objective": params.get("objective"), "heldCagr": held["cagr"] if held else None,
                  "heldSharpe": held["sharpe"] if held else None}
+        col_to_id = {item["column"]: item.get("instrumentId") for item in ready["info"].get("instruments", []) if item.get("instrumentId")}
+        bench_cols = params.get("benchmarkColumns") or {}
+        bench_total = sum(float(w) for w in bench_cols.values()) or 1.0
+        bench_weights = {col_to_id[col]: float(w) / bench_total for col, w in bench_cols.items() if col in col_to_id}
+        bench_meta = {"label": params.get("benchmarkLabel") or metrics.get("benchmarkLabel") or "Equal weight",
+                      "mode": params.get("benchmarkMode") or ("symbols" if bench_weights else "equal"),
+                      "weights": bench_weights or None}
         return {**run, "runKind": "run", "mode": "run", "objectKind": "allocation", "code": {"entry": entry, "digest": digest, "snapshotPath": str(directory / "source")}, "common": run.get("common"),
                 "environment": {key: environment[key] for key in ("state", "preparationId", "interpreterPath", "environmentPath", "pythonVersion") if key in environment},
                 "recipe": {"pythonVersion": environment.get("pythonVersion"), "lockPath": str(directory / "execution.lock"), "lockDigest": hashlib.sha256(lock.encode()).hexdigest(), "engine": "research"},
@@ -502,7 +595,7 @@ class AllocationRuns:
                 "libraryMeta": {"producer": "allocation", "net": float(params.get("net", 100)) / 100, "rebalance": {"every": every},
                                 # The item's main measure is the volatility it publishes and is watched on (library.js: Volatility); the fit's risk measure is its own field.
                                 "riskMeasure": params.get("risk_measure"),
-                                "allocation": {"mode": run["settings"].get("mode", "standard"), "settings": {**run["settings"]["params"]}, "pool": pool}}}
+                                "allocation": {"mode": run["settings"].get("mode", "standard"), "settings": {**run["settings"]["params"]}, "pool": pool, "benchmark": bench_meta}}}
 
     @staticmethod
     def freeze_files(directory, ready, environment, run_directory, code):
@@ -656,7 +749,7 @@ class AllocationRuns:
         else:
             params = P.values_of(self.store, obj, args.get("changes"))
             pool = P.pool_of(obj, params)
-            P.check_values_before_run(params, pool)
+            P.check_values_before_run(params, pool, auto_benchmark=True)
             record = await self.create(obj, kind, params, pool)
         self._launch(record["id"])
         return summary(record)
@@ -675,7 +768,7 @@ class AllocationRuns:
         for index, combo in enumerate(combos):
             changes = {axis["name"]: value for axis, value in zip(axes, combo, strict=True)}
             params = P.values_of(self.store, obj, group_caps(P.values_of(self.store, obj, {}), changes))
-            P.check_values_before_run(params, P.pool_of(obj, params))
+            P.check_values_before_run(params, P.pool_of(obj, params), auto_benchmark=True)
             planned.append((index, changes, params))
         # the cells of a sweep over the lookback all start where the longest can, so they are compared over the same days
         warmup = max((int(float(value)) for axis in axes if axis["name"] == "lookback" for value in axis["values"]), default=None)

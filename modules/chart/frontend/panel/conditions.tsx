@@ -20,6 +20,23 @@ export const OPS: { op: ConditionOp; label: string; right: 0 | 1 | 2; amount?: b
 /** The sources a condition can pick, keyed for a select. */
 export type Sources = Map<string, { label: string; operand: Operand }>;
 
+/** Format an alert/screen indicator source label cleanly without duplicating identical single-plot names (e.g. "CVD: CVD", "量: 成交量") and with locale-consistent colon punctuation. */
+export function formatConditionSourceLabel(
+  indicatorName: string,
+  fieldLabel: string,
+  options: { singlePlot: boolean; sameId: boolean; customName: boolean; fullTitle?: string },
+): string {
+  const src = indicatorName.trim();
+  const field = fieldLabel.trim();
+  if (!field || src.toLowerCase() === field.toLowerCase()) return src || field;
+  if (options.singlePlot && !options.customName) {
+    if (options.sameId || (options.fullTitle && options.fullTitle.trim().toLowerCase() === field.toLowerCase())) {
+      return field;
+    }
+  }
+  return t("{source}: {field}", { source: src, field });
+}
+
 /** A chart's indicator outputs as sources; with `alertConditions`, their alertcondition() calls too. Indicators that read the
     visible range are left out: alerts and screens run without a chart. */
 export function indicatorSources(entry: ChartEntry, catalog: CatalogEntry[] | null, alertConditions: boolean): Sources {
@@ -27,11 +44,28 @@ export function indicatorSources(entry: ChartEntry, catalog: CatalogEntry[] | nu
   for (const indicator of entry.chart!.document.indicators) {
     const definition = catalog?.find(item => item.source === indicator.definition.source && item.id === indicator.definition.id);
     if (definition?.visibleRange) continue;
+    const customName = Boolean(indicator.name);
     const name = indicator.name ?? indicatorLabel(indicator.definition.source, definition?.shortTitle ?? indicator.definition.id);
-    for (const meta of entry.feed.indicators.get(indicator.id)?.meta ?? []) if (meta.kind === "plot")
-      sources.set(`ind:${indicator.id}:${meta.id}`, { label: `${name}: ${indicatorLabel(indicator.definition.source, meta.title ?? meta.id)}`, operand: { kind: "indicator", definition: indicator.definition, params: indicator.params, output: meta.id } });
+    const fullTitle = definition ? indicatorLabel(indicator.definition.source, definition.title) : undefined;
+    const plots = (entry.feed.indicators.get(indicator.id)?.meta ?? []).filter(meta => meta.kind === "plot");
+    for (const meta of plots) {
+      const plotLabel = indicatorLabel(indicator.definition.source, meta.title ?? meta.id);
+      const label = formatConditionSourceLabel(name, plotLabel, {
+        singlePlot: plots.length === 1,
+        sameId: meta.id === indicator.definition.id,
+        customName,
+        fullTitle,
+      });
+      sources.set(`ind:${indicator.id}:${meta.id}`, {
+        label,
+        operand: { kind: "indicator", definition: indicator.definition, params: indicator.params, output: meta.id },
+      });
+    }
     if (alertConditions) for (const condition of definition?.alertConditions ?? [])
-      sources.set(`ac:${indicator.id}:${condition}`, { label: `${name}: ${condition}`, operand: { kind: "alertcondition", definition: indicator.definition, params: indicator.params, condition } });
+      sources.set(`ac:${indicator.id}:${condition}`, {
+        label: formatConditionSourceLabel(name, condition, { singlePlot: false, sameId: false, customName }),
+        operand: { kind: "alertcondition", definition: indicator.definition, params: indicator.params, condition },
+      });
   }
   return sources;
 }

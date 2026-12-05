@@ -189,6 +189,9 @@ class PublicActions(PublicData):
         return table_page(entries, request)
 
     async def research(self, request):
+        data_kind = request["data"]
+        if data_kind in ("sectors", "breadth", "crypto_categories", "crypto_global"):
+            return await self._board_research(request)
         params = {
             k: request[k] for k in ("market", "metrics", "periodKinds", "fill") if k in request
         }
@@ -279,6 +282,43 @@ class PublicActions(PublicData):
             )
         return result
 
+    async def _board_research(self, request):
+        """Public AI parity read for board sectors (+ constituents), market breadth, crypto categories & global."""
+        data_kind = request["data"]
+        market = request.get("market") or ("crypto" if data_kind.startswith("crypto_") else "CN")
+        note = None
+        entries: list[dict] = []
+        if data_kind == "sectors":
+            board_kind = request.get("boardKind") or "industry"
+            sector_target = request.get("sector")
+            if sector_target:
+                res = await self.market.board.sector_constituents(sector_target, board_kind=board_kind)
+                entries = res.get("constituents") or []
+                note = res.get("sectorName") or sector_target
+            else:
+                res = await self.market.board.cn_sectors(kind=board_kind)
+                entries = res.get("boards") or []
+                note = f"CN {board_kind} sectors"
+        elif data_kind == "breadth":
+            res = await self.market.board.market_breadth(market)
+            entries = [res] if isinstance(res, dict) else []
+            note = res.get("note") if isinstance(res, dict) else None
+        elif data_kind == "crypto_categories":
+            res = await self.market.board.crypto_categories()
+            entries = res.get("categories") or []
+            note = res.get("attribution")
+        elif data_kind == "crypto_global":
+            res = await self.market.board.crypto_global()
+            entries = [res] if isinstance(res, dict) else []
+            note = res.get("attribution") if isinstance(res, dict) else None
+        page = table_page(entries, request)
+        return {
+            **page,
+            "data": data_kind,
+            "unmapped": 0,
+            "note": note,
+        }
+
     async def quotes(self, request):
         start = offset(request)
         symbols = request["symbols"][start : start + request.get("limit", 24)]
@@ -352,7 +392,9 @@ class PublicActions(PublicData):
                 targets.append({"instrument": record, "kinds": [kind]})
                 if kind not in data:
                     data.append(kind)
-        elif "index" in request:
+        elif "market" in request and request["market"] is not None:
+            targets = [{"market": request["market"], "includeInactive": bool(request.get("includeInactive", False))}]
+        elif "index" in request and request["index"] is not None:
             index = request["index"]
             record = await self.record(index["symbol"])
             targets = [{"index": record}]
@@ -373,6 +415,7 @@ class PublicActions(PublicData):
         params = {
             "targets": targets,
             "kinds": data,
+            "billing": request.get("billing", "free"),
             "environment": request.get("environment", "production"),
         }
         for k in ("start", "end"):
@@ -393,7 +436,8 @@ class PublicActions(PublicData):
         params = await self.fetch_request(request)
         jobs = self.market.jobs
         job = await jobs.prepare(params, jobs.key(params), workspace_id=call.workspace_id)
-        return {**await in_worker(jobs.space, job), "folder": str(self.market.root), "items": len(job.record["items"]),
+        est = await jobs.estimate(job)
+        return {**est, "folder": str(self.market.root), "items": len(job.record["items"]),
                 "unmappedMembers": job.record["unmappedMembers"], "failures": job.record["expansionFailures"][:20]}
 
     async def downloads(self, request, workspace_id):

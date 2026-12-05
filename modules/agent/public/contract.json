@@ -47,6 +47,12 @@
       ],
       "target": "operation.id"
      },
+     "experience_read": {
+      "effects": [
+       "read"
+      ],
+      "target": "operation.id"
+     },
      "stop": {
       "effects": [
        "write"
@@ -72,6 +78,24 @@
       "target": "operation.id"
      },
      "toggle_routine": {
+      "effects": [
+       "write"
+      ],
+      "target": "operation.id"
+     },
+     "experience_save_file": {
+      "effects": [
+       "write"
+      ],
+      "target": "operation.id"
+     },
+     "experience_consolidate": {
+      "effects": [
+       "write"
+      ],
+      "target": "operation.id"
+     },
+     "experience_rollback": {
       "effects": [
        "write"
       ],
@@ -557,7 +581,8 @@
       "stop",
       "delete",
       "delete_routine",
-      "test_routine"
+      "test_routine",
+      "experience_read"
      ],
      "title": "Op",
      "type": "string"
@@ -585,6 +610,10 @@
        "create_group": "#/$defs/CreateGroup",
        "delete": "#/$defs/BotById",
        "delete_routine": "#/$defs/BotById",
+       "experience_consolidate": "#/$defs/ExperienceConsolidate",
+       "experience_read": "#/$defs/BotById",
+       "experience_rollback": "#/$defs/ExperienceRollback",
+       "experience_save_file": "#/$defs/ExperienceSaveFile",
        "inspect": "#/$defs/BotById",
        "library": "#/$defs/BotLists",
        "list": "#/$defs/BotLists",
@@ -644,6 +673,15 @@
       },
       {
        "$ref": "#/$defs/ToggleRoutine"
+      },
+      {
+       "$ref": "#/$defs/ExperienceSaveFile"
+      },
+      {
+       "$ref": "#/$defs/ExperienceConsolidate"
+      },
+      {
+       "$ref": "#/$defs/ExperienceRollback"
       }
      ],
      "title": "Operation"
@@ -1042,6 +1080,28 @@
      ],
      "default": null,
      "title": "Look"
+    },
+    "experienceMode": {
+     "default": "off",
+     "enum": [
+      "off",
+      "ask",
+      "auto"
+     ],
+     "title": "Experiencemode",
+     "type": "string"
+    },
+    "experienceFolder": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Experiencefolder"
     }
    },
    "required": [
@@ -1259,6 +1319,101 @@
    "additionalProperties": false,
    "properties": {},
    "title": "Empty",
+   "type": "object"
+  },
+  "ExperienceConsolidate": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "experience_consolidate",
+     "title": "Op",
+     "type": "string"
+    },
+    "id": {
+     "minLength": 1,
+     "title": "Id",
+     "type": "string"
+    },
+    "force": {
+     "default": true,
+     "title": "Force",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "op",
+    "id"
+   ],
+   "title": "ExperienceConsolidate",
+   "type": "object"
+  },
+  "ExperienceRollback": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "experience_rollback",
+     "title": "Op",
+     "type": "string"
+    },
+    "id": {
+     "minLength": 1,
+     "title": "Id",
+     "type": "string"
+    },
+    "backupId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Backupid"
+    }
+   },
+   "required": [
+    "op",
+    "id"
+   ],
+   "title": "ExperienceRollback",
+   "type": "object"
+  },
+  "ExperienceSaveFile": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "experience_save_file",
+     "title": "Op",
+     "type": "string"
+    },
+    "id": {
+     "minLength": 1,
+     "title": "Id",
+     "type": "string"
+    },
+    "file": {
+     "enum": [
+      "lessons",
+      "ledger"
+     ],
+     "title": "File",
+     "type": "string"
+    },
+    "content": {
+     "title": "Content",
+     "type": "string"
+    }
+   },
+   "required": [
+    "op",
+    "id",
+    "file",
+    "content"
+   ],
+   "title": "ExperienceSaveFile",
    "type": "object"
   },
   "FileRef": {

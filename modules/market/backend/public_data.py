@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from itertools import batched
 from uuid import uuid4
 
+import numpy as np
 import orjson
 import pandas as pd
 import pyarrow as pa
@@ -235,6 +236,25 @@ class PublicData(PublicIdentity):
                 gaps.append({**gap, "start": iso(gap["start"]), "end": iso(int(gap["end"]) - 1)})
             if not raw or not len(raw["time"]):
                 continue
+            if series.capability == "quotes" and file:
+                raw_slice = {k: (v[-limit:] if latest else v) for k, v in raw.items()}
+                t_arr = pa.array(np.asarray(raw_slice["time"], dtype=np.int64), type=pa.int64())
+                arrays = {
+                    "time": t_arr,
+                    "bid": pa.array(np.asarray(raw_slice["bid"], dtype=np.float64), type=pa.float64(), from_pandas=True),
+                    "ask": pa.array(np.asarray(raw_slice["ask"], dtype=np.float64), type=pa.float64(), from_pandas=True),
+                    "flags": pa.array(np.asarray(raw_slice["flags"], dtype=np.int32), type=pa.int32()),
+                }
+                tables.append(
+                    pa.table(
+                        {
+                            "symbol": pa.repeat(symbol, len(t_arr)),
+                            "instrumentId": pa.repeat(record["instrumentId"], len(t_arr)),
+                            **arrays,
+                        }
+                    )
+                )
+                continue
             arrays = {
                 key: pa.array(value[-limit:] if latest else value, from_pandas=True)
                 for key, value in raw.items()
@@ -261,7 +281,10 @@ class PublicData(PublicIdentity):
         first = last = None
         if table is not None:
             times = table["time"]
-            first, last = (times[i].as_py().isoformat() for i in (0, -1))
+            if pa.types.is_integer(times.type):
+                first, last = (iso(times[i].as_py()) for i in (0, -1))
+            else:
+                first, last = (times[i].as_py().isoformat() for i in (0, -1))
             if not file:
                 text = (
                     times.cast(pa.string())

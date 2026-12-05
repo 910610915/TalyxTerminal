@@ -32,7 +32,7 @@ def present_wake(cause):
     return cause
 
 
-def project_bot(bots, ws, bot):
+def project_bot(bots, ws, bot, ws_path=None, *, experience_summary=None):
     key = bot["id"]
     rows = bots.db.execute(
         "SELECT w.*,t.state,t.value FROM bot_wakes w LEFT JOIN turns t ON w.turn_id=t.id "
@@ -146,12 +146,17 @@ def project_bot(bots, ws, bot):
         except ContractError:
             model_unavailable = True
             unavailable_reasons.insert(0, t("The selected model was removed. Choose another model in Bot settings."))
+    has_waiting_approval = bots.db.execute(
+        "SELECT 1 FROM approvals a JOIN bot_lines l ON l.conversation=a.conversation "
+        "WHERE l.bot=? AND a.state='waiting' LIMIT 1",
+        (key,),
+    ).fetchone() is not None
     state = "idle"
     if runs:
         state = {"failed": "failed", "running": "running", "waiting": "approval"}.get(
             runs[0]["outcome"], "idle"
         )
-    if any(run["outcome"] == "waiting" for run in runs):
+    if any(run["outcome"] == "waiting" for run in runs) or has_waiting_approval:
         state = "approval"
     elif any(run["outcome"] == "running" for run in runs):
         state = "running"
@@ -166,6 +171,9 @@ def project_bot(bots, ws, bot):
         rules.update(r["action"] for r in bots.agent.permissions.list(line))
     return {
         **bot,
+        "experienceMode": bots.experience.mode(bot),
+        "experienceFolder": bots.experience.folder_virtual(bot),
+        "experience": experience_summary if experience_summary is not None else bots.experience.summary_sync(ws, bot, ws_path),
         "model": model_id,
         "state": final_state,
         "unavailableReason": " ".join(unavailable_reasons) if unavailable_reasons else None,
@@ -215,7 +223,7 @@ def thread(bots, ws, line):
         "SELECT * FROM bot_wakes WHERE workspace=? AND line=? AND turn_id IS NOT NULL ORDER BY queued",
         (ws, line),
     ):
-        if row["result"] in {"skipped", "quiet"}:
+        if row["result"] == "skipped":
             continue
         turn = bots.store.turn(row["turn_id"])
         values = [
@@ -229,9 +237,18 @@ def thread(bots, ws, line):
             )
         ]
         running |= turn["state"] in {"queued", "running"}
-        if not values or any(
+        is_quiet = row["result"] == "quiet" or any(
             c.get("role") == "assistant" and c.get("text", "").strip() == "NO_REPLY" for c in values
-        ):
+        )
+        if is_quiet:
+            has_surface_card = any(c.get("type") in {"approval", "experience_promoted"} for c in values)
+            if not has_surface_card:
+                continue
+            values = [
+                c for c in values
+                if not (c.get("role") == "assistant" and c.get("text", "").strip() == "NO_REPLY")
+            ]
+        if not values:
             continue
         snapshot = {
             "conversation": bots.store.describe(bots.store.conversation(row["conversation"], ws)),
@@ -304,6 +321,7 @@ async def library(bots, ws):
     skills = list({skill["name"]: skill for skill in skills}.values())
     return {
         "knowledge": await asyncio.to_thread(files),
+        "writableFolders": bots.experience.writable_folders(ws, folder),
         "skills": skills,
         "channels": await bots.agent.ctx.call("platform.notifications.channels", {}),
     }
@@ -338,8 +356,18 @@ async def dispatch(bots, ws, operation, args):
         raise ContractError("invalid_input", t("Bot requests require an object"))
     if operation == "list":
         entries = bots.entries(ws)
+        ws_path = None
+        try:
+            ws_path = Path(await bots.agent.ctx.platform.workspace_folder(ws))
+        except ContractError:
+            ws_path = None
+        bot_entries = [v for v in entries if "duty" in v]
+        summaries = await asyncio.gather(*(bots.experience.summary(ws, v, ws_path) for v in bot_entries))
         return {
-            "bots": [project_bot(bots, ws, v) for v in entries if "duty" in v],
+            "bots": [
+                project_bot(bots, ws, v, ws_path, experience_summary=summary)
+                for v, summary in zip(bot_entries, summaries, strict=True)
+            ],
             "groups": [v for v in entries if "members" in v],
             "sections": [
                 r[0]
@@ -424,4 +452,24 @@ async def dispatch(bots, ws, operation, args):
         if not row or not row["turn_id"]:
             raise ContractError("not_found", t("This run's changes are unavailable"))
         return await bots.agent.changes.revert(ws, row[0], row[1], args["direction"])
+    if operation == "experience_read":
+        return await bots.experience.read(ws, args["id"])
+    if operation == "experience_save_file":
+        return await bots.experience.save_file(ws, args["id"], args["file"], args["content"])
+    if operation == "experience_consolidate":
+        return await bots.experience.consolidate(ws, args["id"], force=bool(args.get("force", True)))
+    if operation == "experience_rollback":
+        return await bots.experience.rollback(ws, args["id"], args.get("backupId"))
+    if operation == "experience_open_folder":
+        import subprocess
+        bot_def = bots.entry(ws, args["id"], "bot")
+        exp_dir, _ = await bots.experience.resolve_dir(ws, bot_def)
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        file_kind = args.get("file")
+        target_path = exp_dir / f"{file_kind}.md" if file_kind in {"lessons", "ledger"} else exp_dir
+        if target_path.is_file():
+            await asyncio.to_thread(subprocess.Popen, ["explorer.exe", "/select,", str(target_path)])
+        else:
+            await asyncio.to_thread(subprocess.Popen, ["explorer.exe", str(exp_dir)])
+        return {}
     raise ContractError("invalid_input", t("Unknown bot operation"))

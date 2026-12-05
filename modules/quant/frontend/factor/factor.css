@@ -36,6 +36,13 @@
 .fx-desk { flex: 1; min-height: 0; display: flex; }
 .fx-view { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .fx-view > .tx-params { min-height: 0; }
+/* Keep collapsed parameter groups and summaries clearly legible on dark panels across all Quant pages. */
+.qx-page .tx-params-group > h4 { color: var(--tx-text); }
+.qx-page .tx-params-group > h4:hover { color: var(--tx-text); background: var(--tx-white-04); }
+.qx-page .tx-params-group > h4 .tx-icon { color: var(--tx-text-2); }
+.qx-page .tx-params-group > h4 .tx-groupsummary { color: var(--tx-text-2); }
+.qx-page .tx-params-layer .tx-layersource,
+.qx-page .tx-params-layer .tx-layernote { color: var(--tx-text-2); }
 .fx-rowwrap { display: contents; }
 .fx-chk { position: relative; display: flex; align-items: center; min-height: 28px; padding: 0 12px 0 14px; font-size: var(--tx-size-sm); }
 .fx-chk[data-changed]::before { content: ''; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2px; border-radius: 1px; background: var(--tx-ember); }

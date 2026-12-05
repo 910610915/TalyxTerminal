@@ -34,6 +34,8 @@ class Settings:
         self.listeners: set[asyncio.Queue] = set()
         # The Host's own reactions to a change, ``(module, workspace_id, keys)``, run before the change is announced.
         self.observers: list[Callable[[str, str, list[str]], None]] = []
+        # Optional cross-key validators, ``(module, workspace_id, values)``, invoked before any write mutates state.
+        self.validators: list[Callable[[str, str, dict], None]] = []
         self.saving = asyncio.Lock()
 
     async def _save(self) -> None:
@@ -70,7 +72,7 @@ class Settings:
                 result[key] = {"value": spec["default"], "source": "default", "globalOnly": spec["globalOnly"]}
         return {"module": module, "workspaceId": workspace_id, "values": result}
 
-    async def write(self, module: str, workspace_id: str, values: dict) -> dict:
+    def validate_write(self, module: str, workspace_id: str, values: dict) -> None:
         self._scope(workspace_id)
         declared, definitions = self._declared(module, list(values))
         for key, value in values.items():
@@ -81,6 +83,11 @@ class Settings:
                 validator(orjson.dumps({**spec["schema"], "$defs": definitions})).validate(value)
             except ValidationError as exc:
                 raise ContractError("invalid_input", exc.message, {"key": key}) from exc
+        for check in self.validators:
+            check(module, workspace_id, values)
+
+    async def write(self, module: str, workspace_id: str, values: dict) -> dict:
+        self.validate_write(module, workspace_id, values)
         if workspace_id == GLOBAL:
             self.values["global"].setdefault(module, {}).update(values)
         else:

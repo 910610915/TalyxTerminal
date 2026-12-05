@@ -23,6 +23,8 @@ from . import calendars
 from .common import DAY_NS
 
 BAR_COLUMNS = ("time", "close_time", "open", "high", "low", "close", "volume")
+OPTIONAL_BAR_COLUMNS = ("turnover", "buyVolume", "sellVolume", "delta", "poc", "spread")
+ALL_BAR_COLUMNS = (*BAR_COLUMNS, *OPTIONAL_BAR_COLUMNS)
 PRICE_COLUMNS = ("open", "high", "low", "close")
 FUNDING_COLUMNS = ("time", "rate", "intervalHours")
 OPEN_INTEREST_COLUMNS = ("time", "value", "valueQuote")
@@ -49,7 +51,7 @@ def empty(columns=BAR_COLUMNS) -> Columns:
 
 
 def length(columns: Columns) -> int:
-    return len(columns["time"])
+    return len(columns["time"]) if columns and "time" in columns else 0
 
 
 def take(columns: Columns, index) -> Columns:
@@ -60,8 +62,19 @@ def concat(parts: list[Columns]) -> Columns:
     parts = [part for part in parts if length(part)]
     if not parts:
         return {}
-    names = list(parts[0])
-    return {name: np.concatenate([part[name] for part in parts]) for name in names}
+    names: list[str] = []
+    for part in parts:
+        for name in part:
+            if name not in names:
+                names.append(name)
+    result: Columns = {}
+    for name in names:
+        arrays = [
+            part[name] if name in part else np.full(length(part), np.nan, dtype=np.float64)
+            for part in parts
+        ]
+        result[name] = np.concatenate(arrays)
+    return result
 
 
 def merge(old: Columns, new: Columns) -> Columns:
@@ -176,7 +189,24 @@ def group(columns: Columns, keys: np.ndarray, closes: np.ndarray) -> Columns:
             result[name] = np.fmax.reduceat(values, starts)
         elif name == "low":
             result[name] = np.fmin.reduceat(values, starts)
-        elif name == "volume" or name.endswith("volume") or name in ("count", "turnover"):
+        elif name in ("turnover", "buyVolume", "sellVolume", "delta"):
+            missing = np.isnan(values)
+            if "volume" in columns:
+                vol = columns["volume"]
+                incomplete = np.add.reduceat((missing & (~(vol == 0))).astype(np.int64), starts) > 0
+            else:
+                incomplete = np.add.reduceat(missing.astype(np.int64), starts) > 0
+            present = np.add.reduceat((~missing).astype(np.int64), starts) > 0
+            total = np.add.reduceat(np.nan_to_num(values), starts)
+            result[name] = np.where(present & ~incomplete, clean_sum(total), np.nan)
+        elif name == "poc":
+            # Point of control (modal price level) is not additive across lower timeframes.
+            result[name] = np.full(len(starts), np.nan, dtype=np.float64)
+        elif name == "spread":
+            present = np.add.reduceat((~np.isnan(values)).astype(np.int64), starts) > 0
+            clean = np.where(np.isnan(values), np.inf, values)
+            result[name] = np.where(present, np.fmin.reduceat(clean, starts), np.nan)
+        elif name in ("volume", "count") or name.endswith("volume"):
             present = np.add.reduceat((~np.isnan(values)).astype(np.int64), starts) > 0
             total = np.add.reduceat(np.nan_to_num(values), starts)
             result[name] = np.where(present, clean_sum(total), np.nan)
@@ -249,17 +279,19 @@ def adjust(columns: Columns, events_time: np.ndarray, split_ratio: np.ndarray, d
     price_mult, volume_mult = multipliers(columns["time"], events_time, split_ratio, dividend_factor, adjustment,
                                           anchor)
     result = dict(columns)
-    for name in PRICE_COLUMNS:
+    for name in (*PRICE_COLUMNS, "poc", "spread"):
         if name in result:
             result[name] = round_adjusted(result[name] * price_mult)
-    if "volume" in result:
-        result["volume"] = np.round(result["volume"] * volume_mult, 4)
+    for name in ("volume", "buyVolume", "sellVolume", "delta"):
+        if name in result:
+            result[name] = np.round(result[name] * volume_mult, 4)
     return result
 
 
 def round_adjusted(values: np.ndarray) -> np.ndarray:
     """Adjusted prices keep 4 decimals, more below 1 so small prices keep 6 significant digits."""
-    magnitude = np.floor(np.log10(np.abs(np.where(values == 0, 1.0, values))))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        magnitude = np.floor(np.log10(np.abs(np.where((values == 0) | ~np.isfinite(values), 1.0, values))))
     decimals = np.clip(5 - magnitude, 4, 12).astype(np.int64)
     result = values.copy()
     for digits in np.unique(decimals):
@@ -269,7 +301,10 @@ def round_adjusted(values: np.ndarray) -> np.ndarray:
 
 
 def round_raw_prices(columns: Columns, decimals: int = RAW_PRICE_DECIMALS) -> Columns:
-    return {**columns, **{name: round_raw(columns[name], decimals) for name in PRICE_COLUMNS if name in columns}}
+    return {
+        **columns,
+        **{name: round_raw(columns[name], decimals) for name in (*PRICE_COLUMNS, "poc", "spread") if name in columns},
+    }
 
 
 def unadjust_splits(columns: Columns, events_time: np.ndarray, split_ratio: np.ndarray,
@@ -286,11 +321,14 @@ def unadjust_splits(columns: Columns, events_time: np.ndarray, split_ratio: np.n
     cum = np.concatenate((np.cumprod(split_ratio[::-1])[::-1], [1.0]))
     factor = cum[np.searchsorted(events_time, columns["time"], "right")]
     result = dict(columns)
-    for name in PRICE_COLUMNS:
+    for name in (*PRICE_COLUMNS, "poc", "spread"):
         if name in result:
             result[name] = round_raw(result[name] * factor, decimals)
     if "volume" in result:
         result["volume"] = np.round(result["volume"] / factor)
+    for name in ("buyVolume", "sellVolume", "delta"):
+        if name in result:
+            result[name] = np.round(result[name] / factor, 4)
     return result
 
 
@@ -313,6 +351,10 @@ def decimal_text(values: np.ndarray, text: pa.Array | None = None) -> list[str |
     to strings."""
     if not len(values):
         return []
+    if values.dtype.kind not in ("f",):
+        if text is not None:
+            return text.to_pylist()
+        return [None if v is None else str(v) for v in values.tolist()]
     if text is None:
         text = _cast_text(values)
     result = text.to_pylist()
@@ -336,12 +378,16 @@ def parse_decimal(values) -> np.ndarray:
 def _cast_text(values: np.ndarray) -> pa.Array:
     if values.dtype == np.int64:
         return pc.cast(pa.array(values, type=pa.int64()), pa.string())
+    if values.dtype.kind not in ("i", "u", "f"):
+        return pa.array([None if v is None else str(v) for v in values.tolist()], type=pa.string())
     return pc.cast(pa.array(values, from_pandas=True), pa.string())
 
 
 def _encoded_text(values: np.ndarray) -> TextColumn | None:
     """The column as one JSON array of decimal strings, straight from orjson's shortest round-trip numbers (the same
     digits Arrow and Python write); None when that is not possible (an exponent, an infinity)."""
+    if values.dtype.kind not in ("i", "u", "f"):
+        return None
     integer = values.dtype == np.int64
     missing = 0 if integer else int(np.isnan(values).sum())
     if not integer and missing < len(values) and np.isinf(values).any():
@@ -359,10 +405,13 @@ def _encoded_text(values: np.ndarray) -> TextColumn | None:
 
 def _column_text(values: np.ndarray, encoded: bool) -> list | TextColumn:
     """One column as text: the shortest decimal, written out digit by digit where Arrow used an exponent."""
+    if values.dtype.kind not in ("i", "u", "f"):
+        raw_list = [None if v is None else str(v) for v in values.tolist()]
+        return TextColumn.from_arrow(pa.array(raw_list, pa.string())) if encoded else raw_list
     if encoded and len(values) and (column := _encoded_text(values)) is not None:
         return column
     text = _cast_text(values)
-    if values.dtype != np.int64 and pc.any(pc.match_substring(text, "e")).as_py():
+    if values.dtype.kind == "f" and pc.any(pc.match_substring(text, "e")).as_py():
         listed = decimal_text(values, text)
         return TextColumn.from_arrow(pa.array(listed, pa.string())) if encoded else listed
     return TextColumn.from_arrow(text) if encoded else text.to_pylist()
@@ -373,6 +422,8 @@ def _short_text(values: np.ndarray) -> list:
     event loop while workers parse and write, waits up to a switch interval (5 ms) to get it back."""
     if values.dtype == np.int64:
         return [str(value) for value in values.tolist()]
+    if values.dtype.kind not in ("i", "u", "f"):
+        return [None if value is None else str(value) for value in values.tolist()]
     return [None if math.isnan(value) else np.format_float_positional(value, trim="-") for value in values.tolist()]
 
 
@@ -384,16 +435,21 @@ def to_wire(columns: Columns, *, encoded: bool = False) -> dict[str, list | Text
     """Columns as vocabulary text: times as ns strings, numbers as decimals. ``encoded``: bar columns each as one
     ``TextColumn`` (what a public answer sends: orjson writes them, a third of a millisecond a column), else lists
     (Arrow formats long columns side by side, letting go of the GIL)."""
-    names = list(columns)
-    encoded = encoded and set(names) == set(BAR_COLUMNS)  # only bars are declared as encoded columns
+    filtered = {
+        name: values
+        for name, values in columns.items()
+        if name not in OPTIONAL_BAR_COLUMNS or (len(values) > 0 and not (values.dtype == np.float64 and np.isnan(values).all()))
+    }
+    names = list(filtered)
+    encoded = encoded and set(BAR_COLUMNS) <= set(names) <= set(ALL_BAR_COLUMNS)  # only bars are declared as encoded columns
     keys = ["closeTime" if name == "close_time" else name for name in names]
     if not encoded and all(len(values) <= SHORT and values.dtype in (np.int64, np.float64)
-                           for values in columns.values()):
-        texts = [_short_text(values) for values in columns.values()]
-    elif not encoded and sum(len(values) for values in columns.values()) >= 20_000:
-        texts = list(_texts.map(_column_text, columns.values(), [encoded] * len(names)))
+                           for values in filtered.values()):
+        texts = [_short_text(values) for values in filtered.values()]
+    elif not encoded and sum(len(values) for values in filtered.values()) >= 20_000:
+        texts = list(_texts.map(_column_text, filtered.values(), [encoded] * len(names)))
     else:
-        texts = [_column_text(values, encoded) for values in columns.values()]
+        texts = [_column_text(values, encoded) for values in filtered.values()]
     return dict(zip(keys, texts, strict=True))
 
 

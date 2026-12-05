@@ -1,8 +1,9 @@
 import { createRoot } from "react-dom/client";
 import { ModuleContextProvider, TxRoot, type Json, type ModuleContext } from "@talyx/sdk";
 import { IntelligencePanel, StockIntelligence } from "./Intelligence";
+import { Board, boardStart } from "./board/Board";
 import { SearchBox, type SearchViewProps } from "./SearchBox";
-import { MarketPanel } from "./panel/MarketPanel";
+import { explicitMarketRoute, parseMarketTarget, type MarketRoute } from "./panel/targets";
 import { marketPanelStyles } from "./panel/styles";
 import { marketStyles } from "./styles";
 import { SourcesSettings } from "./SourcesSettings";
@@ -44,8 +45,27 @@ export async function activate(ctx: ModuleContext): Promise<void> {
   ctx.panels.provide("main", (element, panel) => {
     const root = createRoot(element);
     element.style.height = "100%";
+    let onRoute: ((route: MarketRoute) => void) | null = null;
+    let currentState: Json = panel.initialState;
+    const initialRoute = explicitMarketRoute(panel.initialState);
+    const onStateChange = (next: Json, notify: boolean) => {
+      currentState = next;
+      if (notify) panel.panel?.stateChanged({ derived: true });
+    };
     root.render(<ModuleContextProvider.Provider value={panel}><TxRoot overlay={panel.overlayRoot} style={{ height: "100%", minHeight: 0 }}>
-      <style>{marketPanelStyles}</style><MarketPanel /></TxRoot></ModuleContextProvider.Provider>);
-    return { dispose: () => root.unmount() };
+      <Board start={boardStart(panel.initialState)} initialRoute={initialRoute}
+        registerRoute={handler => { onRoute = handler; }}
+        onStateChange={onStateChange} />
+    </TxRoot></ModuleContextProvider.Provider>);
+    return {
+      acceptTarget: (objectId: string) => {
+        const route = parseMarketTarget(objectId);
+        if (!route) return false;
+        onRoute?.(route);
+        return true;
+      },
+      captureState: (): Json => currentState,
+      dispose: () => root.unmount(),
+    };
   });
 }

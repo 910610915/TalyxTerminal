@@ -3,13 +3,13 @@ import { surfaceContrastColors, tokenValue } from "@talyx/sdk";
 import type { Appearance } from "../wire";
 
 export interface ChartColors {
-  background: string; text: string; textMuted: string; grid: string; separator: string; crosshair: string; crosshairLabel: string;
+  background: string; text: string; textStrong: string; textMuted: string; grid: string; separator: string; crosshair: string; crosshairLabel: string;
   up: string; down: string; borderUp: string; borderDown: string; wickUp: string; wickDown: string;
   /** Grid lines across time and across price ("transparent" when hidden). */
   vertGrid: string; horzGrid: string;
   /** The symbol's name drawn faintly behind the bars. */
   watermark: string;
-  accent: string; handleFill: string; series: string[]; font: string; fontSize: number;
+  accent: string; tooltipFill: string; clear: string; handleFill: string; series: string[]; font: string; fontSize: number;
 }
 
 const resolved = (name: string): string => {
@@ -20,9 +20,10 @@ const resolved = (name: string): string => {
 
 export function chartColors(): ChartColors {
   return {
-    background: resolved("--tx-panel"), text: resolved("--tx-text-2"), textMuted: resolved("--tx-text-3"),
+    background: resolved("--tx-panel"), text: resolved("--tx-text-2"), textStrong: resolved("--tx-text"), textMuted: resolved("--tx-text-3"),
     grid: resolved("--tx-chart-grid"), separator: resolved("--tx-line-2"), crosshair: resolved("--tx-chart-crosshair"),
     crosshairLabel: resolved("--tx-raised"), up: resolved("--tx-up"), down: resolved("--tx-down"), accent: resolved("--tx-ember"),
+    tooltipFill: resolved("--tx-tooltip-fill"), clear: resolved("--tx-clear"),
     borderUp: resolved("--tx-up"), borderDown: resolved("--tx-down"), wickUp: resolved("--tx-up"), wickDown: resolved("--tx-down"),
     vertGrid: resolved("--tx-chart-grid"), horzGrid: resolved("--tx-chart-grid"), watermark: resolved("--tx-white-06"),
     handleFill: resolved("--tx-panel"), series: [1, 2, 3, 4, 5].map(index => resolved(`--tx-series-${index}`)),
@@ -55,7 +56,9 @@ export function chartColorsWith(appearance: Appearance | undefined): ChartColors
     ...base,
     ...(surface ? {
       text: surface.text,
+      textStrong: surface.text,
       textMuted: surface.textMuted,
+      tooltipFill: withAlpha(look.background!, 0.92),
       grid: surface.vertGrid,
       separator: surface.separator,
       crosshair: surface.crosshair,

@@ -6,8 +6,6 @@ export type ColumnName = string
 export type IndicatorId = string
 export type DrawingId = string
 export type ComparisonId = string
-export type SymbolName = string
-export type WatchlistRemove = string
 
 export interface ContractTypes {
 "view:layer_chart": {
@@ -49,18 +47,6 @@ output: {
 [k: string]: unknown
 }
 }
-read_screen: {
-input: ReadScreenInput
-output: {
-[k: string]: unknown
-}
-}
-read_watchlist: {
-input: ReadWatchlistInput
-output: {
-[k: string]: unknown
-}
-}
 replay_chart: {
 input: ReplayInput
 output: {
@@ -89,20 +75,8 @@ write_indicator: {
 input: WriteIndicatorInput
 output: IndicatorWritten
 }
-write_screen: {
-input: WriteScreenInput
-output: {
-[k: string]: unknown
-}
-}
 write_template: {
 input: WriteTemplate
-output: {
-[k: string]: unknown
-}
-}
-write_watchlist: {
-input: WriteWatchlistInput
 output: {
 [k: string]: unknown
 }
@@ -253,25 +227,6 @@ name?: (string | null)
 source?: (("builtin" | "user") | null)
 query?: (string | null)
 category?: (string | null)
-/**
- * nextCursor of the previous page
- */
-cursor?: (string | null)
-limit?: (number | null)
-}
-export interface ReadScreenInput {
-view: ("list" | "one")
-screenId?: (string | null)
-matchedOnly?: (boolean | null)
-/**
- * nextCursor of the previous page
- */
-cursor?: (string | null)
-limit?: (number | null)
-}
-export interface ReadWatchlistInput {
-view: ("list" | "one")
-watchlistId?: (string | null)
 /**
  * nextCursor of the previous page
  */
@@ -447,7 +402,7 @@ timeframe?: (string | null)
 priceBasis?: (("last" | "mark" | "index") | null)
 adjustment?: (("raw" | "split" | "split_dividend") | null)
 adjustmentAnchor?: (("latest" | "earliest") | null)
-chartType?: (("candles" | "hollow_candles" | "bars" | "line" | "line_markers" | "step_line" | "area" | "hlc_area" | "baseline" | "columns" | "high_low" | "heikin_ashi" | "renko" | "kagi" | "point_figure" | "line_break" | "range") | null)
+chartType?: (("candles" | "hollow_candles" | "bars" | "line" | "line_markers" | "step_line" | "area" | "hlc_area" | "baseline" | "columns" | "high_low" | "heikin_ashi" | "footprint" | "renko" | "kagi" | "point_figure" | "line_break" | "range") | null)
 projection?: ({
 [k: string]: unknown
 } | null)
@@ -565,51 +520,6 @@ error: (string | null)
  */
 line: (number | null)
 }
-export interface WriteScreenInput {
-operation: (ScreenSave | ScreenRun | ScreenDelete)
-}
-export interface ScreenSave {
-op: "save"
-screenId?: (string | null)
-revision?: (number | null)
-name: string
-scope: ScreenScope
-/**
- * 1m 5m 15m 1h 4h 1d 1w 1mo ...
- */
-timeframe: string
-/**
- * @minItems 1
- * @maxItems 5
- */
-conditions: [ScreenCondition]|[ScreenCondition, ScreenCondition]|[ScreenCondition, ScreenCondition, ScreenCondition]|[ScreenCondition, ScreenCondition, ScreenCondition, ScreenCondition]|[ScreenCondition, ScreenCondition, ScreenCondition, ScreenCondition, ScreenCondition]
-}
-export interface ScreenScope {
-watchlistId?: (string | null)
-symbols?: ([SymbolName, ...(SymbolName)[]] | null)
-}
-export interface ScreenCondition {
-left: Operand
-op: ("crossing" | "crossing_up" | "crossing_down" | "greater" | "less" | "entering_channel" | "exiting_channel" | "inside_channel" | "outside_channel" | "moving_up" | "moving_down" | "moving_up_percent" | "moving_down_percent" | "triggered")
-/**
- * price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
- */
-right?: (Operand | null)
-/**
- * price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
- */
-right2?: (Operand | null)
-amount?: (number | null)
-bars?: (number | null)
-}
-export interface ScreenRun {
-op: "run"
-screenId: string
-}
-export interface ScreenDelete {
-op: "delete"
-screenId: string
-}
 export interface WriteTemplate {
 operation: (TemplateSave | TemplateApply | TemplateDelete)
 }
@@ -631,39 +541,6 @@ drawingId?: (string | null)
 export interface TemplateDelete {
 op: "delete"
 templateId: string
-}
-export interface WriteWatchlistInput {
-operation: (WatchlistCreate | WatchlistUpdate | WatchlistDelete)
-}
-export interface WatchlistCreate {
-op: "create"
-name: string
-sections?: (WatchlistSection[] | null)
-}
-export interface WatchlistSection {
-name?: (string | null)
-symbols?: (SymbolName[] | null)
-}
-export interface WatchlistUpdate {
-op: "update"
-watchlistId: string
-revision: number
-name?: (string | null)
-sections?: (WatchlistSectionUpdate[] | null)
-add?: (WatchlistAdd[] | null)
-remove?: (WatchlistRemove[] | null)
-}
-export interface WatchlistSectionUpdate {
-name?: (string | null)
-symbols?: (SymbolName[] | null)
-}
-export interface WatchlistAdd {
-symbol: string
-section?: (string | null)
-}
-export interface WatchlistDelete {
-op: "delete"
-watchlistId: string
 }
 export interface AlertFilter {
 alertId?: (string | null)
@@ -687,9 +564,9 @@ objectId: string
 }
 
 export const MODULE = "chart";
-export const ACTIONS = ["backfill_chart", "export_chart", "read_alert", "read_chart", "read_data", "read_indicator", "read_screen", "read_watchlist", "replay_chart", "restart_indicators", "retry_alert_save", "write_alert", "write_chart", "write_indicator", "write_screen", "write_template", "write_watchlist"] as const;
+export const ACTIONS = ["backfill_chart", "export_chart", "read_alert", "read_chart", "read_data", "read_indicator", "replay_chart", "restart_indicators", "retry_alert_save", "write_alert", "write_chart", "write_indicator", "write_template"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
-export const TASKS = ["write_screen"] as const;
+export const TASKS = [] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };
 export function createClient(ctx: Parameters<typeof client>[0]): TypedClient<Actions, (typeof TASKS)[number]> {
   return client<Actions, (typeof TASKS)[number]>(ctx, "chart");

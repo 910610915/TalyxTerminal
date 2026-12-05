@@ -1,111 +1,153 @@
-"""Watchlists: a workspace's lists of instruments in sections.
-
-A list holds at most 200 members, each instrument once, as Market's instrument record. Every
-change goes out on the workspace stream. A workspace starts with one list of common symbols
-(TradingView starts with one too), resolved through Market once; deleting it does not bring
-it back.
-"""
+"""Chart's live view of Market watchlists (backing watchlist alerts via Market's public stream & action)."""
 from __future__ import annotations
 
 import asyncio
 import logging
-import uuid
 from collections.abc import Callable
+from typing import Any
 
 from talyx_sdk import ContractError
-from talyx_sdk.i18n import mark, t
+from talyx_sdk.i18n import t
 
 from .marketdata import Market
-from .store import Store
 
 LOG = logging.getLogger(__name__)
-MAX_MEMBERS = 200
-DEFAULT_LIST = (mark("Watchlist"), (
-    (mark("Crypto"), ("okx:BTC/USDT", "okx:ETH/USDT", "okx:SOL/USDT")),
-    (mark("Stocks"), ("US:AAPL", "US:NVDA", "US:MSFT", "US:TSLA", "US:AMZN")),
-))
+MAX_CHART_WATCHLIST_MEMBERS = 200
 
 
-def checked(sections: list[dict]) -> list[dict]:
-    ids = [section["id"] for section in sections]
-    if len(set(ids)) != len(ids):
-        raise ContractError("invalid_input", t("Section ids repeat"))
-    members = [member["instrument"].get("instrumentId") for section in sections for member in section["members"]]
-    if None in members:
-        raise ContractError("invalid_input", t("A member's instrument has no instrumentId"))
-    if len(members) > MAX_MEMBERS:
-        raise ContractError("invalid_input", t("A watchlist holds at most {MAX_MEMBERS} symbols", MAX_MEMBERS=MAX_MEMBERS))
-    if len(set(members)) != len(members):
-        raise ContractError("invalid_input", t("A symbol is in the watchlist more than once"))
-    return sections
+def member_count(watchlist: dict[str, Any]) -> int:
+    if isinstance(watchlist.get("memberCount"), int):
+        return watchlist["memberCount"]
+    return sum(len(section.get("members") or ()) for section in watchlist.get("sections") or ())
 
 
 class Watchlists:
-    def __init__(self, store: Store, market: Market, publish: Callable[[str, dict], None]):
-        self.store, self.market, self.publish = store, market, publish
-        self.seeding: dict[str, asyncio.Task] = {}
-        self.changed: list[Callable[[str, str], None]] = []  # (workspace, watchlist id): alerts follow members
+    """Subscribes to ``market.watchlists`` per open workspace and falls back to ``market.read_watchlist``."""
 
-    def all(self, workspace: str) -> list[dict]:
-        return [record["value"] for record in self.store.objects("watchlist", workspace)]
+    def __init__(self, market: Market):
+        self.market = market
+        self._cache: dict[str, dict[str, dict[str, Any]]] = {}
+        self._tasks: dict[str, tuple[Any, asyncio.Task]] = {}
+        self.changed: list[Callable[[str, str], None]] = []
 
-    def get(self, workspace: str, watchlist_id: str) -> dict:
-        for value in self.all(workspace):
-            if value["id"] == watchlist_id:
-                return value
-        raise ContractError("not_found", t("No watchlist {watchlist_id} in this workspace", watchlist_id=watchlist_id))
+    def all(self, workspace: str) -> list[dict[str, Any]]:
+        return list(self._cache.get(workspace, {}).values())
 
-    def put(self, workspace: str, value: dict) -> dict:
-        self.store.put_object("watchlist", {"id": value["id"], "value": value}, workspace)
-        self.publish(workspace, {"type": "watchlist", "value": value})
-        return value
+    def get(self, workspace: str, watchlist_id: str) -> dict[str, Any]:
+        found = self._cache.get(workspace, {}).get(watchlist_id)
+        if found is None:
+            raise ContractError("not_found", t("No watchlist {watchlist_id} in this workspace", watchlist_id=watchlist_id))
+        return found
 
-    def create(self, workspace: str, name: str, sections: list[dict]) -> dict:
-        return self.put(workspace, {"id": "wl-" + uuid.uuid4().hex[:12], "name": name, "revision": 1,
-                                    "sections": checked(sections)})
+    async def fetch(self, workspace: str, watchlist_id: str) -> dict[str, Any]:
+        cached = self._cache.get(workspace, {}).get(watchlist_id)
+        if cached is not None:
+            return cached
+        sections_by_id: dict[str, dict[str, Any]] = {}
+        section_order: list[str] = []
+        cursor: str | None = None
+        summary: dict[str, Any] | None = None
+        while True:
+            page = await self.market.ctx.call(
+                "market.read_watchlist",
+                {
+                    "view": "one",
+                    "watchlistId": watchlist_id,
+                    "includeQuotes": False,
+                    "limit": 500,
+                    **({"cursor": cursor} if cursor else {}),
+                },
+                workspace=workspace,
+            )
+            summary = page["watchlist"]
+            for sec in summary["sections"]:
+                if sec["id"] not in sections_by_id:
+                    sections_by_id[sec["id"]] = {"id": sec["id"], "name": sec["name"], "members": []}
+                    section_order.append(sec["id"])
+            for row in page["members"]:
+                sec_id = row["sectionId"]
+                if sec_id not in sections_by_id:
+                    sections_by_id[sec_id] = {"id": sec_id, "name": row["section"], "members": []}
+                    section_order.append(sec_id)
+                sections_by_id[sec_id]["members"].append({"instrument": row["instrument"]})
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+        assert summary is not None
+        record = {
+            "id": summary["id"],
+            "name": summary["name"],
+            "revision": summary["revision"],
+            "sections": [sections_by_id[sid] for sid in section_order],
+        }
+        self._cache.setdefault(workspace, {})[watchlist_id] = record
+        return record
 
-    def update(self, workspace: str, watchlist_id: str, revision: int, name: str | None,
-               sections: list[dict] | None) -> dict:
-        current = self.get(workspace, watchlist_id)
-        if revision != current["revision"]:
-            raise ContractError("conflict", t("The watchlist changed meanwhile"), {"revision": current["revision"]})
-        value = self.put(workspace, {**current, "revision": revision + 1,
-                                     "name": current["name"] if name is None else name,
-                                     "sections": current["sections"] if sections is None else checked(sections)})
+    def _notify(self, workspace: str, watchlist_id: str) -> None:
         for listener in self.changed:
             listener(workspace, watchlist_id)
-        return value
 
-    def delete(self, workspace: str, watchlist_id: str) -> None:
-        self.get(workspace, watchlist_id)
-        self.store.delete_object("watchlist", watchlist_id)
-        self.publish(workspace, {"type": "watchlist_removed", "id": watchlist_id})
-        for listener in self.changed:
-            listener(workspace, watchlist_id)
-
-    # ── the first list of a new workspace ──
-
-    def seed(self, workspace: str) -> None:
-        """Called when the workspace stream opens; the list follows on the stream when ready."""
-        if workspace in self.seeding or self.store.objects("seeded", workspace):
+    def workspace_opened(self, workspace: str) -> None:
+        if workspace in self._tasks:
             return
-        self.seeding[workspace] = asyncio.ensure_future(self.make_default(workspace))
 
-    async def make_default(self, workspace: str) -> None:
-        name, groups = DEFAULT_LIST
-        sections = []
-        for index, (title, texts) in enumerate(groups):
-            members = []
-            for match in await self.market.matches(texts):
-                if match["status"] in ("found", "redirect"):
-                    members.append({"instrument": match["instrument"]})
-                else:
-                    LOG.warning("Default watchlist leaves out %s: %s", match["symbol"], match["status"])
-            sections.append({"id": f"s{index + 1}", "name": t(title), "members": members})
-        self.create(workspace, t(name), sections)
-        self.store.put_object("seeded", {"id": workspace}, workspace)
-        del self.seeding[workspace]
+        async def run() -> None:
+            sub = None
+            try:
+                sub = await self.market.ctx.subscribe("market.watchlists", {}, workspace=workspace)
+                self._tasks[workspace] = (sub, asyncio.current_task())
+                async for item in sub:
+                    kind = item.get("type")
+                    if kind == "snapshot":
+                        prev_ids = set(self._cache.get(workspace, {}))
+                        next_map = {wl["id"]: wl for wl in item.get("watchlists", [])}
+                        self._cache[workspace] = next_map
+                        for wl_id in prev_ids | set(next_map):
+                            self._notify(workspace, wl_id)
+                    elif kind == "watchlist":
+                        wl = item["value"]
+                        self._cache.setdefault(workspace, {})[wl["id"]] = wl
+                        self._notify(workspace, wl["id"])
+                    elif kind == "watchlist_removed":
+                        wl_id = item["id"]
+                        self._cache.setdefault(workspace, {}).pop(wl_id, None)
+                        self._notify(workspace, wl_id)
+            except asyncio.CancelledError:
+                raise
+            except ContractError as exc:
+                if (exc.code, exc.message) != ("unavailable", "TALYX is closing"):
+                    LOG.warning("Market watchlists stream for %s stopped: %s", workspace, exc.message)
+            except Exception:  # noqa: BLE001 - background subscription must not crash Chart
+                LOG.exception("Market watchlists stream for %s failed", workspace)
+            finally:
+                if sub is not None:
+                    try:
+                        await sub.close()
+                    except (ContractError, OSError, RuntimeError) as exc:
+                        LOG.debug("Closing watchlists stream for %s: %s", workspace, exc)
+                current = self._tasks.get(workspace)
+                if current is not None and current[1] is asyncio.current_task():
+                    self._tasks.pop(workspace, None)
+
+        task = asyncio.create_task(run(), name=f"market.watchlists:{workspace}")
+        self._tasks[workspace] = (None, task)
+
+    def workspace_closed(self, workspace: str) -> None:
+        entry = self._tasks.pop(workspace, None)
+        self._cache.pop(workspace, None)
+        if entry is not None:
+            sub, task = entry
+            task.cancel()
+            if sub is not None:
+                asyncio.ensure_future(sub.close())
 
     async def close(self) -> None:
-        for task in self.seeding.values():
+        entries = list(self._tasks.values())
+        self._tasks.clear()
+        self._cache.clear()
+        for sub, task in entries:
             task.cancel()
+            if sub is not None:
+                await sub.close()
+        if entries:
+            await asyncio.gather(*(task for _, task in entries), return_exceptions=True)

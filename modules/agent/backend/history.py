@@ -6,6 +6,7 @@ import shutil
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.graph.message import add_messages
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
@@ -136,11 +137,82 @@ class History:
         child = {**source, **saved}
         self.db.execute("INSERT INTO child_runs VALUES (?,?,?,?)", (child_id, conversation, turn, encode(child)))
 
+    async def _thread_messages(self, target_thread):
+        saver = self.service.engine.checkpointer
+        item = await saver.aget_tuple(checkpoints.config(target_thread))
+        if item is None:
+            return []
+        chain = []
+        while item is not None:
+            chain.append(item)
+            if "messages" in (item.checkpoint.get("channel_values") or {}):
+                break
+            item = await saver.aget_tuple(item.parent_config) if item.parent_config else None
+        messages = []
+        for step in reversed(chain):
+            snap = (step.checkpoint.get("channel_values") or {}).get("messages")
+            if isinstance(snap, list):
+                messages = list(snap)
+            for _task, channel, payload in step.pending_writes or []:
+                if channel == "messages" and payload is not None:
+                    messages = add_messages(messages, payload)
+        return messages
+
+    async def _clamped_trim_boundary(self, cid, target_thread):
+        row = self.db.execute(
+            "SELECT boundary_index, boundary_message_id, trimmed_tool_calls, updated_at "
+            "FROM context_trim_boundaries WHERE conversation=?",
+            (cid,),
+        ).fetchone()
+        if row is None or target_thread is None:
+            return None
+        messages = await self._thread_messages(target_thread)
+        if not messages:
+            return None
+        boundary_id = row["boundary_message_id"]
+        resolved_index: int | None = None
+        if boundary_id:
+            for idx, msg in enumerate(messages):
+                if getattr(msg, "id", None) == boundary_id:
+                    resolved_index = idx + 1
+                    break
+        stored_trimmed = json.loads(row["trimmed_tool_calls"])
+        if resolved_index is not None:
+            clamped_index = resolved_index
+            surviving_before = {
+                getattr(msg, "tool_call_id", None)
+                for msg in messages[:clamped_index]
+                if isinstance(msg, ToolMessage) and getattr(msg, "tool_call_id", None)
+            }
+            kept_trimmed = [tc_id for tc_id in stored_trimmed if tc_id in surviving_before]
+        else:
+            # Boundary message is absent (compacted away or checkpoint predates it): locate strictly from
+            # surviving trimmed ToolMessages so pre/post-compaction message indices are never mixed.
+            all_surviving_tool_ids = {
+                getattr(msg, "tool_call_id", None)
+                for msg in messages
+                if isinstance(msg, ToolMessage) and getattr(msg, "tool_call_id", None)
+            }
+            kept_trimmed = [tc_id for tc_id in stored_trimmed if tc_id in all_surviving_tool_ids]
+            if not kept_trimmed:
+                return None
+            kept_set = set(kept_trimmed)
+            clamped_index = max(
+                idx + 1
+                for idx, msg in enumerate(messages)
+                if isinstance(msg, ToolMessage) and getattr(msg, "tool_call_id", None) in kept_set
+            )
+        if clamped_index <= 0:
+            return None
+        boundary_msg_id = getattr(messages[clamped_index - 1], "id", None)
+        return (clamped_index, boundary_msg_id, encode(kept_trimmed), None, row["updated_at"])
+
     async def fork(self, cid, workspace, item):
         original, _, card, seq = self.boundary(cid, workspace, item, "assistant")
         dest = uuid4().hex
         saver = self.service.engine.checkpointer
         await checkpoints.copy_thread(saver, self.thread(cid), dest, card["checkpointId"])
+        clamped_trim = await self._clamped_trim_boundary(cid, dest)
         material_files = self.service.root / "attachments"
         cards = self.cards_at(cid, seq)
         attachments = {old: uuid4().hex for _, saved in cards.values() for old in saved.get("attachments", [])}
@@ -156,6 +228,13 @@ class History:
                 self.store.save_conversation(new)
                 settings = self.store.runtime_settings(cid)
                 self.db.execute("INSERT OR REPLACE INTO conversation_runtime VALUES (?,?)", (dest, encode(settings)))
+                if clamped_trim is not None:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO context_trim_boundaries "
+                        "(conversation, boundary_index, boundary_message_id, trimmed_tool_calls, turn_id, updated_at) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (dest, *clamped_trim),
+                    )
                 for old, copied in attachments.items():
                     metadata = self.service.attachment(old, cid)
                     self.db.execute("INSERT INTO attachments VALUES (?,?,?)", (copied, dest, encode({**metadata, "id":copied})))
@@ -206,6 +285,7 @@ class History:
         saver = self.service.engine.checkpointer
         if card["checkpointId"] is not None:
             await checkpoints.copy_thread(saver, self.thread(cid), dest, card["checkpointId"])
+        clamped_trim = await self._clamped_trim_boundary(cid, dest if card["checkpointId"] is not None else None)
         try:
             if undo:
                 for row in self.db.execute("SELECT turn_id FROM turn_changes WHERE conversation=? AND changed>=? "
@@ -215,6 +295,15 @@ class History:
             keep = self.cards_at(cid, seq - 1)
             with self.store.transaction():
                 self.db.execute("INSERT INTO graph_branches VALUES (?,?)", (dest, cid))
+                if clamped_trim is None:
+                    self.db.execute("DELETE FROM context_trim_boundaries WHERE conversation=?", (cid,))
+                else:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO context_trim_boundaries "
+                        "(conversation, boundary_index, boundary_message_id, trimmed_tool_calls, turn_id, updated_at) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (cid, *clamped_trim),
+                    )
                 self.db.execute("DELETE FROM events WHERE conversation=? AND seq>=?", (cid, seq))
                 self.db.execute("DELETE FROM cards WHERE conversation=?", (cid,))
                 for key, (turn, value) in keep.items():

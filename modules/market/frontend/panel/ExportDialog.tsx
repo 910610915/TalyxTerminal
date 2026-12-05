@@ -2,7 +2,7 @@ import { t } from "../i18n";
 import { useEffect, useState } from "react";
 import { TxButton, TxDialog, TxField, TxInput, TxSegmented, TxStatus } from "@talyx/sdk";
 import { errorText, formatBytes, formatCount, listOf, marketCall, panelCall, selectionsOf, today, type ExportInput, type Series } from "./data";
-import { usePanelContext } from "./MarketPanel";
+import { usePanelContext } from "./context";
 import type { ContractTypes } from "../../public/ts/types";
 
 type Format = "parquet" | "csv";
@@ -34,7 +34,13 @@ export function ExportDialog({ title, series, adjustable, onClose }: { title: st
       .then(setDone).catch(error => setProblem(errorText(error))).finally(() => setBusy(false));
   };
   return <TxDialog open onOpenChange={value => { if (!value) onClose(); }} title={t("Export {title}", { title })} size="standard" footer={<>
-    <span className="tx-secondary tx-num">{done ? t("{filesCount} files · {files} rows written", { filesCount: done.files.length, files: formatCount(done.files.reduce((sum, file) => sum + file.rows, 0)) })
+    <span className="tx-secondary tx-num">{done
+      ? (() => {
+          const writtenRows = formatCount(done.files.reduce((sum, file) => sum + file.rows, 0));
+          return done.files.length === 1
+            ? t("1 file · {files} rows written", { files: writtenRows })
+            : t("{filesCount} files · {files} rows written", { filesCount: done.files.length, files: writtenRows });
+        })()
       : t("{seriesCount} series · {rows} rows · ≈ {bytes}", { seriesCount: series.length.toLocaleString("en-US"), rows: formatCount(rows), bytes: formatBytes(bytes) })}</span>
     <span className="tx-spacer" />
     <TxButton size="sm" variant="quiet" onClick={onClose}>{done ? t.c("action", "Close") : t("Cancel")}</TxButton>

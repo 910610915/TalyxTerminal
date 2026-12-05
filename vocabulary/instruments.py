@@ -25,13 +25,16 @@ AssetClass = Literal[
     "rate",
     "unknown",
 ]
-InstrumentType = Literal["spot", "swap", "future", "option", "unknown"]
+InstrumentType = Literal["spot", "swap", "future", "option", "cfd", "unknown"]
 SecurityType = Literal[
     "common_stock",
     "preferred_stock",
     "depositary_receipt",
     "etf",
     "mutual_fund",
+    "reit",
+    "closed_end_fund",
+    "leveraged_etf",
     "index",
     "warrant",
     "bond",
@@ -47,6 +50,7 @@ MarketDataCapability = Literal[
     "ohlcv",
     "reference",
     "ticker",
+    "quotes",
     "trades",
     "order_book",
     "funding_rate",
@@ -76,6 +80,9 @@ _SECURITY_ASSET_CLASSES: dict[SecurityType, frozenset[AssetClass]] = {
     "depositary_receipt": frozenset({"equity"}),
     "etf": frozenset({"fund"}),
     "mutual_fund": frozenset({"fund"}),
+    "reit": frozenset({"fund", "equity"}),
+    "closed_end_fund": frozenset({"fund"}),
+    "leveraged_etf": frozenset({"fund"}),
     "index": frozenset({"index"}),
     "warrant": frozenset({"warrant"}),
     "bond": frozenset({"fixed_income"}),
@@ -91,6 +98,9 @@ _ADJUSTMENT_ELIGIBLE_SECURITY_TYPES = frozenset(
         "depositary_receipt",
         "etf",
         "mutual_fund",
+        "reit",
+        "closed_end_fund",
+        "leveraged_etf",
     }
 )
 _SHARE_CLASS_SECURITY_TYPES = frozenset(
@@ -221,7 +231,7 @@ class MarketInstrument:
 
         if self.identityVersion not in {1, 2}:
             raise ValueError("market identityVersion is invalid")
-        if self.marketType not in {"spot", "swap", "future", "option", "unknown"}:
+        if self.marketType not in {"spot", "swap", "future", "option", "cfd", "unknown"}:
             raise ValueError("market marketType is invalid")
         if self.assetClass not in ASSET_CLASSES:
             raise ValueError("market assetClass is invalid")
@@ -359,7 +369,7 @@ def default_adjustment(instrument: MarketInstrument) -> AdjustmentPolicy:
 
 
 def default_session_scope(instrument: MarketInstrument) -> SessionScope:
-    return "continuous" if instrument.calendarId == "24_7" else "regular"
+    return "continuous" if instrument.calendarId in ("24_7", "FX_24_5") else "regular"
 
 
 def ohlcv_series(
@@ -432,7 +442,7 @@ def market_data_series(
 RATIO_CAPABILITIES: frozenset[MarketDataCapability] = frozenset({
     "long_short_account_ratio", "top_trader_account_ratio", "top_trader_position_ratio", "taker_volume"})
 AUXILIARY_CAPABILITIES: tuple[MarketDataCapability, ...] = (
-    "ticker", "trades", "order_book", "funding_rate", "open_interest", "liquidations", "option_metrics",
+    "ticker", "quotes", "trades", "order_book", "funding_rate", "open_interest", "liquidations", "option_metrics",
     *sorted(RATIO_CAPABILITIES),
 )
 # Exchange statistics published per interval rather than as point observations.

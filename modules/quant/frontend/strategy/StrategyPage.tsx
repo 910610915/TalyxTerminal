@@ -45,6 +45,27 @@ function MaxButton({id, maxed, onMax}: {id: string; maxed: string | null; onMax(
   return <TxIconButton size="sm" label={maxed === id ? t("Restore") : t("Fill the work area")} icon={maxed === id ? "restore" : "maximize"} onClick={() => onMax(maxed === id ? null : id)} />;
 }
 
+const INSTRUMENT_TYPES: Record<string, () => string> = {
+  perpetual: () => t("perpetual"),
+  spot: () => t("spot"),
+  cfd: () => t("CFD"),
+  stock: () => t("stock"),
+  equity: () => t("stock"),
+  future: () => t.c("instrument kind", "future"),
+};
+function timeframeLabel(tf: string | undefined): string {
+  if (!tf) return "";
+  const m = /^(\d+)([mhdw])$/i.exec(tf);
+  if (!m) return tf;
+  const [, count, unit] = m;
+  const u = unit.toLowerCase();
+  if (u === "m") return t("{count} m", { count });
+  if (u === "h") return t("{count} h", { count });
+  if (u === "d") return t("{count} d", { count });
+  if (u === "w") return t("{count} w", { count });
+  return `${count} ${unit}`;
+}
+
 export function mergeRun(stored: Record<string, any>, patch: Record<string, any>): Record<string, any> {
   const out: Record<string, any> = {...stored};
   for (const [key, value] of Object.entries(patch)) {
@@ -170,21 +191,28 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
     const save = () => {saving.current = null; void api.settings(detail.id, {run: next}).then(onDetail, fail).then(loadSettings);};
     saving.current = {timer: setTimeout(save, 500), save};
   };
-  useEffect(() => () => {saving.current?.save();}, []);
+  const savingParam = useRef<{timer: ReturnType<typeof setTimeout>; save(): void} | null>(null);
+  useEffect(() => () => {saving.current?.save(); savingParam.current?.save();}, []);
   const [params, setParams] = useState<Record<string, ParamValue>>({...detail.settings.params});
   const paramsKey = JSON.stringify(detail.settings.params);
-  useEffect(() => setParams({...detail.settings.params}), [detail.id, detail.version, paramsKey]);
+  useEffect(() => {if (!savingParam.current) setParams({...detail.settings.params});}, [detail.id, detail.version, paramsKey]);
   const editParam = (name: string, value: ParamValue) => {
     const next = {...params, [name]: value};
     setParams(next);
-    void api.settings(detail.id, {params: Object.fromEntries(Object.entries(next).filter(([key]) => detail.parameters.some(item => item.name === key)))}).then(onDetail, fail);
+    if (savingParam.current) clearTimeout(savingParam.current.timer);
+    const save = () => {
+      savingParam.current = null;
+      void api.settings(detail.id, {params: Object.fromEntries(Object.entries(next).filter(([key]) => detail.parameters.some(item => item.name === key)))}).then(onDetail, fail);
+    };
+    savingParam.current = {timer: setTimeout(save, 300), save};
   };
   const base = run;
   const changed = useMemo(() => {
     if (settings === null || base === null) return new Set<string>();
     // A run still preparing its data does not know what it trades, so its run settings are the defaults of another kind: nothing reads as changed yet.
     const out = !["queued", "preparing"].includes(base.state) ? differing(settings.effective, base.settings.run) : new Set<string>();
-    out.delete("currency"); out.delete("exchange.maxLeverage"); out.delete("costs.feeSource");
+    if (settings.kind !== "cfd") out.delete("currency");
+    out.delete("exchange.maxLeverage"); out.delete("costs.feeSource");
     const costs = (settings.effective as {costs?: Record<string, unknown>}).costs ?? {};
     for (const key of Object.keys(costs)) if (costs[key] === null) out.delete(`costs.${key}`);  // left to Market: the run holds the number it came to
     for (const item of detail.parameters) if (JSON.stringify(params[item.name] ?? item.default) !== JSON.stringify(base.settings.params[item.name] ?? item.default)) out.add(`param:${item.name}`);
@@ -193,6 +221,9 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
   const revert = () => {
     if (base === null) return;
     saving.current && clearTimeout(saving.current.timer);
+    saving.current = null;
+    savingParam.current && clearTimeout(savingParam.current.timer);
+    savingParam.current = null;
     setParams({...base.settings.params});
     void api.settings(detail.id, {run: stored_of(base.settings.run, settings), params: base.settings.params}).then(onDetail, fail).then(loadSettings);
   };
@@ -207,7 +238,7 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
   // Kept with what they were read for: going back to Results on the same run shows them at once, and another run's are never shown as this one's.
   const [read, setRead] = useState<{key: string; runId: string; value: ResultsData | string} | null>(null);
   const waitsForRun = selected !== null && (selected.kind === "sweep" || selected.kind === "walk") && run === null;  // only these need the run to know whose report to read
-  const resultsWanted = pageView === "results" && selected !== null && !ownless && !waitsForRun && (selected.state === "completed" || selected.state === "failed" || selected.state === "cancelled");
+  const resultsWanted = pageView === "results" && selected !== null && !ownless && !waitsForRun && (selected.state === "completed" || (selected.state === "cancelled" && work !== null));
   const resultsKey = selected === null ? "" : `${selected.id}|${selected.state}|${vs ?? ""}|${ended}`;  // the Costs section fills from the reruns as they end
   useEffect(() => {
     let live = true;
@@ -260,7 +291,8 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
   const start = async () => {
     if (!dataReady(data)) {setDataOpen(true); return;}
     setError(null);
-    saving.current?.save();
+    if (saving.current) {clearTimeout(saving.current.timer); saving.current.save();}
+    if (savingParam.current) {clearTimeout(savingParam.current.timer); savingParam.current.save();}
     const row = await sapi.start(detail.id);
     update({runId: row.id, strategyView: undefined});
     await loadRuns();
@@ -290,7 +322,8 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
     if (!run) return false;
     const runData = run.settings.data;
     const sameSymbols = JSON.stringify((data.symbols ?? []).map(item => item.instrument.instrumentId)) === JSON.stringify((runData.symbols ?? []).map((item: any) => item?.instrument?.instrumentId ?? item));
-    return data.since !== runData.since || data.until !== runData.until || data.timeframe !== runData.timeframe || !sameSymbols
+    const sameUntil = data.until === "latest" || data.until === runData.until;
+    return data.since !== runData.since || !sameUntil || data.timeframe !== runData.timeframe || !sameSymbols
       || (data.list ?? null) !== ((runData as any).list ?? null) || JSON.stringify(data.index ?? null) !== JSON.stringify((runData as any).index ?? null);
   }, [codeDirty, changed, run, data]);
   const validation = useValidation({ctx, walkSettings, sweepSource: run?.of ?? null, objectId: detail.id, parameters: detail.parameters, ranges, selected: run, usable: usable(selected), stale: staleForValidation, currentData: data, backtestId: list.find(item => usable(item))?.id ?? null, update: update as (patch: Record<string, unknown>) => void,
@@ -336,9 +369,11 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
   const liveSymbols = (data.symbols ?? []).map(item => item.instrument as {displaySymbol?: string; symbol?: string; base?: string});
   const liveName = liveSymbols.length === 1 ? liveSymbols[0].base ?? liveSymbols[0].displaySymbol ?? liveSymbols[0].symbol ?? "" : t("Equity");
   const instrumentShort = work?.instrument?.symbol ?? liveName;
-  const liveKind = `${data.timeframe ?? ""}`.replace(/^(\d+)([a-z]+)$/i, "$1 $2");
+  const liveKind = timeframeLabel(data.timeframe);
   const liveBenchmark = liveSymbols.length === 1 ? t("{name} hold", { name: liveName }) : t("the market");
-  const instrumentKind = `${work?.instrument?.type ?? ""} · ${runTimeframe.replace(/^(\d+)([a-z]+)$/i, "$1 $2")}`.replace(/^ · /, "");
+  const rawType = work?.instrument?.type ?? "";
+  const typeLabel = rawType ? (INSTRUMENT_TYPES[rawType.toLowerCase()]?.() ?? rawType) : "";
+  const instrumentKind = [typeLabel, timeframeLabel(runTimeframe)].filter(Boolean).join(" · ");
   const chartTitle = single ? <><h3>{instrumentShort}</h3><span className="fx-t3 qx-s11">{instrumentKind}</span></> : <><h3>{t("Equity and price")}</h3>{work?.multi && <span className="qx-cnt">{t("{rebalancesTotal} rebalances", { rebalancesTotal: work.multi.rebalancesTotal })}</span>}</>;
   const chartTools = <>{work !== null && run !== null && run.failure === null && <ChecksStrip work={work} go={validation.onCheck} />}
     <span className="tx-spacer" /><MaxButton id="chart" maxed={maxed} onMax={setMaxed} /></>;
@@ -393,7 +428,10 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
     <div className="fx-desk">
       <div className="fx-view">
         {pageView === "results"
-            ? <div className="fx-main">{readError !== null && resultsWanted ? <TxFailure title={t("Could not read this run’s results")} message={readError} />
+            ? <div className="fx-main">{run !== null && run.failure !== null ? <FailedBlock run={run} onLine={goLine} onRetry={() => void api.retryRun(run.id).then(() => loadRuns(), fail)} />
+              : run !== null && selected?.state === "failed" ? <TxFailure title={t("The run failed.")} message={run.message ?? t("This run has no Results yet.")} />
+              : run !== null && (selected?.state === "cancelled" || selected?.state === "interrupted") && work === null ? <p className="fx-empty" role="status">{run.message ?? (run.state === "cancelled" ? t("Stopped before the backtest began") : t("Interrupted before the backtest began"))}</p>
+              : readError !== null && resultsWanted ? <TxFailure title={t("Could not read this run’s results")} message={readError} />
               : report === null ? runs !== null && selected === null ? <NoResultsYet lines={firstLines} toWork={() => update({strategyView: undefined})} /> : <div className="fx-pad"><TxSkeleton width="40%" /></div>
             : held === null && ownless ? <p className="fx-empty">{report.run.kind === "walk" ? t("Walk-forward #{number} has no Results of its own; its windows are on Work.", { number: report.run.number }) : t("Sweep #{number} has no Results of its own until one combination is picked on Work.", { number: report.run.number })}</p>
             : <ResultsView api={sapi} run={report.run} pending={held !== null} parameters={detail.parameters} picking={report.picking} multi={report.multi} compare={usable(selected) ? comparePicker : undefined} onWork={() => update({strategyView: undefined})} picker={<TxRunPicker run={`#${report.run.number}`} items={list.filter(item => usable(item) || item.state === "failed").map(item => ({id: item.id, label: `#${item.number}`, detail: when(item.createdAt), checked: item.id === selected?.id, onSelect: () => update({runId: item.id})}))} />} view={report.results} section={state.strategyResults} onSection={id => update({strategyResults: id})}
@@ -494,14 +532,22 @@ function mergeEffective(effective: RunSettings, patch: Record<string, any>): Run
   return next as RunSettings;
 }
 /** A run's settings as the layer the object stores: only what differs from the defaults. */
-function stored_of(run: RunSettings, view: RunSettingsView | null): Record<string, any> {
+export function stored_of(run: RunSettings, view: RunSettingsView | null): Record<string, any> {
   if (view === null) return run as unknown as Record<string, any>;
   const out: Record<string, any> = {};
-  for (const key of ["capital", "maxPosition", "fill", "shorting", "halted", "benchmark", "riskFree", "heldOutFrom", "limitThroughTicks", "accounts"] as const) {
+  for (const key of ["capital", "currency", "executionMode", "maxPosition", "fill", "shorting", "halted", "benchmark", "riskFree", "heldOutFrom", "limitThroughTicks", "accounts"] as const) {
+    if (key === "currency" && view.kind !== "cfd") continue;
+    if (key === "executionMode" && view.kind !== "cfd") continue;
     if (JSON.stringify((run as any)[key]) !== JSON.stringify((view.defaults as any)[key]) && (run as any)[key] !== undefined && (run as any)[key] !== null) out[key] = (run as any)[key];
   }
+  const marketFeeKeys = new Set(["feePct", "makerPct", "commissionBps"]);
+  const feeSetHere = (run as any)?.costs?.feeSource === "set here";
   for (const group of ["exchange", "costs"] as const) {
-    const part = Object.fromEntries(Object.entries((run as any)[group] ?? {}).filter(([name, value]) => name !== "maxLeverage" && name !== "feeSource" && value !== null && JSON.stringify(value) !== JSON.stringify((view.defaults as any)[group]?.[name])));
+    const part = Object.fromEntries(Object.entries((run as any)[group] ?? {}).filter(([name, value]) => {
+      if (name === "maxLeverage" || name === "feeSource" || value === null) return false;
+      if (group === "costs" && !feeSetHere && marketFeeKeys.has(name)) return false;
+      return JSON.stringify(value) !== JSON.stringify((view.defaults as any)[group]?.[name]);
+    }));
     if (Object.keys(part).length) out[group] = part;
   }
   return out;

@@ -151,6 +151,10 @@ output: Search1
 input: Terms
 output: Terms1
 }
+launch_source: {
+input: LaunchSource
+output: LaunchSourceResult
+}
 read_coverage: {
 input: Coverage
 output: MarketTable
@@ -158,6 +162,18 @@ output: MarketTable
 read_data: {
 input: ReadData
 output: (DataPage | MarketFile)
+}
+read_event_body: {
+input: ReadEventBody
+output: EventBody
+}
+read_events: {
+input: ReadEvents
+output: EventsPage
+}
+read_footprint: {
+input: ReadFootprint
+output: FootprintResult
 }
 read_intelligence: {
 input: IntelligenceQuery
@@ -179,6 +195,10 @@ read_research: {
 input: Research
 output: Research1
 }
+read_screen: {
+input: ReadScreen
+output: (ScreenList | ScreenDetail)
+}
 read_series: {
 input: ReadSeries
 output: DataReadOutput
@@ -187,17 +207,37 @@ read_source: {
 input: (ReadSourceInput1 | ReadSourceInput2 | ReadSourceInput3)
 output: ReadSourceOutput
 }
+read_watchlist: {
+input: ReadWatchlist
+output: (WatchlistList | WatchlistDetail)
+}
 scan_import: {
 input: ScanImport
 output: MarketTable
+}
+screen: {
+input: RunScreen
+output: (ScreenResult | ScreenFileResult)
 }
 write_data: {
 input: WriteDataInput
 output: WriteDataOutput
 }
+write_screen: {
+input: WriteScreen
+output: WriteScreen1
+}
 write_source: {
 input: WriteSourceInput
 output: WriteSourceOutput
+}
+write_watchlist: {
+input: WriteWatchlist
+output: WriteWatchlist1
+}
+"stream:footprint_session": {
+params: FootprintSessionParams
+item: (FootprintSessionItem1 | FootprintSessionItem2 | FootprintSessionItem3)
 }
 "stream:quotes": {
 params: QuotesStreamParams
@@ -206,6 +246,10 @@ item: QuotesStreamItem
 "stream:session": {
 params: SessionStreamParams
 item: (SessionItem1 | SessionItem2 | SessionItem3 | SessionItem4)
+}
+"stream:watchlists": {
+params: WatchlistsStreamParams
+item: (WatchlistsStreamItem1 | WatchlistsStreamItem2 | WatchlistsStreamItem3)
 }
 "point:data_source": SourceDescriptor
 }
@@ -235,7 +279,7 @@ symbol: string
  * How the instrument is shown: TradingView-style (BTCUSDT, BTCUSDT.P, BTCUSDTZ2026; listings keep their code). Presentation only; identity is instrumentId.
  */
 displaySymbol: string
-marketType: ("spot" | "swap" | "future" | "option" | "unknown")
+marketType: ("spot" | "swap" | "future" | "option" | "cfd" | "unknown")
 assetClass: ("crypto" | "equity" | "tokenized_equity" | "fund" | "index" | "fixed_income" | "warrant" | "fx" | "precious_metal" | "commodity" | "rate" | "unknown")
 base?: (string | null)
 quote?: (string | null)
@@ -275,7 +319,7 @@ export interface SeriesId {
 seriesId: string
 identityVersion: 1
 instrumentId: string
-capability: ("ohlcv" | "reference" | "ticker" | "trades" | "order_book" | "funding_rate" | "open_interest" | "liquidations" | "option_metrics" | "long_short_account_ratio" | "top_trader_account_ratio" | "top_trader_position_ratio" | "taker_volume" | "derived_value")
+capability: ("ohlcv" | "reference" | "ticker" | "quotes" | "trades" | "order_book" | "funding_rate" | "open_interest" | "liquidations" | "option_metrics" | "long_short_account_ratio" | "top_trader_account_ratio" | "top_trader_position_ratio" | "taker_volume" | "derived_value")
 timeframe: (Timeframe | null)
 priceBasis: ("last" | "mark" | "index" | "premium" | "settlement" | "reference")
 sessionScope: ("continuous" | "regular" | "extended" | "all")
@@ -340,6 +384,7 @@ endDate: string
 export interface Sessions1 {
 calendarId: string
 timezone: (string | null)
+dayStart?: (string | null)
 mode: ("exchange" | "continuous")
 evidence: ("verified" | "unknown")
 coveredFrom: (string | null)
@@ -415,9 +460,21 @@ index?: (Index | null)
  */
 series?: ([ExactSeries, ...(ExactSeries)[]] | null)
 /**
+ * Whole market or venue code (e.g. CN, US, HK, binance) to fetch.
+ */
+market?: (string | null)
+/**
+ * With market: include delisted / inactive instruments.
+ */
+includeInactive?: boolean
+/**
  * What to download: [{kind:"bars", timeframe:"1d"}, {kind:"funding_rate"}, {kind:"actions"} ...].
  */
 data?: ([DataKindRef]|[DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef] | null)
+/**
+ * free: refuse usage-billed sources with payment_required; paid: authorize usage-billed requests.
+ */
+billing?: ("free" | "paid")
 environment?: ("production" | "testnet" | "demo")
 }
 export interface Index {
@@ -440,7 +497,7 @@ kind: string
  * s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
  */
 timeframe?: (string | null)
-priceBasis?: (("last" | "mark" | "index") | null)
+priceBasis?: (("last" | "mark" | "index" | "premium") | null)
 /**
  * professional only: the source-specific acquisition request (IB contract fields, Databento symbols/schema, option chain underlying/expiry).
  */
@@ -455,6 +512,9 @@ folder: string
 items: number
 unmappedMembers: number
 failures: Failure[]
+estimatedSeconds?: (number | null)
+estimatedCostUsd?: (number | null)
+paidRequired?: boolean
 }
 export interface Failure {
 target: string
@@ -463,7 +523,7 @@ kind: string
 problem: Problem
 }
 export interface Problem {
-code: ("not_found" | "no_data" | "unsupported" | "source_unavailable" | "network_unreachable" | "rate_limited" | "unauthorized" | "forbidden" | "fill_too_large" | "disk_full" | "cancelled")
+code: ("not_found" | "no_data" | "unsupported" | "source_unavailable" | "network_unreachable" | "rate_limited" | "unauthorized" | "forbidden" | "fill_too_large" | "disk_full" | "cancelled" | "local_program_off" | "payment_required")
 message: string
 program?: (string | null)
 sourceName?: (string | null)
@@ -473,6 +533,14 @@ sourceId: (string | null)
  */
 status: (number | null)
 retryAt: (TimestampNs | null)
+remedy?: (Remedy | null)
+}
+export interface Remedy {
+label: string
+action: string
+input?: {
+[k: string]: unknown
+}
 }
 export interface Export {
 /**
@@ -700,6 +768,8 @@ local: boolean
 series: []|[Series]|[Series, Series]|[Series, Series, Series]|[Series, Series, Series, Series]|[Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series]|[Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series, Series]
 symbol: string
 instrumentId: string
+capabilities?: (string[] | null)
+hasLocalData?: (boolean | null)
 }
 export interface FormerCode {
 code: string
@@ -750,7 +820,7 @@ instrumentId: string
 fees: (Fees | null)
 minQuantity: (Decimal | null)
 quantityIncrement: (Decimal | null)
-quantityUnit: (("base" | "contracts" | "shares") | null)
+quantityUnit: (("base" | "contracts" | "shares" | "lots") | null)
 contractMultiplier: (Decimal | null)
 /**
  * Minimum price step. Crypto: the venue's tick. A-shares: 0.01. US and Hong Kong stocks: the step at the latest stored daily close, since it depends on the price (US $0.0001 below $1, else $0.01; HKEX's spread table); null with a reason in unavailable when no close is stored, and for Hong Kong exchange traded products.
@@ -760,6 +830,7 @@ unavailable: {
 [k: string]: UnavailableAdditionalProperty
 }
 stock?: (StockExecutionMaterial | null)
+cfd?: (CfdExecutionMaterial | null)
 symbol: string
 }
 export interface Fees {
@@ -859,6 +930,59 @@ publishedAt: (string | null)
 sourceRecord: {
 [k: string]: string
 }
+}
+/**
+ * Execution specification for a broker CFD / FX contract (contract sizing, margin, swaps).
+ */
+export interface CfdExecutionMaterial {
+contractSize: Decimal
+point: Decimal
+digits: number
+tickSize: Decimal
+tickValue?: (Decimal | null)
+tickValueCurrency?: (string | null)
+volumeMin: Decimal
+volumeStep: Decimal
+volumeMax: Decimal
+currencyBase?: (string | null)
+currencyProfit?: (string | null)
+currencyMargin?: (string | null)
+calcMode: (number | string)
+swapMode: (number | string)
+swapLong: Decimal
+swapShort: Decimal
+swapRollover3Days?: number
+marginRate?: (Decimal | null)
+marginRates?: ({
+[k: string]: Decimal
+} | null)
+marginInitial?: (Decimal | null)
+marginMaintenance?: (Decimal | null)
+spread?: (number | null)
+spreadFloat?: (boolean | null)
+stopsLevel?: (number | null)
+chartMode?: (("bid" | "last") | null)
+tradeMode?: (number | string | null)
+timezone?: (string | null)
+dayStart?: (string | null)
+observedAt?: (string | null)
+}
+export interface LaunchSource {
+/**
+ * Source id of a local program to start (e.g. mt5).
+ */
+source: string
+/**
+ * Optional discovered terminal executable path for sources that support multiple installations.
+ */
+terminalPath?: (string | null)
+}
+export interface LaunchSourceResult {
+source: string
+launched: boolean
+alreadyRunning: boolean
+pid?: (number | null)
+message: string
 }
 export interface Coverage {
 limit?: number
@@ -984,6 +1108,137 @@ export interface FileRef {
 path: string
 sha256: string
 bytes: number
+}
+export interface ReadEventBody {
+eventId: string
+}
+export interface EventBody {
+eventId: string
+title: string
+url?: (string | null)
+contentType: string
+body: string
+truncated: boolean
+cached: boolean
+}
+export interface ReadEvents {
+limit?: number
+/**
+ * nextCursor of the previous page.
+ */
+cursor?: (string | null)
+/**
+ * First day included: YYYY-MM-DD (exchange-local trading day for stocks, UTC for crypto) or a zoned ISO time.
+ */
+start?: (string | null)
+/**
+ * Last day included; none means up to the latest.
+ */
+end?: (string | null)
+symbol?: (Symbol | null)
+instrumentId?: (string | null)
+watchlistId?: (string | null)
+kinds?: (("actions" | "earnings" | "filings" | "news" | "macro" | "central_bank")[] | null)
+minImportance?: number
+intradayMacroOnly?: boolean
+}
+export interface EventsPage {
+events: EventItem[]
+total: number
+nextCursor?: (string | null)
+}
+export interface EventItem {
+id: string
+kind: ("action" | "earnings" | "filing" | "news" | "macro" | "central_bank")
+mark: ("D" | "S" | "E" | "F" | "N" | "M")
+provider: string
+title: string
+summary: string
+time: string
+publishedAt?: (string | null)
+importance: number
+instrumentId?: (string | null)
+symbol?: (string | null)
+coin?: (string | null)
+url?: (string | null)
+details?: {
+[k: string]: unknown
+}
+}
+export interface ReadFootprint {
+/**
+ * First day included: YYYY-MM-DD (exchange-local trading day for stocks, UTC for crypto) or a zoned ISO time.
+ */
+start?: (string | null)
+/**
+ * Last day included; none means up to the latest.
+ */
+end?: (string | null)
+symbol: Symbol
+/**
+ * s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
+ */
+timeframe?: string
+/**
+ * auto: real trades when available, falling back per-bar to lower-timeframe bars on >=5m; trades: real trades only.
+ */
+mode?: ("auto" | "trades")
+/**
+ * Price bin width; omitted chooses a default step from traded prices.
+ */
+priceStep?: (number | null)
+imbalanceRatio?: number
+minImbalanceRun?: number
+/**
+ * Maximum bars to return (defaults to fitting the 20,000-char AI budget).
+ */
+limit?: (number | null)
+/**
+ * nextCursor of the previous page.
+ */
+cursor?: (string | null)
+environment?: ("production" | "testnet" | "demo")
+}
+export interface FootprintResult {
+symbol: string
+instrumentId: string
+timeframe: string
+priceStep: (number | null)
+sideKind: ("exchange" | "inferred")
+bars: FootprintBar[]
+total?: (number | null)
+nextCursor?: (string | null)
+}
+export interface FootprintBar {
+time: string
+closeTime: string
+open: number
+high: number
+low: number
+close: number
+volume: number
+buyVolume: number
+sellVolume: number
+delta: number
+poc: number
+sideKind: ("exchange" | "inferred")
+buyImbalanceRuns: FootprintImbalanceRun[]
+sellImbalanceRuns: FootprintImbalanceRun[]
+levels: FootprintLevel[]
+}
+export interface FootprintImbalanceRun {
+fromPrice: number
+toPrice: number
+count: number
+}
+export interface FootprintLevel {
+price: number
+buyVolume: number
+sellVolume: number
+totalVolume: number
+delta: number
+buyImbalance: boolean
+sellImbalance: boolean
 }
 export interface IntelligenceQuery {
 symbol?: (string | null)
@@ -1137,11 +1392,19 @@ end?: (string | null)
  */
 symbols?: ([Symbol, ...(Symbol)[]] | null)
 index?: (Index | null)
-data: ("actions" | "factors" | "members" | "classification" | "shares" | "financials" | "earnings_dates" | "market_cap" | "categories")
+data: ("actions" | "factors" | "members" | "classification" | "shares" | "financials" | "earnings_dates" | "market_cap" | "categories" | "st" | "dragon_tiger" | "margin" | "sectors" | "breadth" | "crypto_categories" | "crypto_global")
 /**
- * classification only: the whole market's rows at `at`.
+ * Market scope for classification, sectors, breadth, crypto_categories, and crypto_global.
  */
-market?: (("US" | "CN" | "HK") | null)
+market?: (("US" | "CN" | "HK" | "crypto") | null)
+/**
+ * sectors only: CN industry or concept boards (default industry).
+ */
+boardKind?: (("industry" | "concept") | null)
+/**
+ * sectors only: return constituent stocks for this sector code or name.
+ */
+sector?: (string | null)
 /**
  * The state on this date (members, classification, shares).
  */
@@ -1174,6 +1437,60 @@ meta: {
 data: string
 unmapped: number
 note: (string | null)
+}
+export interface ReadScreen {
+view?: ("list" | "one")
+screenId?: (string | null)
+cursor?: (string | null)
+limit?: (number | null)
+}
+export interface ScreenList {
+view: "list"
+screens: SavedScreenSummary[]
+nextCursor?: (string | null)
+}
+export interface SavedScreenSummary {
+id: string
+name: string
+revision: number
+mode: ("conditions" | "formula" | "script" | "draft")
+scope: {
+[k: string]: unknown
+}
+timeframe: string
+formula?: (string | null)
+scriptPath?: (string | null)
+scriptMeta?: ({
+[k: string]: unknown
+} | null)
+draftNote?: (string | null)
+updatedAt?: (number | null)
+}
+export interface ScreenDetail {
+view: "one"
+screen: SavedScreenRecord
+}
+export interface SavedScreenRecord {
+id: string
+name: string
+revision: number
+mode: ("conditions" | "formula" | "script" | "draft")
+scope: {
+[k: string]: unknown
+}
+timeframe: string
+formula?: (string | null)
+scriptPath?: (string | null)
+scriptMeta?: ({
+[k: string]: unknown
+} | null)
+draftNote?: (string | null)
+updatedAt?: (number | null)
+conditions?: ({
+[k: string]: unknown
+}[] | null)
+script?: (string | null)
+legacyConditions?: (string[] | null)
 }
 export interface ReadSeries {
 instrumentId: string
@@ -1228,6 +1545,12 @@ high: Decimal[]
 low: Decimal[]
 close: Decimal[]
 volume: (Decimal | null)[]
+turnover?: ((Decimal | null)[] | null)
+buyVolume?: ((Decimal | null)[] | null)
+sellVolume?: ((Decimal | null)[] | null)
+delta?: ((Decimal | null)[] | null)
+poc?: ((Decimal | null)[] | null)
+spread?: ((Decimal | null)[] | null)
 }
 export interface Fill {
 /**
@@ -1347,6 +1670,10 @@ pointInTime?: (boolean | null)
  * Base periods the live stream carries (default: every declared period). Market subscribes the finest one dividing the series period, so one instrument has one upstream whatever periods are open.
  */
 livePeriods?: (Timeframe[] | null)
+/**
+ * Price bases supported by this coverage row (default: ["last"]).
+ */
+priceBases?: (("last" | "mark" | "index" | "premium")[] | null)
 }
 export interface SourceScope {
 markets?: (string[] | null)
@@ -1437,6 +1764,53 @@ market: string
 kind: string
 reason: string
 }
+export interface ReadWatchlist {
+view?: ("list" | "one")
+watchlistId?: (string | null)
+includeQuotes?: boolean
+cursor?: (string | null)
+limit?: (number | null)
+}
+export interface WatchlistList {
+view: "list"
+watchlists: WatchlistSummary[]
+nextCursor?: (string | null)
+}
+export interface WatchlistSummary {
+id: string
+name: string
+revision: number
+sections: WatchlistSectionSummary[]
+memberCount: number
+}
+export interface WatchlistSectionSummary {
+id: string
+name: string
+members: number
+}
+export interface WatchlistDetail {
+view: "one"
+watchlist: WatchlistSummary
+members: WatchlistMemberRow[]
+nextCursor?: (string | null)
+}
+export interface WatchlistMemberRow {
+symbol: string
+instrumentId: string
+section: string
+sectionId: string
+name?: (string | null)
+instrument: Instrument
+quote?: (WatchlistMemberQuote | null)
+}
+export interface WatchlistMemberQuote {
+price?: (Decimal | null)
+change?: (Decimal | null)
+changePercent?: (Decimal | null)
+changeBasis?: (string | null)
+delayed?: boolean
+asOf?: (string | null)
+}
 export interface ScanImport {
 limit?: number
 /**
@@ -1479,6 +1853,104 @@ columns?: ({
  * Regular expression with one capture group that takes the code from each file name when the files have no code column (^([A-Z.]+)_ takes AAPL from AAPL_1min_2024.csv).
  */
 fileNameCode?: (string | null)
+}
+/**
+ * Run a screen using conditions, formula, or an isolated Python script.
+ * 
+ * Supported fields across conditions, formula, columns, and sortBy:
+ * - Price & liquidity: open, high, low, close, volume, turnover, pct, turn_pct, vol_ratio.
+ * - Order flow (when bar series include trade-side volume): buyVolume, sellVolume, delta (and buy_volume/sell_volume aliases).
+ * - Valuation & CN margin: market_cap, float_cap, pe, pb, roe, financing_balance, financing_net_buy.
+ * - Crypto derivatives & supply: funding_8h, funding_annual, oi (open_interest), fdv, circulating_supply, total_supply.
+ */
+export interface RunScreen {
+limit?: number
+/**
+ * nextCursor of the previous page.
+ */
+cursor?: (string | null)
+/**
+ * conditions / formula run with read-only effects; script executes user Python in an isolated worker (read + code).
+ */
+mode?: ("conditions" | "formula" | "script")
+screenId?: (string | null)
+presetId?: (string | null)
+scope?: (ScreenScopeInput | null)
+/**
+ * s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
+ */
+timeframe?: string
+/**
+ * Structured filter predicates on supported fields (price/volume, order flow: buyVolume/sellVolume/delta, valuation/margin: market_cap/pe/pb/roe/financing_net_buy, crypto: funding_8h/oi/fdv).
+ */
+conditions?: ({
+[k: string]: unknown
+}[] | null)
+/**
+ * Vectorized expression supporting technical indicators (sma, ema, rsi, macd, atr, bbands, etc.) and fields: open, high, low, close, volume, turnover, pct, buyVolume, sellVolume, delta, market_cap, fdv, pe, pb, roe, financing_net_buy, funding_8h, oi.
+ */
+formula?: (string | null)
+/**
+ * Python script (mode='script'). Minimal signature: SCREEN = {"lookback_days": 60, "fields": ["close", "buyVolume", "sellVolume", "delta"], "adjusted": True}; def screen(m): return [s for s in m.instruments if len(s.close) and s.close[-1] > 10]
+ */
+script?: (string | null)
+asOf?: (string | null)
+fill?: ("none" | "check" | "auto")
+format?: ("rows" | "file")
+/**
+ * Optional output columns (e.g. close, pct, volume, turnover, buyVolume, sellVolume, delta, market_cap, fdv, funding_8h, oi, financing_net_buy).
+ */
+columns?: (string[] | null)
+/**
+ * Field name to sort results by (e.g. pct, turnover, market_cap, fdv, funding_8h, oi, financing_net_buy, delta).
+ */
+sortBy?: (string | null)
+sortDir?: ("asc" | "desc")
+groupBy?: (string | null)
+timeoutSeconds?: (number | null)
+}
+export interface ScreenScopeInput {
+kind?: (("market" | "watchlist" | "instruments") | null)
+market?: (string | null)
+universe?: (string | null)
+pool?: (string | null)
+venue?: (string | null)
+marketType?: (string | null)
+includeInactive?: boolean
+watchlistId?: (string | null)
+symbols?: (Symbol[] | null)
+instruments?: (Instrument[] | null)
+}
+export interface ScreenResult {
+columns: TableColumn[]
+rows: unknown[][]
+total: number
+nextCursor: (string | null)
+scanned: number
+elapsedMs: number
+conditionCounts?: number[]
+groupBy?: (string | null)
+missingHistory?: (ScreenMissingHistory | null)
+}
+export interface ScreenMissingHistory {
+needed: number
+have: number
+total: number
+lookbackDays: number
+estimatedBytes: number
+estimatedSeconds: number
+start: string
+end: string
+symbols: string[]
+}
+export interface ScreenFileResult {
+file: FileRef
+columns: TableColumn[]
+total: number
+scanned: number
+elapsedMs: number
+conditionCounts?: number[]
+missingHistory?: (ScreenMissingHistory | null)
 }
 export interface WriteDataInput {
 operation: (Operation | ImportFolder | Operation1)
@@ -1534,6 +2006,77 @@ export interface RejectedRow {
 line: number
 reason: string
 }
+export interface WriteScreen {
+operation: (ScreenSave | ScreenSaveScript | ScreenMigrate | ScreenDelete)
+}
+export interface ScreenSave {
+op: "save"
+screenId?: (string | null)
+revision?: (number | null)
+name: string
+mode?: ("conditions" | "formula" | "draft")
+scope: ScreenScopeInput
+/**
+ * s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
+ */
+timeframe?: string
+conditions?: ({
+[k: string]: unknown
+}[] | null)
+formula?: (string | null)
+draftNote?: (string | null)
+legacyConditions?: (string[] | null)
+}
+export interface ScreenSaveScript {
+op: "save_script"
+screenId?: (string | null)
+revision?: (number | null)
+name: string
+scope: ScreenScopeInput
+/**
+ * s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
+ */
+timeframe?: string
+script: string
+}
+export interface ScreenMigrate {
+op: "migrate"
+workspaces?: ScreenMigrateWorkspace[]
+}
+export interface ScreenMigrateWorkspace {
+workspaceId: string
+screens?: ScreenMigrateRecord[]
+}
+export interface ScreenMigrateRecord {
+id: string
+name: string
+revision?: number
+mode?: ("conditions" | "formula" | "script" | "draft")
+scope: {
+[k: string]: unknown
+}
+/**
+ * s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
+ */
+timeframe?: string
+conditions?: ({
+[k: string]: unknown
+}[] | null)
+formula?: (string | null)
+script?: (string | null)
+draftNote?: (string | null)
+legacyConditions?: (string[] | null)
+updatedAt?: (number | null)
+}
+export interface ScreenDelete {
+op: "delete"
+screenId: string
+}
+export interface WriteScreen1 {
+screen?: (SavedScreenRecord | null)
+migrated?: (number | null)
+skipped?: (number | null)
+}
 export interface WriteSourceInput {
 operation: (Operation2 | Operation3 | Operation4 | Operation5 | Operation6 | Operation7)
 }
@@ -1574,6 +2117,104 @@ export interface WriteSourceOutput {
  */
 tests: Test[]
 changed: boolean
+}
+export interface WriteWatchlist {
+operation: (WatchlistCreate | WatchlistUpdate | WatchlistDelete | WatchlistMigrate)
+}
+export interface WatchlistCreate {
+op: "create"
+name: string
+sections?: (WatchlistSectionInput[] | null)
+}
+export interface WatchlistSectionInput {
+id?: (string | null)
+name?: (string | null)
+symbols?: (Symbol[] | null)
+instruments?: (Instrument[] | null)
+members?: (WatchlistMemberInput[] | null)
+}
+export interface WatchlistMemberInput {
+instrument?: (Instrument | null)
+symbol?: (string | null)
+}
+export interface WatchlistUpdate {
+op: "update"
+watchlistId: string
+revision: number
+name?: (string | null)
+sections?: (WatchlistSectionInput[] | null)
+add?: (WatchlistAddItem[] | null)
+remove?: (string[] | null)
+}
+export interface WatchlistAddItem {
+symbol?: (string | null)
+instrument?: (Instrument | null)
+section?: (string | null)
+}
+export interface WatchlistDelete {
+op: "delete"
+watchlistId: string
+}
+export interface WatchlistMigrate {
+op: "migrate"
+workspaces?: WatchlistMigrateWorkspace[]
+done?: boolean
+}
+export interface WatchlistMigrateWorkspace {
+workspaceId: string
+seeded?: boolean
+watchlists?: WatchlistRecord[]
+}
+export interface WatchlistRecord {
+id: string
+name: string
+revision: number
+sections: WatchlistSection[]
+}
+export interface WatchlistSection {
+id: string
+name: string
+members: WatchlistMember[]
+}
+export interface WatchlistMember {
+instrument: Instrument
+}
+export interface WriteWatchlist1 {
+watchlist?: (WatchlistSummary | null)
+migrated?: (number | null)
+skipped?: (number | null)
+}
+export interface FootprintSessionParams {
+instrument: Instrument
+/**
+ * s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
+ */
+timeframe?: string
+priceStep?: (number | null)
+imbalanceRatio?: number
+minImbalanceRun?: number
+environment?: (("production" | "testnet" | "demo") | null)
+}
+export interface FootprintSessionItem1 {
+type: "snapshot"
+bars: {
+[k: string]: unknown
+}[]
+sideKind: ("exchange" | "inferred")
+priceStep?: (number | null)
+}
+export interface FootprintSessionItem2 {
+type: "bar"
+bar: {
+[k: string]: unknown
+}
+closed: boolean
+priceStep?: (number | null)
+}
+export interface FootprintSessionItem3 {
+type: "status"
+state: ("subscribed" | "reconnecting" | "degraded" | "closed")
+problem: (Problem | null)
 }
 export interface QuotesStreamParams {
 /**
@@ -1692,6 +2333,21 @@ delayMinutes?: (number | null)
  */
 since: string
 }
+export interface WatchlistsStreamParams {
+
+}
+export interface WatchlistsStreamItem1 {
+type: "snapshot"
+watchlists: WatchlistRecord[]
+}
+export interface WatchlistsStreamItem2 {
+type: "watchlist"
+value: WatchlistRecord
+}
+export interface WatchlistsStreamItem3 {
+type: "watchlist_removed"
+id: string
+}
 export interface SourceDescriptor {
 name: string
 /**
@@ -1738,7 +2394,7 @@ required: boolean
 }
 
 export const MODULE = "market";
-export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "read_coverage", "read_data", "read_intelligence", "read_intelligence_archive", "read_option_chain", "read_quotes", "read_research", "read_series", "read_source", "scan_import", "write_data", "write_source"] as const;
+export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "launch_source", "read_coverage", "read_data", "read_event_body", "read_events", "read_footprint", "read_intelligence", "read_intelligence_archive", "read_option_chain", "read_quotes", "read_research", "read_screen", "read_series", "read_source", "read_watchlist", "scan_import", "screen", "write_data", "write_screen", "write_source", "write_watchlist"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = ["export", "fetch", "write_data", "write_source"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

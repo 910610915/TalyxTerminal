@@ -82,6 +82,13 @@
 .qx-data-foot { display: flex; align-items: center; gap: var(--tx-space-2); margin-top: var(--tx-space-3); padding-top: var(--tx-space-3); border-top: var(--tx-hairline) solid var(--tx-line); }
 .qx-search-host { height: min(560px, 70vh); display: flex; flex-direction: column; }
 .qx-search-host > [data-module-view] { flex: 1; min-height: 0; }
+.qx-search { display: flex; flex-direction: column; gap: var(--tx-space-2); height: 100%; min-height: 0; }
+.qx-search-results { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.qx-search-row { display: grid; grid-template-columns: minmax(90px, auto) minmax(0, 1fr) auto auto; align-items: center; gap: var(--tx-space-2); width: 100%; justify-content: start; text-align: left; }
+.qx-search-row[data-active="true"] { background: var(--tx-white-06); }
+.qx-search-sym { font-family: var(--tx-font-mono); color: var(--tx-text); }
+.qx-search-name { color: var(--tx-text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qx-search-venue { color: var(--tx-text-3); font-size: var(--tx-size-sm); }
 
 /* Parameters, generated from the code */
 .qx-params { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--tx-space-1) var(--tx-space-4); min-height: 38px; padding: var(--tx-space-1) var(--tx-space-3); border-bottom: var(--tx-hairline) solid var(--tx-line); background: var(--tx-white-02); }
@@ -191,6 +198,19 @@
 .qx-outcome .tx-metrics { grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); }
 /* A unit that does not fit goes under the number instead of being cut to a letter. */
 .qx-outcome .tx-metric dd { flex-wrap: wrap; }
+
+/* Dark-surface contrast for Checks threshold/scope labels (SDK defaults to --tx-text-4 which is faint on #0B0B0D). */
+.qx-page .tx-check-row .tx-ckneed,
+.qx-page .tx-checklist > header .tx-ckscope,
+.qx-page .tx-checklist .tx-ckgroup { color: var(--tx-text-2); }
+
+/* Protect narrow-screen parameter units (bars/ATR/%) and toolbar action buttons from clipping. */
+.qx-page .tx-affix { min-width: 78px; }
+.qx-page .tx-params-mini .tx-affix { min-width: 58px; }
+.qx-page .tx-affix > span { max-width: calc(100% - 28px); overflow: hidden; text-overflow: ellipsis; }
+.qx-page .tx-panelhead .tx-btn,
+.qx-page .tx-panelhead .tx-run,
+.qx-page .tx-panelhead .tx-seg button { flex-shrink: 0; white-space: nowrap; }
 @container qx (max-width: 860px) {
   .qx-wide { display: none; }
   .qx-chip-text { max-width: 180px; }

@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 from native import allocation_options as O
 from native import metrics as M
-from native.allocation_holdings import book_period, cost_bps
+from native.allocation_holdings import book_period, composite_benchmark, cost_bps
 from native.allocation_holdings import groups_of as groups_of
 from native.allocation_prices import risk_free_per_bar as risk_free_per_bar
 
@@ -364,7 +364,14 @@ def fit_period(window, settings, previous=None, benchmark=None, pin=None):
     assets = list(window.columns)
     started = time.perf_counter()
     status, note, fix = "optimal", "", None
-    y = {"y": benchmark.loc[window.index]} if benchmark is not None and needs_benchmark(settings) else {}
+    y = {}
+    if needs_benchmark(settings):
+        if benchmark is None:
+            raise SettingsError("This setting tracks a benchmark; set one", ["benchmark"])
+        aligned = benchmark.reindex(window.index)
+        if aligned.isna().any():
+            raise SettingsError("The benchmark has no price on some days of the tracking window", ["benchmark"])
+        y = {"y": aligned}
     model = estimator(settings, assets, previous=previous, benchmark=benchmark)
     integer = getattr(model, "solver", None) in ("SCIP", "HIGHS")
     covariance = None
@@ -385,7 +392,7 @@ def fit_period(window, settings, previous=None, benchmark=None, pin=None):
         weights = None
         try:
             model = estimator(relaxed_settings(settings), assets, previous=None, benchmark=benchmark)
-            model.fit(window, **({"y": benchmark.loc[window.index]} if settings.get("objective") == "benchmark_tracking" else {}))
+            model.fit(window, **(y if settings.get("objective") == "benchmark_tracking" else {}))
             problem = getattr(model, "problem_", None)
             text = str(getattr(problem, "status", "") or "")
             if text and text not in ("optimal", "optimal_inaccurate") and "optimal" not in text:
@@ -486,7 +493,7 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
     return {"periods": periods, "daily": daily, "gross": gross.loc[first_day:], "held": pd.DataFrame(holding, index=returns.index, columns=assets).loc[first_day:]}
 
 
-def metrics(daily, benchmark_daily=None, equal_daily=None, periods=(), annual=None, risk_free=0.0):
+def metrics(daily, benchmark_daily=None, equal_daily=None, periods=(), annual=None, risk_free=0.0, benchmark_label=None, benchmark_is_equal=False):
     """Whole-run numbers by Quant's one definition of each (`native/metrics.py`), on the run's daily returns (drifted, after costs) led by the starting capital.
     `annual` is the observations a year of the pool's returns (Market's calendar, or 52 and 12 aligned weekly and monthly). `risk_free` is the rate an
     observation, one for every return (a Series on the same days) or a number; None when it is unavailable, and the Sharpe is then empty, never taken against
@@ -500,32 +507,31 @@ def metrics(daily, benchmark_daily=None, equal_daily=None, periods=(), annual=No
            "sharpe": None if rate is None else M.sharpe(r, annual, rate), "maxDrawdown": M.equity_drawdown(equity),
            "turnover": M.finite(sum(p["turnover"] for p in periods if p["drifted"] is not None) / years) if years else None,
            "costDrag": M.finite(sum(p["cost"] for p in periods) / years) if years else None}
-    for name, other in (("vs6040", benchmark_daily), ("vsEqualWeight", equal_daily)):
-        if other is not None and len(other):
-            theirs = M.cagr(other.reindex(daily.index).fillna(0.0).to_numpy(float), annual)
-            out[name] = M.finite(grow - theirs) if grow is not None and theirs is not None else None
+    if benchmark_daily is not None and len(benchmark_daily):
+        aligned_b = benchmark_daily.reindex(daily.index).dropna()
+        if len(aligned_b):
+            mine_b = M.cagr(daily.loc[aligned_b.index].to_numpy(float), annual)
+            theirs_b = M.cagr(aligned_b.to_numpy(float), annual)
+            out["vsBenchmark"] = M.finite(mine_b - theirs_b) if mine_b is not None and theirs_b is not None else None
+    if benchmark_label is not None:
+        out["benchmarkLabel"] = benchmark_label
+    if benchmark_is_equal:
+        out["benchmarkIsEqual"] = True
+    if equal_daily is not None and len(equal_daily):
+        aligned_e = equal_daily.reindex(daily.index).dropna()
+        if len(aligned_e):
+            mine_e = M.cagr(daily.loc[aligned_e.index].to_numpy(float), annual)
+            theirs_e = M.cagr(aligned_e.to_numpy(float), annual)
+            out["vsEqualWeight"] = M.finite(mine_e - theirs_e) if mine_e is not None and theirs_e is not None else None
     return out
 
 
-def benchmark_daily(bars, weights, days, zones=None):
-    """The benchmark's return on each of the pool's `days` but the first (the index of its returns, aligned as they are): each column's last close on or before the
-    day, close to close, mixed by `weights` ({column: percent}; the columns need not be in the pool). None without weights. A benchmark with no price on the first
-    day raises SettingsError: the tracking would have nothing to follow there."""
-    if not weights:
-        return None
-    ordered = bars[bars["column"].isin(list(weights))].sort_values("label")
-    dates = pd.to_datetime(ordered["label"], unit="ms", utc=True)
-    session = dates.dt.tz_localize(None).dt.normalize()
-    for name, zone in (zones or {}).items():
-        selected = ordered["column"] == name
-        session.loc[selected] = dates.loc[selected].dt.tz_convert(zone).dt.tz_localize(None).dt.normalize()
-    closes = ordered.groupby([session, "column"])["close"].last().unstack("column")
-    levels = closes.reindex(closes.index.union(days)).ffill().reindex(days)
-    late = [name for name in weights if name not in levels.columns or pd.isna(levels[name].iloc[0])]
-    if late:
-        raise SettingsError(f"The benchmark has no price of {', '.join(late)} on {days[0]:%b} {days[0].day}, {days[0].year}, where the pool starts", ["benchmark"])
-    returns = levels.pct_change(fill_method=None).iloc[1:]
-    return sum(returns[name] * (weight / 100) for name, weight in weights.items())
+def benchmark_daily(bars, weights, days, zones=None, fx_columns=None):
+    """Unified composite benchmark return series on the pool's `days` (all but the first): calendar month-end close weight reset,
+    intra-month natural drift, zero transaction cost, FX-converted into the allocation's base currency. Returns None without weights;
+    does not fail when a constituent starts later than `days[0]` (days before the benchmark's common start are NaN)."""
+    series, _ = composite_benchmark(bars, weights, days, zones=zones, fx_columns=fx_columns)
+    return series
 
 
 def effective_assets(weights):
@@ -672,7 +678,10 @@ def fit_custom(window, estimator, previous=None, settings=None, benchmark=None):
     if custom_needs_benchmark(estimator):
         if benchmark is None:
             raise SettingsError("This estimator tracks a benchmark; set one", ["benchmark"])
-        y = {"y": benchmark.loc[window.index]}
+        aligned = benchmark.reindex(window.index)
+        if aligned.isna().any():
+            raise SettingsError("The benchmark has no price on some days of the tracking window", ["benchmark"])
+        y = {"y": aligned}
     model = clone(estimator)
     if previous is not None and hasattr(model, "set_params") and "previous_weights" in model.get_params(deep=False):
         model.set_params(previous_weights=np.asarray(previous, float))

@@ -88,6 +88,23 @@ const engineLabels: Record<string, string> = {
   "Max Winner": t("Max Winner"),
   "Min Loser": t("Min Loser"),
   "Min Winner": t("Min Winner"),
+  "Tail Ratio": t("Tail Ratio"),
+  "PnL (total)": t("PnL (total)"),
+  "PnL% (total)": t("PnL% (total)"),
+};
+const STYLE_NAMES: Record<string, string> = {
+  "Momentum": t("Momentum"),
+  "Reversal": t("Reversal"),
+  "Volatility": t("Volatility"),
+  "Residual volatility": t("Residual volatility"),
+  "Beta": t("Beta"),
+  "Liquidity": t("Liquidity"),
+  "Size": t.c("factor", "Size"),
+  "Value": t("Value"),
+  "Profitability": t("Profitability"),
+  "Growth": t("Growth"),
+  "Leverage": t("Leverage"),
+  "Dividend": t("Dividend"),
 };
 const engineValue = (name: string, value: number): string => /ratio|factor|kurtosis|skew/i.test(name) ? nf(value, 2) : /return|volatility/i.test(name) ? pc(value, 2) : nf(value, Math.abs(value) >= 100 ? 0 : 2);
 const toned = (name: string, value: number | null | undefined): ReactNode => value == null ? "—" : ["Total return", "CAGR", "Best day", "Worst day"].includes(rowName(name)) ? <span className={tone(value)}>{showRow(name, value)}</span> : showRow(name, value);
@@ -102,7 +119,8 @@ export function Summary({data, run, compared = []}: {data: any; run?: StrategyRu
     .filter(item => item.value !== null && item.group.startsWith("Engine") && !/sharpe|sortino|volatility|calmar|drawdown|profit factor|win rate|risk return|kurtosis|skew/i.test(item.name));
   const groups = [...new Set(engine.map(item => item.group))];
   const period = run ? `${dataToText(run.settings.data.since)} – ${dataToText(run.dataTo ?? run.settings.data.until)}, ` : "";
-  const rate = data.riskFree?.label ?? t("zero");
+  const rawRate = data.riskFree?.label;
+  const rate = !rawRate || rawRate === "zero" ? t("zero") : rawRate === "13-week T-bill" ? t("13-week T-bill") : rawRate;
   const label = run ? `#${run.number}` : t("This run");
   const extra = [[t("Win rate"), run?.stats?.winRate ?? tiles.winRate, (value: number) => pct(value, 1)], [t("Profit factor"), run?.stats?.profitFactor, (value: number) => nf(value, 2)]] as const;
   return <>
@@ -131,7 +149,7 @@ export function Summary({data, run, compared = []}: {data: any; run?: StrategyRu
 const day = (value: unknown): string | undefined => typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value) ? dayText(value.slice(0, 10)) : typeof value === "string" ? value : undefined;
 export function EquitySection({data, missing, picking, title = t("Equity and drawdowns"), onDrawdown, multi}: {data: any; missing: Record<string, string>; picking?: Picking[]; title?: string; multi?: boolean; onDrawdown?(span: {n: number; from: number; to: number}): void}) {
   const equity = data.figures?.equity && !("unavailable" in data.figures.equity) ? withPicking(data.figures.equity, picking) : data.figures?.equity;
-  return <><TxRegionHead title={title} sub={data.benchmarkLabel ? t("against {benchmarkLabel}", { benchmarkLabel: data.benchmarkLabel }) : undefined} />
+  return <><TxRegionHead title={title} sub={data.benchmarkLabel ? t("against {benchmarkLabel}", { benchmarkLabel: benchNames(data.benchmarkLabel).short }) : undefined} />
     <Fig fig={equity} why={missing.equity} label={t("Equity")} size="m" /><Fig fig={data.figures?.drawdown} why={missing.drawdown} label={t("Underwater")} size="dd" />
     {data.drawdowns?.length > 0 && <Block title={t("Worst drawdowns")}><Grid head={["#", t("Depth"), t("Peak"), t("Trough"), t("Recovered"), t("Days"), ""]} left={[0, 2, 3, 4, 6]} rows={data.drawdowns.map((row: any, at: number) => [at + 1, pc(row.depth ?? row.drawdown, 1), day(row.peak) ?? mdy(row.from ?? row.start), day(row.trough) ?? mdy(row.to ?? row.end), day(row.recovered) ?? <span key="r" className="fx-t3">{t("not yet")}</span>, row.days ?? "",
       onDrawdown ? <button key="go" type="button" className="tx-btn qx-dd-go" data-variant="quiet" data-size="sm" title={(multi ? t("Show the rebalances in this drawdown") : t("Show the trades in this drawdown"))} onClick={() => onDrawdown({n: at + 1, from: Date.parse(String(row.peak).slice(0, 10) + "T00:00:00Z"), to: Date.parse(String(row.recovered ?? row.trough).slice(0, 10) + "T23:59:59Z")})}>{multi ? t("Rebalances") : t("Trades")} <TxIcon name="chevron" /></button> : ""])} /></Block>}</>;
@@ -149,10 +167,10 @@ export function Periods({data, onPeriod, multi}: {data: any; onPeriod?(stretch: 
   const table = (data.table ?? []) as {year: number; months: (number | null)[]; total: number | null; benchmark: number | null}[];
   const top = Math.max(0, ...table.flatMap(row => row.months.map(value => Math.abs(value ?? 0))));
   return <><div className="qx-grid2 qx-periods"><Sec title={t("Annual returns")}><Fig fig={data.figures?.yearly} label={t("Annual returns")} size="s" /></Sec>
-    <Sec title={t("Monthly returns")} sub="%"><div className="fx-rtable"><table className="fx-g qx-heat" aria-label={t("Monthly returns")}><thead><tr><th />{months.map(name => <th key={name}>{name}</th>)}<th>{t("Year")}</th><th>{benchNames(data.benchmarkLabel).short}</th></tr></thead>
+    <Sec title={t("Monthly returns")} sub="%">{table.length === 0 ? <Why text={t("Not enough data in this range to show monthly returns")} /> : <div className="fx-rtable"><table className="fx-g qx-heat" aria-label={t("Monthly returns")}><thead><tr><th />{months.map(name => <th key={name}>{name}</th>)}<th>{t("Year")}</th><th>{benchNames(data.benchmarkLabel).short}</th></tr></thead>
       <tbody>{table.map(row => <tr key={row.year}><th className="l">{cell(String(row.year), String(row.year), String(row.year), Date.UTC(row.year, 0, 1), Date.UTC(row.year + 1, 0, 1))}</th>
         {row.months.map((value, at) => value == null ? <td key={at} /> : <td key={at} style={heat(value, top)} title={pc(value, 2)}>{cell(sgn(value * 100, 1), `${months[at]} ${row.year} ${pc(value, 2)}`, `${months[at]} ${row.year}`, Date.UTC(row.year, at, 1), Date.UTC(row.year, at + 1, 1))}</td>)}
-        <td>{sgnCell(row.total == null ? null : row.total * 100, 1, "%")}</td><td className="fx-t3">{row.benchmark == null ? "" : sgn(row.benchmark * 100, 1) + "%"}</td></tr>)}</tbody></table></div></Sec></div>
+        <td>{sgnCell(row.total == null ? null : row.total * 100, 1, "%")}</td><td className="fx-t3">{row.benchmark == null ? "" : sgn(row.benchmark * 100, 1) + "%"}</td></tr>)}</tbody></table></div>}</Sec></div>
     </>;
 }
 export function Rolling({data, bench}: {data: any; bench?: string | null}) {
@@ -179,7 +197,7 @@ export function TradesSection({data, onTrade, multi, compared = []}: {data: any;
   const stat = (key: string, show: (value: any) => ReactNode) => (stats: any) => stats?.[key] == null ? "—" : show(stats[key]);
   const row = (label: string, show: (stats: any) => ReactNode): ReactNode[] => [label, ...cells(show)];
   return <>
-    <Sec title={multi ? t("Positions") : t("Trades")} sub={multi ? t("round trips: entry to exit or side change, net of their own costs") : t("closed round trips")}><Grid head={[multi ? t("Round trips") : t("Statistics"), "All", t.c("position side", "Long"), t.c("position side", "Short"), ...compared.map(other => t("{label}, all", { label: other.label }))]} rows={[
+    <Sec title={multi ? t("Positions") : t("Trades")} sub={multi ? t("round trips: entry to exit or side change, net of their own costs") : t("closed round trips")}><Grid head={[multi ? t("Round trips") : t("Statistics"), t("All"), t.c("position side", "Long"), t.c("position side", "Short"), ...compared.map(other => t("{label}, all", { label: other.label }))]} rows={[
       row(t("Trades"), stat("trades", value => nf(value, 0))), row(t("Net P&L"), stat("pnl", value => money(value))), row(t("Win rate"), stat("winRate", value => pct(value, 1))), row(t("Profit factor"), stat("profitFactor", value => nf(value, 2))),
       row(t("Payoff, average win ÷ loss"), stat("payoff", value => nf(value, 2))), row(t("Average win"), stat("averageWin", value => money(value))), row(t("Average loss"), stat("averageLoss", value => money(value))), row(t("Expectancy a trade"), stat("expectancy", value => money(value))),
       ...(["largestWin", "largestLoss"] as const).map(key => [key === "largestWin" ? t("Largest win") : t("Largest loss"), ...[split.all, split.long, split.short].map(stats => win(stats?.[key], true)),
@@ -256,8 +274,8 @@ export function InstrumentsSection({data}: {data: any}) {
     <Block title={t("Cumulative P&L by contract")}><Fig fig={data.figures?.cumulative} label={t("Cumulative P&L")} size="m" /></Block></>;
 }
 export function StyleSection({data}: {data: any}) {
-  return <><div className="qx-sub"><TxTag tone="muted">{data.version}</TxTag></div><Grid head={[t("Style"), t("Exposure"), t("Contribution a year")]} left={[0]}
-    rows={[...(data.exposures ?? []).map((row: any) => [row.style, num(row.exposure, 2), row.contribution == null ? "—" : pc(row.contribution, 1)]), [t("Specific"), "", data.specific == null ? "—" : pc(data.specific, 1)]]} /></>;
+  return <><div className="qx-sub"><TxTag tone="muted">{data.version === "Styles v1" ? t("Styles v1") : data.version}</TxTag></div><Grid head={[t("Style"), t("Exposure"), t("Contribution a year")]} left={[0]}
+    rows={[...(data.exposures ?? []).map((row: any) => [STYLE_NAMES[String(row.style)] ?? row.style, num(row.exposure, 2), row.contribution == null ? "—" : pc(row.contribution, 1)]), [t("Specific"), "", data.specific == null ? "—" : pc(data.specific, 1)]]} /></>;
 }
 export function CostsSection({data, number, onCapacity}: {data: any; number?: number; onCapacity?(): void}) {
   const rows = (data.breakdown ?? []) as {name: string; amount: number; shareOfGross: number | null; shareOfCapital: number | null; off?: boolean}[];

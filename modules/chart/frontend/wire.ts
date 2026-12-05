@@ -26,6 +26,24 @@ export interface Appearance {
   background?: string; vertGrid?: boolean; horzGrid?: boolean; watermark?: boolean;
 }
 
+export interface FootprintSettings {
+  mode?: "auto" | "trades";
+  cluster?: "bidAsk" | "delta" | "profile" | "deltaProfile";
+  step?: number | null;
+  poc?: boolean;
+  stacked?: boolean;
+  imbalanceRatio?: number;
+  minImbalanceRun?: number;
+  showCandle?: boolean;
+}
+
+export interface EventMarksSettings {
+  enabled?: boolean;
+  corporate?: boolean;
+  earnings?: boolean;
+  macro?: boolean;
+}
+
 /** The frontend's presentation of one chart; the backend stores it and never reads it. */
 export interface Display {
   timeZone?: string;
@@ -40,6 +58,10 @@ export interface Display {
   alertLine?: { color?: string; width?: number; style?: "solid" | "dashed" | "dotted" };
   /** Chart settings › Status line: what the legend shows (all shown when left out). */
   statusLine?: { title?: boolean; ohlc?: boolean; change?: boolean; volume?: boolean; indicatorArguments?: boolean; indicatorValues?: boolean };
+  /** Volume footprint display settings (when chartType is "footprint"). */
+  footprint?: FootprintSettings;
+  /** Chart settings › Events: bottom-of-pane event badges (all on by default). */
+  events?: EventMarksSettings;
   [key: string]: unknown;
 }
 
@@ -115,10 +137,6 @@ export interface Alert extends AlertSpec {
 export interface Fired { id: string; alertId: string; at: number; barTime: number; instrumentId: string; symbol: string; message: string; value?: number | null; delivered: Record<string, "sent" | "failed"> }
 export interface Section { id: string; name: string; members: { instrument: Instrument }[] }
 export interface Watchlist { id: string; name: string; revision: number; sections: Section[] }
-export interface ScreenRow { instrument: Instrument; matched: boolean; values: Record<string, number | null>; barTime: number | null; error?: string | null }
-export interface ScreenRun { runId: string; state: "running" | "completed" | "cancelled" | "failed"; startedAt: number; finishedAt: number | null; done: number; total: number; rows: ScreenRow[]; error?: string | null }
-export interface ScreenSpec { name: string; scope: { kind: "instruments"; instruments: Instrument[] } | { kind: "watchlist"; watchlistId: string }; timeframe: string; conditions: Condition[] }
-export interface Screen extends ScreenSpec { id: string; revision: number; lastRun?: ScreenRun | null }
 export interface Template { id: string; kind: "indicators" | "chart" | "drawing"; name: string; content: Record<string, unknown> }
 /** The indicator processes and Chart's database; anything but ok is shown in the status bar. */
 export interface Health {
@@ -136,7 +154,7 @@ export interface Routes {
   "/charts/open": [{ chartId: string }, ChartState];
   /** Which chart of this workspace stands for each chart a panel names (a copied workspace's panels name the original's). */
   "/charts/adopt": [{ chartIds: string[] }, { charts: Record<string, string> }];
-  "/charts/create": [{ instrumentId?: string; timeframe?: string; importId?: string; copyOf?: string }, ChartState];
+  "/charts/create": [{ instrumentId?: string; timeframe?: string; priceBasis?: "last" | "mark" | "index"; importId?: string; copyOf?: string }, ChartState];
   "/charts/commit": [{ chartId: string; baseRevision: number; commands: Command[] }, ChartState];
   "/charts/undo": [{ chartId: string }, ChartState];
   "/charts/redo": [{ chartId: string }, ChartState];
@@ -157,13 +175,6 @@ export interface Routes {
   "/alerts/state": [{ alertId: string; revision: number; state: "active" | "paused" }, Alert];
   "/alerts/delete": [{ alertId: string }, Empty];
   "/alerts/log": [{ alertId?: string; before?: number; limit?: number }, { events: Fired[]; next: number | null }];
-  "/watchlists/create": [{ name: string; sections?: Section[] }, Watchlist];
-  "/watchlists/update": [{ watchlistId: string; revision: number; name?: string; sections?: Section[] }, Watchlist];
-  "/watchlists/delete": [{ watchlistId: string }, Empty];
-  "/screens/save": [{ screenId?: string; revision?: number; spec: ScreenSpec }, Screen];
-  "/screens/run": [{ screenId: string }, Screen];
-  "/screens/cancel": [{ screenId: string }, Screen];
-  "/screens/delete": [{ screenId: string }, Empty];
   "/templates/save": [{ templateId?: string; kind: Template["kind"]; name: string; content: Record<string, unknown> }, Template];
   "/templates/delete": [{ templateId: string }, Empty];
 }
@@ -172,7 +183,8 @@ export interface Routes {
 
 export interface BarColumnsItem { time: number[]; closeTime: number[]; open: number[]; high: number[]; low: number[]; close: number[]; volume: (number | null)[]; sourceTime?: number[] }
 export type MarketState = "connecting" | "live" | "delayed" | "history_only" | "market_closed" | "recovering" | "failed";
-export interface MarketProblem { program?: string | null; code: string; message: string; sourceId?: string | null; status?: number | null; retryAt?: string | null }
+export interface ProblemRemedy { label: string; action: string; input?: Record<string, unknown> }
+export interface MarketProblem { program?: string | null; code: string; message: string; sourceId?: string | null; status?: number | null; retryAt?: string | null; remedy?: ProblemRemedy | null }
 
 export type ChartItem =
   | { type: "document"; revision: number; document: ChartDocument; drawingGroup: string; canUndo: boolean; canRedo: boolean }
@@ -188,12 +200,12 @@ export type ChartItem =
 // ── workspace stream (`chart.workspace`) ─────────────────────────────────
 
 export type WorkspaceItem =
-  | { type: "snapshot"; alerts: Alert[]; watchlists: Watchlist[]; screens: Screen[]; templates: Template[]; alertDefaults: AlertDefaults; health: Health }
+  | { type: "snapshot"; alerts: Alert[]; templates: Template[]; alertDefaults: AlertDefaults; health: Health }
   | ({ type: "health" } & Health)
   | { type: "alert_defaults"; value: AlertDefaults }
   | { type: "chart"; chartId: string; revision: number; saved: boolean }
-  | { type: "alert"; value: Alert } | { type: "watchlist"; value: Watchlist } | { type: "screen"; value: Screen } | { type: "template"; value: Template }
-  | { type: "alert_removed" | "watchlist_removed" | "screen_removed" | "template_removed"; id: string }
+  | { type: "alert"; value: Alert } | { type: "template"; value: Template }
+  | { type: "alert_removed" | "template_removed"; id: string }
   | { type: "fired"; event: Fired }
   | { type: "catalog" };
 

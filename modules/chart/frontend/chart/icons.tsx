@@ -6,7 +6,7 @@ import type { ChartType } from "../engine/mainSeries";
 
 export type ChartGlyphName =
   | "layout" | "replay" | "return-live" | "step-forward" | "templates" | "unlock" | "zoom-in" | "zoom-out"
-  | "brush-tools" | "cursor-cross" | "cursor-dot" | "cursor-arrow" | "remove-drawings" | "keep-drawing" | "object-tree" | "watchlist-rail" | "data-window";
+  | "brush-tools" | "cursor-cross" | "cursor-dot" | "cursor-arrow" | "remove-drawings" | "keep-drawing" | "object-tree" | "watchlist-rail" | "data-window" | "dom-ladder";
 
 const GLYPHS: Record<ChartGlyphName, ReactNode> = {
   layout: <><rect x="3" y="3" width="12" height="12" rx="1" /><path d="M9 3v12M3 9h12" /></>,
@@ -26,6 +26,7 @@ const GLYPHS: Record<ChartGlyphName, ReactNode> = {
   "object-tree": <><path d="M4 3v12M4 6h5M4 12h5" /><rect x="10" y="4" width="5" height="4" /><rect x="10" y="10" width="5" height="4" /></>,
   "watchlist-rail": <><path d="M3 4h12M3 9h12M3 14h12" /><path d="M13 2.5v3" /></>,
   "data-window": <><rect x="3" y="3" width="12" height="12" rx="1" /><path d="M3 7h12M8 7v8" /></>,
+  "dom-ladder": <><path d="M3 4h6M3 7h9M3 10h7M3 13h4" /><path d="M15 4h-2M15 7h-2M15 10h-4M15 13h-6" /></>,
 };
 
 const TYPE_GLYPHS: Record<ChartType, ReactNode> = {
@@ -46,6 +47,7 @@ const TYPE_GLYPHS: Record<ChartType, ReactNode> = {
   kagi: <polyline points="3,14 3,7 7,7 7,11 11,11 11,3 15,3 15,9" />,
   point_figure: <><path d="m3 4 3 3M6 4 3 7M3 9l3 3M6 9l-3 3" /><circle cx="12" cy="6" r="2" /><circle cx="12" cy="11" r="2" /></>,
   range: <><rect x="3" y="9" width="3" height="5" /><rect x="7.5" y="6" width="3" height="5" fill="currentColor" /><rect x="12" y="3" width="3" height="5" /></>,
+  footprint: <><path d="M3.5 3v12" /><rect x="2.5" y="5.5" width="2" height="7" fill="currentColor" stroke="none" /><path d="M6.5 4.5h9M6.5 7.5h7M6.5 10.5h9M6.5 13.5h6" /></>,
 };
 
 const TOOL_PATHS = {

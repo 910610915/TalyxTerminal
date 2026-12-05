@@ -44,6 +44,16 @@ module = Module("market")
 log = logging.getLogger("talyx.market")
 market = None  # the running Market, set when the process starts
 
+module.setting(
+    "autoUpdate",
+    bool,
+    True,
+    title="Auto-update local data",
+    description="Keep stored market data up to date in the background (skips usage-billed sources and live recordings).",
+    global_only=True,
+    group="Data",
+)
+
 
 def _value(model) -> dict:
     """Market's code reads requests as the JSON it was sent."""
@@ -61,10 +71,13 @@ async def upgrade_member_dates(ctx):
         members = DocumentStore(research, "members")
         for index in members.ids():
             doc = members.read(index)
-            if doc["source"] == "sp500_history":
+            if not doc:
+                continue
+            src = doc.get("source")
+            if src == "sp500_history":
                 localize_sp500_dates(doc["rows"])
                 members.write(index, doc)
-            elif doc["source"] == "tushare":
+            elif src == "tushare":
                 weights = research / "weights"
                 weights.mkdir(exist_ok=True)
                 (members.root / f"{index}.json").replace(weights / f"{index}.json")
@@ -149,13 +162,34 @@ async def upgrade_v5_bad_caches(ctx):
     await asyncio.to_thread(upgrade)
 
 
+async def upgrade_v6_watchlist_migration(ctx):
+    """On upgrade of an existing v5 database, pause Market's default watchlist seeding until Chart migrates
+    existing watchlists. Fresh 0.3.0 installs have no identity.sqlite yet and seed directly in Market."""
+    from .watchlists import MIGRATION_PENDING_KEY
+    from .workspace_store import WorkspaceStore
+
+    root = Path((await ctx.platform.storage())["dataDir"])
+
+    def upgrade():
+        if not (root / "identity.sqlite").is_file():
+            return
+        store = WorkspaceStore(root / "workspace.sqlite")
+        try:
+            store.set_meta(MIGRATION_PENDING_KEY, "1")
+        finally:
+            store.close()
+
+    await asyncio.to_thread(upgrade)
+
+
 module.data_format(
-    5,
+    6,
     {
         2: upgrade_member_dates,
         3: upgrade_databento_dataset,
         4: upgrade_yahoo_prices,
         5: upgrade_v5_bad_caches,
+        6: upgrade_v6_watchlist_migration,
     },
 )
 
@@ -164,22 +198,47 @@ module.data_format(
 class SourceChanges:
     @staticmethod
     async def list(call_ids, run_id):
-        return market.registry.preferences.list(call_ids, run_id)
+        source_items = market.registry.preferences.list(call_ids, run_id)
+        workspace_items = market.workspace_store.list_changes(call_ids, run_id)
+        return [*source_items, *workspace_items]
 
     @staticmethod
     async def revert(call_id, direction):
+        if market.workspace_store.has_change(call_id):
+            applied = market.workspace_store.revert_change(call_id, direction)
+            for workspace, kind, object_id, value in applied:
+                if kind == "watchlist":
+                    if value is None:
+                        market.watchlists.publish(workspace, {"type": "watchlist_removed", "id": object_id})
+                    else:
+                        market.watchlists.publish(workspace, {"type": "watchlist", "value": value})
+            return
         await market.admin.revert(call_id, direction)
+
+
+@module.on_copy_workspace
+async def copy_workspace(source: str, copy: str) -> None:
+    wl_map = market.watchlists.copy_workspace(source, copy)
+    market.screens.copy_workspace(source, copy, wl_map)
 
 
 @module.on_delete_workspace
 async def delete_workspace(workspace: str, *, preview: bool) -> list[str]:
     jobs = [job for job in market.jobs.jobs.values() if job.record["workspaceId"] == workspace]
     if preview:
-        return [f"Market fetch history ({len(jobs)} jobs)"] if jobs else []
+        items = []
+        if jobs:
+            items.append(f"Market fetch history ({len(jobs)} jobs)")
+        items.extend(market.watchlists.delete_workspace(workspace, preview=True))
+        items.extend(market.screens.delete_workspace(workspace, preview=True))
+        return items
     await market.jobs.workspace_closed(workspace)
     for job in jobs:
         (market.jobs.root / (job.id + ".json")).unlink(missing_ok=True)
         market.jobs.jobs.pop(job.id)
+    market.watchlists.delete_workspace(workspace, preview=False)
+    market.screens.delete_workspace(workspace, preview=False)
+    market.workspace_store.clear_workspace(workspace)
     market.registry.preferences.forget(workspace)
     return []
 
@@ -200,10 +259,14 @@ async def start(ctx: Context) -> None:
     from .exchange_limits import ExchangeProfiles
     from .sources import official
 
-    rest_profiles.use(ExchangeProfiles())
+    profiles = ExchangeProfiles()
+    rest_profiles.use(profiles)
     # Opening the stores reads the identity database, the sources' settings and every fetch job's record (hundreds
     # of kilobytes each): in a worker too.
     market = await asyncio.to_thread(Market, ctx, Path(directories["dataDir"]))
+    profiles.set_route_resolver(market.egress.resolve_route)
+    if directories.get("userDir") and hasattr(market, "screens"):
+        market.screens.set_user_dir(Path(directories["userDir"]))
     for source in {id(entry.source): entry.source for entry in market.registry.entries.values()}.values():
         module.implement("market.data_source", source.id, **official.handlers(source))
     ctx.watch_extensions("data_source", market.extensions_changed)
@@ -233,6 +296,8 @@ async def open_workspaces(ctx: Context, jobs):
     for workspace in await ctx.platform.open_workspaces():
         jobs.open_workspaces.add(workspace)
         jobs.workspace_opened(workspace)
+        if market is not None:
+            market.watchlists.seed_if_needed(workspace)
     return changes
 
 
@@ -242,8 +307,12 @@ async def follow_workspaces(jobs, changes) -> None:
             if change["kind"] == "opened":
                 jobs.open_workspaces.add(change["workspaceId"])
                 jobs.workspace_opened(change["workspaceId"])
+                if market is not None:
+                    market.watchlists.seed_if_needed(change["workspaceId"])
             elif change["kind"] == "closed":
                 jobs.open_workspaces.discard(change["workspaceId"])
+                if hasattr(jobs, "workspace_closed"):
+                    await jobs.workspace_closed(change["workspaceId"])
     except ContractError as exc:
         # The Host ends platform streams before it stops the module processes.
         if (exc.code, exc.message) != ("unavailable", "TALYX is closing"):
@@ -296,6 +365,8 @@ def routes(ctx: Context):
             "unauthorized": 401,
             "permission_denied": 403,
             "forbidden": 403,
+            "payment_required": 402,
+            "local_program_off": 503,
             "rate_limited": 429,
             "source_unavailable": 503,
             "network_unreachable": 503,
@@ -395,9 +466,11 @@ async def read_research(input: inputs.Research, call: Call) -> outputs.Research:
     window's first day and each quarter end, so a change shows at most a quarter late; elsewhere the source's rows,
     start empty when the source gives none), shares,
     financials (source concept names in metrics; FY or FQ),
-    market_cap, earnings_dates, factors. asOf hides what was published after that time. Each meta item has the
-    revision of what it read, which moves when the source answered differently or more was stored (as a series'
-    revision does). Pages by size: follow nextCursor."""
+    market_cap, earnings_dates, factors, dragon_tiger, margin, sectors (CN industry/concept boards via boardKind,
+    or one board's constituent stocks via sector), breadth (advancing/declining/flat & turnover for market),
+    crypto_categories, crypto_global (total cap & BTC dominance). asOf hides what was published after that time.
+    Each meta item has the revision of what it read, which moves when the source answered differently or more was
+    stored (as a series' revision does). Pages by size: follow nextCursor."""
     return await market.public.research(_value(input))
 
 
@@ -457,16 +530,42 @@ async def downloads(input: inputs.Downloads, call: Call) -> outputs.Downloads | 
     return await market.public.downloads(_value(input), call.workspace_id)
 
 
-@module.action(effects=["write", "external"], task=True, examples=[
-    {"symbols": ["AAPL", "MSFT"], "data": [{"kind": "bars", "timeframe": "1d"}], "start": "2015-01-01"},
-    {"index": {"symbol": "^GSPC"}, "data": [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}], "start": "2018-01-01"},
-    {"symbols": ["binance:BTC/USDT"], "data": [{"kind": "bars", "timeframe": "1m"}], "start": "2024-01-01"}])
+@module.action(
+    effects={
+        "path": "billing",
+        "branches": {
+            "free": {"effects": ["write", "external"]},
+            "paid": {"effects": ["write", "external", "funds"]},
+        },
+    },
+    task=True,
+    errors=["invalid_input", "not_found", "insufficient_space", "payment_required"],
+    examples=[
+        {"symbols": ["AAPL", "MSFT"], "data": [{"kind": "bars", "timeframe": "1d"}], "start": "2015-01-01"},
+        {"index": {"symbol": "^GSPC"}, "data": [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}], "start": "2018-01-01"},
+        {"symbols": ["binance:BTC/USDT"], "data": [{"kind": "bars", "timeframe": "1m"}], "start": "2024-01-01"},
+    ],
+)
 async def fetch(input: inputs.Fetch, call: Call) -> m.FetchOutput:
-    """Download what is missing locally for symbols or an index's members (every member for its time in the index;
-    index.at for one day's members) over start..end, both included, as a long task: the result comes when it ends,
-    with what was stored and what failed and why. Use it before reading many instruments or long histories
-    (read_data says fill_too_large). A fetch started again after an interruption continues where it stopped."""
+    """Download what is missing locally for symbols, an index's members, or a whole market over start..end, both
+    included, as a long task: the result comes when it ends, with what was stored and what failed and why. Use it
+    before reading many instruments or long histories (read_data says fill_too_large). billing="free" (default) refuses
+    usage-billed history with payment_required; pass billing="paid" to authorize usage-billed requests. A fetch started
+    again after an interruption continues where it stopped."""
     return await market.public.fetch(_value(input), call)
+
+
+@module.action(
+    "launch_source",
+    effects=["external"],
+    callers=["user"],
+    errors=["invalid_input", "not_found", "unsupported"],
+    examples=[{"source": "mt5"}],
+)
+async def launch_source(input: inputs.LaunchSource, call: Call) -> outputs.LaunchSourceResult:
+    """Start a local program configured for a data source (such as MetaTrader 5), detached so it keeps running if
+    Market restarts or TALYX closes."""
+    return await market.launch_source(input.source, terminal_path=input.terminalPath)
 
 
 @module.action(effects=["write"], task=True, examples=[
@@ -546,6 +645,101 @@ async def write_source(input: m.WriteSourceInput, call: Call) -> m.WriteSourceOu
     return await market.admin.write(_value(input), call)
 
 
+@module.action(effects=["read"], errors=['invalid_input', 'not_found'],
+               examples=[{'view': 'list'}, {'view': 'one', 'watchlistId': 'wl-1', 'includeQuotes': False}])
+async def read_watchlist(input: inputs.ReadWatchlist, call: Call) -> outputs.WatchlistList | outputs.WatchlistDetail:
+    """view=list: watchlists in this workspace with section counts. view=one: one watchlist's members with
+    resolved instruments and (when includeQuotes is true) current quotes, paged by cursor."""
+    return await market.watchlists.read_action(_value(input), call.workspace_id)
+
+
+@module.action(effects={"path": "operation.op", "branches": {
+    "create": {"effects": ["write"]},
+    "update": {"effects": ["write"], "target": "operation.watchlistId"},
+    "delete": {"effects": ["delete"], "target": "operation.watchlistId"},
+    "migrate": {"effects": ["write"]},
+}}, errors=['invalid_input', 'not_found', 'conflict'],
+               examples=[{'operation': {'op': 'create', 'name': 'Core', 'sections': [{'name': 'Stocks', 'symbols': ['AAPL', 'NVDA']}]}}])
+async def write_watchlist(input: inputs.WriteWatchlist, call: Call) -> outputs.WriteWatchlist:
+    """Create, update (rename, replace sections, or add/remove symbols with revision), delete, or idempotently
+    migrate watchlists in Market."""
+    return await market.watchlists.write_action(_value(input), call.workspace_id, call=call)
+
+
+@module.action(effects=["read"], errors=['invalid_input', 'not_found'],
+               examples=[{'view': 'list'}, {'view': 'one', 'screenId': 'sc-1'}])
+async def read_screen(input: inputs.ReadScreen, call: Call) -> outputs.ScreenList | outputs.ScreenDetail:
+    """view=list: saved screens in this workspace. view=one: one saved screen's full definition (conditions,
+    formula, script, or migrated draft)."""
+    return await market.screens.read_action(_value(input), call.workspace_id)
+
+
+@module.action(effects={"path": "operation.op", "branches": {
+    "save": {"effects": ["write"], "target": "operation.screenId"},
+    "save_script": {"effects": ["write", "code"], "target": "operation.screenId"},
+    "migrate": {"effects": ["write"]},
+    "delete": {"effects": ["delete"], "target": "operation.screenId"},
+}}, errors=['invalid_input', 'not_found', 'conflict'],
+               examples=[{'operation': {'op': 'save', 'name': 'Above SMA200', 'mode': 'formula', 'scope': {'kind': 'market', 'market': 'US'}, 'timeframe': '1d', 'formula': 'close > sma(close, 200)'}}])
+async def write_screen(input: inputs.WriteScreen, call: Call) -> outputs.WriteScreen:
+    """Save a condition/formula/draft screen (op=save), save a Python screen script (op=save_script), migrate
+    legacy screens (op=migrate), or delete a saved screen (op=delete)."""
+    return await market.screens.write_action(_value(input), call.workspace_id, call=call)
+
+
+@module.action(
+    effects={
+        "path": "mode",
+        "branches": {
+            "conditions": {"effects": ["read"]},
+            "formula": {"effects": ["read"]},
+            "script": {"effects": ["read", "code"]},
+        },
+    },
+    errors=["invalid_input", "not_found", "timeout", "too_large"],
+    examples=[
+        {"mode": "formula", "scope": {"kind": "market", "market": "CN"}, "formula": "close > sma(close, 200) and roe > 15"},
+        {"mode": "conditions", "presetId": "preset:cn_limit_up"},
+        {"mode": "script", "scope": {"kind": "market", "market": "CN"}, "script": "SCREEN = {'lookback_days': 60, 'fields': ['close'], 'adjusted': True}\ndef screen(m): return [s for s in m.instruments if len(s.close) and s.close[-1] > 10]"},
+    ],
+)
+async def screen(input: inputs.RunScreen, call: Call) -> outputs.ScreenResult | outputs.ScreenFileResult:
+    """Run a full-market screen by conditions, formula, or Python script (or presetId/screenId). Technical
+    indicators run on adjusted series (CN split_dividend, US/HK split); direct price levels use raw prices;
+    financials enforce knownAt <= asOf. Supported fields include OHLCV/liquidity, order flow (buyVolume,
+    sellVolume, delta), valuation/margin (market_cap, float_cap, pe, pb, roe, financing_net_buy), and crypto
+    derivatives/supply (funding_8h, oi, fdv). Returns compact paged rows (<= 20,000 chars) or a Parquet file
+    reference when format='file'."""
+    return await market.screener.run(_value(input), call.workspace_id)
+
+
+@module.action(
+    "read_events",
+    effects=["read"],
+    errors=["invalid_input", "not_found", "too_large"],
+    examples=[
+        {"symbol": "AAPL", "kinds": ["actions", "earnings", "filings"]},
+        {"kinds": ["macro", "central_bank"], "minImportance": 3},
+    ],
+)
+async def read_events(input: inputs.ReadEvents, call: Call) -> outputs.EventsPage:
+    """Query corporate actions (D/S), earnings (E with actual/estimate EPS, revenue, net income, YoY),
+    instrument-linked filings & news, and macro/central-bank calendar events by symbol, instrumentId,
+    watchlistId, and time window. Powers Chart K-line bottom event marks and AI research."""
+    return await market.intel.read_events(_value(input), call.workspace_id)
+
+
+@module.action(
+    "read_event_body",
+    effects=["read"],
+    errors=["invalid_input", "not_found"],
+    examples=[{"eventId": "ev_0123456789abcdef"}],
+)
+async def read_event_body(input: inputs.ReadEventBody, call: Call) -> outputs.EventBody:
+    """Fetch full text of an announcement, filing, or news item on demand (bounded local LRU cache)."""
+    return await market.intel.read_event_body(input.eventId)
+
+
 # ── streams ──────────────────────────────────────────────────────────────────
 
 @module.stream()
@@ -561,6 +755,32 @@ async def quotes(params: m.QuotesStreamParams, call: Call) -> AsyncIterator[m.Qu
     """Quotes of a set of instruments: the first item carries all, then only those that changed, at most four
     items a second."""
     async for item in market.quotes.open(_value(params)):
+        yield item
+
+
+@module.action(
+    "read_footprint",
+    effects=["read"],
+    errors=["invalid_input", "not_found"],
+    examples=[{"symbol": "binance:BTC/USDT:USDT", "timeframe": "1m", "priceStep": 10.0}],
+)
+async def read_footprint(input: inputs.ReadFootprint, call: Call) -> outputs.FootprintResult:
+    """Build footprint cluster bars (price levels, buy/sell volume, POC, Delta, diagonal imbalances and continuous
+    imbalance runs) from stored trades for a symbol and timeframe."""
+    return await market.microstructure.read_footprint(_value(input))
+
+
+@module.stream()
+async def footprint_session(params: m.FootprintSessionParams, call: Call) -> AsyncIterator[m.FootprintSessionItem]:
+    """Live footprint clusters for one instrument: initial snapshot followed by forming and closed footprint bars."""
+    async for item in market.microstructure.footprint_session(_value(params)):
+        yield item
+
+
+@module.stream()
+async def watchlists(params: m.WatchlistsStreamParams, call: Call) -> AsyncIterator[m.WatchlistsStreamItem]:
+    """Live watchlists of the calling workspace: initial snapshot followed by watchlist and watchlist_removed events."""
+    async for item in market.watchlists.stream(call.workspace_id):
         yield item
 
 

@@ -165,3 +165,4 @@
 
 .al-starbtn { background: none; border: 0; padding: 0 2px; cursor: pointer; color: var(--tx-text-3); display: inline-flex; }
 .al-starbtn[aria-pressed="false"] { opacity: .45; }
+.al-runwrap { display: inline-flex; }

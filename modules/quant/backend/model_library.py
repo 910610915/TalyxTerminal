@@ -109,7 +109,7 @@ class ModelLibrary:
         record = self.models.read(run_id)
         if record["state"] != "completed" or record["runKind"] not in ("train", "combine"):
             raise ContractError("invalid_input", t("Publish a completed training run."))
-        name = (name or record["name"]).strip()
+        name = (name or self.store.last_published_name(record.get("objectId"), "model") or record["name"]).strip()
         found = self.store.find_item(name)
         existing = [item for item in found if item["kind"] == "model"]
         versions = self.store.item_versions(existing[0]["id"]) if existing else []

@@ -26,7 +26,7 @@ export const viaWork = (lines: FirstLine[], toWork: () => void): FirstLine[] =>
 
 /** What Results says before the first run: the run to come, and that its Results come here. */
 export function NoResultsYet({lines, toWork}: {lines: FirstLine[]; toWork(): void}) {
-  return <FirstRun lines={viaWork(lines, toWork)}><p className="qx-first-note">{t("The Results of #1 come here when it finishes.")}</p></FirstRun>;
+  return <FirstRun lines={viaWork(lines, toWork)}><p className="qx-first-note">{t("The results of #1 come here when it finishes.")}</p></FirstRun>;
 }
 
 /** Ready-made starts, a row each: the name and what it is (a formula, set in its own colours). */

@@ -14,6 +14,25 @@ from talyx_sdk.i18n import t
 from talyx_sdk.network import NetworkConfigurationError, NetworkRouteChanged
 
 
+def transport_proxy_url(route) -> str | None:
+    """Proxy URL for httpx transports: carries optional credentials via `auth_url` when available, never logged."""
+    if route is None:
+        return None
+    auth_url = getattr(route, "auth_url", None)
+    return auth_url if auth_url is not None else route.proxy
+
+
+def _has_proxy_error(error) -> bool:
+    seen: set[int] = set()
+    cur = error
+    while cur is not None and id(cur) not in seen and len(seen) < 12:
+        seen.add(id(cur))
+        if isinstance(cur, (httpx.ProxyError, httpx2.ProxyError, aiohttp.ClientProxyConnectionError)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def transport_error(error):
     return error.__cause__ if isinstance(error, ChatGoogleGenerativeAIError) and isinstance(error.__cause__, GoogleAPIError) else error
 
@@ -49,6 +68,8 @@ def provider_error(error):
         return {"state": "failed", "code": "network_route_changed", "message": t("The system network route changed; test again")}
     if isinstance(error, NetworkConfigurationError):
         return {"state": "failed", "code": "network_proxy_unsupported", "message": t("The system proxy configuration is unsupported")}
+    if _has_proxy_error(error):
+        return {"state": "failed", "code": "network_proxy_error", "message": t("Could not connect through the configured network proxy; check Network settings")}
     if (isinstance(error, GoogleAPIError) and error.code >= 500
             or isinstance(error, ollama.ResponseError) and error.status_code >= 500):
         return {"state": "failed", "code": "provider_error", "message": t("The provider had a problem. Try again later.")}

@@ -31,6 +31,7 @@ from vocabulary.identity import timeframe_nanoseconds
 
 from . import bars
 from .common import DAY_NS, MarketError, now_ns
+from .network import localize_problem
 from .routing import JOBS, PRIORITY, depth_start, in_worker, period_start
 from .sources.base import MeteredSource, Target
 from .store import Spans
@@ -46,13 +47,20 @@ def sample_target(source_entry, sample: str | None = None, identity=None) -> Tar
     coverage = source_entry.coverage or source_entry.descriptor.get("withKey") or {"rows": []}
     for item in coverage["rows"]:
         scope = item["scope"]
+        asset_classes = scope.get("assetClasses") or []
         for market in scope.get("markets", []):
+            if market == "FX" and "precious_metal" in asset_classes:
+                code = sample or "XAUUSD"
+                return Target({"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": "FX",
+                               "symbol": code, "displaySymbol": code, "assetClass": "precious_metal",
+                               "marketType": "spot", "calendarId": "FX_24_5", "adjustmentEligible": False}, [])
             if market in SAMPLES:
                 code, calendar = SAMPLES[market]
                 code = sample or code
+                asset_class = asset_classes[0] if asset_classes else ("fx" if market == "FX" else "equity")
                 return Target({"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": market,
-                               "symbol": code, "displaySymbol": code, "assetClass": "equity", "marketType": "spot",
-                               "calendarId": calendar, "adjustmentEligible": True}, [])
+                               "symbol": code, "displaySymbol": code, "assetClass": asset_class, "marketType": "spot",
+                               "calendarId": calendar, "adjustmentEligible": asset_class == "equity"}, [])
         for venue in scope.get("venues", []):
             listed = identity.search(sample or "BTC", venues=[venue], limit=1) if identity is not None else []
             if listed:
@@ -111,13 +119,13 @@ class SourceAdmin:
         if not self.registry.enabled(source_id):
             return "off", None
         if entry.rejected == "unsubscribed":
-            return "unsubscribed", entry.problem
+            return "unsubscribed", _localized_problem(entry.problem)
         if not self.registry.configured(entry):
             return "not_configured", None
         if entry.rejected == "unauthorized" or entry.coverage is None:
-            return "failing", entry.problem
+            return "failing", _localized_problem(entry.problem)
         if entry.gate.cool_until > now_ns():
-            return "rate_limited", {"code": "rate_limited", "message": entry.gate.cool_reason or t("Rate limited"),
+            return "rate_limited", {"code": "rate_limited", "message": t("Rate limited"),
                                     "sourceId": source_id, "status": None, "retryAt": str(entry.gate.cool_until)}
         # A last test that did not get through stands until the next test.
         last = (self.last_tests.get(source_id) or {"tests": [{}]})["tests"][0]
@@ -131,12 +139,19 @@ class SourceAdmin:
             if status in (403, 451) and entry.descriptor["credentials"] != "required":
                 code, message = "forbidden", t("Blocked in your region. Change your proxy.")
             if last["unreachable"] == "local_program_off":
-                message = t("{Program} isn't running. It reconnects once you open it.", Program=t("Futu OpenD") if source_id == "futu" else "IB Gateway")
+                name = entry.descriptor["name"]
+                message = t("{Program} isn't running. It reconnects once you open it.", Program=name)
+                problem = {"code": "local_program_off", "message": message,
+                           "sourceId": source_id, "status": status, "retryAt": None}
+                if hasattr(entry.source, "launch_plan"):
+                    problem["remedy"] = {"label": t("Start {Program}", Program=name),
+                                         "action": "market.launch_source", "input": {"source": source_id}}
+                return "failing", problem
             return "failing", {"code": code, "message": message,
                                "sourceId": source_id, "status": status, "retryAt": None}
         # A real request or live stream that did not get through, until one does (a test that gets through counts).
         if entry.failed is not None:
-            return "failing", entry.failed
+            return "failing", _localized_problem(entry.failed)
         # Working only once it answered: a test that got through, or a real request or live stream since Market started.
         if last.get("latencyMs") is None and entry.reached is None:
             return "untested", None
@@ -244,8 +259,18 @@ class SourceAdmin:
             "rows": [], "concurrency": 1, "requestsPerMinute": None, "plan": None, "requestsPerDay": None,
             "subscriptionsPerConnection": None}
         local = bool(entry.descriptor.get("localGateway"))
+        if local:
+            route_via = "this computer (127.0.0.1)"
+        else:
+            net = self.market.source_network_view(source_id)
+            if net["mode"] == "direct":
+                route_via = "direct"
+            elif net["mode"] == "custom":
+                route_via = f"{net['protocol']}://{net['host']}:{net['port']}"
+            else:
+                route_via = "global proxy setting"
         return {"coverage": coverage, "settings": settings, "lastTest": self.last_tests.get(source_id),
-                "route": {"via": "this computer (127.0.0.1)" if local else "system proxy when set, else direct"},
+                "route": {"via": route_via},
                 "wouldUse": [], "adds": []}
 
     # ── writing ─────────────────────────────────────────────────────────────
@@ -254,11 +279,17 @@ class SourceAdmin:
         operation = value["operation"]
         op = operation["op"]
         if op in ("enable", "disable"):
-            entry = self.registry.entry(operation["source"])
-            self.registry.set_enabled(operation["source"], op == "enable", call_ctx)
-            await self.registry.refresh(operation["source"])
-            if op == "enable" and entry.source.supports("catalog"):
-                self.market.instruments.start_loading()
+            source_id = operation["source"]
+            entry = self.registry.entry(source_id)
+            self.registry.set_enabled(source_id, op == "enable", call_ctx)
+            if op == "disable":
+                entry.problem = None
+                entry.failed = None
+                self.market.board.clear_source_errors(source_id)
+            else:
+                await self.registry.refresh(source_id)
+                if entry.source.supports("catalog"):
+                    self.market.instruments.start_loading()
             self.start_switch()
             return {"tests": [], "changed": True}
         if op == "configure":
@@ -443,7 +474,7 @@ class SourceAdmin:
         check("periods", all(timeframe_nanoseconds(p["timeframe"]) for _k, p in periods),
               "every period needs a known timeframe")
         target = sample_target(entry, sample, self.market.identity)
-        if target is None or not periods or "history" not in entry.descriptor["supports"]:
+        if getattr(source, "usage_billed", False) or target is None or not periods or "history" not in entry.descriptor["supports"]:
             try:
                 started = time.perf_counter()
                 await asyncio.wait_for(self._sample(source_id, entry), TEST_SECONDS)
@@ -617,6 +648,12 @@ class SourceAdmin:
             PRIORITY.reset(token)
         self.switched = done
         return done
+
+
+def _localized_problem(problem: dict | None) -> dict | None:
+    if not problem:
+        return problem
+    return {**problem, "message": localize_problem(problem)}
 
 
 def dumps(value: Any) -> str:

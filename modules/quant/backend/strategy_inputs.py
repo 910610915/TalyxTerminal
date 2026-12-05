@@ -16,13 +16,14 @@ from .materials import Materials, read_selection, release
 
 DAY = 86_400_000
 FUNDING_PAGE = 1000
+RISK_FREE_TIMEOUT_SECONDS = 10.0
 
 
-async def daily_closes(ctx, instrument, series, since, until, owner, *, clock="time"):
+async def daily_closes(ctx, instrument, series, since, until, owner, *, clock="time", fill="missing"):
     from .research_calendar import date_windows
     windows = await date_windows(ctx, [instrument], "1d", since, until)
     captured = await Materials(ctx).capture({"market": {"selections": [{"instrument": instrument, "series": series}],
-                                          "since": since, "until": until, "windows": windows, "allowEmpty": True}}, owner)
+                                          "since": since, "until": until, "windows": windows, "fill": fill, "allowEmpty": True}}, owner)
     try:
         selection = captured["manifest"]["selections"][0]
         if "problem" in selection:
@@ -37,20 +38,32 @@ async def daily_closes(ctx, instrument, series, since, until, owner, *, clock="t
         await release(ctx, captured["references"], owner)
 
 
-async def risk_free(ctx, spec, since, until, owner):
+async def risk_free(ctx, spec, since, until, owner, *, timeout: float | None = RISK_FREE_TIMEOUT_SECONDS):
     """The risk-free rate as the report reads it: zero, a fixed percent a year, or ^IRX closes (percent a year) from Market. `spec` is {basis, pct?}."""
     basis = (spec or {}).get("basis", "zero")
     if basis == "zero":
         return {"basis": "zero"}
     if basis == "fixed":
         return {"basis": "fixed", "pct": spec.get("pct")}
+    resolved = None
     try:
-        instrument = await M.resolve(ctx, "^IRX")
-        resolved = {"instrument": instrument, "series": M.price_series(instrument, "1d", False)}
-        rows = await daily_closes(ctx, resolved["instrument"], resolved["series"], since - 30 * DAY, until, owner + ":irx", clock="knownAt")
+        async with asyncio.timeout(timeout):
+            instrument = await M.resolve(ctx, "^IRX")
+            resolved = {"instrument": instrument, "series": M.price_series(instrument, "1d", False)}
+            rows = await daily_closes(ctx, resolved["instrument"], resolved["series"], since - 30 * DAY, until, owner + ":irx", clock="knownAt")
+    except TimeoutError:
+        if resolved is not None:
+            try:
+                async with asyncio.timeout(3.0):
+                    cached = await daily_closes(ctx, resolved["instrument"], resolved["series"], since - 30 * DAY, until, owner + ":irx-cached", clock="knownAt", fill="none")
+                if cached:
+                    return {"basis": "irx", "rows": cached}
+            except (ContractError, TimeoutError):
+                pass
+        return {"basis": "irx", "rows": [], "unavailable": t("Timed out fetching 13-week T-bill (^IRX) from Market")}
     except ContractError as error:
         return {"basis": "irx", "rows": [], "unavailable": error.message}
-    return {"basis": "irx", "rows": rows, **({} if rows else {"unavailable": "Market has no ^IRX closes in this period"})}
+    return {"basis": "irx", "rows": rows, **({} if rows else {"unavailable": t("Market has no ^IRX closes in this period")})}
 
 
 async def benchmark(ctx, spec, since, until, owner):

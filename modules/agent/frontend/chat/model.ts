@@ -50,6 +50,8 @@ export type Item =
   | { kind: "answer"; id: string; text: string; refs: Record<string, ObjectRef>; sources?: WebSource[] }
   | { kind: "changes"; id: string; changes: Change[]; undone: boolean }
   | { kind: "memory"; id: string; text: string; undone: boolean }
+  | { kind: "experience"; id: string; text: string; undone: boolean }
+  | { kind: "experience-note"; id: string; botId: string; file: "ledger" | "lessons"; label: string; lessonId?: string }
   | { kind: "error"; id: string; title: string; text: string; action?: string; retry?: boolean }
   /** Plan mode's result Plan card, then the question whether to carry it out. */
   | { kind: "plan"; id: string; title: string; text: string }

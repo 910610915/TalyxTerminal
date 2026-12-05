@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import difflib
 import json
+import logging
 import re
 import time
 from datetime import UTC, date, datetime, timedelta
@@ -524,7 +525,10 @@ class StrategyViews:
         record = self.shown(self.object_runs.read(run_id))
         report = self.report(record, "results")
         if report is None:
-            raise ContractError("unavailable", t("This run has no Results yet."), {"state": record["state"]})
+            if record["state"] == "failed":
+                reason = (record.get("error") or {}).get("message") or record.get("message") or t("This run has no Results yet.")
+                raise ContractError("not_found", reason, {"state": record["state"]})
+            raise ContractError("not_found", t("This run has no Results yet."), {"state": record["state"]})
         if section is not None and section not in SECTIONS:
             raise ContractError("invalid_input", t("Choose a section: {sections}.", sections=', '.join(SECTIONS)))
         sections = {**report["sections"], "settings": self.settings_section(record)}
@@ -876,6 +880,29 @@ class StrategyViews:
             out["trainedTo"] = day_of(cutoff)
         return out
 
+    def _signal_interval_days(self, version):
+        """Median calendar days between signal timestamps for a library version, used by `q.param(..., unit='signals')` time hints."""
+        meta = version.get("meta") or {}
+        every = (meta.get("rebalance") or {}).get("every")
+        if every in ("day", "week", "month", "quarter", "year"):
+            return {"day": 1.0, "week": 7.0, "month": 30.4375, "quarter": 91.3125, "year": 365.25}[every]
+        try:
+            lib_store = getattr(self.library, "store", None)
+            frame = lib_store.frame(version["versionId"], columns=["datetime"]) if lib_store is not None else None
+            if frame is not None and len(frame):
+                stamps = sorted({int(x) for x in frame["datetime"].dropna().tolist()})
+                if len(stamps) >= 2:
+                    diffs = sorted(stamps[i] - stamps[i - 1] for i in range(1, len(stamps)) if stamps[i] > stamps[i - 1])
+                    if diffs:
+                        return round(diffs[len(diffs) // 2] / 86_400_000.0, 4)
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            logging.getLogger(__name__).debug("Could not infer signal interval from frame for %s: %s", version.get("versionId"), exc)
+        timeframe = (meta.get("info") or {}).get("timeframe") or ""
+        if timeframe and timeframe[-1] in ("m", "h", "d") and timeframe[:-1].isdigit():
+            n = int(timeframe[:-1])
+            return round(n * {"m": 1.0 / 1440.0, "h": 1.0 / 24.0, "d": 1.0}[timeframe[-1]], 4)
+        return None
+
     def inputs(self, object_id):
         """The library items and models the code reads, each with the version it is pinned to and whether a newer one exists."""
         obj = self.store.read(object_id)
@@ -900,7 +927,8 @@ class StrategyViews:
                     out.append({"name": name, "kind": default_kind, "line": line, "file": file, "pinned": {"versionId": pin["versionId"]}, "unavailable": error.message,
                                 "fromRun": self.used_by(object_id, pin["versionId"])})
                     continue
-                card = {"name": name, "kind": kind, "line": line, "file": file, "pinned": self.card(version), "fromRun": self.used_by(object_id, pin["versionId"])}
+                card = {"name": name, "kind": kind, "line": line, "file": file, "pinned": self.card(version), "fromRun": self.used_by(object_id, pin["versionId"]),
+                        "signalIntervalDays": self._signal_interval_days(version)}
                 if how == "values" and kind == "model":
                     held = version.get("heldOutFrom")
                     card["reads"] = "values"
@@ -908,8 +936,19 @@ class StrategyViews:
                     card["pinned"].pop("trainedTo", None)
                 if newest["versionId"] != pin["versionId"]:
                     card["newer"] = self.card(self.library.read_version(newest["versionId"]))
-                if version.get("retired"):
+                is_stopped = bool(version.get("retired")) or version.get("state") in ("delisted", "stopped") or version.get("archivedAt") is not None
+                if is_stopped:
                     card["retired"] = True
+                    card["stopped"] = True
+                item_id = version.get("itemId")
+                if item_id and hasattr(self.library, "store") and self.library.store is not None:
+                    all_vers = self.library.store.item_versions(item_id)
+                    card["availableVersions"] = [
+                        {"versionId": v["versionId"], "version": v["version"], "state": v["state"], "archivedAt": v.get("archivedAt")}
+                        for v in all_vers if v.get("archivedAt") is None
+                    ]
+                    if all_vers and all(v.get("state") in ("delisted", "stopped") or v.get("archivedAt") is not None for v in all_vers):
+                        card["allStopped"] = True
                 if name in switched:
                     card["changedSince"] = switched[name]["runId"]
                     card["previous"] = switched[name]["previous"]
@@ -928,7 +967,7 @@ class StrategyViews:
                     changed = (group, key, pin)
         if changed is None:
             raise ContractError("not_found", t("The code does not read {name}, or no run has read it yet.", name=name), {"name": name})
-        if version["name"] != name or version["state"] == "delisted" or version.get("archivedAt") is not None:
+        if version["name"] != name or version.get("archivedAt") is not None:
             raise ContractError("invalid_input", t("Choose an available version of {name}.", name=name))
         _, _, old = changed
         last = self.used_by(object_id, old["versionId"])

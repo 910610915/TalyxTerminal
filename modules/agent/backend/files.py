@@ -118,6 +118,9 @@ class Files:
             root.mkdir(parents=True, exist_ok=True)
         permissions = []
         bot = self.service.bots.profile(self.service.execution_conversation(turn))
+        folders = self.folders(workspace)
+        exp_deny, exp_readonly = self.service.bots.experience.mount_permissions(bot, folders)
+        permissions.extend(exp_deny)
         def permit_selected(prefix, selected, *, writable=True):
             for virtual in selected:
                 # The mounted directory and every ancestor of a selected entry must be listable.
@@ -129,7 +132,8 @@ class Files:
                 literal = wcglob.escape(virtual.rstrip("/"), unix=True)
                 if writable:
                     permissions.append(FilesystemPermission(operations=["write"], paths=[literal], mode="allow"))
-                physical = mounts[prefix] / virtual.removeprefix(prefix)
+                rel = virtual.removeprefix(prefix).removeprefix(prefix.rstrip("/")).lstrip("/")
+                physical = mounts[prefix] / rel if rel else mounts[prefix]
                 if physical.is_dir():
                     permissions.append(FilesystemPermission(operations=["read", "write"] if writable else ["read"],
                                                             paths=[literal + "/**"], mode="allow"))
@@ -142,13 +146,16 @@ class Files:
                                                 if "/" not in name and name not in (".", "..")], writable=False)
             permit_selected("/skills/workspace/", ["/skills/workspace/" + name for name in bot["skills"]
                                                    if "/" not in name and name not in (".", "..")])
-        for item in self.folders(workspace):
+        for item in folders:
             prefix = "/knowledge/" + item["id"] + "/"
             mounts[prefix] = Path(item["path"])
             if not item["writable"]:
                 permissions.append(FilesystemPermission(operations=["write"], paths=[prefix + "**"], mode="deny"))
             if bot:
-                permit_selected(prefix, [path for path in bot["knowledge"] if (path.rstrip("/") + "/").startswith(prefix)])
+                selected = [path for path in bot["knowledge"] if (path.rstrip("/") + "/").startswith(prefix)]
+                if prefix in exp_readonly:
+                    permissions.extend(exp_readonly[prefix])
+                permit_selected(prefix, selected)
         routes = {prefix: Folder(root_dir=path, virtual_mode=True) for prefix, path in mounts.items()}
         backend = CompositeBackend(default=Folder(root_dir=private, virtual_mode=True), routes=routes,
                                    artifacts_root="/.agent")
@@ -210,9 +217,9 @@ class RecordedFiles(FilesystemMiddleware):
 
     async def awrap_tool_call(self, request, handler):
         call = request.tool_call
-        if call["name"] not in {"write_file", "edit_file", "delete"}:
+        if call["name"] not in {"write_file", "edit_file", "delete", "delete_file"}:
             return await super().awrap_tool_call(request, handler)
-        virtual = call["args"]["file_path"]
+        virtual = call["args"].get("file_path") or call["args"].get("path") or ""
         mount = next((prefix for prefix in self.mounts if virtual.startswith(prefix)), None)
         if mount is None:
             return ToolMessage(content="Choose a workspace, skill or knowledge file.", tool_call_id=call["id"], status="error")

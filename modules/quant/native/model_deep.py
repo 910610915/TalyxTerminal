@@ -329,7 +329,7 @@ def release_device(fitted):
             opt = getattr(holder, "train_optimizer", None)
             if opt is not None:
                 opt.state.clear()
-    except Exception:
+    except (AttributeError, RuntimeError, TypeError):
         pass
     with contextlib.suppress(Exception):
         torch.cuda.empty_cache()

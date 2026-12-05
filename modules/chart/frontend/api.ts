@@ -5,8 +5,41 @@ import { t } from "./i18n";
 import { ContractError, failure, type ErrorValue, type ModuleContext, type Subscription } from "@talyx/sdk";
 import type { ChartItem, Routes, WorkspaceItem } from "./wire";
 
-export async function post<P extends keyof Routes>(ctx: ModuleContext, path: P, body: Routes[P][0]): Promise<Routes[P][1]> {
-  const response = await ctx.routes.fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+export const DEFAULT_POST_TIMEOUT_MS = 15_000;
+export const SAVE_POST_TIMEOUT_MS = 10_000;
+
+export async function post<P extends keyof Routes>(
+  ctx: ModuleContext,
+  path: P,
+  body: Routes[P][0],
+  options?: { timeoutMs?: number },
+): Promise<Routes[P][1]> {
+  const timeoutMs = options?.timeoutMs ?? (path === "/charts/save" ? SAVE_POST_TIMEOUT_MS : DEFAULT_POST_TIMEOUT_MS);
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller?.abort();
+      reject(failure("timeout", t("{path} timed out", { path }), undefined, "unknown"));
+    }, timeoutMs);
+  });
+  let response: Response;
+  try {
+    const init: RequestInit = {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      ...(controller ? { signal: controller.signal } : {}),
+    };
+    response = await Promise.race([ctx.routes.fetch(path, init), timeout]);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw failure("timeout", t("{path} timed out", { path }), undefined, "unknown");
+    }
+    throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
   const value = await response.json() as Routes[P][1] & { error?: ErrorValue };
   if (response.ok) return value;
   if (value.error) throw new ContractError(value.error);

@@ -25,10 +25,11 @@ from .alert_rules import CHANNEL_OPS, MOVING_OPS, Rule, Values
 from .charts import Charts
 from .document import BRICK_TYPES, drawing_group
 from .feeds import Feed, Hub
+from .orderflow import supports_footprint_timeframe
 from .pine.indicators import ALERT_CONDITION, Indicators, Pins
 from .store import Store
 from .timemap import TimeMap
-from .watchlists import Watchlists
+from .watchlists import MAX_CHART_WATCHLIST_MEMBERS, Watchlists, member_count
 
 LOG = logging.getLogger(__name__)
 KEEP_FIRED_MS = 90 * 24 * 3_600_000
@@ -66,7 +67,7 @@ def price(bar: dict, field: str) -> float | None:
     return bar[field]
 
 
-def check_spec(spec: dict, watchlists: Watchlists, workspace: str) -> None:
+async def check_spec(spec: dict, watchlists: Watchlists, workspace: str) -> None:
     """What the wire model cannot say about a spec."""
     for condition in spec["conditions"]:
         op, kinds = condition["op"], [item["kind"] for item in operands(condition)]
@@ -84,11 +85,27 @@ def check_spec(spec: dict, watchlists: Watchlists, workspace: str) -> None:
         elif op != "triggered" and not condition.get("right"):
             raise ContractError("invalid_input", t("{value} takes two operands", value=OP_WORDS[op]))
     target = spec["target"]
+    uses_footprint = any(
+        (operand.get("definition") or {}).get("source") == "builtin"
+        and (operand.get("definition") or {}).get("id") == "footprint"
+        for condition in spec["conditions"]
+        for operand in operands(condition)
+    )
+    if uses_footprint:
+        tf = target["series"].get("timeframe") if target["kind"] == "series" else target.get("timeframe")
+        if not supports_footprint_timeframe(tf):
+            raise ContractError("invalid_input", t("Footprint alerts support intraday and daily timeframes only"))
     if target["kind"] == "series":
         if target["series"].get("adjustmentAnchor") == "earliest":
             raise ContractError("invalid_input", t("Back-adjusted prices change with corporate actions; price and indicator alerts are not offered on them"))
     else:
-        watchlists.get(workspace, target["watchlistId"])
+        listed = await watchlists.fetch(workspace, target["watchlistId"])
+        if member_count(listed) > MAX_CHART_WATCHLIST_MEMBERS:
+            raise ContractError(
+                "invalid_input",
+                t("Chart supports watchlists up to {limit} symbols; this watchlist has {count}",
+                  limit=MAX_CHART_WATCHLIST_MEMBERS, count=member_count(listed)),
+            )
 
 
 def operand_name(operand: dict | None) -> str:
@@ -134,6 +151,10 @@ class Tap:
         op = message["op"]
         if op == "error":
             self.ready = False
+            self.watching.on_indicator_error(
+                message.get("code") or "unavailable",
+                message.get("message") or t("Indicator failed"),
+            )
             return
         if op == "replace":
             self.times = list(message["time"])
@@ -148,12 +169,33 @@ class Tap:
             self.forming_seq = message.get("seq")
             self.watching.observe(message["time"][0], False, seq=self.forming_seq)
             return
-        count = len(self.times)
-        self.times.extend(message["time"])
-        for key in self.values.keys() | message["values"].keys():
-            self.values.setdefault(key, [None] * count).extend(message["values"].get(key, [None] * len(message["time"])))
+        incoming_times = message["time"]
+        incoming_values = message["values"]
+        all_keys = self.values.keys() | incoming_values.keys()
+        for pos, bar_time in enumerate(incoming_times):
+            if not self.times or bar_time > self.times[-1]:
+                prev_len = len(self.times)
+                self.times.append(bar_time)
+                for key in all_keys:
+                    col = self.values.setdefault(key, [None] * prev_len)
+                    vals = incoming_values.get(key)
+                    col.append(vals[pos] if vals is not None and pos < len(vals) else None)
+                continue
+            idx = bisect_left(self.times, bar_time)
+            if idx < len(self.times) and self.times[idx] == bar_time:
+                for key in all_keys:
+                    col = self.values.setdefault(key, [None] * len(self.times))
+                    vals = incoming_values.get(key)
+                    col[idx] = vals[pos] if vals is not None and pos < len(vals) else None
+            else:
+                prev_len = len(self.times)
+                self.times.insert(idx, bar_time)
+                for key in all_keys:
+                    col = self.values.setdefault(key, [None] * prev_len)
+                    vals = incoming_values.get(key)
+                    col.insert(idx, vals[pos] if vals is not None and pos < len(vals) else None)
         self.forming, self.forming_seq = None, None
-        for bar_time in message["time"]:
+        for bar_time in incoming_times:
             self.watching.observe(bar_time, True)
 
     def value(self, output: str, bar_time: int, closed: bool, seq: int | None = None) -> float | None | bool:
@@ -228,6 +270,9 @@ class Watching:
 
     def from_bars(self) -> bool:
         return not self.taps
+
+    def on_indicator_error(self, code: str, message: str) -> None:
+        self.alerts.schedule_indicator_failed(self.alert_id, code, message)
 
     def rebase(self) -> None:
         if any(not tap.ready for tap in self.taps.values()):
@@ -440,8 +485,8 @@ class Alerts:
 
     # ── routes ──
 
-    def create(self, workspace: str, spec: dict) -> dict:
-        check_spec(spec, self.watchlists, workspace)
+    async def create(self, workspace: str, spec: dict) -> dict:
+        await check_spec(spec, self.watchlists, workspace)
         shapes = self.capture(workspace, spec)
         self.load(workspace)
         alert_id = "al-" + uuid.uuid4().hex[:12]
@@ -453,9 +498,9 @@ class Alerts:
         self.follow(workspace, alert)
         return alert
 
-    def update(self, workspace: str, alert_id: str, revision: int, spec: dict) -> dict:
+    async def update(self, workspace: str, alert_id: str, revision: int, spec: dict) -> dict:
         current = self.checked_revision(workspace, alert_id, revision)
-        check_spec(spec, self.watchlists, workspace)
+        await check_spec(spec, self.watchlists, workspace)
         shapes = self.capture(workspace, spec)
         self.stop(alert_id)
         self.store.delete_object("alert_fired_bar", alert_id)
@@ -528,8 +573,14 @@ class Alerts:
         target = alert["target"]
         if target["kind"] == "series":
             return [(target["instrument"], target["series"])]
-        listed = self.watchlists.get(workspace, target["watchlistId"])
+        listed = await self.watchlists.fetch(workspace, target["watchlistId"])
         instruments = [member["instrument"] for section in listed["sections"] for member in section["members"]]
+        if len(instruments) > MAX_CHART_WATCHLIST_MEMBERS:
+            raise ContractError(
+                "invalid_input",
+                t("Chart supports watchlists up to {limit} symbols; this watchlist has {count}",
+                  limit=MAX_CHART_WATCHLIST_MEMBERS, count=len(instruments)),
+            )
         uses_indicators = any(operand["kind"] in ("indicator", "alertcondition") for condition in alert["conditions"]
                               for operand in operands(condition))
         if uses_indicators and len(instruments) > MAX_INDICATOR_MEMBERS:
@@ -629,6 +680,22 @@ class Alerts:
         alert = self.records[alert_id][1]
         self.put(workspace, {**alert, "state": "paused", "revision": alert["revision"] + 1,
                              "reason": {"code": code, "message": message}, "source": None})
+
+    def schedule_indicator_failed(self, alert_id: str, code: str, message: str) -> None:
+        try:
+            asyncio.get_running_loop().call_soon(self.indicator_failed, alert_id, code, message)
+        except RuntimeError:
+            self.indicator_failed(alert_id, code, message)
+
+    def indicator_failed(self, alert_id: str, code: str, message: str) -> None:
+        entry = self.records.get(alert_id)
+        if entry is None:
+            return
+        workspace, alert = entry
+        if alert["state"] != "active":
+            return
+        self.stop(alert_id)
+        self.pause(workspace, alert_id, code, message)
 
     def expire(self, workspace: str, alert_id: str) -> None:
         self.stop(alert_id)

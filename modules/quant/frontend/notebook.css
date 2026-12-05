@@ -18,7 +18,7 @@
   --qx-ansi-4: var(--tx-user-palette-11); --qx-ansi-5: var(--tx-user-palette-13); --qx-ansi-6: var(--tx-user-palette-10); --qx-ansi-7: var(--tx-text-2);
   --qx-ansi-8: var(--tx-text-3); --qx-ansi-9: var(--tx-user-palette-5); --qx-ansi-10: var(--tx-user-palette-8); --qx-ansi-11: var(--tx-user-palette-7);
   --qx-ansi-12: var(--tx-user-palette-11); --qx-ansi-13: var(--tx-user-palette-14); --qx-ansi-14: var(--tx-user-palette-10); --qx-ansi-15: var(--tx-text); }
-.qx-nb-cell { position: relative; display: grid; grid-template-columns: 56px minmax(0, 1fr); column-gap: var(--tx-space-1); margin: 0 var(--tx-space-3) 0 var(--tx-space-1); padding: var(--tx-space-1) 0; }
+.qx-nb-cell { position: relative; display: grid; grid-template-columns: 76px minmax(0, 1fr); column-gap: var(--tx-space-1); margin: 0 var(--tx-space-3) 0 var(--tx-space-1); padding: var(--tx-space-1) 0; }
 .qx-nb-cell::before { content: ""; position: absolute; left: 0; top: var(--tx-space-1); bottom: var(--tx-space-1); width: 2px; border-radius: 2px; background: transparent; }
 .qx-nb-cell[data-active="true"]::before { background: var(--tx-ember); }
 .qx-nb-prompt { font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); color: var(--tx-text-3); text-align: right; padding: 9px var(--tx-space-1) 0 0; white-space: nowrap; }
@@ -32,15 +32,18 @@
 .qx-nb-tools { position: absolute; right: var(--tx-space-1); top: var(--tx-space-1); display: flex; gap: 2px; padding: 1px; border-radius: var(--tx-radius-sm); background: var(--tx-card); opacity: 0; transition: opacity var(--tx-fast); z-index: 2; }
 .qx-nb-cell:hover .qx-nb-tools, .qx-nb-cell[data-active="true"] .qx-nb-tools, .qx-nb-tools:focus-within { opacity: 1; }
 .qx-nb-outputs { grid-column: 2; min-width: 0; padding: var(--tx-space-1-half) 0 var(--tx-space-1); display: flex; flex-direction: column; gap: var(--tx-space-1-half); font-size: var(--tx-size-sm); }
-.qx-nb-text { min-width: 0; overflow-x: auto; scrollbar-width: thin; border-radius: var(--tx-radius-sm); }
+.qx-nb-text { min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: thin; border-radius: var(--tx-radius-sm); }
 .qx-nb-text pre { margin: 0; font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); line-height: var(--tx-leading-code); color: var(--tx-text-2); white-space: pre; }
 .qx-nb-text[data-tone="stderr"] { background: color-mix(in srgb, var(--tx-red) 7%, transparent); padding: var(--tx-space-1) var(--tx-space-2); }
 .qx-nb-text[data-tone="error"] { background: color-mix(in srgb, var(--tx-red) 9%, transparent); padding: var(--tx-space-1-half) var(--tx-space-2); }
+.qx-nb-text[data-tone="stderr"] pre, .qx-nb-text[data-tone="error"] pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .qx-nb-more { display: flex; align-items: center; gap: var(--tx-space-2); padding: var(--tx-space-1) 0; }
 .qx-nb-more .tx-btn { margin-top: 0; }
 .qx-nb-image { display: block; align-self: flex-start; max-width: 100%; height: auto; }
 .qx-nb-plot { min-width: 0; border: var(--tx-hairline) solid var(--tx-line); border-radius: var(--tx-radius-sm); background: var(--tx-card); padding: var(--tx-space-1); }
+.qx-nb-html { min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: thin; }
 .qx-nb-html iframe { display: block; width: 100%; border: 0; background: transparent; }
+.qx-nb-report { min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: thin; }
 .qx-nb-hidden { align-self: flex-start; border: 0; background: none; padding: var(--tx-space-1) 0; color: var(--tx-text-3); font: inherit; font-size: var(--tx-size-xs); cursor: pointer; }
 .qx-nb-hidden:hover { color: var(--tx-text-2); }
 .qx-nb-note { margin: 0; color: var(--tx-text-3); font-size: var(--tx-size-xs); }
@@ -62,7 +65,7 @@
 .qx-nb-markdown table { border-collapse: collapse; font-size: var(--tx-size-sm); }
 .qx-nb-markdown th, .qx-nb-markdown td { border-bottom: var(--tx-hairline) solid var(--tx-line-2); padding: 3px var(--tx-space-2); }
 .qx-nb-markdown blockquote { margin: var(--tx-space-2) 0; padding-left: var(--tx-space-3); border-left: 2px solid var(--tx-line-3); color: var(--tx-text-2); }
-.qx-nb-add { display: flex; gap: var(--tx-space-1-half); margin: var(--tx-space-2) 0 0 61px; opacity: .65; }
+.qx-nb-add { display: flex; gap: var(--tx-space-1-half); margin: var(--tx-space-2) 0 0 81px; opacity: .65; }
 .qx-nb-add:hover, .qx-nb-add:focus-within { opacity: 1; }
 .qx-nb-add .tx-btn { margin-top: 0; }
 

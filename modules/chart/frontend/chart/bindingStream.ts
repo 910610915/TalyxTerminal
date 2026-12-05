@@ -1,0 +1,267 @@
+/* Per-frame feed event coalescing, indicator/comparison/drawing sync, and feed-flush dispatch for ChartBinding. */
+import type { ChartView } from "../engine/ChartView";
+import { IndicatorView } from "../engine/indicatorView";
+import { ComparisonView } from "../engine/comparisonView";
+import { BRICK_CHART_TYPES } from "../engine/mainSeries";
+import { layerPanes } from "../engine/researchLayer";
+import { chartColorsWith, comparisonColor } from "../engine/theme";
+import type { PriceFormat } from "../engine/precision";
+import type { Drawing } from "../drawings/types";
+import { chartEntry, setAutoScale, type PanelUi } from "../store";
+import type { ChartDocument, ChartState } from "../wire";
+import { isDrawingVisibleOnTimeframe } from "./timeframes";
+import type { FeedEvent } from "../feed";
+
+export interface PendingFeedBatch {
+  replace: boolean;
+  bars: boolean;
+  format: boolean;
+  indicators: Map<string, { rebuild: boolean; drawings: boolean; from: number }>;
+  comparisons: Map<string, { replace: boolean; from: number }>;
+}
+
+export function createPendingFeedBatch(): PendingFeedBatch {
+  return {
+    replace: false,
+    bars: false,
+    format: false,
+    indicators: new Map(),
+    comparisons: new Map(),
+  };
+}
+
+/** Coalesce a single stream event into the current frame's pending batch without touching the engine. */
+export function recordFeedEvent(pending: PendingFeedBatch, event: FeedEvent): void {
+  if (event.kind === "bars") {
+    if (event.replace) pending.replace = true;
+    else pending.bars = true;
+  } else if (event.kind === "format") {
+    pending.format = true;
+  } else if (event.kind === "indicator") {
+    const before = pending.indicators.get(event.id);
+    pending.indicators.set(event.id, {
+      rebuild: event.rebuild || before?.rebuild === true,
+      drawings: event.drawings || before?.drawings === true,
+      from: Math.min(event.from, before?.from ?? event.from),
+    });
+  } else {
+    const before = pending.comparisons.get(event.id);
+    pending.comparisons.set(event.id, {
+      replace: event.replace || before?.replace === true,
+      from: Math.min(event.from, before?.from ?? event.from),
+    });
+  }
+}
+
+export class BindingSeriesManager {
+  private indicators = new Map<string, { view: IndicatorView; key: string }>();
+  private comparisons = new Map<string, { view: ComparisonView; key: string }>();
+  private paneLayout = "";
+  private paneSizes = "";
+
+  constructor(private readonly chartId: string) {}
+
+  disposeAll(): void {
+    for (const { view } of this.indicators.values()) view.dispose();
+    this.indicators.clear();
+    for (const { view } of this.comparisons.values()) view.dispose();
+    this.comparisons.clear();
+  }
+
+  rebuildAllIndicators(): void {
+    for (const { view } of this.indicators.values()) view.rebuild();
+  }
+
+  resetAllComparisons(): void {
+    for (const { view } of this.comparisons.values()) view.all();
+  }
+
+  getIndicator(id: string) { return this.indicators.get(id); }
+  getComparison(id: string) { return this.comparisons.get(id); }
+
+  /** Indicator views follow the document: panes laid out, then each instance kept, rebuilt when its look changed, or dropped. */
+  syncIndicators(params: {
+    view: ChartView;
+    document: ChartDocument;
+    visibleLayers: ChartDocument["layers"];
+    format: PriceFormat;
+    all: boolean;
+    ui: PanelUi;
+    onResetResearch(): void;
+    onSyncResearch(): void;
+  }): void {
+    const { view, document, visibleLayers, format, all, ui, onResetResearch, onSyncResearch } = params;
+    const feed = chartEntry(this.chartId).feed;
+    const panes = layerPanes(document.panes, visibleLayers);
+    const paneIndex = new Map(panes.map((pane, index) => [pane.id, index]));
+    const layout = JSON.stringify(panes.map(pane => pane.id));
+    if (all || layout !== this.paneLayout) {
+      for (const { view: indicator } of this.indicators.values()) indicator.dispose();
+      this.indicators.clear();
+      onResetResearch();
+      view.layoutPanes(panes);
+      this.paneLayout = layout;
+    } else if (this.paneSizes !== JSON.stringify(panes)) {
+      view.layoutPanes(panes);
+    }
+    this.paneSizes = JSON.stringify(panes);
+    const palette = chartColorsWith(document.display.appearance).series;
+    for (const [id, entry] of this.indicators) {
+      if (!document.indicators.some(item => item.id === id)) {
+        entry.view.dispose();
+        this.indicators.delete(id);
+        feed.dropIndicator(id);
+      }
+    }
+    for (const indicator of document.indicators) {
+      const data = feed.indicators.get(indicator.id);
+      if (!data) continue;
+      const labels = document.display.scales?.indicatorLabels !== false;
+      const side = view.side, scale = view.indicatorScale();
+      const key = JSON.stringify([indicator.paneId, indicator.visible, indicator.styles, palette, labels, format, side, scale]);
+      const existing = this.indicators.get(indicator.id);
+      if (existing?.key === key) continue;
+      existing?.view.dispose();
+      this.indicators.set(indicator.id, {
+        key,
+        view: new IndicatorView(view, data, {
+          pane: paneIndex.get(indicator.paneId)!, visible: indicator.visible, styles: indicator.styles,
+          palette, labels, format, side, scale,
+        }),
+      });
+    }
+    this.syncComparisons(view, document);
+    onSyncResearch();
+    view.attachDrawingLayers();
+    this.showDrawings(view, ui, visibleLayers);
+  }
+
+  /** Comparison lines follow the document like indicators: kept, built again when their look changed, or dropped. On the
+      main scale they share its side; a new scale is the left or right one. */
+  syncComparisons(view: ChartView, document: ChartDocument): void {
+    const feed = chartEntry(this.chartId).feed;
+    for (const [id, entry] of this.comparisons) {
+      if (!document.comparisons.some(item => item.id === id)) {
+        entry.view.dispose();
+        this.comparisons.delete(id);
+        feed.comparisons.delete(id);
+      }
+    }
+    document.comparisons.forEach((comparison, index) => {
+      const data = feed.comparisons.get(comparison.id);
+      if (!data) return;
+      const color = comparison.color ?? comparisonColor(index);
+      const scaleId = comparison.scale === "same_percent" ? view.side : comparison.scale === "new_left" ? "left" : "right";
+      const key = JSON.stringify([color, scaleId, comparison.visible, data.priceFormat]);
+      const existing = this.comparisons.get(comparison.id);
+      if (existing?.key === key) return;
+      existing?.view.dispose();
+      this.comparisons.set(comparison.id, { key, view: new ComparisonView(view, data, { color, scaleId, visible: comparison.visible }) });
+    });
+  }
+
+  /** The drawing group shown now, split by pane and filtered by per-timeframe visibility; hidden when toolbar hides all. */
+  showDrawings(view: ChartView | null, ui: PanelUi, visibleLayers: ChartDocument["layers"]): void {
+    const chart = chartEntry(this.chartId)?.chart;
+    if (!view || !chart) return;
+    const timeframe = chart.document.series.timeframe;
+    const drawings: Drawing[] = ui.drawingsHidden
+      ? []
+      : (chart.document.drawings[chart.drawingGroup] ?? []).filter(item => isDrawingVisibleOnTimeframe(item.visibility, timeframe));
+    layerPanes(chart.document.panes, visibleLayers).forEach((pane, index) => {
+      view.layer(index)?.show(drawings.filter(drawing => drawing.paneId === pane.id), null);
+    });
+  }
+}
+
+export interface FeedFlushHost {
+  readonly chartId: string;
+  readonly view: ChartView | null;
+  readonly document: ChartDocument | null;
+  readonly futureFor: string;
+  readonly calendarAnchoredAt: number | null;
+  barsSeries: string;
+  barsBrick: boolean;
+  backfilling: boolean;
+  readonly series: BindingSeriesManager;
+  documentChanged(chart: ChartState): void;
+  scaleStale(): boolean;
+  build(resetAfterBuild?: boolean): void;
+  format(): PriceFormat;
+  reloadCalendarAnchored(document: ChartDocument, lastBarTime: number): void;
+  syncIndicators(all: boolean): void;
+  syncComparisons(): void;
+  syncResearch(force?: boolean): void;
+  syncEventMarks(reload: boolean): void;
+  showFocus(): void;
+  resendView(): void;
+  onBarsReplaced(): void;
+}
+
+/** Apply one coalesced frame of document + feed events to ChartView, indicators, comparisons, overlays, and order flow. */
+export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, document: ChartState | null): void {
+  const { replace, bars, format, indicators, comparisons } = pending;
+  if (document) host.documentChanged(document);
+  const feed = chartEntry(host.chartId).feed;
+  if (!host.view) {
+    if (replace && host.document && host.futureFor === host.document.series.seriesId) host.build();
+    return;
+  }
+  if (replace && host.scaleStale()) {
+    const hasBars = feed.bars.time.length > 0;
+    const seriesChanged = hasBars && host.barsSeries !== (host.document?.series.seriesId ?? "");
+    if (hasBars) {
+      host.barsSeries = host.document?.series.seriesId ?? "";
+      host.barsBrick = host.document ? BRICK_CHART_TYPES.has(host.document.chartType) : false;
+    }
+    // Run resetView BEFORE showFocus inside build() so scaleStale() never discards a pending focus range.
+    host.build(seriesChanged);
+    if (hasBars) host.onBarsReplaced();
+    return;
+  }
+  if (replace) {
+    // A new window: every series is set again in this one pass (Lightweight Charts keeps per-series caches keyed by
+    // bar index; a series left with the old indexes is read at positions it no longer has).
+    const hasBars = feed.bars.time.length > 0;
+    const seriesChanged = hasBars && host.barsSeries !== (host.document?.series.seriesId ?? "");
+    const brickNow = host.document ? BRICK_CHART_TYPES.has(host.document.chartType) : false;
+    const brickChanged = hasBars && host.barsBrick !== brickNow;
+    host.view.setFormat(host.format());
+    host.view.setBars(feed.bars, feed.boxSize);
+    if (seriesChanged || brickChanged) { host.view.resetView(); setAutoScale(host.chartId, true); }
+    if (hasBars) {
+      host.barsSeries = host.document?.series.seriesId ?? "";
+      host.barsBrick = brickNow;
+    }
+    host.backfilling = false;
+    if (host.document && host.document.instrument.calendarId !== "24_7" && host.calendarAnchoredAt === null && feed.bars.time.length) {
+      host.reloadCalendarAnchored(host.document, feed.bars.time[feed.bars.time.length - 1]);
+    }
+    host.series.rebuildAllIndicators();
+    host.series.resetAllComparisons();
+    host.syncResearch(true);
+    host.syncEventMarks(true);
+    host.showFocus();
+    host.resendView();
+    if (hasBars) host.onBarsReplaced();
+  } else if (bars) {
+    host.view.barsChanged();
+  }
+  if (format && !replace) host.view.setFormat(host.format());
+  // Price-pane plots show the symbol's format: a new one rebuilds them.
+  if (format || replace) host.syncIndicators(false);
+  for (const [id, change] of indicators) {
+    const existing = host.series.getIndicator(id);
+    if (!existing) { host.syncIndicators(false); continue; }
+    if (replace) continue;
+    if (change.rebuild) existing.view.rebuild();
+    else { if (change.drawings) existing.view.drawingsChanged(); existing.view.changed(change.from); }
+  }
+  for (const [id, change] of comparisons) {
+    if (change.replace) host.syncComparisons();
+    const existing = host.series.getComparison(id);
+    if (!existing || replace) continue;
+    if (change.replace) existing.view.all();
+    else existing.view.changed(change.from);
+  }
+}

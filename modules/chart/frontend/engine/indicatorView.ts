@@ -10,7 +10,7 @@ import {
 import { tokenValue } from "@talyx/sdk";
 import { MEASURED_SCALE, type ChartView } from "./ChartView";
 import { lastValueLabel } from "./priceLabels";
-import { VOLUME_FORMAT, seriesFormat, unitFormat, type PriceFormat } from "./precision";
+import { VOLUME_FORMAT, dynamicVolumeFormat, seriesFormat, unitFormat, type PriceFormat } from "./precision";
 import type { PlotStyle } from "../wire";
 import { BandFill, BarBackground, NA_COLOR, PineDrawings, drawnColor, pineColor, scriptColor, type PineDrawingSet } from "./pinePrimitives";
 
@@ -215,8 +215,11 @@ export class IndicatorView {
     const width = (look.lineWidth ?? item.linewidth ?? 1) as 1;
     const lineStyle = LINE_STYLES[look.lineStyle ?? "solid"];
     const format = item.precision !== undefined ? { precision: item.precision, minMove: 10 ** -item.precision } : pane === this.view.pricePane ? this.placement.format : null;
+    const values = this.data.values[item.id], colors = item.dynamic ? this.data.colors[item.id] : undefined;
+    const isVolume = item.format === "volume";
+    let volumeRange: (() => { min: number; max: number } | null) | undefined;
     const common = { lastValueVisible: false, priceLineVisible: item.trackprice === true, crosshairMarkerVisible: false, title: "",
-      priceScaleId: this.scaleOf(pane), ...(item.format === "volume" ? { priceFormat: VOLUME_FORMAT } : format ? { priceFormat: seriesFormat(format) } : {}) };
+      priceScaleId: this.scaleOf(pane), ...(isVolume ? { priceFormat: VOLUME_FORMAT } : format ? { priceFormat: seriesFormat(format) } : {}) };
     let series: ISeriesApi<SeriesType, number>;
     if (style === "histogram" || style === "columns") series = this.view.chart.addSeries(HistogramSeries, { ...common, color, base: item.histbase ?? 0 }, pane);
     else if (style === "area" || style === "areabr") series = this.view.chart.addSeries(AreaSeries, { ...common, lineColor: color, topColor: color, bottomColor: clear, lineWidth: width, lineStyle }, pane);
@@ -226,12 +229,38 @@ export class IndicatorView {
       lineVisible: style !== "circles" && style !== "cross", pointMarkersVisible: style === "circles" || style === "cross" || style === "stepline_diamond",
       pointMarkersRadius: style === "circles" || style === "cross" ? width + 1 : undefined,
     }, pane);
+    if (isVolume) {
+      volumeRange = () => {
+        try {
+          const height = series.getPane().getHeight();
+          if (height > 0) {
+            const top = series.coordinateToPrice(0), bottom = series.coordinateToPrice(height);
+            if (top !== null && bottom !== null && Number.isFinite(top) && Number.isFinite(bottom) && top !== bottom) {
+              return { min: Math.min(top, bottom), max: Math.max(top, bottom) };
+            }
+          }
+        } catch {
+          // Fall back to visible values when the pane is not laid out yet.
+        }
+        const visible = this.view.visibleBars();
+        if (!visible || !values?.length) return null;
+        let min = Infinity, max = -Infinity;
+        for (let i = visible.from; i <= visible.to; i++) {
+          const v = values[i];
+          if (v !== null && v !== undefined && Number.isFinite(v)) {
+            if (v < min) min = v;
+            if (v > max) max = v;
+          }
+        }
+        return Number.isFinite(min) && Number.isFinite(max) && max > min ? { min, max } : null;
+      };
+      series.applyOptions({ priceFormat: dynamicVolumeFormat(volumeRange, 1) as never });
+    }
     if (pane === this.view.pricePane && this.data.noScale) this.view.chart.priceScale(this.ownScale, this.view.pricePane).applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
     // A last bar in na (drawn clear) has no label either.
     else if (this.placement.labels) this.view.labels.attach(series, shown => lastValueLabel(shown).filter(label => label.color !== clear));
     this.placed(series, pane);
     if (pane === this.placement.pane && !this.firstSeries) this.firstSeries = series;
-    const values = this.data.values[item.id], colors = item.dynamic ? this.data.colors[item.id] : undefined;
     const area = style === "area" || style === "areabr";
     const paint = (color: string) => area ? { lineColor: color, topColor: color, bottomColor: clear } : { color };
     // A bar the script colours na is drawn clear (Pine: as a colour of 100 transparency), not left out: a missing value
@@ -245,7 +274,7 @@ export class IndicatorView {
       if (drawn === null) return { time, value, ...paint(clear) };
       return colors && drawn ? { time, value, ...paint(drawn) } : { time, value };
     };
-    return this.seriesOutput(series, point, item.show_last);
+    return this.seriesOutput(series, point, item.show_last, volumeRange);
   }
 
   /** plotcandle and plotbar, coloured like a plot: per bar while the script's colour varies, the whole output in the
@@ -286,11 +315,22 @@ export class IndicatorView {
 
   /** A series fed by `point`, its values in its scale's unit (precision.ts ScaleUnit): the format it was made with while
       the unit is 1, labels multiplied back otherwise. */
-  private seriesOutput(series: ISeriesApi<SeriesType, number>, point: (index: number) => { time: number } | null, showLast: number | undefined): Output {
+  private seriesOutput(
+    series: ISeriesApi<SeriesType, number>,
+    point: (index: number) => { time: number } | null,
+    showLast: number | undefined,
+    volumeRange?: () => { min: number; max: number } | null,
+  ): Output {
     const first = () => Math.max(this.view.firstRow, showLast === undefined ? 0 : this.view.barCount() - showLast);
     const scale = this.view.scaleUnit(series), format = series.options().priceFormat;
     let unit = 1;
-    const use = (next: number) => { if (next !== unit) { unit = next; series.applyOptions({ priceFormat: unitFormat(format, unit) as never }); } };
+    const use = (next: number) => {
+      if (next !== unit) {
+        unit = next;
+        const nextFormat = volumeRange ? dynamicVolumeFormat(volumeRange, unit) : unitFormat(format, unit);
+        series.applyOptions({ priceFormat: nextFormat as never });
+      }
+    };
     // The series' newest time: an earlier row (its values came after the bars moved on) is a historical update.
     let last = -Infinity;
     const all = () => {

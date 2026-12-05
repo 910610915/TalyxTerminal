@@ -15,6 +15,7 @@ import base64
 import json
 import math
 import re
+from contextlib import asynccontextmanager
 from email.utils import formatdate
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -122,6 +123,20 @@ class ReplayEgress(Egress):
         if status >= 400 and status not in set(accept_status):
             raise status_error(source_id, status, body.decode("utf-8", "replace"), response_headers, url)
         return status, body, response_headers
+
+    @asynccontextmanager
+    async def stream(self, source_id, url, *, method="GET", params=None, headers=None, timeout=180.0,
+                     accept_status=(), chunk_size=256 * 1024):
+        status, body, response_headers = await self.request(
+            source_id, url, method=method, params=params, headers=headers,
+            timeout=timeout, accept_status=accept_status,
+        )
+
+        async def chunks():
+            for pos in range(0, len(body), chunk_size):
+                yield body[pos:pos + chunk_size]
+
+        yield status, response_headers, chunks()
 
 
 class CcxtReplay:

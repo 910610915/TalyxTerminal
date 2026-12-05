@@ -38,6 +38,8 @@ export type AgentCard = Stamp & {turnId?: string} & (
   | { id: string; type: "compaction"; startedAt: number; finishedAt: number; text: string }
   | ({ type: "child_run" } & ChildRun)
   | { id: string; type: "memory_saved"; changeId: string | null; memory: AgentMemory }
+  | { id: string; type: "experience_promoted"; botId: string; lessonId: string; text: string; folder: string; undone: boolean }
+  | { id: string; type: "experience_note"; botId: string; file: "ledger" | "lessons"; label: string; lessonId?: string }
   | { id: string; type: "error"; code: string; message: string; details?: Json });
 export interface ConversationSnapshot { conversation: Conversation; cards: AgentCard[]; turns: Turn[]; watermark: number; nextBefore: number | null }
 export interface ConversationEvent { conversationId: string; turnId: string | null; seq: number; type: "card" | "turn" | "conversation" | "child_detail" | "rewind"; payload: Json; activity: ConversationActivity; at: number }
@@ -57,7 +59,7 @@ export interface AgentSettings {
   usage: { timezone: string; monthlyLimit: string | null; currency: string };
 }
 
-export interface AgentDefaults { modelId: string | null; defaultPermission: Permission; summaryModelId: string | null; childModelId: string | null; childThinking: { effort: string } | null; childrenEnabled: boolean; memoryEnabled: boolean; modelThinking: Record<string, string> }
+export interface AgentDefaults { modelId: string | null; defaultPermission: Permission; summaryModelId: string | null; childModelId: string | null; childThinking: { effort: string } | null; childrenEnabled: boolean; memoryEnabled: boolean; idleCompact?: boolean; idleCompactMinutes?: number; modelThinking: Record<string, string> }
 export interface SearchSettings extends SearchConfiguration { credential: CredentialStatus }
 export interface UsageGroup { key: string; requests: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; reasoningTokens: number; unconfirmedRequests: number; tokenOnlyRequests: number; unpricedRequests: number; amounts: Record<string, string>; unpricedSearchUnits: Record<string, number>; unpricedPriceDimensions: string[] }
 export interface ChildRun { id: string; conversationId: string; workspaceId: string; turnId: string; title: string; description: string; lastAction: string | null; modelId: string; thinking: Record<string, Json> | null; state: "queued" | "running" | "waiting_approval" | "waiting_business" | "stopping" | "completed" | "failed" | "cancelled" | "interrupted"; steps: number; businessRunning: boolean; detailCursor: number; createdAt: number; finishedAt: number | null; resultPreview: string | null; usage: UsageGroup[]; context?: ContextUsage }

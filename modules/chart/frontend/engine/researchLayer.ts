@@ -63,18 +63,48 @@ export function alignedMarkers(times: readonly number[], markers: ResearchMarker
   }).sort((a, b) => a.instant - b.instant);
 }
 
+export interface ResearchReadoutEntry {
+  time: number;
+  value: number;
+}
+
+/** Resolve the research overlay value at `time`, falling back to the latest valid aligned point at or before `time`
+    (or the final valid point when unhovered) so the default overlay readout never shows "—" on newer or intraday bars. */
+export function lookupResearchValue(
+  entries: readonly ResearchReadoutEntry[],
+  time: number | undefined,
+  unhovered: boolean,
+): number | undefined {
+  if (!entries.length) return undefined;
+  if (time === undefined) return unhovered ? entries[entries.length - 1].value : undefined;
+  let lo = 0;
+  let hi = entries.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (entries[mid].time <= time) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (found >= 0) return entries[found].value;
+  return unhovered ? entries[entries.length - 1].value : undefined;
+}
+
 /** Render supplied values without recomputing them. The embed and document use this same overlay. */
 export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pane[], times: readonly number[], closeTimes?: readonly number[], colors?: ChartColors) {
   const indexes = new Map(panes.map((pane, index) => [pane.id, index]));
   const palette = colors ?? chartColors(), outputs: ISeriesApi<SeriesType, number>[] = [];
   const labelStyle = { color: palette.text, fontSize: palette.fontSize, fontFamily: tokenValue("--tx-font") };
   const fills = new Map<number, string[]>(), markers: SeriesMarker<number>[] = [];
-  const legends = new Map<string, { title: string; names: string[]; values: Map<number, number | undefined>[] }>();
+  const legends = new Map<string, { title: string; names: string[]; entries: ResearchReadoutEntry[][] }>();
   const watermarks: ITextWatermarkPluginApi<number>[] = [];
   for (const layer of layers) {
     const start = Date.parse(layer.window.from), end = Date.parse(layer.window.to);
     let dataColor = 0;
-    for (const pane of layer.panes) legends.set(paneId(layer.id, pane.key), { title: pane.title, names: [], values: [] });
+    for (const pane of layer.panes) legends.set(paneId(layer.id, pane.key), { title: pane.title, names: [], entries: [] });
     for (const series of layer.series) {
       const id = paneId(layer.id, series.pane), index = indexes.get(id)!;
       const color = series.role === "data" ? palette.series[dataColor++ % palette.series.length]
@@ -87,10 +117,16 @@ export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pa
       const data = alignedPoints(times, series.points, start, end, closeTimes);
       output.setData(data);
       outputs.push(output);
-      if (!legends.has(id)) legends.set(id, { title: "", names: [], values: [] });
+      if (!legends.has(id)) legends.set(id, { title: "", names: [], entries: [] });
       const legend = legends.get(id)!;
       legend.names.push(series.name);
-      legend.values.push(new Map(data.map(row => [row.time, row.value])));
+      const definedEntries: ResearchReadoutEntry[] = [];
+      for (const row of data) {
+        if ("value" in row && typeof row.value === "number" && Number.isFinite(row.value)) {
+          definedEntries.push({ time: row.time, value: row.value });
+        }
+      }
+      legend.entries.push(definedEntries);
     }
     for (const { open, marker } of alignedMarkers(times, layer.markers, start, end, closeTimes)) {
       const buy = marker.side === "buy";
@@ -102,15 +138,15 @@ export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pa
     }
   }
   const plugin = markers.length ? createSeriesMarkers(view.main, markers.sort((a, b) => a.time - b.time)) : null;
-  if (fills.size && !legends.has("price")) legends.set("price", { title: "", names: [], values: [] });
+  if (fills.size && !legends.has("price")) legends.set("price", { title: "", names: [], entries: [] });
   const updates = [...legends].map(([id, legend]) => {
     const mark = createTextWatermark(view.chart.panes()[indexes.get(id)!], {
       horzAlign: "left", vertAlign: id === "price" ? "bottom" : "top", lines: [],
     });
     watermarks.push(mark);
-    return (time: number | undefined) => {
+    return (time: number | undefined, unhovered: boolean) => {
       const fields = legend.names.map((name, i) => {
-        const value = time === undefined ? undefined : legend.values[i].get(time);
+        const value = lookupResearchValue(legend.entries[i], time, unhovered);
         return `${name} ${value === undefined ? "—" : value.toLocaleString("en-US", {maximumFractionDigits: Math.abs(value) >= 1 ? 2 : 4})}`;
       });
       const title = legend.names.length === 1 && legend.names[0] === legend.title ? "" : legend.title;
@@ -120,11 +156,14 @@ export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pa
     };
   });
   let lastIndex: number | undefined;
+  let lastUnhovered: boolean | undefined;
   const show = (index: number | null) => {
+    const unhovered = index === null;
     const row = index ?? times.length - 1;
-    if (row === lastIndex) return;
+    if (row === lastIndex && unhovered === lastUnhovered) return;
     lastIndex = row;
-    updates.forEach(update => update(times[row]));
+    lastUnhovered = unhovered;
+    updates.forEach(update => update(times[row], unhovered));
   };
   show(null);
   const stop = view.onReadout(show);

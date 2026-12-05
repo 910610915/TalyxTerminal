@@ -383,8 +383,8 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
                 </div>}
             </div></div>}
           {!noModels && !agent && !scheduledOpen && <div className="chat-column chat-foot">
-            {away && <TxIconButton className="chat-jump" variant="outline" icon="arrow-down" label={t("Jump to latest")}
-              onClick={() => stream.current!.scrollTo({ top: stream.current!.scrollHeight, behavior: "smooth" })} />}
+            {away && <div className="chat-jump-bar"><TxIconButton className="chat-jump" variant="outline" icon="arrow-down" label={t("Jump to latest")}
+              onClick={() => stream.current!.scrollTo({ top: stream.current!.scrollHeight, behavior: "smooth" })} /></div>}
             <Composer key={current?.id ?? "new"} choices={current ? current.choices : draft} context={current?.context} models={models} commands={commands} findFiles={client.findFiles}
               notice={waiting ? t("Sending a message skips the question above") : undefined}
               view={view} running={running} queued={current ? current.queued : []} allowedCount={rules}

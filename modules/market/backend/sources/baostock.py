@@ -42,6 +42,8 @@ SCOPE = {"markets": ["CN"]}
 _FREQUENCY = {"5m": "5", "15m": "15", "30m": "30", "1h": "60", "1d": "d"}
 _MINUTES_FROM = "2020-01-02"
 _MINUTE_SPAN = 366 * DAY_NS
+_DAILY_SPAN = 5 * 366 * DAY_NS
+_QUERY_TIMEOUT_SEC = 30.0
 _LOST = {"10001001", "10002001", "10002002", "10002003", "10002004", "10002005", "10002006", "10002007",
          "10002008"}
 _TYPES = {"1": ("equity", "common_stock"), "2": ("index", "index"), "5": ("fund", "etf")}
@@ -59,10 +61,15 @@ def _send_message(message: str) -> str:
     from baostock.common import context
 
     sock = context.default_socket
+    if hasattr(sock, "settimeout"):
+        sock.settimeout(_QUERY_TIMEOUT_SEC)
     sock.sendall((message + "\n").encode())
     frame = bytearray()
     while not frame.endswith(b"<![CDATA[]]>\n"):
-        chunk = sock.recv(8192)
+        try:
+            chunk = sock.recv(8192)
+        except TimeoutError as exc:
+            raise _Lost() from exc
         if not chunk:
             raise _Lost()
         frame.extend(chunk)
@@ -81,19 +88,40 @@ def _quiet(*_args, **_kwargs) -> None:
 class BaostockClient:
     """One Baostock session for the process: one login, one query at a time, on one thread."""
 
-    def __init__(self):
+    def __init__(self, route_resolver=None):
         self._executor = ThreadPoolExecutor(1, thread_name_prefix="talyx-baostock")
         self._logged_in = False
+        self._route_resolver = route_resolver
 
     async def query(self, name: str, *args) -> tuple[list[str], list[list[str]]]:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, self._run, name, args)
 
+    def _reset_connection_sync(self) -> None:
+        self._logged_in = False
+        if "baostock.common.context" in sys.modules:
+            ctx = sys.modules["baostock.common.context"]
+            sock = getattr(ctx, "default_socket", None)
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                ctx.default_socket = None
+
+    def reset_connection(self) -> None:
+        """Close Baostock's shared socket serially on its single-thread executor."""
+        self._executor.submit(self._reset_connection_sync).result()
+
+    async def reset_connection_async(self) -> None:
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(self._executor, self._reset_connection_sync)
+
     def _prepare(self):
         import baostock
         import baostock.util.socketutil as socketutil
 
-        network.patch_baostock()
+        network.patch_baostock(route_resolver=self._route_resolver)
         for name, module in list(sys.modules.items()):
             if name.startswith("baostock") and module is not None:
                 module.print = _quiet  # the library prints progress and errors to stdout
@@ -162,13 +190,13 @@ def _float(values: list[str]) -> np.ndarray:
 class BaostockSource(Source):
     id = "baostock"
     descriptor = {"name": "Baostock", "sourceIds": ["baostock"],
-                  "kinds": ["listings", "bars", "actions", "classification", "shares", "members"],
+                  "kinds": ["listings", "bars", "actions", "classification", "shares", "members", "st"],
                   "assetClasses": ["equity", "fund", "index"], "credentials": "none", "paid": False,
                   "supports": ["catalog", "history", "research"]}
 
     def __init__(self, market):
         super().__init__(market)
-        self.client = BaostockClient()
+        self.client = BaostockClient(route_resolver=self.egress.resolver_for("baostock"))
         self._basic: list[list[str]] | None = None
 
     async def describe(self, source_id: str) -> dict:
@@ -180,7 +208,11 @@ class BaostockSource(Source):
             row(SCOPE, "classification", delisted=True),
             row({"markets": ["CN"], "assetClasses": ["index"]}, "members", point_in_time=True),
             row(SCOPE, "shares", [("1d", "2007-03-31", 1)], delisted=True),
-        ], concurrency=1, rpm=None)
+            row(SCOPE, "st", [("1d", "1990-12-19", 100000)], delisted=True, point_in_time=True),
+        ], concurrency=1, rpm=30)
+
+    async def reset_network(self, source_id: str) -> None:
+        await self.client.reset_connection_async()
 
     async def close(self) -> None:
         self.client.close()
@@ -279,13 +311,15 @@ class BaostockSource(Source):
         if timeframe == "1d":
             if stop <= start:
                 return empty_history("source_has_none")
+            chunk_end = min(stop, start + _DAILY_SPAN)
             fields = "date,open,high,low,close,volume,tradestatus"
             _f, rows = await self.client.query("query_history_k_data_plus", code, fields, _date_text(start),
-                                               _date_text(stop - 1), "d", "3")
-            rows = [r for r in rows if r[6] == "1" and r[4]]
+                                               _date_text(chunk_end - 1), "d", "3")
+            rows = [r for r in rows if len(r) >= 7 and r[-1] == "1" and r[4]]
             columns = self._daily(rows)
-            history = History(bars.window(columns, start, end))
-            if not bars.length(history.columns):
+            history = History(bars.window(columns, start, chunk_end),
+                              next=chunk_end if chunk_end < stop else None)
+            if not bars.length(history.columns) and history.next is None:
                 history.empty_reason = "source_has_none"
             return history
         first = day_ns(_MINUTES_FROM)
@@ -310,6 +344,10 @@ class BaostockSource(Source):
         columns = {"time": opens, "close_time": closes}
         for index, name in enumerate(("open", "high", "low", "close", "volume"), start=1):
             columns[name] = _float([r[index] for r in rows])
+        if all(len(r) >= 8 for r in rows):
+            turnover = _float([r[6] for r in rows])
+            if not np.isnan(turnover).all():
+                columns["turnover"] = turnover
         return bars.sort_unique(columns)
 
     def _minutes(self, rows: list[list[str]], timeframe: str) -> bars.Columns:
@@ -424,6 +462,23 @@ class BaostockSource(Source):
                 span_days = (sampled[idx + 1] - day).days if idx + 1 < len(sampled) else 7
                 parts.append(day.isoformat() if span_days == 7 else f"{day.isoformat()}:{span_days}")
             return parts
+        if kind == "st":
+            if target.code_at().endswith(".BJ"):
+                return []
+            stop = min(end or now_ns(), now_ns())
+            first = int(target.instrument["listedFrom"]) if target.instrument.get("listedFrom") else day_ns("1990-12-19")
+            begin = max(start if start is not None else first, first, day_ns("1990-12-19"))
+            if stop <= begin:
+                return []
+            start_year = date.fromisoformat(_date_text(begin)).year
+            end_year = date.fromisoformat(_date_text(stop - 1)).year
+            parts = []
+            y = start_year
+            while y <= end_year:
+                y2 = min(y + 4, end_year)
+                parts.append(f"{y}..{y2}")
+                y = y2 + 1
+            return parts
         if kind != "shares":
             return None
         stop = min(end or now_ns(), now_ns())
@@ -451,6 +506,17 @@ class BaostockSource(Source):
             begin = day_ns(day_text)
             return [{"code": market_code(stock), "from": str(begin), "until": str(begin + span_days * DAY_NS),
                      "knownAt": str(day_ns(updated))} for updated, stock, _name in rows]
+        if kind == "st":
+            y1_s, _, y2_s = part.partition("..")
+            begin_s = f"{y1_s}-01-01"
+            end_s = f"{y2_s}-12-31"
+            _f, rows = await self.client.query("query_history_k_data_plus", code, "date,isST", begin_s, end_s, "d", "3")
+            out = []
+            for item in rows:
+                if len(item) >= 2 and item[0] and item[1] in ("0", "1"):
+                    d_ns = str(day_ns(item[0]))
+                    out.append({"date": d_ns, "isST": item[1] == "1", "knownAt": d_ns})
+            return out
         year, quarter = part.split("Q")
         _f, rows = await self.client.query("query_profit_data", code, int(year), int(quarter))
         out = []

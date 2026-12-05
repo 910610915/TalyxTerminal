@@ -20,7 +20,7 @@ from .dpi import enable_per_monitor_dpi
 from .instance import DesktopActivation, DesktopInstance, HostAlreadyRunning, HostInstance
 
 
-def main():
+def main(on_ready=None):
     enable_per_monitor_dpi()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ui-url", help="Use an already running UI server")
@@ -62,7 +62,7 @@ def main():
                 raise HostAlreadyRunning("The existing Host has no desktop connection address")
             desktop = Desktop(existing["uiUrl"], existing["port"], profile=args.profile,
                               start_in_tray=args.start_in_tray, attach=True, data_root=data_root)
-            raise SystemExit(desktop.run(args.workspace_id))
+            raise SystemExit(desktop.run(args.workspace_id, on_ready=on_ready))
         ui_url = args.ui_url
         if ui_url is None:
             if (ROOT / "web/dist/index.html").is_file() and (
@@ -103,7 +103,7 @@ def main():
                         time.sleep(0.1)
         desktop = Desktop(ui_url, args.backend_port, args.profile, start_in_tray=args.start_in_tray,
                           data_root=data_root)
-        raise SystemExit(desktop.run(args.workspace_id))
+        raise SystemExit(desktop.run(args.workspace_id, on_ready=on_ready))
     finally:
         if job:
             job.close()

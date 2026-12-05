@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+
+from vocabulary.trading_day import trading_day, trading_day_start_utc
 
 from .market_inputs import ms, ns
 from .materials import plain
@@ -25,9 +26,9 @@ async def date_window(ctx, calendar_id, timeframe, start, end):
         "calendarId": calendar_id, "startDate": first.isoformat(), "endDate": first.isoformat()}))
     if page["timezone"] is None:
         raise ContractError("unavailable", t("Market has no timezone for {calendar_id}.", calendar_id=calendar_id))
-    zone = ZoneInfo(page["timezone"])
-    opened = datetime.combine(first, datetime.min.time(), zone)
-    stopped = datetime.combine(last + timedelta(days=1), datetime.min.time(), zone)
+    day_start = page.get("dayStart")
+    opened = trading_day_start_utc(first, page["timezone"], day_start)
+    stopped = trading_day_start_utc(last + timedelta(days=1), page["timezone"], day_start)
     return int(opened.timestamp() * 1000), int(stopped.timestamp() * 1000) - 1
 
 
@@ -74,17 +75,17 @@ def annualization(found, start, end):
     return round(len(found) * YEAR_MS / (end - start))
 
 
-def label_of(time_ms, timeframe, zone):
-    """The bar's place on the research table: its opening time, and for daily bars the midnight (UTC) of its local session date."""
+def label_of(time_ms, timeframe, zone, day_start=None):
+    """The bar's place on the research table: its opening time, and for daily bars the midnight (UTC) of its trading date."""
     if timeframe[-1] != "d":
         return time_ms
-    local = datetime.fromtimestamp(time_ms / 1000, ZoneInfo(zone)).date()
+    local = trading_day(time_ms, zone, day_start, unit="ms")
     return int(datetime(local.year, local.month, local.day, tzinfo=UTC).timestamp() * 1000)
 
 
-def available_at(labels, timeframe, zone, found):
+def available_at(labels, timeframe, zone, found, day_start=None):
     """For each label the close of the bar it names: when the value computed from that bar's close could be known."""
-    closes = {label_of(opened, timeframe, zone): closed for opened, closed in found}
+    closes = {label_of(opened, timeframe, zone, day_start): closed for opened, closed in found}
     missing = [label for label in labels if label not in closes]
     if missing:
         raise ContractError("unavailable", t("Market's calendar has no bar at {missing} of the values' times (the first is {missing2}).", missing=len(missing), missing2=missing[0]))

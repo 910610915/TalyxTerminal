@@ -40,8 +40,8 @@ export type ParamValue = number | boolean | string;
 /** `library` names a library item (q.library_param); the panel offers the library's items. */
 export interface Parameter {
   name: string; type: "int" | "float" | "bool" | "text" | "library" | "choice" | "pick" | "table"; default: ParamValue; min: number | null; max: number | null; label: string; line: number;
-  /** Where it is declared in the project, its step, hover text, section and the other settings' values that show it. */
-  file?: string; step?: number | null; help?: string | null; group?: string | null; showIf?: Record<string, ParamValue> | null;
+  /** Where it is declared in the project, its step, unit, hover text, section and the other settings' values that show it. */
+  file?: string; step?: number | null; unit?: string | null; help?: string | null; group?: string | null; showIf?: Record<string, ParamValue | ParamValue[]> | null;
   /** choice: its values; pick: the kinds of library items or research objects it offers; table: its columns. */
   options?: {value: ParamValue; label: string}[]; kinds?: string[]; multiple?: boolean; pinned?: "version" | "run"; columns?: string[];
 }
@@ -189,7 +189,7 @@ export const api = (ctx: ModuleContext) => ({
   delist: (itemId: string) => route<LibraryItem>(ctx, "POST", at`/library/items/${itemId}/delist`),
   lists: () => route<{items: ResearchListSummary[]}>(ctx, "GET", "/research-lists"),
   readList: (listId: string) => route<ResearchList>(ctx, "GET", at`/research-lists/${listId}`),
-  createList: (name: string) => route<ResearchList>(ctx, "POST", "/research-lists", {name, members: []}),
+  createList: (name: string, members: {instrument: Instrument}[] = []) => route<ResearchList>(ctx, "POST", "/research-lists", {name, members}),
   updateList: (listId: string, input: {name?: string; members?: {instrument: Instrument}[]}) => route<ResearchList>(ctx, "PATCH", at`/research-lists/${listId}`, input),
   deleteList: (listId: string) => route(ctx, "DELETE", at`/research-lists/${listId}`),
   openCommonCode: () => route<{directory: string; projectId: string; contextId: string}>(ctx, "POST", "/common-code/open"),

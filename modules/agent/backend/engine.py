@@ -100,6 +100,9 @@ class ConversationEngine:
                  "tools": shared_tools, "middleware": [review.middleware(), ChildModel(service, turn, conversation), tools,
                                                        filesystem, instructions, Compaction(service, turn, lease.model, backend, child=True)]}
         system_prompt = fixed_profile["system"] + "\n" + service.bots.system_context(conversation)
+        experience_prompt = await service.bots.experience.wake_prompt_section(conversation)
+        if experience_prompt:
+            system_prompt += "\n" + experience_prompt
         if conversation.get("planMode"):
             system_prompt += "\nPlan mode is active. Research with read tools, then present a proposed implementation plan."
         personal = memory_tools(service, turn) if service.memory.enabled(conversation["id"]) else []

@@ -82,6 +82,10 @@ class ConversationStore:
             id TEXT PRIMARY KEY, conversation TEXT NOT NULL, turn_id TEXT NOT NULL, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS child_details (
             seq INTEGER PRIMARY KEY AUTOINCREMENT, child TEXT NOT NULL, card_id TEXT NOT NULL, value TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS context_trim_boundaries (
+            conversation TEXT PRIMARY KEY, boundary_index INTEGER NOT NULL,
+            boundary_message_id TEXT, trimmed_tool_calls TEXT NOT NULL,
+            turn_id TEXT, updated_at REAL NOT NULL);
           CREATE INDEX IF NOT EXISTS cards_active_tasks ON cards(conversation,turn_id)
             WHERE json_extract(value,'$.type')='task';
           CREATE INDEX IF NOT EXISTS child_detail_card ON child_details(child,card_id,seq);
@@ -120,7 +124,9 @@ class ConversationStore:
         return json.loads(row[0]) if row else {}
 
     def defaults(self, workspace=None, *, kind="chat"):
-        base = {"defaultPermission": "auto", "autoCompact": True, "compactAt": 80, "botRoundLimit": 200, "botFailureLimit": 3,
+        base = {"defaultPermission": "auto", "autoCompact": True, "compactAt": 80,
+                "idleCompact": False, "idleCompactMinutes": 60,
+                "botRoundLimit": 200, "botFailureLimit": 3,
                 "botApprovalMinutes": 30, "botRunMinutes": 180, "notifyNeedsYou": True, "notifyResults": True,
                 "notifyChannel": "", "chatNotification": "background", "quantRunAnalysis": True, "memoryTokens": 2000,
                 **json.loads(self.db.execute("SELECT value FROM runtime_defaults WHERE id=1").fetchone()[0])}
@@ -151,6 +157,10 @@ class ConversationStore:
             raise ContractError("invalid_input", t("Choose whether to analyze completed Quant runs"))
         if "autoCompact" in changes and type(changes["autoCompact"]) is not bool:
             raise ContractError("invalid_input", t("Automatic compaction takes a boolean"))
+        if "idleCompact" in changes and type(changes["idleCompact"]) is not bool:
+            raise ContractError("invalid_input", t("Compact when idle takes a boolean"))
+        if "idleCompactMinutes" in changes and (type(changes["idleCompactMinutes"]) is not int or changes["idleCompactMinutes"] < 1):
+            raise ContractError("invalid_input", t("Idle duration must be a positive integer"))
         value = self.defaults()
         if set(changes) - set(value):
             raise ContractError("invalid_input", t("Unknown Agent default"))
@@ -487,17 +497,22 @@ class ConversationStore:
         self.conversation(row["conversation"], workspace)
         return json.loads(row["value"])
 
-    def request_approval(self, turn_id, tool_call, call_id, action, value, proposal, *, child_run_id=None):
+    def request_approval(self, turn_id, tool_call, call_id, action, value, proposal, *, child_run_id=None, pause_turn=True):
         turn = self.turn(turn_id)
         approval = {"id": uuid4().hex, "version": 1, "turnId": turn_id, "conversationId": turn["conversationId"],
             "toolCallId": tool_call, "callId": call_id, "action": action, "input": value, "proposal": proposal,
             "state": "waiting", "decision": None, "reason": "", "createdAt": time.time()}
         approval["childRunId"] = child_run_id
         duration = self.defaults(turn["workspaceId"], kind="bot")["botApprovalMinutes"]
-        approval["expiresAt"] = approval["createdAt"] + duration * 60 if turn["unattended"] else None
+        approval["expiresAt"] = (
+            approval["createdAt"] + duration * 60
+            if turn["unattended"] and action != "experience_promote_lesson"
+            else None
+        )
         with self.transaction():
             self.db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?)", (approval["id"], turn["conversationId"], turn_id, tool_call, "waiting", encode(approval)))
-            self.state(turn_id, "waiting_approval")
+            if pause_turn:
+                self.state(turn_id, "waiting_approval")
             self.card(turn["conversationId"], turn_id, {"id": approval["id"], "type": "approval", **approval})
         return approval
 
@@ -506,14 +521,21 @@ class ConversationStore:
             raise ContractError("invalid_input", t("Choose allow, allow_conversation or deny"))
         with self.transaction():
             value = self.approval(approval_id, workspace)
-            if value["state"] != "waiting" or value["version"] != version or self.turn(value["turnId"])["state"] in TERMINAL:
+            turn = self.turn(value["turnId"])
+            standalone = value["action"] == "experience_promote_lesson"
+            if value["state"] != "waiting" or value["version"] != version or (not standalone and turn["state"] in TERMINAL):
                 raise ContractError("conflict", t("This approval is no longer waiting"))
             state = "expired" if expired else "denied" if decision == "deny" else "allowed"
             value.update(state=state, decision=decision, reason=reason, version=version + 1)
             self.db.execute("UPDATE approvals SET state=?,value=? WHERE id=?", (value["state"], encode(value), approval_id))
             self.card(value["conversationId"], value["turnId"], {"id": value["id"], "type": "approval", **value})
-            pending = self.db.execute("SELECT 1 FROM approvals WHERE turn_id=? AND state='waiting'", (value["turnId"],)).fetchone()
-            self.state(value["turnId"], "waiting_approval" if pending else "running")
+            if turn["state"] not in TERMINAL and not standalone:
+                pending = self.db.execute(
+                    "SELECT 1 FROM approvals WHERE turn_id=? AND state='waiting' "
+                    "AND COALESCE(json_extract(value,'$.action'),'')!='experience_promote_lesson'",
+                    (value["turnId"],),
+                ).fetchone()
+                self.state(value["turnId"], "waiting_approval" if pending else "running")
         return value
 
     def consume_approval(self, approval_id):
@@ -531,6 +553,8 @@ class ConversationStore:
             rows = self.db.execute("SELECT value FROM approvals WHERE turn_id=? AND state IN ('waiting','allowed')", (turn_id,)).fetchall()
             for row in rows:
                 value = json.loads(row[0])
+                if value.get("action") == "experience_promote_lesson":
+                    continue
                 if child_run_id is not None and value["childRunId"] != child_run_id:
                     continue
                 value.update(state="interrupted", version=value["version"] + 1, reason=reason)
@@ -561,7 +585,10 @@ class ConversationStore:
             rows = self.db.execute("SELECT value FROM approvals WHERE state IN ('waiting','allowed')" + scope, values).fetchall()
             for row in rows:
                 value = json.loads(row[0])
-                if conversations is None and value["id"] in self.turn(value["turnId"])["interrupts"].values():
+                if conversations is None and (
+                    value["id"] in self.turn(value["turnId"])["interrupts"].values()
+                    or (value["action"] == "experience_promote_lesson" and value["state"] == "waiting")
+                ):
                     continue
                 value.update(state="interrupted", version=value["version"] + 1)
                 self.db.execute("UPDATE approvals SET state='interrupted',value=? WHERE id=?", (encode(value), value["id"]))
@@ -590,3 +617,4 @@ class ConversationStore:
             self.db.execute("DELETE FROM conversations WHERE id=?", (conversation_id,))
             self.db.execute("DELETE FROM conversation_runtime WHERE conversation=?", (conversation_id,))
             self.db.execute("DELETE FROM conversation_seen WHERE conversation=?", (conversation_id,))
+            self.db.execute("DELETE FROM context_trim_boundaries WHERE conversation=?", (conversation_id,))

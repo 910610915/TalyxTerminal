@@ -49,12 +49,12 @@ TalyxTerminal 不是一个大而全的应用，而是一层很薄的平台加上
 **[Chart](../../modules/chart/README.md)：看图和盯盘。** TradingView 风格的图表，指标用 Python 写。
 - 几十个内置指标，十几种图型（含平均 K 线、砖形图、卡吉图、点数图），一个工作区最多八张联动的图
 - 指标就是 Python：Pine 能表达的都能写，还能用 scikit-learn、PyTorch 这类库，把机器学习模型直接画到图上
-- 价格、指标和画线警报；K 线回放；按指标条件筛选一组品种
+- 订单流足迹图（Footprint）、流动性热力图和盘口深度（DOM），以及图上财报、宏观与新闻标记；价格、指标和画线警报；K 线回放；按指标条件筛选一组品种
 
 **[Quant](../../modules/quant/README.md)：量化研究和回测。** 从一个想法走到一个信得过的策略，全程都在这里。
 - 因子：写一行公式，几秒内看到 IC、分组收益和换手
 - 模型：用机器学习把因子组合成信号，按滚动前推的方式训练和检验
-- 回测用 Nautilus 引擎，计入手续费、价差、冲击、融券和资金费率；结果是一份完整报告：净值和回撤、危机时段、风格归因、成本和容量
+- 回测用 Nautilus 引擎，计入手续费、价差、冲击、融券和资金费率，并支持 MetaTrader 5 三档 CFD 合约回测（K 线、1 分钟线、真实 Tick）；结果是一份完整报告：净值和回撤、危机时段、风格归因、成本和容量
 - 组合配置、笔记本，以及一个资料库：发布研究结果并持续更新，供策略使用
 
 <p align="center"><img src="../../.github/assets/screenshot-quant-results.png" alt="Quant 策略结果"></p>
@@ -66,10 +66,12 @@ TalyxTerminal 不是一个大而全的应用，而是一层很薄的平台加上
 
 <p align="center"><img src="../../.github/assets/screenshot-bot.png" alt="正在工作的 Bot"></p>
 
-**[Market](../../modules/market/README.md)：所有行情数据的地基。** 别的模块都向 Market 要数据；数据从哪来、怎么存，是 Market 的事。
-- 美股、A 股、港股、加密货币和指数，开箱即用的免费数据源
-- 读数据先读本机，存过的数据离线也能用
-- 填上付费数据源的 key，Market 就换用更好的来源，别的什么都不用改
+**[Market](../../modules/market/README.md)：实时市场面板与所有行情数据的地基。** 别的模块都向 Market 要数据；数据从哪来、怎么存，是 Market 的事。
+- 覆盖全球、美股、A 股、港股与加密货币的实时总览和热力云图，含涨跌广度、行业板块图、财报、异动榜与自选股
+- 支持自定义公式的全市场选股器，以及整合宏观数据、财报与新闻的事件日历
+- 开箱即用的免费数据源，并支持对接本机 MetaTrader 5（外汇、黄金、股指与 CFD）；读数据先读本机、离线可用，填上付费数据源的 key 即可自动切换
+
+<p align="center"><img src="../../.github/assets/screenshot-market.png" alt="Market 美股总览与标普 500 热力云图"></p>
 
 **[Developer](../../modules/developer/README.md)：写模块和指标的地方。** 代码、文档和示例放在一起，可以在 VS Code 里打断点调试。
 
@@ -105,7 +107,7 @@ TalyxTerminal 在你的电脑上直接向数据源取数据，不经过我们的
 
 ## 路线图
 
-Trade（交易与实盘执行）· Intel（新闻与事件）· Community 模块市场
+Trade（交易与实盘执行）· Community 模块市场
 
 ## 支持这个项目
 

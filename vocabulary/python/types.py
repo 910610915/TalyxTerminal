@@ -46,6 +46,7 @@ class MarketType(Enum):
     swap = "swap"
     future = "future"
     option = "option"
+    cfd = "cfd"
     unknown = "unknown"
 
 
@@ -139,6 +140,7 @@ class Capability(Enum):
     ohlcv = "ohlcv"
     reference = "reference"
     ticker = "ticker"
+    quotes = "quotes"
     trades = "trades"
     order_book = "order_book"
     funding_rate = "funding_rate"
@@ -234,6 +236,11 @@ class Bar(BaseModel):
     volume: constr(pattern=r"^-?(0|[1-9][0-9]*)(\.[0-9]+)?$") = Field(
         ..., description="Exact decimal, no exponent or binary floating point conversion"
     )
+    turnover: Decimal | None = None
+    buyVolume: Decimal | None = None
+    sellVolume: Decimal | None = None
+    delta: Decimal | None = None
+    poc: Decimal | None = None
     closed: bool
 
 
@@ -251,6 +258,12 @@ class BarColumns(BaseModel):
     low: list[Decimal]
     close: list[Decimal]
     volume: list[Decimal | None]
+    turnover: list[Decimal | None] | None = None
+    buyVolume: list[Decimal | None] | None = None
+    sellVolume: list[Decimal | None] | None = None
+    delta: list[Decimal | None] | None = None
+    poc: list[Decimal | None] | None = None
+    spread: list[Decimal | None] | None = None
 
 
 class Marker(BaseModel):
@@ -340,33 +353,6 @@ class Summary(BaseModel):
     keyNumbers: list[KeyNumber]
 
 
-class SeriesId(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    seriesId: constr(pattern=r"^vs1_[a-f0-9]{64}$")
-    identityVersion: Literal[1]
-    instrumentId: str
-    capability: Capability
-    timeframe: Timeframe | None
-    priceBasis: PriceBasis
-    sessionScope: SessionScope
-    adjustment: Adjustment = Field(
-        ..., description="provider_adjusted only for imported datasets that arrived adjusted."
-    )
-    adjustmentAnchor: AdjustmentAnchor | None = Field(
-        None,
-        description="split and split_dividend only. latest (forward adjusted, newest price unchanged) is the default and is written as null, so it never enters the hash; earliest keeps the first price unchanged and enters the hash.",
-    )
-    importId: constr(max_length=64) | None = Field(
-        None, description="An imported dataset; null for the source Market selects."
-    )
-    referenceKind: ReferenceKind | None = None
-    valueUnit: str | None = None
-    provider: constr(max_length=256) | None = None
-    key: constr(max_length=256) | None = None
-
-
 class TableColumn(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -408,3 +394,30 @@ class Symbol(RootModel[constr(min_length=1, max_length=256)]):
         ...,
         description="Market instrument spelling accepted by public actions: AAPL, 600519.SH, 0700.HK, US:DASH, USDCNY=X, binance:BTC/USDT, okx:BTC/USDT:USDT, or the instrumentId for a delisted or reassigned code.",
     )
+
+
+class SeriesId(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    seriesId: constr(pattern=r"^vs1_[a-f0-9]{64}$")
+    identityVersion: Literal[1]
+    instrumentId: str
+    capability: Capability
+    timeframe: Timeframe | None
+    priceBasis: PriceBasis
+    sessionScope: SessionScope
+    adjustment: Adjustment = Field(
+        ..., description="provider_adjusted only for imported datasets that arrived adjusted."
+    )
+    adjustmentAnchor: AdjustmentAnchor | None = Field(
+        None,
+        description="split and split_dividend only. latest (forward adjusted, newest price unchanged) is the default and is written as null, so it never enters the hash; earliest keeps the first price unchanged and enters the hash.",
+    )
+    importId: constr(max_length=64) | None = Field(
+        None, description="An imported dataset; null for the source Market selects."
+    )
+    referenceKind: ReferenceKind | None = None
+    valueUnit: str | None = None
+    provider: constr(max_length=256) | None = None
+    key: constr(max_length=256) | None = None

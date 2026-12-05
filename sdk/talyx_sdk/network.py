@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
+import socket
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from functools import lru_cache
-from ipaddress import ip_address, ip_network
+from ipaddress import IPv4Address, ip_address, ip_network
 from typing import Any, TypeVar
 from urllib import parse, request
 from weakref import WeakKeyDictionary, WeakSet
@@ -31,6 +34,12 @@ class NetworkConfigurationError(ValueError):
     """A configured system route cannot be represented; never fall back to direct."""
 
     code = "network_proxy_unsupported"
+
+
+class PublicTargetError(NetworkConfigurationError):
+    """A public-only HTTP(S) destination resolved to or named a non-public host."""
+
+    code = "invalid_input"
 
 
 class NetworkRouteChanged(Exception):
@@ -81,18 +90,176 @@ class UnsupportedProxyScript(NetworkConfigurationError):
 
 
 @dataclass(frozen=True)
+class ProxyPolicy:
+    """Platform or per-source outbound proxy policy. Password is never included in repr."""
+
+    mode: str = "system"  # "system" | "custom" | "direct"
+    protocol: str = "http"  # "http" | "socks5"
+    host: str = ""
+    port: int | None = None
+    username: str = ""
+    password: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
 class ProxyRoute:
     proxy: str | None = None
     pac: bool = False
+    username: str | None = None
+    password: str | None = field(default=None, repr=False)
 
     @property
     def remote_dns_address(self) -> str | None:
         """requests and uv use the socks5h spelling for remote DNS."""
-        return self.proxy.replace("socks5://", "socks5h://", 1) if self.proxy else None
+        if not self.proxy:
+            return None
+        base = self.proxy.replace("socks5://", "socks5h://", 1)
+        if self.username is not None or self.password is not None:
+            parts = parse.urlsplit(base)
+            user = parse.quote(self.username or "", safe="")
+            pwd = parse.quote(self.password or "", safe="")
+            return f"{parts.scheme}://{user}:{pwd}@{parts.netloc}"
+        return base
+
+    @property
+    def auth_url(self) -> str | None:
+        """Proxy URL with optional embedded credentials (for httpx/curl), never logged."""
+        if not self.proxy:
+            return None
+        if self.username is not None or self.password is not None:
+            parts = parse.urlsplit(self.proxy)
+            user = parse.quote(self.username or "", safe="")
+            pwd = parse.quote(self.password or "", safe="")
+            return f"{parts.scheme}://{user}:{pwd}@{parts.netloc}"
+        return self.proxy
+
+
+_policy_lock = threading.Lock()
+_global_policy: ProxyPolicy = ProxyPolicy()
+_global_policy_error: str | None = None
+_policy_version: int = 0
+
+
+def normalize_proxy_policy(policy: ProxyPolicy | dict[str, Any] | None) -> ProxyPolicy:
+    if policy is None:
+        return ProxyPolicy()
+    if isinstance(policy, ProxyPolicy):
+        return policy
+    mode = str(policy.get("mode") or "system").strip().lower()
+    protocol = str(policy.get("protocol") or "http").strip().lower()
+    if protocol in ("socks", "socks5h"):
+        protocol = "socks5"
+    host = str(policy.get("host") or "").strip()
+    raw_port = policy.get("port")
+    port: int | None
+    if raw_port is None or raw_port == "":
+        port = None
+    elif isinstance(raw_port, bool):
+        raise NetworkConfigurationError("Invalid custom proxy port")
+    else:
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError) as exc:
+            raise NetworkConfigurationError("Invalid custom proxy port") from exc
+    username = str(policy.get("username") or "").strip()
+    raw_password = policy.get("password")
+    password = str(raw_password) if raw_password not in (None, "") else None
+    return ProxyPolicy(
+        mode=mode,
+        protocol=protocol,
+        host=host,
+        port=port,
+        username=username,
+        password=password,
+    )
+
+
+def validate_proxy_policy(policy: ProxyPolicy) -> ProxyPolicy:
+    if policy.mode not in ("system", "custom", "direct"):
+        raise NetworkConfigurationError(f"Unsupported proxy mode: {policy.mode}")
+    if policy.mode != "custom":
+        return policy
+    if policy.protocol not in ("http", "socks5"):
+        raise NetworkConfigurationError("Proxy protocol must be http or socks5")
+    host = policy.host.strip()
+    if (
+        not host
+        or any(ch.isspace() for ch in host)
+        or any(ch in host for ch in ("/", "?", "#", "@", "\\"))
+        or "://" in host
+    ):
+        raise NetworkConfigurationError("Invalid custom proxy host")
+    # Validate host syntax (either IP literal or hostname without port suffix unless bracketed IPv6).
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    is_ip = False
+    try:
+        ip_address(bare)
+        is_ip = True
+    except ValueError:
+        if ":" in host:
+            raise NetworkConfigurationError("Custom proxy host must not include a port") from None
+    if policy.port is None or isinstance(policy.port, bool) or not (1 <= policy.port <= 65535):
+        raise NetworkConfigurationError("Custom proxy port must be between 1 and 65535")
+    formatted_host = f"[{bare}]" if (is_ip and ":" in bare) else bare
+    return ProxyPolicy(
+        mode="custom",
+        protocol=policy.protocol,
+        host=formatted_host,
+        port=policy.port,
+        username=policy.username.strip(),
+        password=policy.password,
+    )
+
+
+def get_global_proxy_policy() -> ProxyPolicy:
+    with _policy_lock:
+        return _global_policy
+
+
+def set_global_proxy_policy(policy: ProxyPolicy | dict[str, Any] | None) -> ProxyPolicy:
+    global _global_policy, _global_policy_error, _policy_version
+    normalized = normalize_proxy_policy(policy)
+    if normalized.mode == "custom":
+        normalized = validate_proxy_policy(normalized)
+    elif normalized.mode not in ("system", "direct"):
+        raise NetworkConfigurationError(f"Unsupported proxy mode: {normalized.mode}")
+    with _policy_lock:
+        _global_policy = normalized
+        _global_policy_error = None
+        _policy_version += 1
+        return _global_policy
+
+
+def set_global_proxy_policy_error(message: str) -> None:
+    """Enter fail-closed error state when a broadcast or stored proxy policy is invalid."""
+    global _global_policy_error, _policy_version
+    with _policy_lock:
+        _global_policy_error = message or "Invalid global proxy configuration"
+        _policy_version += 1
+
+
+def proxy_policy_version() -> int:
+    with _policy_lock:
+        return _policy_version
 
 
 def proxy_fingerprint() -> tuple:
-    return (tuple(sorted(request.getproxies_environment().items())), tuple(sorted(_windows_proxy_settings().items())))
+    with _policy_lock:
+        policy = _global_policy
+        policy_error = _global_policy_error
+        version = _policy_version
+    if policy_error is not None:
+        return ("error", version, policy_error)
+    if policy.mode == "direct":
+        return ("direct", version)
+    if policy.mode == "custom":
+        return ("custom", version, policy.protocol, policy.host, policy.port, policy.username, bool(policy.password))
+    return (
+        "system",
+        version,
+        tuple(sorted(request.getproxies_environment().items())),
+        tuple(sorted(_windows_proxy_settings().items())),
+    )
 
 
 def _proxy_url(value: str, scheme: str | None = None) -> str:
@@ -112,12 +279,12 @@ def _proxy_url(value: str, scheme: str | None = None) -> str:
 
 def _manual_proxy(settings, scheme):
     by_protocol = {}
-    for field in settings.get("ProxyServer", "").strip("; ").split(";"):
-        if "=" in field:
-            protocol, value = field.split("=", 1)
+    for entry in settings.get("ProxyServer", "").strip("; ").split(";"):
+        if "=" in entry:
+            protocol, value = entry.split("=", 1)
             by_protocol[protocol.strip().lower()] = value.strip()
-        elif field.strip():
-            by_protocol["all"] = field.strip()
+        elif entry.strip():
+            by_protocol["all"] = entry.strip()
     if not by_protocol.keys() & {"http", "https", "socks", "all"}:
         raise NetworkConfigurationError("The configured proxy has no HTTP or SOCKS route")
     if raw := by_protocol.get(scheme) or by_protocol.get("all"):
@@ -187,7 +354,7 @@ def _pac_route(pac_url, origin, generation):
     return resolve(pac_url, origin)
 
 
-def system_route(url: str) -> ProxyRoute:
+def _os_system_route(url: str) -> ProxyRoute:
     """Resolve one destination using environment settings or Windows Internet Settings."""
     target = parse.urlsplit(url)
     target = target._replace(netloc=target.netloc.rsplit("@", 1)[-1].lower())
@@ -215,6 +382,34 @@ def system_route(url: str) -> ProxyRoute:
         proxy = _manual_proxy(settings, scheme)
         return ProxyRoute(None if _windows_bypass(target, settings.get("ProxyOverride", "")) else proxy)
     return ProxyRoute()
+
+
+def resolve_proxy_policy(policy: ProxyPolicy, url: str) -> ProxyRoute:
+    """Resolve one destination according to an explicit proxy policy. Never falls back to direct on invalid custom config."""
+    if policy.mode == "direct":
+        return ProxyRoute()
+    if policy.mode == "system":
+        return _os_system_route(url)
+    if policy.mode == "custom":
+        validated = validate_proxy_policy(policy)
+        proxy_url = f"{validated.protocol}://{validated.host}:{validated.port}"
+        has_auth = bool(validated.username) or (validated.password is not None and validated.password != "")
+        return ProxyRoute(
+            proxy=proxy_url,
+            username=validated.username if has_auth else None,
+            password=(validated.password or "") if has_auth else None,
+        )
+    raise NetworkConfigurationError(f"Unsupported proxy mode: {policy.mode}")
+
+
+def system_route(url: str) -> ProxyRoute:
+    """Resolve one destination using the platform's active global proxy policy (defaults to OS/system proxy)."""
+    with _policy_lock:
+        policy = _global_policy
+        policy_error = _global_policy_error
+    if policy_error is not None:
+        raise NetworkConfigurationError(policy_error)
+    return resolve_proxy_policy(policy, url)
 
 
 def has_unsupported_pac() -> bool:
@@ -301,16 +496,25 @@ async def network_route_events(
 _transports = WeakKeyDictionary()
 _route_generations: WeakKeyDictionary = WeakKeyDictionary()
 _BENCHMARK_NET = ip_network("198.18.0.0/15")
+_NAT64_NET = ip_network("64:ff9b::/96")
+_RESERVED_LOCAL_HOSTS = frozenset({"localhost", "local", "lan", "internal", "home.arpa"})
+_RESERVED_LOCAL_SUFFIXES = (".localhost", ".local", ".lan", ".internal", ".home.arpa")
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)$")
 
 
 def is_public_ip(address: str) -> bool:
-    """True only for globally routable unicast IP addresses (blocks loopback, LAN, link-local, and 198.18.0.0/15)."""
+    """True only for globally routable unicast IP addresses (blocks loopback, LAN, link-local, NAT64-private, and 198.18.0.0/15)."""
     try:
         parsed = ip_address(address)
     except ValueError:
         return False
-    if parsed.version == 6 and parsed.ipv4_mapped is not None:
-        parsed = parsed.ipv4_mapped
+    if parsed.version == 6:
+        if parsed.scope_id is not None:
+            return False
+        if parsed.ipv4_mapped is not None:
+            parsed = parsed.ipv4_mapped
+        elif parsed in _NAT64_NET:
+            parsed = IPv4Address(int(parsed) & 0xFFFFFFFF)
     if parsed.version == 4 and parsed in _BENCHMARK_NET:
         return False
     return (
@@ -324,6 +528,53 @@ def is_public_ip(address: str) -> bool:
     )
 
 
+def check_public_host_literal(host: str) -> bool:
+    """Validate literal host without local DNS. Returns True if host is a canonical public IP, False if public domain."""
+    raw = (host or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        raise PublicTargetError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
+    normalized = (raw[:-1] if raw.endswith(".") else raw).casefold()
+    if not normalized:
+        raise PublicTargetError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
+    bracketed = normalized.startswith("[") and normalized.endswith("]")
+    bare = normalized[1:-1] if bracketed else normalized
+    if not bare or "%" in bare:
+        raise PublicTargetError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
+    try:
+        parsed = ip_address(bare)
+    except ValueError:
+        if bracketed:
+            raise PublicTargetError("Public HTTP(S) connections cannot target local, private, or reserved addresses") from None
+    else:
+        if bracketed and parsed.version != 6:
+            raise PublicTargetError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
+        if not is_public_ip(bare):
+            raise PublicTargetError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
+        return True
+    # Reject non-canonical IPv4 literals accepted by inet_aton (shorthand, integer, hex, octal).
+    try:
+        socket.inet_aton(bare)
+    except OSError:
+        pass
+    else:
+        raise PublicTargetError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
+    labels = bare.split(".")
+    # Reject single-label hostnames, empty labels, reserved local suffixes, and numeric/hex/octal IP-like forms.
+    if (
+        len(labels) < 2
+        or any(not label for label in labels)
+        or bare in _RESERVED_LOCAL_HOSTS
+        or any(bare.endswith(suffix) for suffix in _RESERVED_LOCAL_SUFFIXES)
+        or _NUMERIC_LABEL_RE.match(labels[-1]) is not None
+        or all(_NUMERIC_LABEL_RE.match(label) is not None for label in labels)
+    ):
+        raise PublicTargetError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
+    return False
+
+
+_check_public_host_literal = check_public_host_literal
+
+
 class _PublicOnlyResolver(aiohttp.ThreadedResolver):
     """DNS resolver that refuses any non-public IP address (including 198.18.0.0/15 fake-IP ranges)."""
 
@@ -333,12 +584,15 @@ class _PublicOnlyResolver(aiohttp.ThreadedResolver):
             raise OSError(f"Host {host!r} resolved to no public address")
         for record in records:
             if not is_public_ip(record["host"]):
-                raise NetworkConfigurationError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
+                raise PublicTargetError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
         return records
 
 
 def retire_network_connections() -> None:
-    loop = asyncio.get_running_loop()
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
     _route_generations[loop] = _route_generations.get(loop, 0) + 1
     for transport in _transports.pop(loop, ()):
         transport.close()
@@ -347,58 +601,89 @@ def retire_network_connections() -> None:
 class SystemConnector(aiohttp.TCPConnector):
     """Choose a route per request, including redirects. Route and TLS name are part of the pool key."""
 
-    def __init__(self, *args, public_only: bool = False, **kwargs):
+    def __init__(
+        self,
+        *args,
+        public_only: bool = False,
+        proxy_remote_dns: bool = False,
+        route_resolver: Callable[[str], ProxyRoute] | None = None,
+        **kwargs,
+    ):
         self.public_only = public_only
+        self.proxy_remote_dns = proxy_remote_dns
+        self._route_resolver = route_resolver
+        self._checked_targets: dict[int, tuple[str, int, str]] = {}
         if public_only and "resolver" not in kwargs:
             kwargs["resolver"] = _PublicOnlyResolver()
         super().__init__(*args, **kwargs)
 
     async def _check_public_target(self, host: str, port: int) -> str:
-        try:
-            ip_address(host)
-        except ValueError:
-            records = await self._resolver.resolve(host, port)
-            if not records:
-                raise NetworkConfigurationError("Public HTTP(S) destination did not resolve") from None
-            for record in records:
-                if not is_public_ip(str(record["host"])):
-                    raise NetworkConfigurationError(
-                        "Public HTTP(S) connections cannot target local, private, or reserved addresses"
-                    ) from None
-            return str(records[0]["host"])
-        if not is_public_ip(host):
-            raise NetworkConfigurationError("Public HTTP(S) connections cannot target local, private, or reserved addresses")
-        return host
+        if _check_public_host_literal(host):
+            return host
+        records = await self._resolver.resolve(host, port)
+        if not records:
+            raise PublicTargetError("Public HTTP(S) destination did not resolve")
+        for record in records:
+            if not is_public_ip(str(record["host"])):
+                raise PublicTargetError(
+                    "Public HTTP(S) connections cannot target local, private, or reserved addresses"
+                )
+        return str(records[0]["host"])
 
     async def connect(self, req, traces, timeout):
         loop = asyncio.get_running_loop()
         generation = _route_generations.get(loop, 0)
-        if self.public_only:
-            await self._check_public_target(req.host, req.port or (443 if req.is_ssl() else 80))
         # WebReader pins the resolved IP and keeps the original host for routing and TLS.
         target = req.url.with_host(req.server_hostname) if req.server_hostname else req.url
-        route = await asyncio.to_thread(system_route, str(target))
-        req.proxy = URL(route.proxy) if route.proxy else None
-        connection = await super().connect(req, traces, timeout)
+        resolver = self._route_resolver or system_route
+        route = await asyncio.to_thread(resolver, str(target))
+        target_port = req.port or (443 if req.is_ssl() else 80)
+        req_id = id(req)
+        if self.public_only:
+            if route.proxy and self.proxy_remote_dns:
+                _check_public_host_literal(req.host)
+            else:
+                checked_ip = await self._check_public_target(req.host, target_port)
+                self._checked_targets[req_id] = (req.host, target_port, checked_ip)
+        try:
+            req.proxy = URL(route.proxy) if route.proxy else None
+            if route.proxy and (route.username is not None or route.password is not None):
+                req.proxy_auth = aiohttp.BasicAuth(route.username or "", route.password or "")
+            else:
+                req.proxy_auth = None
+            connection = await super().connect(req, traces, timeout)
+        finally:
+            self._checked_targets.pop(req_id, None)
         if _route_generations.get(loop, 0) != generation:
             if connection.transport is not None:
                 connection.transport.close()
             raise NetworkRouteChanged("System network route changed during connect")
-        _transports.setdefault(loop, WeakSet()).add(connection.transport)
+        if connection.transport is not None:
+            _transports.setdefault(loop, WeakSet()).add(connection.transport)
         if req.proxy and req.proxy.scheme == "socks5":
             # SOCKS tunnels carry an origin-form HTTP request, unlike HTTP forward proxies.
             req.proxy = None
+            req.proxy_auth = None
         return connection
 
     async def _create_proxy_connection(self, req, traces, timeout):
         checked_ip = None
+        target_port = req.port or (443 if req.is_ssl() else 80)
         if self.public_only:
-            checked_ip = await self._check_public_target(req.host, req.port or (443 if req.is_ssl() else 80))
+            if self.proxy_remote_dns:
+                _check_public_host_literal(req.host)
+            else:
+                cached = self._checked_targets.get(id(req))
+                if cached is not None and cached[0] == req.host and cached[1] == target_port:
+                    checked_ip = cached[2]
+                else:
+                    checked_ip = await self._check_public_target(req.host, target_port)
         if req.proxy.scheme != "socks5":
             if self.public_only and checked_ip and checked_ip != req.host:
                 orig_url = req.url
                 orig_host = req.host
-                host_header = orig_host if orig_url.port in (None, 80, 443) else f"{orig_host}:{orig_url.port}"
+                default_port = 443 if req.is_ssl() else 80
+                host_header = orig_host if orig_url.port in (None, default_port) else f"{orig_host}:{orig_url.port}"
                 req.headers.setdefault("Host", host_header)
                 if not req.server_hostname:
                     req.server_hostname = orig_host
@@ -417,7 +702,15 @@ class SystemConnector(aiohttp.TCPConnector):
         except ValueError:
             pass
         dial_host = checked_ip if (self.public_only and checked_ip) else req.host
-        proxy = Proxy.from_url(str(req.proxy), rdns=not (self.public_only or is_literal_ip))
+        proxy_auth = getattr(req, "proxy_auth", None)
+        proxy_url = req.proxy
+        if proxy_auth and (proxy_auth.login or proxy_auth.password):
+            proxy_url = proxy_url.with_user(proxy_auth.login or "").with_password(proxy_auth.password or "")
+        use_rdns = (not is_literal_ip) if (not self.public_only or self.proxy_remote_dns) else False
+        proxy = Proxy.from_url(
+            str(proxy_url),
+            rdns=use_rdns,
+        )
         try:
             sock = await proxy.connect(dial_host, req.port, timeout=timeout.sock_connect)
         except (ProxyError, OSError) as error:
@@ -433,13 +726,57 @@ class SystemConnector(aiohttp.TCPConnector):
             raise
 
 
-def system_client_session(*, ssl: Any = True, public_only: bool = False, **kwargs) -> aiohttp.ClientSession:
+def system_client_session(
+    *,
+    ssl: Any = True,
+    public_only: bool = False,
+    proxy_remote_dns: bool = False,
+    route_resolver: Callable[[str], ProxyRoute] | None = None,
+    **kwargs,
+) -> aiohttp.ClientSession:
     resolver = _PublicOnlyResolver() if public_only else aiohttp.ThreadedResolver()
     return aiohttp.ClientSession(
-        connector=SystemConnector(resolver=resolver, ssl=ssl, use_dns_cache=False, public_only=public_only),
+        connector=SystemConnector(
+            resolver=resolver,
+            ssl=ssl,
+            use_dns_cache=False,
+            public_only=public_only,
+            proxy_remote_dns=proxy_remote_dns,
+            route_resolver=route_resolver,
+        ),
         trust_env=False,
         **kwargs,
     )
+
+
+_PROXY_AUTH_RE = re.compile(
+    r"(?<!:)\b407\b|authentication|auth\s+failed|proxy\s+auth|username|password|invalid credentials",
+    re.IGNORECASE,
+)
+
+
+def classify_proxy_error(exc: BaseException) -> str | None:
+    """Return 'proxy_auth_failed', 'proxy_unreachable', 'config_error', or None for non-proxy errors."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen and len(seen) < 6:
+        seen.add(id(cur))
+        if isinstance(cur, NetworkConfigurationError):
+            return "config_error"
+        if isinstance(cur, aiohttp.ClientHttpProxyError):
+            return "proxy_auth_failed" if cur.status == 407 else "proxy_unreachable"
+        if isinstance(cur, aiohttp.ClientProxyConnectionError):
+            cause = cur.__cause__ or cur.os_error
+            text = f"{cur} {cause or ''}"
+            if _PROXY_AUTH_RE.search(text):
+                return "proxy_auth_failed"
+            return "proxy_unreachable"
+        if isinstance(cur, ProxyError):
+            if _PROXY_AUTH_RE.search(str(cur)):
+                return "proxy_auth_failed"
+            return "proxy_unreachable"
+        cur = cur.__cause__ or cur.__context__
+    return None
 
 
 def is_aiohttp_transport_error(exc: BaseException) -> bool:

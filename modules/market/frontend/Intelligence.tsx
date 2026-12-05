@@ -1,5 +1,5 @@
 import {useEffect, useState} from "react";
-import {TxButton, TxTabs, type ModuleContext} from "@talyx/sdk";
+import {TxButton, TxInput, TxTabs, type ModuleContext} from "@talyx/sdk";
 import {createClient, type IntelligenceResult, type IntelligenceSection, type IntelligenceRow} from "../public/ts/types";
 
 const tabs = ["市场涨什么", "全网聊什么", "主力买什么", "资金跟踪"];
@@ -20,7 +20,7 @@ const css = `
 .mi .mi-detail {grid-column:1/-1;color:var(--tx-text-2);line-height:1.5}
 .mi a,.mi button.mi-link {color:inherit;text-align:left;background:none;border:0;padding:0;font:inherit;cursor:pointer;text-decoration:none}
 .mi a:hover,.mi button.mi-link:hover {text-decoration:underline}
-.mi .mi-num {font-variant-numeric:tabular-nums}.mi [data-tone=pos]{color:var(--tx-up,#e2696d)}.mi [data-tone=neg]{color:var(--tx-down,#45b798)}
+.mi .mi-num {font-variant-numeric:tabular-nums}.mi [data-tone=pos]{color:var(--tx-up)}.mi [data-tone=neg]{color:var(--tx-down)}
 .mi form,.mi .mi-periods {display:flex;gap:8px;align-items:center;flex-wrap:wrap}.mi input{font:inherit;color:inherit;background:transparent;border:1px solid var(--tx-line);padding:5px 8px}
 .mi .mi-periods {padding:8px 0}.mi .mi-periods span {padding-right:8px}
 `;
@@ -69,7 +69,7 @@ function Section({section, onStock, compact=false}: {section:IntelligenceSection
     })}</div>}
     {visible.map(row=><div className="mi-item" key={row.url ?? row.symbol ?? row.title}>
       {row.url ? <a href={row.url} target="_blank" rel="noopener noreferrer">{row.title} ↗</a> :
-        row.symbol && onStock ? <button className="mi-link" onClick={()=>onStock(row.symbol!)}>{row.title} · {row.symbol}</button> :
+        row.symbol && onStock ? <TxButton size="sm" variant="quiet" className="mi-link" onClick={()=>onStock(row.symbol!)}>{row.title} · {row.symbol}</TxButton> :
         <span>{row.title}</span>}
       <span className="mi-num">{value(row)}</span>{row.detail && <small className="mi-detail">{row.detail}</small>}
     </div>)}
@@ -99,7 +99,7 @@ export function IntelligencePanel({ctx}: {ctx:ModuleContext}) {
       <form onSubmit={e=>{e.preventDefault();const s=draft.trim().toUpperCase();
         const code=/^\d{6}$/.test(s) ? s+(/^(92|4|8)/.test(s)?".BJ":/^[569]/.test(s)?".SH":".SZ") : s;
         if (/^\d{6}\.(SH|SZ|BJ)$/.test(code)) follow(code);else setIssue("请输入六位 A 股代码，如 000425");}}>
-        <label>股票代码 <input value={draft} placeholder="000425.SZ" onChange={e=>setDraft(e.target.value)}/></label><TxButton type="submit" size="sm">查看资金</TxButton></form>
+        <label>股票代码 <TxInput value={draft} placeholder="000425.SZ" onChange={e=>setDraft(e.target.value)}/></label><TxButton type="submit" size="sm">查看资金</TxButton></form>
       {issue && <p role="alert">{issue}</p>}
       {symbol ? <StockIntelligence ctx={ctx} symbol={symbol} flowsOnly/> : <div className="mi-hint">输入股票代码，或从主力净流入榜选择股票。</div>}
     </> : <>

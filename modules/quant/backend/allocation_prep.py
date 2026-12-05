@@ -63,8 +63,42 @@ def values_of(store, obj, changes=None):
     if "risk_free" not in obj["settings"].get("params", {}) and "risk_free" not in (changes or {}):
         params["risk_free"] = default_risk_free(obj)   # also for code that declares no rate: a run's Sharpe is always over one
     params.setdefault("risk_free_pct", 4.0)   # code written before the fixed rate declares none
-    params.setdefault("benchmark", DEFAULT_BENCHMARK)   # nor a benchmark
+    params.setdefault("benchmark", "")        # blank matches the asset pool automatically
     return params
+
+
+def default_benchmark(source, pool=None):
+    """Auto-matched benchmark for an asset pool when the user leaves Benchmark blank:
+    - pure A-share pool -> CSI 300 (CN:000300.SH)
+    - pure Hong Kong equity pool -> Tracker Fund of Hong Kong (HK:2800.HK)
+    - pure US equity pool -> SPY 100%
+    - pure crypto pool or pool containing a strategy run / library item -> equal weight of the pool
+    - mixed or multi-asset pools -> SPY 60%, IEF 40%.
+    """
+    if any(row.get("kind") in ("run", "library") for row in (pool or [])):
+        return {"mode": "equal", "label": t("Equal weight"), "text": "", "parts": []}
+    if isinstance(source, dict):
+        symbols = (source.get("settings", {}).get("data") or {}).get("symbols") if "settings" in source else source.get("symbols")
+    else:
+        symbols = None
+    instruments = [item.get("instrument") or {} for item in (symbols or [])]
+    if instruments and all(item.get("assetClass") == "crypto" for item in instruments):
+        return {"mode": "equal", "label": t("Equal weight"), "text": "", "parts": []}
+    if instruments and all(item.get("venueId") == "CN" for item in instruments):
+        return {"mode": "symbols", "label": "000300.SH", "text": "CN:000300.SH", "parts": [("CN:000300.SH", 100.0)]}
+    if instruments and all(item.get("venueId") == "HK" and item.get("assetClass") == "equity" for item in instruments):
+        return {"mode": "symbols", "label": "2800.HK", "text": "HK:2800.HK", "parts": [("HK:2800.HK", 100.0)]}
+    if instruments and all(item.get("venueId") == "US" and item.get("assetClass") == "equity" for item in instruments):
+        return {"mode": "symbols", "label": "SPY 100%", "text": "SPY 100%", "parts": [("SPY", 100.0)]}
+    return {"mode": "symbols", "label": DEFAULT_BENCHMARK, "text": DEFAULT_BENCHMARK, "parts": [("SPY", 60.0), ("IEF", 40.0)]}
+
+
+def resolved_benchmark(source, params, pool=None):
+    """Resolve the run's benchmark: never overwrites a user-entered benchmark; falls back to `default_benchmark` when blank."""
+    raw = (params.get("benchmark") or "").strip()
+    if raw:
+        return {"mode": "symbols", "label": raw, "text": raw, "parts": benchmark_parts(raw), "auto": False}
+    return {**default_benchmark(source, pool), "auto": True}
 
 
 def default_risk_free(obj):
@@ -150,7 +184,7 @@ def costs_of(params, pool):
     return [{"group": group, "bps": table.get(group, table.get("Other", 0.0))} for group in groups]
 
 
-def check_values_before_run(params, pool):
+def check_values_before_run(params, pool, *, auto_benchmark=False):
     """What can be known without data: the pool, the limits, the numbers, the risk budget. Raises ContractError with the fields to mark."""
     if not pool:
         raise ContractError("invalid_input", t("The pool is empty"), {"fields": ["pool"]})
@@ -170,8 +204,11 @@ def check_values_before_run(params, pool):
         if room < 100 - 1e-9:  # name each group's room, so the one to raise can be found
             parts = ", ".join(f"{group} {value:g}%" for group, value in sorted(each.items(), key=lambda item: -item[1]))
             raise ContractError("invalid_input", t("Limits can't add up to 100%: the group limits allow {room}% ({parts})", room=f'{room:g}', parts=parts), {"fields": ["max_weight", "group_limits"]})
-    if tracks(params):
-        benchmark_parts(params["benchmark"])
+    raw_benchmark = (params.get("benchmark") or "").strip()
+    if raw_benchmark:
+        benchmark_parts(raw_benchmark)
+    elif tracks(params) and not auto_benchmark:
+        benchmark_parts(params.get("benchmark", ""))
     if params.get("objective") == "risk_budget":
         total = sum(float(row.get("share") or 0) for row in params.get("budget") or [])
         if abs(total - 100) > 1e-6:

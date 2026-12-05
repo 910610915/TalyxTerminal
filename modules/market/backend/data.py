@@ -35,7 +35,8 @@ WINDOW_FILL_LIMIT = 400
 MAX_PAGE = 10_000
 PRICE_KINDS = {"ohlcv": "bars"}
 SERIES_CAPABILITIES = {"funding_rate", "open_interest", "long_short_account_ratio", "top_trader_account_ratio",
-                       "top_trader_position_ratio", "taker_volume", "option_metrics"}
+                       "top_trader_position_ratio", "taker_volume", "option_metrics",
+                       "quotes", "trades", "order_book"}
 
 
 @dataclass
@@ -63,6 +64,23 @@ def kind_of(capability: str) -> str:
     return PRICE_KINDS.get(capability, capability)
 
 
+def resolve_history_step(history, cursor: int, end_cursor: int) -> tuple[str, int, int, int | None]:
+    """Unified ``fetched_start`` / ``next`` boundary rule shared by ``Data.fill`` and ``Microstructure.ensure_footprint_trades``.
+
+    Returns ``(action, commit_start, commit_end, next_cursor)``:
+    - ``"stop_unfetched"``: ``fetched_start >= end_cursor`` (do not mark "have"; stop advancing).
+    - ``"backward"``: ``cursor < fetched_start < end_cursor`` (commit ``[fetched_start, end_cursor)`` and move ``end_cursor``).
+    - ``"forward"``: commit ``[cursor, next or end_cursor)`` and advance ``cursor = history.next``.
+    """
+    if history.fetched_start is not None:
+        if history.fetched_start >= end_cursor:
+            return "stop_unfetched", end_cursor, end_cursor, None
+        if cursor < history.fetched_start < end_cursor:
+            return "backward", history.fetched_start, end_cursor, None
+    stop = history.next if history.next is not None else end_cursor
+    return "forward", cursor, stop, history.next
+
+
 class Data:
     def __init__(self, market):
         self.market = market
@@ -72,14 +90,25 @@ class Data:
 
     # ── planning ────────────────────────────────────────────────────────────
 
+    def _legacy_yfinance_precious(self, instrument: dict, pointer: dict | None) -> bool:
+        return (
+            instrument.get("venueId") == "FX"
+            and instrument.get("assetClass") == "precious_metal"
+            and pointer is not None
+            and pointer.get("source") == "yfinance"
+        )
+
     def source_for(self, instrument: dict, kind: str, timeframe: str | None, key: SeriesKey | None) -> str | None:
         """The series keeps the source holding its rows; otherwise the best ranked one."""
+        ranked = self.market.registry.rank(instrument, kind, timeframe)
+        best = ranked[0][0] if ranked else None
         if key is not None:
             pointer = self.store.pointer(key)
             if pointer and pointer.get("source") and pointer["parts"]:
+                if self._legacy_yfinance_precious(instrument, pointer) and best == "dukascopy":
+                    return best
                 return pointer["source"]
-        ranked = self.market.registry.rank(instrument, kind, timeframe)
-        return ranked[0][0] if ranked else None
+        return best
 
     def plan(self, instrument: dict, series: MarketSeries, start: int | None, *, local_only: bool = False,
              environment: str = "production") -> Plan:
@@ -90,10 +119,12 @@ class Data:
                             target_tf, series.importId, environment)
             return Plan(instrument, series, kind, key, target_tf, f"import:{series.importId}", None)
         if kind != "bars":
+            if kind in ("trades", "quotes"):
+                target_tf = None
             key = self._key(instrument, series, target_tf, environment)
             source = self.source_for(instrument, kind, target_tf, key)
             period = None
-            if source:
+            if source and source in self.market.registry.entries:
                 period = next(iter(self.market.registry.periods(source, instrument, kind)), None)
             # Observations (funding, open interest) keep the series' timeframe; requests are sized by the
             # source's period.
@@ -119,8 +150,8 @@ class Data:
                     if pointer and pointer["first"] is not None and pointer["first"] <= start:
                         return self._plan_base(instrument, series, base, environment)
             return self._plan_base(instrument, series, local[0], environment)
-        # Ranking only tells daily from intraday periods: any intraday period stands for them all.
-        source = self.source_for(instrument, kind, target_tf if bars.is_intraday(target_tf) else "1m", None)
+        # Ranking distinguishes intraday periods that divide target_tf; daily-from-intraday (24/7 venues without UTC days) accepts any intraday period.
+        source = self.source_for(instrument, kind, target_tf if bars.is_intraday(target_tf) else "intraday", None)
         if source is None:
             if local:
                 return self._plan_base(instrument, series, max(local, key=timeframe_nanoseconds), environment)
@@ -138,7 +169,8 @@ class Data:
         key = self._key(instrument, series, chosen["timeframe"], environment)
         pointer = self.store.pointer(key)
         if pointer and pointer.get("source") and pointer["parts"]:
-            source = pointer["source"]
+            if not (self._legacy_yfinance_precious(instrument, pointer) and source == "dukascopy"):
+                source = pointer["source"]
         return Plan(instrument, series, kind, key, chosen["timeframe"], source, chosen)
 
     def _plan_base(self, instrument, series, base, environment):
@@ -178,9 +210,10 @@ class Data:
         if step is not None and step >= DAY_NS or step is None:
             opens, _closes = calendars.bar_grid(calendar, "1d", start, end)
             return len(opens)
-        # Intraday on an exchange calendar: count sessions times bars per session.
+        # Intraday on a 24/5 rule calendar (FX_24_5, mt5:*) runs 24h per trading day; exchanges run ~6.5h.
         opens, _closes = calendars.bar_grid(calendar, "1d", start, end)
-        per_day = max(1, math.ceil(6.5 * 3600 * 10**9 / step))
+        hours = 24.0 if calendars._rule_spec(calendars.canonical(calendar)) is not None else 6.5
+        per_day = max(1, math.ceil(hours * 3600 * 10**9 / step))
         return len(opens) * per_day
 
     def publish_delay(self, source_id: str | None, instrument: dict, kind: str, timeframe: str | None) -> int:
@@ -238,9 +271,11 @@ class Data:
         continuous = calendars.canonical(plan.instrument["calendarId"]) == calendars.CONTINUOUS
         entry = self.market.registry.entries.get(plan.source_id)
         pieces = entry.coverage["concurrency"] if entry is not None and entry.coverage else 1
+        is_tick = plan.kind in ("trades", "quotes")
+        tick_scale = 60 if is_tick else 1
         return Layers(plan.period, plan.key.price_basis, now, pieces,
-                      lambda a, b: self.bars_between(plan.instrument, plan.base or "1d", a, b, plan.key.session_scope),
-                      step if continuous else None)
+                      lambda a, b: self.bars_between(plan.instrument, plan.base or "1d", a, b, plan.key.session_scope) * tick_scale,
+                      step if (continuous and not is_tick) else None)
 
     @staticmethod
     def base_end(plan: Plan, start: int, end: int) -> int:
@@ -262,8 +297,10 @@ class Data:
         not recorded unavailable with its retry time still ahead (unless ``retry_unavailable``: a fetch the user or
         AI asked for)."""
         pointer = self.store.pointer(plan.key)
-        if pointer and not pointer["parts"] and pointer["source"] != plan.source_id:
-            pointer = None  # an empty response from another source says nothing about this source
+        if pointer and pointer["source"] != plan.source_id and (
+            not pointer["parts"] or (self._legacy_yfinance_precious(plan.instrument, pointer) and plan.source_id == "dukascopy")
+        ):
+            pointer = None  # an empty response from another source (or legacy yfinance before dukascopy) says nothing about this source
         spans = pointer["spans"] if pointer else []
         if now is None:
             now = now_ns()
@@ -314,12 +351,23 @@ class Data:
         is the fill's problem and asked for again by the next fill."""
         if plan.source_id is None or plan.source_id.startswith("import:"):
             return Fill("not_needed")
+        from .routing import BILLING
+        entry = self.market.registry.entries.get(plan.source_id)
+        if entry is not None and getattr(entry.source, "usage_billed", False) and BILLING.get() != "paid":
+            raise MarketError(
+                "payment_required",
+                t("{Source} historical data is billed per request; estimate cost and run fetch with billing='paid'",
+                  Source=entry.descriptor["name"]),
+                source_id=plan.source_id,
+                status=402,
+            )
         async with self.lock(plan.key):
             pointer = self.store.pointer(plan.key)
             if plan.kind == "bars" and pointer and pointer["parts"] and pointer["source"] != plan.source_id:
-                # A switch may have finished while this fill waited for the series lock.
-                plan.source_id = pointer["source"]
-                plan.period = self._period(plan.source_id, plan.instrument, plan.base)
+                if not (self._legacy_yfinance_precious(plan.instrument, pointer) and plan.source_id == "dukascopy"):
+                    # A switch may have finished while this fill waited for the series lock.
+                    plan.source_id = pointer["source"]
+                    plan.period = self._period(plan.source_id, plan.instrument, plan.base)
             # Pointer, actions and identity reads are files and SQLite: in a worker, never on the event loop.
             now = now_ns()
             gaps = await in_worker(self.missing, plan, start, end, retry_unavailable, now=now)
@@ -365,11 +413,11 @@ class Data:
                     await self.unavailable(plan, unit.start, unit.end, unit.retry_at, problem)
                     problems.append(problem)
                     return
-                cursor = unit.start
+                cursor, end_cursor = unit.start, unit.end
                 try:
-                    while cursor is not None and cursor < unit.end:
+                    while cursor is not None and cursor < end_cursor:
                         try:
-                            history, lost = await ask(cursor, unit.end, unit.archive), None
+                            history, lost = await ask(cursor, end_cursor, unit.archive), None
                         except MarketError as exc:
                             if exc.status in (403, 451) or unit.archive is None:
                                 raise
@@ -377,18 +425,28 @@ class Data:
                             # falls to the layers below it, as a missing one does.
                             history, lost = None, exc
                         if lost is not None or history.missing:
-                            await asyncio.gather(*(run(item, lost) for item in layers.below(Unit(cursor, unit.end,
+                            await asyncio.gather(*(run(item, lost) for item in layers.below(Unit(cursor, end_cursor,
                                                                                                  unit.archive))))
                             return
-                        stop = history.next if history.next is not None else unit.end
-                        await self.commit(plan, history, cursor, stop)
+                        action, commit_start, commit_end, next_cursor = resolve_history_step(
+                            history, cursor, end_cursor
+                        )
+                        if action == "stop_unfetched":
+                            if history.unavailable or history.none or bars.length(history.columns):
+                                await self.commit(plan, history, end_cursor, end_cursor)
+                            break
+                        if action == "backward":
+                            await self.commit(plan, history, commit_start, commit_end)
+                            end_cursor = commit_start
+                            continue
+                        await self.commit(plan, history, commit_start, commit_end)
                         if unit.archive is not None and history.empty_reason is None:
                             await asyncio.gather(*(run(item) for item in layers.unanswered(
-                                Unit(cursor, min(stop, unit.end), unit.archive),
+                                Unit(cursor, min(commit_end, end_cursor), unit.archive),
                                 history.columns["time"] if bars.length(history.columns) else [], history.none)))
-                        cursor = history.next
+                        cursor = next_cursor
                 except MarketError as exc:
-                    await failed(cursor, unit.end, exc)
+                    await failed(cursor, end_cursor, exc)
 
             await asyncio.gather(*(run(unit) for unit in units))
             if problems:
@@ -440,6 +498,12 @@ class Data:
             await in_worker(self.market.actions.write, instrument_id, actions, start=start, end=end,
                             source=plan.source_id, revision=revision)
         columns = await in_worker(self._store_answer, plan, history, start, end, revision)
+        if plan.key.capability == "trades" and bars.length(columns):
+            micro = getattr(self.market, "microstructure", None)
+            if micro is not None:
+                await micro.sync_bar_volumes_from_trades(
+                    instrument_id, columns, environment=plan.key.environment, trades_key=plan.key
+                )
         if bars.length(columns) and plan.instrument["identityVersion"] == 2 and plan.kind == "bars":
             if await in_worker(identity.observe_first_bar, instrument_id, int(columns["time"][0])):
                 self.market.instrument_changed(instrument_id)
@@ -473,8 +537,19 @@ class Data:
                                  **{name: bars.decimal_text(columns[name][i:i + 1])[0]
                                     for name in ("open", "high", "low", "close")}} for i in np.flatnonzero(bad)]
                     columns = bars.contain(columns)
-        self.store.write(plan.key, columns, fetched=fetched, none=none, source=plan.source_id, revision=revision,
-                         repaired=repaired)
+        if plan.source_id == "dukascopy" and plan.instrument.get("venueId") == "FX" \
+                and plan.instrument.get("assetClass") == "precious_metal" and bars.length(columns) \
+                and plan.key.import_id is None:
+            # Delayed migration of legacy (FX, XAUUSD=X) / (FX, XAGUSD=X): keep old yfinance chunks readable offline,
+            # and clear only the current series key right before the first dukascopy write so other timeframes stay intact.
+            existing_ptr = self.store.pointer(plan.key)
+            if existing_ptr and existing_ptr.get("source") == "yfinance":
+                self.store.delete(plan.key)
+        unavailable = list(getattr(history, "unavailable", ()) or ())
+        if unavailable and not bars.length(columns):
+            fetched = []
+        self.store.write(plan.key, columns, fetched=fetched, none=none, unavailable=unavailable,
+                         source=plan.source_id, revision=revision, repaired=repaired)
         return columns
 
     def late_from(self, plan: Plan, columns: bars.Columns, start: int, end: int) -> int | None:
@@ -507,6 +582,8 @@ class Data:
         """``late_from`` for points (funding, open interest): when an answer reaching the publish cutoff ends less
         than two periods after the series' newest point, the source may not have put the next one out yet, so the
         span after that point stays unfetched and is asked for again. Older silence is a real gap."""
+        if not plan.base:
+            return None
         step = timeframe_nanoseconds(plan.base)
         if end + step <= self.published_through(plan, now_ns()):
             return None
@@ -639,10 +716,10 @@ class Data:
 
     def coverage_items(self, instrument: dict, wanted: set[str] | None = None, environment="production") -> list[dict]:
         now = now_ns()
-        stored = {}
+        stored: dict[str, dict[tuple[str | None, str], SeriesKey]] = {}
         for key in self.store.keys(instrument["instrumentId"], environment=environment):
             if key.import_id is None:
-                stored.setdefault(key.capability, {})[key.timeframe] = key
+                stored.setdefault(key.capability, {})[(key.timeframe, key.price_basis)] = key
         items = []
         kinds = {"ohlcv": "bars"}
         for entry in self.market.registry.entries.values():
@@ -653,14 +730,26 @@ class Data:
             if wanted and capability not in wanted:
                 continue
             ranked = self.market.registry.rank(instrument, kind, "1d" if kind == "bars" else None)
-            intraday = self.market.registry.rank(instrument, kind, "1m") if kind == "bars" else []
+            intraday = self.market.registry.rank(instrument, kind, "intraday") if kind == "bars" else []
             sources = {}
             for source_id, row in ranked + intraday:
-                for period in row.get("periods", []):
+                row_periods = row.get("periods", [])
+                if not row_periods:
+                    sources.setdefault(None, (source_id, row, None))
+                for period in row_periods:
                     sources.setdefault(period["timeframe"], (source_id, row, period))
-            timeframes = set(sources) | set(stored.get(capability, {}))
-            for timeframe in sorted(timeframes, key=lambda tf: timeframe_nanoseconds(tf) if tf is not None else 0):  # a series without a bar size (funding) has None
-                key = stored.get(capability, {}).get(timeframe)
+            cap_stored = stored.get(capability, {})
+            # Pair every (timeframe, price_basis) stored locally plus every declared timeframe at default "last" basis.
+            entries_keys: set[tuple[str | None, str]] = set(cap_stored.keys())
+            for timeframe in sources:
+                entries_keys.add((timeframe, "last"))
+            sorted_keys = sorted(
+                entries_keys,
+                key=lambda pair: (timeframe_nanoseconds(pair[0]) if pair[0] is not None else 0,
+                                  0 if pair[1] == "last" else 1, pair[1]),
+            )
+            for timeframe, price_basis in sorted_keys:
+                key = cap_stored.get((timeframe, price_basis))
                 pointer = self.store.pointer(key) if key else None
                 source_id, row, period = sources.get(timeframe, (None, None, None))
                 if pointer and pointer.get("source"):
@@ -677,29 +766,29 @@ class Data:
                     local = {"range": time_range(first, last + step), "rows": pointer["rows"],
                              "bytes": pointer["bytes"], "gaps": gaps[:200],
                              "repaired": pointer.get("repaired", [])[:200]}
-                # The first stored row once the source is known to have nothing earlier; until then what the
-                # source declares, from 1970 as for fetches (a fetch from 2016 doesn't mean history starts in 2016).
                 earliest = None
                 if local is not None and not self.has_more_before(plan, first):
                     earliest = local["range"]["start"]
                 elif period is not None:
-                    earliest = str(max(period_start(period, "last", now), 0))
+                    earliest = str(max(period_start(period, price_basis, now), 0))
                 if instrument.get("active") is False or instrument.get("delistedAt"):
                     status = "delisted"
                 elif local is None:
                     status = "not_stored"
                 else:
                     lock = self._locks.get(key)
-                    # A series without a bar size (funding settlements) has no bar grid: behind when nothing came in the last day.
                     newest = self.last_closed_open(instrument["calendarId"], timeframe, cutoff) if timeframe is not None else cutoff - DAY_NS
                     status = "updating" if lock is not None and lock.locked() else \
                         "behind" if int(pointer["last"]) < newest else "current"
                 revision = pointer["revision"] if pointer else 0
+                available = {"periods": [p["timeframe"] for p in (row or {}).get("periods", [])],
+                             "earliest": earliest, "live": (row or {}).get("live", "none")}
+                if row and row.get("priceBases"):
+                    available["priceBases"] = list(row["priceBases"])
                 items.append({
-                    "capability": capability, "timeframe": timeframe, "source": self.market.source_ref(source_id),
-                    "local": local,
-                    "available": {"periods": [p["timeframe"] for p in (row or {}).get("periods", [])],
-                                  "earliest": earliest, "live": (row or {}).get("live", "none")},
+                    "capability": capability, "timeframe": timeframe, "priceBasis": price_basis,
+                    "source": self.market.source_ref(source_id),
+                    "local": local, "available": available,
                     "status": status, "problem": None, "revision": revision,
                     "publishDelay": (row or {}).get("publishDelay"), "publishedThrough": str(max(cutoff, 0)),
                 })
@@ -716,7 +805,8 @@ class Data:
         if step is None or step >= DAY_NS:
             days = count * (step // DAY_NS if step else 31)
             return max(0, end - int(days * 1.5 + 10) * DAY_NS)
-        per_day = max(1, int(6.5 * 3600 * 10**9 // step))
+        hours = 24.0 if calendars._rule_spec(calendars.canonical(calendar)) is not None else 6.5
+        per_day = max(1, int(hours * 3600 * 10**9 // step))
         return max(0, end - int((count / per_day) * 1.5 + 5) * DAY_NS)
 
     def local_rows(self, plan: Plan, start: int, end: int, extra: bars.Columns | None = None,
@@ -754,17 +844,40 @@ class Data:
         return bars.take(rows, keep)
 
     def render(self, plan: Plan, raw: bars.Columns) -> bars.Columns:
-        """Raw base rows → the series' rows: adjust (at read time), then aggregate."""
+        """Raw base rows → the series' rows: adjust (at read time), aggregate, derive delta & streaming POC."""
         series = plan.series
+        factors_args = None
         if bars.length(raw) and series.adjustment in ("split", "split_dividend"):
             daily = SeriesKey(plan.key.instrument_id, "ohlcv", "last", plan.key.session_scope, "1d")
             times, ratios, dividends = self.market.actions.factors(plan.key.instrument_id,
                 daily if series.adjustment == "split_dividend" else None, plan.instrument["calendarId"],
                 int(raw["time"][0]) if series.adjustmentAnchor != "earliest" else None,
                 int(raw["time"][-1]) + 1 if series.adjustmentAnchor == "earliest" else None)
+            factors_args = (times, ratios, dividends)
             raw = bars.adjust(raw, times, ratios, dividends, series.adjustment, series.adjustmentAnchor)
-        return bars.aggregate(raw, plan.base or series.timeframe, series.timeframe, plan.instrument["calendarId"],
-                              series.sessionScope)
+        out = bars.aggregate(raw, plan.base or series.timeframe, series.timeframe, plan.instrument["calendarId"],
+                             series.sessionScope)
+        if bars.length(out) and plan.kind == "bars":
+            if "buyVolume" in out and "sellVolume" in out and "delta" not in out:
+                out = {**out, "delta": out["buyVolume"] - out["sellVolume"]}
+            micro = getattr(self.market, "microstructure", None)
+            if micro is not None:
+                trades_key = micro.trades_key(plan.instrument, plan.key.environment)
+                t_ptr = self.store.pointer(trades_key)
+                if t_ptr and t_ptr.get("rows") and t_ptr.get("first") is not None and t_ptr.get("last") is not None:
+                    if int(t_ptr["last"]) >= int(out["time"][0]) and int(t_ptr["first"]) < int(out["close_time"][-1]):
+                        price_mult = None
+                        if factors_args is not None:
+                            price_mult, _ = bars.multipliers(
+                                out["time"], *factors_args, series.adjustment, series.adjustmentAnchor
+                            )
+                        poc = micro.compute_poc(
+                            plan.instrument, out["time"], out["close_time"],
+                            price_mult=price_mult, environment=plan.key.environment,
+                        )
+                        if not np.isnan(poc).all():
+                            out = {**out, "poc": poc}
+        return out
 
     def action_gaps(self, plan, start, end):
         end = self.base_end(plan, start, end)
@@ -933,7 +1046,8 @@ def _rebase(series: MarketSeries, instrument: dict) -> MarketSeries:
 
 
 def _problem_error(problem: dict) -> MarketError:
-    return MarketError(problem["code"], problem["message"], source_id=problem.get("sourceId"),
+    from .network import localize_problem
+    return MarketError(problem["code"], localize_problem(problem), source_id=problem.get("sourceId"),
                        status=problem.get("status"), retry_at=int(problem["retryAt"]) if problem.get("retryAt") else None)
 
 

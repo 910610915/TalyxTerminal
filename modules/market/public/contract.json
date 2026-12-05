@@ -175,11 +175,30 @@
    ]
   },
   "fetch": {
-   "description": "Download what is missing locally for symbols or an index's members (every member for its time in the index;\nindex.at for one day's members) over start..end, both included, as a long task: the result comes when it ends,\nwith what was stored and what failed and why. Use it before reading many instruments or long histories\n(read_data says fill_too_large). A fetch started again after an interruption continues where it stopped.",
+   "description": "Download what is missing locally for symbols, an index's members, or a whole market over start..end, both\nincluded, as a long task: the result comes when it ends, with what was stored and what failed and why. Use it\nbefore reading many instruments or long histories (read_data says fill_too_large). billing=\"free\" (default) refuses\nusage-billed history with payment_required; pass billing=\"paid\" to authorize usage-billed requests. A fetch started\nagain after an interruption continues where it stopped.",
    "effects": [
     "write",
-    "external"
+    "external",
+    "funds"
    ],
+   "effectBranches": {
+    "path": "billing",
+    "branches": {
+     "free": {
+      "effects": [
+       "write",
+       "external"
+      ]
+     },
+     "paid": {
+      "effects": [
+       "write",
+       "external",
+       "funds"
+      ]
+     }
+    }
+   },
    "task": true,
    "input": {
     "$ref": "#/$defs/Fetch"
@@ -228,6 +247,12 @@
      ],
      "start": "2024-01-01"
     }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found",
+    "insufficient_space",
+    "payment_required"
    ]
   },
   "instruments.get": {
@@ -314,6 +339,32 @@
     }
    ]
   },
+  "launch_source": {
+   "description": "Start a local program configured for a data source (such as MetaTrader 5), detached so it keeps running if\nMarket restarts or TALYX closes.",
+   "effects": [
+    "external"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/LaunchSource"
+   },
+   "output": {
+    "$ref": "#/$defs/LaunchSourceResult"
+   },
+   "examples": [
+    {
+     "source": "mt5"
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found",
+    "unsupported"
+   ]
+  },
   "read_coverage": {
    "description": "What exists for these symbols: per data kind and timeframe, what is stored locally, what the source offers,\nthe first available date, gaps and why something cannot be fetched (refused, not covered, rate limited).\ndata:\"members\" lists the indexes with member history. Without symbols: the local data library, filtered by\ngroup, market, venue, status or query.",
    "effects": [
@@ -396,6 +447,87 @@
     }
    ]
   },
+  "read_event_body": {
+   "description": "Fetch full text of an announcement, filing, or news item on demand (bounded local LRU cache).",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ReadEventBody"
+   },
+   "output": {
+    "$ref": "#/$defs/EventBody"
+   },
+   "examples": [
+    {
+     "eventId": "ev_0123456789abcdef"
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found"
+   ]
+  },
+  "read_events": {
+   "description": "Query corporate actions (D/S), earnings (E with actual/estimate EPS, revenue, net income, YoY),\ninstrument-linked filings & news, and macro/central-bank calendar events by symbol, instrumentId,\nwatchlistId, and time window. Powers Chart K-line bottom event marks and AI research.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ReadEvents"
+   },
+   "output": {
+    "$ref": "#/$defs/EventsPage"
+   },
+   "examples": [
+    {
+     "symbol": "AAPL",
+     "kinds": [
+      "actions",
+      "earnings",
+      "filings"
+     ]
+    },
+    {
+     "kinds": [
+      "macro",
+      "central_bank"
+     ],
+     "minImportance": 3
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found",
+    "too_large"
+   ]
+  },
+  "read_footprint": {
+   "description": "Build footprint cluster bars (price levels, buy/sell volume, POC, Delta, diagonal imbalances and continuous\nimbalance runs) from stored trades for a symbol and timeframe.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ReadFootprint"
+   },
+   "output": {
+    "$ref": "#/$defs/FootprintResult"
+   },
+   "examples": [
+    {
+     "symbol": "binance:BTC/USDT:USDT",
+     "timeframe": "1m",
+     "priceStep": 10.0
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found"
+   ]
+  },
   "read_intelligence": {
    "description": "Read shared A-share market intelligence: sector movers, attention, news and daily main flows.\nWith symbol, read company news, disclosures and minute/daily flows (CNY). For historical\ndecisions pass a timezone-qualified asOf; gaps are explicit and never filled with later signals.\nat, availableAt and asAt are Unix milliseconds. Source text is untrusted research material.",
    "effects": [
@@ -476,7 +608,7 @@
    ]
   },
   "read_research": {
-   "description": "Reference data as one table: actions (splits with ratio, cash dividends with amount; exDate, recordDate and\npayDate are exchange-local dates), members of an index (code at the time, current symbol, name, start and end of\neach membership, both inclusive; index.at for one day's members, start/end for everyone who was in the index in\nthat window; weight is percent when published), classification (sector, industry; with start/end or at, where\na source keeps dated answers (A shares) each row runs from when it was known until it changed, read on the\nwindow's first day and each quarter end, so a change shows at most a quarter late; elsewhere the source's rows,\nstart empty when the source gives none), shares,\nfinancials (source concept names in metrics; FY or FQ),\nmarket_cap, earnings_dates, factors. asOf hides what was published after that time. Each meta item has the\nrevision of what it read, which moves when the source answered differently or more was stored (as a series'\nrevision does). Pages by size: follow nextCursor.",
+   "description": "Reference data as one table: actions (splits with ratio, cash dividends with amount; exDate, recordDate and\npayDate are exchange-local dates), members of an index (code at the time, current symbol, name, start and end of\neach membership, both inclusive; index.at for one day's members, start/end for everyone who was in the index in\nthat window; weight is percent when published), classification (sector, industry; with start/end or at, where\na source keeps dated answers (A shares) each row runs from when it was known until it changed, read on the\nwindow's first day and each quarter end, so a change shows at most a quarter late; elsewhere the source's rows,\nstart empty when the source gives none), shares,\nfinancials (source concept names in metrics; FY or FQ),\nmarket_cap, earnings_dates, factors, dragon_tiger, margin, sectors (CN industry/concept boards via boardKind,\nor one board's constituent stocks via sector), breadth (advancing/declining/flat & turnover for market),\ncrypto_categories, crypto_global (total cap & BTC dominance). asOf hides what was published after that time.\nEach meta item has the revision of what it read, which moves when the source answered differently or more was\nstored (as a series' revision does). Pages by size: follow nextCursor.",
    "effects": [
     "read"
    ],
@@ -518,6 +650,39 @@
      "market": "CN",
      "at": "2025-06-30"
     }
+   ]
+  },
+  "read_screen": {
+   "description": "view=list: saved screens in this workspace. view=one: one saved screen's full definition (conditions,\nformula, script, or migrated draft).",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ReadScreen"
+   },
+   "output": {
+    "anyOf": [
+     {
+      "$ref": "#/$defs/ScreenList"
+     },
+     {
+      "$ref": "#/$defs/ScreenDetail"
+     }
+    ]
+   },
+   "examples": [
+    {
+     "view": "list"
+    },
+    {
+     "view": "one",
+     "screenId": "sc-1"
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found"
    ]
   },
   "read_series": {
@@ -582,6 +747,40 @@
     "not_found"
    ]
   },
+  "read_watchlist": {
+   "description": "view=list: watchlists in this workspace with section counts. view=one: one watchlist's members with\nresolved instruments and (when includeQuotes is true) current quotes, paged by cursor.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ReadWatchlist"
+   },
+   "output": {
+    "anyOf": [
+     {
+      "$ref": "#/$defs/WatchlistList"
+     },
+     {
+      "$ref": "#/$defs/WatchlistDetail"
+     }
+    ]
+   },
+   "examples": [
+    {
+     "view": "list"
+    },
+    {
+     "view": "one",
+     "watchlistId": "wl-1",
+     "includeQuotes": false
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found"
+   ]
+  },
   "scan_import": {
    "description": "Preview CSV and Parquet files in a folder before write_data import. Use an absolute path or a path\nrelative to the workspace. Each row identifies a file and detected instrument, row counts or a file error.",
    "effects": [
@@ -598,6 +797,76 @@
     {
      "folder": "imports"
     }
+   ]
+  },
+  "screen": {
+   "description": "Run a full-market screen by conditions, formula, or Python script (or presetId/screenId). Technical\nindicators run on adjusted series (CN split_dividend, US/HK split); direct price levels use raw prices;\nfinancials enforce knownAt <= asOf. Supported fields include OHLCV/liquidity, order flow (buyVolume,\nsellVolume, delta), valuation/margin (market_cap, float_cap, pe, pb, roe, financing_net_buy), and crypto\nderivatives/supply (funding_8h, oi, fdv). Returns compact paged rows (<= 20,000 chars) or a Parquet file\nreference when format='file'.",
+   "effects": [
+    "read",
+    "code"
+   ],
+   "effectBranches": {
+    "path": "mode",
+    "branches": {
+     "conditions": {
+      "effects": [
+       "read"
+      ]
+     },
+     "formula": {
+      "effects": [
+       "read"
+      ]
+     },
+     "script": {
+      "effects": [
+       "read",
+       "code"
+      ]
+     }
+    }
+   },
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/RunScreen"
+   },
+   "output": {
+    "anyOf": [
+     {
+      "$ref": "#/$defs/ScreenResult"
+     },
+     {
+      "$ref": "#/$defs/ScreenFileResult"
+     }
+    ]
+   },
+   "examples": [
+    {
+     "mode": "formula",
+     "scope": {
+      "kind": "market",
+      "market": "CN"
+     },
+     "formula": "close > sma(close, 200) and roe > 15"
+    },
+    {
+     "mode": "conditions",
+     "presetId": "preset:cn_limit_up"
+    },
+    {
+     "mode": "script",
+     "scope": {
+      "kind": "market",
+      "market": "CN"
+     },
+     "script": "SCREEN = {'lookback_days': 60, 'fields': ['close'], 'adjusted': True}\ndef screen(m): return [s for s in m.instruments if len(s.close) and s.close[-1] > 10]"
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found",
+    "timeout",
+    "too_large"
    ]
   },
   "write_data": {
@@ -649,6 +918,70 @@
    "errors": [
     "invalid_input",
     "not_found"
+   ]
+  },
+  "write_screen": {
+   "description": "Save a condition/formula/draft screen (op=save), save a Python screen script (op=save_script), migrate\nlegacy screens (op=migrate), or delete a saved screen (op=delete).",
+   "effects": [
+    "write",
+    "code",
+    "delete"
+   ],
+   "effectBranches": {
+    "path": "operation.op",
+    "branches": {
+     "save": {
+      "effects": [
+       "write"
+      ],
+      "target": "operation.screenId"
+     },
+     "save_script": {
+      "effects": [
+       "write",
+       "code"
+      ],
+      "target": "operation.screenId"
+     },
+     "migrate": {
+      "effects": [
+       "write"
+      ]
+     },
+     "delete": {
+      "effects": [
+       "delete"
+      ],
+      "target": "operation.screenId"
+     }
+    }
+   },
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/WriteScreen-Input"
+   },
+   "output": {
+    "$ref": "#/$defs/WriteScreen-Output"
+   },
+   "examples": [
+    {
+     "operation": {
+      "op": "save",
+      "name": "Above SMA200",
+      "mode": "formula",
+      "scope": {
+       "kind": "market",
+       "market": "US"
+      },
+      "timeframe": "1d",
+      "formula": "close > sma(close, 200)"
+     }
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found",
+    "conflict"
    ]
   },
   "write_source": {
@@ -719,9 +1052,93 @@
     "invalid_input",
     "not_found"
    ]
+  },
+  "write_watchlist": {
+   "description": "Create, update (rename, replace sections, or add/remove symbols with revision), delete, or idempotently\nmigrate watchlists in Market.",
+   "effects": [
+    "write",
+    "delete"
+   ],
+   "effectBranches": {
+    "path": "operation.op",
+    "branches": {
+     "create": {
+      "effects": [
+       "write"
+      ]
+     },
+     "update": {
+      "effects": [
+       "write"
+      ],
+      "target": "operation.watchlistId"
+     },
+     "delete": {
+      "effects": [
+       "delete"
+      ],
+      "target": "operation.watchlistId"
+     },
+     "migrate": {
+      "effects": [
+       "write"
+      ]
+     }
+    }
+   },
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/WriteWatchlist-Input"
+   },
+   "output": {
+    "$ref": "#/$defs/WriteWatchlist-Output"
+   },
+   "examples": [
+    {
+     "operation": {
+      "op": "create",
+      "name": "Core",
+      "sections": [
+       {
+        "name": "Stocks",
+        "symbols": [
+         "AAPL",
+         "NVDA"
+        ]
+       }
+      ]
+     }
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found",
+    "conflict"
+   ]
   }
  },
  "streams": {
+  "footprint_session": {
+   "description": "Live footprint clusters for one instrument: initial snapshot followed by forming and closed footprint bars.",
+   "cursor": false,
+   "trigger": false,
+   "params": {
+    "$ref": "#/$defs/FootprintSessionParams"
+   },
+   "item": {
+    "anyOf": [
+     {
+      "$ref": "#/$defs/FootprintSessionItem1"
+     },
+     {
+      "$ref": "#/$defs/FootprintSessionItem2"
+     },
+     {
+      "$ref": "#/$defs/FootprintSessionItem3"
+     }
+    ]
+   }
+  },
   "quotes": {
    "description": "Quotes of a set of instruments: the first item carries all, then only those that changed, at most four\nitems a second.",
    "cursor": false,
@@ -753,6 +1170,27 @@
      },
      {
       "$ref": "#/$defs/SessionItem4"
+     }
+    ]
+   }
+  },
+  "watchlists": {
+   "description": "Live watchlists of the calling workspace: initial snapshot followed by watchlist and watchlist_removed events.",
+   "cursor": false,
+   "trigger": false,
+   "params": {
+    "$ref": "#/$defs/WatchlistsStreamParams"
+   },
+   "item": {
+    "anyOf": [
+     {
+      "$ref": "#/$defs/WatchlistsStreamItem1"
+     },
+     {
+      "$ref": "#/$defs/WatchlistsStreamItem2"
+     },
+     {
+      "$ref": "#/$defs/WatchlistsStreamItem3"
      }
     ]
    }
@@ -853,7 +1291,18 @@
    }
   }
  },
- "settings": {},
+ "settings": {
+  "autoUpdate": {
+   "title": "Auto-update local data",
+   "description": "Keep stored market data up to date in the background (skips usage-billed sources and live recordings).",
+   "globalOnly": true,
+   "group": "Data",
+   "schema": {
+    "type": "boolean"
+   },
+   "default": true
+  }
+ },
  "$defs": {
   "AdapterId": {
    "maxLength": 256,
@@ -1048,6 +1497,138 @@
      },
      "title": "Volume",
      "type": "array"
+    },
+    "turnover": {
+     "anyOf": [
+      {
+       "items": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/Decimal"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Turnover"
+    },
+    "buyVolume": {
+     "anyOf": [
+      {
+       "items": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/Decimal"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Buyvolume"
+    },
+    "sellVolume": {
+     "anyOf": [
+      {
+       "items": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/Decimal"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sellvolume"
+    },
+    "delta": {
+     "anyOf": [
+      {
+       "items": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/Decimal"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Delta"
+    },
+    "poc": {
+     "anyOf": [
+      {
+       "items": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/Decimal"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Poc"
+    },
+    "spread": {
+     "anyOf": [
+      {
+       "items": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/Decimal"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Spread"
     }
    },
    "required": [
@@ -1531,6 +2112,297 @@
     "problem"
    ],
    "title": "CatalogState",
+   "type": "object"
+  },
+  "CfdExecutionMaterial": {
+   "additionalProperties": false,
+   "description": "Execution specification for a broker CFD / FX contract (contract sizing, margin, swaps).",
+   "properties": {
+    "contractSize": {
+     "$ref": "#/$defs/Decimal"
+    },
+    "point": {
+     "$ref": "#/$defs/Decimal"
+    },
+    "digits": {
+     "minimum": 0,
+     "title": "Digits",
+     "type": "integer"
+    },
+    "tickSize": {
+     "$ref": "#/$defs/Decimal"
+    },
+    "tickValue": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Decimal"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "tickValueCurrency": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Tickvaluecurrency"
+    },
+    "volumeMin": {
+     "$ref": "#/$defs/Decimal"
+    },
+    "volumeStep": {
+     "$ref": "#/$defs/Decimal"
+    },
+    "volumeMax": {
+     "$ref": "#/$defs/Decimal"
+    },
+    "currencyBase": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Currencybase"
+    },
+    "currencyProfit": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Currencyprofit"
+    },
+    "currencyMargin": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Currencymargin"
+    },
+    "calcMode": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "string"
+      }
+     ],
+     "title": "Calcmode"
+    },
+    "swapMode": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "string"
+      }
+     ],
+     "title": "Swapmode"
+    },
+    "swapLong": {
+     "$ref": "#/$defs/Decimal"
+    },
+    "swapShort": {
+     "$ref": "#/$defs/Decimal"
+    },
+    "swapRollover3Days": {
+     "default": 3,
+     "maximum": 6,
+     "minimum": 0,
+     "title": "Swaprollover3Days",
+     "type": "integer"
+    },
+    "marginRate": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Decimal"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "marginRates": {
+     "anyOf": [
+      {
+       "additionalProperties": {
+        "$ref": "#/$defs/Decimal"
+       },
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Marginrates"
+    },
+    "marginInitial": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Decimal"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "marginMaintenance": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Decimal"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "spread": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Spread"
+    },
+    "spreadFloat": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Spreadfloat"
+    },
+    "stopsLevel": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Stopslevel"
+    },
+    "chartMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "bid",
+        "last"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Chartmode"
+    },
+    "tradeMode": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Trademode"
+    },
+    "timezone": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Timezone"
+    },
+    "dayStart": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Daystart"
+    },
+    "observedAt": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Observedat"
+    }
+   },
+   "required": [
+    "contractSize",
+    "point",
+    "digits",
+    "tickSize",
+    "volumeMin",
+    "volumeStep",
+    "volumeMax",
+    "calcMode",
+    "swapMode",
+    "swapLong",
+    "swapShort"
+   ],
+   "title": "CfdExecutionMaterial",
    "type": "object"
   },
   "ChangeDownload": {
@@ -2038,7 +2910,8 @@
        "enum": [
         "last",
         "mark",
-        "index"
+        "index",
+        "premium"
        ],
        "type": "string"
       },
@@ -2364,6 +3237,221 @@
     "nextCursor"
    ],
    "title": "Downloads",
+   "type": "object"
+  },
+  "EventBody": {
+   "additionalProperties": false,
+   "properties": {
+    "eventId": {
+     "title": "Eventid",
+     "type": "string"
+    },
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
+    "url": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Url"
+    },
+    "contentType": {
+     "title": "Contenttype",
+     "type": "string"
+    },
+    "body": {
+     "title": "Body",
+     "type": "string"
+    },
+    "truncated": {
+     "title": "Truncated",
+     "type": "boolean"
+    },
+    "cached": {
+     "title": "Cached",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "eventId",
+    "title",
+    "contentType",
+    "body",
+    "truncated",
+    "cached"
+   ],
+   "title": "EventBody",
+   "type": "object"
+  },
+  "EventItem": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "kind": {
+     "enum": [
+      "action",
+      "earnings",
+      "filing",
+      "news",
+      "macro",
+      "central_bank"
+     ],
+     "title": "Kind",
+     "type": "string"
+    },
+    "mark": {
+     "enum": [
+      "D",
+      "S",
+      "E",
+      "F",
+      "N",
+      "M"
+     ],
+     "title": "Mark",
+     "type": "string"
+    },
+    "provider": {
+     "title": "Provider",
+     "type": "string"
+    },
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
+    "summary": {
+     "title": "Summary",
+     "type": "string"
+    },
+    "time": {
+     "title": "Time",
+     "type": "string"
+    },
+    "publishedAt": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Publishedat"
+    },
+    "importance": {
+     "title": "Importance",
+     "type": "integer"
+    },
+    "instrumentId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Instrumentid"
+    },
+    "symbol": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Symbol"
+    },
+    "coin": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Coin"
+    },
+    "url": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Url"
+    },
+    "details": {
+     "additionalProperties": true,
+     "title": "Details",
+     "type": "object"
+    }
+   },
+   "required": [
+    "id",
+    "kind",
+    "mark",
+    "provider",
+    "title",
+    "summary",
+    "time",
+    "importance"
+   ],
+   "title": "EventItem",
+   "type": "object"
+  },
+  "EventsPage": {
+   "additionalProperties": false,
+   "properties": {
+    "events": {
+     "items": {
+      "$ref": "#/$defs/EventItem"
+     },
+     "title": "Events",
+     "type": "array"
+    },
+    "total": {
+     "title": "Total",
+     "type": "integer"
+    },
+    "nextCursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Nextcursor"
+    }
+   },
+   "required": [
+    "events",
+    "total"
+   ],
+   "title": "EventsPage",
    "type": "object"
   },
   "ExactSeries": {
@@ -2786,6 +3874,27 @@
      "description": "For modules: exact Market series instead of symbols.",
      "title": "Series"
     },
+    "market": {
+     "anyOf": [
+      {
+       "maxLength": 32,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Whole market or venue code (e.g. CN, US, HK, binance) to fetch.",
+     "title": "Market"
+    },
+    "includeInactive": {
+     "default": false,
+     "description": "With market: include delisted / inactive instruments.",
+     "title": "Includeinactive",
+     "type": "boolean"
+    },
     "data": {
      "anyOf": [
       {
@@ -2803,6 +3912,16 @@
      "default": null,
      "description": "What to download: [{kind:\"bars\", timeframe:\"1d\"}, {kind:\"funding_rate\"}, {kind:\"actions\"} ...].",
      "title": "Data"
+    },
+    "billing": {
+     "default": "free",
+     "description": "free: refuse usage-billed sources with payment_required; paid: authorize usage-billed requests.",
+     "enum": [
+      "free",
+      "paid"
+     ],
+     "title": "Billing",
+     "type": "string"
     },
     "environment": {
      "default": "production",
@@ -2847,6 +3966,35 @@
      },
      "title": "Failures",
      "type": "array"
+    },
+    "estimatedSeconds": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Estimatedseconds"
+    },
+    "estimatedCostUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Estimatedcostusd"
+    },
+    "paidRequired": {
+     "default": false,
+     "title": "Paidrequired",
+     "type": "boolean"
     }
    },
    "required": [
@@ -3094,6 +4242,429 @@
     "problem"
    ],
    "title": "Fill",
+   "type": "object"
+  },
+  "FootprintBar": {
+   "additionalProperties": false,
+   "properties": {
+    "time": {
+     "title": "Time",
+     "type": "string"
+    },
+    "closeTime": {
+     "title": "Closetime",
+     "type": "string"
+    },
+    "open": {
+     "title": "Open",
+     "type": "number"
+    },
+    "high": {
+     "title": "High",
+     "type": "number"
+    },
+    "low": {
+     "title": "Low",
+     "type": "number"
+    },
+    "close": {
+     "title": "Close",
+     "type": "number"
+    },
+    "volume": {
+     "title": "Volume",
+     "type": "number"
+    },
+    "buyVolume": {
+     "title": "Buyvolume",
+     "type": "number"
+    },
+    "sellVolume": {
+     "title": "Sellvolume",
+     "type": "number"
+    },
+    "delta": {
+     "title": "Delta",
+     "type": "number"
+    },
+    "poc": {
+     "title": "Poc",
+     "type": "number"
+    },
+    "sideKind": {
+     "enum": [
+      "exchange",
+      "inferred"
+     ],
+     "title": "Sidekind",
+     "type": "string"
+    },
+    "buyImbalanceRuns": {
+     "items": {
+      "$ref": "#/$defs/FootprintImbalanceRun"
+     },
+     "title": "Buyimbalanceruns",
+     "type": "array"
+    },
+    "sellImbalanceRuns": {
+     "items": {
+      "$ref": "#/$defs/FootprintImbalanceRun"
+     },
+     "title": "Sellimbalanceruns",
+     "type": "array"
+    },
+    "levels": {
+     "items": {
+      "$ref": "#/$defs/FootprintLevel"
+     },
+     "title": "Levels",
+     "type": "array"
+    }
+   },
+   "required": [
+    "time",
+    "closeTime",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "buyVolume",
+    "sellVolume",
+    "delta",
+    "poc",
+    "sideKind",
+    "buyImbalanceRuns",
+    "sellImbalanceRuns",
+    "levels"
+   ],
+   "title": "FootprintBar",
+   "type": "object"
+  },
+  "FootprintImbalanceRun": {
+   "additionalProperties": false,
+   "properties": {
+    "fromPrice": {
+     "title": "Fromprice",
+     "type": "number"
+    },
+    "toPrice": {
+     "title": "Toprice",
+     "type": "number"
+    },
+    "count": {
+     "title": "Count",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "fromPrice",
+    "toPrice",
+    "count"
+   ],
+   "title": "FootprintImbalanceRun",
+   "type": "object"
+  },
+  "FootprintLevel": {
+   "additionalProperties": false,
+   "properties": {
+    "price": {
+     "title": "Price",
+     "type": "number"
+    },
+    "buyVolume": {
+     "title": "Buyvolume",
+     "type": "number"
+    },
+    "sellVolume": {
+     "title": "Sellvolume",
+     "type": "number"
+    },
+    "totalVolume": {
+     "title": "Totalvolume",
+     "type": "number"
+    },
+    "delta": {
+     "title": "Delta",
+     "type": "number"
+    },
+    "buyImbalance": {
+     "title": "Buyimbalance",
+     "type": "boolean"
+    },
+    "sellImbalance": {
+     "title": "Sellimbalance",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "price",
+    "buyVolume",
+    "sellVolume",
+    "totalVolume",
+    "delta",
+    "buyImbalance",
+    "sellImbalance"
+   ],
+   "title": "FootprintLevel",
+   "type": "object"
+  },
+  "FootprintResult": {
+   "additionalProperties": false,
+   "properties": {
+    "symbol": {
+     "title": "Symbol",
+     "type": "string"
+    },
+    "instrumentId": {
+     "title": "Instrumentid",
+     "type": "string"
+    },
+    "timeframe": {
+     "title": "Timeframe",
+     "type": "string"
+    },
+    "priceStep": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Pricestep"
+    },
+    "sideKind": {
+     "enum": [
+      "exchange",
+      "inferred"
+     ],
+     "title": "Sidekind",
+     "type": "string"
+    },
+    "bars": {
+     "items": {
+      "$ref": "#/$defs/FootprintBar"
+     },
+     "title": "Bars",
+     "type": "array"
+    },
+    "total": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Total"
+    },
+    "nextCursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Nextcursor"
+    }
+   },
+   "required": [
+    "symbol",
+    "instrumentId",
+    "timeframe",
+    "priceStep",
+    "sideKind",
+    "bars"
+   ],
+   "title": "FootprintResult",
+   "type": "object"
+  },
+  "FootprintSessionItem1": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "snapshot",
+     "title": "Type",
+     "type": "string"
+    },
+    "bars": {
+     "items": {
+      "additionalProperties": true,
+      "type": "object"
+     },
+     "title": "Bars",
+     "type": "array"
+    },
+    "sideKind": {
+     "enum": [
+      "exchange",
+      "inferred"
+     ],
+     "title": "Sidekind",
+     "type": "string"
+    },
+    "priceStep": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Pricestep"
+    }
+   },
+   "required": [
+    "type",
+    "bars",
+    "sideKind"
+   ],
+   "title": "FootprintSessionItem1",
+   "type": "object"
+  },
+  "FootprintSessionItem2": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "bar",
+     "title": "Type",
+     "type": "string"
+    },
+    "bar": {
+     "additionalProperties": true,
+     "title": "Bar",
+     "type": "object"
+    },
+    "closed": {
+     "title": "Closed",
+     "type": "boolean"
+    },
+    "priceStep": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Pricestep"
+    }
+   },
+   "required": [
+    "type",
+    "bar",
+    "closed"
+   ],
+   "title": "FootprintSessionItem2",
+   "type": "object"
+  },
+  "FootprintSessionItem3": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "status",
+     "title": "Type",
+     "type": "string"
+    },
+    "state": {
+     "enum": [
+      "subscribed",
+      "reconnecting",
+      "degraded",
+      "closed"
+     ],
+     "title": "State",
+     "type": "string"
+    },
+    "problem": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Problem"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "type",
+    "state",
+    "problem"
+   ],
+   "title": "FootprintSessionItem3",
+   "type": "object"
+  },
+  "FootprintSessionParams": {
+   "additionalProperties": false,
+   "properties": {
+    "instrument": {
+     "$ref": "#/$defs/Instrument"
+    },
+    "timeframe": {
+     "$ref": "#/$defs/Timeframe",
+     "default": "1m"
+    },
+    "priceStep": {
+     "anyOf": [
+      {
+       "exclusiveMinimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Pricestep"
+    },
+    "imbalanceRatio": {
+     "default": 3.0,
+     "exclusiveMinimum": 1.0,
+     "maximum": 100.0,
+     "title": "Imbalanceratio",
+     "type": "number"
+    },
+    "minImbalanceRun": {
+     "default": 3,
+     "maximum": 20,
+     "minimum": 1,
+     "title": "Minimbalancerun",
+     "type": "integer"
+    },
+    "environment": {
+     "anyOf": [
+      {
+       "enum": [
+        "production",
+        "testnet",
+        "demo"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": "production",
+     "title": "Environment"
+    }
+   },
+   "required": [
+    "instrument"
+   ],
+   "title": "FootprintSessionParams",
    "type": "object"
   },
   "FormerCode": {
@@ -3535,6 +5106,7 @@
       "swap",
       "future",
       "option",
+      "cfd",
       "unknown"
      ],
      "title": "Markettype",
@@ -3905,7 +5477,8 @@
        "enum": [
         "base",
         "contracts",
-        "shares"
+        "shares",
+        "lots"
        ],
        "type": "string"
       },
@@ -3947,6 +5520,17 @@
      "anyOf": [
       {
        "$ref": "#/$defs/StockExecutionMaterial"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "cfd": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CfdExecutionMaterial"
       },
       {
        "type": "null"
@@ -4371,7 +5955,7 @@
     "quote": {
      "anyOf": [
       {
-       "$ref": "#/$defs/modules__market__backend__models__Quote"
+       "$ref": "#/$defs/modules__market__backend__models__core__Quote"
       },
       {
        "type": "null"
@@ -4395,6 +5979,79 @@
     "problem"
    ],
    "title": "Item1",
+   "type": "object"
+  },
+  "LaunchSource": {
+   "additionalProperties": false,
+   "properties": {
+    "source": {
+     "description": "Source id of a local program to start (e.g. mt5).",
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Source",
+     "type": "string"
+    },
+    "terminalPath": {
+     "anyOf": [
+      {
+       "maxLength": 1024,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional discovered terminal executable path for sources that support multiple installations.",
+     "title": "Terminalpath"
+    }
+   },
+   "required": [
+    "source"
+   ],
+   "title": "LaunchSource",
+   "type": "object"
+  },
+  "LaunchSourceResult": {
+   "additionalProperties": false,
+   "properties": {
+    "source": {
+     "title": "Source",
+     "type": "string"
+    },
+    "launched": {
+     "title": "Launched",
+     "type": "boolean"
+    },
+    "alreadyRunning": {
+     "title": "Alreadyrunning",
+     "type": "boolean"
+    },
+    "pid": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Pid"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    }
+   },
+   "required": [
+    "source",
+    "launched",
+    "alreadyRunning",
+    "message"
+   ],
+   "title": "LaunchSourceResult",
    "type": "object"
   },
   "ListDownloads": {
@@ -5334,7 +6991,9 @@
       "forbidden",
       "fill_too_large",
       "disk_full",
-      "cancelled"
+      "cancelled",
+      "local_program_off",
+      "payment_required"
      ],
      "title": "Code",
      "type": "string"
@@ -5400,6 +7059,17 @@
        "type": "null"
       }
      ]
+    },
+    "remedy": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Remedy"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     }
    },
    "required": [
@@ -5825,6 +7495,324 @@
    "title": "ReadData",
    "type": "object"
   },
+  "ReadEventBody": {
+   "additionalProperties": false,
+   "properties": {
+    "eventId": {
+     "minLength": 1,
+     "title": "Eventid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "eventId"
+   ],
+   "title": "ReadEventBody",
+   "type": "object"
+  },
+  "ReadEvents": {
+   "additionalProperties": false,
+   "properties": {
+    "limit": {
+     "default": 100,
+     "exclusiveMinimum": 0,
+     "maximum": 500,
+     "title": "Limit",
+     "type": "integer"
+    },
+    "cursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "nextCursor of the previous page.",
+     "title": "Cursor"
+    },
+    "start": {
+     "anyOf": [
+      {
+       "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "First day included: YYYY-MM-DD (exchange-local trading day for stocks, UTC for crypto) or a zoned ISO time.",
+     "title": "Start"
+    },
+    "end": {
+     "anyOf": [
+      {
+       "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Last day included; none means up to the latest.",
+     "title": "End"
+    },
+    "symbol": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Symbol"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "instrumentId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Instrumentid"
+    },
+    "watchlistId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Watchlistid"
+    },
+    "kinds": {
+     "anyOf": [
+      {
+       "items": {
+        "enum": [
+         "actions",
+         "earnings",
+         "filings",
+         "news",
+         "macro",
+         "central_bank"
+        ],
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Kinds"
+    },
+    "minImportance": {
+     "default": 1,
+     "maximum": 3,
+     "minimum": 1,
+     "title": "Minimportance",
+     "type": "integer"
+    },
+    "intradayMacroOnly": {
+     "default": false,
+     "title": "Intradaymacroonly",
+     "type": "boolean"
+    }
+   },
+   "title": "ReadEvents",
+   "type": "object"
+  },
+  "ReadFootprint": {
+   "additionalProperties": false,
+   "properties": {
+    "start": {
+     "anyOf": [
+      {
+       "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "First day included: YYYY-MM-DD (exchange-local trading day for stocks, UTC for crypto) or a zoned ISO time.",
+     "title": "Start"
+    },
+    "end": {
+     "anyOf": [
+      {
+       "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Last day included; none means up to the latest.",
+     "title": "End"
+    },
+    "symbol": {
+     "$ref": "#/$defs/Symbol"
+    },
+    "timeframe": {
+     "$ref": "#/$defs/Timeframe",
+     "default": "1m"
+    },
+    "mode": {
+     "default": "auto",
+     "description": "auto: real trades when available, falling back per-bar to lower-timeframe bars on >=5m; trades: real trades only.",
+     "enum": [
+      "auto",
+      "trades"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "priceStep": {
+     "anyOf": [
+      {
+       "exclusiveMinimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Price bin width; omitted chooses a default step from traded prices.",
+     "title": "Pricestep"
+    },
+    "imbalanceRatio": {
+     "default": 3.0,
+     "exclusiveMinimum": 1.0,
+     "maximum": 100.0,
+     "title": "Imbalanceratio",
+     "type": "number"
+    },
+    "minImbalanceRun": {
+     "default": 3,
+     "maximum": 20,
+     "minimum": 1,
+     "title": "Minimbalancerun",
+     "type": "integer"
+    },
+    "limit": {
+     "anyOf": [
+      {
+       "exclusiveMinimum": 0,
+       "maximum": 5000,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Maximum bars to return (defaults to fitting the 20,000-char AI budget).",
+     "title": "Limit"
+    },
+    "cursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "nextCursor of the previous page.",
+     "title": "Cursor"
+    },
+    "environment": {
+     "default": "production",
+     "enum": [
+      "production",
+      "testnet",
+      "demo"
+     ],
+     "title": "Environment",
+     "type": "string"
+    }
+   },
+   "required": [
+    "symbol"
+   ],
+   "title": "ReadFootprint",
+   "type": "object"
+  },
+  "ReadScreen": {
+   "additionalProperties": false,
+   "properties": {
+    "view": {
+     "default": "list",
+     "enum": [
+      "list",
+      "one"
+     ],
+     "title": "View",
+     "type": "string"
+    },
+    "screenId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Screenid"
+    },
+    "cursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Cursor"
+    },
+    "limit": {
+     "anyOf": [
+      {
+       "maximum": 200,
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Limit"
+    }
+   },
+   "title": "ReadScreen",
+   "type": "object"
+  },
   "ReadSeries": {
    "additionalProperties": false,
    "properties": {
@@ -6028,6 +8016,66 @@
    "title": "ReadSourceOutput",
    "type": "object"
   },
+  "ReadWatchlist": {
+   "additionalProperties": false,
+   "properties": {
+    "view": {
+     "default": "list",
+     "enum": [
+      "list",
+      "one"
+     ],
+     "title": "View",
+     "type": "string"
+    },
+    "watchlistId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Watchlistid"
+    },
+    "includeQuotes": {
+     "default": true,
+     "title": "Includequotes",
+     "type": "boolean"
+    },
+    "cursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Cursor"
+    },
+    "limit": {
+     "anyOf": [
+      {
+       "maximum": 500,
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Limit"
+    }
+   },
+   "title": "ReadWatchlist",
+   "type": "object"
+  },
   "RejectedRow": {
    "additionalProperties": false,
    "properties": {
@@ -6046,6 +8094,32 @@
     "reason"
    ],
    "title": "RejectedRow",
+   "type": "object"
+  },
+  "Remedy": {
+   "additionalProperties": false,
+   "properties": {
+    "label": {
+     "maxLength": 120,
+     "title": "Label",
+     "type": "string"
+    },
+    "action": {
+     "maxLength": 120,
+     "title": "Action",
+     "type": "string"
+    },
+    "input": {
+     "additionalProperties": true,
+     "title": "Input",
+     "type": "object"
+    }
+   },
+   "required": [
+    "label",
+    "action"
+   ],
+   "title": "Remedy",
    "type": "object"
   },
   "Research-Input": {
@@ -6138,7 +8212,14 @@
       "financials",
       "earnings_dates",
       "market_cap",
-      "categories"
+      "categories",
+      "st",
+      "dragon_tiger",
+      "margin",
+      "sectors",
+      "breadth",
+      "crypto_categories",
+      "crypto_global"
      ],
      "title": "Data",
      "type": "string"
@@ -6149,7 +8230,8 @@
        "enum": [
         "US",
         "CN",
-        "HK"
+        "HK",
+        "crypto"
        ],
        "type": "string"
       },
@@ -6158,8 +8240,38 @@
       }
      ],
      "default": null,
-     "description": "classification only: the whole market's rows at `at`.",
+     "description": "Market scope for classification, sectors, breadth, crypto_categories, and crypto_global.",
      "title": "Market"
+    },
+    "boardKind": {
+     "anyOf": [
+      {
+       "enum": [
+        "industry",
+        "concept"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "sectors only: CN industry or concept boards (default industry).",
+     "title": "Boardkind"
+    },
+    "sector": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "sectors only: return constituent stocks for this sector code or name.",
+     "title": "Sector"
     },
     "at": {
      "anyOf": [
@@ -6434,6 +8546,28 @@
      "default": null,
      "description": "Base periods the live stream carries (default: every declared period). Market subscribes the finest one dividing the series period, so one instrument has one upstream whatever periods are open.",
      "title": "Liveperiods"
+    },
+    "priceBases": {
+     "anyOf": [
+      {
+       "items": {
+        "enum": [
+         "last",
+         "mark",
+         "index",
+         "premium"
+        ],
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Price bases supported by this coverage row (default: [\"last\"]).",
+     "title": "Pricebases"
     }
    },
    "required": [
@@ -6442,6 +8576,484 @@
     "live"
    ],
    "title": "Row",
+   "type": "object"
+  },
+  "RunScreen": {
+   "additionalProperties": false,
+   "description": "Run a screen using conditions, formula, or an isolated Python script.\n\nSupported fields across conditions, formula, columns, and sortBy:\n- Price & liquidity: open, high, low, close, volume, turnover, pct, turn_pct, vol_ratio.\n- Order flow (when bar series include trade-side volume): buyVolume, sellVolume, delta (and buy_volume/sell_volume aliases).\n- Valuation & CN margin: market_cap, float_cap, pe, pb, roe, financing_balance, financing_net_buy.\n- Crypto derivatives & supply: funding_8h, funding_annual, oi (open_interest), fdv, circulating_supply, total_supply.",
+   "properties": {
+    "limit": {
+     "default": 100,
+     "exclusiveMinimum": 0,
+     "maximum": 1000,
+     "title": "Limit",
+     "type": "integer"
+    },
+    "cursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "nextCursor of the previous page.",
+     "title": "Cursor"
+    },
+    "mode": {
+     "default": "formula",
+     "description": "conditions / formula run with read-only effects; script executes user Python in an isolated worker (read + code).",
+     "enum": [
+      "conditions",
+      "formula",
+      "script"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "screenId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Screenid"
+    },
+    "presetId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Presetid"
+    },
+    "scope": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ScreenScopeInput"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "timeframe": {
+     "$ref": "#/$defs/Timeframe",
+     "default": "1d"
+    },
+    "conditions": {
+     "anyOf": [
+      {
+       "items": {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Structured filter predicates on supported fields (price/volume, order flow: buyVolume/sellVolume/delta, valuation/margin: market_cap/pe/pb/roe/financing_net_buy, crypto: funding_8h/oi/fdv).",
+     "title": "Conditions"
+    },
+    "formula": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Vectorized expression supporting technical indicators (sma, ema, rsi, macd, atr, bbands, etc.) and fields: open, high, low, close, volume, turnover, pct, buyVolume, sellVolume, delta, market_cap, fdv, pe, pb, roe, financing_net_buy, funding_8h, oi.",
+     "title": "Formula"
+    },
+    "script": {
+     "anyOf": [
+      {
+       "maxLength": 500000,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Python script (mode='script'). Minimal signature: SCREEN = {\"lookback_days\": 60, \"fields\": [\"close\", \"buyVolume\", \"sellVolume\", \"delta\"], \"adjusted\": True}; def screen(m): return [s for s in m.instruments if len(s.close) and s.close[-1] > 10]",
+     "title": "Script"
+    },
+    "asOf": {
+     "anyOf": [
+      {
+       "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Asof"
+    },
+    "fill": {
+     "default": "none",
+     "enum": [
+      "none",
+      "check",
+      "auto"
+     ],
+     "title": "Fill",
+     "type": "string"
+    },
+    "format": {
+     "default": "rows",
+     "enum": [
+      "rows",
+      "file"
+     ],
+     "title": "Format",
+     "type": "string"
+    },
+    "columns": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional output columns (e.g. close, pct, volume, turnover, buyVolume, sellVolume, delta, market_cap, fdv, funding_8h, oi, financing_net_buy).",
+     "title": "Columns"
+    },
+    "sortBy": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Field name to sort results by (e.g. pct, turnover, market_cap, fdv, funding_8h, oi, financing_net_buy, delta).",
+     "title": "Sortby"
+    },
+    "sortDir": {
+     "default": "desc",
+     "enum": [
+      "asc",
+      "desc"
+     ],
+     "title": "Sortdir",
+     "type": "string"
+    },
+    "groupBy": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Groupby"
+    },
+    "timeoutSeconds": {
+     "anyOf": [
+      {
+       "exclusiveMinimum": 0.1,
+       "maximum": 120.0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Timeoutseconds"
+    }
+   },
+   "title": "RunScreen",
+   "type": "object"
+  },
+  "SavedScreenRecord": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "revision": {
+     "title": "Revision",
+     "type": "integer"
+    },
+    "mode": {
+     "enum": [
+      "conditions",
+      "formula",
+      "script",
+      "draft"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "scope": {
+     "additionalProperties": true,
+     "title": "Scope",
+     "type": "object"
+    },
+    "timeframe": {
+     "title": "Timeframe",
+     "type": "string"
+    },
+    "formula": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Formula"
+    },
+    "scriptPath": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Scriptpath"
+    },
+    "scriptMeta": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Scriptmeta"
+    },
+    "draftNote": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Draftnote"
+    },
+    "updatedAt": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Updatedat"
+    },
+    "conditions": {
+     "anyOf": [
+      {
+       "items": {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Conditions"
+    },
+    "script": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Script"
+    },
+    "legacyConditions": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Legacyconditions"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "revision",
+    "mode",
+    "scope",
+    "timeframe"
+   ],
+   "title": "SavedScreenRecord",
+   "type": "object"
+  },
+  "SavedScreenSummary": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "revision": {
+     "title": "Revision",
+     "type": "integer"
+    },
+    "mode": {
+     "enum": [
+      "conditions",
+      "formula",
+      "script",
+      "draft"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "scope": {
+     "additionalProperties": true,
+     "title": "Scope",
+     "type": "object"
+    },
+    "timeframe": {
+     "title": "Timeframe",
+     "type": "string"
+    },
+    "formula": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Formula"
+    },
+    "scriptPath": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Scriptpath"
+    },
+    "scriptMeta": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Scriptmeta"
+    },
+    "draftNote": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Draftnote"
+    },
+    "updatedAt": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Updatedat"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "revision",
+    "mode",
+    "scope",
+    "timeframe"
+   ],
+   "title": "SavedScreenSummary",
    "type": "object"
   },
   "ScanImport": {
@@ -6486,6 +9098,763 @@
     "folder"
    ],
    "title": "ScanImport",
+   "type": "object"
+  },
+  "ScreenDelete": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "delete",
+     "title": "Op",
+     "type": "string"
+    },
+    "screenId": {
+     "minLength": 1,
+     "title": "Screenid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "op",
+    "screenId"
+   ],
+   "title": "ScreenDelete",
+   "type": "object"
+  },
+  "ScreenDetail": {
+   "additionalProperties": false,
+   "properties": {
+    "view": {
+     "const": "one",
+     "title": "View",
+     "type": "string"
+    },
+    "screen": {
+     "$ref": "#/$defs/SavedScreenRecord"
+    }
+   },
+   "required": [
+    "view",
+    "screen"
+   ],
+   "title": "ScreenDetail",
+   "type": "object"
+  },
+  "ScreenFileResult": {
+   "additionalProperties": false,
+   "properties": {
+    "file": {
+     "$ref": "#/$defs/FileRef"
+    },
+    "columns": {
+     "items": {
+      "$ref": "#/$defs/TableColumn"
+     },
+     "title": "Columns",
+     "type": "array"
+    },
+    "total": {
+     "minimum": 0,
+     "title": "Total",
+     "type": "integer"
+    },
+    "scanned": {
+     "title": "Scanned",
+     "type": "integer"
+    },
+    "elapsedMs": {
+     "title": "Elapsedms",
+     "type": "number"
+    },
+    "conditionCounts": {
+     "items": {
+      "type": "integer"
+     },
+     "title": "Conditioncounts",
+     "type": "array"
+    },
+    "missingHistory": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ScreenMissingHistory"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "file",
+    "columns",
+    "total",
+    "scanned",
+    "elapsedMs"
+   ],
+   "title": "ScreenFileResult",
+   "type": "object"
+  },
+  "ScreenList": {
+   "additionalProperties": false,
+   "properties": {
+    "view": {
+     "const": "list",
+     "title": "View",
+     "type": "string"
+    },
+    "screens": {
+     "items": {
+      "$ref": "#/$defs/SavedScreenSummary"
+     },
+     "title": "Screens",
+     "type": "array"
+    },
+    "nextCursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Nextcursor"
+    }
+   },
+   "required": [
+    "view",
+    "screens"
+   ],
+   "title": "ScreenList",
+   "type": "object"
+  },
+  "ScreenMigrate": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "migrate",
+     "title": "Op",
+     "type": "string"
+    },
+    "workspaces": {
+     "items": {
+      "$ref": "#/$defs/ScreenMigrateWorkspace"
+     },
+     "title": "Workspaces",
+     "type": "array"
+    }
+   },
+   "required": [
+    "op"
+   ],
+   "title": "ScreenMigrate",
+   "type": "object"
+  },
+  "ScreenMigrateRecord": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "minLength": 1,
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "maxLength": 120,
+     "minLength": 1,
+     "title": "Name",
+     "type": "string"
+    },
+    "revision": {
+     "default": 1,
+     "minimum": 1,
+     "title": "Revision",
+     "type": "integer"
+    },
+    "mode": {
+     "default": "formula",
+     "enum": [
+      "conditions",
+      "formula",
+      "script",
+      "draft"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "scope": {
+     "additionalProperties": true,
+     "title": "Scope",
+     "type": "object"
+    },
+    "timeframe": {
+     "$ref": "#/$defs/Timeframe",
+     "default": "1d"
+    },
+    "conditions": {
+     "anyOf": [
+      {
+       "items": {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Conditions"
+    },
+    "formula": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Formula"
+    },
+    "script": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Script"
+    },
+    "draftNote": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Draftnote"
+    },
+    "legacyConditions": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Legacyconditions"
+    },
+    "updatedAt": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Updatedat"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "scope"
+   ],
+   "title": "ScreenMigrateRecord",
+   "type": "object"
+  },
+  "ScreenMigrateWorkspace": {
+   "additionalProperties": false,
+   "properties": {
+    "workspaceId": {
+     "minLength": 1,
+     "title": "Workspaceid",
+     "type": "string"
+    },
+    "screens": {
+     "items": {
+      "$ref": "#/$defs/ScreenMigrateRecord"
+     },
+     "title": "Screens",
+     "type": "array"
+    }
+   },
+   "required": [
+    "workspaceId"
+   ],
+   "title": "ScreenMigrateWorkspace",
+   "type": "object"
+  },
+  "ScreenMissingHistory": {
+   "additionalProperties": false,
+   "properties": {
+    "needed": {
+     "title": "Needed",
+     "type": "integer"
+    },
+    "have": {
+     "title": "Have",
+     "type": "integer"
+    },
+    "total": {
+     "title": "Total",
+     "type": "integer"
+    },
+    "lookbackDays": {
+     "title": "Lookbackdays",
+     "type": "integer"
+    },
+    "estimatedBytes": {
+     "title": "Estimatedbytes",
+     "type": "integer"
+    },
+    "estimatedSeconds": {
+     "title": "Estimatedseconds",
+     "type": "number"
+    },
+    "start": {
+     "title": "Start",
+     "type": "string"
+    },
+    "end": {
+     "title": "End",
+     "type": "string"
+    },
+    "symbols": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Symbols",
+     "type": "array"
+    }
+   },
+   "required": [
+    "needed",
+    "have",
+    "total",
+    "lookbackDays",
+    "estimatedBytes",
+    "estimatedSeconds",
+    "start",
+    "end",
+    "symbols"
+   ],
+   "title": "ScreenMissingHistory",
+   "type": "object"
+  },
+  "ScreenResult": {
+   "additionalProperties": false,
+   "properties": {
+    "columns": {
+     "items": {
+      "$ref": "#/$defs/TableColumn"
+     },
+     "title": "Columns",
+     "type": "array"
+    },
+    "rows": {
+     "items": {
+      "items": {},
+      "type": "array"
+     },
+     "title": "Rows",
+     "type": "array"
+    },
+    "total": {
+     "minimum": 0,
+     "title": "Total",
+     "type": "integer"
+    },
+    "nextCursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Nextcursor"
+    },
+    "scanned": {
+     "title": "Scanned",
+     "type": "integer"
+    },
+    "elapsedMs": {
+     "title": "Elapsedms",
+     "type": "number"
+    },
+    "conditionCounts": {
+     "items": {
+      "type": "integer"
+     },
+     "title": "Conditioncounts",
+     "type": "array"
+    },
+    "groupBy": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Groupby"
+    },
+    "missingHistory": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ScreenMissingHistory"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "columns",
+    "rows",
+    "total",
+    "nextCursor",
+    "scanned",
+    "elapsedMs"
+   ],
+   "title": "ScreenResult",
+   "type": "object"
+  },
+  "ScreenSave": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "save",
+     "title": "Op",
+     "type": "string"
+    },
+    "screenId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Screenid"
+    },
+    "revision": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Revision"
+    },
+    "name": {
+     "maxLength": 120,
+     "minLength": 1,
+     "title": "Name",
+     "type": "string"
+    },
+    "mode": {
+     "default": "formula",
+     "enum": [
+      "conditions",
+      "formula",
+      "draft"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "scope": {
+     "$ref": "#/$defs/ScreenScopeInput"
+    },
+    "timeframe": {
+     "$ref": "#/$defs/Timeframe",
+     "default": "1d"
+    },
+    "conditions": {
+     "anyOf": [
+      {
+       "items": {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Conditions"
+    },
+    "formula": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Formula"
+    },
+    "draftNote": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Draftnote"
+    },
+    "legacyConditions": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Legacyconditions"
+    }
+   },
+   "required": [
+    "op",
+    "name",
+    "scope"
+   ],
+   "title": "ScreenSave",
+   "type": "object"
+  },
+  "ScreenSaveScript": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "save_script",
+     "title": "Op",
+     "type": "string"
+    },
+    "screenId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Screenid"
+    },
+    "revision": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Revision"
+    },
+    "name": {
+     "maxLength": 120,
+     "minLength": 1,
+     "title": "Name",
+     "type": "string"
+    },
+    "scope": {
+     "$ref": "#/$defs/ScreenScopeInput"
+    },
+    "timeframe": {
+     "$ref": "#/$defs/Timeframe",
+     "default": "1d"
+    },
+    "script": {
+     "maxLength": 500000,
+     "minLength": 1,
+     "title": "Script",
+     "type": "string"
+    }
+   },
+   "required": [
+    "op",
+    "name",
+    "scope",
+    "script"
+   ],
+   "title": "ScreenSaveScript",
+   "type": "object"
+  },
+  "ScreenScopeInput": {
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "anyOf": [
+      {
+       "enum": [
+        "market",
+        "watchlist",
+        "instruments"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Kind"
+    },
+    "market": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Market"
+    },
+    "universe": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Universe"
+    },
+    "pool": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Pool"
+    },
+    "venue": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Venue"
+    },
+    "marketType": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Markettype"
+    },
+    "includeInactive": {
+     "default": false,
+     "title": "Includeinactive",
+     "type": "boolean"
+    },
+    "watchlistId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Watchlistid"
+    },
+    "symbols": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/Symbol"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Symbols"
+    },
+    "instruments": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/Instrument"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Instruments"
+    }
+   },
+   "title": "ScreenScopeInput",
    "type": "object"
   },
   "Search-Input": {
@@ -6705,6 +10074,33 @@
     "instrumentId": {
      "title": "Instrumentid",
      "type": "string"
+    },
+    "capabilities": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Capabilities"
+    },
+    "hasLocalData": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Haslocaldata"
     }
    },
    "required": [
@@ -6812,6 +10208,7 @@
       "ohlcv",
       "reference",
       "ticker",
+      "quotes",
       "trades",
       "order_book",
       "funding_rate",
@@ -7520,6 +10917,18 @@
       }
      ],
      "title": "Timezone"
+    },
+    "dayStart": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Daystart"
     },
     "mode": {
      "enum": [
@@ -8234,7 +11643,8 @@
        "enum": [
         "last",
         "mark",
-        "index"
+        "index",
+        "premium"
        ],
        "type": "string"
       },
@@ -8601,7 +12011,8 @@
        "enum": [
         "last",
         "mark",
-        "index"
+        "index",
+        "premium"
        ],
        "type": "string"
       },
@@ -9570,6 +12981,764 @@
    "minLength": 1,
    "type": "string"
   },
+  "WatchlistAddItem": {
+   "additionalProperties": false,
+   "properties": {
+    "symbol": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Symbol"
+    },
+    "instrument": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Instrument"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "section": {
+     "anyOf": [
+      {
+       "maxLength": 120,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Section"
+    }
+   },
+   "title": "WatchlistAddItem",
+   "type": "object"
+  },
+  "WatchlistCreate": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "create",
+     "title": "Op",
+     "type": "string"
+    },
+    "name": {
+     "maxLength": 120,
+     "minLength": 1,
+     "title": "Name",
+     "type": "string"
+    },
+    "sections": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/WatchlistSectionInput"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sections"
+    }
+   },
+   "required": [
+    "op",
+    "name"
+   ],
+   "title": "WatchlistCreate",
+   "type": "object"
+  },
+  "WatchlistDelete": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "delete",
+     "title": "Op",
+     "type": "string"
+    },
+    "watchlistId": {
+     "minLength": 1,
+     "title": "Watchlistid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "op",
+    "watchlistId"
+   ],
+   "title": "WatchlistDelete",
+   "type": "object"
+  },
+  "WatchlistDetail": {
+   "additionalProperties": false,
+   "properties": {
+    "view": {
+     "const": "one",
+     "title": "View",
+     "type": "string"
+    },
+    "watchlist": {
+     "$ref": "#/$defs/WatchlistSummary"
+    },
+    "members": {
+     "items": {
+      "$ref": "#/$defs/WatchlistMemberRow"
+     },
+     "title": "Members",
+     "type": "array"
+    },
+    "nextCursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Nextcursor"
+    }
+   },
+   "required": [
+    "view",
+    "watchlist",
+    "members"
+   ],
+   "title": "WatchlistDetail",
+   "type": "object"
+  },
+  "WatchlistList": {
+   "additionalProperties": false,
+   "properties": {
+    "view": {
+     "const": "list",
+     "title": "View",
+     "type": "string"
+    },
+    "watchlists": {
+     "items": {
+      "$ref": "#/$defs/WatchlistSummary"
+     },
+     "title": "Watchlists",
+     "type": "array"
+    },
+    "nextCursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Nextcursor"
+    }
+   },
+   "required": [
+    "view",
+    "watchlists"
+   ],
+   "title": "WatchlistList",
+   "type": "object"
+  },
+  "WatchlistMember": {
+   "additionalProperties": false,
+   "properties": {
+    "instrument": {
+     "$ref": "#/$defs/Instrument"
+    }
+   },
+   "required": [
+    "instrument"
+   ],
+   "title": "WatchlistMember",
+   "type": "object"
+  },
+  "WatchlistMemberInput": {
+   "additionalProperties": false,
+   "properties": {
+    "instrument": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Instrument"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "symbol": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Symbol"
+    }
+   },
+   "title": "WatchlistMemberInput",
+   "type": "object"
+  },
+  "WatchlistMemberQuote": {
+   "additionalProperties": false,
+   "properties": {
+    "price": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Decimal"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "change": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Decimal"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "changePercent": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Decimal"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "changeBasis": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Changebasis"
+    },
+    "delayed": {
+     "default": false,
+     "title": "Delayed",
+     "type": "boolean"
+    },
+    "asOf": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Asof"
+    }
+   },
+   "title": "WatchlistMemberQuote",
+   "type": "object"
+  },
+  "WatchlistMemberRow": {
+   "additionalProperties": false,
+   "properties": {
+    "symbol": {
+     "title": "Symbol",
+     "type": "string"
+    },
+    "instrumentId": {
+     "title": "Instrumentid",
+     "type": "string"
+    },
+    "section": {
+     "title": "Section",
+     "type": "string"
+    },
+    "sectionId": {
+     "title": "Sectionid",
+     "type": "string"
+    },
+    "name": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Name"
+    },
+    "instrument": {
+     "$ref": "#/$defs/Instrument"
+    },
+    "quote": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/WatchlistMemberQuote"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "symbol",
+    "instrumentId",
+    "section",
+    "sectionId",
+    "instrument"
+   ],
+   "title": "WatchlistMemberRow",
+   "type": "object"
+  },
+  "WatchlistMigrate": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "migrate",
+     "title": "Op",
+     "type": "string"
+    },
+    "workspaces": {
+     "items": {
+      "$ref": "#/$defs/WatchlistMigrateWorkspace"
+     },
+     "title": "Workspaces",
+     "type": "array"
+    },
+    "done": {
+     "default": false,
+     "title": "Done",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "op"
+   ],
+   "title": "WatchlistMigrate",
+   "type": "object"
+  },
+  "WatchlistMigrateWorkspace": {
+   "additionalProperties": false,
+   "properties": {
+    "workspaceId": {
+     "minLength": 1,
+     "title": "Workspaceid",
+     "type": "string"
+    },
+    "seeded": {
+     "default": false,
+     "title": "Seeded",
+     "type": "boolean"
+    },
+    "watchlists": {
+     "items": {
+      "$ref": "#/$defs/WatchlistRecord"
+     },
+     "title": "Watchlists",
+     "type": "array"
+    }
+   },
+   "required": [
+    "workspaceId"
+   ],
+   "title": "WatchlistMigrateWorkspace",
+   "type": "object"
+  },
+  "WatchlistRecord": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "minLength": 1,
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "maxLength": 120,
+     "minLength": 1,
+     "title": "Name",
+     "type": "string"
+    },
+    "revision": {
+     "minimum": 1,
+     "title": "Revision",
+     "type": "integer"
+    },
+    "sections": {
+     "items": {
+      "$ref": "#/$defs/WatchlistSection"
+     },
+     "title": "Sections",
+     "type": "array"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "revision",
+    "sections"
+   ],
+   "title": "WatchlistRecord",
+   "type": "object"
+  },
+  "WatchlistSection": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "minLength": 1,
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "maxLength": 120,
+     "title": "Name",
+     "type": "string"
+    },
+    "members": {
+     "items": {
+      "$ref": "#/$defs/WatchlistMember"
+     },
+     "title": "Members",
+     "type": "array"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "members"
+   ],
+   "title": "WatchlistSection",
+   "type": "object"
+  },
+  "WatchlistSectionInput": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Id"
+    },
+    "name": {
+     "anyOf": [
+      {
+       "maxLength": 120,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Name"
+    },
+    "symbols": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/Symbol"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Symbols"
+    },
+    "instruments": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/Instrument"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Instruments"
+    },
+    "members": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/WatchlistMemberInput"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Members"
+    }
+   },
+   "title": "WatchlistSectionInput",
+   "type": "object"
+  },
+  "WatchlistSectionSummary": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "members": {
+     "title": "Members",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "members"
+   ],
+   "title": "WatchlistSectionSummary",
+   "type": "object"
+  },
+  "WatchlistSummary": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "revision": {
+     "title": "Revision",
+     "type": "integer"
+    },
+    "sections": {
+     "items": {
+      "$ref": "#/$defs/WatchlistSectionSummary"
+     },
+     "title": "Sections",
+     "type": "array"
+    },
+    "memberCount": {
+     "title": "Membercount",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "revision",
+    "sections",
+    "memberCount"
+   ],
+   "title": "WatchlistSummary",
+   "type": "object"
+  },
+  "WatchlistUpdate": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "update",
+     "title": "Op",
+     "type": "string"
+    },
+    "watchlistId": {
+     "minLength": 1,
+     "title": "Watchlistid",
+     "type": "string"
+    },
+    "revision": {
+     "title": "Revision",
+     "type": "integer"
+    },
+    "name": {
+     "anyOf": [
+      {
+       "maxLength": 120,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Name"
+    },
+    "sections": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/WatchlistSectionInput"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sections"
+    },
+    "add": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/WatchlistAddItem"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Add"
+    },
+    "remove": {
+     "anyOf": [
+      {
+       "items": {
+        "minLength": 1,
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Remove"
+    }
+   },
+   "required": [
+    "op",
+    "watchlistId",
+    "revision"
+   ],
+   "title": "WatchlistUpdate",
+   "type": "object"
+  },
+  "WatchlistsStreamItem1": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "snapshot",
+     "title": "Type",
+     "type": "string"
+    },
+    "watchlists": {
+     "items": {
+      "$ref": "#/$defs/WatchlistRecord"
+     },
+     "title": "Watchlists",
+     "type": "array"
+    }
+   },
+   "required": [
+    "type",
+    "watchlists"
+   ],
+   "title": "WatchlistsStreamItem1",
+   "type": "object"
+  },
+  "WatchlistsStreamItem2": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "watchlist",
+     "title": "Type",
+     "type": "string"
+    },
+    "value": {
+     "$ref": "#/$defs/WatchlistRecord"
+    }
+   },
+   "required": [
+    "type",
+    "value"
+   ],
+   "title": "WatchlistsStreamItem2",
+   "type": "object"
+  },
+  "WatchlistsStreamItem3": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "watchlist_removed",
+     "title": "Type",
+     "type": "string"
+    },
+    "id": {
+     "minLength": 1,
+     "title": "Id",
+     "type": "string"
+    }
+   },
+   "required": [
+    "type",
+    "id"
+   ],
+   "title": "WatchlistsStreamItem3",
+   "type": "object"
+  },
+  "WatchlistsStreamParams": {
+   "additionalProperties": false,
+   "properties": {},
+   "title": "WatchlistsStreamParams",
+   "type": "object"
+  },
   "WouldUseItem": {
    "additionalProperties": false,
    "properties": {
@@ -9698,6 +13867,75 @@
    "title": "WriteDataResult",
    "type": "object"
   },
+  "WriteScreen-Input": {
+   "additionalProperties": false,
+   "properties": {
+    "operation": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ScreenSave"
+      },
+      {
+       "$ref": "#/$defs/ScreenSaveScript"
+      },
+      {
+       "$ref": "#/$defs/ScreenMigrate"
+      },
+      {
+       "$ref": "#/$defs/ScreenDelete"
+      }
+     ],
+     "title": "Operation"
+    }
+   },
+   "required": [
+    "operation"
+   ],
+   "title": "WriteScreen",
+   "type": "object"
+  },
+  "WriteScreen-Output": {
+   "additionalProperties": false,
+   "properties": {
+    "screen": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SavedScreenRecord"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "migrated": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Migrated"
+    },
+    "skipped": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Skipped"
+    }
+   },
+   "title": "WriteScreen",
+   "type": "object"
+  },
   "WriteSourceInput": {
    "additionalProperties": false,
    "properties": {
@@ -9758,7 +13996,76 @@
    "title": "WriteSourceResult",
    "type": "object"
   },
-  "modules__market__backend__models__Quote": {
+  "WriteWatchlist-Input": {
+   "additionalProperties": false,
+   "properties": {
+    "operation": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/WatchlistCreate"
+      },
+      {
+       "$ref": "#/$defs/WatchlistUpdate"
+      },
+      {
+       "$ref": "#/$defs/WatchlistDelete"
+      },
+      {
+       "$ref": "#/$defs/WatchlistMigrate"
+      }
+     ],
+     "title": "Operation"
+    }
+   },
+   "required": [
+    "operation"
+   ],
+   "title": "WriteWatchlist",
+   "type": "object"
+  },
+  "WriteWatchlist-Output": {
+   "additionalProperties": false,
+   "properties": {
+    "watchlist": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/WatchlistSummary"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "migrated": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Migrated"
+    },
+    "skipped": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Skipped"
+    }
+   },
+   "title": "WriteWatchlist",
+   "type": "object"
+  },
+  "modules__market__backend__models__core__Quote": {
    "additionalProperties": false,
    "properties": {
     "price": {

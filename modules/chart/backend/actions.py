@@ -505,7 +505,7 @@ async def write_template(app, op, call_ctx) -> dict:
             raise ContractError("not_found", t("Give the id of a drawing on this chart"))
     if op.op == "save":
         if kind == "chart":
-            content = {key: document.display[key] for key in ("appearance", "precision", "scales", "statusLine", "alertLine")
+            content = {key: document.display[key] for key in ("appearance", "precision", "scales", "statusLine", "alertLine", "footprint", "events")
                        if key in document.display}
         elif kind == "drawing":
             content = {"tool": drawing.tool, "settings": drawing.settings, "style": drawing.style.model_dump(mode="json")}
@@ -540,8 +540,9 @@ async def read_indicator(app, value: dict, call_ctx) -> dict:
                    "shortTitle": item["shortTitle"], "category": item["category"], "overlay": item["overlay"],
                    **({"error": item["error"]} if item.get("error") else {})}
                   for item in entries
-                  if (not query or query in item["title"].lower() or query in item["shortTitle"].lower()
-                      or query in item["id"].lower())
+                  if not (item["source"] == "builtin" and item["id"] == "cumulative_volume_delta")
+                  and (not query or query in item["title"].lower() or query in item["shortTitle"].lower()
+                       or query in item["id"].lower())
                   and (not value.get("category") or item["category"].lower() == value["category"].lower())
                   and (not value.get("source") or item["source"] == value["source"])]
         return paged(listed, value, 100, 300,

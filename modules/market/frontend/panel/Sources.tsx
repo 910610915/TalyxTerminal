@@ -5,7 +5,7 @@ import {
   errorText, formatBytes, groupOf, heldBySource, kindLabel, listOf, marketCall, panelCall, testResultOf,
   type CoverageRow, type Library, type SelectionRow, type Source, type SourceTest, type TestResult,
 } from "./data";
-import { usePanelContext } from "./MarketPanel";
+import { usePanelContext } from "./context";
 
 
 /** A failed test is orange only when it needs handling; a rate limit waits, and what is not set up is just off. */
@@ -48,7 +48,15 @@ export function groupsOf(sources: Source[]): { id: Band; label: string; sources:
   return bands.map(band => ({ ...band, sources: sources.filter(source => bandOf(source) === band.id) })).filter(band => band.sources.length > 0);
 }
 
-const marketText = (row: CoverageRow) => [...(row.scope.markets ?? []), ...(row.scope.venues ?? []).slice(0, 4)].map(item => groupOf(item, null).label).join(", ")
+function marketName(code: string): string {
+  if (code === "COIN" || code.toLowerCase() === "coin") return t.c("market", "Crypto");
+  if (code === "FX") return t("FX and metals");
+  if (code.toLowerCase() === "mt5:*") return t("MetaTrader 5");
+  if (code.toLowerCase().startsWith("mt5:")) return `MT5 · ${code.slice(4)}`;
+  return groupOf(code, null).label;
+}
+
+const marketText = (row: CoverageRow) => [...(row.scope.markets ?? []), ...(row.scope.venues ?? []).slice(0, 4)].map(marketName).join(", ")
   + ((row.scope.venues?.length ?? 0) > 4 ? ` +${row.scope.venues!.length - 4}` : "");
 /** A declared depth: a start date, or an ISO duration back from now (P90D, PT5000M) in days or hours. */
 export const depthText = (depth: string | undefined) => {
@@ -60,31 +68,54 @@ export const depthText = (depth: string | undefined) => {
 };
 const coverageLabels: Record<string, string> = {
   "bars": t("bars"),
-  "code_history": t("code history"),
-  "quotes": t("quotes"),
-  "trades": t("trades"),
-  "order_book": t("order book"),
-  "funding_rate": t("funding rate"),
-  "open_interest": t("open interest"),
-  "actions": t("actions"),
-  "classification": t("classification"),
-  "shares": t("shares"),
-  "financials": t("financials"),
-  "members": t("members"),
-  "listings": t("listings"),
-  "daily": t("daily"),
-  "intraday": t("intraday"),
-  "realtime": t("realtime"),
-  "delayed": t("delayed"),
-  "option_chain": t("option chain"),
-  "index_weights": t("index weights"),
-  "long_short_account_ratio": t("long short account ratio"),
-  "taker_volume": t("taker volume"),
-  "option_metrics": t("option metrics"),
+  "code_history": t("Ticker history"),
+  "quotes": t("Quotes"),
+  "trades": t("Trades"),
+  "order_book": t("Order-book snapshots"),
+  "funding_rate": t("Funding"),
+  "open_interest": t("Open interest"),
+  "actions": t("Corporate actions"),
+  "classification": t("Industry classification"),
+  "shares": t("Share capital"),
+  "financials": t("Financials"),
+  "members": t("Index members"),
+  "listings": t("Symbol directory"),
+  "dragon_tiger": t("Dragon-Tiger list"),
+  "margin": t("Margin trading"),
+  "st": t("ST status history"),
+  "market_cap": t("Market cap"),
+  "categories": t("Categories"),
+  "earnings_dates": t("Earnings dates"),
+  "daily": t("Daily"),
+  "intraday": t("Intraday"),
+  "realtime": t("Realtime"),
+  "delayed": t("Delayed"),
+  "none": t("Historical only"),
+  "option_chain": t("Option chain"),
+  "index_weights": t("Index weights"),
+  "long_short_account_ratio": t("Long/short ratio"),
+  "top_trader_account_ratio": t("Top trader accounts"),
+  "top_trader_position_ratio": t("Top trader positions"),
+  "taker_volume": t("Taker volume"),
+  "option_metrics": t("Option metrics"),
 };
 const kindText = (row: CoverageRow) => row.kind === "bars"
   ? (row.periods ?? []).map(period => kindLabel("ohlcv", period.timeframe)).join(", ") || t("Bars") : coverageLabels[row.kind] ?? row.kind.replaceAll("_", " ");
-const usedFor = (items: SelectionRow[]) => items.map(item => `${item.market} ${coverageLabels[item.timeframes ?? item.kind] ?? item.timeframes ?? item.kind}`).join(" · ");
+const usedFor = (items: SelectionRow[]) => items.map(item => `${marketName(item.market)} ${coverageLabels[item.timeframes ?? item.kind] ?? item.timeframes ?? item.kind}`).join(" · ");
+
+function settingChoiceLabel(name: string, choice: string): string {
+  if (name === "timezoneRule") {
+    if (choice === "auto") return t("Auto");
+    if (choice === "ny17") return t("UTC+2, +3 in summer — New York close");
+    if (choice === "eu") return t("UTC+2, +3 in summer — European dates");
+    if (choice === "utc" || choice === "fixed:0") return "UTC";
+    if (choice.startsWith("fixed:")) {
+      const h = Number(choice.slice(6));
+      if (Number.isFinite(h)) return h === 0 ? "UTC" : `UTC${h > 0 ? "+" : "−"}${Math.abs(h)}`;
+    }
+  }
+  return choice;
+}
 
 export function Sources({ sources, selection, library, onChanged }: { sources: Source[]; selection: SelectionRow[]; library: Library | null; onChanged: () => Promise<void> }) {
   const ctx = usePanelContext();
@@ -92,7 +123,10 @@ export function Sources({ sources, selection, library, onChanged }: { sources: S
     const sets: Record<string, Held[]> = library ? heldBySource(library) : {};
     return [Object.fromEntries(Object.entries(sets).map(([source, items]) => [source, items.reduce((sum, item) => sum + item.bytes, 0)])), sets];
   }, [library]);
-  const [open, setOpen] = useState<string>(() => sources.find(source => bandOf(source) === "attention")?.id ?? "");
+  const [open, setOpen] = useState<string>(() => {
+    if (typeof window !== "undefined" && window.innerWidth <= 960) return "";
+    return sources.find(source => bandOf(source) === "attention")?.id ?? "";
+  });
   const [width, setWidth] = useState(452);
   const [results, setResults] = useState<Record<string, TestResult>>({});
   const [testing, setTesting] = useState<Set<string>>(new Set());
@@ -225,7 +259,7 @@ export function SourceFields({ source, result, testing, onSave }: {
     </div>)}
     {plain.map(item => <TxField key={item.name} label={t(item.label)}>{item.choices
       ? <TxSelect value={draft[item.name] ?? String(source.settings.values[item.name] ?? "")} onChange={event => setDraft({ ...draft, [item.name]: event.target.value })}>
-        {item.choices.map(choice => <option key={choice} value={choice}>{choice}</option>)}</TxSelect>
+        {item.choices.map(choice => <option key={choice} value={choice}>{settingChoiceLabel(item.name, choice)}</option>)}</TxSelect>
       : <TxInput numeric={item.type === "integer"} value={draft[item.name] ?? String(source.settings.values[item.name] ?? "")}
         onChange={event => setDraft({ ...draft, [item.name]: event.target.value })} />}</TxField>)}
     <div className="market-key-actions">
@@ -264,7 +298,7 @@ function SourceDetail({ source, bytes, held, uses, result, testing, onTest, onUs
     {uses.length > 0 && source.enabled && <TxSection title={t("Market uses it for")}>
       <TxTable density="compact">
         <tbody>{uses.map(item => <tr key={item.market + item.kind + (item.timeframes ?? "")}>
-          <TxTd className="tx-cell-name">{item.market} · {coverageLabels[item.timeframes ?? item.kind] ?? item.timeframes ?? item.kind}</TxTd><TxTd className="tx-secondary tx-cell-wrap">{item.reason}</TxTd>
+          <TxTd className="tx-cell-name">{marketName(item.market)} · {coverageLabels[item.timeframes ?? item.kind] ?? item.timeframes ?? item.kind}</TxTd><TxTd className="tx-secondary tx-cell-wrap">{item.reason}</TxTd>
         </tr>)}</tbody>
       </TxTable>
     </TxSection>}
@@ -274,7 +308,7 @@ function SourceDetail({ source, bytes, held, uses, result, testing, onTest, onUs
         <tbody>{source.coverage.map((row, index) => <tr key={index}>
           <TxTd className="tx-cell-wrap">{marketText(row)}</TxTd><TxTd className="tx-cell-wrap">{kindText(row)}</TxTd>
           <TxTd className="tx-secondary">{row.historyRole === "recent_only" ? t("Recent only") : depthText(row.periods?.[0]?.depth)}</TxTd>
-          {live && <TxTd className="tx-secondary">{row.live === "none" ? "—" : coverageLabels[row.live] ?? row.live}</TxTd>}
+          {live && <TxTd className="tx-secondary">{row.live === "none" ? t("Historical only") : coverageLabels[row.live] ?? row.live}</TxTd>}
         </tr>)}</tbody>
       </TxTable> : <span className="tx-secondary">{source.status === "needs-key" ? t("Set the key to see what it gives") : t("Nothing declared")}</span>}
     </TxSection>

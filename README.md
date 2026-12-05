@@ -49,12 +49,12 @@ The design is described in [docs/architecture.md](docs/architecture.md).
 **[Chart](modules/chart/README.md): charting and watching the market.** A TradingView-style chart whose indicators are written in Python.
 - Dozens of built-in indicators, more than a dozen chart types including Heikin Ashi, Renko, Kagi and point & figure, up to eight linked charts in a workspace
 - Indicators are Python: anything Pine can express, plus libraries such as scikit-learn or PyTorch, so a machine-learning model can be drawn straight onto the chart
-- Alerts on price, indicators and drawings; bar replay; screens that filter a list of instruments by indicator conditions
+- Order-flow footprint charts, liquidity heatmap and depth of market (DOM), plus on-chart earnings, macro and news marks; alerts on price, indicators and drawings; bar replay; screens that filter a list of instruments by indicator conditions
 
 **[Quant](modules/quant/README.md): quantitative research and backtesting.** The whole path from an idea to a strategy you can trust.
 - Factors: write a one-line formula and see IC, quantile returns and turnover within seconds
 - Models: combine factors into a signal with machine learning, trained and tested walk-forward
-- Backtests on the Nautilus engine, with fees, spread, impact, borrow and funding costs; the result is a full report with equity and drawdowns, crisis periods, style attribution, costs and capacity
+- Backtests on the Nautilus engine, with fees, spread, impact, borrow and funding costs, plus three-tier MetaTrader 5 CFD backtesting (bars, M1 OHLC, real ticks); the result is a full report with equity and drawdowns, crisis periods, style attribution, costs and capacity
 - Portfolio allocation, notebooks, and a library that publishes research results and keeps them updated for strategies to use
 
 <p align="center"><img src=".github/assets/screenshot-quant-results.png" alt="Quant strategy results"></p>
@@ -66,10 +66,12 @@ The design is described in [docs/architecture.md](docs/architecture.md).
 
 <p align="center"><img src=".github/assets/screenshot-bot.png" alt="A bot at work"></p>
 
-**[Market](modules/market/README.md): the foundation for all market data.** Other modules ask Market for data; where it comes from and how it is stored is Market's job.
-- US, China A-share and Hong Kong stocks, crypto and indices, with free sources that work out of the box
-- Reads come from your machine first, so stored data stays available offline
-- Add a key for a paid data source and Market switches to the better source; nothing else needs to change
+**[Market](modules/market/README.md): live market workspace and the foundation for all market data.** Other modules ask Market for data; where it comes from and how it is stored is Market's job.
+- Live overviews and heatmaps across Global, US, China A-shares, Hong Kong and crypto, with breadth, sector treemaps, earnings, movers and watchlists
+- Full-market screener with custom formulas and an events calendar covering macro releases, earnings and news
+- Free sources out of the box plus local MetaTrader 5 support for forex, gold, indices and CFDs; reads come from your machine first so stored data stays available offline, and adding a paid API key switches automatically
+
+<p align="center"><img src=".github/assets/screenshot-market.png" alt="Market overview and S&P 500 heatmap"></p>
 
 **[Developer](modules/developer/README.md): where modules and indicators are written.** Code, documentation and examples in one place, with breakpoint debugging in VS Code.
 
@@ -105,7 +107,7 @@ Each source has its own terms of use. See [docs/limits.md](docs/limits.md).
 
 ## Roadmap
 
-Trade (trading and live execution) · Intel (news and events) · a Community module marketplace
+Trade (trading and live execution) · a Community module marketplace
 
 ## Support the project
 
