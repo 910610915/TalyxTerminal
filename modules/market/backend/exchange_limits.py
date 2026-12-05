@@ -4,11 +4,12 @@ Installed into the SDK's request queue (``rest_profiles.use``) when Market start
 """
 import json
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from hashlib import sha256
 from urllib.parse import urlsplit
 
-from talyx_sdk.network import system_route
+from talyx_sdk.network import NetworkConfigurationError, ProxyRoute, system_route
 from talyx_sdk.rest_profiles import Profiles, RequestProfile
 
 _order_limits = {}
@@ -63,7 +64,11 @@ def request_profile(client, path, api, method, params, config):
         scope = '/'.join((*parts, method, path))
         if parts[0] == 'private':
             scope += ':' + account
-    proxy = urlsplit(system_route(url).proxy or '').netloc
+    resolver = getattr(client, "_talyx_route_resolver", None) or system_route
+    try:
+        proxy = urlsplit(resolver(url).proxy or '').netloc
+    except NetworkConfigurationError:
+        proxy = ''
     identity = '|'.join((host, proxy, scope))
     return RequestProfile(client.id, identity, url, capacity, window, cost,
                           client.id.startswith('binance'), scale, 'x-mbx-used-weight-1m')
@@ -99,11 +104,32 @@ def order_profiles(client, profile, path, api, method, params):
         for row in _order_limits.get(profile.scope, ()))
 
 
-def websocket_profiles(exchange, url, connection=None):
+def _source_id_for_exchange(exchange: str) -> str:
+    ex = (exchange or "").strip().lower()
+    if ex.startswith("binance"):
+        return "binance"
+    return ex.split(":", 1)[0]
+
+
+def websocket_profiles(
+    exchange,
+    url,
+    connection=None,
+    *,
+    route_resolver: Callable[[str | None, str], ProxyRoute] | None = None,
+):
     """WebSocket dial and message limits, separate from REST weight. WS handshakes have no usage feedback, so the
     queue divides these among the processes using the same domain."""
     host = urlsplit(url).hostname
-    proxy_host = urlsplit(system_route(url).proxy or '').netloc
+    try:
+        route = (
+            route_resolver(_source_id_for_exchange(exchange), url)
+            if route_resolver is not None
+            else system_route(url)
+        )
+        proxy_host = urlsplit(route.proxy or '').netloc
+    except NetworkConfigurationError:
+        proxy_host = ''
     scope = f'ws:{exchange}:{host}:{proxy_host}'
     if exchange.startswith('binance'):
         if connection is None:
@@ -125,6 +151,12 @@ def websocket_profiles(exchange, url, connection=None):
 class ExchangeProfiles(Profiles):
     """Market's clients are CCXT's: the queue's and the fuse's refusals are CCXT errors (imported when first needed,
     CCXT takes seconds to import)."""
+
+    def __init__(self, route_resolver: Callable[[str | None, str], ProxyRoute] | None = None):
+        self._route_resolver = route_resolver
+
+    def set_route_resolver(self, route_resolver: Callable[[str | None, str], ProxyRoute] | None) -> None:
+        self._route_resolver = route_resolver
 
     @property
     def rate_limited(self):
@@ -193,4 +225,4 @@ class ExchangeProfiles(Profiles):
         return None
 
     def websocket(self, exchange, url, connection=None):
-        return websocket_profiles(exchange, url, connection)
+        return websocket_profiles(exchange, url, connection, route_resolver=self._route_resolver)

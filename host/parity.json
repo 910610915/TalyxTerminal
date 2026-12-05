@@ -1,4 +1,6 @@
 {
+  "platform.network.proxy_configure": {"userOnly":"Global network proxy configuration may contain proxy authentication passwords, writes to the local credential manager, and changes global outbound routing; only the user may modify it manually."},
+  "platform.network.test_proxy": {"userOnly":"Network proxy connectivity tests may send probe requests with temporary proxy addresses and credentials; only the user may trigger them from Settings."},
   "platform.notifications.configure": {"userOnly":"The user supplies and saves credentials for notification delivery."},
   "platform.workspace.set_folder": {"userOnly":"The user binds a workspace to a local folder and sets its file access scope."},
   "platform.workspace.shown": {"userOnly":"Only the window knows which workspace the user has actually seen."}

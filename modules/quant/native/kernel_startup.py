@@ -22,8 +22,8 @@ def _size(value):
             return int(usage.sum() if hasattr(usage, "sum") else usage)
         if hasattr(value, "nbytes"):
             return int(value.nbytes)
-    except Exception:  # noqa: BLE001 - a size that cannot be read is shown as a dash
-        pass
+    except Exception:  # noqa: BLE001 - user object in notebook namespace; unreadable size is shown as a dash
+        return None
     return None
 
 
@@ -34,8 +34,8 @@ def _shape(value):
             return " × ".join(f"{int(n):,}" for n in shape)
         if isinstance(value, (list, tuple, set, dict, str)):
             return f"{len(value):,}"
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception:  # noqa: BLE001 - user object in notebook namespace
+        return None
     return None
 
 
@@ -71,8 +71,8 @@ def __talyx_table__(name):
             value = value.to_frame()
         if isinstance(value, pd.DataFrame):
             return _json.dumps(_table(value)["application/vnd.talyx.table+json"])
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception:  # noqa: BLE001 - user object in notebook namespace
+        return _json.dumps(None)
     return _json.dumps(None)
 
 

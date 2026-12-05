@@ -51,11 +51,11 @@
 /* the open item: state and actions, why, tabs */
 .lb-care { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .lb-chd { flex: none; padding: 10px 14px 0 16px; }
-/* One line as in the draft: the actions keep their size and a long name gives way (cut with an ellipsis) instead of pushing More to a second line. */
-.lb-t1 { display: flex; align-items: center; gap: 8px; min-height: 28px; }
-.lb-t1 > * { flex: none; }
-.lb-t1 h3 { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--tx-size-lg); font-weight: 600; letter-spacing: var(--tx-tracking-heading); white-space: nowrap; margin: 0 6px 0 0; }
-.lb-t1 > .lb-sp { flex: 1 1 0; min-width: 0; }
+/* Allow title and actions to wrap cleanly when the left list is open so the title never squishes into a narrow bar. */
+.lb-t1 { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-height: 28px; }
+.lb-t1 h3 { flex: 1 1 180px; min-width: min(180px, 100%); overflow: hidden; text-overflow: ellipsis; font-size: var(--tx-size-lg); font-weight: 600; letter-spacing: var(--tx-tracking-heading); white-space: nowrap; margin: 0 6px 0 0; }
+.lb-t1-acts { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-left: auto; flex: 0 1 auto; }
+.lb-t1-acts > * { flex: none; }
 .lb-t2r { display: flex; align-items: center; gap: 6px; padding: 6px 0 10px; min-width: 0; flex-wrap: wrap; }
 .lb-vchip { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border: 0; border-radius: var(--tx-radius-sm); background: none; font-size: var(--tx-size-xs); color: var(--tx-text-3); white-space: nowrap; cursor: pointer; }
 .lb-vchip b { font-family: var(--tx-font-mono); font-weight: var(--tx-weight-medium); color: var(--tx-text-2); }
@@ -128,6 +128,9 @@
 .lb-step:hover:not(:disabled) { background: var(--tx-white-07); }
 .lb-step:disabled { visibility: hidden; }  /* nothing on that side: the step is not shown (its place kept) */
 .lb-vtab { padding-top: 4px; }
+.lb-vscroll { width: 100%; overflow-x: auto; scrollbar-width: thin; }
+.lb-vtable { min-width: 740px; width: 100%; }
+.lb-vtable th { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Four columns of short numbers: as wide as they need, not the pane's width apart. */
 .lb-vtab .lb-weights { width: 100%; }
 .lb-calm .lb-link { margin-left: 8px; }

@@ -38,20 +38,12 @@ class ChartClient:
         """The indicator library. view=list: built-in and the user's indicators (name, source builtin or user, title, Returns the result."""
         return await self.ctx.call("chart.read_indicator", input, workspace=workspace)
 
-    async def read_screen(self, input: dict, *, workspace: str | None = None) -> Any:
-        """The workspace's screens. view=list: name, scope, timeframe, conditions and the last run (state, done of total, Returns the result."""
-        return await self.ctx.call("chart.read_screen", input, workspace=workspace)
-
-    async def read_watchlist(self, input: dict, *, workspace: str | None = None) -> Any:
-        """The workspace's watchlists. view=list: name, revision and sections. view=one: members in order with their Returns the result."""
-        return await self.ctx.call("chart.read_watchlist", input, workspace=workspace)
-
     async def replay_chart(self, input: dict, *, workspace: str | None = None) -> Any:
         """Control bar replay on an open chart. Start at an ISO date/time, step by 1 to 1000 bars, or stop to return Returns the result."""
         return await self.ctx.call("chart.replay_chart", input, workspace=workspace)
 
     async def restart_indicators(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Start Chart's indicator processes anew; the indicators on charts, alerts and screens start again (the health Returns the result."""
+        """Start Chart's indicator processes anew; the indicators on charts and alerts start again (the health Returns the result."""
         return await self.ctx.call("chart.restart_indicators", input, workspace=workspace)
 
     async def retry_alert_save(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -70,17 +62,9 @@ class ChartClient:
         """Save one of the user's indicators and check it, as Chart's editor does (how to write one: the indicators doc, Returns the result."""
         return await self.ctx.call("chart.write_indicator", input, workspace=workspace)
 
-    async def write_screen(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Screens find the symbols whose latest closed bar meets every condition. op=save {name, scope {watchlistId} or Returns a task id."""
-        return await self.ctx.call("chart.write_screen", input, workspace=workspace)
-
     async def write_template(self, input: dict, *, workspace: str | None = None) -> Any:
         """Save a global template from a chart, apply one at the chart's baseRevision, or delete by templateId. Returns the result."""
         return await self.ctx.call("chart.write_template", input, workspace=workspace)
-
-    async def write_watchlist(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Create and change watchlists (at most 200 symbols each). op=create {name, sections [{name, symbols}]}; Returns the result."""
-        return await self.ctx.call("chart.write_watchlist", input, workspace=workspace)
 
     async def subscribe_alert_fired(self, params: dict, *, workspace: str | None = None, cursor=None):
         return await self.ctx.subscribe("chart.alert_fired", params, workspace=workspace, cursor=cursor)

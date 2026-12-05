@@ -3,10 +3,56 @@
 import { t } from "../i18n";
 import type { Parameter } from "../objects";
 
-/** A parameter's label as the code declares it; a short trailing "(bars)" is its unit ("Lookback (bars)" → Lookback, bars). */
-export function paramLabel(item: Pick<Parameter, "name" | "label">): {label: string; unit?: string} {
+const PARAM_TEXT: Record<string, () => string> = {
+  "Rebalance": () => t("Rebalance"),
+  "Every N signals": () => t("Every N signals"),
+  "Every signal": () => t("Every signal"),
+  "Weekly": () => t("Weekly"),
+  "Monthly": () => t("Monthly"),
+  "Quarterly": () => t("Quarterly"),
+  "Yearly": () => t("Yearly"),
+  "signals": () => t("signals"),
+  "Invested": () => t("Invested"),
+  "Weights field": () => t("Weights field"),
+  "× equity": () => t("× equity"),
+  "Weekly to yearly count the exchange days of each instrument's own market": () => t("Weekly to yearly count the exchange days of each instrument's own market"),
+};
+export const presetText = (text: string | null | undefined): string => (text && PARAM_TEXT[text]?.()) || text || "";
+
+/** A parameter's label as the code declares it; explicit `unit` or a short trailing "(bars)" is its unit ("Lookback (bars)" → Lookback, bars). */
+export function paramLabel(item: Pick<Parameter, "name" | "label" | "unit">): {label: string; unit?: string} {
+  if (item.unit) return {label: presetText(item.label) || words(item.name), unit: presetText(item.unit)};
   const found = /^(.*\S)\s*\(([^()=;,]{1,10})\)$/.exec(item.label ?? "");
-  return found ? {label: found[1], unit: found[2]} : {label: item.label || words(item.name)};
+  if (found) return {label: presetText(found[1]), unit: presetText(found[2])};
+  if (item.name === "invested" || item.label === "Invested") return {label: presetText(item.label) || words(item.name), unit: t("× equity")};
+  return {label: presetText(item.label) || words(item.name)};
+}
+
+/** Human-readable time span converted from a `unit="signals"` parameter and the signal's median interval in calendar days. */
+export function signalCadenceHint(every: number, intervalDays: number | null | undefined): string | null {
+  if (!Number.isFinite(every) || every <= 0 || !intervalDays || !Number.isFinite(intervalDays) || intervalDays <= 0) return null;
+  const formatPeriod = (days: number): string => {
+    if (days >= 330) {
+      const years = Math.max(1, Math.round(days / 365.25));
+      return years === 1 ? t("about every year") : t("about every {count} years", { count: years });
+    }
+    if (days >= 25) {
+      const months = Math.max(1, Math.round(days / 30.4375));
+      return months === 1 ? t("about every month") : t("about every {count} months", { count: months });
+    }
+    if (days >= 6) {
+      const weeks = Math.max(1, Math.round(days / 7));
+      return weeks === 1 ? t("about every week") : t("about every {count} weeks", { count: weeks });
+    }
+    if (days >= 0.9) {
+      const d = Math.max(1, Math.round(days));
+      return d === 1 ? t("about daily") : t("about every {count} days", { count: d });
+    }
+    const hours = Math.max(1, Math.round(days * 24));
+    return hours === 1 ? t("about hourly") : t("about every {count} hours", { count: hours });
+  };
+  const cadence = intervalDays >= 330 ? t("yearly") : intervalDays >= 25 ? t("about monthly") : intervalDays >= 6 ? t("about weekly") : intervalDays >= 0.9 ? t("daily") : t("intraday");
+  return t("Signals {cadence} — {span}", { cadence, span: formatPeriod(every * intervalDays) });
 }
 
 const NAMES: Record<string, string> = {
@@ -14,9 +60,9 @@ const NAMES: Record<string, string> = {
   "benchmark.kind": t("Benchmark"), "benchmark.symbol": t("Benchmark symbol"), heldOutFrom: t("Held out from"), limitThroughTicks: t("Limit orders, ticks through"),
   "exchange.leverage": t("Leverage, ×"), "exchange.maxLeverage": t("Leverage cap, ×"), "exchange.marginModel": t("Margin"), "exchange.liquidation": t("Liquidate below maintenance"),
   "exchange.maintenancePct": t("Maintenance, %"), "exchange.stopTrigger": t("Stop trigger"), "exchange.positionMode": t("Position mode"),
-  "costs.feePct": t("Taker fee, %"), "costs.makerPct": t("Maker fee, %"), "costs.feeSource": t("Fees"), "costs.commissionBps": t("Commission, bps"), "costs.halfSpreadBps": t("Half spread, bps"),
+  "costs.feePct": t("Taker fee, %"), "costs.makerPct": t("Maker fee, %"), "costs.feeSource": t("Fees"), "costs.commissionBps": t("Commission, bps"), "costs.commissionPerLot": t("Commission per lot"), "costs.halfSpreadBps": t("Half spread, bps"),
   "costs.impact": t("Impact, σ√q"), "costs.volumeCapPct": t("Volume cap, % ADV"), "costs.funding": t("Funding"), "costs.borrowPct": t("Borrow, % a year"),
-  shorting: t("Shorting"), halted: t("Halted names"), "riskFree.basis": t("Risk-free"), "riskFree.pct": t("Risk-free rate, %"),
+  executionMode: t("Execution mode"), shorting: t("Shorting"), halted: t("Halted names"), "riskFree.basis": t("Risk-free"), "riskFree.pct": t("Risk-free rate, %"),
   "data.since": t("From"), "data.until": "To", "data.timeframe": t("Timeframe"), "data.fillBars": t("Fill bars"), "data.heldOutFrom": t("Held out from"), code: t("Code"),
 };
 

@@ -53,13 +53,19 @@ if sys.platform == "win32":
         _fields_ = [(name, ctypes.c_int64) for name in ("a", "b", "c", "d")] + \
                    [(name, wintypes.DWORD) for name in ("faults", "total", "active", "terminated")]
 
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0800
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+
 
 class Job:
     """One kill-on-close job holding a process tree."""
 
-    def __init__(self, process: asyncio.subprocess.Process | subprocess.Popen, *, suspended: bool = False):
+    def __init__(self, process: asyncio.subprocess.Process | subprocess.Popen, *, suspended: bool = False,
+                 allow_breakaway: bool = False):
         """``suspended``: the process was created suspended (so nothing it starts escapes the job); it is resumed
-        once inside."""
+        once inside. ``allow_breakaway``: direct children started with ``spawn_detached`` may leave this job."""
         self.process = process
         self.handle = None
         self.ending: list = []      # handles of processes terminated but maybe not gone yet
@@ -69,7 +75,10 @@ class Job:
                 raise ctypes.WinError(ctypes.get_last_error())
             try:
                 info = _Extended()
-                info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if allow_breakaway:
+                    flags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK
+                info.BasicLimitInformation.LimitFlags = flags
                 if not _kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
                     raise ctypes.WinError(ctypes.get_last_error())
                 # TERMINATE | SET_QUOTA | SUSPEND_RESUME
@@ -158,7 +167,7 @@ class Job:
                 self.handle = None
 
 
-async def spawn(args: Sequence[str], **options) -> tuple[asyncio.subprocess.Process, Job]:
+async def spawn(args: Sequence[str], *, allow_breakaway: bool = False, **options) -> tuple[asyncio.subprocess.Process, Job]:
     """Start a process in a job of its own (``asyncio.create_subprocess_exec`` options)."""
     options.setdefault("close_fds", True)
     if sys.platform != "win32":
@@ -169,7 +178,29 @@ async def spawn(args: Sequence[str], **options) -> tuple[asyncio.subprocess.Proc
         options["creationflags"] = options.get("creationflags", 0) | 0x00000004  # CREATE_SUSPENDED
     process = await asyncio.create_subprocess_exec(*args, **options)
     try:
-        return process, Job(process, suspended=sys.platform == "win32")
+        return process, Job(process, suspended=sys.platform == "win32", allow_breakaway=allow_breakaway)
     except OSError:
         process.kill()
         raise
+
+
+def spawn_detached(args: Sequence[str], **options) -> subprocess.Popen:
+    """Start an external user program outside the caller's job so it survives module restarts and host exit.
+
+    Always closes inherited handles and redirects standard streams to DEVNULL so the detached process can never
+    hold the parent's output pipe open.
+    """
+    for stream in ("stdin", "stdout", "stderr"):
+        if stream in options and options[stream] != subprocess.DEVNULL:
+            raise ValueError(f"spawn_detached requires {stream}=DEVNULL")
+        options[stream] = subprocess.DEVNULL
+    if "close_fds" in options and options["close_fds"] is not True:
+        raise ValueError("spawn_detached requires close_fds=True")
+    options["close_fds"] = True
+    if sys.platform == "win32":
+        options["creationflags"] = (
+            options.get("creationflags", 0) | CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
+        )
+    else:
+        options["start_new_session"] = True
+    return subprocess.Popen(list(args), **options)

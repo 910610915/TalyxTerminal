@@ -47,6 +47,31 @@ function checkingText(fetching: ModelCheckData | null) {
   return fetching ? t("Preparing the data") + dataCount(fetching) : t("checking…");
 }
 
+const CHECK_NAMES: Record<string, string> = {
+  "Windows": t("Windows"),
+  "Training rows": t("Training rows"),
+  "Algorithm": t("Algorithm"),
+  "Environment": t("Environment"),
+  "Inputs": t("Inputs"),
+  "Label": t("Label"),
+  "Memory": t("Memory"),
+  "Gap": t("Gap"),
+  "Held out": t("Held out"),
+  "Future data": t("Future data"),
+  "Data": t("Data"),
+  "Start from": t("Start from"),
+  "Concepts": t("Concepts"),
+  "Auxiliary labels": t("Auxiliary labels"),
+};
+const CHECK_TEXT: Record<string, string> = {
+  "none": t("none"),
+  "at least one": t("at least one"),
+  "not chosen": t("not chosen"),
+  "chosen": t("chosen"),
+  "installed": t("installed"),
+  "Deep learning environment not installed": t("Deep learning environment not installed"),
+};
+
 export function CheckBand({check, checking, fetching = null, width, onGo}: {check: CheckAnswer | null; checking: boolean; fetching?: ModelCheckData | null; width: Width; onGo(group: string): void}) {
   if (check === null) return <div className="mx-checks" data-state="wait"><div className="mx-ckhead"><b>{t("Checks")}</b><span className="mx-t3">{checking ? checkingText(fetching) : t("waiting for a universe, inputs and an algorithm")}</span></div></div>;
   if (!check.ok && check.failure) return <div className="mx-checks"><div className="mx-ckhead"><b>{t("Checks")}</b></div><div className="mx-ck" data-state="block"><TxIcon name="alert" /><span>{check.failure.title}</span><span className="mx-t3">{check.failure.message}</span></div></div>;
@@ -60,7 +85,7 @@ export function CheckBand({check, checking, fetching = null, width, onGo}: {chec
       {width !== "narrow" && <span className="mx-legend">{[["train", t("Train")], ["valid", t("Validation")], ["test", t("Test")], ["warm", t("Warm-up")], ["held", t("Held out")]].map(([kind, text]) => <span key={kind}><i data-kind={kind} />{text}</span>)}</span>}</div>
     <div className="mx-bandbody" data-width={width}>
     {check.axis && <Timeline axis={check.axis} width={width} />}
-    <TxChecks title="" groups={[{items: shown.map(item => ({name: item.name, value: item.value, need: item.state === "block" ? t("Blocks sending") : width !== "narrow" ? item.need : undefined, state: item.state === "block" ? "fix" as const : item.state, title: item.detail, onClick: () => onGo(item.group)}))}]} />
+    <TxChecks title="" groups={[{items: shown.map(item => ({name: CHECK_NAMES[item.name] ?? item.name, value: CHECK_TEXT[item.value] ?? item.value, need: item.state === "block" ? t("Blocks sending") : width !== "narrow" ? (CHECK_TEXT[item.need] ?? item.need) : undefined, state: item.state === "block" ? "fix" as const : item.state, title: item.detail, onClick: () => onGo(item.group)}))}]} />
     </div>
     {hidden > 0 && <div className="mx-t3 mx-more">{t("{hidden} more pass", { hidden })}</div>}
   </div>;

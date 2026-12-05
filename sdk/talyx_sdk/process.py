@@ -551,6 +551,14 @@ class ModuleProcess:
             payload = wire.decode(body)
             for callback in list(self.extension_watchers.get(envelope["point"], [])):
                 asyncio.create_task(self._run_extension_watcher(callback, payload))
+        elif kind == "network_policy":
+            from . import network
+            try:
+                network.set_global_proxy_policy(wire.decode(body) if body else None)
+            except network.NetworkConfigurationError as exc:
+                log.error("Received invalid global network policy; switching to fail-closed state: %s", exc)
+                network.set_global_proxy_policy_error(str(exc))
+            network.retire_network_connections()
 
     async def _run_extension_watcher(self, callback: Callable, payload: Any) -> None:
         try:

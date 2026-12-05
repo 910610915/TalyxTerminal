@@ -62,6 +62,9 @@ def instruments(config):
                     item = windowed(item, config["sessionWindowFrom"])
                 common['info'] = instrument_info(item, raw=True, state=item['executionState'], rebuild_orders=item['rebuildOrders'], allow_short=allow_short) if 'executionRaw' in item and item['executionRaw'] else instrument_info(item, allow_short=allow_short)
             native = Equity(currency=currency, lot_size=Quantity.from_str(item.get("sizeIncrement", "1")), **common)
+        elif item["type"] == "cfd":
+            from native.cfd_execution import build_cfd_instrument
+            native = build_cfd_instrument(item)
         else:
             common.update(base_currency=Currency.from_str(item["baseCurrency"]), quote_currency=currency, size_precision=int(item["sizePrecision"]), size_increment=Quantity.from_str(item["sizeIncrement"]))
             if item["type"] == "perpetual":
@@ -69,7 +72,7 @@ def instruments(config):
             elif item["type"] == "spot":
                 native = CurrencyPair(**common)
             else:
-                raise ValueError("Use equity, spot or perpetual native instrument terms, or a Python instrument provider.")
+                raise ValueError("Use equity, spot, perpetual or cfd native instrument terms, or a Python instrument provider.")
         output.append(native)
     return output
 
@@ -162,18 +165,33 @@ def make_engine(config, *, cache_database_factory=None, trader_id=None, simulati
         # Venue registration requires a model before instruments exist. The
         # native instrument condition model replaces this registration model;
         # malformed conditions reject orders instead of falling through to it.
-        fee_model = InstrumentFees() if fee.get("type") == "per_instrument" else \
-            MakerTakerFeeModel(Decimal(str(fee.get("maker", 0))), Decimal(str(fee.get("taker", 0)))) if fee.get("type") == "maker_taker" else FixedFeeModel(Money.from_str(fee.get("amount", "0 USD")))
-        latency = dict(venue.get("latency", {}))
         extras = (simulation or {}).get(venue["name"], {})
+        is_cfd_venue = fee.get("type") == "cfd_per_lot"
+        if is_cfd_venue:
+            fee_model = extras.get("fee_model")
+            if fee_model is None:
+                from native.cfd_execution import cfd_fee_model
+                cs_map = {item["id"]: float((item.get("cfd") or {}).get("contractSize", 100_000.0)) for item in config["instruments"] if item.get("type") == "cfd"}
+                fee_model = cfd_fee_model(fee.get("commissionPerLot", 0.0), fee.get("currency") or venue.get("baseCurrency") or "USD", cs_map)
+        else:
+            fee_model = InstrumentFees() if fee.get("type") == "per_instrument" else \
+                MakerTakerFeeModel(Decimal(str(fee.get("maker", 0))), Decimal(str(fee.get("taker", 0)))) if fee.get("type") == "maker_taker" else FixedFeeModel(Money.from_str(fee.get("amount", "0 USD")))
+        latency = dict(venue.get("latency", {}))
         if extras.get("latency"):
             # A signal fills on the next bar: the order reaches the venue just after the bar it was decided on.
             latency["insert"] = max(int(latency.get("insert", 0)), extras["latency"])
+        cfd_liq = is_cfd_venue and bool(venue.get("liquidation", True))
+        so_ratio = venue.get("liquidationTriggerRatio")
+        liq_ratio = float(so_ratio if so_ratio is not None else (0.5 if is_cfd_venue else 1.0))
         engine.add_venue(Venue(venue["name"]), OmsType.from_str(venue.get("omsType", "NETTING")), AccountType.from_str(venue.get("accountType", "CASH")), [Money.from_str(value) for value in venue["balances"]], base_currency=Currency.from_str(venue["baseCurrency"]) if venue.get("baseCurrency") else None, fee_model=fee_model,
                          latency_model=StaticLatencyModel(*[latency_ns(latency.get(key, 0), "Native " + key + " latency") for key in ("base", "insert", "update", "cancel")]), book_type=BookType.from_str(venue.get("bookType", "L1_MBP")), default_leverage=Decimal(str(venue.get("leverage", 1))), **({"fill_model": extras["fill_model"]} if extras.get("fill_model") is not None else {}), **({"modules": extras["modules"]} if extras.get("modules") else {}), margin_model=LeveragedMarginModel() if venue.get("marginModel") == "leveraged" else StandardMarginModel(),
-                         liquidity_consumption=bool(venue.get("liquidityConsumption", True)), queue_position=bool(venue.get("queuePosition", False)), trade_execution=False, bar_execution=True, **({"bar_adaptive_high_low_ordering": True} if extras.get("adaptive") else {}), liquidation_enabled=False, liquidation_trigger_ratio=float(venue.get("liquidationTriggerRatio", 1)), allow_cash_borrowing=False, frozen_account=bool(venue.get("frozenAccount", False)))
+                         liquidity_consumption=bool(venue.get("liquidityConsumption", True)), queue_position=bool(venue.get("queuePosition", False)), trade_execution=False, bar_execution=bool(venue.get("barExecution", True)), **({"bar_adaptive_high_low_ordering": True} if extras.get("adaptive") else {}), reject_stop_orders=False, liquidation_enabled=cfd_liq, liquidation_trigger_ratio=liq_ratio, allow_cash_borrowing=False, frozen_account=bool(venue.get("frozenAccount", False)))
     for instrument in instruments(config):
         engine.add_instrument(instrument)
+    for venue in config["venues"]:
+        extras = (simulation or {}).get(venue["name"], {})
+        for fx_inst in extras.get("fx_instruments") or ():
+            engine.add_instrument(fx_inst)
     return engine
 
 
@@ -344,7 +362,124 @@ def simulation_for(invocation, config, frame, strategy_box):
         need = (notional if cash else notional * margin.get(str(instrument.id), 1.0)) + notional * fees.get(str(instrument.id.venue), 0.0)
         return "Not enough balance for the fee" if free < need - 1e-9 and notional * fees.get(str(instrument.id.venue), 0.0) > 0 and free >= need - notional * fees.get(str(instrument.id.venue), 0.0) - 1e-9 else None
     simulation = {}
+    cfd_calendars = {item["id"]: (item.get("timezone") or "UTC", item.get("dayStart") or "00:00") for item in config["instruments"] if item.get("type") == "cfd"}
     for venue in config["venues"]:
+        venue_instruments = [item for item in config["instruments"] if item["id"].rsplit(".", 1)[-1] == venue["name"]]
+        if venue_instruments and all(item.get("type") == "cfd" for item in venue_instruments):
+            from native.cfd_execution import (
+                build_fx_instrument,
+                cfd_fee_model,
+                cfd_fill_model,
+                cfd_nightly_swap_module,
+                load_fx_rates,
+                parse_fx_pair_currencies,
+            )
+            from nautilus_trader.model import InstrumentId
+            acct_ccy = venue.get("baseCurrency") or settings.get("currency") or "USD"
+            fee_cfg = venue.get("fees") or {}
+            per_lot = float(fee_cfg.get("commissionPerLot", settings.get("commissionPerLot", 0.0)) or 0.0)
+            cs_map = {item["id"]: float((item.get("cfd") or {}).get("contractSize", 100_000.0)) for item in venue_instruments}
+            iid_map = {item["id"]: InstrumentId.from_str(item["id"]) for item in venue_instruments}
+            raw_sym_map = {item["id"]: (item.get("symbol") or item["id"].split(".")[0]) for item in venue_instruments}
+            import numpy as _np
+
+            fx_series, static_fx, pairs_meta = load_fx_rates(invocation.get("fxRates"))
+
+            # Build auxiliary FX instruments + tick feeds for Nautilus internal xrate conversion
+            # whenever a required cross-currency pair is not itself traded on this venue.
+            traded_pairs = set()
+            for item in venue_instruments:
+                b = (item.get("baseCurrency") or (item.get("cfd") or {}).get("currencyBase") or "").strip().upper()
+                q = (item.get("currency") or (item.get("cfd") or {}).get("currencyProfit") or "").strip().upper()
+                if b and q:
+                    traded_pairs.add((b, q))
+                    traded_pairs.add((q, b))
+            fx_instruments = []
+            fx_feeds = []
+            anchor_ns = int(frame["ts_event"].min()) - 1_000_000_000 if len(frame) else 0
+            for sym in sorted(set(fx_series) | set(static_fx)):
+                parsed = parse_fx_pair_currencies(sym, pairs_meta)
+                if parsed is None:
+                    continue
+                fx_base, fx_quote = parsed
+                if (fx_base, fx_quote) in traded_pairs:
+                    continue
+                traded_pairs.add((fx_base, fx_quote))
+                traded_pairs.add((fx_quote, fx_base))
+                fx_inst = build_fx_instrument(fx_base, fx_quote, venue["name"], symbol=sym)
+                fx_instruments.append(fx_inst)
+                if sym in fx_series:
+                    t_arr, r_arr = fx_series[sym]
+                    if anchor_ns > 0 and len(t_arr) and int(t_arr[0]) > anchor_ns:
+                        t_arr = _np.concatenate((_np.array([anchor_ns], dtype=_np.int64), t_arr))
+                        r_arr = _np.concatenate((_np.array([float(r_arr[0])], dtype=_np.float64), r_arr))
+                    fx_feeds.append((str(fx_inst.id), t_arr, r_arr))
+                elif sym in static_fx:
+                    rate_val = float(static_fx[sym])
+                    if rate_val > 0:
+                        t0 = max(anchor_ns, 1)
+                        fx_feeds.append((str(fx_inst.id), _np.array([t0], dtype=_np.int64), _np.array([rate_val], dtype=_np.float64)))
+
+            def _cfd_fx(ts_ns, _iids=iid_map, _syms=raw_sym_map, _static=static_fx, _series=fx_series, _prices=prices):
+                rates = dict(_static)
+                for sym, (t_arr, r_arr) in _series.items():
+                    idx = int(_np.searchsorted(t_arr, ts_ns, side="right")) - 1
+                    rates[sym] = float(r_arr[max(idx, 0)])
+                strat = strategy_box[0]
+                now_ns = int(strat.clock.timestamp_ns()) if strat is not None else None
+                for inst_id, iid in _iids.items():
+                    px = None
+                    if strat is not None and (now_ns is None or ts_ns >= now_ns):
+                        tick = strat.cache.quote(iid)
+                        if tick is not None:
+                            px = float(tick.bid_price.as_double())
+                    if px is None:
+                        px = _prices.close(inst_id, ts_ns)
+                    if px is not None and px > 0:
+                        rates[_syms[inst_id]] = float(px)
+                return rates
+
+            def _cfd_price(inst_id, ts_ns, _iids=iid_map, _prices=prices):
+                px = _prices.close(inst_id, ts_ns)
+                strat = strategy_box[0]
+                if strat is not None and inst_id in _iids:
+                    tick = strat.cache.quote(_iids[inst_id])
+                    if tick is not None and int(tick.ts_event) <= ts_ns:
+                        bar_idx = _prices.last(inst_id, ts_ns)
+                        bar_ts = int(_prices.by[inst_id]["times"][bar_idx]) if bar_idx is not None else -1
+                        if int(tick.ts_event) >= bar_ts:
+                            return float(tick.bid_price.as_double())
+                return px
+
+            ledger._cfd_fx = _cfd_fx
+
+            cfd_fee = cfd_fee_model(per_lot, fee_cfg.get("currency") or acct_ccy, cs_map)
+            venue_swap_specs = {
+                item["id"]: item["cfd"]
+                for item in venue_instruments
+                if item.get("cfd")
+                and int(item["cfd"].get("swapMode") or 0) != 0
+                and (float(item["cfd"].get("swapLong") or 0.0) != 0.0 or float(item["cfd"].get("swapShort") or 0.0) != 0.0)
+            }
+            cfd_modules = (
+                [cfd_nightly_swap_module(venue_swap_specs, cfd_calendars, acct_ccy, ledger, _cfd_price, fx_lookup=_cfd_fx)]
+                if venue_swap_specs
+                else []
+            )
+            slip_bps = float(costs.get("slippageBps") or costs.get("halfSpreadBps") or 0.0)
+            is_m1 = settings.get("executionMode") == "m1"
+            is_bars = settings.get("executionMode") == "bars"
+            fill_m = cfd_fill_model(m1_mode=is_m1, slippage_bps=slip_bps, ledger=ledger, clock_fn=clock) if (is_m1 or slip_bps > 0.0) else None
+            simulation[venue["name"]] = {
+                "adaptive": is_bars,
+                "latency": 0,
+                "fill_model": fill_m,
+                "fee_model": cfd_fee,
+                "modules": cfd_modules,
+                "fx_instruments": fx_instruments,
+                "fx_feeds": fx_feeds,
+            }
+            continue
         simulation[venue["name"]] = {"adaptive": not invocation.get("fillBars"), "latency": 1 if fill in ("nextOpen", "nextClose") else 0,
                                      "fill_model": fill_model(costs, fill, prices, ledger, clock, steps, int(settings.get("limitThroughTicks") or 0), guard, settings.get("halted", "keep")),
                                      "modules": [simulation_module(costs, prices, ledger, rates, kinds)]}
@@ -451,16 +586,18 @@ def _sanitize_error_text(text, source=None):
 def failure_context(engine, strategy, error, source, display=None):
     """Where a failing run was: the simulation time, the instrument the code was handling, the local values of the author's frame that
     raised, and what had run before it."""
+    import logging as _logging
     import traceback as _traceback
     from pathlib import Path
+    _log = _logging.getLogger(__name__)
     root = Path(source).resolve()
     display = display or {}
     context = {}
     try:
         at = strategy.clock.timestamp_ns()
         context["simulatedAt"] = at // 1_000_000 if at else None  # the clock is 0 until the simulation has started
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        _log.debug("failure_context could not read strategy clock: %s", exc)
     found, seen = None, set()
     current = error
     while current is not None and id(current) not in seen:
@@ -495,8 +632,8 @@ def failure_context(engine, strategy, error, source, display=None):
     try:
         context["tradesBefore"] = len(engine.cache.positions_closed()) + len(getattr(engine.cache, "position_snapshots", lambda: [])())
         context["equityBefore"] = float(strategy.equity())
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, IndexError) as exc:
+        _log.debug("failure_context could not read pre-failure equity/trades: %s", exc)
     seen_snapshot, current = set(), error
     while current is not None and id(current) not in seen_snapshot:  # the moment of the first failure, when the code recorded it
         seen_snapshot.add(id(current))
@@ -553,6 +690,413 @@ def trim_work(work, cut, extra, trades, error=None):
     return trades
 
 
+def _stopped(progress, strategy):
+    return progress.stopped or (strategy is not None and strategy.failure is not None)
+
+
+class _StreamFeeder:
+    """Chronological cursor feeding auxiliary FX quotes, strategy bars and library events alongside primary stream chunks."""
+
+    def __init__(self, engine, config, invocation, frame, library, simulation):
+        from native.library_data import events as library_events
+        self.engine = engine
+        self.config = config
+        self.invocation = invocation
+        self.frame = frame
+        self.library = library
+        self._library_events = library_events
+        self.bar_times = frame["ts_init"].to_numpy() if len(frame) else None
+        self.bar_cursor = 0
+        self.lib_times = library["ts_init"].to_numpy() if library is not None and len(library) else None
+        self.lib_cursor = 0
+        self.fx_all_ticks, self.fx_all_times = self._prepare_fx_ticks(simulation)
+        self.fx_cursor = 0
+
+    @staticmethod
+    def _prepare_fx_ticks(simulation):
+        raw_fx_feeds = [feed for venue_sim in simulation.values() for feed in (venue_sim.get("fx_feeds") or ())]
+        if not raw_fx_feeds:
+            return [], None
+        import numpy as _fx_np
+        from native.cfd_execution import QuoteWranglerCache as _FxWrangler
+        paired = []
+        for fx_inst_id, t_arr, r_arr in raw_fx_feeds:
+            if len(t_arr):
+                wrangler = _FxWrangler(fx_inst_id, 5, 0)
+                ticks = wrangler.wrangle(t_arr, r_arr, r_arr)
+                for ts_val, tick in zip(t_arr.tolist(), ticks, strict=True):
+                    paired.append((int(ts_val), tick))
+        if not paired:
+            return [], None
+        paired.sort(key=lambda item: item[0])
+        return [item[1] for item in paired], _fx_np.array([item[0] for item in paired], dtype=_fx_np.int64)
+
+    def add_fx_up_to(self, limit_ns):
+        if self.fx_all_times is not None and self.fx_cursor < len(self.fx_all_times):
+            next_fx = int(self.fx_all_times.searchsorted(limit_ns, side="right"))
+            if next_fx > self.fx_cursor:
+                self.engine.add_data(self.fx_all_ticks[self.fx_cursor:next_fx], validate=False, sort=True)
+                self.fx_cursor = next_fx
+                return True
+        return False
+
+    def add_bars_up_to(self, limit_ns):
+        if self.bar_times is not None and self.bar_cursor < len(self.bar_times):
+            next_cursor = int(self.bar_times.searchsorted(limit_ns, side="right"))
+            if next_cursor > self.bar_cursor:
+                self.engine.add_data(event_data(self.config, self.frame.iloc[self.bar_cursor:next_cursor]))
+                self.bar_cursor = next_cursor
+                return True
+        return False
+
+    def add_library_up_to(self, limit_ns):
+        if self.lib_times is not None and self.lib_cursor < len(self.lib_times):
+            next_lib = int(self.lib_times.searchsorted(limit_ns, side="right"))
+            if next_lib > self.lib_cursor:
+                self.engine.add_data(self._library_events(self.invocation, self.library.iloc[self.lib_cursor:next_lib]))
+                self.lib_cursor = next_lib
+                return True
+        return False
+
+    def flush_tail(self):
+        has_tail = False
+        if self.fx_all_times is not None and self.fx_cursor < len(self.fx_all_times):
+            self.engine.add_data(self.fx_all_ticks[self.fx_cursor:], validate=False, sort=True)
+            self.fx_cursor = len(self.fx_all_times)
+            has_tail = True
+        if self.bar_times is not None and self.bar_cursor < len(self.bar_times):
+            self.engine.add_data(event_data(self.config, self.frame.iloc[self.bar_cursor:]))
+            self.bar_cursor = len(self.bar_times)
+            has_tail = True
+        if self.lib_times is not None and self.lib_cursor < len(self.lib_times):
+            self.engine.add_data(self._library_events(self.invocation, self.library.iloc[self.lib_cursor:]))
+            self.lib_cursor = len(self.lib_times)
+            has_tail = True
+        if has_tail:
+            self.engine.run(streaming=True)
+            self.engine.clear_data()
+
+
+def _run_cfd_quotes_single(engine, config, feeder, quote_files, start_ns, end_ns, chunk_size, mark, progress, strategy):
+    from native.cfd_execution import QuoteWranglerCache, iter_wrangled_quote_chunks
+    terms_by_id = {item["id"]: item for item in config["instruments"]}
+    inst_id, paths = next(iter(quote_files.items()))
+    item = terms_by_id[inst_id]
+    cache = QuoteWranglerCache(inst_id, int(item["pricePrecision"]), int(item["sizePrecision"]))
+    for chunk_end, _cnt, _lb, _la, ticks in iter_wrangled_quote_chunks(
+        cache, paths, start_ns=start_ns, end_ns=end_ns, batch_size=chunk_size,
+    ):
+        feeder.add_fx_up_to(chunk_end)
+        engine.add_data(ticks, validate=False, sort=True)
+        feeder.add_bars_up_to(chunk_end)
+        feeder.add_library_up_to(chunk_end)
+        mark("bars")
+        engine.run(streaming=True)
+        engine.clear_data()
+        mark("engine")
+        if _stopped(progress, strategy):
+            return
+    feeder.flush_tail()
+
+
+def _run_cfd_quotes_in_memory(engine, config, invocation, frame, library, feeder, quote_files, start_ns, end_ns, chunk_size, mark):
+    from native.cfd_execution import QuoteWranglerCache, iter_quote_parquet_batches
+    from native.library_data import events as library_events
+    terms_by_id = {item["id"]: item for item in config["instruments"]}
+    all_stream_data = []
+    for inst_id, paths in quote_files.items():
+        item = terms_by_id[inst_id]
+        cache = QuoteWranglerCache(inst_id, int(item["pricePrecision"]), int(item["sizePrecision"]))
+        for t_arr, b_arr, a_arr in iter_quote_parquet_batches(paths, start_ns=start_ns, end_ns=end_ns, batch_size=chunk_size):
+            all_stream_data.extend(cache.wrangle(t_arr, b_arr, a_arr))
+    if feeder.fx_all_ticks:
+        engine.add_data(feeder.fx_all_ticks)
+    if all_stream_data:
+        engine.add_data(all_stream_data)
+    if len(frame):
+        engine.add_data(event_data(config, frame))
+    if library is not None and len(library):
+        engine.add_data(library_events(invocation, library))
+    mark("bars")
+    engine.run()
+    mark("engine")
+
+
+def _run_cfd_quotes_multi(engine, config, feeder, quote_files, start_ns, end_ns, chunk_size, mark, progress, strategy):
+    # Multi-instrument streaming: pre-index Parquet row-group min/max metadata once so weekly/adaptive slices
+    # never reopen files or rescan non-overlapping row groups, and shrink slices when tick volume exceeds chunk_size.
+    from native.cfd_execution import (
+        QuoteWranglerCache,
+        index_quote_files,
+        iter_indexed_quote_batches,
+        overlapping_quote_rows,
+    )
+    terms_by_id = {item["id"]: item for item in config["instruments"]}
+    indexed_quotes = {inst_id: index_quote_files(paths) for inst_id, paths in quote_files.items()}
+    lo_ns, hi_ns = start_ns, end_ns
+    if lo_ns is None or hi_ns is None:
+        mins, maxs = [], []
+        if feeder.bar_times is not None and len(feeder.bar_times):
+            mins.append(int(feeder.bar_times[0]))
+            maxs.append(int(feeder.bar_times[-1]))
+        for entries in indexed_quotes.values():
+            for entry in entries:
+                if entry["min_ns"] is not None:
+                    mins.append(entry["min_ns"])
+                if entry["max_ns"] is not None:
+                    maxs.append(entry["max_ns"])
+        if lo_ns is None and mins:
+            lo_ns = min(mins)
+        if hi_ns is None and maxs:
+            hi_ns = max(maxs)
+    window_ns = 7 * 86_400 * 10 ** 9
+    min_slice_ns = 3_600 * 10 ** 9
+    row_budget = max(chunk_size, 100_000)
+    caches = {
+        inst_id: QuoteWranglerCache(inst_id, int(terms_by_id[inst_id]["pricePrecision"]), int(terms_by_id[inst_id]["sizePrecision"]))
+        for inst_id in quote_files
+    }
+    if lo_ns is not None and hi_ns is not None:
+        win_start = lo_ns
+        while win_start <= hi_ns:
+            win_end = min(win_start + window_ns - 1, hi_ns)
+            est_rows = sum(overlapping_quote_rows(entries, win_start, win_end) for entries in indexed_quotes.values())
+            while est_rows > row_budget and (win_end - win_start) > min_slice_ns:
+                span = max(min_slice_ns, (win_end - win_start) // 2)
+                win_end = win_start + span - 1
+                est_rows = sum(overlapping_quote_rows(entries, win_start, win_end) for entries in indexed_quotes.values())
+            has_any = feeder.add_fx_up_to(win_end)
+            for inst_id, entries in indexed_quotes.items():
+                for t_arr, b_arr, a_arr in iter_indexed_quote_batches(entries, start_ns=win_start, end_ns=win_end, batch_size=chunk_size):
+                    engine.add_data(caches[inst_id].wrangle(t_arr, b_arr, a_arr))
+                    has_any = True
+            if feeder.add_bars_up_to(win_end):
+                has_any = True
+            if feeder.add_library_up_to(win_end):
+                has_any = True
+            if has_any:
+                mark("bars")
+                engine.run(streaming=True)
+                engine.clear_data()
+                mark("engine")
+            if _stopped(progress, strategy):
+                return
+            win_start = win_end + 1
+    feeder.flush_tail()
+
+
+def _run_cfd_m1(engine, config, invocation, frame, feeder, mark, progress, strategy):
+    import numpy as _np
+    import pandas as _pd
+    from native.cfd_execution import NS_MINUTE, QuoteWranglerCache, synthesize_m1_quotes
+    terms_by_id = {item["id"]: item for item in config["instruments"] if item.get("type") == "cfd"}
+    m1_path = invocation.get("m1BarsPath")
+    if m1_path:
+        m1_frame = _pd.read_parquet(m1_path)
+    else:
+        cfd_rows = frame[frame["instrument"].isin(terms_by_id)]
+        bar_types = {str(bt) for bt in cfd_rows["barType"].unique()} if len(cfd_rows) else set()
+        if not bar_types or not all("-1-MINUTE-" in bt for bt in bar_types):
+            raise ValueError(
+                "1-minute OHLC execution requires 1-minute bar data; "
+                "switch CFD execution mode to Strategy bars (coarse) to run on strategy timeframe bars."
+            )
+        m1_frame = cfd_rows
+    m1_frame = m1_frame[m1_frame["instrument"].isin(terms_by_id)]
+    window = invocation.get("window")
+    if window and len(m1_frame):
+        m1_ms = m1_frame["ts_event"] // 1_000_000
+        if window.get("from") is not None:
+            m1_frame = m1_frame[m1_ms >= int(window["from"])]
+        if window.get("to") is not None:
+            m1_frame = m1_frame[(m1_frame["ts_event"] // 1_000_000) <= int(window["to"])]
+    if not len(m1_frame):
+        raise ValueError(
+            "No 1-minute OHLC bars available for the selected CFD symbols and date range; "
+            "switch CFD execution mode to Strategy bars (coarse) or choose a range with 1m history."
+        )
+    m1_frame = m1_frame.copy()
+    if "open_ns" in m1_frame.columns:
+        m1_frame["_open_ns"] = m1_frame["open_ns"].astype("int64")
+    elif m1_path:
+        m1_frame["_open_ns"] = m1_frame["ts_event"].astype("int64")
+    else:
+        # 1m source bars carry closeNs in ts_event: shift back 1 minute to openNs so
+        # synthetic [open, open+20s, open+40s, open+59s] quotes never leak past OHLC into on_bar().
+        m1_frame["_open_ns"] = m1_frame["ts_event"].astype("int64") - NS_MINUTE
+    m1_frame = m1_frame.sort_values("_open_ns", kind="stable")
+    m1_times = m1_frame["_open_ns"].to_numpy(dtype="int64")
+    caches = {
+        inst_id: QuoteWranglerCache(inst_id, int(item["pricePrecision"]), int(item["sizePrecision"]))
+        for inst_id, item in terms_by_id.items()
+    }
+    window_ns = 7 * 86_400 * 10 ** 9
+    win_start = int(m1_times[0])
+    end_ns = int(m1_times[-1])
+    while win_start <= end_ns:
+        win_end = min(win_start + window_ns - 1, end_ns)
+        i0 = int(m1_times.searchsorted(win_start, side="left"))
+        i1 = int(m1_times.searchsorted(win_end, side="right"))
+        has_any = False
+        slice_end = win_end
+        if i1 > i0:
+            m1_slice = m1_frame.iloc[i0:i1]
+            if feeder.add_fx_up_to(win_end + NS_MINUTE):
+                has_any = True
+            for inst_id, group in m1_slice.groupby("instrument", sort=False):
+                item = terms_by_id[inst_id]
+                cfd_spec = item.get("cfd") or {}
+                point = float(cfd_spec.get("point") or item["priceIncrement"])
+                default_spread = float(cfd_spec.get("spread") or 0.0)
+                if "spread" in group.columns:
+                    sp_sl = _np.nan_to_num(group["spread"].to_numpy(dtype=float), nan=default_spread)
+                elif default_spread > 0.0:
+                    sp_sl = _np.full(len(group), default_spread, dtype=float)
+                else:
+                    sp_sl = None
+                t_arr, b_arr, a_arr = synthesize_m1_quotes(
+                    group["_open_ns"].to_numpy(dtype="int64"),
+                    group["open"].astype(float).to_numpy(),
+                    group["high"].astype(float).to_numpy(),
+                    group["low"].astype(float).to_numpy(),
+                    group["close"].astype(float).to_numpy(),
+                    sp_sl,
+                    point,
+                )
+                if len(t_arr):
+                    engine.add_data(caches[inst_id].wrangle(t_arr, b_arr, a_arr))
+                    slice_end = max(slice_end, int(t_arr[-1]))
+                    has_any = True
+        if feeder.add_fx_up_to(slice_end):
+            has_any = True
+        if feeder.add_bars_up_to(slice_end):
+            has_any = True
+        if feeder.add_library_up_to(slice_end):
+            has_any = True
+        if has_any:
+            mark("bars")
+            engine.run(streaming=True)
+            engine.clear_data()
+            mark("engine")
+        if _stopped(progress, strategy):
+            return
+        win_start = win_end + 1
+    feeder.flush_tail()
+
+
+def _cfd_companion_ask_frame(config, part):
+    """When CFD coarse bar execution receives BID-only bars, pair them with ASK bars (bid + spread)
+    so Nautilus's bar matching engine has both sides of the book without synthesizing 1m quotes."""
+    import numpy as _np
+    import pandas as _pd
+    if not len(part) or "barType" not in part.columns:
+        return None
+    cfd_terms = {item["id"]: item for item in config["instruments"] if item.get("type") == "cfd"}
+    if not cfd_terms:
+        return None
+    existing_types = set(part["barType"].astype(str).unique())
+    mask = part["instrument"].isin(cfd_terms) & part["barType"].astype(str).str.endswith("-BID-EXTERNAL")
+    if not mask.any():
+        return None
+    bid_rows = part.loc[mask].copy()
+    bid_rows["barType"] = bid_rows["barType"].astype(str).str.replace("-BID-EXTERNAL", "-ASK-EXTERNAL", regex=False)
+    bid_rows = bid_rows[~bid_rows["barType"].isin(existing_types)]
+    if not len(bid_rows):
+        return None
+    chunks = []
+    for inst_id, group in bid_rows.groupby("instrument", sort=False):
+        item = cfd_terms[inst_id]
+        cfd = item.get("cfd") or {}
+        point = float(cfd.get("point") or item["priceIncrement"])
+        default_sp = float(cfd.get("spread") or 0.0)
+        if "spread" in group.columns:
+            sp_pts = _np.nan_to_num(group["spread"].to_numpy(dtype=float), nan=default_sp)
+        else:
+            sp_pts = _np.full(len(group), default_sp, dtype=float)
+        sp_px = _np.maximum(sp_pts, 0.0) * point
+        prec = int(item.get("pricePrecision", 5))
+        g = group.copy()
+        for col in ("open", "high", "low", "close"):
+            vals = g[col].astype(float).to_numpy() + sp_px
+            g[col] = [f"{v:.{prec}f}" for v in vals]
+        chunks.append(g)
+    return _pd.concat(chunks, ignore_index=True) if chunks else None
+
+
+def _run_bars_streaming(engine, config, invocation, frame, library, feeder, mark, progress, strategy, *, synthesize_cfd_ask=None):
+    # A year of simulated time at a time: the engine keeps what it is given, and ten years of 559 names' bars and library values took
+    # 2 GB in it; it carries its state from one part to the next (Nautilus streaming), so the result is the same as in one go.
+    from native.library_data import events as library_events
+    if synthesize_cfd_ask is None:
+        synthesize_cfd_ask = (invocation.get("runSettings") or {}).get("executionMode") == "bars"
+    times = frame["ts_init"].to_numpy()
+    for start in range(int(times.min()), int(times.max()) + 1, STREAM_NS) if len(times) else ():
+        feeder.add_fx_up_to(start + STREAM_NS - 1)
+        part = frame[(times >= start) & (times < start + STREAM_NS)]
+        bars_events = event_data(config, part)
+        if synthesize_cfd_ask:
+            ask_part = _cfd_companion_ask_frame(config, part)
+            if ask_part is not None:
+                bars_events = bars_events + event_data(config, ask_part)
+        engine.add_data(bars_events)
+        if library is not None:
+            found = library[(library["ts_init"] >= start) & (library["ts_init"] < start + STREAM_NS)]
+            if len(found):
+                engine.add_data(library_events(invocation, found))
+        mark("bars")
+        engine.run(streaming=True)
+        engine.clear_data()
+        mark("engine")
+        if _stopped(progress, strategy):
+            return
+
+
+def _execute_stream(engine, config, invocation, frame, library, simulation, mark, progress, strategy):
+    """Run the selected market-data stream mode; return True when engine.end() must be called."""
+    from native.cfd_execution import DEFAULT_CHUNK_SIZE
+    feeder = _StreamFeeder(engine, config, invocation, frame, library, simulation)
+    quote_files = invocation.get("quoteFiles") or {}
+    exec_mode = (invocation.get("runSettings") or {}).get("executionMode")
+    has_cfd = any(item.get("type") == "cfd" for item in config["instruments"])
+    if has_cfd:
+        if exec_mode is None:
+            if quote_files:
+                exec_mode = "ticks"
+            elif invocation.get("m1BarsPath"):
+                exec_mode = "m1"
+            elif any(v.get("barExecution") for v in config.get("venues") or ()):
+                exec_mode = "bars"
+            else:
+                exec_mode = "ticks"
+        if exec_mode == "ticks":
+            if not quote_files:
+                raise ValueError(
+                    "Real ticks CFD execution requires quote tick data (quoteFiles); "
+                    "switch CFD execution mode to 1-minute OHLC or Strategy bars (coarse), or choose a range with tick history."
+                )
+            window = invocation.get("window")
+            start_ns = int(window["from"]) * 1_000_000 if window and window.get("from") is not None else None
+            end_ns = int(window["to"]) * 1_000_000 if window and window.get("to") is not None else None
+            chunk_size = int(invocation.get("quoteChunkSize") or DEFAULT_CHUNK_SIZE)
+            if invocation.get("nonStreaming"):
+                _run_cfd_quotes_in_memory(engine, config, invocation, frame, library, feeder, quote_files, start_ns, end_ns, chunk_size, mark)
+                return False
+            if len(quote_files) == 1:
+                _run_cfd_quotes_single(engine, config, feeder, quote_files, start_ns, end_ns, chunk_size, mark, progress, strategy)
+            else:
+                _run_cfd_quotes_multi(engine, config, feeder, quote_files, start_ns, end_ns, chunk_size, mark, progress, strategy)
+            return True
+        if exec_mode == "m1":
+            _run_cfd_m1(engine, config, invocation, frame, feeder, mark, progress, strategy)
+            return True
+        if exec_mode == "bars":
+            _run_bars_streaming(engine, config, invocation, frame, library, feeder, mark, progress, strategy, synthesize_cfd_ask=True)
+            return True
+        raise ValueError(f"Unsupported CFD execution mode: {exec_mode!r}")
+    _run_bars_streaming(engine, config, invocation, frame, library, feeder, mark, progress, strategy, synthesize_cfd_ask=False)
+    return True
+
+
 def run_one(invocation, publisher, config, title):
     import time
     marks = {"start": time.perf_counter()}
@@ -596,6 +1140,8 @@ def run_one(invocation, publisher, config, title):
     display = {item["nativeInstrument"]: item["symbol"] for item in invocation.get("display", [])}
     try:
         callbacks.install()
+        import talyx_quant as _q
+        _q._bind_calendars({item["id"]: (item.get("timezone") or "UTC", item.get("dayStart") or "00:00") for item in config.get("instruments", [])})
         from native.object_backtest import load_strategy
         from native.reference_prices import bind
         strategy = load_strategy(invocation, config)
@@ -608,26 +1154,10 @@ def run_one(invocation, publisher, config, title):
         progress = progress_actor(engine, publisher.root, frame, strategy_box)
         session_windows(engine, config, strategy_box)
         mark("build")
-        from native.library_data import events as library_events
         from native.library_data import values as library_values
         library = library_values(invocation)
-        # A year of simulated time at a time: the engine keeps what it is given, and ten years of 559 names' bars and library values took
-        # 2 GB in it; it carries its state from one part to the next (Nautilus streaming), so the result is the same as in one go.
-        times = frame["ts_init"].to_numpy()
-        for start in range(int(times.min()), int(times.max()) + 1, STREAM_NS) if len(times) else ():
-            part = frame[(times >= start) & (times < start + STREAM_NS)]
-            engine.add_data(event_data(config, part))
-            if library is not None:
-                found = library[(library["ts_init"] >= start) & (library["ts_init"] < start + STREAM_NS)]
-                if len(found):
-                    engine.add_data(library_events(invocation, found))
-            mark("bars")
-            engine.run(streaming=True)
-            engine.clear_data()
-            mark("engine")
-            if progress.stopped or (strategy and strategy.failure is not None):
-                break
-        engine.end()
+        if _execute_stream(engine, config, invocation, frame, library, simulation, mark, progress, strategy):
+            engine.end()
         callbacks.check()
         if progress.stopped:
             raise RunStopped("Stopped by the user")

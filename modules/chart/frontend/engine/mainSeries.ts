@@ -15,7 +15,7 @@ import { seriesFormat, type PriceFormat } from "./precision";
 
 export const CHART_TYPES = [
   "bars", "candles", "hollow_candles", "columns", "line", "line_markers", "step_line", "area", "hlc_area", "baseline", "high_low",
-  "heikin_ashi", "renko", "line_break", "kagi", "point_figure", "range",
+  "heikin_ashi", "renko", "line_break", "kagi", "point_figure", "range", "footprint",
 ] as const;
 export type ChartType = (typeof CHART_TYPES)[number];
 export const BRICK_CHART_TYPES = new Set<ChartType>(["renko", "kagi", "point_figure", "line_break", "range"]);
@@ -24,7 +24,7 @@ type Shape = "candle" | "bar" | "column" | "line" | "area" | "hlc_area" | "basel
 const SHAPES: Record<ChartType, Shape> = {
   bars: "bar", candles: "candle", hollow_candles: "candle", columns: "column", line: "line", line_markers: "line", step_line: "line",
   area: "area", hlc_area: "hlc_area", baseline: "baseline", high_low: "candle", heikin_ashi: "candle", renko: "candle", line_break: "candle", kagi: "kagi",
-  point_figure: "point_figure", range: "candle",
+  point_figure: "point_figure", range: "candle", footprint: "candle",
 };
 
 export type MainSeries = ISeriesApi<SeriesType, number>;

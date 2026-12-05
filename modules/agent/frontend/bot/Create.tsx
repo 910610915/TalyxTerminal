@@ -5,23 +5,23 @@ import { Avatar, SHAPES, TINTS } from "./Avatar";
 import type { Bot, Look } from "./model";
 import { readData } from "./api";
 
-const tintLabels = {
+const tintLabels = () => ({
   brown: t("brown"), red: t("red"), yellow: t("yellow"), green: t("green"), teal: t("teal"),
   blue: t("blue"), purple: t("purple"), pink: t("pink"), grey: t("grey"),
-};
-const shapeLabels = {
+});
+const shapeLabels = () => ({
   circle: t("circle"), blob: t("blob"), square: t("square"), pill: t("pill"), triangle: t("triangle"),
   hexagon: t("hexagon"), cloud: t("cloud"), drop: t("drop"),
-};
+});
 
-const PRESETS = [
-  { name: t("Pre-market brief"), intro: t("Overnight news and the watchlist before the open"), look: {shape:"circle",tint:"blue"},
+const presets = () => [
+  { id: "pre-market-brief", name: t("Pre-market brief"), intro: t("Overnight news and the watchlist before the open"), look: {shape:"circle",tint:"blue"} as const,
     duty:"Prepare a concise weekday pre-market report for this workspace. Check observed overnight data and the user's watchlist. State the data date and any unavailable inputs.",
     rrule:"FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0;BYSECOND=0", zone:"America/New_York", when:t("Weekdays at 09:00") },
-  { name: t("Weekly review"), intro: t("The week's market moves, alerts and research"), look: {shape:"square",tint:"purple"},
+  { id: "weekly-review", name: t("Weekly review"), intro: t("The week's market moves, alerts and research"), look: {shape:"square",tint:"purple"} as const,
     duty:"Review the week's research, observed market moves and alerts in this workspace. Give a brief account of meaningful findings and their sources.",
     rrule:"FREQ=WEEKLY;BYDAY=SU;BYHOUR=18;BYMINUTE=0;BYSECOND=0", zone:Intl.DateTimeFormat().resolvedOptions().timeZone, when:t("Sunday at 18:00") },
-] as const;
+];
 
 /* Making bots and groups, copied from Grok Bot: a new bot is a picture and a
    name, then a chat where it asks what its job is (or one of TALYX's
@@ -32,15 +32,16 @@ export function LookPicker({ look, onLook }: { look: Look; onLook: (look: Look) 
   const file = useRef<HTMLInputElement>(null);
   const toast = useTxToast();
   const [tab, setTab] = useState<"pick" | "upload">(look.photo ? "upload" : "pick");
+  const tints = tintLabels(), shapes = shapeLabels();
   return <div className="bot-look">
     <TxTabs label={t("Picture")} value={tab} onChange={setTab} options={[{ value: "pick", label: t("Pick") }, { value: "upload", label: t("Upload") }]} />
     {tab === "pick" ? <>
       <div className="bot-look-row" role="group" aria-label={t("Colour")}>{TINTS.map(tint =>
-        <TxButton key={tint} variant="quiet" className="bot-tint" aria-label={tintLabels[tint]} aria-pressed={tint === look.tint && !look.photo} onClick={() => onLook({ shape: look.shape, tint })}>
+        <TxButton key={tint} variant="quiet" className="bot-tint" aria-label={tints[tint]} aria-pressed={tint === look.tint && !look.photo} onClick={() => onLook({ shape: look.shape, tint })}>
           <span className="bot-tint-dot" data-tint={tint} />
         </TxButton>)}</div>
       <div className="bot-look-row" role="group" aria-label={t("Shape")}>{SHAPES.map(shape =>
-        <TxButton key={shape} variant="quiet" className="bot-shape" aria-label={shapeLabels[shape]} aria-pressed={shape === look.shape && !look.photo} onClick={() => onLook({ shape, tint: look.tint })}>
+        <TxButton key={shape} variant="quiet" className="bot-shape" aria-label={shapes[shape]} aria-pressed={shape === look.shape && !look.photo} onClick={() => onLook({ shape, tint: look.tint })}>
           <Avatar look={{ shape, tint: look.tint }} size="sm" />
         </TxButton>)}</div>
     </> : look.photo
@@ -75,7 +76,7 @@ export function NewBot({ draft, onDraft, onCreate, mode }: { draft: Draft; onDra
       </div>
       <div className="bot-presets">
         <span className="bot-section-title">{t("Presets")}</span>
-        <div className="bot-preset-grid">{PRESETS.map(preset => <div key={preset.name} className="bot-preset-card"><TxButton variant="row" className="bot-preset"
+        <div className="bot-preset-grid">{presets().map(({ id, ...preset }) => <div key={id} className="bot-preset-card"><TxButton variant="row" className="bot-preset"
           onClick={() => onCreate({ ...preset, look: { ...preset.look } })}>
           <Avatar look={preset.look} size="lg" />
           <span className="bot-preset-copy"><span className="bot-preset-name">{preset.name}</span><span className="bot-preset-intro">{preset.intro}</span></span>

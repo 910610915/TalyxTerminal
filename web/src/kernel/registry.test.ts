@@ -171,6 +171,76 @@ describe("panels", () => {
     const { kernel } = await running(definition("table", { panels }));
     await expect(kernel.openPanel("table", { type: "table.main" })).rejects.toMatchObject({ code: "ui_required" });
   });
+
+  it("queries open panels via acceptTarget in focusedAt descending order, falls back to opening new panel, and supports forwarding PanelRef", async () => {
+    const kernel = new FrontendKernel();
+    const item = definition("table", { panels });
+    const other = definition("notes", { panels: { main: { title: "Notes" } } });
+    kernel.setDefinitions([item, other]);
+
+    const calls: string[] = [];
+    const locked = new Set<string>();
+    const forwardedRef: PanelRef = { moduleId: "notes", panelType: "main", panelId: "n1" };
+
+    await kernel.activate(item, ctx => {
+      ctx.panels.provide("main", (_el, panel) => ({
+        acceptTarget: (objectId: string) => {
+          const id = panel.panelRef!.panelId;
+          calls.push(`${id}:${objectId}`);
+          if (objectId.startsWith("legacy:")) return forwardedRef;
+          return !locked.has(id);
+        },
+        dispose() {},
+      }));
+      ctx.panels.provide("secret", nothing);
+    });
+    await kernel.activate(other, ctx => {
+      ctx.panels.provide("main", nothing);
+    });
+
+    let openedCount = 0;
+    const presentations = new Map<string, (active: boolean, visible: boolean) => void>();
+    const shell: PanelShell = {
+      open: async (type, state) => {
+        const mounted = mount(kernel, type, `p${++openedCount}`, state);
+        presentations.set(mounted.ref.panelId, mounted.setPresentation);
+        return mounted.ref;
+      },
+      activate: vi.fn(), close: vi.fn(async () => undefined), settings: vi.fn(),
+    };
+    kernel.shell = shell;
+
+    const p1 = await kernel.openPanel("table", { type: "table.main" });
+    const p2 = await kernel.openPanel("table", { type: "table.main" });
+    presentations.get(p1.panelId)!(true, true);
+    presentations.get(p2.panelId)!(true, true);
+
+    // p2 was focused most recently, so p2 is asked first and accepts
+    const res1 = await kernel.openTarget({ module: "table", panelType: "main", objectId: "row:100" });
+    expect(res1).toEqual(p2);
+    expect(calls).toEqual(["p2:row:100"]);
+    expect(shell.activate).toHaveBeenCalledWith(p2);
+
+    // Lock p2 -> p2 declines, p1 accepts
+    locked.add(p2.panelId);
+    calls.length = 0;
+    const res2 = await kernel.openTarget({ module: "table", panelType: "main", objectId: "row:200" });
+    expect(res2).toEqual(p1);
+    expect(calls).toEqual(["p2:row:200", "p1:row:200"]);
+
+    // Lock both p1 and p2 -> falls back to opening a new panel p3
+    locked.add(p1.panelId);
+    calls.length = 0;
+    const res3 = await kernel.openTarget({ module: "table", panelType: "main", objectId: "row:300" });
+    expect(res3.panelId).toBe("p3");
+    expect(calls).toEqual(["p2:row:300", "p1:row:300"]);
+
+    // Forwarding PanelRef returns the forwarded target directly without activating the declining panel
+    (shell.activate as ReturnType<typeof vi.fn>).mockClear();
+    const res4 = await kernel.openTarget({ module: "table", panelType: "main", objectId: "legacy:123" });
+    expect(res4).toEqual(forwardedRef);
+    expect(shell.activate).not.toHaveBeenCalled();
+  });
 });
 
 describe("a module's own routes", () => {

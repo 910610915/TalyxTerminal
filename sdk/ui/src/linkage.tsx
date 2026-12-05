@@ -1,7 +1,9 @@
 import { useContext, useEffect, useRef } from "react";
+import { translator } from "./i18n";
 import { ModuleContextProvider, registerFaultTarget, lookupFaultTarget } from "./moduleContext";
 import { createViewUnavailable } from "./ui/unavailable";
 declare const __TALYX_SDK_VERSION__: string;
+const t = translator("platform");
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Schema = Record<string, unknown>;
@@ -22,8 +24,11 @@ export class ContractError extends Error {
   toJSON(): ErrorValue { return this.value; }
 }
 /** What a person reads for a failure raised without its own words: the transport ones say what happened, not their code. */
-const PLAIN: Record<string, string> = { connection_lost: "The connection to TALYX was lost. Try again once it reconnects." };
-export function failure(code: string, message = PLAIN[code] ?? code, details?: Json,
+function plainMessage(code: string): string {
+  if (code === "connection_lost") return t("The connection to TALYX was lost. Try again once it reconnects.");
+  return code;
+}
+export function failure(code: string, message = plainMessage(code), details?: Json,
   execution: ErrorValue["execution"] = "not_started", effects: ErrorValue["effects"] = "none"): ContractError {
   return new ContractError({ code, message, details, execution, effects });
 }
@@ -39,6 +44,9 @@ export interface Instance {
   captureState?(): Json; update?(props: Json): void; prepareLeave?(reason: string): LeaveDecision;
   /** Return this save attempt's confirmed JSON after preparing recovery material. */
   prepareSave?(): Promise<void | Json>;
+  /** Decide whether this already-open panel accepts an openTarget's objectId instead of opening a new panel.
+      Return true to accept in place, false to decline, or a PanelRef when forwarding the target elsewhere. */
+  acceptTarget?(objectId: string): boolean | PanelRef | Promise<boolean | PanelRef>;
   dispose(): void;
 }
 export type Mount = (root: HTMLElement, ctx: ModuleContext) => Instance;
@@ -129,6 +137,10 @@ export function ModuleView({ id, props, on, context }: { id: string; props: Json
   const root = useRef<HTMLDivElement>(null);
   const instance = useRef<Instance | null>(null);
   const shadowFault = useRef<HTMLElement | null>(null);
+  const onRef = useRef(on);
+  onRef.current = on;
+  const propsRef = useRef(props);
+  propsRef.current = props;
   const showFault = () => {
     if (root.current && !shadowFault.current) {
       const target = root.current.shadowRoot ?? root.current;
@@ -139,10 +151,27 @@ export function ModuleView({ id, props, on, context }: { id: string; props: Json
   useEffect(() => {
     try {
       if (!ctx || !root.current) throw new Error("ModuleView needs a module context");
-      instance.current = ctx.views.mount(id, root.current, props, on);
+      const handlers = new Proxy<Record<string, (payload: Json) => void>>({}, {
+        get(_target, key) {
+          if (typeof key !== "string") return undefined;
+          const fn = onRef.current?.[key];
+          return typeof fn === "function" ? (payload: Json) => onRef.current?.[key]?.(payload) : undefined;
+        },
+        has(_target, key) {
+          return typeof key === "string" && Boolean(onRef.current && key in onRef.current);
+        },
+        ownKeys() {
+          return Object.keys(onRef.current ?? {});
+        },
+        getOwnPropertyDescriptor(_target, key) {
+          if (typeof key !== "string" || !onRef.current || !(key in onRef.current)) return undefined;
+          return { enumerable: true, configurable: true, value: (payload: Json) => onRef.current?.[key]?.(payload) };
+        },
+      });
+      instance.current = ctx.views.mount(id, root.current, propsRef.current, handlers);
     } catch { showFault(); }
     return () => { shadowFault.current?.remove(); shadowFault.current = null; instance.current?.dispose(); instance.current = null; };
-  }, [ctx, id, on]);
+  }, [ctx, id]);
   useEffect(() => {
     try { instance.current?.update?.(props); }
     catch { instance.current?.dispose(); instance.current = null; showFault(); }

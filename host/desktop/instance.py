@@ -202,7 +202,7 @@ class DesktopActivation:
         try:
             try:
                 ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)
-            except Exception:
+            except (AttributeError, OSError):
                 pass
             if not kernel.SetEvent(handle):
                 raise ctypes.WinError(ctypes.get_last_error())

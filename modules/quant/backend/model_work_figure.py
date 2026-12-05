@@ -26,12 +26,15 @@ def _title_once(traces):
 
 
 def _month(stamp):
-    return datetime.fromtimestamp(stamp / 1000, UTC).strftime("%b %Y")
+    dt = datetime.fromtimestamp(stamp / 1000, UTC)
+    months = (t("Jan"), t("Feb"), t("Mar"), t("Apr"), t("May"), t("Jun"),
+              t("Jul"), t("Aug"), t("Sep"), t("Oct"), t("Nov"), t("Dec"))
+    return f"{months[dt.month - 1]} {dt.year}"
 
 
 def _title(window):
     test = window.get("test") or {}
-    return f"Window {window['k']} · test {_month(test['from'])} – {_month(test['to'])}" if test else f"Window {window['k']}"
+    return t("Window {k} · test {start} – {end}", k=window["k"], start=_month(test["from"]), end=_month(test["to"])) if test else t("Window {k}", k=window["k"])
 
 
 def _cumulative(values):
@@ -59,27 +62,31 @@ def work_figure(summary, compare=None):
     predict as far ahead and both are finished."""
     key = "model.work.windows"
     if summary.get("perWindow") is False:
-        return {**F.figure(key, []), "missing": MISSING}
+        return {**F.figure(key, []), "missing": t("This run's code keeps no windows (no q.record); numbers are for the whole period.")}
     windows = sorted(summary.get("windows") or [], key=lambda item: item["k"])
+    if not windows:
+        return {**F.figure(key, []), "missing": t("No completed windows yet.")}
     x = [str(item["k"]) for item in windows]
     titles = [_title(item) for item in windows]
     baselines = summary.get("baselines") or {}
     best = {item["k"]: item.get("ic") for item in (baselines.get("bestInput") or {}).get("windows", [])}
     equal = (baselines.get("equalWeight") or {}).get("windows") or []
-    traces = [_bars("Train", x, [item.get("trainIc") for item in windows], "group", titles, key, opacity=0.35),
-              _bars("Validation", x, [item.get("validIc") for item in windows], "group", titles, key),
-              _bars("Test", x, [item.get("testIc") for item in windows], "updown", titles, key)]
-    cumulative = lambda name, values, role, **line: {"type": "scatter", "mode": "lines", "name": name, "x": x, "y": _cumulative(values), "yaxis": "y2",  # noqa: E731
+    traces = [_bars(t("Train"), x, [item.get("trainIc") for item in windows], "group", titles, key, opacity=0.35),
+              _bars(t("Validation"), x, [item.get("validIc") for item in windows], "group", titles, key),
+              _bars(t("Test"), x, [item.get("testIc") for item in windows], "updown", titles, key)]
+    cum_mode = "lines+markers" if len(windows) <= 2 else "lines"
+    cumulative = lambda name, values, role, **line: {"type": "scatter", "mode": cum_mode, "name": name, "x": x, "y": _cumulative(values), "yaxis": "y2",  # noqa: E731
                                                      "customdata": titles, "hovertemplate": f"%{{customdata}}<br>{name} %{{y:+.3f}}<extra></extra>", "line": line, "meta": {"role": role, "key": key}}
     # Named short, so the section's key holds all six on one row: the lower plot is the running totals, and "best input" is what the key numbers call it.
-    traces.append(cumulative("Test, cumulative", [item.get("testIc") for item in windows], "main"))
-    traces.append(cumulative("Best input", [best.get(item["k"]) for item in windows], "benchmark"))
-    traces.append(cumulative("Inputs equal-weight", list(equal[:len(windows)]), "benchmark", dash="dot"))
+    traces.append(cumulative(t("Test, cumulative"), [item.get("testIc") for item in windows], "main"))
+    traces.append(cumulative(t("Best input"), [best.get(item["k"]) for item in windows], "benchmark"))
+    traces.append(cumulative(t("Inputs equal-weight"), list(equal[:len(windows)]), "benchmark", dash="dot"))
     if compare is not None and compare.get("horizon") == summary.get("horizon") and compare.get("state") == "completed" and summary.get("state") == "completed":
         other = sorted(compare.get("windows") or [], key=lambda item: item["k"])
-        traces.append({"type": "scatter", "mode": "lines", "name": f"#{compare['number']}, cumulative", "x": [str(item["k"]) for item in other], "yaxis": "y2",
+        cmp_label = t("#{number}, cumulative", number=compare["number"])
+        traces.append({"type": "scatter", "mode": "lines+markers" if len(other) <= 2 else "lines", "name": cmp_label, "x": [str(item["k"]) for item in other], "yaxis": "y2",
                        "y": _cumulative([item.get("testIc") for item in other]), "line": {"dash": "dash"},
-                       "hovertemplate": f"#{compare['number']}, cumulative %{{y:+.3f}}<extra></extra>", "meta": {"role": "compare", "key": key}})
+                       "hovertemplate": f"{cmp_label} %{{y:+.3f}}<extra></extra>", "meta": {"role": "compare", "key": key}})
     shapes, notes = [], []
     done = len(windows)
     total = summary.get("windowsTotal") or done

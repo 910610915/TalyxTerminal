@@ -37,7 +37,7 @@ from .model_sessions import Router as ModelRouter
 from .native_environment import frozen_environment, prepare_lock, project_lock
 from .object_history import data_label, describe_failure, metrics_of
 from .object_params import check_values
-from .project_paths import EXCLUDED, MODULE, filesystem_path, source_identity
+from .project_paths import EXCLUDED, MODULE, filesystem_path, source_identity, with_repo_pythonpath
 from .project_snapshots import snapshot_project
 from .work_records import digest
 
@@ -536,6 +536,7 @@ class ObjectRuns:
                 "runSettings": settings, "libraryPath": invocation["libraryValues"]["path"], "benchmark": invocation["benchmark"],
                 "riskFree": invocation["riskFree"], "fundingRates": invocation["fundingRates"], "extras": invocation["extras"],
                 "industry": invocation["industry"], "accountsInfo": invocation["accounts"], "stockSessions": invocation["stockSessions"],
+                "quoteFiles": invocation.get("quoteFiles"), "m1BarsPath": invocation.get("m1BarsPath"), "fxRates": invocation.get("fxRates"),
                 "heldOutFrom": invocation["heldOutFrom"], "sources": object_data.frozen_lists(summary)["sources"],
                 "sourceWindow": invocation.get("window"), "tradeFrom": config.get("tradeFrom"), "summary": {**summary, "runSettings": settings}}
 
@@ -572,7 +573,7 @@ class ObjectRuns:
         # The same data settings (to the same last closed bar) and account as a run before: its freeze, if Market has not changed it.
         resolved = await object_data.resolve_until(self.ctx, cut)
         step("lastBar")
-        kept = self.records.root / "strategy-data" / digest({"data": resolved, "account": account})[:24]
+        kept = self.records.root / "strategy-data" / digest({"data": resolved, "account": account, "executionMode": first.get("executionMode")})[:24]
         prepared = await object_data.prepare_reusing(self.ctx, {**settings, "data": cut, "account": account}, identity, directory, kept, report=report)
         step("pricesReused" if prepared.get("reused") else "prices")
         ended, tested_end = record.get("signalEnd"), prepared["summary"]["tested"]["end"]
@@ -618,11 +619,12 @@ class ObjectRuns:
         commission = next((item.get("stockCommission") for item in prepared["instruments"] if item["type"] == "equity"), None)
         def venue_kind(venue):
             types = {row["type"] for row in prepared["instruments"] if row["id"].endswith("." + venue["name"])}
-            return "stock" if "equity" in types else "perpetual" if "perpetual" in types else "spot"
+            return "cfd" if "cfd" in types else "stock" if "equity" in types else "perpetual" if "perpetual" in types else "spot"
         venue_kinds = [{"name": item["name"], "kind": venue_kind(item)} for item in prepared["venues"]]
         run = strategy_settings.effective(kind, stored, account, fee, source, commission, held_out=held, venues=venue_kinds if len(prepared["venues"]) > 1 else None, market=strategy_settings.market_of(data))
         prepared["venues"] = [strategy_settings.native_venue(item, run, kind) for item in prepared["venues"]]
-        prepared["instruments"] = [strategy_settings.native_instrument(item, run, kind) for item in prepared["instruments"]]
+        fx_init = (prepared.get("fxRates") or {}).get("first") or (prepared.get("fxRates") or {}).get("latest") if isinstance(prepared.get("fxRates"), dict) else None
+        prepared["instruments"] = [strategy_settings.native_instrument(item, run, kind, fx_rates=fx_init) for item in prepared["instruments"]]
         step("modelsAndSessions")
         since, until = summary["since"], summary["until"]
         report("benchmark", 0, 0, left)
@@ -650,10 +652,53 @@ class ObjectRuns:
             if len(table):
                 industry[native] = str(table.sort_values("time")["value"].iloc[-1])
         accounts = None
+        report_currency = run.get("reportCurrency") or (
+            prepared["venues"][0]["balances"][0].split()[1] if prepared.get("venues") else None
+        )
+        needed_currencies = set()
         if run.get("accounts") and len(run["accounts"]) > 1:
-            currencies = {amount.split()[1] for item in run["accounts"] for amount in item["balances"]}
-            accounts = {"reportCurrency": run["reportCurrency"],
-                        "conversions": await strategy_inputs.conversions(self.ctx, currencies, run["reportCurrency"], since, until, directory, identity)}
+            needed_currencies.update(amount.split()[1] for item in run["accounts"] for amount in item["balances"])
+        for inst in prepared.get("instruments") or []:
+            for ccy in (inst.get("currency"), inst.get("settlementCurrency")):
+                if ccy:
+                    needed_currencies.add(str(ccy).upper())
+            if inst.get("type") == "cfd":
+                cfd_spec = inst.get("cfd") or {}
+                for ccy in (cfd_spec.get("currencyProfit"), cfd_spec.get("currencyMargin")):
+                    if ccy:
+                        needed_currencies.add(str(ccy).upper())
+                if inst.get("assetClass") == "fx" and inst.get("baseCurrency"):
+                    needed_currencies.add(str(inst["baseCurrency"]).upper())
+        if report_currency:
+            report_currency = str(report_currency).upper()
+            needed_currencies.discard(report_currency)
+        if report_currency and (needed_currencies or (run.get("accounts") and len(run["accounts"]) > 1)):
+            conversions = []
+            remaining = set(needed_currencies)
+            fx_info = prepared.get("fxRates")
+            if isinstance(fx_info, dict) and isinstance(fx_info.get("path"), str) and Path(fx_info["path"]).is_file():
+                from ..native.cfd_execution import find_fx_pair
+                fx_df = await asyncio.to_thread(pd.read_parquet, fx_info["path"])
+                symbols_available = set(fx_df["symbol"].astype(str).unique()) if len(fx_df) else set()
+                for ccy in sorted(list(remaining)):
+                    found = find_fx_pair(ccy, report_currency, symbols_available)
+                    if found is None:
+                        continue
+                    sym, invert = found
+                    sub = fx_df[fx_df["symbol"] == sym].sort_values("ts_ns", kind="stable")
+                    if len(sub):
+                        rate_series = (1.0 / sub["rate"].astype(float)) if invert else sub["rate"].astype(float)
+                        conv_path = directory / f"conversion-{ccy}.parquet"
+                        conv_df = pd.DataFrame({
+                            "time": (sub["ts_ns"].astype("int64") // 1_000_000).to_numpy(),
+                            "close": rate_series.to_numpy(),
+                        })
+                        await asyncio.to_thread(conv_df.to_parquet, conv_path, index=False)
+                        conversions.append({"currency": ccy, "path": str(conv_path)})
+                        remaining.discard(ccy)
+            if remaining:
+                conversions.extend(await strategy_inputs.conversions(self.ctx, remaining, report_currency, since, until, directory, identity))
+            accounts = {"reportCurrency": report_currency, "conversions": conversions}
         prepared.update(runSettings=run, benchmark=benchmark, riskFree=risk_free, fundingRates=funding, fundingPath=funding["path"] if funding else None,
                         extras=extras, industry=industry, accountsInfo=accounts,
                         heldOutFrom=object_data.day_ms(held, False) if held and record["runKind"] == "heldout" else None)
@@ -780,6 +825,7 @@ class ObjectRuns:
             invocation.update(extras=prepared["extras"], industry=prepared["industry"], accounts=prepared["accountsInfo"], fillBars=record["data"].get("fillBars"),
                               runSettings=strategy_settings.invocation_settings(run), benchmark=prepared["benchmark"], riskFree=prepared["riskFree"],
                               fundingRates=prepared["fundingRates"], stockSessions=prepared["stockSessions"], heldOutFrom=prepared["heldOutFrom"],
+                              quoteFiles=prepared.get("quoteFiles"), m1BarsPath=prepared.get("m1BarsPath"), fxRates=prepared.get("fxRates"),
                               display=[{"nativeInstrument": item["nativeInstrument"], "symbol": item["instrument"]["displaySymbol"]} for item in prepared["sources"]])
         invocation.update({key: extra[key] for key in ("report", "window") if key in extra})
         if "tradeFrom" in extra:
@@ -794,6 +840,7 @@ class ObjectRuns:
         env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "TEMP", "TMP", "PATH", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TALYX_LANGUAGE", "TALYX_LOCALES") if key in os.environ}
         env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1", MPLBACKEND="Agg",
                    PYTHONUNBUFFERED="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1", GIT_CEILING_DIRECTORIES=str(directory))
+        env = with_repo_pythonpath(env)
         # The frozen models answer the backtest over its standard input and output.
         launch = {"submission_key": identity, "argv": [state["interpreterPath"], "-B", str(MODULE / "native" / "object_worker.py"), str(directory / "invocation.json")],
                   "cwd": str(snapshot / "source"), "env": env, "stdout_path": str(output / "stdout.log"), "stderr_path": str(output / "stderr.log"),

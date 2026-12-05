@@ -21,6 +21,8 @@ from talyx_sdk.network import (
     system_route,
 )
 
+from ..providers.errors import PROVIDER_ERRORS, provider_error, transport_proxy_url
+
 # Frankfurter's free, keyless mirror of the ECB reference rates: one record per currency, each per 1 EUR.
 SOURCE = "https://api.frankfurter.dev/v2/providers/ECB/rates"
 STALE_AFTER = 24 * 3600
@@ -62,7 +64,7 @@ class ExchangeRates:
         route = await asyncio.to_thread(system_route, SOURCE)
 
         async def fetch():
-            async with httpx2.AsyncClient(proxy=route.proxy, trust_env=False, verify=ssl.create_default_context(), timeout=30) as client:
+            async with httpx2.AsyncClient(proxy=transport_proxy_url(route), trust_env=False, verify=ssl.create_default_context(), timeout=30) as client:
                 response = await client.get(SOURCE)
                 response.raise_for_status()
                 return response.json()
@@ -89,7 +91,8 @@ class ExchangeRates:
                     wait = STALE_AFTER
                 except (httpx2.HTTPError, NetworkRouteChanged, NetworkConfigurationError, ValueError, KeyError, TypeError,
                         InvalidOperation) as error:
-                    # A download from the network: the rates fetched before stay in force.
-                    log.warning("Exchange rate refresh failed: %r", error)
+                    # A download from the network: the rates fetched before stay in force. Never log raw proxy auth URLs.
+                    detail = provider_error(error)["message"] if isinstance(error, PROVIDER_ERRORS) else repr(error)
+                    log.warning("Exchange rate refresh failed: %s", detail)
                     wait = RETRY_AFTER
             await asyncio.sleep(max(1.0, wait))

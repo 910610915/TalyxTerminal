@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -11,8 +12,10 @@ from talyx_sdk.i18n import t
 
 from .document import MAX_UNDO, ChartDocument
 
+LOG = logging.getLogger("talyx.chart.changes")
 _call = ContextVar("chart_change_call", default=None)
 OBJECTS = {"watchlist", "alert", "screen", "template"}
+LEGACY_MOVED = {"watchlist", "screen"}
 
 
 @contextmanager
@@ -41,6 +44,8 @@ def install(db):
 
 
 def open_target(kind, object_id):
+    if kind in LEGACY_MOVED:
+        return {"module": "market", "panelType": "main", "objectId": f"{kind}:{object_id}"}
     return {"module": "chart", "panelType": "main", "objectId": f"{kind}:{object_id}"}
 
 
@@ -91,12 +96,13 @@ def revert(app, call_id, direction):
                         entry.redo = []
                         app.charts.set(entry, target)
                 continue
+            if kind in LEGACY_MOVED:
+                LOG.info("Skipping %s for historical %s change %s (%s): moved to Market", direction, kind, call_id, key)
+                continue
             if kind in OBJECTS:
                 refresh.append((ws, kind, key, value))
                 if kind == "alert":
                     app.alerts.stop(key)
-                if kind == "screen" and key in app.screens.runs:
-                    app.screens.cancel(ws, key)
             if value is None:
                 app.store.delete_object(kind, key)
             else:
@@ -108,9 +114,6 @@ def revert(app, call_id, direction):
                 if value:
                     app.alerts.records[key] = (ws, value["value"])
                     app.alerts.follow(ws, value["value"])
-            if kind == "watchlist":
-                for listener in app.watchlists.changed:
-                    listener(ws, key)
             event = {"type": kind, "value": value["value"]} if value else {"type": kind + "_removed", "id": key}
             if kind == "template":
                 app.workspaces.publish_all(event)

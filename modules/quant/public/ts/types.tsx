@@ -560,14 +560,14 @@ params?: ({
 [k: string]: unknown
 } | null)
 /**
- * Run settings (read_object part options): strategy capital, costs {feePct, halfSpreadBps...}, fill, shorting, benchmark...; factor holding, delay, grouping...; model costBps (a trade), topN. All kinds: heldOutFrom (YYYY-MM-DD), kept out of runs until validate_held_out.
+ * Run settings (read_object part options): strategy capital, costs {feePct, halfSpreadBps...}, fill, shorting, benchmark; CFD: {currency:"USD", executionMode:"ticks"|"m1"|"bars", exchange:{leverage:100, positionMode:"hedge"|"oneway"}}; factor holding, delay; model costBps, topN; all: heldOutFrom (YYYY-MM-DD, reserved for validate_held_out).
  */
 run?: ({
 [k: string]: unknown
 } | null)
 /**
  * The whole code file, saved as the editor saves it (a formula factor or standard model becomes code); the
- * answer's codeErrors is its check. How: platform.ai.guide quant strategy or research.
+ * answer's codeErrors is its check. How: platform.ai.guide quant strategy, research or mql5.
  */
 code?: (string | null)
 /**
@@ -1858,14 +1858,14 @@ params?: ({
 [k: string]: unknown
 } | null)
 /**
- * Run settings (read_object part options): strategy capital, costs {feePct, halfSpreadBps...}, fill, shorting, benchmark...; factor holding, delay, grouping...; model costBps (a trade), topN. All kinds: heldOutFrom (YYYY-MM-DD), kept out of runs until validate_held_out.
+ * Run settings (read_object part options): strategy capital, costs {feePct, halfSpreadBps...}, fill, shorting, benchmark; CFD: {currency:"USD", executionMode:"ticks"|"m1"|"bars", exchange:{leverage:100, positionMode:"hedge"|"oneway"}}; factor holding, delay; model costBps, topN; all: heldOutFrom (YYYY-MM-DD, reserved for validate_held_out).
  */
 run?: ({
 [k: string]: unknown
 } | null)
 /**
  * The whole code file, saved as the editor saves it (a formula factor or standard model becomes code); the
- * answer's codeErrors is its check. How: platform.ai.guide quant strategy or research.
+ * answer's codeErrors is its check. How: platform.ai.guide quant strategy, research or mql5.
  */
 code?: (string | null)
 /**

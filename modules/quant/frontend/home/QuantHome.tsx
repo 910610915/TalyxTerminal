@@ -114,7 +114,7 @@ export function NewSection({kinds, presets, counts = {}, onCreate}: {kinds: Kind
 export function RecentSection({items, total, onOpen, onAll}: {items: ObjectRow[]; total: number; onOpen(row: ObjectRow): void; onAll(): void}) {
   return <section className="qv-home-sec"><div className="qv-home-head"><h3>{t("Recently changed")}</h3><span className="tx-spacer" /><button type="button" className="qv-home-link" onClick={onAll}>{total === 1 ? t("All objects") : t("All {total} objects", { total })}</button></div>
     <table className="qv-table qv-home-recent"><thead><tr><th className="l">{t("Name")}</th><th className="l">{t("Kind")}</th><th className="l" title={t("Published run; else the starred one; else the latest successful")}>{t("Representative run")}</th><th className="l">{t("Key number")}</th><th title={t("Checks passed")}>{t("Checks")}</th><th>{t("Changed")}</th></tr></thead>
-      <tbody>{items.map(row => <tr key={row.id} onClick={() => onOpen(row)}><td className="l"><span className="qv-home-name"><b>{row.name}</b>{["factor", "model", "allocation"].includes(row.kind) && !row.library && <TxTag tone="muted">{t("candidate")}</TxTag>}</span></td>
+      <tbody>{items.map(row => <tr key={row.id} onClick={() => onOpen(row)}><td className="l"><span className="qv-home-name"><b>{row.name}</b>{["factor", "model", "allocation"].includes(row.kind) && !row.library && <TxTag tone="muted">{(row.runsCount ?? 0) === 0 ? t("draft") : t("candidate")}</TxTag>}</span></td>
         <td className="l qv-home-dim">{KINDS[row.kind].label}</td><td className="l"><RepCell o={row} /></td><td className="l"><KeyNumberCell o={row} /></td><td><ChecksCell o={row} /></td><td className="qv-home-dim">{whenText(row.changedAt)}</td></tr>)}</tbody></table></section>;
 }
 

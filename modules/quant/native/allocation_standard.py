@@ -64,8 +64,8 @@ capital = q.param("capital", 1000000.0, min=0.0, label="Capital", group="Run set
 risk_free = q.choice("risk_free", "tbill", [("tbill", "13-week T-bill"), ("fixed", "Fixed"), ("zero", "Zero")], label="Risk-free", group="Run settings",
                      help="What the Sharpe and a maximum ratio are over: the 13-week US T-bill (^IRX) of each day, a fixed rate a year, or zero. A pool of A shares starts at a fixed 4%, of crypto alone at zero")
 risk_free_pct = q.param("risk_free_pct", 4.0, min=-5.0, max=50.0, label="Rate", group="Run settings", show_if={"risk_free": "fixed"}, help="Percent a year")
-benchmark = q.param("benchmark", "SPY 60%, IEF 40%", label="Benchmark", group="Run settings",
-                    help="What benchmark tracking and the tracking error follow: Market symbols with their weights, such as QQQ or SPY 60%, IEF 40%; they need not be in the pool")
+benchmark = q.param("benchmark", "", label="Benchmark", group="Run settings",
+                    help="Blank matches the asset pool automatically (CSI 300 for pure A shares, equal weight for crypto or strategies, SPY 60%, IEF 40% otherwise); or enter symbols with weights, such as QQQ or SPY 60%, IEF 40%")
 frequency = q.choice("frequency", "monthly", [("weekly", "Weekly"), ("monthly", "Monthly"), ("quarterly", "Quarterly")], label="Every", group="Rebalance")
 costs = q.table("costs", [{"group": "Stocks", "bps": 5.0}, {"group": "Funds", "bps": 5.0}, {"group": "Bonds", "bps": 5.0}, {"group": "Crypto", "bps": 10.0},
                          {"group": "Commodities", "bps": 10.0}, {"group": "Other", "bps": 10.0}], columns=["group", "bps"],

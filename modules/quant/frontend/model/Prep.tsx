@@ -38,7 +38,7 @@ const quick = (days: number, form: string) => {
   return form === "rank" ? `CSRank(${core})` : form === "demean" ? `CSDemean(${core})` : core;
 };
 const DAYS = [1, 5, 10, 20], FORMS = [["raw", t.c("label", "Raw")], ["demean", t("Less the mean")], ["rank", t("Rank")]] as const;
-const SOURCES: Record<string, string> = {library: t("Library factor"), value: "Library value", run: t("Factor run"), builtin: t("Built-in set"), market: t("Market series"), code: t("Own code")};
+const SOURCES: Record<string, string> = {library: t("Library factor"), value: t("Library value"), run: t("Factor run"), builtin: t("Built-in set"), market: t("Market series"), code: t("Own code")};
 
 export interface PrepProps {
   prep: ModelPrep; values: Record<string, ParamValue>; base: Record<string, ParamValue> | null; baseNumber: number | null; width: Width; check: CheckAnswer | null; checking: boolean; fetching?: ModelCheckData | null;
@@ -159,8 +159,8 @@ export function Prep(props: PrepProps) {
     const pairs: [string, string, string][] = [[t("Missing"), "inputs_missing", "label_missing"], [t("Extremes"), "inputs_extremes", "label_extremes"], [t("Scale"), "inputs_scale", "label_scale"]];
     const rest = ["take_out_industry", "take_out_size"].map(find).filter((item): item is Parameter => Boolean(item));
     return <>
-      <div className="mx-proc"><span /><span className="mx-t3">{t("Inputs")}</span><span className="mx-t3">{t("Label")}</span>
-        {pairs.map(([title, left, right]) => <Fragment key={title}><span className="mx-t3">{title}</span>{[left, right].map(name => { const item = find(name); return item ? <TxParamRow key={name} wide changed={changed(name)} onRevert={() => props.onRevert(name, base?.[name] ?? item.default as ParamValue)}>{control(item)}</TxParamRow> : <span key={name} />; })}</Fragment>)}</div>
+      <div className="mx-proc"><span className="mx-proc-head" /><span className="mx-t3 mx-proc-head">{t("Inputs")}</span><span className="mx-t3 mx-proc-head">{t("Label")}</span>
+        {pairs.map(([title, left, right]) => <Fragment key={title}><span className="mx-t3 mx-proc-label">{title}</span>{([[left, t("Inputs")], [right, t("Label")]] as const).map(([name, colLabel]) => { const item = find(name); return item ? <div key={name} className="mx-proc-cell"><span className="mx-proc-sub">{colLabel}</span><TxParamRow wide changed={changed(name)} onRevert={() => props.onRevert(name, base?.[name] ?? item.default as ParamValue)}>{control(item)}</TxParamRow></div> : <span key={name} />; })}</Fragment>)}</div>
       {rest.map(row)}</>;
   };
   const algorithmBody = () => {
@@ -268,16 +268,30 @@ function InputsTable({rows, offers, check, onChange, inspect}: {inspect(input: s
   const covered = (row: Offer) => check?.inputs?.find(item => item.name === row.name || item.id === row.name);
   const add = (offer: Offer) => onChange([...rows, {source: offer.source, name: offer.name, ref: offer.ref} as Offer]);
   const list = (source: string) => offers.filter(offer => (source === "library" ? offer.source === "library" || offer.source === "value" : offer.source === source)
-    && `${offer.name} ${offer.ref}`.toLowerCase().includes(query.toLowerCase()) && !offer.unavailable);
+    && `${offer.name} ${offer.ref}`.toLowerCase().includes(query.toLowerCase()) && !offer.unavailable && !offer.stopped);
   return <div className="mx-inputs">
     {rows.length === 0 && <div className="mx-none">{t("No inputs yet")}</div>}
     {rows.map((row, index) => {
       const found = covered(row);
       const id = found?.id ?? null, shown = id !== null && seen?.id === id ? seen : null;
-      const version = offers.find(offer => offer.ref === row.ref)?.version;
-      return <div key={`${row.name}-${index}`} className="mx-inputbox"><div className="mx-input" data-flag={found?.flag} data-open={shown ? "" : undefined} role={id ? "button" : undefined} tabIndex={id ? 0 : undefined}
+      const offer = offers.find(item => item.ref === row.ref);
+      const version = offer?.version;
+      const isLibrary = row.source === "library" || row.source === "value";
+      const siblings = isLibrary && offer?.itemId ? offers.filter(item => item.itemId === offer.itemId && !item.unavailable) : [];
+      const stoppedNote = offer?.allStopped ? t("All versions of this library item are stopped; values no longer update.")
+        : offer?.stopped ? t("This version is stopped; values no longer update.") : undefined;
+      return <div key={`${row.name}-${index}`} className="mx-inputbox"><div className="mx-input" data-flag={offer?.stopped || offer?.allStopped ? "watch" : found?.flag} data-open={shown ? "" : undefined} role={id ? "button" : undefined} tabIndex={id ? 0 : undefined}
         onClick={() => {if (id) {if (shown) setSeen(null); else look(id);}}} onKeyDown={event => {if (id && (event.key === "Enter" || event.key === " ")) {event.preventDefault(); if (shown) setSeen(null); else look(id);}}}>
-        <span className="mx-iname" title={row.name}>{row.name}</span><span className="mx-t3">{SOURCES[row.source] ?? row.source}{version ? ` · v${version}` : ""}</span>
+        <span className="mx-iname" title={stoppedNote ? `${row.name} — ${stoppedNote}` : row.name}>{row.name}</span>
+        <span className="mx-t3 mx-input-meta">
+          {siblings.length > 1
+            ? <span onClick={event => event.stopPropagation()}><TxSelect className="mx-input-ver" aria-label={t("Version of {name}", { name: row.name })} value={row.ref}
+                onChange={event => onChange(rows.map((item, at) => at === index ? {...item, ref: event.target.value} : item))}>
+                {siblings.map(item => <option key={item.ref} value={item.ref}>{item.stopped ? t("v{version} · Stopped", { version: item.version ?? "" }) : item.state === "fixed" ? t("v{version} · Fixed", { version: item.version ?? "" }) : t("v{version} · Producing", { version: item.version ?? "" })}</option>)}
+              </TxSelect></span>
+            : <>{SOURCES[row.source] ?? row.source}{version ? ` · v${version}` : ""}</>}
+          {(offer?.stopped || offer?.allStopped) && <TxTag tone="watch" title={stoppedNote}>{t("Stopped")}</TxTag>}
+        </span>
         <span className="mx-t3" title={t("First day with a value")}>{found?.start ? dayYear(found.start) : ""}</span><span className="mx-t3 mx-num">{found ? `${Math.round(found.coverage * 100)}%` : ""}</span>
         <button type="button" className="mx-x" aria-label={t("Remove {name}", { name: row.name })} onClick={event => {event.stopPropagation(); onChange(rows.filter((_, other) => other !== index));}}><TxIcon name="close" /></button></div>
         {shown && <div className="mx-inspect">{shown.error ? <div className="mx-none">{shown.error}</div> : shown.data === null ? <div className="mx-none">{t("Looking at the training segments…")}</div> : <>

@@ -401,13 +401,26 @@ def test_after_publication_an_allocation_has_its_turnover_a_year_sharpe_and_retu
                 held = np.array(target)
         return pd.Series(dict(out))
 
+    def month_end_benchmark(closes, target):
+        """Unified composite benchmark: calendar month-end close reset, intra-month drift, zero cost."""
+        returns, held, out = closes.pct_change(), np.array(target, dtype=float), []
+        ts = pd.to_datetime(closes.index, unit="ms", utc=True)
+        for i in range(1, len(closes)):
+            row = returns.iloc[i].to_numpy(dtype=float)
+            growth = float(held @ row)
+            out.append((closes.index[i], growth))
+            held = held * (1 + row) / (1 + growth)
+            if i == len(closes) - 1 or (ts[i + 1].year, ts[i + 1].month) != (ts[i].year, ts[i].month):
+                held = np.array(target, dtype=float)
+        return pd.Series(dict(out))
+
     def turnover(previous, label):
         grown = 0.8 * 1.01 ** (days.index(label) - days.index(previous))  # A's part, drifted from the last rebalance to this one
         return abs(grown / (grown + 0.2) - 0.8)
     march, april = firsts[2], firsts[3]
     assert figures["rebalances"] == 2, "March 1 and April 1; February 1 was before publication"
     assert figures["turnover"] == pytest.approx((turnover(firsts[1], march) + turnover(march, april)) / 2 * 12)
-    equal = drifted(prices, (0.5, 0.5))
+    equal = month_end_benchmark(prices, (0.5, 0.5))
     mine = drifted(prices)
     assert figures["benchmark"] == {"name": "equal weight", "published": -0.05, "since": pytest.approx(float((1 + mine[mine.index > published_through]).prod()) - (1 + equal[equal.index > published_through]).prod())}
     noisy = prices.assign(B=[100 * (1 + 0.01 * np.sin(n)) for n in range(len(days))])
@@ -418,7 +431,7 @@ def test_after_publication_an_allocation_has_its_turnover_a_year_sharpe_and_retu
     since = drifted(noisy)
     since = since[since.index > published_through]
     assert figures["sharpe"] == pytest.approx(since.mean() / since.std() * np.sqrt(252))
-    them = drifted(noisy, (0.6, 0.4))
+    them = month_end_benchmark(noisy, (0.6, 0.4))
     them = them[them.index > published_through]
     assert figures["benchmark"]["name"] == "60/40" and figures["benchmark"]["published"] == 0.02
     assert figures["benchmark"]["since"] == pytest.approx(float((1 + since).prod() - (1 + them).prod()))

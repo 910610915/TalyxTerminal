@@ -33,8 +33,14 @@ class History:
     # Spans inside the request the source says hold nothing (a venue's zero-trade filler rows,
     # the gap where a reused code changed hands, a hole in the exchange's own files).
     none: list[tuple[int, int]] = field(default_factory=list)
+    # Spans the source cannot serve (e.g. beyond MT5's terminal maxbars limit): (start, end, retry_at, problem).
+    unavailable: list[tuple[int, int, int, dict]] = field(default_factory=list)
     # The file asked for (``archive``) is not there: late or never published. Says nothing about the span.
     missing: bool = False
+    # For backward-paginating endpoints (e.g. OKX history-trades) that stop at a per-call page cap,
+    # ``fetched_start`` is the earliest instant completely covered so callers commit ``[fetched_start, end)``
+    # and continue backward up to ``fetched_start``.
+    fetched_start: int | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +197,10 @@ class Source:
         """Current quotes by instrument id: {"quote": Quote} or {"problem": Problem}."""
         raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.market.source_ref(source_id)["name"], kind=t("quotes")), source_id=source_id)
 
+    async def reset_network(self, source_id: str) -> None:
+        """Drop any pooled transports/sockets held by this source after a route change."""
+        pass
+
     async def close(self) -> None:
         pass
 
@@ -238,7 +248,8 @@ def coverage(rows: list[dict], *, concurrency: int, rpm: int | None, plan: str |
 
 def row(scope: dict, kind: str, periods: list[tuple] = (), *, live: str = "none",
         live_limit: int | None = None, publish_delay: str | None = None, history_role: str = "bulk",
-        delisted: bool = False, point_in_time: bool = False, live_periods: list[str] | None = None) -> dict:
+        delisted: bool = False, point_in_time: bool = False, live_periods: list[str] | None = None,
+        price_bases: list[str] | None = None) -> dict:
     """A coverage row; each period is (timeframe, depth, request rows[, more period fields: archives, basisRows])."""
     value = {"scope": scope, "kind": kind,
              "periods": [{"timeframe": tf, "depth": depth, **({"requestRows": rows} if rows else {}), **dict(*more)}
@@ -247,6 +258,8 @@ def row(scope: dict, kind: str, periods: list[tuple] = (), *, live: str = "none"
              "delisted": delisted, "pointInTime": point_in_time}
     if live_periods is not None:
         value["livePeriods"] = list(live_periods)
+    if price_bases is not None:
+        value["priceBases"] = list(price_bases)
     return value
 
 

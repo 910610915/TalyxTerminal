@@ -23,12 +23,12 @@ class SourceSettings:
 
     def write(self, source, section, fields, values, call=None):
         record = dict(self.saved.get(source, {}))
-        previous = record.get("settings", {}) if section == "settings" else record
+        previous = record.get(section, {}) if section in ("settings", "network") else record
         old = {key: previous[key] for key in fields if key in previous}
         if old == values:
             return
         updated = {**{k: v for k, v in previous.items() if k not in fields}, **values}
-        result = {**record, "settings": updated} if section == "settings" else updated
+        result = {**record, section: updated} if section in ("settings", "network") else updated
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT OR REPLACE INTO sources VALUES (?,?)", (source, json.dumps(result)))
             if call is not None and call.caller.origin != "user":

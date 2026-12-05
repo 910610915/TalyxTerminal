@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  TxButton, TxDialog, TxIcon, TxIconButton, TxInput, TxPopover, TxProgress, TxRow, TxSearch, TxSelect, TxSettingsGroup, TxSwitch, TxTextarea,
+  TxButton, TxDialog, TxIcon, TxIconButton, TxInput, TxPopover, TxProgress, TxRow, TxSearch, TxSegmented, TxSelect, TxSettingsGroup, TxSwitch, TxTextarea, TxTooltip,
 } from "@talyx/sdk";
 import { approvalAction } from "../chat/live";
 import { ModelButton, PermissionButton } from "../chat/Composer";
@@ -13,7 +13,7 @@ import { Avatar } from "./Avatar";
 import { BotPicker, LookPicker } from "./Create";
 import { WakeIcon, wakeText } from "./wake";
 import { displayTime } from "./model";
-import type { Bot, Effect, Group, Outcome, Routine } from "./model";
+import type { Bot, Effect, ExperienceMode, Group, Outcome, Routine } from "./model";
 
 /* The rail beside a bot's chat, copied from Grok Bot's: a stack of quiet
    sections (Routines with "+") and pages with a back arrow (Settings, a
@@ -30,11 +30,11 @@ export type RailPage =
   | { kind: "allowed"; bot: string }
   | { kind: "runs"; bot: string };
 
-const OUTCOME: Record<Outcome, { icon: Parameters<typeof TxIcon>[0]["name"]; label: string }> = {
-  done: { icon: "check", label: t("Done") }, quiet: { icon: "minus", label: t("Nothing to report") }, running: { icon: "loader", label: t("Running") },
-  waiting: { icon: "circle", label: t("Waiting for you") }, failed: { icon: "x-circle", label: t("Failed") }, stopped: { icon: "stop", label: t("Stopped") },
-  skipped: { icon: "pause", label: t("Skipped: paused") },
-};
+const outcomeInfo = (outcome: Outcome): { icon: Parameters<typeof TxIcon>[0]["name"]; label: string } => ({
+  done: { icon: "check" as const, label: t("Done") }, quiet: { icon: "minus" as const, label: t("Nothing to report") }, running: { icon: "loader" as const, label: t("Running") },
+  waiting: { icon: "circle" as const, label: t("Waiting for you") }, failed: { icon: "x-circle" as const, label: t("Failed") }, stopped: { icon: "stop" as const, label: t("Stopped") },
+  skipped: { icon: "pause" as const, label: t("Skipped: paused") },
+}[outcome]);
 
 const money = (value: number, currency: string) =>
   `${value > 0 && value < 0.01 ? value.toFixed(4) : value.toFixed(2)} ${currency}`;
@@ -132,8 +132,9 @@ function RunList({ bot, all = false }: { bot: Bot; all?: boolean }) {
   const {undo} = useRailActions();
   if (!bot.runs.length) return <p className="bot-rail-none">{t("No runs yet")}</p>;
   return <div className="bot-runs">{(all ? bot.runs : bot.runs.slice(0, 4)).map(run => {
+    const out = outcomeInfo(run.outcome);
     const body = <>
-      <TxIcon name={OUTCOME[run.outcome].icon} className="bot-run-mark" />
+      <TxIcon name={out.icon} className="bot-run-mark" />
       <span className="bot-line-copy">
         <span className="bot-line-title">{displayTime(run.at)}</span>
         <span className="bot-line-sub bot-run-wake"><WakeIcon wake={run.wake} />{wakeText(run.wake)}</span>
@@ -144,9 +145,9 @@ function RunList({ bot, all = false }: { bot: Bot; all?: boolean }) {
     </>;
     return <div key={run.id} className="bot-run-entry">
       {run.effects?.length
-        ? <TxButton variant="row" className="bot-run bot-run-open" data-outcome={run.outcome} title={OUTCOME[run.outcome].label} aria-expanded={open === run.id}
+        ? <TxButton variant="row" className="bot-run bot-run-open" data-outcome={run.outcome} title={out.label} aria-expanded={open === run.id}
           onClick={() => setOpen(open === run.id ? null : run.id)}>{body}</TxButton>
-        : <div className="bot-run" data-outcome={run.outcome} title={OUTCOME[run.outcome].label}>{body}</div>}
+        : <div className="bot-run" data-outcome={run.outcome} title={out.label}>{body}</div>}
       {open === run.id && run.effects && <div className="bot-effects">{run.effects.map(effect => <div key={effect.id} className="bot-effect" data-undone={effect.undone || undefined}>
         <span className="bot-line-copy"><span className="bot-line-title bot-effect-label">{effect.kind === "memory" ? t("Remembered: {label}", { label: effect.label }) : effect.label}</span>
           {effect.what && <span className="bot-line-sub">{effect.what}</span>}</span>
@@ -200,7 +201,7 @@ function Settings({ bot, onPage, onBot }: { bot: Bot; onPage: (page: RailPage) =
   const [limitDraft, setLimitDraft] = useState(bot.spend.limit === null ? "" : String(bot.spend.limit));
   const cancelled = useRef(false);
   const [notes, setNotes] = useState<AgentMemory[]>([]);
-  const {models,library,upload,manageModels,loadLibrary,memories,editMemory} = useRailActions();
+  const {models,library,upload,manageModels,loadLibrary,memories,editMemory,openExperience} = useRailActions();
   const chooser=useRef<HTMLInputElement>(null);
   useEffect(loadLibrary, []);
   useEffect(() => { setNameDraft(bot.name); }, [bot.id, bot.name]);
@@ -224,6 +225,12 @@ function Settings({ bot, onPage, onBot }: { bot: Bot; onPage: (page: RailPage) =
   const readNotes = () => { void memories(bot.id).then(items => { if (items) setNotes(items); }); };
   useEffect(readNotes, [bot]);
   const skills=bot.skills.map(name=>library.skills.find(s=>s.name===name) ?? {name,detail:""});
+  const expMode: ExperienceMode = bot.experienceMode ?? "off";
+  const expFolder = bot.experienceFolder || "/workspace";
+  const expSummary = bot.experience ?? { mode: expMode, folder: expFolder, displayPath: expFolder + "/experience", lessonsCount: 0, standingCount: 0, ledgerCount: 0, backupsCount: 0, lastConsolidatedAt: null };
+  const writableFolders = library.writableFolders?.length
+    ? library.writableFolders
+    : [{ id: "/workspace", leaf: t("Workspace"), parent: t("this workspace"), path: "/workspace/experience", physical: "" }];
   return <div className="bot-settings">
     <div className="bot-settings-picture">
       <TxPopover open={picking} onOpenChange={setPicking} label={t("Picture")} align="start" className="bot-look-pop"
@@ -292,6 +299,28 @@ function Settings({ bot, onPage, onBot }: { bot: Bot; onPage: (page: RailPage) =
             <TxIconButton size="sm" icon="trash" label={t("Forget this")} onClick={() => void editMemory(note, note.body, true).then(readNotes)} />
           </span>
         </TxRow>)}
+    </TxSettingsGroup>
+
+    <TxSettingsGroup className="bot-card" title={<span className="bot-exp-title">{t("Experience")}<TxTooltip label={t("Experimental. Lessons from finished work go into the knowledge folder chosen here as plain files you can read and edit; bots that choose the same folder share them. A lesson becomes a candidate for always loaded once it recurs 3 times in at least 2 different tasks within 30 days, and at most 12 are always loaded.")}>
+      <span className="bot-exp-tag" tabIndex={0}>{t("experimental")}</span></TxTooltip></span>}>
+      <TxRow title={t("Learn from finished work")}>
+        <TxSegmented size="sm" value={expMode} onChange={mode => onBot({ experienceMode: mode as ExperienceMode })}
+          options={[{ value: "off", label: t("Off") }, { value: "ask", label: t("Ask first") }, { value: "auto", label: t("Auto") }]} />
+      </TxRow>
+      {expMode !== "off" && <>
+        <TxRow title={<span className="bot-exp-label">{t("Write to")}</span>}>
+          <TxSelect aria-label={t("Write to")} className="bot-exp-select" value={expFolder}
+            onChange={event => onBot({ experienceFolder: event.target.value })}>
+            {writableFolders.map(folder => <option key={folder.id} value={folder.id}>{`${folder.leaf} · ${folder.parent}`}</option>)}
+          </TxSelect>
+        </TxRow>
+        <TxRow title={t("Lessons")} detail={t("{loaded} always loaded", { loaded: expSummary.standingCount })}>
+          <TxButton size="sm" variant="quiet" onClick={() => openExperience(bot.id, "lessons")}>{expSummary.lessonsCount}<TxIcon name="chevron" /></TxButton>
+        </TxRow>
+        <TxRow title={t("Ledger")}>
+          <TxButton size="sm" variant="quiet" onClick={() => openExperience(bot.id, "ledger")}>{expSummary.ledgerCount}<TxIcon name="chevron" /></TxButton>
+        </TxRow>
+      </>}
     </TxSettingsGroup>
 
     <div className="bot-more-settings">
@@ -387,11 +416,11 @@ function RoutinePage({ bot, routine, onBot, onPrefill, onDeleted }: { bot: Bot; 
     </div>
     {routine.next && <div className="bot-field"><span>{t("Next run")}</span><span className="bot-field-value">{routine.kind === "schedule" ? routine.next : displayTime(routine.next)}</span></div>}
     <div className="bot-field"><span>{t("Run history")}</span>
-      {runs.length ? <div className="bot-runs">{runs.map(run => <div key={run.id} className="bot-run" data-outcome={run.outcome} title={OUTCOME[run.outcome].label}>
-        <TxIcon name={OUTCOME[run.outcome].icon} className="bot-run-mark" />
-        <span className="bot-line-copy"><span className="bot-line-title">{displayTime(run.at)}</span><span className="bot-line-sub">{OUTCOME[run.outcome].label}</span></span>
+      {runs.length ? <div className="bot-runs">{runs.map(run => { const out = outcomeInfo(run.outcome); return <div key={run.id} className="bot-run" data-outcome={run.outcome} title={out.label}>
+        <TxIcon name={out.icon} className="bot-run-mark" />
+        <span className="bot-line-copy"><span className="bot-line-title">{displayTime(run.at)}</span><span className="bot-line-sub">{out.label}</span></span>
         <span className="bot-run-figures"><span>{run.cost || "—"}</span><span className="bot-line-sub">{run.tokens && t("{tokens} tokens", { tokens: run.tokens })}</span></span>
-      </div>)}</div> : <p className="bot-rail-none">{t("No runs yet")}</p>}
+      </div>; })}</div> : <p className="bot-rail-none">{t("No runs yet")}</p>}
     </div>
   </div>;
 }

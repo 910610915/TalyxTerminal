@@ -9,7 +9,7 @@ import type { InputCard, RunSettingsView, StrategyRun } from "./api";
 import { RangeBox } from "./validation/RangeBox";
 import { EVERY } from "./validation/ranges";
 import { DayInput } from "../shared/DayInput";
-import { paramLabel } from "./names";
+import { paramLabel, presetText, signalCadenceHint } from "./names";
 
 /** What each benchmark kind is called, and the definitions the hover gives (the page writes nothing else about them). */
 export const BENCHMARKS: Record<string, {label: (kind: string) => string; title?: string}> = {
@@ -79,15 +79,38 @@ export function SettingsColumn({signalRun, entry, since, view, parameters, error
     else onRun({[group]: {[key]: prior[group][key]}});
   };
   const codeChanged = [...changed].filter(key => key.startsWith("param:")).length;
+  const paramVal = (name: string) => {
+    if (params[name] !== undefined) return params[name];
+    return parameters.find(item => item.name === name)?.default;
+  };
+  const visibleParameters = parameters.filter(item => {
+    if (!item.showIf) return true;
+    return Object.entries(item.showIf).every(([dep, expected]) => {
+      const current = paramVal(dep);
+      return Array.isArray(expected) ? expected.includes(current as ParamValue) : current === expected;
+    });
+  });
+  const activeSignalIntervalDays = (() => {
+    const libraryParamNames = parameters.filter(p => p.type === "library" || p.type === "pick").map(p => {
+      const val = paramVal(p.name);
+      return typeof val === "string" ? val : (val as {name?: string} | null)?.name ?? "";
+    }).filter(Boolean);
+    for (const name of libraryParamNames) {
+      const found = inputs.find(card => card.name === name && card.signalIntervalDays);
+      if (found?.signalIntervalDays) return found.signalIntervalDays;
+    }
+    return inputs.find(card => card.signalIntervalDays)?.signalIntervalDays ?? null;
+  })();
   const codeField = (item: Parameter): ReactNode => {
     const value = params[item.name] ?? item.default;
-    if ((item.type === "int" || item.type === "float") && onRange) return <RangeBox label={paramLabel(item).label} value={Number(value)} unit={paramLabel(item).unit} range={ranges?.[item.name]} error={rangeErrors?.[item.name]}
-      onValue={next => onParam(item.name, next)} onRange={text => onRange(item.name, text)} />;
-    if (item.type === "int" || item.type === "float") return <NumberBox label={paramLabel(item).label} value={Number(value)} unit={paramLabel(item).unit} onValue={next => next !== null && onParam(item.name, next)} />;
+    const signalHint = item.unit === "signals" ? signalCadenceHint(Number(value), activeSignalIntervalDays) : null;
+    if ((item.type === "int" || item.type === "float") && onRange) return <><RangeBox label={paramLabel(item).label} value={Number(value)} unit={paramLabel(item).unit} integer={item.type === "int"} min={item.min ?? undefined} max={item.max ?? undefined} range={ranges?.[item.name]} error={rangeErrors?.[item.name]}
+      onValue={next => onParam(item.name, next)} onRange={text => onRange(item.name, text)} />{signalHint && <span className="fx-t3">{signalHint}</span>}</>;
+    if (item.type === "int" || item.type === "float") return <><NumberBox label={paramLabel(item).label} value={Number(value)} unit={paramLabel(item).unit} integer={item.type === "int"} min={item.min ?? undefined} max={item.max ?? undefined} onValue={next => next !== null && onParam(item.name, next)} />{signalHint && <span className="fx-t3">{signalHint}</span>}</>;
     if (item.type === "bool") return <TxCheckbox label={item.label === item.name ? t("On") : item.label} checked={Boolean(value)} onCheckedChange={next => onParam(item.name, next)} />;
-    if (item.type === "choice") return <TxSelect aria-label={item.label} value={onRange && ranges?.[item.name] === EVERY ? EVERY : JSON.stringify(value)}
+    if (item.type === "choice") return <TxSelect aria-label={presetText(item.label)} value={onRange && ranges?.[item.name] === EVERY ? EVERY : JSON.stringify(value)}
       onChange={event => {if (event.target.value === EVERY) {onRange?.(item.name, EVERY); return;} onRange?.(item.name, null); onParam(item.name, JSON.parse(event.target.value));}}>
-      {(item.options ?? []).map(option => <option key={JSON.stringify(option.value)} value={JSON.stringify(option.value)}>{option.label}</option>)}
+      {(item.options ?? []).map(option => <option key={JSON.stringify(option.value)} value={JSON.stringify(option.value)}>{presetText(option.label)}</option>)}
       {onRange && <option value={EVERY}>{t("Each (sweep)")}</option>}</TxSelect>;
     if (item.type === "library" && signalRun?.param === item.name && !value) return <span className="fx-ro">{signalRun.model} #{signalRun.number} {signalRun.kind === "factor" ? t("values") : t("predictions")}</span>;
     if (item.type === "library" || item.type === "pick") {
@@ -98,7 +121,8 @@ export function SettingsColumn({signalRun, entry, since, view, parameters, error
         onParam(item.name, (item.type === "library" ? event.target.value : chosen ? {name: chosen.name, version: chosen.latest.version} : null) as ParamValue);
       }}><option value="">{t("None")}</option>{items.map(entry => <option key={entry.itemId} value={entry.name}>{entry.name}</option>)}</TxSelect>;
     }
-    return <TxInput aria-label={item.label} value={String(value ?? "")} onChange={event => onParam(item.name, event.target.value)} />;
+    const placeholder = item.name === "weights_field" || item.label === "Weights field" ? t("e.g. weight") : undefined;
+    return <TxInput aria-label={presetText(item.label)} placeholder={placeholder} value={String(value ?? "")} onChange={event => onParam(item.name, event.target.value)} />;
   };
   const accounts = run?.accounts;
   const feeSource = run?.costs.feeSource;
@@ -109,7 +133,7 @@ export function SettingsColumn({signalRun, entry, since, view, parameters, error
     <TxParamLayer title={t("Code settings")} source={entry} changed={codeChanged} />
     {combinations !== undefined && combinations > 1 && <div className="sv-combos">{t("{combinations} combinations ×", { combinations })}</div>}
     {errors.map((error, index) => <button key={index} type="button" className="fx-paramerror" onClick={() => error.line && onLine(error.file, error.line)}><TxIcon name="alert" /><span>{error.message}</span></button>)}
-    <div className="tx-params-group">{parameters.map(item => item.type === "bool" && onRange
+    <div className="tx-params-group">{visibleParameters.map(item => item.type === "bool" && onRange
       ? <Row key={item.name} id={`param:${item.name}`} label={paramLabel(item).label} changed={changed.has(`param:${item.name}`)} onRevert={() => {onRange?.(item.name, null); onParam(item.name, base?.settings.params[item.name] ?? item.default);}} hint={item.help ?? undefined}>
         <TxSelect aria-label={paramLabel(item).label} value={ranges?.[item.name] === EVERY ? "both" : Boolean(params[item.name] ?? item.default) ? "on" : "off"}
           onChange={event => {const next = event.target.value; if (next === "both") {onRange(item.name, EVERY); return;} onRange(item.name, null); onParam(item.name, next === "on");}}>
@@ -117,7 +141,7 @@ export function SettingsColumn({signalRun, entry, since, view, parameters, error
       : item.type === "bool"
       ? <Check key={item.name} label={item.label} checked={Boolean(params[item.name] ?? item.default)} changed={changed.has(`param:${item.name}`)} onRevert={() => {onRange?.(item.name, null); onParam(item.name, base?.settings.params[item.name] ?? item.default);}} onChange={next => onParam(item.name, next)} />
       : <Row key={item.name} id={`param:${item.name}`} label={paramLabel(item).label} changed={changed.has(`param:${item.name}`)} onRevert={() => {onRange?.(item.name, null); onParam(item.name, base?.settings.params[item.name] ?? item.default);}}
-        hint={item.help ?? (item.file ? t("q.param(\"{name}\"), {file} line {line}", { name: item.name, file: item.file, line: item.line }) : t("q.param(\"{name}\")", { name: item.name }))}>{codeField(item)}</Row>)}</div>
+        hint={item.name === "invested" ? t("Fraction of equity invested (1 = 100%)") : item.help ? presetText(item.help) : (item.file ? t("q.param(\"{name}\"), {file} line {line}", { name: item.name, file: item.file, line: item.line }) : t("q.param(\"{name}\")", { name: item.name }))}>{codeField(item)}</Row>)}</div>
     {!parameters.length && !errors.length && <div className="fx-paramnone">{t("None declared")}</div>}
     {walk && onWalk && combinations !== undefined && combinations > 1 && <>
       <TxParamLayer title={t("Walk-forward")} />
@@ -129,18 +153,22 @@ export function SettingsColumn({signalRun, entry, since, view, parameters, error
       </div><p className="sv-walknote">{t("Re-picks from the ranges in Code settings, {combinations} combinations a window", { combinations })}</p></>}
     {run && view && <>
       <TxParamLayer title={t("Run settings")} changed={[...changed].filter(key => !key.startsWith("param:")).length} />
-      <TxParamGroup defaultOpen={false} title={t("Account")} summary={accounts ? t("{accountsCount} venues", { accountsCount: accounts.length }) : `${run.capital.toLocaleString("en-US")} ${run.currency ?? ""}`.trim()} changed={mark("capital", "maxPosition", "accounts")}>
+      <TxParamGroup defaultOpen={false} title={t("Account")} summary={accounts ? t("{accountsCount} venues", { accountsCount: accounts.length }) : `${run.capital.toLocaleString("en-US")} ${run.currency ?? ""}`.trim()} changed={mark("capital", "currency", "maxPosition", "accounts")}>
         {accounts
           ? <><div className="qx-accounts" role="table" aria-label={t("Capital by venue")}><div role="row"><span>{t("Venue")}</span><span>{t("Balances")}</span></div>
             {accounts.map((account, index) => <div role="row" key={account.venue}><span>{account.venue}</span>
               <TxInput aria-label={t("{venue} balances", { venue: account.venue })} defaultValue={account.balances.join(", ")}
                 onBlur={event => onRun({accounts: accounts.map((other, at) => at === index ? {...other, balances: event.target.value.split(",").map(item => item.trim()).filter(Boolean)} : other)})} /></div>)}</div>
             <div className="fx-dr"><span>{t("Reported in")}</span><span className="fx-ro">{run.reportCurrency}</span></div></>
-          : <Row id="capital" label={t("Capital")} changed={changed.has("capital")} onRevert={() => restoreRun("capital")}><NumberBox label={t("Capital")} value={run.capital} unit={run.currency} onValue={next => next !== null && onRun({capital: next})} /></Row>}
+          : <><Row id="capital" label={t("Capital")} changed={changed.has("capital")} onRevert={() => restoreRun("capital")}><NumberBox label={t("Capital")} value={run.capital} unit={run.currency} onValue={next => next !== null && onRun({capital: next})} /></Row>
+            {kind === "cfd" && <Row id="currency" label={t("Account currency")} changed={changed.has("currency")} onRevert={() => restoreRun("currency")}>
+              <TxSelect aria-label={t("Account currency")} value={run.currency ?? "USD"} onChange={event => onRun({currency: event.target.value})}>
+                {["USD", "EUR", "GBP", "JPY", "CNY", "CHF", "AUD", "CAD", "HKD"].map(code => <option key={code} value={code}>{code}</option>)}
+              </TxSelect></Row>}</>}
         <Row id="maxPosition" label={t("Max position")} changed={changed.has("maxPosition")} onRevert={() => restoreRun("maxPosition")}>
           <NumberBox label={t("Max position")} value={Math.round(run.maxPosition * 10000) / 100} unit={t("% of equity")} onValue={next => next !== null && onRun({maxPosition: next / 100})} /></Row>
       </TxParamGroup>
-      {(shows("leverage") || shows("margin")) && <TxParamGroup defaultOpen={false} title={t("Exchange")} summary={kind === "stock" ? t("Reg T") : `${run.exchange.leverage}×, ${run.exchange.marginModel}`}
+      {(shows("leverage") || shows("margin")) && <TxParamGroup defaultOpen={false} title={t("Exchange")} summary={kind === "stock" ? t("Reg T") : kind === "cfd" ? `${run.exchange.leverage}×, ${run.exchange.positionMode === "hedge" ? t("Hedge") : t("One-way")}` : `${run.exchange.leverage}×, ${run.exchange.marginModel === "standard" ? t("standard") : t("leveraged")}`}
         changed={mark("exchange.leverage", "exchange.marginModel", "exchange.liquidation", "exchange.maintenancePct", "exchange.stopTrigger", "exchange.positionMode")}>
         {shows("leverage") && <Row id="leverage" label={t("Leverage")} changed={changed.has("exchange.leverage")} onRevert={() => restoreRun("exchange.leverage")}>
           <span className="qx-lev"><NumberBox label={t("Leverage")} value={run.exchange.leverage} unit="×" onValue={next => next !== null && set("exchange", "leverage", next)} />
@@ -158,21 +186,28 @@ export function SettingsColumn({signalRun, entry, since, view, parameters, error
         {shows("positionMode") && <Row id="positionMode" label={t("Position mode")} changed={changed.has("exchange.positionMode")} onRevert={() => restoreRun("exchange.positionMode")}>
           <TxSelect aria-label={t("Position mode")} value={run.exchange.positionMode} onChange={event => set("exchange", "positionMode", event.target.value)}><option value="oneway">{t("One-way")}</option><option value="hedge">{t("Hedge")}</option></TxSelect></Row>}
       </TxParamGroup>}
-      <TxParamGroup defaultOpen={false} title={t("Costs")} summary={feeSourceText(feeSource)} changed={mark("costs.feePct", "costs.makerPct", "costs.commissionBps", "costs.halfSpreadBps", "costs.impact", "costs.volumeCapPct", "costs.funding", "costs.borrowPct")}>
-        {kind === "stock"
-          ? <Row id="commission" label={t("Commission")} changed={changed.has("costs.commissionBps")} onRevert={() => restoreRun("costs.commissionBps")}><NumberBox label={t("Commission")} value={run.costs.commissionBps} unit={t("bps")} allowEmpty onValue={next => set("costs", "commissionBps", next)} /></Row>
-          : <><Row id="feePct" label={t("Taker fee")} changed={changed.has("costs.feePct")} onRevert={() => restoreRun("costs.feePct")}><NumberBox label={t("Taker fee")} value={run.costs.feePct} unit="%" allowEmpty onValue={next => set("costs", "feePct", next)} /></Row>
-            <Row id="makerPct" label={t("Maker fee")} changed={changed.has("costs.makerPct")} onRevert={() => restoreRun("costs.makerPct")}><NumberBox label={t("Maker fee")} value={run.costs.makerPct} unit="%" allowEmpty onValue={next => set("costs", "makerPct", next)} /></Row></>}
-        <Row id="halfSpread" label={t("Half spread")} changed={changed.has("costs.halfSpreadBps")} onRevert={() => restoreRun("costs.halfSpreadBps")}><NumberBox label={t("Half spread")} value={run.costs.halfSpreadBps} unit={t("bps")} onValue={next => next !== null && set("costs", "halfSpreadBps", next)} /></Row>
-        <Row id="impact" label={t("Impact")} changed={changed.has("costs.impact")} onRevert={() => restoreRun("costs.impact")}><NumberBox label={t("Impact")} value={run.costs.impact} onValue={next => next !== null && set("costs", "impact", next)} /></Row>
-        <Row id="volumeCap" label={t("Volume cap")} changed={changed.has("costs.volumeCapPct")} onRevert={() => restoreRun("costs.volumeCapPct")}><NumberBox label={t("Volume cap")} value={run.costs.volumeCapPct} unit={t("% of volume")} allowEmpty onValue={next => set("costs", "volumeCapPct", next)} /></Row>
-        {kind === "stock"
-          ? <Row id="borrow" label={t("Borrow")} changed={changed.has("costs.borrowPct")} onRevert={() => restoreRun("costs.borrowPct")}><NumberBox label={t("Borrow")} value={run.costs.borrowPct} unit={t("% a year")} onValue={next => next !== null && set("costs", "borrowPct", next)} /></Row>
-          : run.costs.funding !== undefined && <Check label={t("Funding")} checked={run.costs.funding} changed={changed.has("costs.funding")} onRevert={() => restoreRun("costs.funding")} onChange={next => set("costs", "funding", next)} />}
+      <TxParamGroup defaultOpen={false} title={t("Costs")} summary={kind === "cfd" ? `${run.costs.commissionPerLot ?? 0} ${run.currency ?? "USD"}/${t("lot")}` : feeSourceText(feeSource)} changed={mark("costs.feePct", "costs.makerPct", "costs.commissionBps", "costs.commissionPerLot", "costs.halfSpreadBps", "costs.impact", "costs.volumeCapPct", "costs.funding", "costs.borrowPct")}>
+        {kind === "cfd"
+          ? <Row id="commissionPerLot" label={t("Commission per lot")} changed={changed.has("costs.commissionPerLot")} onRevert={() => restoreRun("costs.commissionPerLot")}><NumberBox label={t("Commission per lot")} value={run.costs.commissionPerLot ?? 0} unit={run.currency ?? "USD"} onValue={next => next !== null && set("costs", "commissionPerLot", next)} /></Row>
+          : <>
+            {kind === "stock"
+              ? <Row id="commission" label={t("Commission")} changed={changed.has("costs.commissionBps")} onRevert={() => restoreRun("costs.commissionBps")}><NumberBox label={t("Commission")} value={run.costs.commissionBps} unit={t("bps")} allowEmpty onValue={next => set("costs", "commissionBps", next)} /></Row>
+              : <><Row id="feePct" label={t("Taker fee")} changed={changed.has("costs.feePct")} onRevert={() => restoreRun("costs.feePct")}><NumberBox label={t("Taker fee")} value={run.costs.feePct} unit="%" allowEmpty onValue={next => set("costs", "feePct", next)} /></Row>
+                <Row id="makerPct" label={t("Maker fee")} changed={changed.has("costs.makerPct")} onRevert={() => restoreRun("costs.makerPct")}><NumberBox label={t("Maker fee")} value={run.costs.makerPct} unit="%" allowEmpty onValue={next => set("costs", "makerPct", next)} /></Row></>}
+            <Row id="halfSpread" label={t("Half spread")} changed={changed.has("costs.halfSpreadBps")} onRevert={() => restoreRun("costs.halfSpreadBps")}><NumberBox label={t("Half spread")} value={run.costs.halfSpreadBps} unit={t("bps")} onValue={next => next !== null && set("costs", "halfSpreadBps", next)} /></Row>
+            <Row id="impact" label={t("Impact")} changed={changed.has("costs.impact")} onRevert={() => restoreRun("costs.impact")}><NumberBox label={t("Impact")} value={run.costs.impact} onValue={next => next !== null && set("costs", "impact", next)} /></Row>
+            <Row id="volumeCap" label={t("Volume cap")} changed={changed.has("costs.volumeCapPct")} onRevert={() => restoreRun("costs.volumeCapPct")}><NumberBox label={t("Volume cap")} value={run.costs.volumeCapPct} unit={t("% of volume")} allowEmpty onValue={next => set("costs", "volumeCapPct", next)} /></Row>
+            {kind === "stock"
+              ? <Row id="borrow" label={t("Borrow")} changed={changed.has("costs.borrowPct")} onRevert={() => restoreRun("costs.borrowPct")}><NumberBox label={t("Borrow")} value={run.costs.borrowPct} unit={t("% a year")} onValue={next => next !== null && set("costs", "borrowPct", next)} /></Row>
+              : run.costs.funding !== undefined && <Check label={t("Funding")} checked={run.costs.funding} changed={changed.has("costs.funding")} onRevert={() => restoreRun("costs.funding")} onChange={next => set("costs", "funding", next)} />}
+          </>}
       </TxParamGroup>
-      <TxParamGroup defaultOpen={false} title={t("Execution")} summary={run.fill === "nextOpen" ? t("next open") : t("next close")} changed={mark("fill", "shorting", "limitThroughTicks", "halted")}>
-        <Row id="fill" label={t("Fill at")} changed={changed.has("fill")} onRevert={() => restoreRun("fill")}><TxSelect aria-label={t("Fill at")} value={run.fill} onChange={event => onRun({fill: event.target.value})}>
-          <option value="nextOpen">{t("Next bar open")}</option><option value="nextClose">{t("Next bar close")}</option></TxSelect></Row>
+      <TxParamGroup defaultOpen={false} title={t("Execution")} summary={kind === "cfd" ? (run.executionMode === "m1" ? t("1-minute OHLC") : run.executionMode === "bars" ? t("Strategy bars (coarse)") : t("Real ticks")) : (run.fill === "nextOpen" ? t("next open") : t("next close"))} changed={mark("fill", "executionMode", "shorting", "limitThroughTicks", "halted")}>
+        {kind === "cfd"
+          ? <Row id="executionMode" label={t("Execution mode")} hint={t("Real ticks or 1-minute OHLC fetch missing history from Market; Strategy bars (coarse) matches directly on the strategy timeframe.")} changed={changed.has("executionMode")} onRevert={() => restoreRun("executionMode")}><TxSelect aria-label={t("Execution mode")} value={run.executionMode ?? "ticks"} onChange={event => onRun({executionMode: event.target.value})}>
+              <option value="ticks">{t("Real ticks")}</option><option value="m1">{t("1-minute OHLC")}</option><option value="bars">{t("Strategy bars (coarse)")}</option></TxSelect></Row>
+          : <Row id="fill" label={t("Fill at")} changed={changed.has("fill")} onRevert={() => restoreRun("fill")}><TxSelect aria-label={t("Fill at")} value={run.fill} onChange={event => onRun({fill: event.target.value})}>
+              <option value="nextOpen">{t("Next bar open")}</option><option value="nextClose">{t("Next bar close")}</option></TxSelect></Row>}
         {kind === "stock"
           ? <Row id="shorting" label={t("Shorting")} changed={changed.has("shorting")} onRevert={() => restoreRun("shorting")}><TxSelect aria-label={t("Shorting")} value={run.shorting} onChange={event => onRun({shorting: event.target.value})}>
             <option value="allowed">{t("Allowed")}</option><option value="off">{t("Long only")}</option></TxSelect></Row>
@@ -209,12 +244,33 @@ export function SettingsColumn({signalRun, entry, since, view, parameters, error
           <Held value={run.heldOutFrom} onChange={day => onRun({heldOutFrom: day})} />{heldMissing && !run.heldOutFrom && <span className="sv-rangeerror" role="alert">{t("Set where the held-out part starts")}</span>}</span></Row>
       </TxParamGroup>
     </>}
-    {inputs.length > 0 && <TxLinkedInputs items={inputs.map(item => ({
-      name: item.kind === "run" ? `${item.name} #${item.pinned.version}` : item.name, version: item.kind === "run" ? (signalRun?.kind === "factor" ? "values" : "predictions") : item.retired ? t("v{version} retired", { version: item.pinned.version ?? "?" }) : `v${item.pinned.version ?? "?"}`,
-      kind: item.kind === "run" ? (signalRun?.kind === "factor" ? t("Factor run, signal values") : t("Model run, test-window predictions")) : item.kind === "model" ? t("Model") : t("Factor"), pinned: item.kind === "run" ? undefined : item.pickedOn ? t("picked on data to {date}", { date: mdy(Date.parse(item.pickedOn + "T00:00:00Z")) }) : item.pinned.trainedTo ? t("trained to {date}", { date: mdy(Date.parse(item.pinned.trainedTo + "T00:00:00Z")) }) : undefined,
-      warn: item.pinned.trainedTo && !item.reads && since && since < item.pinned.trainedTo ? t("Backtest starts before this") : undefined,
-      where: item.file && item.line ? `${item.file}:${item.line}` : undefined, newer: item.newer ? `v${item.newer.version}` : undefined,
-      onOpen: item.kind === "run" ? undefined : () => item.fromRun && onOpenRun(item.fromRun), onSwitch: () => item.newer && onSwitch(item.name, item.newer.versionId),
-    }))} />}
+    {inputs.length > 0 && <>
+      <TxLinkedInputs items={inputs.map(item => ({
+        name: item.kind === "run" ? `${item.name} #${item.pinned.version}` : item.name,
+        version: item.kind === "run" ? (signalRun?.kind === "factor" ? "values" : "predictions")
+          : item.allStopped ? t("v{version} stopped", { version: item.pinned.version ?? "?" })
+          : (item.stopped || item.retired) ? t("v{version} retired", { version: item.pinned.version ?? "?" })
+          : `v${item.pinned.version ?? "?"}`,
+        kind: item.kind === "run" ? (signalRun?.kind === "factor" ? t("Factor run, signal values") : t("Model run, test-window predictions")) : item.kind === "model" ? t("Model") : t("Factor"),
+        pinned: item.kind === "run" ? undefined : item.pickedOn ? t("picked on data to {date}", { date: mdy(Date.parse(item.pickedOn + "T00:00:00Z")) }) : item.pinned.trainedTo ? t("trained to {date}", { date: mdy(Date.parse(item.pinned.trainedTo + "T00:00:00Z")) }) : undefined,
+        warn: item.allStopped ? t("All versions of this library item are stopped; values no longer update.")
+          : (item.stopped || item.retired) ? t("This version is stopped; values no longer update.")
+          : item.pinned.trainedTo && !item.reads && since && since < item.pinned.trainedTo ? t("Backtest starts before this")
+          : undefined,
+        where: item.file && item.line ? `${item.file}:${item.line}` : undefined, newer: item.newer ? `v${item.newer.version}` : undefined,
+        onOpen: item.kind === "run" ? undefined : () => item.fromRun && onOpenRun(item.fromRun), onSwitch: () => item.newer && onSwitch(item.name, item.newer.versionId),
+      }))} />
+      {inputs.some(item => item.kind !== "run" && (item.availableVersions?.length ?? 0) > 1) && <div className="tx-params-group">
+        {inputs.filter(item => item.kind !== "run" && (item.availableVersions?.length ?? 0) > 1).map(item => (
+          <Row key={`ver:${item.name}`} id={`ver:${item.name}`} label={t("{name} version", { name: item.name })} changed={false}>
+            <TxSelect aria-label={t("Version of {name}", { name: item.name })} value={item.pinned.versionId} onChange={event => onSwitch(item.name, event.target.value)}>
+              {(item.availableVersions ?? []).map(ver => (
+                <option key={ver.versionId} value={ver.versionId}>{ver.state === "delisted" || ver.state === "stopped" ? t("v{version} · Stopped", { version: ver.version }) : ver.state === "fixed" ? t("v{version} · Fixed", { version: ver.version }) : t("v{version} · Producing", { version: ver.version })}</option>
+              ))}
+            </TxSelect>
+          </Row>
+        ))}
+      </div>}
+    </>}
   </TxParams>;
 }

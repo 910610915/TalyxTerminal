@@ -71,6 +71,18 @@ output: Empty
 input: Empty
 output: boolean
 }
+"network.proxy_configure": {
+input: ProxyConfigureInput
+output: ProxySettingsView
+}
+"network.proxy_read": {
+input: Empty
+output: ProxySettingsView
+}
+"network.test_proxy": {
+input: ProxyTestInput
+output: ProxyTestResult
+}
 "notifications.channels": {
 input: Empty
 output: Channel[]
@@ -549,6 +561,42 @@ export interface InstallInput {
  * A folder holding talyx.module.json, or a zip file of one
  */
 path: string
+}
+export interface ProxyConfigureInput {
+mode: ("system" | "custom" | "direct")
+protocol?: (("http" | "socks5") | null)
+host?: (string | null)
+port?: (number | null)
+username?: (string | null)
+password?: (string | null)
+clearPassword?: boolean
+}
+export interface ProxySettingsView {
+mode: ("system" | "custom" | "direct")
+protocol: ("http" | "socks5")
+host: string
+port: number
+username: string
+passwordConfigured: boolean
+}
+export interface ProxyTestInput {
+url?: (string | null)
+mode?: (("system" | "custom" | "direct") | null)
+protocol?: (("http" | "socks5") | null)
+host?: (string | null)
+port?: (number | null)
+username?: (string | null)
+password?: (string | null)
+clearPassword?: boolean
+}
+export interface ProxyTestResult {
+ok: boolean
+mode: ("system" | "custom" | "direct")
+route?: (string | null)
+latencyMs?: (number | null)
+status?: (number | null)
+errorCode?: (("proxy_unreachable" | "proxy_auth_failed" | "timeout" | "config_error" | "network_error") | null)
+message: string
 }
 export interface Channel {
 id: string
@@ -1095,7 +1143,7 @@ action?: (string | null)
 }
 
 export const MODULE = "platform";
-export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "modules.definitions", "modules.disable", "modules.enable", "modules.install", "modules.list", "modules.reload", "modules.uninstall", "network.pac_problem", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.set", "settings.read", "settings.reset", "settings.write", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.save", "workspace.set_folder", "workspace.shown"] as const;
+export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "modules.definitions", "modules.disable", "modules.enable", "modules.install", "modules.list", "modules.reload", "modules.uninstall", "network.pac_problem", "network.proxy_configure", "network.proxy_read", "network.test_proxy", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.set", "settings.read", "settings.reset", "settings.write", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.save", "workspace.set_folder", "workspace.shown"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = [] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

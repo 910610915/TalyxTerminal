@@ -4,12 +4,15 @@ import { t } from "../i18n";
 import { useEffect, useState } from "react";
 import { TxButton, TxIcon, TxMenu, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import { chartEntry, commit, focusChart, openOverlay, shownZone, useStore } from "../store";
+import { matchesLayer } from "../engine/researchLayer";
+import { timeframeMs } from "../chart/timeframes";
+import type { ChartDocument } from "../wire";
 import { clockText, zoneLabel } from "../engine/timeZone";
 import { setTimeframe } from "./TimeframeMenu";
 import { setAuto } from "./ChartMenu";
 import type { ChartView } from "../engine/ChartView";
 import { BottomTabs } from "../bottom/BottomPanel";
-import { wheelSideways } from "./TopBar";
+import { ScrollableBar } from "./TopBar";
 
 const DAY = 86_400_000;
 const RANGES: { label: string; title: string; timeframe: string; from: (now: number) => number | null }[] = [
@@ -25,6 +28,23 @@ const RANGES: { label: string; title: string; timeframe: string; from: (now: num
 ];
 export const ZONES = ["UTC", "America/New_York", "America/Chicago", "America/Los_Angeles", "Europe/London", "Europe/Berlin", "Asia/Shanghai", "Asia/Hong_Kong", "Asia/Tokyo", "Asia/Singapore", "Australia/Sydney"];
 
+/** Keep the active chart's timeframe when clicking a range preset (e.g. 6M) while visible matching research layers use a coarser timeframe (e.g. 1d strategy overlay). */
+export function resolveRangeTimeframe(
+  document: Pick<ChartDocument, "instrument" | "series" | "layers">,
+  requestedTimeframe: string,
+): string {
+  const currentTf = document.series.timeframe ?? requestedTimeframe;
+  const activeLayers = document.layers.filter(
+    layer => layer.visible && matchesLayer(layer, document.instrument.instrumentId, document.series.adjustment),
+  );
+  if (!activeLayers.length) return requestedTimeframe;
+  const reqMs = timeframeMs(requestedTimeframe);
+  if (activeLayers.some(layer => timeframeMs(layer.timeframe) > reqMs)) {
+    return currentTf;
+  }
+  return requestedTimeframe;
+}
+
 export function BottomBar({ ctx, panelId, chartId, view }: { ctx: ModuleContext; panelId: string; chartId: string; view(): ChartView | null }) {
   const document = useStore(state => state.charts[chartId]?.chart?.document);
   const exchangeZone = useStore(state => state.charts[chartId]?.exchangeZone) ?? "UTC";
@@ -32,26 +52,33 @@ export function BottomBar({ ctx, panelId, chartId, view }: { ctx: ModuleContext;
   const auto = useStore(state => state.charts[chartId]?.autoScale);
   const [now, setNow] = useState(Date.now());
   useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, []);
-  if (!document) return <div className="chart-bottombar" />;
+  if (!document) return <div className="chart-bar-wrap chart-bottombar-wrap"><div className="chart-bottombar" /></div>;
   const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const chosen = document.display.timeZone ?? "exchange";
   const setZone = (timeZone: string) => void commit(ctx, chartId, [{ type: "display.update", patch: { timeZone } }]);
   const range = async (item: (typeof RANGES)[number]) => {
     const from = item.from(Date.now()) ?? 0;
-    if (document.series.timeframe !== item.timeframe && !await setTimeframe(ctx, panelId, item.timeframe)) return;
-    focusChart(chartId, { from, to: null, seriesId: chartEntry(chartId).chart!.document.series.seriesId });
+    const targetTf = resolveRangeTimeframe(document, item.timeframe);
+    if (document.series.timeframe !== targetTf && !await setTimeframe(ctx, panelId, targetTf)) return;
+    const updated = chartEntry(chartId).chart!.document;
+    focusChart(chartId, {
+      from,
+      to: null,
+      seriesId: updated.series.seriesId,
+      instrumentId: updated.instrument.instrumentId,
+    });
   };
   const scale = document.display.scale ?? {}, log = scale.mode === "log", percent = scale.mode === "percent";
   const adjustable = document.series.adjustment !== "not_applicable" && document.series.adjustment !== "provider_adjusted";
   const adjusted = document.series.adjustment === "split_dividend";
-  return <div className="chart-bottombar" onWheel={wheelSideways}>
+  return <ScrollableBar wrapClassName="chart-bottombar-wrap" className="chart-bottombar">
     {RANGES.map(item => <TxTooltip key={item.label} label={item.title}>
       <TxButton variant="tool" size="sm" onClick={() => void range(item)}>{item.label}</TxButton>
     </TxTooltip>)}
     <span className="chart-tb-divider" />
     <TxTooltip label={t("Go to")}><TxButton variant="tool" size="sm" aria-label={t("Go to date")} onClick={() => openOverlay(panelId, { kind: "goto", chartId })}><TxIcon name="calendar" /></TxButton></TxTooltip>
     <span className="chart-tb-divider" />
-    <BottomTabs panelId={panelId} />
+    <BottomTabs ctx={ctx} panelId={panelId} />
     <span className="chart-tb-spacer" />
     <TxMenu label={t("Time zone")} align="end" items={[
       { id: "exchange", label: t("Exchange"), detail: zoneLabel(exchangeZone, now), checked: chosen === "exchange", onSelect: () => setZone("exchange") },
@@ -66,5 +93,5 @@ export function BottomBar({ ctx, panelId, chartId, view }: { ctx: ModuleContext;
       onClick={() => void commit(ctx, chartId, [{ type: "display.update", patch: { scale: { ...scale, mode: log ? "regular" : "log" } } }])}>{t("log")}</TxButton></TxTooltip>
     <TxTooltip label={t("Toggle auto scale")}><TxButton variant="tool" size="sm" aria-pressed={auto} disabled={!view()}
       onClick={() => setAuto(view()!, chartId, !auto)}>{t("auto")}</TxButton></TxTooltip>
-  </div>;
+  </ScrollableBar>;
 }

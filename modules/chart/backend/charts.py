@@ -33,6 +33,19 @@ from .document import (
     drawing_group,
 )
 from .marketdata import Market
+
+
+def supports_price_basis(instrument: dict) -> bool:
+    """Only futures and perpetual/swap contracts carry distinct mark and index prices."""
+    return str(instrument.get("marketType") or "").lower() in ("swap", "future", "perpetual")
+
+
+def normalize_price_basis(instrument: dict, price_basis: str | None) -> str | None:
+    if price_basis is None:
+        return None
+    if price_basis in ("mark", "index") and not supports_price_basis(instrument):
+        return "last"
+    return price_basis
 from .models import ResearchLayer
 from .store import Store
 
@@ -94,7 +107,7 @@ class Charts:
 
     async def create(self, workspace: str, instrument_id: str | None, timeframe: str | None,
                      import_id: str | None, copy_of: str | None, *, indicators: list[Indicator] | None = None,
-                     layers: Sequence[ResearchLayer] = ()) -> dict:
+                     layers: Sequence[ResearchLayer] = (), price_basis: str | None = None) -> dict:
         chart_id = "chart-" + uuid.uuid4().hex[:12]
         if copy_of is not None:
             document = self.entry(workspace, copy_of).document.model_copy(update={"id": chart_id}, deep=True)
@@ -105,7 +118,9 @@ class Charts:
             extra_panes = list(dict.fromkeys(item.paneId for item in indicators or [] if item.paneId != PRICE_PANE))
             panes = [Pane(id=PRICE_PANE, height=3.0), *(Pane(id=pane_id) for pane_id in extra_panes)]
             saved_layers = [await self.prepare_layer(layer, instrument) for layer in layers]
+            normalized_basis = normalize_price_basis(instrument, price_basis)
             series = self.market.default_series(instrument, timeframe or "1d", import_id=import_id,
+                                                **({"price_basis": normalized_basis} if normalized_basis else {}),
                                                 **({"adjustment": layers[0].adjustment} if layers else {}))
             if layers:
                 ids = {layer.id for layer in layers}
@@ -150,7 +165,8 @@ class Charts:
             value = command.model_dump(mode="json", by_alias=True, exclude_unset=not whole)
             if isinstance(command, SelectionSet):
                 instrument = selected_instrument
-                if command.instrumentId and command.instrumentId != instrument["instrumentId"]:
+                instrument_changed = bool(command.instrumentId and command.instrumentId != instrument["instrumentId"])
+                if instrument_changed:
                     instrument = (await self.market.instrument(command.instrumentId))[0]
                     # Back on a research layer's instrument, the chart takes the layer's adjustment so the layer shows.
                     choice = next(({"adjustment": layer.adjustment} for layer in document.layers
@@ -162,7 +178,9 @@ class Charts:
                               "import_id": current.get("importId")}
                 choice.update({key: value for key, value in (
                     ("price_basis", command.priceBasis), ("adjustment", command.adjustment),
-                    ("adjustment_anchor", command.adjustmentAnchor)) if value is not None})
+                    ("adjustment_anchor", command.adjustmentAnchor), ("import_id", command.importId)) if value is not None})
+                if "price_basis" in choice:
+                    choice["price_basis"] = normalize_price_basis(instrument, choice["price_basis"])
                 if choice.get("adjustment_anchor") == "latest":
                     choice["adjustment_anchor"] = None
                 series = self.market.default_series(instrument, command.timeframe or selected_series["timeframe"],

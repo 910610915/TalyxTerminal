@@ -486,3 +486,32 @@ def test_an_empty_provider_balance_is_not_reported_as_a_network_problem():
     assert provider_error(empty)["code"] == "insufficient_balance"
     down = openai.InternalServerError("Unavailable", response=httpx2.Response(503, request=request), body=None)
     assert provider_error(down) == {"state": "failed", "code": "provider_error", "message": "The provider had a problem. Try again later."}
+
+
+def test_wrapped_proxy_errors_and_authenticated_proxy_url():
+    import anthropic
+    import httpx2
+    import openai
+    from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
+    from talyx_sdk.network import ProxyRoute
+
+    from modules.agent.backend.providers.errors import provider_error, transport_proxy_url
+
+    req = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
+    inner = httpx2.ProxyError("407 Proxy Authentication Required")
+
+    oa_err = openai.APIConnectionError(request=req)
+    oa_err.__cause__ = inner
+    assert provider_error(oa_err)["code"] == "network_proxy_error"
+
+    ant_err = anthropic.APIConnectionError(request=req)
+    ant_err.__context__ = inner
+    assert provider_error(ant_err)["code"] == "network_proxy_error"
+
+    goog_err = ChatGoogleGenerativeAIError("proxy failed")
+    goog_err.__cause__ = inner
+    assert provider_error(goog_err)["code"] == "network_proxy_error"
+
+    route = ProxyRoute(proxy="http://127.0.0.1:7890", username="alice", password="s3cret@pwd")
+    assert transport_proxy_url(route) == "http://alice:s3cret%40pwd@127.0.0.1:7890"
+    assert "s3cret" not in provider_error(oa_err)["message"]

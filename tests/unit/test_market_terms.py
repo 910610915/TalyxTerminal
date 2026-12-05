@@ -123,10 +123,10 @@ def test_stock_price_increment_is_the_step_at_the_latest_close(tmp_path):
             items = (await market.terms.read({"instruments": list(records.values())}))["items"]
             got = {code: item["priceIncrement"] for code, item in zip(records, items, strict=True)}
             assert got == {"AAPL": "0.0001", "00700.HK": "0.5", "00005.HK": "0.005", "01398.HK": None,
-                           "02800.HK": None}
+                           "02800.HK": "0.02"}
             reasons = {code: item["unavailable"].get("priceIncrement") for code, item in zip(records, items, strict=True)}
             assert "no daily close is stored" in reasons["01398.HK"]
-            assert "exchange traded products" in reasons["02800.HK"]
+            assert reasons["02800.HK"] is None
             assert reasons["AAPL"] is None and reasons["00700.HK"] is None
         finally:
             await market.close()

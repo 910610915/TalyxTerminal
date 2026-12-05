@@ -4,12 +4,12 @@ import { t } from "../i18n";
    one row per indicator (name, inputs, values) with show/hide, settings, source code and remove on hover. Data state only when not live. */
 import { useEffect, useState } from "react";
 import { useFeedVersion } from "./feedVersion";
-import { TxButton, TxIconButton, TxMenu, TxPopover, type ModuleContext } from "@talyx/sdk";
+import { TxButton, TxCheckbox, TxField, TxIconButton, TxInput, TxMenu, TxPopover, TxSelect, type Json, type ModuleContext } from "@talyx/sdk";
 import type { PaneRect } from "../engine/paneLayout";
 import { formatCompact, formatPrice, formatValue, shownFormat } from "../engine/precision";
 import { pineColor, scriptColor } from "../engine/pinePrimitives";
 import { commit, openSource, removeComparison, retryChart, useStore, type ChartEntry } from "../store";
-import { PRICE_PANE, type CatalogEntry, type Comparison, type Indicator } from "../wire";
+import { PRICE_PANE, type CatalogEntry, type Comparison, type FootprintSettings, type Indicator, type ProblemRemedy } from "../wire";
 import { comparisonColor } from "../engine/theme";
 import { timeframeLabel } from "./timeframes";
 
@@ -36,18 +36,41 @@ function connectionLabel(state: string | undefined, delayMinutes?: number | null
   }
 }
 
+/** Format instrument title cleanly, guarding against empty strings or upstream encoding mojibake while keeping code + localized name visible. */
+export function formatInstrumentTitle(instrument: { name?: string | null; displaySymbol: string }): string {
+  const raw = (instrument.name ?? "").trim();
+  const display = instrument.displaySymbol;
+  if (!raw || raw === display) return display;
+  if (/[\u0000-\u001f\uFFFD]/.test(raw) || /^\?+$/.test(raw) || /[\u00C0-\u00FF]{3,}/.test(raw)) {
+    return display;
+  }
+  if (/^\d{4,6}\.[A-Z]{2}$/.test(display) && !raw.includes(display)) {
+    return `${raw} (${display})`;
+  }
+  return raw;
+}
+
 export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { ctx: ModuleContext; panelId: string; chartId: string; onIndicatorSettings(id: string): void; rects: Map<string, PaneRect> }) {
   const entry = useStore(state => state.charts[chartId]);
   const catalog = useStore(state => state.catalog);
   const [expanded, setExpanded] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [fpOpen, setFpOpen] = useState(false);
+  const [remedyBusy, setRemedyBusy] = useState(false);
   const version = useFeedVersion(entry);
   const status = entry?.status;
   const quiet = quietLabel(status?.state, status?.delayMinutes);
   const [shown, show] = useState("");
   const [stalled, stall] = useState(false);
   const connecting = status?.state === "connecting" || status?.state === "recovering";
+  const seriesKey = entry?.chart?.document.series.seriesId;
+  const barCount = entry?.feed.bars.time.length ?? 0;
+  useEffect(() => {
+    setInfoOpen(false);
+    setFpOpen(false);
+    setExpanded(false);
+  }, [seriesKey]);
   useEffect(() => {
     show("");
     stall(false);
@@ -55,10 +78,10 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
     const age = Date.now() - status!.since;
     const timers: ReturnType<typeof setTimeout>[] = [];
     if (quiet) timers.push(setTimeout(() => show(quiet), Math.max(0, 3000 - age)));
-    // Still not live after 30 s: most likely the network or proxy, which the user can act on.
-    if (connecting) timers.push(setTimeout(() => stall(true), Math.max(0, 30_000 - age)));
+    // Still not live after 30 s with no bars loaded: most likely the network or proxy, which the user can act on.
+    if (connecting && barCount === 0) timers.push(setTimeout(() => stall(true), Math.max(0, 30_000 - age)));
     return () => timers.forEach(clearTimeout);
-  }, [quiet, connecting, status?.since]);
+  }, [quiet, connecting, status?.since, barCount]);
   if (!entry?.chart) return null;
   const { document } = entry.chart, feed = entry.feed, bars = feed.bars;
   const count = bars.time.length;
@@ -70,9 +93,24 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
   const previous = index > 0 ? bars.close[index - 1] : null;
   const change = index >= 0 && previous !== null ? bars.close[index] - previous : null;
   const problem = status?.problem;
-  // A series that stopped always says why; a live one only for what the user can act on (a program to open, the network).
-  const sourceFailure = problem && (status?.state === "failed" || problem.program || problem.code === "network_unreachable") ? problem : null;
-  const unreachable = stalled && connecting ? t("Can't reach {Source}. Check your network or proxy.", { Source: document.instrument.venueName ?? document.instrument.venueId }) : "";
+  const remedy = problem?.remedy ?? null;
+  const runRemedy = (item: ProblemRemedy) => {
+    if (remedyBusy) return;
+    setRemedyBusy(true);
+    void ctx.actions.call(item.action, (item.input ?? {}) as Json)
+      .then(() => { setInfoOpen(false); retryChart(ctx, chartId); })
+      .catch(() => undefined)
+      .finally(() => setRemedyBusy(false));
+  };
+  // A series that stopped always says why; once live/loaded with bars, stale network_unreachable notices clear immediately.
+  const healthy = status?.state === "live" || status?.state === "delayed" || status?.state === "history_only" || status?.state === "market_closed";
+  const sourceFailure = problem && (
+    status?.state === "failed"
+    || problem.program
+    || problem.remedy
+    || (!healthy && count === 0 && problem.code === "network_unreachable")
+  ) ? problem : null;
+  const unreachable = !healthy && count === 0 && stalled && connecting ? t("Can't reach {Source}. Check your network or proxy.", { Source: document.instrument.venueName ?? document.instrument.venueId }) : "";
   const issue = sourceFailure?.message || unreachable || (entry.error ? t("That didn't go through") : "");
   const details = [...new Set([sourceFailure?.message, entry.error && t("That didn't go through"), shown === quiet && quiet].filter(Boolean))];
   const more = details.length > 1 ? <TxButton variant="quiet" size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>+{details.length - 1}</TxButton> : null;
@@ -80,8 +118,14 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
   const hover = status?.state === "recovering" && lastUpdate
     ? t.c("last update", "{time}", { time: new Date(lastUpdate).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", hour12:false}) })
     : undefined;
+  const isCfd = document.instrument.marketType === "cfd";
+  const isCn = (document.instrument.venueId ?? "").toUpperCase() === "CN";
+  const isFootprint = document.chartType === "footprint";
+  const fpSettings: FootprintSettings = document.display.footprint ?? {};
+  const updateFootprint = (patch: Partial<FootprintSettings>) =>
+    void commit(ctx, chartId, [{ type: "display.update", patch: { footprint: { ...fpSettings, ...patch } } }]);
   const row = (indicator: Indicator) => <IndicatorRow key={indicator.id} ctx={ctx} panelId={panelId} chartId={chartId} entry={entry} indicator={indicator} index={index} precision={precision}
-    arguments={shows.indicatorArguments} values={shows.indicatorValues}
+    arguments={shows.indicatorArguments} values={shows.indicatorValues} isCfd={isCfd}
     definition={catalog?.find(item => item.source === indicator.definition.source && item.id === indicator.definition.id)} onSettings={() => onIndicatorSettings(indicator.id)} />;
   // TradingView: an indicator in its own pane has its legend at that pane's top left; clip to each pane's height.
   const panes = document.panes.filter(pane => pane.id !== PRICE_PANE && rects.has(pane.id));
@@ -103,7 +147,7 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
       <span className="chart-legend-head">
         {shows.title && <TxPopover open={infoOpen} onOpenChange={setInfoOpen} label={t("Data & connection")}
           trigger={<TxButton variant="quiet" size="sm" className="chart-legend-title chart-legend-title-btn">
-            {(document.instrument.name ?? document.instrument.displaySymbol)} · {timeframeLabel(document.series.timeframe!)} · {(document.instrument.venueName ?? document.instrument.venueId)}
+            {formatInstrumentTitle(document.instrument)} · {timeframeLabel(document.series.timeframe!)} · {(document.instrument.venueName ?? document.instrument.venueId)}
           </TxButton>}>
           <div className="chart-conn-pop">
             <div className="chart-conn-row"><span>{t("Status")}</span><span>{connectionLabel(status?.state, status?.delayMinutes)}</span></div>
@@ -112,9 +156,66 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
             <div className="chart-conn-row"><span>{t("Bars")}</span><span>{count.toLocaleString()} ({rangeText})</span></div>
             {lastUpdate && <div className="chart-conn-row"><span>{t("Last update")}</span><span>{new Date(lastUpdate).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}</span></div>}
             {issue && <div className="chart-conn-issue">{issue}</div>}
-            {(status?.state === "failed" || stalled) && <div className="chart-conn-actions">
-              <TxButton size="sm" onClick={() => { setInfoOpen(false); retryChart(ctx, chartId); }}>{t("Retry")}</TxButton>
+            {(remedy || status?.state === "failed" || stalled) && <div className="chart-conn-actions">
+              {remedy && <TxButton size="sm" variant="primary" loading={remedyBusy} onClick={() => runRemedy(remedy)}>{remedy.label}</TxButton>}
+              {(status?.state === "failed" || stalled) && <TxButton size="sm" onClick={() => { setInfoOpen(false); retryChart(ctx, chartId); }}>{t("Retry")}</TxButton>}
             </div>}
+          </div>
+        </TxPopover>}
+        {(document.series.priceBasis === "mark" || document.series.priceBasis === "index") && (
+          <span className="chart-basis-tag">{document.series.priceBasis === "mark" ? t("Mark") : t("Index")}</span>
+        )}
+        {isFootprint && <TxPopover open={fpOpen} onOpenChange={setFpOpen} label={t("Footprint settings")}
+          trigger={<TxIconButton size="sm" icon="settings" label={t("Footprint settings")} />}>
+          <div className="chart-form chart-fp-pop">
+            <TxField label={t("Data source")} layout="inline">
+              <TxSelect aria-label={t("Data source")} value={fpSettings.mode ?? "auto"}
+                onChange={e => updateFootprint({ mode: e.target.value as FootprintSettings["mode"] })}>
+                <option value="auto">{t("Auto")}</option>
+                <option value="trades">{t("Real trades only")}</option>
+              </TxSelect>
+            </TxField>
+            <TxField label={t("Cells")} layout="inline">
+              <TxSelect aria-label={t("Cells")} value={fpSettings.cluster ?? "bidAsk"}
+                onChange={e => updateFootprint({ cluster: e.target.value as FootprintSettings["cluster"] })}>
+                <option value="bidAsk">{isCn ? t("At bid × at ask") : t("Bid × ask")}</option>
+                <option value="delta">{t("Delta")}</option>
+                <option value="profile">{t("Volume profile")}</option>
+                <option value="deltaProfile">{t("Delta profile")}</option>
+              </TxSelect>
+            </TxField>
+            <TxField label={t("Price step")} layout="inline">
+              <TxInput aria-label={t("Price step")} type="number" min="0" step="any" placeholder={t("Auto")}
+                value={fpSettings.step ?? ""}
+                onChange={e => {
+                  const v = Number(e.target.value);
+                  updateFootprint({ step: e.target.value === "" || !Number.isFinite(v) || v <= 0 ? null : v });
+                }} />
+            </TxField>
+            <TxCheckbox label={t("Show OHLC bar")} checked={fpSettings.showCandle !== false}
+              onCheckedChange={showCandle => updateFootprint({ showCandle })} />
+            <TxCheckbox label={t("Point of control")} checked={fpSettings.poc !== false}
+              onCheckedChange={poc => updateFootprint({ poc })} />
+            <TxCheckbox label={t("Stacked imbalance")} checked={fpSettings.stacked !== false}
+              onCheckedChange={stacked => updateFootprint({ stacked })} />
+            {fpSettings.stacked !== false && <>
+              <TxField label={t("Imbalance ratio")} layout="inline">
+                <TxInput aria-label={t("Imbalance ratio")} type="number" min="1.1" max="50" step="0.5"
+                  value={fpSettings.imbalanceRatio ?? 3}
+                  onChange={e => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v) && v >= 1.1) updateFootprint({ imbalanceRatio: v });
+                  }} />
+              </TxField>
+              <TxField label={t("Stacked levels")} layout="inline">
+                <TxInput aria-label={t("Stacked levels")} type="number" min="2" max="20" step="1"
+                  value={fpSettings.minImbalanceRun ?? 3}
+                  onChange={e => {
+                    const v = Math.round(Number(e.target.value));
+                    if (Number.isFinite(v) && v >= 2) updateFootprint({ minImbalanceRun: v });
+                  }} />
+              </TxField>
+            </>}
           </div>
         </TxPopover>}
         {/* Not live while it looks live (reconnecting, delayed): orange; a closed market or history only: grey. */}
@@ -124,14 +225,21 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
         {([t("O"), t("H"), t("L"), t("C")] as const).map((key, at) => <span key={key}><span className="chart-legend-key">{key}</span>{formatPrice([bars.open, bars.high, bars.low, bars.close][at][index], precision)}</span>)}
       </span>}
       {shows.change && index >= 0 && change !== null && <span className="chart-legend-values" data-direction={up ? "up" : "down"}>{change >= 0 ? "+" : ""}{formatPrice(change, precision)} ({change >= 0 ? "+" : ""}{(change / previous! * 100).toFixed(2)}%)</span>}
-      {shows.volume && !hasVolumeIndicator && index >= 0 && bars.volume[index] !== null && <span className="chart-legend-values"><span className="chart-legend-key">{t("Vol")}</span>{formatCompact(bars.volume[index]!)}</span>}
+      {shows.volume && !hasVolumeIndicator && index >= 0 && bars.volume[index] !== null && <span className="chart-legend-values"><span className="chart-legend-key">{isCfd ? t("Tick volume") : t("Vol")}</span>{formatCompact(bars.volume[index]!)}</span>}
     </div>
+    {isFootprint && entry.footprintDegraded === "zoom" && <div className="chart-legend-row chart-muted chart-fp-note">{t("Zoom in to show footprint numbers")}</div>}
+    {isFootprint && entry.footprintLoading && entry.footprintDegraded !== "zoom" && <div className="chart-legend-row chart-muted chart-fp-note">{t("Loading…")}</div>}
+    {isFootprint && !entry.footprintLoading && entry.footprintDegraded === "no_trades" && <div className="chart-legend-row chart-muted chart-fp-note">
+      {(fpSettings.mode ?? "auto") === "trades" ? t("No tick data — switch to Auto or download ticks") : t("No footprint data for this timeframe")}
+    </div>}
     {issue && <div className="chart-legend-row chart-data-state" data-state="failed" role="alert" title={[sourceFailure?.status && ("HTTP " + sourceFailure.status), entry.error].filter(Boolean).join("\n") || undefined}>
       <span>{issue}</span>
-      {sourceFailure && (sourceFailure.code === "unauthorized" || sourceFailure.status === 402)
-        ? <TxButton variant="quiet" size="sm" onClick={() => ctx.platform.settings.open("market.sources")}>{t("Data sources")}</TxButton>
-        : !sourceFailure?.program && !["not_found", "unsupported", "network_unreachable"].includes(sourceFailure?.code ?? "") &&
-          <TxButton variant="quiet" size="sm" onClick={() => !sourceFailure && !unreachable && entry.retryOperation ? entry.retryOperation() : retryChart(ctx, chartId)}>{t("Retry")}</TxButton>}
+      {remedy
+        ? <TxButton variant="quiet" size="sm" loading={remedyBusy} onClick={() => runRemedy(remedy)}>{remedy.label}</TxButton>
+        : sourceFailure && (sourceFailure.code === "unauthorized" || sourceFailure.status === 402)
+          ? <TxButton variant="quiet" size="sm" onClick={() => ctx.platform.settings.open("market.sources")}>{t("Data sources")}</TxButton>
+          : !sourceFailure?.program && !["not_found", "unsupported", "network_unreachable"].includes(sourceFailure?.code ?? "") &&
+            <TxButton variant="quiet" size="sm" onClick={() => !sourceFailure && !unreachable && entry.retryOperation ? entry.retryOperation() : retryChart(ctx, chartId)}>{t("Retry")}</TxButton>}
       {more}
     </div>}
     {expanded && more && <div className="chart-data-state">{details.slice(1).map((text, i) => <div key={i}>{text}</div>)}</div>}
@@ -156,16 +264,44 @@ function ComparisonRow({ ctx, chartId, entry, comparison, color, index }: { ctx:
   </div>;
 }
 
-function IndicatorRow({ ctx, panelId, chartId, entry, indicator, index, precision: pricePrecision, arguments: showArguments, values: showValues, definition, onSettings }: {
-  ctx: ModuleContext; panelId: string; chartId: string; entry: ChartEntry; indicator: Indicator; index: number; precision: number; arguments: boolean; values: boolean;
+function IndicatorRow({ ctx, panelId, chartId, entry, indicator, index, precision: pricePrecision, arguments: showArguments, values: showValues, isCfd, definition, onSettings }: {
+  ctx: ModuleContext; panelId: string; chartId: string; entry: ChartEntry; indicator: Indicator; index: number; precision: number; arguments: boolean; values: boolean; isCfd: boolean;
   definition: CatalogEntry | undefined; onSettings(): void;
 }) {
   const data = entry.feed.indicators.get(indicator.id), error = entry.indicatorErrors[indicator.id];
-  const inputs = definition?.inputs.filter(input => !["source", "color", "bool", "time"].includes(input.type))
-    .map(input => indicator.params[input.id] ?? input.default)
-    .filter(value => value !== null && value !== undefined).join(" ");
-  const plots = (data?.meta ?? []).filter(meta => meta.kind === "plot" && meta.display !== "none" && indicator.styles[meta.id]?.visible !== false);
+  const isHeatmap = indicator.definition.source === "builtin" && indicator.definition.id === "liquidity_heatmap";
+  const isDeltaOrCvd = indicator.definition.source === "builtin" && (indicator.definition.id === "cvd" || indicator.definition.id === "delta");
+  const isTicksOnly = isDeltaOrCvd && indicator.params.mode === "ticks";
+  const ticksOnlyMissing = isTicksOnly && indicator.visible && Boolean(
+    data && (data.values[indicator.definition.id]?.some(v => v === null || v === undefined) ?? false),
+  );
+  const heatmapNote = isHeatmap && indicator.visible
+    ? entry.heatmapState === "loading"
+      ? t("Loading order-book depth…")
+      : entry.heatmapState === "unsupported"
+        ? t("No order book depth for this instrument")
+        : entry.heatmapState === "daily"
+          ? t("Switch to a minute timeframe to view")
+          : entry.heatmapState === "no_data"
+            ? t("No historical order-book data for this span")
+            : null
+    : null;
+  const inputs = isHeatmap
+    ? ""
+    : definition?.inputs.filter(input => !["source", "color", "bool", "time"].includes(input.type))
+        .map(input => {
+          const raw = indicator.params[input.id] ?? input.default;
+          if (raw === null || raw === undefined) return null;
+          return input.type === "enum" ? indicatorLabel(indicator.definition.source, String(raw)) : raw;
+        })
+        .filter(value => value !== null && value !== undefined).join(" ");
+  const plots = isHeatmap
+    ? []
+    : (data?.meta ?? []).filter(meta => meta.kind === "plot" && meta.display !== "none" && indicator.styles[meta.id]?.visible !== false);
   const precision = definition?.overlay ? pricePrecision : 2;
+  const displayName = indicator.name ?? (isCfd && indicator.definition.source === "builtin" && indicator.definition.id === "volume"
+    ? t("Tick volume")
+    : indicatorLabel(indicator.definition.source, definition?.shortTitle ?? indicator.definition.id));
   const actions = <span className="chart-legend-actions">
     <TxIconButton size="sm" icon={indicator.visible ? "eye" : "eye-off"} label={indicator.visible ? t("Hide") : t("Show")} onClick={() => void commit(ctx, chartId, [{ type: "indicator.update", id: indicator.id, patch: { visible: !indicator.visible } }])} />
     <TxIconButton size="sm" icon="settings" label={t("Settings")} onClick={onSettings} />
@@ -179,14 +315,23 @@ function IndicatorRow({ ctx, panelId, chartId, entry, indicator, index, precisio
   </span>;
   // TradingView: the actions appear after the name on hover; the values follow and drop first when the chart is narrow.
   return <div className="chart-legend-row chart-legend-indicator chart-legend-fit" data-hidden={!indicator.visible}>
-    <span className="chart-legend-head"><span className="chart-legend-name">{indicator.name ?? indicatorLabel(indicator.definition.source, definition?.shortTitle ?? indicator.definition.id)}{showArguments && inputs ? ` ${inputs}` : ""}</span></span>
+    <span className="chart-legend-head"><span className="chart-legend-name">{displayName}{showArguments && inputs ? ` ${inputs}` : ""}</span></span>
     {actions}
     {error ? <span className="chart-legend-error" title={error.message}>{error.message}</span>
-      : showValues && indicator.visible && index >= 0 && <span className="chart-legend-values">{plots.map(meta => {
-        const value = data!.values[meta.id]?.[index];
-        const color = indicator.styles[meta.id]?.color ?? pineColor(scriptColor(meta.dynamic ? data!.colors[meta.id]?.[index] : undefined, meta.color)) ?? undefined;
-        return <span key={meta.id} style={{ color }}>{value === null || value === undefined ? "∅" : formatValue(value, meta.format, meta.precision ?? precision)}</span>;
-      })}</span>}
+      : heatmapNote ? <span className="chart-muted chart-of-note">{heatmapNote}</span>
+      : <>
+          {showValues && indicator.visible && index >= 0 && <span className="chart-legend-values">{plots.map(meta => {
+            const rawVal = data!.values[meta.id]?.[index];
+            const isBuiltinVolume = indicator.definition.source === "builtin" && indicator.definition.id === "volume" && meta.id === "volume";
+            const fallbackVol = isBuiltinVolume ? entry.feed.bars.volume[index] : undefined;
+            const value = rawVal !== null && rawVal !== undefined
+              ? rawVal
+              : (typeof fallbackVol === "number" && Number.isFinite(fallbackVol) ? fallbackVol : rawVal);
+            const color = indicator.styles[meta.id]?.color ?? pineColor(scriptColor(meta.dynamic ? data!.colors[meta.id]?.[index] : undefined, meta.color)) ?? undefined;
+            return <span key={meta.id} style={{ color }}>{value === null || value === undefined ? "∅" : formatValue(value, meta.format, meta.precision ?? precision)}</span>;
+          })}</span>}
+          {ticksOnlyMissing && <span className="chart-muted chart-of-note">{t("No ticks for historical span")}</span>}
+        </>}
   </div>;
 }
 

@@ -46,6 +46,7 @@ create table if not exists catalogs(venue text not null, family text not null, s
   loaded_at integer, revision text, primary key(venue, family));
 create table if not exists segments(venue text not null, family text not null, native text not null,
   value text not null, primary key(venue, family, native));
+create table if not exists instrument_meta(id text primary key, industry text);
 create virtual table if not exists names_prefix using fts5(id unindexed, name, prefix='1 2 3');
 create virtual table if not exists names_tri using fts5(id unindexed, name, tokenize='trigram');
 """
@@ -112,6 +113,48 @@ class IdentityStore:
         return [{"code": c, "from": None if s is None else str(s), "until": None if e is None else str(e),
                  "otherInstrumentId": o, "claimedBy": by, "reason": r} for c, s, e, o, by, r in rows][:50]
 
+    def industry(self, instrument_id: str) -> str:
+        target = self.survivor(instrument_id) or instrument_id
+        row = self.db().execute("select industry from instrument_meta where id=?", (target,)).fetchone()
+        return str(row[0]) if row and row[0] else ""
+
+    def industries(self, instrument_ids: list[str] | None = None) -> dict[str, str]:
+        db = self.db()
+        if instrument_ids is None:
+            rows = db.execute("select id, industry from instrument_meta where industry is not null and industry != ''").fetchall()
+            return {iid: str(ind) for iid, ind in rows}
+        out: dict[str, str] = {}
+        for i in range(0, len(instrument_ids), 500):
+            chunk = instrument_ids[i:i + 500]
+            qs = ",".join("?" for _ in chunk)
+            rows = db.execute(
+                f"select id, industry from instrument_meta where id in ({qs}) and industry is not null and industry != ''",
+                chunk,
+            ).fetchall()
+            for iid, ind in rows:
+                out[iid] = str(ind)
+        return out
+
+    def set_industries(self, mapping: dict[str, str]) -> int:
+        pairs = [(iid, str(ind).strip()) for iid, ind in mapping.items() if iid and ind and str(ind).strip()]
+        if not pairs:
+            return 0
+        with self._write:
+            db = self.db()
+            db.execute("begin")
+            try:
+                db.executemany(
+                    "insert into instrument_meta(id, industry) values(?,?) "
+                    "on conflict(id) do update set industry=excluded.industry",
+                    pairs,
+                )
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+        self.revision = now_ns()
+        return len(pairs)
+
     # ── writes ──────────────────────────────────────────────────────────────
 
     def _put(self, db, record: dict, *, kind: str, market: str, code: str) -> None:
@@ -138,9 +181,14 @@ class IdentityStore:
 
     def find_code(self, market: str, code: str, at: int | None = None) -> str | None:
         at = now_ns() if at is None else at
-        rows = self.db().execute(
-            "select id from codes where market=? and code=? collate nocase and start<=? and (end is null or end>?) "
-            "order by start desc", (market, code, at, at)).fetchall()
+        if market.lower().startswith("mt5:"):
+            rows = self.db().execute(
+                "select id from codes where market=? collate nocase and code=? collate nocase and start<=? "
+                "and (end is null or end>?) order by start desc", (market, code, at, at)).fetchall()
+        else:
+            rows = self.db().execute(
+                "select id from codes where market=? and code=? collate nocase and start<=? and (end is null or end>?) "
+                "order by start desc", (market, code, at, at)).fetchall()
         return self.survivor(rows[0][0]) if rows else None
 
     def code_holders(self, market: str, code: str) -> list[tuple[int, int | None, str]]:
@@ -195,8 +243,9 @@ class IdentityStore:
                 matches = [p for p in periods.get(code.upper(), []) if p[1] <= moment and (p[2] is None or p[2] > moment)]
                 return survivor(max(matches, key=lambda p: p[1])[3]) if matches else None
 
-            puts, code_updates, code_inserts, key_inserts = [], [], [], []
-            names, renamed = {}, []
+            puts, code_updates, code_inserts, key_inserts, meta_inserts = [], [], [], [], []
+            names, renamed, alias_inserts = {}, [], []
+            zh_dict: dict[str, str] | None = None
             for row in rows:
                 code = row["code"]
                 until = int(row["codeUntil"]) if row.get("codeUntil") else None
@@ -225,6 +274,17 @@ class IdentityStore:
                     if previous and previous.get("name") and instrument_id not in names:
                         renamed.append((instrument_id,))
                     names[instrument_id] = record["name"]
+                if row.get("aliasKeys"):
+                    if zh_dict is None:
+                        zh_path = Path(__file__).resolve().parent.parent / "locales" / "zh-CN.json"
+                        try:
+                            zh_dict = json.loads(zh_path.read_text(encoding="utf-8")) if zh_path.is_file() else {}
+                        except (OSError, ValueError):
+                            zh_dict = {}
+                    for akey in row.get("aliasKeys") or ():
+                        tr_zh = zh_dict.get(akey)
+                        if isinstance(tr_zh, str) and tr_zh and tr_zh != record.get("name"):
+                            alias_inserts.append((instrument_id, tr_zh))
                 existing = [p for p in periods.get(code.upper(), []) if p[3] == instrument_id]
                 if existing:
                     period = existing[0]
@@ -243,6 +303,9 @@ class IdentityStore:
                     key_inserts.append((source, row["sourceKey"], start or -FAR, instrument_id, until))
                 for name, key in (row.get("externalIds") or {}).items():
                     key_inserts.append((name, key, -FAR, instrument_id, None))
+                ind = str(row.get("industry") or row.get("sector") or "").strip()
+                if ind and ind != "-":
+                    meta_inserts.append((instrument_id, ind))
                 ids.append(instrument_id)
             db.execute("begin")
             try:
@@ -250,10 +313,22 @@ class IdentityStore:
                     "insert into instruments(id, kind, market, code, name, asset_class, active, record, created) "
                     "values(?,?,?,?,?,?,?,?,?) on conflict(id) do update set code=excluded.code, name=excluded.name, "
                     "asset_class=excluded.asset_class, active=excluded.active, record=excluded.record", puts)
+                if meta_inserts:
+                    db.executemany(
+                        "insert into instrument_meta(id, industry) values(?,?) "
+                        "on conflict(id) do update set industry=excluded.industry",
+                        meta_inserts,
+                    )
                 db.executemany("delete from names_prefix where id=?", renamed)
                 db.executemany("delete from names_tri where id=?", renamed)
                 db.executemany("insert into names_prefix(id, name) values(?,?)", names.items())
                 db.executemany("insert into names_tri(id, name) values(?,?)", names.items())
+                if alias_inserts:
+                    seen_aliases = set(names.items())
+                    extra_aliases = [pair for pair in dict.fromkeys(alias_inserts) if pair not in seen_aliases]
+                    if extra_aliases:
+                        db.executemany("insert into names_prefix(id, name) values(?,?)", extra_aliases)
+                        db.executemany("insert into names_tri(id, name) values(?,?)", extra_aliases)
                 db.executemany("update codes set start=?, end=?, name=coalesce(?, name) where rowid=?", code_updates)
                 db.executemany("insert into codes(market, code, start, end, id, name) values(?,?,?,?,?,?)", code_inserts)
                 db.executemany("insert or ignore into source_keys(source, key, start, id, end) values(?,?,?,?,?)",
@@ -276,17 +351,193 @@ class IdentityStore:
             current = row["code"]
         record = {
             "instrumentId": instrument_id, "identityVersion": 2, "venueId": market, "symbol": current,
-            "displaySymbol": current, "marketType": "spot", "assetClass": asset, "base": None, "quote": None,
-            "settle": None, "contractOrientation": "none", "contractSize": None, "expiry": None, "strike": None,
-            "optionSide": None, "underlyingSymbol": None, "retiredAt": None, "calendarId": row.get("calendarId") or calendar,
+            "displaySymbol": row.get("displaySymbol") or current,
+            "marketType": row.get("marketType") or (previous or {}).get("marketType") or "spot",
+            "assetClass": asset, "base": row.get("base"), "quote": row.get("quote"),
+            "settle": None, "contractOrientation": "none", "contractSize": row.get("contractSize"),
+            "expiry": None, "strike": None,
+            "optionSide": None, "underlyingSymbol": None, "retiredAt": None,
+            "calendarId": row.get("calendarId") or (previous or {}).get("calendarId") or calendar,
             "adjustmentEligible": asset in ("equity", "fund"),
             "name": row.get("name") or (previous or {}).get("name"),
             "currency": row.get("currency") or codes_module.MARKET_CURRENCIES.get(market),
             "securityType": row.get("securityType"), "mic": row.get("mic"),
+            "nativeId": row.get("nativeId") or (previous or {}).get("nativeId"),
             "listedFrom": (previous or {}).get("listedFrom") or row.get("listedFrom"),
             "delistedAt": None if active else row.get("delistedAt"), "active": active,
         }
         return {key: value for key, value in record.items() if value is not None or key in _REQUIRED_NULLS}
+
+    def seed_builtin_precious_metals(self, store=None) -> list[str]:
+        """Ensure built-in FX:XAUUSD and FX:XAGUSD exist, migrating legacy (FX, XAUUSD=X)/(FX, XAGUSD=X) in place.
+
+        Preserves any legacy ``vi2_*`` instrumentId, updates its primary code to XAUUSD/XAGUSD with
+        ``assetClass="precious_metal"`` and ``calendarId="FX_24_5"``, and keeps ``XAUUSD=X``/``XAGUSD=X``
+        as an alias without deleting old cached yfinance series files (those clear on first dukascopy write).
+        When ``store`` is given and a separate ``existing_id`` merges into ``legacy_id``, moves or removes
+        ``existing_id``'s stored series so no orphan Parquet directory remains on disk.
+        """
+        import dataclasses
+
+        from .network import translate_in
+        from .sources.precious import PRECIOUS_LISTINGS
+
+        ids: list[str] = []
+        merges: list[tuple[str, str]] = []
+        now = now_ns()
+        zh_path = Path(__file__).resolve().parent.parent / "locales" / "zh-CN.json"
+        zh_dict: dict[str, str] = {}
+        try:
+            zh_dict = json.loads(zh_path.read_text(encoding="utf-8")) if zh_path.is_file() else {}
+        except (OSError, ValueError):
+            zh_dict = {}
+        with self._write:
+            db = self.db()
+            db.execute("begin")
+            try:
+                for item in PRECIOUS_LISTINGS:
+                    code = item["code"]
+                    legacy = item["legacyCode"]
+                    existing_id = self.find_code("FX", code)
+                    legacy_id = self.find_code("FX", legacy)
+                    instrument_id = legacy_id or existing_id or new_listing_id()
+                    previous = self.record(instrument_id) if (legacy_id or existing_id) else None
+                    record = {
+                        "instrumentId": instrument_id,
+                        "identityVersion": 2,
+                        "venueId": "FX",
+                        "symbol": code,
+                        "displaySymbol": code,
+                        "marketType": "spot",
+                        "assetClass": "precious_metal",
+                        "base": item["base"],
+                        "quote": item["quote"],
+                        "settle": None,
+                        "contractOrientation": "none",
+                        "contractSize": None,
+                        "expiry": None,
+                        "strike": None,
+                        "optionSide": None,
+                        "underlyingSymbol": None,
+                        "retiredAt": None,
+                        "calendarId": item["calendarId"],
+                        "adjustmentEligible": False,
+                        "name": item["name"],
+                        "currency": item["currency"],
+                        "listedFrom": (previous or {}).get("listedFrom"),
+                        "active": True,
+                    }
+                    record = {k: v for k, v in record.items() if v is not None or k in _REQUIRED_NULLS}
+                    self._put(db, record, kind="listing", market="FX", code=code)
+                    # Index localized search aliases (e.g. zh-CN Gold/Silver) while keeping canonical English record name.
+                    aliases: list[str] = []
+                    for akey in item.get("aliasKeys") or ():
+                        tr_zh = zh_dict.get(akey) or translate_in("zh-CN", akey)
+                        if isinstance(tr_zh, str) and tr_zh and tr_zh != item["name"] and tr_zh not in aliases:
+                            aliases.append(tr_zh)
+                    if aliases:
+                        existing_names = {
+                            r[0] for r in db.execute("select name from names_prefix where id=?", (instrument_id,)).fetchall()
+                        }
+                        for alias in aliases:
+                            if alias not in existing_names:
+                                db.execute("insert into names_prefix(id, name) values(?,?)", (instrument_id, alias))
+                                db.execute("insert into names_tri(id, name) values(?,?)", (instrument_id, alias))
+                    self._add_code(db, instrument_id, "FX", code, -FAR, None, item["name"], now)
+                    self._add_code(db, instrument_id, "FX", legacy, -FAR, None, item["name"], now)
+                    # If both a separate legacy_id and existing_id existed, redirect existing_id to legacy_id.
+                    if legacy_id and existing_id and legacy_id != existing_id:
+                        db.execute("update codes set id=? where id=?", (legacy_id, existing_id))
+                        db.execute("update source_keys set id=? where id=?", (legacy_id, existing_id))
+                        db.execute("update instruments set merged_into=? where id=?", (legacy_id, existing_id))
+                        db.execute("update instruments set merged_into=? where merged_into=?", (legacy_id, existing_id))
+                        db.execute("delete from names_prefix where id=?", (existing_id,))
+                        db.execute("delete from names_tri where id=?", (existing_id,))
+                        merges.append((existing_id, legacy_id))
+                    ids.append(instrument_id)
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+        if store is not None and merges:
+            for old_id, survivor_id in merges:
+                for key in list(store.keys(old_id, environment=None)):
+                    target = dataclasses.replace(key, instrument_id=survivor_id)
+                    theirs = store.pointer(key)
+                    mine = store.pointer(target)
+                    keep_theirs = (
+                        mine is None
+                        or not mine.get("parts")
+                        or (theirs is not None and theirs.get("source") == "dukascopy" and mine.get("source") != "dukascopy")
+                    )
+                    if keep_theirs:
+                        store.move(key, target)
+                    else:
+                        store.delete(key)
+                old_dir = store.root / old_id
+                if old_dir.is_dir() and not any(old_dir.iterdir()):
+                    old_dir.rmdir()
+        self.revision = now_ns()
+        return ids
+
+    def seed_builtin_benchmarks(self) -> list[str]:
+        """Idempotently ensure core global/regional benchmark indices, rates, FX and WTI exist out of the box.
+
+        Never overwrites an existing instrument record for ``(market, code)``.
+        """
+        ids: list[str] = []
+        inserted = False
+        now = now_ns()
+        with self._write:
+            db = self.db()
+            db.execute("begin")
+            try:
+                for item in BUILTIN_BENCHMARKS:
+                    market = item["market"]
+                    code = item["code"]
+                    existing_id = self.find_code(market, code)
+                    if existing_id is not None:
+                        ids.append(existing_id)
+                        continue
+                    instrument_id = new_listing_id()
+                    asset = item["assetClass"]
+                    record = {
+                        "instrumentId": instrument_id,
+                        "identityVersion": 2,
+                        "venueId": market,
+                        "symbol": code,
+                        "displaySymbol": code,
+                        "marketType": "spot",
+                        "assetClass": asset,
+                        "base": None,
+                        "quote": None,
+                        "settle": None,
+                        "contractOrientation": "none",
+                        "contractSize": None,
+                        "expiry": None,
+                        "strike": None,
+                        "optionSide": None,
+                        "underlyingSymbol": None,
+                        "retiredAt": None,
+                        "calendarId": item["calendarId"],
+                        "adjustmentEligible": False,
+                        "name": item["name"],
+                        "currency": item["currency"],
+                        "securityType": "index" if asset == "index" else None,
+                        "active": True,
+                    }
+                    record = {k: v for k, v in record.items() if v is not None or k in _REQUIRED_NULLS}
+                    self._put(db, record, kind="listing", market=market, code=code)
+                    self._add_code(db, instrument_id, market, code, -FAR, None, item["name"], now)
+                    ids.append(instrument_id)
+                    inserted = True
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+        if inserted:
+            self.revision = now_ns()
+        return ids
 
     def _add_code(self, db, instrument_id: str, market: str, code: str, start: int | None, until: int | None,
                   name: str | None, now: int) -> None:
@@ -485,6 +736,13 @@ class IdentityStore:
             db.execute("update instruments set merged_into=? where merged_into=?", (survivor_id, merged_id))
             db.execute("delete from names_prefix where id=?", (merged_id,))
             db.execute("delete from names_tri where id=?", (merged_id,))
+            merged_meta = db.execute("select industry from instrument_meta where id=?", (merged_id,)).fetchone()
+            if merged_meta and merged_meta[0]:
+                db.execute(
+                    "insert or ignore into instrument_meta(id, industry) values(?,?)",
+                    (survivor_id, merged_meta[0]),
+                )
+            db.execute("delete from instrument_meta where id=?", (merged_id,))
             merged = json.loads(db.execute("select record from instruments where id=?", (merged_id,)).fetchone()[0])
             survivor = self.record(survivor_id)
             if merged.get("listedFrom") and (not survivor.get("listedFrom")
@@ -510,6 +768,10 @@ class IdentityStore:
                 "revision=coalesce(excluded.revision, revision)",
                 (venue, family, state, json.dumps(problem) if problem else None,
                  now_ns() if state == "ready" else None, revision))
+
+    def clear_catalog_state(self, venue: str, family: str) -> None:
+        with self._write:
+            self.db().execute("delete from catalogs where venue=? and family=?", (venue, family))
 
     def catalogs(self) -> list[dict]:
         rows = self.db().execute("select venue, family, state, problem, loaded_at, revision from catalogs").fetchall()
@@ -552,82 +814,190 @@ class IdentityStore:
             return []
         db = self.db()
         found: dict[str, tuple] = {}
-        upper = text.upper()
-        variants = {upper}
-        crypto = upper.replace("-", "/")
-        variants.add(crypto)
-        try:
-            typed = codes_module.parse_typed(text)
-        except MarketError:
-            typed = (None, upper)
-        if typed[0] is not None:
-            variants.add(typed[1].upper())  # 600519 → 600519.SH, 700.HK → 00700.HK
-        variants |= typed_codes(text)  # what the chart shows: BTCUSDT, BTCUSDT.P, BTCUSDTZ2026
-        for variant in variants:
-            # Shortest codes first: a base's pairs (BTC/USDT) before its thousands of dated options.
+        browse_markets: list[str] | None = None
+        if ":" in text:
+            prefix, _, rest = text.partition(":")
+            if rest and prefix.upper() in codes_module.MARKET_CALENDARS:
+                prefix_market = prefix.upper()
+                if markets and prefix_market.lower() not in {m.lower() for m in markets}:
+                    return []
+                markets = [prefix_market]
+                text = rest.strip()
+                if not text:
+                    return []
+            elif prefix.lower() == "mt5":
+                mt5_markets = [
+                    r[0]
+                    for r in db.execute(
+                        "select distinct market from instruments where market like 'mt5:%' and merged_into is null"
+                    ).fetchall()
+                ]
+                if not mt5_markets:
+                    return []
+                rest_clean = rest.strip()
+                if ":" in rest_clean:
+                    broker, _, sym_part = rest_clean.partition(":")
+                    broker_market = f"mt5:{broker.strip()}"
+                    matched_mt5 = [m for m in mt5_markets if m.lower() == broker_market.lower()]
+                    if not matched_mt5:
+                        return []
+                    target_markets = matched_mt5
+                    text = sym_part.strip()
+                else:
+                    target_markets = mt5_markets
+                    text = rest_clean
+                if markets:
+                    allowed = {m.lower() for m in markets}
+                    target_markets = [m for m in target_markets if m.lower() in allowed]
+                    if not target_markets:
+                        return []
+                markets = target_markets
+                if not text:
+                    browse_markets = target_markets
+        if browse_markets is not None:
+            placeholders = ",".join("?" for _ in browse_markets)
             rows = db.execute(
-                "select id, code, start, end, market from codes where code>=? collate nocase and code<? collate nocase "
-                "order by length(code), code limit 200", (variant, variant + "\U0010ffff")).fetchall()
-            for instrument_id, code, _start, end, _market in rows:
-                exact = code.upper() == variant
-                rank = 0 if exact else 1
-                former = end is not None and end <= now_ns()
-                key = self.survivor(instrument_id) or instrument_id
-                entry = (rank, len(code), "former_code" if former else "code", code if former else None,
-                         end if former else None)
-                if key not in found or entry[:2] < found[key][:2]:
-                    found[key] = entry
-        # Domestic directories write the CSI 300 and CSI 500 names without a space before the number.
-        compact = re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[0-9])", "", text)
-        # An exact name must still be found when hundreds of ETFs contain the same words and FTS caps its hits.
-        for (instrument_id,) in db.execute("select id from instruments where name collate nocase in (?,?) "
-                                           "and merged_into is null", (text, compact)):
-            found.setdefault(instrument_id, (1.5, 0, "name", None, None))
-        phrases = ['"' + term.replace('"', '""') + '"' for term in dict.fromkeys((text, compact))]
-        try:
-            prefixes = " OR ".join(phrase + "*" for phrase in phrases)
-            rows = db.execute("select id from names_prefix where names_prefix match ? limit 200", (prefixes,)).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
-        for (instrument_id,) in rows:
-            found.setdefault(instrument_id, (2, 0, "name", None, None))
-        # A source can recognize a translated name that is absent from the local name index.
-        for position, instrument_id in enumerate(discovered):
-            current = self.survivor(instrument_id) or instrument_id
-            found.setdefault(current, (2.5, position, "name", None, None))
-        if len(text) >= 3:
-            rows = db.execute("select id from names_tri where names_tri match ? limit 200", (" OR ".join(phrases),)).fetchall()
-        else:
-            rows = db.execute("select id from instruments where name like ? and merged_into is null limit 200",
-                              (f"%{text}%",)).fetchall()
-        for (instrument_id,) in rows:
-            found.setdefault(instrument_id, (3, 0, "name", None, None))
+                f"select id, code from instruments where market in ({placeholders}) "
+                "and merged_into is null order by code limit 200",
+                tuple(browse_markets),
+            ).fetchall()
+            for instrument_id, sym in rows:
+                found[instrument_id] = (0, len(sym or ""), "code", None, None)
+        if browse_markets is None:
+            upper = text.upper()
+            variants = {upper}
+            crypto = upper.replace("-", "/")
+            variants.add(crypto)
+            try:
+                typed = codes_module.parse_typed(text)
+            except MarketError:
+                typed = (None, upper)
+            if typed[0] is not None:
+                variants.add(typed[1].upper())  # 600519 → 600519.SH, 700.HK → 00700.HK
+            variants |= typed_codes(text)  # what the chart shows: BTCUSDT, BTCUSDT.P, BTCUSDTZ2026
+            market_placeholders = ",".join("?" for _ in markets) if markets else ""
+            market_params = tuple(m.lower() for m in markets) if markets else ()
+            code_market_clause = f" and lower(market) in ({market_placeholders})" if market_placeholders else ""
+            for variant in variants:
+                # Shortest codes first: a base's pairs (BTC/USDT) before its thousands of dated options.
+                rows = db.execute(
+                    "select id, code, start, end, market from codes where code>=? collate nocase and code<? collate nocase"
+                    f"{code_market_clause} order by length(code), code limit 200",
+                    (variant, variant + "\U0010ffff", *market_params),
+                ).fetchall()
+                for instrument_id, code, _start, end, _market in rows:
+                    exact = code.upper() == variant
+                    rank = 0 if exact else 1
+                    former = end is not None and end <= now_ns()
+                    key = self.survivor(instrument_id) or instrument_id
+                    entry = (rank, len(code), "former_code" if former else "code", code if former else None,
+                             end if former else None)
+                    if key not in found or entry[:2] < found[key][:2]:
+                        found[key] = entry
+            # Domestic directories write the CSI 300 and CSI 500 names without a space before the number.
+            compact = re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[0-9])", "", text)
+            # An exact name must still be found when hundreds of ETFs contain the same words and FTS caps its hits.
+            for (instrument_id,) in db.execute(
+                "select id from instruments where name collate nocase in (?,?) and merged_into is null"
+                f"{code_market_clause}",
+                (text, compact, *market_params),
+            ):
+                found.setdefault(instrument_id, (1.5, 0, "name", None, None))
+            phrases = ['"' + term.replace('"', '""') + '"' for term in dict.fromkeys((text, compact))]
+            try:
+                prefixes = " OR ".join(phrase + "*" for phrase in phrases)
+                if market_placeholders:
+                    rows = db.execute(
+                        "select names_prefix.id from names_prefix join instruments on instruments.id = names_prefix.id "
+                        f"where names_prefix match ? and instruments.merged_into is null "
+                        f"and lower(instruments.market) in ({market_placeholders}) limit 200",
+                        (prefixes, *market_params),
+                    ).fetchall()
+                else:
+                    rows = db.execute("select id from names_prefix where names_prefix match ? limit 200", (prefixes,)).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+            for (instrument_id,) in rows:
+                found.setdefault(instrument_id, (2, 0, "name", None, None))
+            # A source can recognize a translated name that is absent from the local name index.
+            for position, instrument_id in enumerate(discovered):
+                current = self.survivor(instrument_id) or instrument_id
+                found.setdefault(current, (2.5, position, "name", None, None))
+            if len(text) >= 3:
+                if market_placeholders:
+                    rows = db.execute(
+                        "select names_tri.id from names_tri join instruments on instruments.id = names_tri.id "
+                        f"where names_tri match ? and instruments.merged_into is null "
+                        f"and lower(instruments.market) in ({market_placeholders}) limit 200",
+                        (" OR ".join(phrases), *market_params),
+                    ).fetchall()
+                else:
+                    rows = db.execute("select id from names_tri where names_tri match ? limit 200", (" OR ".join(phrases),)).fetchall()
+            else:
+                rows = db.execute(
+                    f"select id from instruments where name like ? and merged_into is null{code_market_clause} limit 200",
+                    (f"%{text}%", *market_params),
+                ).fetchall()
+                if market_placeholders:
+                    rows.extend(db.execute(
+                        "select names_prefix.id from names_prefix join instruments on instruments.id = names_prefix.id "
+                        f"where names_prefix.name like ? and instruments.merged_into is null "
+                        f"and lower(instruments.market) in ({market_placeholders}) limit 200",
+                        (f"%{text}%", *market_params),
+                    ).fetchall())
+                else:
+                    rows.extend(db.execute("select id from names_prefix where name like ? limit 200",
+                                           (f"%{text}%",)).fetchall())
+            for (instrument_id,) in rows:
+                found.setdefault(instrument_id, (3, 0, "name", None, None))
         results = []
+        fx_allows_precious = bool(asset_classes) and "fx" in asset_classes and "precious_metal" not in asset_classes
         for instrument_id, (rank, size, matched, former, until) in found.items():
             record = self.record(instrument_id)
             if record is None:
                 continue
-            if markets and (record["identityVersion"] != 2 or record["venueId"] not in markets):
+            if markets and (record["identityVersion"] != 2 or record["venueId"].lower() not in {m.lower() for m in markets}):
                 continue
             if venues and (record["identityVersion"] != 1 or record["venueId"] not in venues):
                 continue
             if asset_classes and record["assetClass"] not in asset_classes:
-                continue
+                if not (fx_allows_precious and record["assetClass"] == "precious_metal"):
+                    continue
             if market_types and record["marketType"] not in market_types:
                 continue
             inactive = record.get("active") is False or record.get("retiredAt") is not None
             if inactive and not include_inactive:
                 continue
-            order: tuple = ()
             if record["identityVersion"] == 1:
                 if matched == "code":
                     matched = "contract"
                 product = _PRODUCTS.get(record["marketType"], len(_PRODUCTS))
-                order = (max(product, 1) - 1, _QUOTES.get(record.get("quote"), len(_QUOTES)),
-                         _VENUES.get(record["venueId"], len(_VENUES)), product)
+                order: tuple[int, int, int, int, int, str] = (
+                    1,
+                    1 + max(product, 1) - 1,
+                    _QUOTES.get(record.get("quote"), len(_QUOTES)),
+                    _VENUES.get(record["venueId"], len(_VENUES)),
+                    product,
+                    record["venueId"],
+                )
                 if rank == 1 and (record.get("base") or "").upper() in variants:
                     rank = 0.5
-            results.append(((rank, order, size, record["symbol"]), {
+            else:
+                # Primary exchange listings (US/HK/CN/FX) rank ahead of preferred/derivative shares and broker MT5 CFDs;
+                # public FX precious metals rank ahead of broker MT5 listings with the same code.
+                venue_id = record["venueId"]
+                is_mt5 = venue_id.lower().startswith("mt5:")
+                is_pref = _is_preferred_or_derivative(record)
+                if venue_id == "FX" and record["assetClass"] == "precious_metal":
+                    tier, sub, mkt_rank = 0, 0, 0
+                elif is_mt5:
+                    tier, sub, mkt_rank = 2, is_pref, 0
+                else:
+                    tier = 1
+                    sub = is_pref
+                    mkt_rank = _PRIMARY_MARKETS.get(venue_id, len(_PRIMARY_MARKETS))
+                order = (tier, sub, mkt_rank, 0, 0, venue_id)
+            results.append(((float(rank), order, int(size), str(record["symbol"])), {
                 "instrument": record, "matched": matched,
                 "formerCode": {"code": former, "until": str(until)} if former else None, "rank": rank}))
         results.sort(key=lambda item: item[0])
@@ -636,6 +1006,18 @@ class IdentityStore:
 
 _PRODUCTS = {"spot": 0, "swap": 1, "future": 2, "option": 3}
 _QUOTES = {"USDT": 0, "USD": 1, "USDC": 2}
+_PRIMARY_MARKETS = {"US": 0, "HK": 1, "CN": 2, "FX": 3, "COIN": 4}
+_SECONDARY_SEC_TYPES = frozenset({"preferred", "warrant", "right", "unit"})
+
+
+def _is_preferred_or_derivative(record: dict) -> int:
+    sec_type = str(record.get("securityType") or "").lower()
+    if sec_type in _SECONDARY_SEC_TYPES:
+        return 1
+    sym = str(record.get("symbol") or "").upper()
+    if "$" in sym or "-P" in sym or sym.endswith((".U", ".W", ".R")):
+        return 1
+    return 0
 # Larger venues first, roughly by spot volume.
 _VENUES = {venue: index for index, venue in enumerate((
     "binance", "okx", "bybit", "coinbase", "bitget", "gate", "kucoin", "htx", "mexc", "kraken", "cryptocom",
@@ -643,6 +1025,44 @@ _VENUES = {venue: index for index, venue in enumerate((
 
 _REQUIRED_NULLS = {"base", "quote", "settle", "contractSize", "expiry", "strike", "optionSide", "underlyingSymbol",
                    "retiredAt"}
+
+BUILTIN_BENCHMARKS: tuple[dict[str, str], ...] = (
+    # US indices, volatility, Treasury yields, global Yahoo indices, and WTI crude
+    {"market": "US", "code": "^GSPC", "name": "S&P 500", "assetClass": "index", "calendarId": "XNYS", "currency": "USD"},
+    {"market": "US", "code": "^NDX", "name": "Nasdaq 100", "assetClass": "index", "calendarId": "XNYS", "currency": "USD"},
+    {"market": "US", "code": "^IXIC", "name": "Nasdaq Composite", "assetClass": "index", "calendarId": "XNYS", "currency": "USD"},
+    {"market": "US", "code": "^DJI", "name": "Dow Jones Industrial Average", "assetClass": "index", "calendarId": "XNYS", "currency": "USD"},
+    {"market": "US", "code": "^RUT", "name": "Russell 2000", "assetClass": "index", "calendarId": "XNYS", "currency": "USD"},
+    {"market": "US", "code": "^VIX", "name": "CBOE Volatility Index", "assetClass": "index", "calendarId": "XNYS", "currency": "USD"},
+    {"market": "US", "code": "^TNX", "name": "US 10Y Treasury Yield", "assetClass": "rate", "calendarId": "XNYS", "currency": "USD"},
+    {"market": "US", "code": "^TYX", "name": "US 30Y Treasury Yield", "assetClass": "rate", "calendarId": "XNYS", "currency": "USD"},
+    {"market": "US", "code": "^IRX", "name": "13-Week Treasury Bill", "assetClass": "rate", "calendarId": "XNYS", "currency": "USD"},
+    {"market": "US", "code": "^FVX", "name": "US 5Y Treasury Yield", "assetClass": "rate", "calendarId": "XNYS", "currency": "USD"},
+    {"market": "US", "code": "^N225", "name": "Nikkei 225", "assetClass": "index", "calendarId": "24_7", "currency": "JPY"},
+    {"market": "US", "code": "^GDAXI", "name": "DAX", "assetClass": "index", "calendarId": "24_7", "currency": "EUR"},
+    {"market": "US", "code": "^FTSE", "name": "FTSE 100", "assetClass": "index", "calendarId": "24_7", "currency": "GBP"},
+    {"market": "US", "code": "^STOXX50E", "name": "EURO STOXX 50", "assetClass": "index", "calendarId": "24_7", "currency": "EUR"},
+    {"market": "US", "code": "CL=F", "name": "WTI Crude Oil", "assetClass": "commodity", "calendarId": "24_7", "currency": "USD"},
+    # Hong Kong indices
+    {"market": "HK", "code": "^HSI", "name": "Hang Seng Index", "assetClass": "index", "calendarId": "XHKG", "currency": "HKD"},
+    {"market": "HK", "code": "^HSTECH", "name": "Hang Seng Tech Index", "assetClass": "index", "calendarId": "XHKG", "currency": "HKD"},
+    {"market": "HK", "code": "^HSCE", "name": "Hang Seng China Enterprises", "assetClass": "index", "calendarId": "XHKG", "currency": "HKD"},
+    # FX & Dollar Index
+    {"market": "FX", "code": "DX-Y.NYB", "name": "US Dollar Index", "assetClass": "index", "calendarId": "24_7", "currency": "USD"},
+    {"market": "FX", "code": "EURUSD=X", "name": "EUR/USD", "assetClass": "fx", "calendarId": "24_7", "currency": "USD"},
+    {"market": "FX", "code": "JPY=X", "name": "USD/JPY", "assetClass": "fx", "calendarId": "24_7", "currency": "USD"},
+    {"market": "FX", "code": "GBPUSD=X", "name": "GBP/USD", "assetClass": "fx", "calendarId": "24_7", "currency": "USD"},
+    {"market": "FX", "code": "CNY=X", "name": "USD/CNY", "assetClass": "fx", "calendarId": "24_7", "currency": "USD"},
+    # China A-share benchmarks
+    {"market": "CN", "code": "000001.SH", "name": "SSE Composite", "assetClass": "index", "calendarId": "XSHG", "currency": "CNY"},
+    {"market": "CN", "code": "399001.SZ", "name": "SZSE Component", "assetClass": "index", "calendarId": "XSHG", "currency": "CNY"},
+    {"market": "CN", "code": "399006.SZ", "name": "ChiNext Index", "assetClass": "index", "calendarId": "XSHG", "currency": "CNY"},
+    {"market": "CN", "code": "000300.SH", "name": "CSI 300", "assetClass": "index", "calendarId": "XSHG", "currency": "CNY"},
+    {"market": "CN", "code": "000905.SH", "name": "CSI 500", "assetClass": "index", "calendarId": "XSHG", "currency": "CNY"},
+    {"market": "CN", "code": "000016.SH", "name": "SSE 50", "assetClass": "index", "calendarId": "XSHG", "currency": "CNY"},
+    {"market": "CN", "code": "000852.SH", "name": "CSI 1000", "assetClass": "index", "calendarId": "XSHG", "currency": "CNY"},
+    {"market": "CN", "code": "899050.BJ", "name": "BSE 50", "assetClass": "index", "calendarId": "XSHG", "currency": "CNY"},
+)
 
 
 def merged_note(code: str, until: int | None) -> dict[str, Any]:

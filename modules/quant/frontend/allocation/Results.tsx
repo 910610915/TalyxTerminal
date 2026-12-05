@@ -3,12 +3,13 @@
     one that could not be made says why in its place. */
 import { t } from "../i18n";
 import { TxButton, TxIcon, TxInput, TxKeyNumbers, TxRegionHead, TxSegmented, TxSelect, TxSkeleton, TxTabs } from "@talyx/sdk";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { dayText, when } from "../factor/format";
 import { nf, pc, pct } from "../shared/format";
 import type { AllocationApi, AllocationRun, Figure, Tab } from "./api";
 import { keyNumbers } from "./Work";
 import { groupsDiffer } from "./ThisPeriod";
+import { groupDisplay } from "./Settings";
 import { Plot } from "../chart/Plot";
 
 export const RESULT_TABS: { value: Tab; label: string }[] = [{ value: "summary", label: t("Summary") }, { value: "weights", label: t("Weights and trades") }, { value: "risk", label: t("Risk") },
@@ -47,16 +48,18 @@ export function settingRows(settings: Record<string, any>, run: AllocationRun, f
   rows.push([t("Returns"), t("{interval}, close to close", { interval: settings.align === "weekly" ? t("Weekly") : settings.align === "monthly" ? t("Monthly") : t("Daily") })], [t("Lookback"), t("{days} days", { days: String(settings.lookback) })], [t("Covariance"), say("covariance")]);
   if (!blank(settings.max_weight)) rows.push([t("Each asset"), t("at most {weight}%", { weight: String(settings.max_weight) })]);
   rows.push([t("By group"), limits.length ? limits.map((row: Record<string, any>) => {
-    if (!blank(row.min) && !blank(row.max)) return t("{group} at least {min}% at most {max}%", { group: row.group, min: row.min, max: row.max });
-    if (!blank(row.min)) return t("{group} at least {min}%", { group: row.group, min: row.min });
-    if (!blank(row.max)) return t("{group} at most {max}%", { group: row.group, max: row.max });
-    return row.group;
+    if (!blank(row.min) && !blank(row.max)) return t("{group} at least {min}% at most {max}%", { group: groupDisplay(row.group), min: row.min, max: row.max });
+    if (!blank(row.min)) return t("{group} at least {min}%", { group: groupDisplay(row.group), min: row.min });
+    if (!blank(row.max)) return t("{group} at most {max}%", { group: groupDisplay(row.group), max: row.max });
+    return groupDisplay(row.group);
   }).join(", ") : t("no limits")], [t("Long / short"), t("{long}% long, {short}% short, {net}% net", { long: String(settings.long_cap ?? 100), short: String(settings.short_cap ?? 0), net: String(settings.net ?? 100) })],
     [t("Rebalance"), t("{frequency}, at the period-end close", { frequency: say("frequency") })]);
-  rows.push([t("Costs by group"), t("{costs} bps", { costs: String((settings.costs ?? []).map((row: Record<string, any>) => `${row.group} ${row.bps}`).join(", ")) })]);
+  rows.push([t("Costs by group"), t("{costs} bps", { costs: String((settings.costs ?? []).map((row: Record<string, any>) => `${groupDisplay(row.group)} ${row.bps}`).join(", ")) })]);
   rows.push([t("Run settings, platform")]);
   if (!blank(settings.capital)) rows.push([t("Capital"), money(Number(settings.capital))]);
-  rows.push([t("Benchmarks"), [pool.some(row => row.ticker === "SPY") && pool.some(row => row.ticker === "IEF") ? "60/40 (SPY / IEF)" : "", t("Equal weight")].filter(Boolean).join(", ") + ` · ${say("frequency")}`], [t("Cost multiplier"), `${settings.cost_multiple ?? 1} ×`]);
+  const benchName = settings.benchmarkLabel || (settings.benchmark ? String(settings.benchmark) : (pool.some(row => row.ticker === "SPY") && pool.some(row => row.ticker === "IEF") ? "60/40 (SPY / IEF)" : ""));
+  const benchList = settings.benchmarkMode === "equal" ? [t("Equal weight")] : [benchName, t("Equal weight")].filter(Boolean);
+  rows.push([t("Benchmarks"), benchList.join(", ") + ` · ${say("frequency")}`], [t("Cost multiplier"), `${settings.cost_multiple ?? 1} ×`]);
   if (facts?.heldFrom) rows.push([t("Held out from"), dayText(facts.heldFrom)]);
   rows.push([t("Data")]);
   if (facts?.adjustment) rows.push([t("Source"), facts.adjustment === "raw" ? t("Raw closes") : t("Adjusted closes")]);
@@ -83,23 +86,42 @@ export function AddShock({ shock }: { shock: ShockControl }) {
 }
 
 const FIX: Record<string, string> = { limits: t("Limits"), objective: t("Objective"), pool: t("Asset pool") };
+const STYLE_LABELS: Record<string, string> = {
+  "Momentum": t("Momentum"),
+  "Reversal": t("Reversal"),
+  "Volatility": t("Volatility"),
+  "Residual volatility": t("Residual volatility"),
+  "Beta": t("Beta"),
+  "Liquidity": t("Liquidity"),
+  "Size": t.c("factor", "Size"),
+  "Value": t("Value"),
+  "Profitability": t("Profitability"),
+  "Growth": t("Growth"),
+  "Leverage": t("Leverage"),
+  "Dividend": t("Dividend"),
+};
+const COST_ROW_LABELS: Record<string, string> = {
+  "None": t("None"),
+  "As set": t("As set"),
+};
 function Body({ tab, data, run, compared, onPeriod, onSetting, onValidate, shock, facts }: { facts?: DataFacts; shock?: ShockControl; tab: Tab; data: Record<string, any>; run: AllocationRun; compared: AllocationRun | null; onPeriod: (date: string) => void; onSetting?: (group: string) => void; onValidate?: () => void }) {
   const [by, setBy] = useState<"group" | "asset">("group");
   const [held, setHeld] = useState(false);
   if (tab === "summary") {
     const names: string[] = data.crises?.length ? Object.keys(data.crises[0]).filter((key: string) => key !== "window" && key !== "from") : [];
-    const note = data.notes as { trackingError: number | null; traded: number; periods: number; to?: string } | undefined;
+    const note = data.notes as { trackingError: number | null; benchmarkLabel?: string; benchmarkIsEqual?: boolean; traded: number; periods: number; to?: string } | undefined;
+    const teKey = note?.benchmarkIsEqual ? t("vs equal weight") : note?.benchmarkLabel ? t("vs {benchmark}", { benchmark: note.benchmarkLabel }) : t("vs 60/40");
     // What the number is made of sits under it in place of the change against the compared run, as the draft has it.
-    const under: Record<string, string | undefined> = { [t("vs 60/40")]: note?.trackingError != null ? t("tracking error {error}", { error: pct(note.trackingError, 2) }) : undefined,
+    const under: Record<string, string | undefined> = { [teKey]: note?.trackingError != null ? t("tracking error {error}", { error: pct(note.trackingError, 2) }) : undefined,
       [t("Turnover")]: note ? t("{traded} of {periods} periods traded", { traded: note.traded, periods: note.periods }) : undefined };
     const numbers = [...keyNumbers(run.metrics ?? undefined, compared, () => undefined).map(item => under[item.label] ? { ...item, delta: under[item.label] } : item),
       ...(run.metrics ? [{ label: t("Cost drag"), value: `−${pct(run.metrics.costDrag, 2)}`, unit: t("a year"), tone: "down" as const }] : [])];
     return <><TxKeyNumbers items={numbers} columns={4} />
       <Section title={t("Growth of 1")} sub={(note?.to ? t("compounded, net of costs, to {to}", { to: dayText(note.to) }) : t("compounded, net of costs"))}><Fig fig={data.growth} label={t("Growth of 1")} size="l" /><Fig fig={data.drawdown} label={t("Drawdown")} size="s" /></Section>
       <div className="al-grid2">
-        {data.crises?.length > 0 && <Section title={t("Crisis periods")} sub={t("return over each window")}><table className="qv-table"><thead><tr><th className="l">{t("Window")}</th>{names.map(name => <th key={name}>{name}</th>)}</tr></thead>
+        {data.crises?.length > 0 && <Section title={t("Crisis periods")} sub={t("return over each window")}><table className="qv-table"><thead><tr><th className="l">{t("Window")}</th>{names.map(name => <th key={name}>{name === "Equal weight" ? t("Equal weight") : name}</th>)}</tr></thead>
           <tbody>{data.crises.map((row: Record<string, any>) => <tr key={row.window} className="al-click" title={t("Open the weights held then")} onClick={() => onPeriod(row.from)}><td className="l">{row.window}</td>{names.map(name => <td key={name}>{signed(row[name])}</td>)}</tr>)}</tbody></table></Section>}
-        {data.years?.length > 0 && <Section title={t("By year")} sub={t("net of costs")}><table className="qv-table"><thead><tr><th className="l">{t("Year")}</th>{yearNames(data.years).map(name => <th key={name}>{name}</th>)}<th>{t("vs EW")}</th></tr></thead>
+        {data.years?.length > 0 && <Section title={t("By year")} sub={t("net of costs")}><table className="qv-table"><thead><tr><th className="l">{t("Year")}</th>{yearNames(data.years).map(name => <th key={name}>{name === "Equal weight" ? t("Equal weight") : name}</th>)}<th>{t("vs EW")}</th></tr></thead>
           <tbody>{data.years.map((row: Record<string, any>) => <tr key={row.year} className="al-click" title={t("Open the weights held then")} onClick={() => onPeriod(`${row.year}-01-01`)}><td className="l">{row.year}</td>{yearNames(data.years).map(name => <td key={name}>{signed(row[name])}</td>)}<td>{row.vsEqual == null ? "" : (row.vsEqual >= 0 ? t("+{points} pt", { points: Math.abs(row.vsEqual * 100).toFixed(2) }) : t("−{points} pt", { points: Math.abs(row.vsEqual * 100).toFixed(2) }))}</td></tr>)}</tbody></table></Section>}
       </div></>;
   }
@@ -140,16 +162,33 @@ function Body({ tab, data, run, compared, onPeriod, onSetting, onValidate, shock
     <Section title={t("Rolling Sharpe")} sub={t("over the year before each day")}><Fig fig={data.rolling} label={t("Rolling")} /></Section>
     <Section title={t("Distribution of daily returns")} sub={t("share of days")}><Fig fig={data.distribution} label={t("Distribution of daily returns")} /></Section></>;
   if (tab === "style") {
-    if (data.noStocks) return <Section title={t("Style and attribution")}><p className="fx-why" role="status">{t("Styles describe stocks; this pool has none")}</p></Section>;
+    const groupsData = data.groups;
+    const benchTitle = data.benchmarkLabel ? t("By group against {benchmark}", { benchmark: String(data.benchmarkLabel) }) : t("By group against 60/40");
+    const renderBrinson = () => {
+      if (!groupsData) return null;
+      if (Array.isArray(groupsData)) {
+        return <Section title={benchTitle} sub={t("a year")}><table className="qv-table"><thead><tr><th className="l">{t("Group")}</th><th>{t("Allocation effect")}</th><th>{t("Selection effect")}</th><th>{t("Total")}</th></tr></thead>
+          <tbody>{groupsData.map((row: Record<string, number | string>) => <tr key={row.group as string}><td className="l">{groupDisplay(String(row.group))}</td><td>{signed(row.allocation as number, 2)}</td><td>{signed(row.selection as number, 2)}</td><td>{signed(row.total as number, 2)}</td></tr>)}</tbody></table></Section>;
+      }
+      if (groupsData.outOfPool) {
+        return <Section title={benchTitle} sub={t("benchmark outside asset pool")}><p className="fx-why" role="status">{t("Total excess return: {excess}", { excess: pc(groupsData.total?.excess ?? 0, 2) })}</p></Section>;
+      }
+      const rows = (groupsData.rows ?? []) as Record<string, number | string>[];
+      const tot = groupsData.total as Record<string, number> | undefined;
+      return <Section title={benchTitle} sub={t("daily drifted, chained over period")}><table className="qv-table"><thead><tr><th className="l">{t("Group")}</th><th>{t("Allocation effect")}</th><th>{t("Selection effect")}</th><th>{t("Interaction effect")}</th><th>{t("Total")}</th></tr></thead>
+        <tbody>{rows.map(row => <tr key={row.group as string}><td className="l">{groupDisplay(String(row.group))}</td><td>{signed(row.allocation as number, 2)}</td><td>{signed(row.selection as number, 2)}</td><td>{signed(row.interaction as number, 2)}</td><td>{signed(row.total as number, 2)}</td></tr>)}
+          {tot && <tr className="al-selrow"><td className="l">{t("Total")}</td><td>{signed(tot.allocation, 2)}</td><td>{signed(tot.selection, 2)}</td><td>{signed(tot.interaction, 2)}</td><td>{signed(tot.excess, 2)}</td></tr>}
+        </tbody></table></Section>;
+    };
+    if (data.noStocks) return <><Section title={t("Style and attribution")}><p className="fx-why" role="status">{t("Styles describe stocks; this pool has none")}</p></Section>{renderBrinson()}</>;
     const style = data.rows || data.why ? data : null;  // the tab's file is the style block itself
-    if (!style || style.why) return <Section title={t("Style and attribution")}><p className="fx-why" role="status">{style?.why ? t("Styles did not come out: {why}", { why: style.why }) : t("Styles did not come out")}</p></Section>;
+    if (!style || style.why) return <><Section title={t("Style and attribution")}><p className="fx-why" role="status">{style?.why ? t("Styles did not come out: {why}", { why: style.why }) : t("Styles did not come out")}</p></Section>{renderBrinson()}</>;
     return <>
-      <Section title={t("Style exposure")} sub={style.version}>{style.rows.length ? <table className="qv-table"><thead><tr><th className="l">{t("Style")}</th><th>{t("Average exposure")}</th><th>{t("Now")}</th><th>{t("Contribution a year")}</th></tr></thead>
-        <tbody>{style.rows.map((row: Record<string, number | string | null>) => <tr key={row.style as string}><td className="l">{row.style}</td><td>{row.average == null ? "" : nf(row.average as number, 2)}</td><td>{row.now == null ? "" : nf(row.now as number, 2)}</td><td>{row.contribution == null ? "" : signed(row.contribution as number, 2)}</td></tr>)}</tbody></table>
+      <Section title={t("Style exposure")} sub={style.version === "Styles v1" ? t("Styles v1") : style.version}>{style.rows.length ? <table className="qv-table"><thead><tr><th className="l">{t("Style")}</th><th>{t("Average exposure")}</th><th>{t("Now")}</th><th>{t("Contribution a year")}</th></tr></thead>
+        <tbody>{style.rows.map((row: Record<string, number | string | null>) => <tr key={row.style as string}><td className="l">{STYLE_LABELS[String(row.style)] ?? row.style}</td><td>{row.average == null ? "" : nf(row.average as number, 2)}</td><td>{row.now == null ? "" : nf(row.now as number, 2)}</td><td>{row.contribution == null ? "" : signed(row.contribution as number, 2)}</td></tr>)}</tbody></table>
         : <p className="fx-why" role="status">{t("Price styles need at least three stocks in the pool and a year of history")}</p>}
         {style.volumeWhy && <p className="fx-why" role="status">{t("Styles from traded amounts are left out: {volumeWhy}", { volumeWhy: style.volumeWhy })}</p>}</Section>
-      {style.groups && <Section title={t("By group against 60/40")} sub={t("stocks 60, bonds 40, a year")}><table className="qv-table"><thead><tr><th className="l">{t("Group")}</th><th>{t("Allocation effect")}</th><th>{t("Selection effect")}</th><th>{t("Total")}</th></tr></thead>
-        <tbody>{style.groups.map((row: Record<string, number | string>) => <tr key={row.group as string}><td className="l">{row.group}</td><td>{signed(row.allocation as number, 2)}</td><td>{signed(row.selection as number, 2)}</td><td>{signed(row.total as number, 2)}</td></tr>)}</tbody></table></Section>}</>;
+      {renderBrinson()}</>;
   }
   if (tab === "robust") return <>
     <div className="al-grid2"><Section title={t("Held out")} sub={data.heldOut ? t("scored once") : undefined}>{data.heldOut ? <><table className="qv-table"><thead><tr><th className="l" /><th>{t("CAGR")}</th><th>{t("Volatility")}</th><th>{t("Sharpe")}</th><th>{t("Max DD")}</th></tr></thead>
@@ -157,7 +196,7 @@ function Body({ tab, data, run, compared, onPeriod, onSetting, onValidate, shock
       <Fig fig={data.heldOut.figure} label={t("Growth of 1, held out")} size="s" /></>
       : <div className="al-heldask"><TxIcon name="lock" /><span>{facts?.heldFrom ? (facts.dataTo && facts.dataTo >= facts.heldFrom ? t("{heldFrom} – {dataTo} is held out; nothing here uses it.", { heldFrom: dayText(facts.heldFrom), dataTo: dayText(facts.dataTo) }) : t("{heldFrom} on is held out; nothing here uses it.", { heldFrom: dayText(facts.heldFrom) })) : t("Held out; nothing here uses it.")}</span>{onValidate && <TxButton size="sm" onClick={onValidate}>{t("Validate on held-out")}</TxButton>}</div>}</Section>
     {data.costs && <Section title={t("Costs")} sub={t("the same run with costs scaled")}><table className="qv-table"><thead><tr><th className="l">{t("Costs")}</th><th>{t("CAGR")}</th><th>{t("Sharpe")}</th><th>{t("Max drawdown")}</th></tr></thead>
-      <tbody>{data.costs.map((row: Record<string, number | string>) => <tr key={row.label as string} className={row.label === "As set" ? "al-selrow" : undefined}><td className="l">{row.label}</td><td>{signed(row.cagr as number, 2)}</td><td>{row.sharpe == null ? "" : nf(row.sharpe as number, 2)}</td><td>{signed(row.maxDrawdown as number, 1)}</td></tr>)}</tbody></table></Section>}</div>
+      <tbody>{data.costs.map((row: Record<string, number | string>) => <tr key={row.label as string} className={row.label === "As set" ? "al-selrow" : undefined}><td className="l">{COST_ROW_LABELS[String(row.label)] ?? row.label}</td><td>{signed(row.cagr as number, 2)}</td><td>{row.sharpe == null ? "" : nf(row.sharpe as number, 2)}</td><td>{signed(row.maxDrawdown as number, 1)}</td></tr>)}</tbody></table></Section>}</div>
     {data.sensitivity?.length ? <Section title={t("Sensitivity to the estimate")} sub={t("the same run with one estimate setting changed")}><table className="qv-table"><thead><tr><th className="l">{t("Changed")}</th><th title={t("Average one-way difference in target weights a period")}>{t("Weights move, pt")}</th><th>{t("Sharpe, this")}</th><th>{t("Sharpe, changed")}</th><th>{t("Difference")}</th></tr></thead>
       <tbody>{data.sensitivity.map((row: Record<string, number | string>) => <tr key={row.name as string}><td className="l">{row.label ?? row.name}</td><td>{nf((row.move as number) * 100, 1)}</td><td>{row.sharpe == null ? "" : nf(row.sharpe as number, 2)}</td><td>{row.changed == null ? "" : nf(row.changed as number, 2)}</td>
         <td>{row.sharpe == null || row.changed == null ? "" : <span className={(row.changed as number) >= (row.sharpe as number) ? "al-up" : "al-down"}>{((row.changed as number) - (row.sharpe as number) >= 0 ? "+" : "−") + Math.abs((row.changed as number) - (row.sharpe as number)).toFixed(2)}</span>}</td></tr>)}</tbody></table></Section> : null}</>;
@@ -178,6 +217,10 @@ export function Results({ api, run, compared, tab, onTab, onPeriod, onSetting, s
   const [data, setData] = useState<{ runId: string; tab: Tab; body: Record<string, any> } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [compareError, setCompareError] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [tab, run.id]);
   useEffect(() => {
     let live = true;
     setError(null);
@@ -194,7 +237,7 @@ export function Results({ api, run, compared, tab, onTab, onPeriod, onSetting, s
   }, [run.id, tab, shock?.added, compared?.id]);
   return <div className="qv-main">{strip}
     <TxTabs value={tab} options={RESULT_TABS} onChange={onTab} />
-    <div className="qv-scroll">{compareError && <p className="fx-why" role="alert">{compareError}</p>}{error ? <p className="fx-why" role="alert">{error}</p> : data && data.runId === run.id && data.tab === tab ? <Body tab={tab} data={data.body} run={run} compared={compared} onPeriod={onPeriod} onSetting={onSetting} onValidate={onValidate} shock={shock} facts={facts} /> : <div className="fx-rskel" aria-busy="true"><TxSkeleton width="45%" /><TxSkeleton width="70%" /><TxSkeleton className="fx-rskel-plot" /></div>}</div></div>;
+    <div ref={scrollRef} className="qv-scroll">{compareError && <p className="fx-why" role="alert">{compareError}</p>}{error ? <p className="fx-why" role="alert">{error}</p> : data && data.runId === run.id && data.tab === tab ? <Body key={`${run.id}:${tab}`} tab={tab} data={data.body} run={run} compared={compared} onPeriod={onPeriod} onSetting={onSetting} onValidate={onValidate} shock={shock} facts={facts} /> : <div className="fx-rskel" aria-busy="true"><TxSkeleton width="45%" /><TxSkeleton width="70%" /><TxSkeleton className="fx-rskel-plot" /></div>}</div></div>;
 }
 export const _nf = nf;
 const yearNames = (rows: Record<string, any>[]) => Object.keys(rows[0] ?? {}).filter(key => key !== "year" && key !== "vsEqual");

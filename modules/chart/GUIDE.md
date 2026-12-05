@@ -1,23 +1,22 @@
 ---
 name: Chart
-description: The workspace's charts, indicators, alerts, watchlists and screens. Read what a chart shows, make and edit charts, set alerts.
+description: The workspace's charts, indicators and alerts. Read what a chart shows, make and edit charts, set alerts.
 ---
 
 Find charts with chart.read_chart {view:"list"}.
 
 Usual calls
-- New chart: chart.write_chart {operation:{op:"create", symbol:"AAPL", timeframe:"1d", indicators:[{name:"sma", params:{period:50}}]}} -> chartId and openTarget. Show it with platform.panels.open_target {module:"chart", panelType:"main", objectId:"chart:<chartId>"}.
-- Change a chart: chart.read_chart {view:"one", chartId}, then chart.write_chart {operation:{op:"edit", chartId, baseRevision, changes}}. Put related changes in one edit. A revision conflict means the chart changed: read it again before deciding what still applies.
-- Indicator inputs, bounds and output ids: chart.read_indicator {view:"one", name}. The user's own indicators are listed and used like the built-ins.
-- A new indicator: read platform.ai.guide {module:"chart", topic:"indicators"} (from Pine: "pine" too), then chart.write_indicator {operation:{op:"create", name, content}}. Use the returned name directly in the chart's indicators array. Fix a check.error with op:"update".
-- Research overlays snapshot supplied series and fills on matching candles. chart.write_chart {operation:{op:"create",layers:[layer]}} accepts a ResearchLayer or its JSON FileRef, reuses a chart with the same layer id, and returns openTarget. To remove it use {op:"remove",chartId,baseRevision,layers:[id]}.
-- Alerts: chart.write_alert {operation:{op:"create", target, conditions, frequency}}; a condition uses an indicator's output id. Updating an alert merges: only the fields given change.
-- Watchlists: chart.write_watchlist {operation:{op:"create", name, sections:[{name, symbols}]}}; add and remove change the members of an existing list. Make a new list for a new collection unless the user named one to edit.
-- Screens: chart.write_screen saves and runs a screen (a long task); read the matches and per-symbol errors with chart.read_screen.
+- New chart: chart.write_chart {operation:{op:"create", symbol:"AAPL", timeframe:"1d", indicators:[{name:"sma", params:{period:50}}]}} -> chartId and openTarget. Show with platform.panels.open_target {module:"chart", panelType:"main", objectId:"chart:<chartId>"}.
+- Edit chart: chart.read_chart {view:"one", chartId}, then chart.write_chart {operation:{op:"edit", chartId, baseRevision, changes}}. Batch related changes; on revision conflict, read again.
+- Indicators: chart.read_indicator {view:"one", name} gives inputs and output ids (built-in and user).
+- Custom indicator: read platform.ai.guide {module:"chart", topic:"indicators"} (Pine: "pine"; MQL5 .mq5: "mql5"), then chart.write_indicator {operation:{op:"create", name, content}}. Fix check.error via op:"update".
+- Order flow: set chartType:"footprint" via write_chart, add built-in cvd, delta or liquidity_heatmap, and create alerts on cvd, delta or footprint alertconditions (stacked_buy/stacked_sell). Jump to an earnings/event date via objectId:"instrument:<id>/<tf>@YYYY-MM-DD" and read details via market.read_events.
+- Research overlays: chart.write_chart {operation:{op:"create", layers:[layer]}} takes a ResearchLayer or FileRef, reuses matching layer id, returns openTarget. Remove with {op:"remove", chartId, baseRevision, layers:[id]}.
+- Alerts: chart.write_alert {operation:{op:"create", target, conditions, frequency}} using indicator output ids. Updates merge fields. Watchlists and screens live in Market (market.read_watchlist / write_watchlist / read_screen / write_screen).
 
-Panel commands, chart copies/imports, templates, backfill_chart, replay_chart and whole-window export_chart: platform.ai.guide {module:"chart",topic:"editing"}. read_chart also lists templates and workspace health.
+Editing commands, templates, backfill_chart, replay_chart and export_chart: platform.ai.guide {module:"chart", topic:"editing"}.
 
-Conventions that change numbers
-- A-share charts open adjusted for splits and dividends, unlike Market's split-only default. Say the chart's price basis when quoting its prices.
-- chart.read_data covers the range the chart loaded; report the dates it returned.
-- Alerts watch live bars only while their workspace is open. An alert's firing history and its notification delivery are separate records.
+Conventions
+- A-share charts open split+dividend adjusted (unlike Market's split-only default); state the price basis when quoting prices.
+- chart.read_data covers the loaded range; report returned dates.
+- Alerts monitor live bars while their workspace is open.

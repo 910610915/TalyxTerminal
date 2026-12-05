@@ -1,0 +1,36 @@
+/* Barrel re-export for order-flow canvas primitives so existing imports stay seamless. */
+export {
+  FootprintPrimitive,
+  MAX_FOOTPRINT_BARS,
+  MID_AUTO_CELL_PX,
+  MIN_AUTO_CELL_PX,
+  MIN_FOOTPRINT_SPACING,
+  MIN_NUMBERED_CELL_H,
+  MIN_NUMBERED_HALF_W,
+  aggregateFootprintBar,
+  computeAutoFootprintStep,
+  computeFootprintColumnLayout,
+  computeValueArea,
+  fmtCompactQty,
+  fmtFootprintCellQty,
+  hasBarTradeData,
+  isPartialHistoricalFootprintBar,
+  resolveFootprintCandleRange,
+  resolveVisibleFootprintBaseStep,
+  type AggregatedFootprint,
+  type FootprintBarData,
+  type FootprintColumnLayout,
+  type FootprintDegradeReason,
+  type FootprintLevelData,
+  type FootprintOhlcBar,
+  type FootprintSeriesBars,
+  type ImbalanceRunData,
+} from "./footprintPrimitive";
+
+export {
+  HeatmapPrimitive,
+  MAX_HEATMAP_SNAPSHOTS,
+  buildHeatmapColumns,
+  type HeatmapSnapshot,
+  type RenderedHeatmapColumn,
+} from "./heatmapPrimitive";

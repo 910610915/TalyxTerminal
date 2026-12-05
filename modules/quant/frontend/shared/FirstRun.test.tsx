@@ -19,6 +19,6 @@ describe("the first run", () => {
     vi.runAllTimers();
     expect(order).toEqual(["work", "open"]);
     vi.useRealTimers();
-    expect(renderToStaticMarkup(createElement(NoResultsYet, {lines: [], toWork: () => undefined}))).toContain("The Results of #1 come here when it finishes.");
+    expect(renderToStaticMarkup(createElement(NoResultsYet, {lines: [], toWork: () => undefined}))).toContain("The results of #1 come here when it finishes.");
   });
 });

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import uuid
@@ -20,6 +21,7 @@ from vocabulary.python.types import FileRef
 from . import bars
 from .models import ResearchLayer
 
+LOG = logging.getLogger(__name__)
 BAR_LIMIT = 200_000
 MARKER_LIMIT = 20_000
 PAGE_SIZE = 10_000  # Market.read_series maximum
@@ -55,11 +57,23 @@ class LayerStore:
         return json.loads(data)
 
 
-def _externalize_layers_in_doc(raw: str | None, layer_store: LayerStore) -> tuple[str | None, bool]:
+def _externalize_layers_in_doc(
+    raw: str | None,
+    layer_store: LayerStore,
+    *,
+    tolerate_invalid: bool = False,
+    context: str = "",
+) -> tuple[str | None, bool]:
     """Convert v1 inline ResearchLayer entries in a serialized ChartDocument JSON into v2 sidecar references."""
     if not raw:
         return raw, False
-    doc = json.loads(raw)
+    try:
+        doc = json.loads(raw)
+    except (json.JSONDecodeError, TypeError) as exc:
+        if tolerate_invalid:
+            LOG.warning("Skipping corrupt chart history JSON during v1->v2 migration (%s): %s", context, exc)
+            return raw, False
+        raise
     if not isinstance(doc, dict):
         return raw, False
     layers = doc.get("layers")
@@ -67,7 +81,7 @@ def _externalize_layers_in_doc(raw: str | None, layer_store: LayerStore) -> tupl
         return raw, False
     changed = False
     upgraded = []
-    for item in layers:
+    for index, item in enumerate(layers):
         if not isinstance(item, dict):
             upgraded.append(item)
             continue
@@ -82,7 +96,19 @@ def _externalize_layers_in_doc(raw: str | None, layer_store: LayerStore) -> tupl
         full_fields.setdefault("panes", [])
         full_fields.setdefault("series", [])
         full_fields.setdefault("markers", [])
-        validated = ResearchLayer.model_validate(full_fields)
+        try:
+            validated = ResearchLayer.model_validate(full_fields)
+        except (ValidationError, TypeError, ValueError) as exc:
+            if tolerate_invalid:
+                LOG.warning(
+                    "Skipping invalid inline research layer during v1->v2 migration (%s layer#%d): %s",
+                    context,
+                    index,
+                    exc,
+                )
+                upgraded.append(item)
+                continue
+            raise
         digest = layer_store.write(validated)
         upgraded.append({
             "id": validated.id,
@@ -117,22 +143,39 @@ def migrate_v1_to_v2(data_dir: Path) -> None:
         if "charts" in tables:
             rows = db.execute("SELECT id, document, saved_document FROM charts").fetchall()
             for chart_id, doc_raw, saved_raw in rows:
-                new_doc, doc_changed = _externalize_layers_in_doc(doc_raw, layer_store)
-                new_saved, saved_changed = _externalize_layers_in_doc(saved_raw, layer_store)
+                try:
+                    new_doc, doc_changed = _externalize_layers_in_doc(
+                        doc_raw, layer_store, tolerate_invalid=True, context=f"chart:{chart_id}:document",
+                    )
+                    new_saved, saved_changed = _externalize_layers_in_doc(
+                        saved_raw, layer_store, tolerate_invalid=True, context=f"chart:{chart_id}:saved",
+                    )
+                except (json.JSONDecodeError, ValidationError, TypeError, ValueError) as exc:
+                    LOG.warning("Skipping corrupt chart row %s during v1->v2 migration: %s", chart_id, exc)
+                    continue
                 if doc_changed or saved_changed:
                     db.execute("UPDATE charts SET document = ?, saved_document = ? WHERE id = ?",
                                (new_doc, new_saved, chart_id))
         if "changes" in tables:
             rows = db.execute("SELECT rowid, original, changed FROM changes WHERE kind = 'chart'").fetchall()
             for rowid, orig_raw, chg_raw in rows:
-                new_orig, orig_changed = _externalize_layers_in_doc(orig_raw, layer_store)
-                new_chg, chg_changed = _externalize_layers_in_doc(chg_raw, layer_store)
+                try:
+                    new_orig, orig_changed = _externalize_layers_in_doc(
+                        orig_raw, layer_store, tolerate_invalid=True, context=f"changes:{rowid}:original",
+                    )
+                    new_chg, chg_changed = _externalize_layers_in_doc(
+                        chg_raw, layer_store, tolerate_invalid=True, context=f"changes:{rowid}:changed",
+                    )
+                except (json.JSONDecodeError, ValidationError, TypeError, ValueError) as exc:
+                    LOG.warning("Skipping corrupt chart change history row %s during v1->v2 migration: %s", rowid, exc)
+                    continue
                 if orig_changed or chg_changed:
                     db.execute("UPDATE changes SET original = ?, changed = ? WHERE rowid = ?",
                                (new_orig, new_chg, rowid))
         db.execute("COMMIT")
     except BaseException:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         raise
     finally:
         db.close()
@@ -205,7 +248,8 @@ async def history(market, instrument, series, start: int, end: int) -> dict:
         count += len(rows["time"])
         if count <= BAR_LIMIT:
             for key, values in bars.columns(rows).items():
-                columns[key].extend(values)
+                if key in columns:
+                    columns[key].extend(values)
         if len(rows["time"]) < PAGE_SIZE:
             break
         cursor = int(rows["time"][-1]) + 1

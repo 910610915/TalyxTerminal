@@ -19,7 +19,7 @@ PRIORITY = {"you": 0, "event": 1, "mention": 2, "schedule": 3, "catchup": 4, "re
 class BotWorker:
     def __init__(self, bots):
         self.bots, self.agent, self.db, self.store = bots, bots.agent, bots.db, bots.store
-        self.tasks, self.signals, self.subs = {}, {}, {}
+        self.tasks, self.signals, self.subs, self.consolidators = {}, {}, {}, {}
         self.open = set()
         self.listeners = []
 
@@ -123,6 +123,7 @@ class BotWorker:
                 self.tick(ws, now, first or now > deadline + 2, routines, entries)
                 await self.finish(ws)
                 await self.dispatch(ws)
+                self.schedule_idle_consolidation(ws, now, entries)
                 first = False
                 if not self.needed(ws):
                     return
@@ -142,9 +143,12 @@ class BotWorker:
                 except TimeoutError:
                     continue
         finally:
+            consolidator = self.consolidators.pop(ws, None)
             children = [
                 task for (workspace, _), (_, task) in list(self.subs.items()) if workspace == ws
             ]
+            if consolidator is not None:
+                children.append(consolidator)
             for task in children:
                 task.cancel()
             await asyncio.gather(*children, return_exceptions=True)
@@ -236,7 +240,10 @@ class BotWorker:
                     "Approval expired. The action was not performed.",
                     expired=True,
                 )
-                self.agent.schedule(card["conversationId"], resume=True)
+                if card.get("action") != "experience_promote_lesson":
+                    turn = self.store.turn(card["turnId"])
+                    if turn["state"] not in TERMINAL:
+                        self.agent.schedule(card["conversationId"], resume=True)
 
     async def subscriptions(self, ws, routines):
         wanted = {
@@ -453,6 +460,29 @@ class BotWorker:
         return notice
 
     async def finish(self, ws):
+        for pending in self.db.execute(
+            "SELECT a.value, w.id AS wake_id, w.bot, w.line FROM approvals a "
+            "JOIN bot_wakes w ON w.turn_id=a.turn_id "
+            "WHERE w.workspace=? AND w.bot IS NOT NULL AND a.state='waiting' "
+            "AND COALESCE(json_extract(a.value,'$.notified'),0)=0 ORDER BY w.queued",
+            (ws,),
+        ).fetchall():
+            card = json.loads(pending["value"])
+            with self.store.transaction():
+                card["notified"] = True
+                self.db.execute(
+                    "UPDATE approvals SET value=? WHERE id=?",
+                    (encode(card), card["id"]),
+                )
+            await self.bots.notify(
+                ws,
+                pending["bot"],
+                pending["line"],
+                "needsYou",
+                card["id"],
+                "Approval requested for " + card["action"],
+                run=pending["wake_id"],
+            )
         rows = self.db.execute(
             "SELECT w.*,t.state,t.value FROM bot_wakes w JOIN turns t ON w.turn_id=t.id "
             "WHERE w.workspace=? AND w.result IS NULL ORDER BY w.queued",
@@ -461,29 +491,6 @@ class BotWorker:
         for row in rows:
             bot, line = row["bot"], row["line"]
             turn = json.loads(row["value"])
-            if turn["state"] == "waiting_approval" and bot:
-                for card in decode_rows(
-                    self.db.execute(
-                        "SELECT value FROM approvals WHERE turn_id=? AND state='waiting'",
-                        (turn["id"],),
-                    )
-                ):
-                    if not card.get("notified"):
-                        with self.store.transaction():
-                            card["notified"] = True
-                            self.db.execute(
-                                "UPDATE approvals SET value=? WHERE id=?",
-                                (encode(card), card["id"]),
-                            )
-                        await self.bots.notify(
-                            ws,
-                            bot,
-                            line,
-                            "needsYou",
-                            card["id"],
-                            "Approval requested for " + card["action"],
-                            run=row["id"],
-                        )
             if turn["state"] not in TERMINAL:
                 continue
             assistant = self.db.execute(
@@ -551,3 +558,40 @@ class BotWorker:
             self.bots.changed(ws)
             if notice:
                 await self.bots.notify(ws, bot, line, notice[0], row["id"], notice[1], run=row["id"])
+
+    def schedule_idle_consolidation(self, ws, now, entries):
+        active_exp = [b for b in entries.values() if self.bots.experience.mode(b) != "off" and not b.get("paused")]
+        if not active_exp:
+            return
+        running = self.consolidators.get(ws)
+        if running is not None and not running.done():
+            return
+        self.consolidators[ws] = asyncio.create_task(self.consolidate_idle(ws, now, dict(entries)))
+
+    async def consolidate_idle(self, ws, now, entries):
+        active_exp = [b for b in entries.values() if self.bots.experience.mode(b) != "off" and not b.get("paused")]
+        if not active_exp:
+            return
+        current = asyncio.current_task()
+        try:
+            try:
+                ws_folder = await self.agent.ctx.platform.workspace_folder(ws)
+            except ContractError as exc:
+                log.warning("Idle consolidation skipped for workspace %s: %s", ws, exc)
+                return
+            from pathlib import Path
+            ws_path = Path(ws_folder)
+            by_folder: dict[str, list[dict]] = {}
+            for bot in active_exp:
+                by_folder.setdefault(self.bots.experience.folder_virtual(bot), []).append(bot)
+            for group_bots in by_folder.values():
+                chosen = await self.bots.experience.should_consolidate(ws, group_bots, ws_path, now=now)
+                if chosen is None:
+                    continue
+                try:
+                    await self.bots.experience.consolidate(ws, chosen["id"], now=now, force=False)
+                except (ContractError, OSError) as exc:
+                    log.warning("Bot %s idle experience consolidation failed: %s", chosen["id"], exc)
+        finally:
+            if self.consolidators.get(ws) is current:
+                self.consolidators.pop(ws, None)

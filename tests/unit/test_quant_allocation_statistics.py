@@ -121,8 +121,13 @@ def test_published_allocation_excess_matches_the_two_native_books(target, benchm
             return {"weights": w, "riskShare": w, "status": "optimal", "note": "", "bound": {}, "seconds": 0}
         return W.backtest(prices.pct_change().iloc[1:], settings, fitter=fit)["daily"]
 
-    mine, other = native(target), native(.5 if benchmark is None else .6)
+    mine = native(target)
     assert mine.index[0] == dates[2] and mine.iloc[0] == pytest.approx(-(target * .003 + (1-target) * .001))
+    # v0.3.0 unified benchmark: zero transaction cost, calendar month-end close weight reset, intra-month natural drift
+    from native.allocation_holdings import composite_benchmark_from_closes
+    bm_w = {"SPY": 0.5, "IEF": 0.5} if benchmark is None else benchmark
+    other, _ = composite_benchmark_from_closes(prices, bm_w)
+    other = other.reindex(mine.index)
     picked = list(range(len(mine))) if timely is None else list(timely)
     expected = (1 + mine.iloc[picked]).prod() - (1 + other.iloc[picked]).prod()
     labels = mine.index.as_unit("ms").asi8

@@ -15,6 +15,7 @@ from langgraph.func import task
 
 from .children import CHILD
 from .projection import SUMMARIZING
+from .trimming import ContextTrimmer
 
 # Different child model calls can use the middleware concurrently.
 SUMMARY_BOUNDARY = ContextVar("summary_boundary")
@@ -39,8 +40,15 @@ class Compaction(SummarizationMiddleware):
         # after both have completed. Resuming that node replays their saved results.
         self.write_history = task(name="agent_compact_history")(self._write_history)
         self.make_summary = task(name="agent_compact_summary")(super()._acreate_summary)
+        self.trimmer = None if child else ContextTrimmer(service, turn)
         super().__init__(model, backend=backend, trigger=("fraction", settings["compactAt"] / 100),
                          keep=("messages", 6), summarizer=self.summarize, trim_tokens_to_summarize=max(1, budget))
+
+    def _get_effective_messages(self, request):
+        effective = super()._get_effective_messages(request)
+        if self.trimmer is None:
+            return effective
+        return self.trimmer.apply(effective)
 
     def _input_budget(self, request):
         # Ollama uses num_predict, while other providers have different max_tokens aliases.
@@ -96,6 +104,8 @@ class Compaction(SummarizationMiddleware):
 
     async def awrap_model_call(self, request, handler):
         self.manual_ids = [] if self.child else self.service.knowledge.compact_pending(self.turn)
+        if self.trimmer is not None:
+            await self.trimmer.maybe_advance(super()._get_effective_messages(request))
         end_id = request.messages[-1].id
         reuse = False
         if self.turn["businessContinuation"]:

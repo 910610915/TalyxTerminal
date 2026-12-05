@@ -604,44 +604,72 @@ class Library:
         return created
 
     # --- use, stop, archive ----------------------------------------------------------------------------------------------------
-    def acquire(self, version_id, owner_id, workspace_id=None, *, kind=None, name=None, how=None):
+    def acquire(self, version_id, owner_id, workspace_id=None, *, kind=None, name=None, how=None, allow_stopped=False):
         """Something now relies on this version (a model, a strategy): it shows among the users."""
-        self.store.acquire(version_id, owner_id, workspace_id, kind=kind, name=name, how=how)
+        self.store.acquire(version_id, owner_id, workspace_id, kind=kind, name=name, how=how, allow_stopped=allow_stopped)
         self.publish_change(self.store.version(version_id)["item_id"], version_id)
 
     def release(self, version_id, owner_id):
         self.store.release(version_id, owner_id)
         self.publish_change(self.store.version(version_id)["item_id"], version_id)
 
-    def sync_strategy_users(self, target):
+    @staticmethod
+    def model_input_versions(settings):
+        """Library version IDs referenced in a model's `params.inputs` rows."""
+        inputs = (settings.get("params") or {}).get("inputs") or []
+        if not isinstance(inputs, list):
+            return []
+        return list(dict.fromkeys(
+            row["ref"] for row in inputs
+            if isinstance(row, dict) and row.get("source") in ("library", "value") and isinstance(row.get("ref"), str) and row["ref"]
+        ))
+
+    def sync_strategy_users(self, target, *, allow_stopped=False):
         from .changes import library_pins
         versions = library_inputs.saved_versions(target["settings"])
         with library_pins(self, target):
             self.pin("qobject:" + target["id"], target["workspaceId"], kind="strategy", name=target["name"],
-                     how="research, pinned", version_ids=list(versions.values()))
+                     how="research, pinned", version_ids=list(versions.values()), allow_stopped=allow_stopped)
+
+    def sync_model_users(self, target, *, allow_stopped=False):
+        version_ids = self.model_input_versions(target["settings"])
+        self.pin("qobject:" + target["id"], target["workspaceId"], kind="model", name=target["name"],
+                 how="research, pinned", version_ids=version_ids, allow_stopped=allow_stopped)
+
+    def sync_object_users(self, target):
+        if target.get("kind") == "strategy":
+            self.sync_strategy_users(target)
+        elif target.get("kind") == "model":
+            self.sync_model_users(target)
 
     def reconcile_strategy_users(self, records):
-        """The catalog and objects have separate databases. Restore missing or stale catalog entries from the saved objects on startup."""
+        """The catalog and objects have separate databases. Restore missing or stale catalog entries for strategies and models on startup."""
         held = {}
         with self.store.connect() as db:
-            for row in db.execute("SELECT owner_id, version_id FROM occupancy WHERE kind='strategy' AND owner_id LIKE 'qobject:%'"):
-                held.setdefault(row["owner_id"], set()).add(row["version_id"])
+            for row in db.execute("SELECT owner_id, kind, version_id FROM occupancy WHERE kind IN ('strategy', 'model') AND owner_id LIKE 'qobject:%'"):
+                held.setdefault((row["owner_id"], row["kind"]), set()).add(row["version_id"])
         for obj in records:
-            if obj["kind"] == "strategy" and not obj.get("deleted"):
-                current = held.pop("qobject:" + obj["id"], set())
+            if obj.get("deleted"):
+                continue
+            if obj["kind"] == "strategy":
+                current = held.pop(("qobject:" + obj["id"], "strategy"), set())
                 if current != set(library_inputs.saved_versions(obj["settings"]).values()):
-                    self.sync_strategy_users(obj)
-        for owner in held:
-            self.pin(owner, None, kind="strategy", name=None, how=None, version_ids=[])
+                    self.sync_strategy_users(obj, allow_stopped=True)
+            elif obj["kind"] == "model":
+                current = held.pop(("qobject:" + obj["id"], "model"), set())
+                if current != set(self.model_input_versions(obj["settings"])):
+                    self.sync_model_users(obj, allow_stopped=True)
+        for owner, owner_kind in held:
+            self.pin(owner, None, kind=owner_kind, name=None, how=None, version_ids=[])
 
-    def pin(self, owner_id, workspace_id, *, kind, name, how, version_ids):
+    def pin(self, owner_id, workspace_id, *, kind, name, how, version_ids, allow_stopped=False):
         """A research object's library versions, all at once: those it no longer names are released."""
         held = self.store.held_by(owner_id)
         for version_id in held - set(version_ids):
             self.release(version_id, owner_id)
         for version_id in set(version_ids):
             with contextlib.suppress(ContractError):
-                self.acquire(version_id, owner_id, workspace_id, kind=kind, name=name, how=how)
+                self.acquire(version_id, owner_id, workspace_id, kind=kind, name=name, how=how, allow_stopped=allow_stopped)
 
     def users(self, version_id):
         number = self.store.version_number(version_id)

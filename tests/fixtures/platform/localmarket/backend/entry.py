@@ -49,7 +49,7 @@ class LocalMarket(app.Market):
             return History(bars.window(data, start, end) if kind == "bars" else bars.empty(("time",)),
                            extra={"actions": [item for item in events if start <= int(item["exDate"]) < end]})
 
-        for source_id in ("yfinance", "baostock"):
+        for source_id in ("yfinance", "baostock", "sina"):
             self.registry.entry(source_id).source.history = history
         for row in self.registry.entry("yfinance").coverage["rows"]:
             if row["kind"] == "bars":

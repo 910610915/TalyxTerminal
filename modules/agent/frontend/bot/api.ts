@@ -4,7 +4,7 @@ import { createContext, useContext } from "react";
 import { agentRequest } from "../data/client";
 import type { AgentMemory, ConversationSnapshot } from "../data/types";
 import type { ModelChoice } from "../chat/model";
-import type { Block, Bot, Group, KnowledgeChoice, SkillChoice } from "./model";
+import type { Block, Bot, Group, KnowledgeChoice, SkillChoice, WritableFolderChoice } from "./model";
 
 export function botRequest<T>(ctx: ModuleContext, operation: string, value: Record<string, unknown> = {}): Promise<T> {
   return agentRequest<T>(ctx, "bots", operation, value);
@@ -26,6 +26,7 @@ export interface LiveThread {
 export interface BotLibrary {
   skills: SkillChoice[];
   knowledge: KnowledgeChoice[];
+  writableFolders?: WritableFolderChoice[];
   channels: { id: string; name: string }[];
 }
 interface RailActions {
@@ -40,6 +41,8 @@ interface RailActions {
   memories(id: string): Promise<AgentMemory[] | null>;
   /** Change a memory's text, or delete it with `remove`. */
   editMemory(note: AgentMemory, body: string, remove?: boolean): Promise<void>;
+  /** Open the bot's lessons or ledger Markdown file in the center view. */
+  openExperience(botId: string, file: "lessons" | "ledger"): void;
 }
 export const RailContext = createContext<RailActions | null>(null);
 export function useRailActions() {

@@ -49,7 +49,7 @@ Json = dict[str, JsonValue]
 Direction = Literal[-1, 1]
 ChartType = Literal[
     "candles", "hollow_candles", "bars", "line", "line_markers", "step_line", "area", "hlc_area",
-    "baseline", "columns", "high_low", "heikin_ashi", *BRICK_TYPES,
+    "baseline", "columns", "high_low", "heikin_ashi", "footprint", *BRICK_TYPES,
 ]
 
 
@@ -405,6 +405,7 @@ class SelectionSet(Model):
     priceBasis: Literal["last", "mark", "index"] | None = None
     adjustment: Literal["raw", "split", "split_dividend"] | None = None
     adjustmentAnchor: Literal["latest", "earliest"] | None = None
+    importId: str | None = None
 
 
 class ChartTypeSet(Model):

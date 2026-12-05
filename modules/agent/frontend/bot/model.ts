@@ -42,6 +42,34 @@ export interface Routine {
 /** This month's spend by what woke the bot: each routine, your messages, other bots. */
 export interface SpendPart { label: string; runs: number; unpriced: boolean; amounts: Record<string, string> }
 
+export type ExperienceMode = "off" | "ask" | "auto";
+export interface ExperienceSummary {
+  mode: ExperienceMode;
+  folder: string;
+  displayPath: string;
+  lessonsCount: number;
+  standingCount: number;
+  ledgerCount: number;
+  backupsCount: number;
+  lastConsolidatedAt: number | null;
+}
+export interface WritableFolderChoice { id: string; leaf: string; parent: string; path: string; physical: string }
+export interface ExperienceBackup { backupId: string; createdAt: number; at: string; botId: string }
+export interface ExperienceFiles {
+  mode: ExperienceMode;
+  folder: string;
+  displayPath: string;
+  physicalPath: string;
+  lessonsMarkdown: string;
+  ledgerMarkdown: string;
+  logMarkdown: string;
+  lessonsCount: number;
+  standingCount: number;
+  ledgerCount: number;
+  backups: ExperienceBackup[];
+  lastConsolidatedAt: number | null;
+}
+
 export interface Bot {
   id: string; name: string; look: Look; intro: string; duty: string; state: BotState;
   unavailableReason?: string | null;
@@ -53,6 +81,10 @@ export interface Bot {
   model: string; thinking: string; subagents?: boolean; permission: Permission; allowed: string[];
   /** Its own memories live in Agent's memory service (the rail reads them there). */
   memoryOn: boolean;
+  /** Experimental self-evolving experience into plain Markdown knowledge files (bots only). */
+  experienceMode?: ExperienceMode;
+  experienceFolder?: string;
+  experience?: ExperienceSummary;
   notify: { needsYou: boolean; results: boolean; phone: string };
   routines: Routine[]; runs: Run[];
   /** `month` is this month's spend in the limit's currency, other currencies converted; null before the first exchange rates. */

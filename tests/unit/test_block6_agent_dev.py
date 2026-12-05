@@ -294,10 +294,13 @@ def test_changes_scan_permission_error_and_user_decision_1_undo_redo(tmp_path, m
 
 def test_budget_raise_or_disable_clears_paused_month_and_unlocks_bots(tmp_path):
     """A-P0-05: Raising or disabling global monthly limit clears paused_month on paused groups."""
+    from datetime import UTC, datetime
+
+    cur_month = datetime.now(UTC).strftime("%Y-%m")
     ledger = UsageLedger(tmp_path / "usage.sqlite")
     ledger.configure(timezone_name="UTC", monthly_limit="1.00", currency="USD")
     ledger.configure_group("bot-1", WORKSPACE, monthly_limit="5.00", currency="USD")
-    ledger.db.execute("UPDATE group_budgets SET paused_month='2026-11' WHERE id='bot-1'")
+    ledger.db.execute("UPDATE group_budgets SET paused_month=? WHERE id='bot-1'", (cur_month,))
     ledger.db.commit()
     assert ledger.group_status("bot-1")["paused"] is True
 
@@ -306,7 +309,7 @@ def test_budget_raise_or_disable_clears_paused_month_and_unlocks_bots(tmp_path):
     assert ledger.group_status("bot-1")["paused"] is False
 
     # Re-pause then disable global limit -> clears paused_month
-    ledger.db.execute("UPDATE group_budgets SET paused_month='2026-11' WHERE id='bot-1'")
+    ledger.db.execute("UPDATE group_budgets SET paused_month=? WHERE id='bot-1'", (cur_month,))
     ledger.db.commit()
     ledger.configure(timezone_name="UTC", monthly_limit=None, currency="USD")
     assert ledger.group_status("bot-1")["paused"] is False

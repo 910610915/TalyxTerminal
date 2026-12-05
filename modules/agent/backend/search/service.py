@@ -14,8 +14,14 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
-from talyx_sdk.network import await_network_route, proxy_fingerprint, system_route
+from talyx_sdk.network import (
+    NetworkConfigurationError,
+    await_network_route,
+    proxy_fingerprint,
+    system_route,
+)
 
+from ..providers.errors import transport_proxy_url
 from ..providers.presets import OFFICIAL_SITES, SEARCH_ENDPOINTS
 from ..providers.projection import safe_source
 from ..providers.retry import retry_request
@@ -24,6 +30,27 @@ from .web import WebReader
 
 EXA = "https://mcp.exa.ai/mcp"
 TAVILY = "https://api.tavily.com/search"
+
+
+def _flatten_exception_group(group: BaseExceptionGroup) -> list[BaseException]:
+    leaves: list[BaseException] = []
+    for exc in group.exceptions:
+        if isinstance(exc, BaseExceptionGroup):
+            leaves.extend(_flatten_exception_group(exc))
+        else:
+            leaves.append(exc)
+    return leaves
+
+
+def _unwrap_exception_group(group: BaseExceptionGroup) -> BaseException | None:
+    leaves = _flatten_exception_group(group)
+    if not leaves:
+        return None
+    for cls in (asyncio.CancelledError, ContractError, NetworkConfigurationError, httpx.ProxyError, httpx.HTTPError):
+        for exc in leaves:
+            if isinstance(exc, cls):
+                return exc
+    return leaves[0]
 
 
 class SearchService:
@@ -126,7 +153,7 @@ class SearchService:
         settled = False
         try:
             endpoint = EXA if provider == "exa" else TAVILY if provider == "tavily" else SEARCH_ENDPOINTS[(provider, site)][0]
-            proxy = (await asyncio.to_thread(system_route, endpoint)).proxy
+            proxy = transport_proxy_url(await asyncio.to_thread(system_route, endpoint))
             if provider == "exa":
                 result = await await_network_route(lambda: self._exa(query, objective, proxy), fingerprint)
             elif provider == "tavily":
@@ -139,6 +166,11 @@ class SearchService:
             self.ledger.finish(request_id, {"input_tokens": 0, "output_tokens": 0}, search_units=result["billingUnits"])
             settled = True
             return result
+        except NetworkConfigurationError as error:
+            raise ContractError("network_proxy_unsupported", t("The system proxy configuration is unsupported")) from error
+        except httpx.ProxyError as error:
+            raise ContractError("network_proxy_error", t("Could not connect through the configured network proxy; check Network settings"),
+                                execution="failed", effects="none") from error
         except ContractError as error:
             if error.code in {"quota_exceeded", "credential_invalid"}:
                 self.ledger.reject(request_id)
@@ -196,32 +228,48 @@ class SearchService:
                 sources.append(self.source(url, item["title"], published))
                 text.append(item["title"] + "\n" + url + "\n" + content)
             return {"provider": provider, "text": "\n\n".join(text), "sources": sources, "billingUnits": {unit: 1}}
+        except httpx.ProxyError:
+            raise
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
             raise ContractError("search_failed", t("The selected search site returned an invalid response or could not be reached"),
                                 execution="unknown", effects="may_have_occurred") from error
 
     async def _exa(self, query, objective, proxy):
-        async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=30) as client:
-            async with streamable_http_client(EXA, http_client=client) as (read, write, _):
-                async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=25)) as session:
-                    await session.initialize()
-                    tools = await session.list_tools()
-                    tool = next((item for item in tools.tools if item.name == "web_search_exa"), None)
-                    if tool is None:
-                        raise ContractError("unavailable", t("Exa's web search tool is not available"))
-                    arguments = {"query": query + ("\n" + objective if objective else "")}
-                    if "numResults" in tool.inputSchema["properties"]:
-                        arguments["numResults"] = 5
-                    if "contextMaxCharacters" in tool.inputSchema["properties"]:
-                        arguments["contextMaxCharacters"] = 12000
-                    response = await session.call_tool(tool.name, arguments)
-                    if response.isError:
-                        raise ContractError("search_failed", t("Exa search failed or its free quota was exceeded; choose Tavily in Search settings to change provider"),
-                                            execution="failed", effects="may_have_occurred")
-                    text = "\n".join(block.text for block in response.content if block.type == "text")
-                    urls = list(dict.fromkeys(url.rstrip(".,);]") for url in re.findall(r"https?://[^\s<>\"']+", text)))
-                    return {"provider": "exa", "text": text, "sources": [self.source(url, url) for url in urls if safe_source(url)],
-                            "billingUnits": {"exa_search_request": 1}}
+        try:
+            async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=30) as client:
+                async with streamable_http_client(EXA, http_client=client) as (read, write, _):
+                    async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=25)) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+                        tool = next((item for item in tools.tools if item.name == "web_search_exa"), None)
+                        if tool is None:
+                            raise ContractError("unavailable", t("Exa's web search tool is not available"))
+                        arguments = {"query": query + ("\n" + objective if objective else "")}
+                        if "numResults" in tool.inputSchema["properties"]:
+                            arguments["numResults"] = 5
+                        if "contextMaxCharacters" in tool.inputSchema["properties"]:
+                            arguments["contextMaxCharacters"] = 12000
+                        response = await session.call_tool(tool.name, arguments)
+                        if response.isError:
+                            raise ContractError("search_failed", t("Exa search failed or its free quota was exceeded; choose Tavily in Search settings to change provider"),
+                                                execution="failed", effects="may_have_occurred")
+                        text = "\n".join(block.text for block in response.content if block.type == "text")
+                        urls = list(dict.fromkeys(url.rstrip(".,);]") for url in re.findall(r"https?://[^\s<>\"']+", text)))
+                        return {"provider": "exa", "text": text, "sources": [self.source(url, url) for url in urls if safe_source(url)],
+                                "billingUnits": {"exa_search_request": 1}}
+        except httpx.ProxyError:
+            raise
+        except httpx.HTTPError as error:
+            raise ContractError("search_failed", t("Exa search failed or its free quota was exceeded; choose Tavily in Search settings to change provider"),
+                                execution="unknown", effects="may_have_occurred") from error
+        except BaseExceptionGroup as group:
+            inner = _unwrap_exception_group(group)
+            if isinstance(inner, (asyncio.CancelledError, ContractError, NetworkConfigurationError, httpx.ProxyError)):
+                raise inner from group
+            if isinstance(inner, httpx.HTTPError):
+                raise ContractError("search_failed", t("Exa search failed or its free quota was exceeded; choose Tavily in Search settings to change provider"),
+                                    execution="unknown", effects="may_have_occurred") from inner
+            raise
 
     async def _tavily(self, query, objective, key, proxy):
         try:
@@ -240,6 +288,8 @@ class SearchService:
             return {"provider": "tavily", "text": "\n\n".join(item["title"] + "\n" + item["content"] for item in results),
                     "sources": [self.source(item["url"], item["title"]) for item in results if safe_source(item["url"])],
                     "billingUnits": {"tavily_credit": 1}}
+        except httpx.ProxyError:
+            raise
         except (httpx.HTTPError, ValueError, KeyError) as error:
             raise ContractError("search_failed", t("Tavily search failed; check Search settings and the network"),
                                 execution="unknown", effects="may_have_occurred") from error

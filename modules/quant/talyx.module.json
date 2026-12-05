@@ -1,7 +1,7 @@
 {
   "manifestVersion": 5,
   "id": "quant",
-  "ai": {"guide": "GUIDE.md", "docs": [{"topic": "strategy", "title": "Write a backtest strategy in code (q.Strategy), save, check and run it", "file": "docs/strategy.md"}, {"topic": "research", "title": "Write factor, model or allocation code, or notebook cells (talyx_quant)", "file": "docs/research.md"}]},
+  "ai": {"guide": "GUIDE.md", "docs": [{"topic": "strategy", "title": "Write a backtest strategy in code (q.Strategy), save, check and run it", "file": "docs/strategy.md"}, {"topic": "mql5", "title": "Rewrite an MQL5 Expert Advisor (.mq5) into a Quant CFD strategy", "file": "docs/mql5.md"}, {"topic": "research", "title": "Write factor, model or allocation code, or notebook cells (talyx_quant)", "file": "docs/research.md"}]},
   "name": "Quant",
   "version": "1.1.0",
   "description": "Write, run and compare strategies and research.",

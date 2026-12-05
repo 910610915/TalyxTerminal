@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import gzip
 import io
 import re
 import zipfile
+import zlib
 from datetime import UTC, datetime
 
 import numpy as np
@@ -80,8 +82,12 @@ def _day_label(moment: int) -> str:
 def _unzip_csv(body: bytes) -> list[list[str]]:
     with zipfile.ZipFile(io.BytesIO(body)) as archive:
         name = next(n for n in archive.namelist() if n.endswith(".csv"))
-        text = archive.read(name).decode("utf-8", "replace")
-    rows = [row for row in csv.reader(io.StringIO(text)) if row]
+        with archive.open(name) as raw_fp:
+            rows = [
+                row
+                for row in csv.reader(io.TextIOWrapper(raw_fp, encoding="utf-8", errors="replace", newline=""))
+                if row
+            ]
     if rows and not rows[0][0].strip().lstrip("-").replace(".", "", 1).isdigit() and ":" not in rows[0][0]:
         rows = rows[1:]  # header (futures files carry one since 2022)
     return rows
@@ -103,8 +109,31 @@ def kline_columns(rows: list[list[str]], step: int, volume_column: int = 5) -> b
     array = np.asarray([[float(row[i]) for i in (1, 2, 3, 4, volume_column)] for row in rows], dtype=np.float64)
     trades = np.asarray([float(row[8]) if len(row) > 8 and row[8] != "" else np.nan for row in rows],
                         dtype=np.float64)
-    return bars.sort_unique({"time": times, "close_time": times + step, "open": array[:, 0], "high": array[:, 1],
-                             "low": array[:, 2], "close": array[:, 3], "volume": array[:, 4], "trades": trades})
+    cols: bars.Columns = {
+        "time": times, "close_time": times + step, "open": array[:, 0], "high": array[:, 1],
+        "low": array[:, 2], "close": array[:, 3], "volume": array[:, 4], "trades": trades,
+    }
+    if volume_column == 5:
+        turnover = np.asarray([float(row[7]) if len(row) > 7 and row[7] != "" else np.nan for row in rows],
+                              dtype=np.float64)
+        if not np.isnan(turnover).all():
+            cols["turnover"] = turnover
+        buy_vol = np.asarray([float(row[9]) if len(row) > 9 and row[9] != "" else np.nan for row in rows],
+                             dtype=np.float64)
+        if not np.isnan(buy_vol).all():
+            cols["buyVolume"] = buy_vol
+            cols["sellVolume"] = np.where(
+                np.isnan(buy_vol) | np.isnan(array[:, 4]), np.nan, np.maximum(0.0, array[:, 4] - buy_vol)
+            )
+    else:
+        buy_vol = np.asarray([float(row[10]) if len(row) > 10 and row[10] != "" else np.nan for row in rows],
+                             dtype=np.float64)
+        if not np.isnan(buy_vol).all():
+            cols["buyVolume"] = buy_vol
+            cols["sellVolume"] = np.where(
+                np.isnan(buy_vol) | np.isnan(array[:, 4]), np.nan, np.maximum(0.0, array[:, 4] - buy_vol)
+            )
+    return bars.sort_unique(cols)
 
 
 def filler(columns: bars.Columns) -> np.ndarray:
@@ -185,7 +214,7 @@ class BinanceFiles:
             return None
         try:
             return await in_worker(_unzip_csv, body)
-        except (zipfile.BadZipFile, StopIteration, ValueError) as exc:
+        except (zipfile.BadZipFile, zlib.error, OSError, EOFError, StopIteration, ValueError) as exc:
             raise MarketError("source_unavailable", t("binance file {value} is unreadable: {exc}", value=url.rsplit('/', 1)[-1], exc=exc),
                               source_id="binance") from exc
 
@@ -226,15 +255,20 @@ class BinanceFiles:
         def files(start: str, bases=("last",)) -> dict:
             return {"archives": [archive("month", start, "P3D", bases=bases), archive("day", start, "PT12H",
                                                                                       bases=bases)]}
+        def day_files(start: str) -> dict:
+            return {"archives": [archive("day", start, "PT2H")]}
         spot = {**scope, "marketTypes": ["spot"]}
         swap = {**scope, "marketTypes": ["swap"]}
         metrics = {"archives": [archive("day", "2021-12-01", "PT12H")]}
         return [
             row(spot, "bars", [(tf, depth, rows_, files(SPOT_FILES)) for tf, depth, rows_, _more in periods],
-                live="realtime", delisted=True, live_periods=["1m"]),
+                live="realtime", delisted=True, live_periods=["1m"], price_bases=["last"]),
             row({**scope, "marketTypes": ["swap", "future"]}, "bars",
                 [(tf, FUTURES_API, rows_, files(FUTURES_START, tuple(KLINES))) for tf, _depth, rows_, _more in periods],
-                live="realtime", delisted=True, live_periods=["1m"]),
+                live="realtime", delisted=True, live_periods=["1m"], price_bases=list(KLINES)),
+            row(spot, "trades", [("1m", "P1D", 1000, day_files(SPOT_FILES))], live="realtime", delisted=True),
+            row({**scope, "marketTypes": ["swap", "future"]}, "trades",
+                [("1m", "P1D", 1000, day_files(FUTURES_START))], live="realtime", delisted=True),
             row(swap, "funding_rate", [("8h", "P90D", 100, {"archives": [archive("month", "2020-01-01", "P3D")]})],
                 live="realtime", delisted=True),
             row(swap, "open_interest", [("5m", "P30D", 500, metrics)], live="realtime", delisted=True),
@@ -256,7 +290,7 @@ class BinanceFiles:
         if fam != "spot" and record.get("retiredAt") is None and onboard is not None and start >= onboard and (
             file is None or kind != "bars"
         ):
-            segments = {"segments": [[onboard, None]], "none": []}
+            segments = {"cuts": [{"retiredAt": "", "cut": str(onboard)}], "none": []}
         else:
             segments = await self.segments(record, onboard)
         lower, upper = bounds(segments, record.get("retiredAt"))
@@ -265,7 +299,7 @@ class BinanceFiles:
         if lower is not None and start < lower:
             return History(bars.empty(), lower, none=[(start, lower)])
         if file is not None:
-            return await self._file(fam, native, kind, timeframe, basis, file, start, end, lower, upper)
+            return await self._file(fam, native, kind, timeframe, basis, file, start, end, lower, upper, record=record)
         if record.get("active") is False and record.get("retiredAt") is None and fam != "spot":
             return History(bars.empty(), missing=True)  # a delisted futures contract: only its files have it
         history = await self.source._rest_history("binance", target, kind, timeframe, basis, start, end)
@@ -281,10 +315,30 @@ class BinanceFiles:
         return history
 
     async def _file(self, fam: str, native: str, kind: str, timeframe: str | None, basis: str,
-                    file: tuple[str, int], start: int, end: int, lower: int | None, upper: int | None) -> History:
+                    file: tuple[str, int], start: int, end: int, lower: int | None, upper: int | None,
+                    *, record: dict | None = None) -> History:
         unit, first = file
         label = _month_label(first) if unit == "month" else _day_label(first)
         folder = f"{FILES}/{fam}/{'monthly' if unit == 'month' else 'daily'}"
+        if kind == "trades":
+            url = f"{folder}/aggTrades/{native}/{native}-aggTrades-{label}.zip"
+            status, body, _headers = await self.egress.request("binance", url, accept_status=(404,), timeout=120)
+            if status == 404 or not body:
+                return History({}, missing=True)
+            from .tardis import parse_binance_agg_trades_csv
+            hi = min(end, upper) if upper is not None else end
+            try:
+                cols = await in_worker(parse_binance_agg_trades_csv, body, start=start, end=hi, instrument=record)
+            except (zipfile.BadZipFile, gzip.BadGzipFile, zlib.error, OSError, EOFError, StopIteration, ValueError) as exc:
+                raise MarketError(
+                    "source_unavailable",
+                    t("binance file {value} is unreadable: {exc}", value=url.rsplit("/", 1)[-1], exc=exc),
+                    source_id="binance",
+                ) from exc
+            none_spans = [(max(upper, start), end)] if upper is not None and end > upper else []
+            if not len(cols["time"]):
+                return History({}, none=none_spans, empty_reason="source_has_none")
+            return History(cols, none=none_spans)
         if kind == "bars":
             rows = await self.rows(f"{folder}/{KLINES[basis]}/{native}/{timeframe}/{native}-{timeframe}-{label}.zip")
         elif kind == "funding_rate":
@@ -313,12 +367,17 @@ class BinanceFiles:
             none.append((max(upper, start), end))
             columns = bars.window(columns, None, upper)
         columns.pop("trades", None)
+        if basis != "last":
+            columns.pop("turnover", None)
+            columns.pop("buyVolume", None)
+            columns.pop("sellVolume", None)
         return History(columns if bars.length(columns) else bars.empty(), none=none)
 
     # ── reused codes ────────────────────────────────────────────────────────
 
     async def segments(self, record: dict, onboard: int | None) -> dict:
-        fam, native = family(record), record["nativeId"]
+        fam = family(record)
+        native = record.get("nativeId") or record["symbol"].split(":")[0].replace("/", "")
         key = (fam, native)
         cached = self._segments.get(key)
         if cached is None:

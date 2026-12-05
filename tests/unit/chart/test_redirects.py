@@ -10,7 +10,6 @@ from modules.chart.backend.wire import (
     ChartCommit,
     ChartCreate,
     ChartSave,
-    WatchlistCreate,
 )
 from tests.unit.chart.fake_market import BTC, ETH, FakeMarket, series_of
 from vocabulary.identity import instrument_id
@@ -19,11 +18,10 @@ MERGED = {**BTC, "symbol": "BTC/USDT", "displaySymbol": "BTC/USDT", "identityVer
 MERGED["instrumentId"] = instrument_id({key: value for key, value in MERGED.items() if key != "instrumentId"})
 
 
-def test_criterion_8_redirected_ids_are_replaced_in_documents_watchlists_and_alerts(tmp_path):
+def test_criterion_8_redirected_ids_are_replaced_in_documents_and_alerts(tmp_path):
     async def main():
         market = FakeMarket(instruments=(BTC, ETH, MERGED))
         app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
-        app.store.put_object("seeded", {"id": "w1"}, "w1")
         chart = await app.create_chart("w1", ChartCreate(instrumentId=BTC["instrumentId"], timeframe="1m"))
         state = await app.commit("w1", ChartCommit(chartId=chart["chartId"], baseRevision=1, commands=COMMANDS.validate_python([
             {"type": "drawing.add", "value": {"id": "d1", "tool": "hline", "points": [{"time": 1, "price": 5}]}},
@@ -34,8 +32,6 @@ def test_criterion_8_redirected_ids_are_replaced_in_documents_watchlists_and_ale
                 {"type": "drawing.add", "value": {"id": "d2", "tool": "hline", "points": [{"time": 1, "price": 6}]}},
                 {"type": "selection.set", "instrumentId": BTC["instrumentId"]}])))
         await app.save("w1", ChartSave.model_validate({"charts": [{"chartId": chart["chartId"], "revision": state["revision"]}]}))
-        listed = await app.create_watchlist("w1", WatchlistCreate.model_validate({"name": "L", "sections": [
-            {"id": "a", "name": "", "members": [{"instrument": BTC}, {"instrument": ETH}]}]}))
         alert = await app.create_alert("w1", AlertCreate.model_validate({"spec": {
             "target": {"kind": "series", "instrument": BTC, "series": series_of(BTC)},
             "conditions": [{"left": {"kind": "price"}, "op": "greater", "right": {"kind": "value", "value": 1}}]}}))
@@ -58,8 +54,6 @@ def test_criterion_8_redirected_ids_are_replaced_in_documents_watchlists_and_ale
         assert stored["revision"] == stored["savedRevision"] == state["revision"]  # not unsaved
         opened = app.charts.state(app.charts.entry("w1", chart["chartId"]))
         assert opened["document"]["instrument"]["instrumentId"] == MERGED["instrumentId"]
-        members = [member["instrument"]["instrumentId"] for member in app.watchlists.get("w1", listed["id"])["sections"][0]["members"]]
-        assert members == [MERGED["instrumentId"], ETH["instrumentId"]]
         moved = app.alerts.get("w1", alert["id"])
         assert moved["target"]["instrument"]["instrumentId"] == MERGED["instrumentId"]
         assert moved["target"]["series"]["seriesId"] == series_of(MERGED)["seriesId"]

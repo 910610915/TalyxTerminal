@@ -1,18 +1,69 @@
 """The notebook kernel's start: ipykernel in the research environment, with TALYX's code and the Host's interrupt event.
 
-Windows delivers no interrupt through the kernel's messages. The Host creates a named event; this opens it and hands it to
-ipykernel, whose parent poller turns each signal into KeyboardInterrupt in the main thread, so a running cell stops at once
-and the variables stay.
+Windows delivers no interrupt through the kernel's messages, and ipykernel's ParentPollerWindows only calls
+`_thread.interrupt_main()` without signaling CPython's `_PyOS_SigintEvent()`, leaving blocking calls like `time.sleep()`
+stuck until they finish naturally. This launcher opens the Host's named event and watches it on a dedicated daemon thread
+that sets both `_thread.interrupt_main()` and `_PyOS_SigintEvent()` so sleeping and CPU-bound cells stop immediately.
 """
 from __future__ import annotations
 
+import _thread
 import argparse
 import ctypes
 import os
+import signal
 import sys
+import threading
 from pathlib import Path
 
 EVENT_MODIFY_STATE, SYNCHRONIZE = 0x0002, 0x100000
+WAIT_OBJECT_0 = 0
+INFINITE = 0xFFFFFFFF
+
+
+def _bind_win32_event_api():
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenEventW.restype = ctypes.c_void_p
+    kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.ResetEvent.restype = ctypes.c_int
+    kernel32.ResetEvent.argtypes = [ctypes.c_void_p]
+    kernel32.SetEvent.restype = ctypes.c_int
+    kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+    ctypes.pythonapi._PyOS_SigintEvent.restype = ctypes.c_void_p
+    ctypes.pythonapi._PyOS_SigintEvent.argtypes = []
+    return kernel32
+
+
+def trigger_main_interrupt(kernel32=None):
+    """Interrupt the main thread immediately, waking blocking waits like `time.sleep()` via `_PyOS_SigintEvent()`."""
+    kernel32 = kernel32 or _bind_win32_event_api()
+    handler = signal.getsignal(signal.SIGINT)
+    if handler == signal.SIG_IGN:
+        return False
+    _thread.interrupt_main()
+    sigint_event = ctypes.pythonapi._PyOS_SigintEvent()
+    if sigint_event:
+        kernel32.SetEvent(sigint_event)
+    return True
+
+
+def start_interrupt_watcher(handle, kernel32=None):
+    """Watch the Host's manual-reset named event and wake/interrupt the main thread on each signal."""
+    kernel32 = kernel32 or _bind_win32_event_api()
+
+    def _watch():
+        while True:
+            result = kernel32.WaitForSingleObject(handle, INFINITE)
+            if result != WAIT_OBJECT_0:
+                break
+            kernel32.ResetEvent(handle)
+            trigger_main_interrupt(kernel32)
+
+    thread = threading.Thread(target=_watch, name="talyx-interrupt-watcher", daemon=True)
+    thread.start()
+    return thread
 
 
 def main():
@@ -25,13 +76,13 @@ def main():
     here = Path(__file__).resolve().parent
     sys.path[:] = [path for path in sys.path if Path(path or os.getcwd()).resolve() != here]
     sys.path[:0] = arguments.path
-    kernel32 = ctypes.windll.kernel32
-    kernel32.OpenEventW.restype = ctypes.c_void_p
-    kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32 = _bind_win32_event_api()
     handle = kernel32.OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, False, arguments.interrupt_event)
     if not handle:
         raise ctypes.WinError()
-    os.environ["JPY_INTERRUPT_EVENT"] = str(handle)
+    # Prevent ipykernel's ParentPollerWindows from racing on the same handle without waking `_PyOS_SigintEvent()`.
+    os.environ.pop("JPY_INTERRUPT_EVENT", None)
+    start_interrupt_watcher(handle, kernel32)
     from ipykernel.kernelapp import launch_new_instance
     startup = Path(__file__).resolve().parent / "kernel_startup.py"
     launch_new_instance(argv=["-f", arguments.connection, f"--IPKernelApp.exec_files=[{str(startup)!r}]"])

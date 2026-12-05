@@ -32,6 +32,7 @@ export interface ItemActions {
   editing?: string | null;
   editFrom?(id: string): void;
   resend?(id: string, text: string | null): void;
+  openExperience?(botId: string, file: "lessons" | "ledger"): void;
 }
 
 export function AnswerReference({ reference, open }: { reference: ObjectRef; open: ItemActions["open"] }) {
@@ -116,6 +117,15 @@ function render(item: Item, actions: ItemActions, owner: Owner): ReactNode {
     case "memory": return <div className="chat-line" data-undone={item.undone || undefined}>
       <span className="chat-line-text">{item.undone ? t("Forgot: {text}", { text: item.text }) : t("Remembered: {text}", { text: item.text })}</span>
       <TxButton size="sm" variant="quiet" onClick={() => actions.undo(item.id, !item.undone)}>{item.undone ? t("Redo") : t("Undo")}</TxButton>
+    </div>;
+    case "experience": return <div className="chat-line" data-undone={item.undone || undefined}>
+      <span className="chat-line-text">{item.undone ? t("No longer always loaded: {text}", { text: item.text }) : t("Always loaded now: {text}", { text: item.text })}</span>
+      <TxButton size="sm" variant="quiet" onClick={() => actions.undo(item.id, !item.undone)}>{item.undone ? t("Redo") : t("Undo")}</TxButton>
+    </div>;
+    case "experience-note": return <div className="chat-line chat-exp-tail">
+      <TxIcon name="file" className="chat-step-icon" />
+      <span className="chat-line-text">{item.file === "ledger" ? t("Recorded in ledger") : t("Lesson noted")}</span>
+      {actions.openExperience && <TxButton size="sm" variant="quiet" onClick={() => actions.openExperience!(item.botId, item.file)}>{t("View")}</TxButton>}
     </div>;
     case "error": return <TxAlert title={item.title} actions={<>
       {item.retry && <TxButton size="sm" onClick={() => actions.retry?.(item.id)}><TxIcon name="refresh" />{t("Retry")}</TxButton>}

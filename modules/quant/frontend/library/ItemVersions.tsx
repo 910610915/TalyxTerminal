@@ -58,7 +58,7 @@ export function ItemVersions({api, detail, current, need, onSelect, onAuto, onOp
   }, [current.versionId, partner?.versionId]);
   const signal = detail.summary.kind !== "data";
   return <div className="lb-pad lb-vtab">
-    <TxTable className="lb-table"><colgroup><col style={{width: 40}} /><col style={{width: 130}} /><col /><col style={{width: 80}} /><col style={{width: 80}} /><col style={{width: 120}} /><col style={{width: 50}} /><col style={{width: 50}} /></colgroup>
+    <div className="lb-vscroll"><TxTable className="lb-table lb-vtable"><colgroup><col style={{width: 52}} /><col style={{width: 132}} /><col /><col style={{width: 108}} /><col style={{width: 84}} /><col style={{width: 118}} /><col style={{width: 56}} /><col style={{width: 56}} /></colgroup>
       <thead><tr><TxTh>{t("Ver.")}</TxTh><TxTh>{t("Published")}</TxTh><TxTh>{t("Settings")}</TxTh><TxTh align="right" title={t("At publication")}>{detail.summary.measure ?? t("Published")}</TxTh><TxTh align="right" title={t("The same measure after publication, settled")}>{t("After")}</TxTh><TxTh>{t("State")}</TxTh><TxTh align="right">{t("Auto")}</TxTh><TxTh align="right">{t("Users")}</TxTh></tr></thead>
       <tbody>{detail.versions.map(version => <tr key={version.versionId} className="lb-click" data-selected={version.versionId === current.versionId} onClick={() => onSelect(version.versionId)}>
         <TxTd className="lb-num lb-t2">{`v${version.version}`}</TxTd><TxTd className="lb-t2">{mdy(version.publishedAt)}{version.origin?.runNumber ? <span className="lb-t3">{` #${version.origin.runNumber}`}</span> : null}</TxTd>
@@ -66,7 +66,7 @@ export function ItemVersions({api, detail, current, need, onSelect, onAuto, onOp
         <TxTd align="right" className="lb-num">{version.state === "archived" || version.state === "fixed" ? "" : afterOf(version, need, detail.summary.kind)}</TxTd>
         <TxTd><span className="lb-state" data-tone={version.state === "producing" && version.auto ? "ok" : undefined}>{verLabel(version)}</span></TxTd>
         <TxTd align="right" onClick={event => event.stopPropagation()}>{version.state === "producing" && signal ? <TxSwitch label={t("Auto-update")} hideLabel checked={version.auto} onCheckedChange={on => onAuto(version, on)} /> : ""}</TxTd>
-        <TxTd align="right" className="lb-num">{version.users.length || <span className="lb-t4">0</span>}</TxTd></tr>)}</tbody></TxTable>
+        <TxTd align="right" className="lb-num">{version.users.length || <span className="lb-t4">0</span>}</TxTd></tr>)}</tbody></TxTable></div>
     {comparable.length >= 2 && <>
       <div className="lb-sub lb-wrap"><b>{t("Compare v{version} and v{version2}", { version: current.version, version2: partner?.version ?? "" })}</b><span className="lb-t3">{t("with")}</span>
         {comparable.filter(version => version.versionId !== current.versionId).map(version => <button type="button" key={version.versionId} className="lb-vchip" data-on={version.versionId === partner?.versionId} onClick={() => setOther(version.versionId)}><b>{`v${version.version}`}</b>{verLabel(version)}</button>)}</div>

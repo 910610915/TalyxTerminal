@@ -62,8 +62,11 @@ _CANONICAL_COLUMNS: dict[str, tuple[str, ...]] = {
     "ohlcv": bars.BAR_COLUMNS,
     "funding_rate": bars.FUNDING_COLUMNS,
     "open_interest": bars.OPEN_INTEREST_COLUMNS,
+    "quotes": ("time", "bid", "ask", "flags"),
+    "trades": ("time", "price", "size", "side"),
     **{cap: ("time", "ratio") for cap in _RATIO_CAPABILITIES},
 }
+_TICK_CAPABILITIES = frozenset({"quotes", "trades"})
 
 
 def _canonical_columns(key: SeriesKey, columns: bars.Columns) -> bars.Columns:
@@ -81,12 +84,19 @@ def _canonical_columns(key: SeriesKey, columns: bars.Columns) -> bars.Columns:
                 ordered[name] = values
         columns = ordered
     for name, values in columns.items():
-        if name in ("time", "close_time"):
+        if name in ("time", "close_time", "flags", "side", "trade_id", "id", "levels"):
             continue
         arr = np.asarray(values, dtype=np.float64)
         if np.isinf(arr).any():
             raise MarketError("source_unavailable", t("Illegal non-finite value in column {name}", name=name))
-    if key.capability == "ohlcv":
+    if key.capability == "quotes":
+        columns = {
+            "time": np.asarray(columns["time"], dtype=np.int64),
+            "bid": np.asarray(columns["bid"], dtype=np.float64),
+            "ask": np.asarray(columns["ask"], dtype=np.float64),
+            "flags": np.asarray(columns["flags"], dtype=np.int32),
+        }
+    elif key.capability == "ohlcv":
         for name in bars.PRICE_COLUMNS:
             arr = np.asarray(columns[name], dtype=np.float64)
             if np.isnan(arr).any():
@@ -150,11 +160,126 @@ class SeriesKey:
                    environment or "production")
 
 
-def partition_unit(timeframe: str | None) -> str:
+def partition_unit(timeframe: str | None, capability: str | None = None) -> str:
+    if capability in ("quotes", "trades", "order_book"):
+        return "month"
     step = None if timeframe is None else timeframe_nanoseconds(timeframe)
     if step is None or step >= DAY_NS:
         return "all"
     return "month" if step <= 60 * NS else "year"
+
+
+def _dedupe_ticks(columns: bars.Columns, capability: str) -> bars.Columns:
+    """Sort tick/trade columns by time and drop exact duplicates while preserving distinct same-ns events."""
+    n = bars.length(columns)
+    if n == 0:
+        return columns
+    order = np.argsort(columns["time"], kind="mergesort")
+    sorted_cols = {name: np.asarray(arr)[order] for name, arr in columns.items()}
+    if n <= 1:
+        return sorted_cols
+    t_arr = sorted_cols["time"]
+    dup_next = t_arr[1:] == t_arr[:-1]
+    if not dup_next.any():
+        return sorted_cols
+    keep = np.ones(n, dtype=bool)
+    if capability == "quotes":
+        b_arr, a_arr, f_arr = sorted_cols["bid"], sorted_cols["ask"], sorted_cols["flags"]
+        i = 0
+        while i < n:
+            if i + 1 >= n or t_arr[i] != t_arr[i + 1]:
+                i += 1
+                continue
+            j = i + 1
+            while j < n and t_arr[j] == t_arr[i]:
+                j += 1
+            seen_q: set[tuple[float, float, int]] = set()
+            for k in range(i, j):
+                key = (float(b_arr[k]), float(a_arr[k]), int(f_arr[k]))
+                if key in seen_q:
+                    keep[k] = False
+                else:
+                    seen_q.add(key)
+            i = j
+    elif capability == "trades":
+        p_arr = sorted_cols["price"]
+        s_arr = sorted_cols["size"]
+        d_arr = sorted_cols["side"]
+        id_arr = sorted_cols.get("trade_id")
+        if id_arr is None:
+            id_arr = sorted_cols.get("id")
+        i = 0
+        while i < n:
+            if i + 1 >= n or t_arr[i] != t_arr[i + 1]:
+                i += 1
+                continue
+            j = i + 1
+            while j < n and t_arr[j] == t_arr[i]:
+                j += 1
+            seen_ids: set[str] = set()
+            seen_tuples: set[tuple[float, float, int]] = set()
+            for k in range(i, j):
+                raw_id = id_arr[k] if id_arr is not None else None
+                tid = "" if raw_id is None else str(raw_id).strip()
+                if tid and tid.lower() != "none":
+                    if tid in seen_ids:
+                        keep[k] = False
+                    else:
+                        seen_ids.add(tid)
+                else:
+                    tup = (float(p_arr[k]), float(s_arr[k]), int(d_arr[k]))
+                    if tup in seen_tuples:
+                        keep[k] = False
+                    else:
+                        seen_tuples.add(tup)
+            i = j
+    return {name: arr[keep] for name, arr in sorted_cols.items()}
+
+
+def _strip_spans(columns: bars.Columns, spans: list[tuple[int, int]]) -> bars.Columns:
+    """Drop rows whose time falls inside any authoritative [a, b) replacement span."""
+    n = bars.length(columns)
+    if not n or not spans:
+        return columns
+    times = columns["time"]
+    keep = np.ones(n, dtype=bool)
+    for a, b in spans:
+        if b > a:
+            keep &= ~((times >= a) & (times < b))
+    if keep.all():
+        return columns
+    return {name: np.asarray(arr)[keep] for name, arr in columns.items()}
+
+
+def _merge_ticks(
+    previous: bars.Columns,
+    incoming: bars.Columns,
+    capability: str,
+    *,
+    replace_spans: list[tuple[int, int]] = (),
+) -> bars.Columns:
+    """Merge tick/trade columns: drop stale rows inside authoritative ``replace_spans``, then deduplicate exact matches."""
+    if capability == "trades" and replace_spans:
+        previous = _strip_spans(previous, list(replace_spans))
+    if not bars.length(previous):
+        return _dedupe_ticks(incoming, capability)
+    if not bars.length(incoming):
+        return _dedupe_ticks(previous, capability)
+    names = [name for name in incoming if name in previous]
+    for opt_col in ("trade_id", "id"):
+        if (opt_col in incoming or opt_col in previous) and opt_col not in names:
+            names.append(opt_col)
+    prev_n = bars.length(previous)
+    inc_n = bars.length(incoming)
+    merged: dict[str, np.ndarray] = {}
+    for name in names:
+        p_arr = np.asarray(previous[name]) if name in previous else np.full(prev_n, "", dtype=object)
+        i_arr = np.asarray(incoming[name]) if name in incoming else np.full(inc_n, "", dtype=object)
+        if name in ("trade_id", "id"):
+            p_arr = np.asarray(["" if x is None else str(x) for x in p_arr.tolist()], dtype=object)
+            i_arr = np.asarray(["" if x is None else str(x) for x in i_arr.tolist()], dtype=object)
+        merged[name] = np.concatenate([p_arr, i_arr])
+    return _dedupe_ticks(merged, capability)
 
 
 def partition_of(unit: str, times: np.ndarray) -> np.ndarray:
@@ -231,6 +356,7 @@ class SeriesStore:
         self._locks: dict[SeriesKey, threading.RLock] = {}
         self._guard = threading.Lock()
         self.on_commit = None
+        self.on_delete = None
         # Parts never change once written (a write makes a new file), so their decoded tables are kept by name.
         self._tables: OrderedDict[Path, pa.Table] = OrderedDict()
         self._table_rows = 0
@@ -302,12 +428,27 @@ class SeriesStore:
                         found.append(key)
         return found
 
+    def part_paths(self, key: SeriesKey, start: int | None = None, end: int | None = None) -> list[tuple[str, Path]]:
+        """Return ``(label, path)`` for stored parts overlapping ``[start, end)`` in chronological order."""
+        pointer = self.pointer(key)
+        if pointer is None or not pointer["parts"]:
+            return []
+        unit = partition_unit(key.timeframe, key.capability)
+        directory = self.directory(key)
+        out = []
+        for label in sorted(pointer["parts"]):
+            lo, hi = partition_bounds(unit, label)
+            if (end is not None and lo >= end) or (start is not None and hi <= start):
+                continue
+            out.append((label, directory / pointer["parts"][label]))
+        return out
+
     def read(self, key: SeriesKey, start: int | None = None, end: int | None = None) -> bars.Columns:
         pointer, pinned = self._pinned(key)
         try:
             if pointer is None or not pointer["parts"]:
                 return {}
-            unit = partition_unit(key.timeframe)
+            unit = partition_unit(key.timeframe, key.capability)
             directory = self.directory(key)
             tables = []
             for label in sorted(pointer["parts"]):
@@ -319,8 +460,8 @@ class SeriesStore:
             self._unpin(pinned)
         if not tables:
             return {}
-        table = pa.concat_tables(tables)
-        return {name: table.column(name).to_numpy() for name in table.column_names}
+        table = pa.concat_tables(tables, promote_options="default")
+        return {name: table.column(name).to_numpy(zero_copy_only=False) for name in table.column_names}
 
     def last_rows(self, key: SeriesKey, before: int | None, limit: int) -> bars.Columns:
         """The newest ``limit`` rows strictly before ``before``, reading parts newest first."""
@@ -328,7 +469,7 @@ class SeriesStore:
         try:
             if pointer is None or not pointer["parts"]:
                 return {}
-            unit = partition_unit(key.timeframe)
+            unit = partition_unit(key.timeframe, key.capability)
             collected, count = [], 0
             for label in sorted(pointer["parts"], reverse=True):
                 lo, _hi = partition_bounds(unit, label)
@@ -344,9 +485,9 @@ class SeriesStore:
             self._unpin(pinned)
         if not collected:
             return {}
-        table = pa.concat_tables(collected[::-1]).sort_by("time")
+        table = pa.concat_tables(collected[::-1], promote_options="default").sort_by("time")
         table = table.slice(max(table.num_rows - limit, 0))
-        return {name: table.column(name).to_numpy() for name in table.column_names}
+        return {name: table.column(name).to_numpy(zero_copy_only=False) for name in table.column_names}
 
     def write(self, key: SeriesKey, columns: bars.Columns | None, *, fetched: list[tuple[int, int]] = (),
               none: list[tuple[int, int]] = (), unavailable: list[tuple[int, int, int, dict]] = (),
@@ -367,18 +508,28 @@ class SeriesStore:
                 pointer.update(spans=[], unavailable=[])
             changed = False
             stale = []
+            written_labels: set[str] = set()
+            unit = partition_unit(key.timeframe, key.capability)
+            is_tick = key.capability in _TICK_CAPABILITIES
+            replace_spans = [(a, b) for a, b in fetched if b > a] if key.capability == "trades" else []
             if columns and bars.length(columns):
                 columns = _canonical_columns(key, columns)
-                unit = partition_unit(key.timeframe)
                 labels = partition_of(unit, columns["time"])
                 for value in np.unique(labels):
                     label = partition_label(unit, int(value))
+                    written_labels.add(label)
                     part = bars.take(columns, labels == value)
                     if label in pointer["parts"]:
                         previous = self._read_part(directory / pointer["parts"][label])
                         previous = _canonical_columns(key, previous)
-                        part = bars.merge(previous, part)
+                        part = (
+                            _merge_ticks(previous, part, key.capability, replace_spans=replace_spans)
+                            if is_tick
+                            else bars.merge(previous, part)
+                        )
                         stale.append(pointer["parts"][label])
+                    elif is_tick:
+                        part = _dedupe_ticks(part, key.capability)
                     else:
                         part = bars.sort_unique(part)
                     name = f"{label}.{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}.parquet"
@@ -388,6 +539,26 @@ class SeriesStore:
                 written = set(columns["time"].tolist())
                 kept = [item for item in pointer.get("repaired", []) if int(item["time"]) not in written]
                 pointer["repaired"] = sorted(kept + list(repaired), key=lambda item: int(item["time"]))
+            if replace_spans and pointer["parts"]:
+                for label in list(pointer["parts"]):
+                    if label in written_labels:
+                        continue
+                    lo, hi = partition_bounds(unit, label)
+                    if not any(a < hi and b > lo for a, b in replace_spans):
+                        continue
+                    previous = self._read_part(directory / pointer["parts"][label])
+                    previous = _canonical_columns(key, previous)
+                    stripped = _strip_spans(previous, replace_spans)
+                    if bars.length(stripped) == bars.length(previous):
+                        continue
+                    stale.append(pointer["parts"][label])
+                    if bars.length(stripped):
+                        name = f"{label}.{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}.parquet"
+                        self._write_part(directory / name, stripped)
+                        pointer["parts"][label] = name
+                    else:
+                        del pointer["parts"][label]
+                    changed = True
             for start, end in fetched:
                 pointer["spans"] = Spans.add(pointer["spans"], start, end, "have")
             for start, end in none:
@@ -436,7 +607,8 @@ class SeriesStore:
             directory = self.directory(key)
             directory.mkdir(parents=True, exist_ok=True)
             old = self.pointer(key) or {"revision": 0, "parts": {}}
-            unit = partition_unit(key.timeframe)
+            unit = partition_unit(key.timeframe, key.capability)
+            is_tick = key.capability in _TICK_CAPABILITIES
             parts = {}
             if bars.length(columns):
                 columns = _canonical_columns(key, columns)
@@ -445,11 +617,15 @@ class SeriesStore:
                 for value in np.unique(labels):
                     label = partition_label(unit, int(value))
                     name = f"{label}.{stamp}.parquet"
-                    self._write_part(directory / name, bars.sort_unique(bars.take(columns, labels == value)))
+                    part = bars.take(columns, labels == value)
+                    part = _dedupe_ticks(part, key.capability) if is_tick else bars.sort_unique(part)
+                    self._write_part(directory / name, part)
                     parts[label] = name
             pointer = {"revision": old["revision"] + 1, "source": source, "spans": spans, "parts": parts}
             self._summarize(directory, pointer)
             self._commit(key, directory, pointer, list(old["parts"].values()))
+            if self.on_delete and old.get("first") is not None and old.get("last") is not None:
+                self.on_delete(key, old)
             if self.on_commit:
                 self.on_commit(key, pointer)
             return pointer
@@ -467,17 +643,26 @@ class SeriesStore:
 
     def delete(self, key: SeriesKey) -> None:
         with self.lock(key):
+            old = self.pointer(key)
             self._pointers.pop(key, None)
             shutil.rmtree(self.directory(key), ignore_errors=True)
+            if self.on_delete and old is not None:
+                self.on_delete(key, old)
 
     def move(self, key: SeriesKey, target: SeriesKey) -> None:
         """Another instrument's copy of the same series becomes ``target`` (instruments merged)."""
         self.delete(target)
         with self.lock(key), self.lock(target):
+            old = self.pointer(key)
             self._pointers.pop(key, None)
             destination = self.directory(target)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(self.directory(key), destination)
+            moved = self.pointer(target)
+            if self.on_delete and old is not None:
+                self.on_delete(key, old)
+            if self.on_commit and moved is not None:
+                self.on_commit(target, moved)
         source_root = self.root / key.instrument_id
         if source_root.is_dir() and not any(source_root.iterdir()):
             source_root.rmdir()
@@ -531,20 +716,26 @@ class SeriesStore:
     @staticmethod
     def _read_part(path: Path) -> bars.Columns:
         table = pq.read_table(path)
-        return {name: table.column(name).to_numpy() for name in table.column_names}
+        return {name: table.column(name).to_numpy(zero_copy_only=False) for name in table.column_names}
 
     @staticmethod
     def _write_part(path: Path, columns: bars.Columns) -> None:
         arrays = {}
         for name, values in columns.items():
             arr = np.asarray(values)
-            if np.issubdtype(arr.dtype, np.integer):
-                arrays[name] = pa.array(arr, type=pa.int64())
+            if arr.dtype == np.int32:
+                arrays[name] = pa.array(arr, type=pa.int32())
+            elif arr.dtype == np.int8:
+                arrays[name] = pa.array(arr, type=pa.int8())
+            elif np.issubdtype(arr.dtype, np.integer):
+                arrays[name] = pa.array(arr.astype(np.int64, copy=False), type=pa.int64())
+            elif arr.dtype.kind in ("U", "S", "O"):
+                arrays[name] = pa.array(arr.tolist(), type=pa.string())
             else:
                 arrays[name] = pa.array(arr.astype(np.float64, copy=False), type=pa.float64(), from_pandas=True)
         table = pa.table(arrays)
         try:
-            pq.write_table(table, path, compression="zstd")
+            pq.write_table(table, path, compression="zstd", compression_level=6)
         except OSError as exc:
             if getattr(exc, "errno", None) == 28 or "No space" in str(exc) or "not enough space" in str(exc):
                 raise MarketError("disk_full", t("The disk is full; Market stopped writing")) from exc

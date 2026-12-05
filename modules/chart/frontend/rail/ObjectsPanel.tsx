@@ -92,7 +92,7 @@ function DataWindow({ entry }: { entry: ChartEntry }) {
     [t("Open"), formatPrice(bars.open[index], precision)], [t("High"), formatPrice(bars.high[index], precision)],
     [t("Low"), formatPrice(bars.low[index], precision)], [t.c("price", "Close"), formatPrice(bars.close[index], precision)],
     [t("Change"), change === null ? "—" : `${change >= 0 ? "+" : ""}${formatPrice(change, precision)} (${(change / previous! * 100).toFixed(2)}%)`],
-    [t("Volume"), bars.volume[index] === null ? "—" : formatCompact(bars.volume[index]!)],
+    [document.instrument.marketType === "cfd" ? t("Tick volume") : t("Volume"), bars.volume[index] === null ? "—" : formatCompact(bars.volume[index]!)],
   ];
   return <div className="chart-rail-list chart-data-window">
     <div className="chart-tree-pane">{document.instrument.displaySymbol}, {timeframeLabel(document.series.timeframe!)}</div>

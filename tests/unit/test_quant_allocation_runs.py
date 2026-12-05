@@ -326,9 +326,9 @@ def test_a_tracked_benchmark_is_frozen_beside_the_pool_whether_in_it_or_not(tmp_
     tracking = {"currency": "USD", "objective": "benchmark_tracking", "benchmark": "QQQ 70%, IEF 30%"}
     _, extras = asyncio.run(runs.prepare_data(data, tracking, pool_rows(), False))
     assert extras["benchmarkColumns"] == {"QQQ": 70.0, "IEF": 30.0} and asked["symbols"] == ["i-ief", "i-sap", "i-qqq"]
-    # settings that do not follow it freeze none (code may: its estimator can track one)
+    # v0.3.0 unified benchmark: always freezes resolved benchmark columns regardless of objective (used by both tracking and report comparison)
     _, extras = asyncio.run(runs.prepare_data(data, {**tracking, "objective": "min_risk"}, pool_rows(), False))
-    assert extras["benchmarkColumns"] == {} and asked["symbols"] == ["i-ief", "i-sap"]
+    assert extras["benchmarkColumns"] == {"QQQ": 70.0, "IEF": 30.0} and asked["symbols"] == ["i-ief", "i-sap", "i-qqq"]
     _, extras = asyncio.run(runs.prepare_data(data, {**tracking, "objective": "min_risk"}, pool_rows(), True))
     assert extras["benchmarkColumns"] == {"QQQ": 70.0, "IEF": 30.0}
 

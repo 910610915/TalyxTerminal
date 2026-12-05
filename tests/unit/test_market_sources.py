@@ -305,8 +305,10 @@ class FakeFutu:
         pass
 
 
-def databento_day(_url, params):
-    """Databento's documented JSON lines (pretty_px, pretty_ts) for ohlcv-1m."""
+def databento_day(url, params):
+    """Databento's documented JSON lines (pretty_px, pretty_ts) for ohlcv-1m, plus free metadata.list_datasets."""
+    if "metadata.list_datasets" in url:
+        return json.dumps(["XNAS.ITCH", "EQUS.MINI"])
     if params["symbols"].startswith("ZZZZQ"):
         return ""
     start = int(datetime.fromisoformat(params["start"].replace("Z", "+00:00")).timestamp()) * NS
@@ -360,10 +362,15 @@ def test_conformance_checks_pass_for_ib_databento_futu_and_catch_a_faulty_source
             result = await market.admin.write({"operation": {"op": "test",
                                                              "sources": ["ib", "databento", "futu", "faulty"]}})
             tests = {item["source"]: item for item in result["tests"]}
-            for name in ("ib", "databento", "futu"):
+            for name in ("ib", "futu"):
                 assert tests[name]["failed"] == [], (name, tests[name]["failed"])
                 assert tests[name]["unreachable"] is None and tests[name]["passed"] >= 6
                 assert isinstance(tests[name]["latencyMs"], int)
+            # v0.3.0: Databento test uses free metadata.list_datasets probe (0 paid timeseries requests).
+            assert tests["databento"]["failed"] == []
+            assert tests["databento"]["unreachable"] is None and tests["databento"]["passed"] >= 1
+            assert isinstance(tests["databento"]["latencyMs"], int)
+            assert all("timeseries.get_range" not in req["url"] for req in egress.requests)
             assert sorted(item["check"] for item in tests["faulty"]["failed"]) == ["paging", "time_unit"]
             assert isinstance(tests["faulty"]["latencyMs"], int)
         finally:
@@ -402,8 +409,18 @@ def test_databento_reads_equs_mini_and_no_longer_offers_dbeq_basic(tmp_path):
             assert (await source.describe("databento"))["plan"] == "EQUS.MINI"
             aapl = {"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": "US", "symbol": "AAPL",
                     "calendarId": "XNYS"}
-            history = await source.history("databento", Target(aapl, []), "bars", "1d", "last", ny("2024-01-02"),
-                                           ny("2024-01-04"))
+            from modules.market.backend.routing import BILLING
+            # Default billing='free' refuses paid Databento historical requests without hitting the network.
+            with pytest.raises(MarketError) as unpaid:
+                await source.history("databento", Target(aapl, []), "bars", "1d", "last", ny("2024-01-02"),
+                                     ny("2024-01-04"))
+            assert unpaid.value.code == "payment_required"
+            token = BILLING.set("paid")
+            try:
+                history = await source.history("databento", Target(aapl, []), "bars", "1d", "last", ny("2024-01-02"),
+                                               ny("2024-01-04"))
+            finally:
+                BILLING.reset(token)
             sent = egress.requests[-1]["params"]
             assert (sent["dataset"], sent["schema"], sent["symbols"]) == ("EQUS.MINI", "ohlcv-1d", "AAPL")
             columns = history.columns

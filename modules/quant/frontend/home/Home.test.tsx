@@ -104,6 +104,12 @@ describe("all objects", () => {
     expect(text).toContain("#4 failed: KeyError");
     expect(text).not.toContain("+0.0312");
   });
+  it("a draft with zero runs shows neutral Not run yet instead of warning No successful run", () => {
+    const text = table([object({runsCount: 0, representative: {run: null, number: null, how: "none"}, keyNumbers: null, checks: null})]);
+    expect(text).toContain("Not run yet");
+    expect(text).not.toContain("No successful run");
+    expect(text).not.toContain("qv-objects-fix");
+  });
   it("notebooks show what they read and their cells, without runs or checks", () => {
     const text = table([object({kind: "notebook", cells: 8, reads: "Reversal 1M v2", library: null, checks: null})], false, "notebook");
     for (const wanted of [">Reads<", "Reversal 1M v2", ">Cells<", ">8<"]) expect(text).toContain(wanted);

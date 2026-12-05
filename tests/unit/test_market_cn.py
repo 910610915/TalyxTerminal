@@ -29,8 +29,10 @@ def series(record, adjustment=None, timeframe="1d"):
     return ohlcv_series(MarketInstrument.from_wire(record), timeframe, adjustment=adjustment).to_dict()
 
 
-async def open_cn(root, egress=None, *, check_codes=False) -> Market:
+async def open_cn(root, egress=None, *, check_codes=False, allow_sina: bool = False) -> Market:
     market = Market(None, root, egress=egress or ReplayEgress())
+    if not allow_sina and "sina" in market.registry.entries:
+        market.registry.set_enabled("sina", False)
     await market.start(load_catalogs=False)
     source = market.registry.entry("baostock").source
     if not check_codes:

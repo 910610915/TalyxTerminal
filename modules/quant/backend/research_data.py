@@ -44,8 +44,18 @@ def member_mask(index, instrument_id, times):
     return mask
 
 
-def labels_of(times, timeframe, zone):
+def labels_of(times, timeframe, zone, day_start=None):
     if timeframe.endswith("d"):
+        if day_start and day_start not in ("00:00", "00:00:00"):
+            from datetime import UTC, datetime
+
+            from vocabulary.trading_day import trading_day
+            days = [trading_day(int(val), zone, day_start, unit="ms") for val in times]
+            return pd.Series(
+                [int(datetime(d.year, d.month, d.day, tzinfo=UTC).timestamp() * 1000) for d in days],
+                index=times.index,
+                dtype="int64",
+            )
         dates = pd.to_datetime(times, unit="ms", utc=True).dt.tz_convert(zone).dt.normalize()
         return dates.dt.tz_localize(None).dt.tz_localize("UTC").dt.as_unit("ms").astype("int64")
     return times.astype("int64")

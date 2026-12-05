@@ -74,7 +74,7 @@ def test_starting_chart_listens_for_openings_before_it_lists_the_open_workspaces
 
     async def main():
         ctx = SimpleNamespace(platform=SimpleNamespace(storage=storage, open_workspaces=open_workspaces),
-                              subscribe=subscribe)
+                              subscribe=subscribe, call=AsyncMock(return_value={}))
         await entry.start(ctx)
         await asyncio.sleep(0)
         await entry.app.close()

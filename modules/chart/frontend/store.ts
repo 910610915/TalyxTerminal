@@ -8,7 +8,25 @@ import { ChartFeed } from "./feed";
 import type { Magnet } from "./drawings/controller";
 import type { OverlayType } from "./drawings/registry";
 import { PRICE_PANE } from "./wire";
-import type { Alert, AlertDefaults, CatalogEntry, ChartItem, ChartState, Command, Fired, Health, IndicatorRef, MarketProblem, MarketState, Screen, Template, Watchlist, WorkspaceItem } from "./wire";
+import type { Alert, AlertDefaults, CatalogEntry, ChartItem, ChartState, Command, Fired, Health, IndicatorRef, MarketProblem, MarketState, Template, Watchlist, WorkspaceItem } from "./wire";
+import type { ContractTypes as MarketTypes } from "../../market/public/ts/types";
+
+export interface InstrumentCapabilities {
+  trades: boolean;
+  orderBook: boolean;
+  liveOrderBook: boolean;
+  loaded: boolean;
+}
+
+export interface DomBookSnapshot {
+  bids: [number, number][];
+  asks: [number, number][];
+  status: "connecting" | "live" | "error";
+  error: string | null;
+  updatedAt: number;
+}
+
+export type HeatmapNoteState = "loading" | "ready" | "no_data" | "daily" | "unsupported" | null;
 
 export interface ChartEntry {
   chart: ChartState | null;
@@ -33,15 +51,23 @@ export interface ChartEntry {
   atStart: boolean;
   /** The price scale fits the visible bars (TradingView's Auto); dragging the scale turns it off. */
   autoScale: boolean;
+  /** When chartType is "footprint": why it is currently drawn as standard candles, or null when footprint clusters render. */
+  footprintDegraded: "zoom" | "no_trades" | null;
+  /** Whether historical tick trades for the visible footprint range are currently being fetched. */
+  footprintLoading?: boolean;
+  /** Quiet status note for the Liquidity Heatmap legend row. */
+  heatmapState: HeatmapNoteState;
+  /** Live order-book state for the independent right-hand DOM Ladder panel. */
+  domBook: DomBookSnapshot | null;
 }
 
-/** `seriesId`: wait for that series' bars (a range that also switches the timeframe). */
-export type Focus = ({ at: number } | { from: number; to: number | null }) & { seriesId?: string };
+/** `seriesId` / `instrumentId`: wait for that target's bars so an old symbol never consumes a pending focus. */
+export type Focus = ({ at: number } | { from: number; to: number | null }) & { seriesId?: string; instrumentId?: string };
 
 export interface SyncOptions { symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean }
 /** Starred timeframes sit on the top bar; starred chart types head the chart type menu (TradingView). */
 export interface Favorites { timeframes: string[]; chartTypes: string[]; indicators: string[] }
-export interface Layout { arrangement: string; charts: string[]; active: string; sync: SyncOptions; favorites: Favorites }
+export interface Layout { arrangement: string; charts: string[]; active: string; sync: SyncOptions; favorites: Favorites; lockedCharts?: Record<string, boolean> }
 
 export const DEFAULT_FAVORITES: Favorites = { timeframes: ["1m", "5m", "15m", "1h", "4h", "1d", "1w"], chartTypes: ["candles", "line", "area"], indicators: [] };
 export const MAX_WORKSPACE_CHARTS = 8;
@@ -62,8 +88,8 @@ export interface PanelUi {
   drawingsLocked: boolean;
   drawingsHidden: boolean;
   rightPanel: "watchlist" | "alerts" | "objects" | null;
-  /** The bottom panel's open tab (TradingView's screener and script editor), and its height in pixels. */
-  bottomPanel: "screener" | "editor" | null;
+  /** The bottom panel's open tab (script editor), and its height in pixels. */
+  bottomPanel: "editor" | null;
   bottomHeight: number;
   /** The indicator open in the editor: one of the user's (editable) or a built-in (its code, read-only). */
   script: IndicatorRef | null;
@@ -71,6 +97,8 @@ export interface PanelUi {
   rightWidth: number;
   /** The chart whose replay start is being picked (Replay in the top bar). */
   replayPick: string | null;
+  /** Whether the live DOM ladder overlay is shown inside the active chart's price axis. */
+  dom: boolean;
 }
 
 /** The one overlay a panel has open (a dialog or a large popover); menus keep their own open state. */
@@ -91,7 +119,6 @@ export interface State {
   ui: Record<string, PanelUi>;
   alerts: Record<string, Alert>;
   watchlists: Record<string, Watchlist>;
-  screens: Record<string, Screen>;
   templates: Record<string, Template>;
   fired: Fired[];
   alertDefaults: AlertDefaults | null;
@@ -103,13 +130,15 @@ export interface State {
   workspaceError: string | null;
   /** Charts that differ from the revision the workspace was last saved with. */
   unsaved: Record<string, boolean>;
+  /** Cached real per-instrument data capabilities from market.read_coverage. */
+  capabilities: Record<string, InstrumentCapabilities>;
 }
 
-export const store = createStore<State>(() => ({ charts: {}, overlays: {}, layouts: {}, ui: {}, alerts: {}, watchlists: {}, screens: {}, templates: {}, fired: [], alertDefaults: null, catalog: null, indicatorsFolder: null, health: null, workspaceError: null, unsaved: {} }));
+export const store = createStore<State>(() => ({ charts: {}, overlays: {}, layouts: {}, ui: {}, alerts: {}, watchlists: {}, templates: {}, fired: [], alertDefaults: null, catalog: null, indicatorsFolder: null, health: null, workspaceError: null, unsaved: {}, capabilities: {} }));
 export const useStore = <T,>(select: (state: State) => T): T => useZustand(store, select);
 
 export function newPanelUi(): PanelUi {
-  return { tool: null, magnet: "off", keepDrawing: false, drawingsLocked: false, drawingsHidden: false, rightPanel: null, rightWidth: 300, bottomPanel: null, bottomHeight: 300, script: null, replayPick: null };
+  return { tool: null, magnet: "off", keepDrawing: false, drawingsLocked: false, drawingsHidden: false, rightPanel: null, rightWidth: 300, bottomPanel: null, bottomHeight: 300, script: null, replayPick: null, dom: false };
 }
 
 const setChart = (chartId: string, change: (entry: ChartEntry) => Partial<ChartEntry>) =>
@@ -130,9 +159,18 @@ export function shownZone(entry: ChartEntry | undefined): string {
 function takeChart(chartId: string, chart: ChartState): void {
   const entry = store.getState().charts[chartId];
   if (!entry || (entry.chart && entry.chart.revision >= chart.revision)) return;
-  // Another series: the old one's bars, rows and data state go at once; the new series' items follow on the stream.
+  // Another series: the old one's bars, rows, order-flow caches and data state go at once; the new series' items follow on the stream.
   if (entry.chart && entry.chart.document.series.seriesId !== chart.document.series.seriesId) {
-    setChart(chartId, () => ({ status: null, indicatorErrors: {}, hover: null }));
+    const instrumentChanged = entry.chart.document.instrument.instrumentId !== chart.document.instrument.instrumentId;
+    setChart(chartId, () => ({
+      status: null,
+      indicatorErrors: {},
+      hover: null,
+      footprintDegraded: null,
+      footprintLoading: false,
+      heatmapState: null,
+      ...(instrumentChanged ? { domBook: null, exchangeZone: null } : {}),
+    }));
     entry.feed.reset(chart.revision);
   }
   setChart(chartId, () => ({ chart, error: null, retryOperation: undefined }));
@@ -161,7 +199,7 @@ export function openChart(ctx: ModuleContext, chartId: string): void {
     closeChart(chartId);
   }
   const feed = new ChartFeed();
-  store.setState(state => ({ charts: { ...state.charts, [chartId]: { chart: null, status: null, indicatorErrors: {}, replay: null, error: null, feed, hover: null, selectedDrawing: null, focus: null, exchangeZone: null, atStart: false, autoScale: true, pricePointer: null } } }));
+  store.setState(state => ({ charts: { ...state.charts, [chartId]: { chart: null, status: null, indicatorErrors: {}, replay: null, error: null, feed, hover: null, selectedDrawing: null, focus: null, exchangeZone: null, atStart: false, autoScale: true, pricePointer: null, footprintDegraded: null, footprintLoading: false, heatmapState: null, domBook: null } } }));
   void post(ctx, "/charts/open", { chartId }).then(chart => takeChart(chartId, chart), error => setChart(chartId, () => ({ error: message(error) })));
   openStream(ctx, chartId);
 }
@@ -196,10 +234,30 @@ function receive(chartId: string, item: ChartItem): void {
   else if (item.type !== "replay" && !entry.feed.current) return;
   switch (item.type) {
     case "document": takeChart(chartId, { chartId, revision: item.revision, document: item.document, drawingGroup: item.drawingGroup, canUndo: item.canUndo, canRedo: item.canRedo }); break;
-    case "bars": entry.feed.takeBars(item); break;
+    case "bars":
+      entry.feed.takeBars(item);
+      if (item.time.length > 0 && (entry.error || entry.status?.state === "failed" || entry.status?.problem)) {
+        setChart(chartId, current => ({
+          error: null,
+          retryOperation: undefined,
+          ...(current.status?.state === "failed"
+            ? { status: null }
+            : current.status?.problem
+              ? { status: { ...current.status, problem: null } }
+              : {}),
+        }));
+      }
+      break;
     case "update": entry.feed.takeUpdate(item); break;
     case "price_format": entry.feed.takePriceFormat(item.priceFormat); break;
-    case "status": setChart(chartId, () => ({ status: { state: item.state, problem: item.problem, since: item.since, delayMinutes: item.delayMinutes } })); break;
+    case "status": {
+      const healthy = item.state === "live" || item.state === "delayed" || item.state === "history_only" || item.state === "market_closed";
+      setChart(chartId, () => ({
+        status: { state: item.state, problem: item.problem, since: item.since, delayMinutes: item.delayMinutes },
+        ...(healthy ? { error: null, retryOperation: undefined } : {}),
+      }));
+      break;
+    }
     case "indicator":
       entry.feed.takeIndicator(item);
       if (entry.indicatorErrors[item.instanceId]) setChart(chartId, current => { const errors = { ...current.indicatorErrors }; delete errors[item.instanceId]; return { indicatorErrors: errors }; });
@@ -259,17 +317,20 @@ export function removeObjects(ctx: ModuleContext, chartId: string, what: "drawin
   ]);
 }
 
-/** The active chart shows this symbol; with symbol sync on, every chart of the layout follows (TradingView's layout sync). */
+/** The active chart shows this symbol; with symbol sync on, every unlocked chart of the layout follows (TradingView's layout sync). */
 export function switchSymbol(ctx: ModuleContext, panelId: string, instrumentId: string): void {
   const layout = store.getState().layouts[panelId];
-  for (const chartId of layout.sync.symbol ? layout.charts : [layout.active]) void commit(ctx, chartId, [{ type: "selection.set", instrumentId }], "selection.symbol");
+  const targets = layout.sync.symbol
+    ? layout.charts.filter(id => id === layout.active || !layout.lockedCharts?.[id])
+    : [layout.active];
+  for (const chartId of targets) void commit(ctx, chartId, [{ type: "selection.set", instrumentId }], "selection.symbol");
 }
 
 export async function undo(ctx: ModuleContext, chartId: string, redo = false): Promise<void> {
   takeChart(chartId, await post(ctx, redo ? "/charts/redo" : "/charts/undo", { chartId }));
 }
 
-export async function createChart(ctx: ModuleContext, input: { instrumentId?: string; timeframe?: string; importId?: string; copyOf?: string }): Promise<string> {
+export async function createChart(ctx: ModuleContext, input: { instrumentId?: string; timeframe?: string; priceBasis?: "last" | "mark" | "index"; importId?: string; copyOf?: string }): Promise<string> {
   const chart = await post(ctx, "/charts/create", input);
   openChart(ctx, chart.chartId);
   takeChart(chart.chartId, chart);
@@ -291,6 +352,31 @@ export function selectDrawing(chartId: string, id: string | null): void { setCha
 export function setAtStart(chartId: string, atStart: boolean): void { if (chartEntry(chartId)?.atStart !== atStart) setChart(chartId, () => ({ atStart })); }
 
 export function setAutoScale(chartId: string, autoScale: boolean): void { if (chartEntry(chartId).autoScale !== autoScale) setChart(chartId, () => ({ autoScale })); }
+
+export function setFootprintDegraded(chartId: string, footprintDegraded: "zoom" | "no_trades" | null): void {
+  if (chartEntry(chartId)?.footprintDegraded !== footprintDegraded) setChart(chartId, () => ({ footprintDegraded }));
+}
+
+export function setFootprintLoading(chartId: string, footprintLoading: boolean): void {
+  if (Boolean(chartEntry(chartId)?.footprintLoading) !== footprintLoading) setChart(chartId, () => ({ footprintLoading }));
+}
+
+export function setHeatmapState(chartId: string, heatmapState: HeatmapNoteState): void {
+  if (chartEntry(chartId)?.heatmapState !== heatmapState) setChart(chartId, () => ({ heatmapState }));
+}
+
+export function setDomBook(chartId: string, domBook: DomBookSnapshot | null): void {
+  setChart(chartId, () => ({ domBook }));
+}
+
+export function toggleChartLock(panelId: string, chartId: string): void {
+  setLayout(panelId, layout => {
+    const locked = { ...(layout.lockedCharts ?? {}) };
+    if (locked[chartId]) delete locked[chartId];
+    else locked[chartId] = true;
+    return { ...layout, lockedCharts: locked };
+  });
+}
 
 export function setExchangeZone(chartId: string, zone: string): void { setChart(chartId, () => ({ exchangeZone: zone })); }
 
@@ -341,7 +427,16 @@ export function openSource(panelId: string, script: IndicatorRef): void {
 
 type ChartChanged = (chartId: string, saved: boolean) => void;
 /** The workspace stream of one activation of Chart, with every open panel's listener. */
-let workspace: { ctx: ModuleContext; listeners: Set<ChartChanged>; stream: Promise<Subscription | null> } | null = null;
+let workspace: {
+  ctx: ModuleContext;
+  listeners: Set<ChartChanged>;
+  stream: Promise<Subscription | null>;
+  watchlists: Promise<Subscription | null>;
+  watchlistTimer: ReturnType<typeof setTimeout> | null;
+  closed: boolean;
+} | null = null;
+
+const WATCHLIST_RETRY_MS = [1000, 2000, 5000, 10000];
 
 /** The workspace stream runs while any Chart panel of this activation is open; a restarted Chart opens its own. */
 export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged): () => void {
@@ -353,7 +448,37 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
       if (item.type === "catalog") void refreshCatalog(ctx).catch(failed);
       else takeWorkspace(item, listeners);
     }, error => { if (error) failed(new Error(error.message)); }).then(value => value, failed);
-    workspace = { ctx, listeners, stream };
+    const holder = {
+      ctx,
+      listeners,
+      stream,
+      watchlists: Promise.resolve<Subscription | null>(null),
+      watchlistTimer: null as ReturnType<typeof setTimeout> | null,
+      closed: false,
+    };
+    const connectWatchlists = (attempt: number): void => {
+      if (holder.closed) return;
+      const scheduleRetry = () => {
+        if (holder.closed || holder.watchlistTimer !== null) return;
+        const delay = WATCHLIST_RETRY_MS[Math.min(attempt, WATCHLIST_RETRY_MS.length - 1)];
+        holder.watchlistTimer = setTimeout(() => {
+          holder.watchlistTimer = null;
+          connectWatchlists(attempt + 1);
+        }, delay);
+      };
+      holder.watchlists = ctx.streams.subscribe("market.watchlists", {}, item => {
+        takeWatchlistItem(item as unknown as MarketTypes["stream:watchlists"]["item"]);
+      }, {
+        onEnd: error => {
+          if (error) scheduleRetry();
+        },
+      }).then(value => value, () => {
+        scheduleRetry();
+        return null;
+      });
+    };
+    connectWatchlists(0);
+    workspace = holder;
     void refreshCatalog(ctx).catch(failed);
   }
   const mine = workspace;
@@ -361,9 +486,30 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
   return () => {
     mine.listeners.delete(onChartChanged);
     if (mine.listeners.size) return;
+    mine.closed = true;
+    if (mine.watchlistTimer !== null) {
+      clearTimeout(mine.watchlistTimer);
+      mine.watchlistTimer = null;
+    }
     void mine.stream.then(subscription => subscription?.close());
+    void mine.watchlists.then(subscription => subscription?.close());
     if (workspace === mine) workspace = null;
   };
+}
+
+function takeWatchlistItem(item: MarketTypes["stream:watchlists"]["item"]): void {
+  if (item.type === "snapshot") {
+    store.setState({ watchlists: byId(item.watchlists as unknown as Watchlist[]) });
+  } else if (item.type === "watchlist") {
+    const value = item.value as unknown as Watchlist;
+    store.setState(state => ({ watchlists: { ...state.watchlists, [value.id]: value } }));
+  } else if (item.type === "watchlist_removed") {
+    store.setState(state => {
+      const next = { ...state.watchlists };
+      delete next[item.id];
+      return { watchlists: next };
+    });
+  }
 }
 
 /** The indicator catalog again (a user indicator was saved or added). */
@@ -379,12 +525,12 @@ export async function reloadIndicators(ctx: ModuleContext): Promise<void> {
 }
 
 const byId = <T extends { id: string }>(items: T[]) => Object.fromEntries(items.map(item => [item.id, item]));
-type Keyed = "alerts" | "watchlists" | "screens" | "templates";
-const COLLECTIONS: Record<string, Keyed> = { alert: "alerts", watchlist: "watchlists", screen: "screens", template: "templates" };
+type Keyed = "alerts" | "templates";
+const COLLECTIONS: Record<string, Keyed> = { alert: "alerts", template: "templates" };
 
 function takeWorkspace(item: Exclude<WorkspaceItem, { type: "catalog" }>, listeners: Set<ChartChanged>): void {
   switch (item.type) {
-    case "snapshot": store.setState({ alerts: byId(item.alerts), watchlists: byId(item.watchlists), screens: byId(item.screens), templates: byId(item.templates), alertDefaults: item.alertDefaults, health: item.health }); return;
+    case "snapshot": store.setState({ alerts: byId(item.alerts), templates: byId(item.templates), alertDefaults: item.alertDefaults, health: item.health }); return;
     case "health": store.setState({ health: { pine: item.pine, alertStore: item.alertStore } }); return;
     case "alert_defaults": store.setState({ alertDefaults: item.value }); return;
     case "chart":
@@ -393,13 +539,14 @@ function takeWorkspace(item: Exclude<WorkspaceItem, { type: "catalog" }>, listen
       return;
     // A fire comes again once its notifications are delivered: the newer copy replaces it.
     case "fired": store.setState(state => ({ fired: [item.event, ...state.fired.filter(event => event.id !== item.event.id)].slice(0, 500) })); return;
-    case "alert": case "watchlist": case "screen": case "template": {
+    case "alert": case "template": {
       const key = COLLECTIONS[item.type];
       store.setState(state => ({ [key]: { ...state[key], [item.value.id]: item.value } }) as Partial<State>);
       return;
     }
     default: {
       const key = COLLECTIONS[item.type.replace("_removed", "")];
+      if (!key) return;
       store.setState(state => { const next = { ...state[key] }; delete next[item.id]; return { [key]: next } as Partial<State>; });
     }
   }

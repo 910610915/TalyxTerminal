@@ -83,7 +83,10 @@ class RankedPortfolio(q.Strategy):
         self.chosen_field = q.param("signal_field", "", label="Signal field", help="Blank when the item has only one")
         self.top_n = q.param("top_n", 20, min=1, label="Hold the top")
         self.short_n = q.param("short_n", 0, min=0, label="Short the bottom", help="0 = long only")
-        self.every = q.param("rebalance_every", 1, min=1, label="Rebalance every", help="This many signals between rebalances")
+        self.schedule = q.choice("rebalance_schedule", "signal", [("signal", "Every signal"), ("week", "Weekly"), ("month", "Monthly"), ("quarter", "Quarterly"), ("year", "Yearly")],
+                                 label="Rebalance", help="Weekly to yearly count the exchange days of each instrument's own market")
+        self.every = q.param("rebalance_every", 1, min=1, label="Every N signals", unit="signals", show_if={"rebalance_schedule": "signal"},
+                             help="This many signals between rebalances")
         self.weighting = q.choice("weighting", "equal", [("equal", "Equal"), ("rank", "By rank"), ("signal", "By signal"), ("inverse_vol", "Inverse volatility")], label="Weighting")
         self.invest = q.param("invest_fraction", 0.95, min=0.01, max=1.0, label="Invested", help="Share of equity invested")
         self.buffer = q.param("buffer", 0, min=0, label="Buffer", help="Keep a held name until it falls below the top + this")
@@ -95,6 +98,8 @@ class RankedPortfolio(q.Strategy):
         self.field = self.chosen_field
         self.sections = {}  # the moment values became available -> {instrument id: value}
         self.signals_seen = 0
+        self._due = False
+        self._last_period = None
         self.waiting = []  # buys held back until the sells have settled
         self.rebalances, self.ranking = [], []
 
@@ -125,6 +130,26 @@ class RankedPortfolio(q.Strategy):
         if value.batch_end:
             self.settle(value.ts_init, self.sections.pop(value.ts_init))
 
+    def _period_key(self, moment, names):
+        from datetime import UTC, datetime
+        td = getattr(self, "trading_day", None)
+        keys = []
+        for name in names:
+            item = self.by_name.get(name, name)
+            day = td(moment, item) if callable(td) else datetime.fromtimestamp(moment / 1e9, tz=UTC).date()
+            if self.schedule == "week":
+                iso = day.isocalendar()
+                keys.append((iso.year, iso.week))
+            elif self.schedule == "month":
+                keys.append((day.year, day.month))
+            elif self.schedule == "quarter":
+                keys.append((day.year, (day.month - 1) // 3 + 1))
+            elif self.schedule == "year":
+                keys.append(day.year)
+            else:
+                keys.append(day)
+        return min(keys) if keys else None
+
     def settle(self, moment, section):
         """One signal moment: rank the names in the universe that have a value; skip only when fewer have one than are held."""
         eligible = {str(item) for item in self.universe(moment // 1_000_000)}
@@ -134,9 +159,18 @@ class RankedPortfolio(q.Strategy):
             self.rebalances.append({"ts_available": moment, "state": "skipped", "version": next(iter(section.values())).version,
                                     "reason": f"Only {len(present)} of {len(eligible)} names have a value; {needed} are needed"})
             return
-        self.signals_seen += 1
-        if (self.signals_seen - 1) % self.every == 0:
-            self.rebalance(moment, present)
+        if self.schedule == "signal":
+            self.signals_seen += 1
+            if (self.signals_seen - 1) % self.every == 0:
+                self._due = True
+            if self._due:
+                if self.rebalance(moment, present) is not False:
+                    self._due = False
+            return
+        period = self._period_key(moment, present)
+        if period != self._last_period:
+            if self.rebalance(moment, present) is not False:
+                self._last_period = period
 
     def spread(self, names, budget, section):
         """The weight of each name in one leg, summing to `budget`."""
@@ -176,11 +210,12 @@ class RankedPortfolio(q.Strategy):
         if self.open_orders() or unpriced:
             reason = "Earlier orders are still open" if self.open_orders() else "No price yet for " + ", ".join(unpriced)
             self.rebalances.append({"ts_available": moment, "state": "skipped", "reason": reason, "version": section[ranked[0]].version})
-            return
+            return False
         self.rebalances.append({"ts_available": moment, "state": "rebalanced", "reason": None, "version": section[ranked[0]].version})
         self.ranking.extend({"ts_available": moment, "instrument": name, "rank": place + 1, "value": section[name].value, "weight": weights[name]}
                             for place, name in enumerate(ranked))
         self.trade_to(weights)
+        return True
 
     def history(self, name, count=21):
         bars = self.cache.bars(next(item for item in self.bar_types if str(item.instrument_id) == name))[:count]
@@ -249,7 +284,10 @@ class WeightRebalance(q.Strategy):
         super().__init__()
         self.signal = q.library_param("signal", "", label="Weights (library item)")
         self.chosen_field = q.param("signal_field", "", label="Weights field", help="Blank when the item has only one")
-        self.every = q.param("rebalance_every", 1, min=1, label="Rebalance every", help="This many weight sets between rebalances")
+        self.schedule = q.choice("rebalance_schedule", "signal", [("signal", "Every signal"), ("week", "Weekly"), ("month", "Monthly"), ("quarter", "Quarterly"), ("year", "Yearly")],
+                                 label="Rebalance", help="Weekly to yearly count the exchange days of each instrument's own market")
+        self.every = q.param("rebalance_every", 1, min=1, label="Every N signals", unit="signals", show_if={"rebalance_schedule": "signal"},
+                             help="This many weight sets between rebalances")
         self.tolerance = q.param("tolerance", 0.0, min=0.0, max=1.0, label="Tolerance", help="Trade only when a weight is off by more than this")
         self.invest = q.param("invest_fraction", 1.0, min=0.01, max=1.0, label="Invested", help="Share of the weights invested")
         if not self.signal:
@@ -257,6 +295,9 @@ class WeightRebalance(q.Strategy):
         self.field = self.chosen_field
         self.sections = {}
         self.sets_seen = 0
+        self._due = False
+        self._last_period = None
+        self._last_weights = None
         self.waiting = []
         self.rebalances, self.targets = [], []
 
@@ -268,6 +309,26 @@ class WeightRebalance(q.Strategy):
 
     def on_bar(self, bar):
         pass
+
+    def _period_key(self, moment, names):
+        from datetime import UTC, datetime
+        td = getattr(self, "trading_day", None)
+        keys = []
+        for name in names:
+            item = self.by_name.get(name, name)
+            day = td(moment, item) if callable(td) else datetime.fromtimestamp(moment / 1e9, tz=UTC).date()
+            if self.schedule == "week":
+                iso = day.isocalendar()
+                keys.append((iso.year, iso.week))
+            elif self.schedule == "month":
+                keys.append((day.year, day.month))
+            elif self.schedule == "quarter":
+                keys.append((day.year, (day.month - 1) // 3 + 1))
+            elif self.schedule == "year":
+                keys.append(day.year)
+            else:
+                keys.append(day)
+        return min(keys) if keys else None
 
     def on_data(self, data):
         value = data.data
@@ -281,10 +342,26 @@ class WeightRebalance(q.Strategy):
             raise ValueError(f"{self.signal} has more than one field ({self.field}, {value.field}); choose one in Weights field.")
         self.sections.setdefault(value.ts_init, {})[value.instrument_id] = value
         if value.batch_end:
-            self.sets_seen += 1
             section = self.sections.pop(value.ts_init)
-            if (self.sets_seen - 1) % self.every == 0:
-                self.rebalance(value.ts_init, section)
+            moment = value.ts_init
+            eligible = {str(item) for item in self.universe(moment // 1_000_000)}
+            if self.schedule == "signal":
+                if eligible and eligible <= set(section):
+                    incoming = {name: round(float(section[name].value), 12) for name in eligible}
+                    if self._last_weights is not None and incoming == self._last_weights and not self._due:
+                        # Post-publication continuation rows carry forward identical target weights daily; do not trade daily.
+                        return
+                self.sets_seen += 1
+                if (self.sets_seen - 1) % self.every == 0:
+                    self._due = True
+                if self._due:
+                    if self.rebalance(moment, section) is not False:
+                        self._due = False
+                return
+            period = self._period_key(moment, eligible or set(section))
+            if period != self._last_period:
+                if self.rebalance(moment, section) is not False:
+                    self._last_period = period
 
     def rebalance(self, moment, section):
         version = next(iter(section.values())).version
@@ -292,30 +369,32 @@ class WeightRebalance(q.Strategy):
         missing = sorted(eligible - set(section))
         if missing:
             self.rebalances.append({"ts_available": moment, "state": "skipped", "reason": "No weight for " + ", ".join(missing), "version": version})
-            return
+            return False
         if not eligible:
             self.rebalances.append({"ts_available": moment, "state": "skipped", "reason": "No priced index members", "version": version})
-            return
+            return False
         weights = {name: 0.0 for name, item in self.by_name.items() if self.is_tradable(item, moment // 1_000_000)}
         weights.update({name: section[name].value for name in eligible})
         unpriced = sorted(name for name in weights if self.last_close(self.by_name[name]) is None)
         if self.open_orders() or unpriced:
             reason = "Earlier orders are still open" if self.open_orders() else "No price yet for " + ", ".join(unpriced)
             self.rebalances.append({"ts_available": moment, "state": "skipped", "reason": reason, "version": version})
-            return
+            return False
         instruments = {name: self.cache.instrument(self.by_name[name]) for name in weights}
         for name, instrument in instruments.items():
             if weights[name] < 0 and not q.can_short(instrument):
                 raise ValueError(f"{name} has a negative weight, which is a short; shorting needs perpetuals or stocks with shorting allowed.")
         equity = self.equity()
-        current = {name: self.position_size(instrument.id) * self.last_close(instrument.id) / equity for name, instrument in instruments.items()}
+        current = {name: self.position_size(instrument.id) * self.price_in_account_currency(instrument.id) / equity for name, instrument in instruments.items()}
         targets = {name: weights[name] * self.invest for name in weights}
+        self._last_weights = {name: round(float(section[name].value), 12) for name in eligible}
         if max(abs(targets[name] - current[name]) for name in weights) <= self.tolerance:
             self.rebalances.append({"ts_available": moment, "state": "skipped", "reason": "Every weight is within the tolerance of its target", "version": version})
-            return
+            return True
         self.rebalances.append({"ts_available": moment, "state": "rebalanced", "reason": None, "version": version})
         self.targets.extend({"ts_available": moment, "instrument": name, "target_weight": targets[name], "weight_before": current[name]} for name in weights)
         self.rebalance_to(targets, tag="rebalance")
+        return True
 
     def reports(self, engine, frame):
         import pandas as pd
@@ -372,7 +451,8 @@ class SignalTrader(q.Strategy):
         elif price is None:
             action = "skipped: no price yet"
         elif value.value > self.buy_above and flat:
-            amount = self.equity() * self.stake / price
+            unit_price = self.price_in_account_currency(self.instrument_id, price)
+            amount = self.equity() * self.stake / unit_price
             quantity = q.tradable_quantity(instrument, amount)
             if quantity is not None:
                 self.submit_order(self.order_factory.market(self.instrument_id, OrderSide.BUY, quantity))
@@ -416,11 +496,39 @@ class Breakout(q.Strategy):
         self.ranges = deque(maxlen=14)
         self.previous_close = None
         self.stop_level = None
+        self.stop_order_id = None
         self.pending_stop = None
+        self.closing = False
 
     def on_start(self):
         self.instrument = self.cache.instrument(self.instrument_id)
         self.subscribe_bars(self.bar_type)
+
+    def _cancel_stop(self):
+        if self.stop_order_id is not None:
+            order = self.cache.order(self.stop_order_id)
+            if order is not None and not order.is_closed:
+                self.cancel_order(order.client_order_id)
+            self.stop_order_id = None
+        self.stop_level = None
+
+    def _has_closing_order(self):
+        return any(
+            getattr(o, "is_reduce_only", False) and str(o.order_type).rsplit(".", 1)[-1] == "MARKET"
+            for o in self.open_orders()
+        )
+
+    def _stop_triggered_on_bar(self, held, high, low):
+        if self.stop_order_id is None:
+            return False
+        order = self.cache.order(self.stop_order_id)
+        if order is None or order.is_closed or getattr(order, "is_pending_cancel", False):
+            return False
+        trig = float(order.trigger_price)
+        if (held > 0 and low <= trig) or (held < 0 and high >= trig):
+            self.closing = True
+            return True
+        return False
 
     def on_bar(self, bar):
         high, low, close = float(bar.high), float(bar.low), float(bar.close)
@@ -436,14 +544,17 @@ class Breakout(q.Strategy):
         held = self.position_size(self.instrument_id)
         q.plot("ATR", atr, pane="own")
         if held:
+            if self.closing or self._has_closing_order() or self._stop_triggered_on_bar(held, high, low):
+                return
             half = self.lookback // 2
             if held > 0 and close < min(before_lows[-half:]) or held < 0 and close > max(before_highs[-half:]):
-                self.cancel_all_orders(self.instrument_id)
-                self.stop_level = None
+                self._cancel_stop()
+                self.closing = True
                 self.close(self.instrument_id, reason="channel")
             elif self.trail_atr > 0:
                 self.trail(held, close, atr)
             return
+        self.closing = False
         if self.open_orders():
             return
         if close > max(before_highs):
@@ -452,46 +563,67 @@ class Breakout(q.Strategy):
             self.enter(OrderSide.SELL, close, atr, "breakdown")
 
     def enter(self, side, close, atr, why):
-        size = min(q.risk_size(self.risk, self.equity(), self.stop_atr * atr, close, self.max_position), self.affordable(self.instrument_id, close))
+        unit_price = self.price_in_account_currency(self.instrument_id, close)
+        stop_dist = self.amount_in_account_currency(self.instrument_id, self.stop_atr * atr, ref_price=close)
+        size = min(q.risk_size(self.risk, self.equity(), stop_dist, unit_price, self.max_position), self.affordable(self.instrument_id, close))
         quantity = self.instrument.make_qty(size)
         if quantity.as_double() <= 0:
             return
         sign = 1 if side == OrderSide.BUY else -1
         self.pending_stop = close - sign * self.stop_atr * atr
+        self.closing = False
         self.submit_order(self.order_factory.market(self.instrument_id, side, quantity, tags=["entry:" + why]))
         q.log(f"{why} at {close:.1f}, stop {self.pending_stop:.1f}", kind="Signal", instrument=self.instrument_id)
 
     def on_order_filled(self, event):
-        if self.pending_stop is not None and self.position_size(self.instrument_id) and not self.stop_level:
-            self.place_stop(self.pending_stop, "stop")
+        if self.pending_stop is not None and self.position_size(self.instrument_id) and not self.stop_level and not self.closing:
+            level = self.pending_stop
             self.pending_stop = None
+            self.place_stop(level, "stop", ref_price=float(event.last_px))
 
-    def place_stop(self, level, why):
+    def place_stop(self, level, why, *, ref_price=None):
         held = self.position_size(self.instrument_id)
+        if not held or self.closing:
+            return
+        sign = 1 if held > 0 else -1
+        latest = self.last_close(self.instrument_id)
+        tick = float(self.instrument.price_increment)
+        if (ref_price is not None and sign * (ref_price - level) <= tick) or (latest is not None and sign * (latest - level) <= tick):
+            self._cancel_stop()
+            self.closing = True
+            self.close(self.instrument_id, reason=why)
+            return
         side = OrderSide.SELL if held > 0 else OrderSide.BUY
         quantity = self.instrument.make_qty(abs(held))
         self.stop_level = level
-        self.submit_order(self.order_factory.stop_market(self.instrument_id, side, quantity, self.instrument.make_price(level),
-                                                         trigger_type=self.stop_trigger, reduce_only=True, tags=["exit:" + why]))
+        order = self.order_factory.stop_market(self.instrument_id, side, quantity, self.instrument.make_price(level),
+                                               trigger_type=self.stop_trigger, reduce_only=True, tags=["exit:" + why])
+        self.stop_order_id = order.client_order_id
+        self.submit_order(order)
 
     def trail(self, held, close, atr):
         """Move the stop only in the position's favour."""
         sign = 1 if held > 0 else -1
         level = close - sign * self.trail_atr * atr
         if self.stop_level is not None and sign * (level - self.stop_level) > 0:
-            self.cancel_all_orders(self.instrument_id)
-            self.place_stop(level, "trail")
+            self._cancel_stop()
+            self.place_stop(level, "trail", ref_price=close)
 
     def on_order_rejected(self, event):
         """A stop that reaches the venue after the price has already gone through it is refused: close at market instead of holding on with no stop."""
         order = self.cache.order(event.client_order_id)
+        if self.stop_order_id == event.client_order_id:
+            self.stop_order_id = None
         why = next((str(tag)[5:] for tag in (order.tags if order else None) or [] if str(tag) in ("exit:stop", "exit:trail")), None)
-        if why and self.position_size(self.instrument_id):
+        if why and self.position_size(self.instrument_id) and not self.closing:
             self.stop_level = None
+            self.closing = True
             self.close(self.instrument_id, reason=why)
 
     def on_position_closed(self, event):
-        self.stop_level = None
+        self._cancel_stop()
+        self.pending_stop = None
+        self.closing = False
 '''
 
 
@@ -546,7 +678,8 @@ class Crossover(q.Strategy):
                 self.open(OrderSide.SELL, float(bar.close), "cross_down")
 
     def open(self, side, close, why):
-        quantity = self.instrument.make_qty(min(self.max_position * self.equity() / close, self.affordable(self.instrument_id, close)))
+        unit_price = self.price_in_account_currency(self.instrument_id, close)
+        quantity = self.instrument.make_qty(min(self.max_position * self.equity() / unit_price, self.affordable(self.instrument_id, close)))
         if quantity.as_double() > 0:
             self.submit_order(self.order_factory.market(self.instrument_id, side, quantity, tags=["entry:" + why]))
 '''

@@ -138,9 +138,20 @@ class Research(Targets, Window, Page):
         "earnings_dates",
         "market_cap",
         "categories",
+        "st",
+        "dragon_tiger",
+        "margin",
+        "sectors",
+        "breadth",
+        "crypto_categories",
+        "crypto_global",
     ]
-    market: Literal["US", "CN", "HK"] | None = None
-    """classification only: the whole market's rows at `at`."""
+    market: Literal["US", "CN", "HK", "crypto"] | None = None
+    """Market scope for classification, sectors, breadth, crypto_categories, and crypto_global."""
+    boardKind: Literal["industry", "concept"] | None = None
+    """sectors only: CN industry or concept boards (default industry)."""
+    sector: str | None = None
+    """sectors only: return constituent stocks for this sector code or name."""
     at: Moment | None = None
     """The state on this date (members, classification, shares)."""
     asOf: Moment | None = None
@@ -151,6 +162,16 @@ class Research(Targets, Window, Page):
     """financials only: fiscal years, fiscal quarters or both."""
     fill: Literal["none", "await"] = "await"
     """none: only what is stored locally."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_crypto_market(cls, raw):
+        if isinstance(raw, dict) and not any(raw.get(k) is not None for k in ("symbols", "index", "market")):
+            if raw.get("data") in ("crypto_categories", "crypto_global"):
+                return {**raw, "market": "crypto"}
+            if raw.get("data") == "sectors":
+                return {**raw, "market": "CN"}
+        return raw
 
 
 class Quotes(Page):
@@ -217,8 +238,37 @@ class ReadSeries(Model):
 class Fetch(Targets, Window):
     series: Annotated[list[ExactSeries], Field(min_length=1, max_length=10000)] | None = None
     """For modules: exact Market series instead of symbols."""
+    market: Annotated[str, Field(min_length=1, max_length=32)] | None = None
+    """Whole market or venue code (e.g. CN, US, HK, binance) to fetch."""
+    includeInactive: bool = False
+    """With market: include delisted / inactive instruments."""
     data: Annotated[list[m.DataKindRef], Field(min_length=1, max_length=20)] | None = None
     """What to download: [{kind:"bars", timeframe:"1d"}, {kind:"funding_rate"}, {kind:"actions"} ...]."""
+    billing: Literal["free", "paid"] = "free"
+    """free: refuse usage-billed sources with payment_required; paid: authorize usage-billed requests."""
+    environment: Environment = "production"
+
+
+class LaunchSource(Model):
+    source: Annotated[str, Field(min_length=1, max_length=64)]
+    """Source id of a local program to start (e.g. mt5)."""
+    terminalPath: Annotated[str | None, Field(min_length=1, max_length=1024)] = None
+    """Optional discovered terminal executable path for sources that support multiple installations."""
+
+
+class ReadFootprint(Window):
+    symbol: Symbol
+    timeframe: m.Timeframe = "1m"
+    mode: Literal["auto", "trades"] = "auto"
+    """auto: real trades when available, falling back per-bar to lower-timeframe bars on >=5m; trades: real trades only."""
+    priceStep: Annotated[float | None, Field(gt=0)] = None
+    """Price bin width; omitted chooses a default step from traded prices."""
+    imbalanceRatio: Annotated[float, Field(gt=1.0, le=100.0)] = 3.0
+    minImbalanceRun: Annotated[int, Field(ge=1, le=20)] = 3
+    limit: Annotated[int | None, Field(gt=0, le=5000)] = None
+    """Maximum bars to return (defaults to fitting the 20,000-char AI budget)."""
+    cursor: str | None = None
+    """nextCursor of the previous page."""
     environment: Environment = "production"
 
 
@@ -248,3 +298,196 @@ class ChangeDownload(Model):
 
 class Downloads(Model):
     operation: ListDownloads | ChangeDownload
+
+
+# ── watchlists & saved screens ──────────────────────────────────────────────
+
+
+class ReadWatchlist(Model):
+    view: Literal["list", "one"] = "list"
+    watchlistId: Annotated[str | None, Field(min_length=1)] = None
+    includeQuotes: bool = True
+    cursor: str | None = None
+    limit: Annotated[int | None, Field(ge=1, le=500)] = None
+
+
+class WatchlistMemberInput(Model):
+    instrument: m.Instrument | None = None
+    symbol: Annotated[str | None, Field(min_length=1)] = None
+
+
+class WatchlistSectionInput(Model):
+    id: Annotated[str | None, Field(min_length=1)] = None
+    name: Annotated[str | None, Field(max_length=120)] = None
+    symbols: list[Symbol] | None = None
+    instruments: list[m.Instrument] | None = None
+    members: list[WatchlistMemberInput] | None = None
+
+
+class WatchlistAddItem(Model):
+    symbol: Annotated[str | None, Field(min_length=1)] = None
+    instrument: m.Instrument | None = None
+    section: Annotated[str | None, Field(max_length=120)] = None
+
+
+class WatchlistCreate(Model):
+    op: Literal["create"]
+    name: Annotated[str, Field(min_length=1, max_length=120)]
+    sections: list[WatchlistSectionInput] | None = None
+
+
+class WatchlistUpdate(Model):
+    op: Literal["update"]
+    watchlistId: Annotated[str, Field(min_length=1)]
+    revision: int
+    name: Annotated[str | None, Field(min_length=1, max_length=120)] = None
+    sections: list[WatchlistSectionInput] | None = None
+    add: list[WatchlistAddItem] | None = None
+    remove: list[Annotated[str, Field(min_length=1)]] | None = None
+
+
+class WatchlistDelete(Model):
+    op: Literal["delete"]
+    watchlistId: Annotated[str, Field(min_length=1)]
+
+
+class WatchlistMigrateWorkspace(Model):
+    workspaceId: Annotated[str, Field(min_length=1)]
+    seeded: bool = False
+    watchlists: list[m.WatchlistRecord] = Field(default_factory=list)
+
+
+class WatchlistMigrate(Model):
+    op: Literal["migrate"]
+    workspaces: list[WatchlistMigrateWorkspace] = Field(default_factory=list)
+    done: bool = False
+
+
+class WriteWatchlist(Model):
+    operation: WatchlistCreate | WatchlistUpdate | WatchlistDelete | WatchlistMigrate
+
+
+class ReadScreen(Model):
+    view: Literal["list", "one"] = "list"
+    screenId: Annotated[str | None, Field(min_length=1)] = None
+    cursor: str | None = None
+    limit: Annotated[int | None, Field(ge=1, le=200)] = None
+
+
+class ScreenScopeInput(Model):
+    kind: Literal["market", "watchlist", "instruments"] | None = None
+    market: str | None = None
+    universe: str | None = None
+    pool: str | None = None
+    venue: str | None = None
+    marketType: str | None = None
+    includeInactive: bool = False
+    watchlistId: Annotated[str | None, Field(min_length=1)] = None
+    symbols: list[Symbol] | None = None
+    instruments: list[m.Instrument] | None = None
+
+
+class RunScreen(Page):
+    """Run a screen using conditions, formula, or an isolated Python script.
+
+    Supported fields across conditions, formula, columns, and sortBy:
+    - Price & liquidity: open, high, low, close, volume, turnover, pct, turn_pct, vol_ratio.
+    - Order flow (when bar series include trade-side volume): buyVolume, sellVolume, delta (and buy_volume/sell_volume aliases).
+    - Valuation & CN margin: market_cap, float_cap, pe, pb, roe, financing_balance, financing_net_buy.
+    - Crypto derivatives & supply: funding_8h, funding_annual, oi (open_interest), fdv, circulating_supply, total_supply.
+    """
+    limit: Annotated[int, Field(gt=0, le=1000)] = 100
+    mode: Literal["conditions", "formula", "script"] = "formula"
+    """conditions / formula run with read-only effects; script executes user Python in an isolated worker (read + code)."""
+    screenId: Annotated[str | None, Field(min_length=1)] = None
+    presetId: Annotated[str | None, Field(min_length=1)] = None
+    scope: ScreenScopeInput | None = None
+    timeframe: m.Timeframe = "1d"
+    conditions: list[dict] | None = None
+    """Structured filter predicates on supported fields (price/volume, order flow: buyVolume/sellVolume/delta, valuation/margin: market_cap/pe/pb/roe/financing_net_buy, crypto: funding_8h/oi/fdv)."""
+    formula: str | None = None
+    """Vectorized expression supporting technical indicators (sma, ema, rsi, macd, atr, bbands, etc.) and fields: open, high, low, close, volume, turnover, pct, buyVolume, sellVolume, delta, market_cap, fdv, pe, pb, roe, financing_net_buy, funding_8h, oi."""
+    script: Annotated[str | None, Field(min_length=1, max_length=500_000)] = None
+    """Python script (mode='script'). Minimal signature: SCREEN = {"lookback_days": 60, "fields": ["close", "buyVolume", "sellVolume", "delta"], "adjusted": True}; def screen(m): return [s for s in m.instruments if len(s.close) and s.close[-1] > 10]"""
+    asOf: Moment | None = None
+    fill: Literal["none", "check", "auto"] = "none"
+    format: Literal["rows", "file"] = "rows"
+    columns: list[str] | None = None
+    """Optional output columns (e.g. close, pct, volume, turnover, buyVolume, sellVolume, delta, market_cap, fdv, funding_8h, oi, financing_net_buy)."""
+    sortBy: str | None = None
+    """Field name to sort results by (e.g. pct, turnover, market_cap, fdv, funding_8h, oi, financing_net_buy, delta)."""
+    sortDir: Literal["asc", "desc"] = "desc"
+    groupBy: str | None = None
+    timeoutSeconds: Annotated[float | None, Field(gt=0.1, le=120.0)] = None
+
+
+class ReadEvents(Window, Page):
+    limit: Annotated[int, Field(gt=0, le=500)] = 100
+    symbol: Symbol | None = None
+    instrumentId: Annotated[str | None, Field(min_length=1)] = None
+    watchlistId: Annotated[str | None, Field(min_length=1)] = None
+    kinds: list[Literal["actions", "earnings", "filings", "news", "macro", "central_bank"]] | None = None
+    minImportance: Annotated[int, Field(ge=1, le=3)] = 1
+    intradayMacroOnly: bool = False
+
+
+class ReadEventBody(Model):
+    eventId: Annotated[str, Field(min_length=1)]
+
+
+class ScreenSave(Model):
+    op: Literal["save"]
+    screenId: Annotated[str | None, Field(min_length=1)] = None
+    revision: int | None = None
+    name: Annotated[str, Field(min_length=1, max_length=120)]
+    mode: Literal["conditions", "formula", "draft"] = "formula"
+    scope: ScreenScopeInput
+    timeframe: m.Timeframe = "1d"
+    conditions: list[dict] | None = None
+    formula: str | None = None
+    draftNote: str | None = None
+    legacyConditions: list[str] | None = None
+
+
+class ScreenSaveScript(Model):
+    op: Literal["save_script"]
+    screenId: Annotated[str | None, Field(min_length=1)] = None
+    revision: int | None = None
+    name: Annotated[str, Field(min_length=1, max_length=120)]
+    scope: ScreenScopeInput
+    timeframe: m.Timeframe = "1d"
+    script: Annotated[str, Field(min_length=1, max_length=500_000)]
+
+
+class ScreenMigrateRecord(Model):
+    id: Annotated[str, Field(min_length=1)]
+    name: Annotated[str, Field(min_length=1, max_length=120)]
+    revision: Annotated[int, Field(ge=1)] = 1
+    mode: Literal["conditions", "formula", "script", "draft"] = "formula"
+    scope: dict
+    timeframe: m.Timeframe = "1d"
+    conditions: list[dict] | None = None
+    formula: str | None = None
+    script: str | None = None
+    draftNote: str | None = None
+    legacyConditions: list[str] | None = None
+    updatedAt: int | None = None
+
+
+class ScreenMigrateWorkspace(Model):
+    workspaceId: Annotated[str, Field(min_length=1)]
+    screens: list[ScreenMigrateRecord] = Field(default_factory=list)
+
+
+class ScreenMigrate(Model):
+    op: Literal["migrate"]
+    workspaces: list[ScreenMigrateWorkspace] = Field(default_factory=list)
+
+
+class ScreenDelete(Model):
+    op: Literal["delete"]
+    screenId: Annotated[str, Field(min_length=1)]
+
+
+class WriteScreen(Model):
+    operation: ScreenSave | ScreenSaveScript | ScreenMigrate | ScreenDelete

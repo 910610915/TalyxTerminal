@@ -4,6 +4,7 @@ it runs no module code."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import functools
 import itertools
@@ -14,12 +15,14 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from talyx_sdk import i18n, memory, stall, upgrade, wire
+import aiohttp
+from talyx_sdk import i18n, memory, network, stall, upgrade, wire
 from talyx_sdk.contract import build
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
@@ -78,6 +81,12 @@ PLATFORM_FORMAT = 2
 PLATFORM_FORMAT_STEPS: dict = {2: separate_installed_modules}
 # How long a module may take to be ready for, and then to do, its part of copying a workspace.
 COPY_SECONDS = 60.0
+PROXY_SETTING_KEYS = frozenset({"proxyMode", "proxyProtocol", "proxyHost", "proxyPort", "proxyUsername"})
+PROXY_PASSWORD_SECRET = "network.proxy.password"
+PROXY_TEST_PROBES = (
+    "https://www.gstatic.com/generate_204",
+    "https://cp.cloudflare.com/generate_204",
+)
 
 
 @dataclass
@@ -243,7 +252,7 @@ class Host:
         self.toasts = Toasts()
         self.click_listeners: set[asyncio.Queue] = set()
         self.supervisor = Supervisor(self.router, config.platform_root, self.check_workspace, self.process_changed,
-                                     self.module_frame)
+                                     self.module_frame, on_connected=self.on_module_connected)
         # Shared by every module: request-limit domains and cooldowns of remote APIs several modules call.
         self.supervisor.environment["TALYX_SHARED_DIR"] = str(data / "shared")
         self.supervisor.module_data = data / "modules"
@@ -258,13 +267,287 @@ class Host:
         self.platform_contract = build(platform.module)
         services.HOST = self
         i18n.configure(platform_locale_files(), self.language())
+        self._proxy_password: str | None = self.secrets.read("platform", PROXY_PASSWORD_SECRET)
+        self._apply_network_policy(broadcast=False)
         self.updates = Updates(lambda: self.settings.read("platform", GLOBAL, ["checkForUpdates"])["values"]["checkForUpdates"]["value"],
                                update_folder(data), fresh=fresh, dependencies=installed_dependencies())
         self.update_checks: asyncio.Task | None = None
+        self.settings.validators.append(self._validate_settings_write)
         self.settings.observers.append(self.settings_changed)
 
     def language(self) -> str:
         return self.settings.read("platform", GLOBAL, ["language"])["values"]["language"]["value"]
+
+    def _raw_proxy_settings(self) -> dict[str, Any]:
+        values = self.settings.read("platform", GLOBAL, sorted(PROXY_SETTING_KEYS))["values"]
+        return {
+            "mode": values["proxyMode"]["value"],
+            "protocol": values["proxyProtocol"]["value"],
+            "host": values["proxyHost"]["value"],
+            "port": values["proxyPort"]["value"],
+            "username": values["proxyUsername"]["value"],
+        }
+
+    def network_policy_payload(self) -> dict[str, Any]:
+        cfg = self._raw_proxy_settings()
+        return {**cfg, "password": self._proxy_password}
+
+    def _validate_settings_write(self, module: str, workspace_id: str, values: dict[str, Any]) -> None:
+        if module != "platform" or workspace_id != GLOBAL or not (PROXY_SETTING_KEYS & values.keys()):
+            return
+        current = self._raw_proxy_settings()
+        merged = {
+            "mode": values["proxyMode"] if "proxyMode" in values else current["mode"],
+            "protocol": values["proxyProtocol"] if "proxyProtocol" in values else current["protocol"],
+            "host": values["proxyHost"] if "proxyHost" in values else current["host"],
+            "port": values["proxyPort"] if "proxyPort" in values else current["port"],
+            "username": values["proxyUsername"] if "proxyUsername" in values else current["username"],
+            "password": self._proxy_password,
+        }
+        try:
+            network.validate_proxy_policy(network.normalize_proxy_policy(merged))
+        except network.NetworkConfigurationError as exc:
+            raise ContractError("invalid_input", str(exc)) from exc
+
+    def _apply_network_policy(self, *, broadcast: bool = True) -> None:
+        payload = self.network_policy_payload()
+        try:
+            network.set_global_proxy_policy(payload)
+        except network.NetworkConfigurationError as exc:
+            log.warning("Global network proxy configuration invalid: %s", exc)
+            network.set_global_proxy_policy_error(str(exc))
+        network.retire_network_connections()
+        if broadcast:
+            encoded = wire.encode(payload)
+            for process in self.supervisor.processes.values():
+                if process.endpoint is not None:
+                    process.endpoint.deliver({"t": "network_policy"}, encoded)
+
+    def on_module_connected(self, process: ModuleProcess) -> None:
+        if process.endpoint is not None:
+            process.endpoint.deliver({"t": "network_policy"}, wire.encode(self.network_policy_payload()))
+
+    async def read_proxy_settings(self) -> dict[str, Any]:
+        cfg = self._raw_proxy_settings()
+        return {**cfg, "passwordConfigured": bool(self._proxy_password)}
+
+    async def configure_proxy(self, values: dict[str, Any]) -> dict[str, Any]:
+        current = self._raw_proxy_settings()
+        mode = values["mode"]
+        raw_protocol = values.get("protocol")
+        protocol = current["protocol"] if raw_protocol is None else raw_protocol
+        raw_host = values.get("host")
+        host = current["host"] if raw_host is None else (raw_host.strip() if isinstance(raw_host, str) else raw_host)
+        raw_port = values.get("port")
+        port = current["port"] if raw_port is None else raw_port
+        raw_username = values.get("username")
+        username = current["username"] if raw_username is None else (
+            raw_username.strip() if isinstance(raw_username, str) else raw_username
+        )
+        clear_password = bool(values.get("clearPassword", False))
+        has_password_update = clear_password or ("password" in values and values["password"] is not None)
+        next_password = None if clear_password else (
+            values["password"] if "password" in values and values["password"] else (
+                None if "password" in values and values["password"] == "" else self._proxy_password
+            )
+        )
+        try:
+            validated = network.validate_proxy_policy(network.ProxyPolicy(
+                mode=mode,
+                protocol=protocol,
+                host=host,
+                port=port,
+                username=username,
+                password=next_password,
+            ))
+        except network.NetworkConfigurationError as exc:
+            raise ContractError("invalid_input", str(exc)) from exc
+        patch = {
+            "proxyMode": validated.mode,
+            "proxyProtocol": validated.protocol,
+            "proxyHost": validated.host if validated.mode == "custom" else host,
+            "proxyPort": validated.port if validated.mode == "custom" else port,
+            "proxyUsername": validated.username if validated.mode == "custom" else username,
+        }
+        # Validate every field against settings schema before touching credential storage.
+        self.settings.validate_write("platform", GLOBAL, patch)
+        if has_password_update:
+            await asyncio.to_thread(self.secrets.write, "platform", PROXY_PASSWORD_SECRET, next_password)
+            self._proxy_password = next_password
+        await self.settings.write("platform", GLOBAL, patch)
+        return await self.read_proxy_settings()
+
+    async def test_proxy(self, values: dict[str, Any]) -> dict[str, Any]:
+        current = self._raw_proxy_settings()
+        raw_mode = values.get("mode")
+        mode = current["mode"] if raw_mode is None else raw_mode
+        raw_protocol = values.get("protocol")
+        protocol = current["protocol"] if raw_protocol is None else raw_protocol
+        raw_host = values.get("host")
+        host = current["host"] if raw_host is None else (raw_host.strip() if isinstance(raw_host, str) else raw_host)
+        raw_port = values.get("port")
+        port = current["port"] if raw_port is None else raw_port
+        raw_username = values.get("username")
+        username = current["username"] if raw_username is None else (
+            raw_username.strip() if isinstance(raw_username, str) else raw_username
+        )
+        clear_password = bool(values.get("clearPassword", False))
+        if clear_password:
+            password = None
+        elif "password" in values and values["password"] is not None:
+            password = values["password"] or None
+        else:
+            password = self._proxy_password
+        try:
+            policy = network.validate_proxy_policy(network.ProxyPolicy(
+                mode=mode,
+                protocol=protocol,
+                host=host,
+                port=port,
+                username=username,
+                password=password,
+            ))
+        except network.NetworkConfigurationError as exc:
+            return {
+                "ok": False,
+                "mode": mode if mode in ("system", "custom", "direct") else "system",
+                "route": None,
+                "latencyMs": None,
+                "status": None,
+                "errorCode": "config_error",
+                "message": str(exc),
+            }
+        custom_url = values.get("url")
+        if custom_url:
+            if not isinstance(custom_url, str) or not custom_url.startswith(("http://", "https://")):
+                raise ContractError("invalid_input", t("Probe URL must start with http:// or https://"))
+            probes = (custom_url,)
+        else:
+            probes = PROXY_TEST_PROBES
+
+        def resolver(target_url: str) -> network.ProxyRoute:
+            return network.resolve_proxy_policy(policy, target_url)
+
+        last_error: dict[str, Any] | None = None
+        async with network.system_client_session(
+            timeout=aiohttp.ClientTimeout(total=8),
+            public_only=bool(custom_url),
+            route_resolver=resolver,
+        ) as session:
+            for probe_url in probes:
+                try:
+                    route = await asyncio.to_thread(resolver, probe_url)
+                except network.NetworkConfigurationError as exc:
+                    return {
+                        "ok": False,
+                        "mode": policy.mode,
+                        "route": None,
+                        "latencyMs": None,
+                        "status": None,
+                        "errorCode": "config_error",
+                        "message": str(exc),
+                    }
+                route_label = route.proxy or "direct"
+                started = time.perf_counter()
+                try:
+                    async with session.get(probe_url, allow_redirects=False) as response:
+                        await response.read()
+                        if response.status == 407:
+                            return {
+                                "ok": False,
+                                "mode": policy.mode,
+                                "route": route.proxy,
+                                "latencyMs": None,
+                                "status": 407,
+                                "errorCode": "proxy_auth_failed",
+                                "message": t("Proxy authentication failed. Check username and password."),
+                            }
+                        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+                        if 200 <= response.status < 400:
+                            return {
+                                "ok": True,
+                                "mode": policy.mode,
+                                "route": route_label,
+                                "latencyMs": latency_ms,
+                                "status": response.status,
+                                "errorCode": None,
+                                "message": t("Connected ({ms} ms)", ms=latency_ms),
+                            }
+                        last_error = {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route_label,
+                            "latencyMs": latency_ms,
+                            "status": response.status,
+                            "errorCode": "network_error",
+                            "message": t(
+                                "Probe returned HTTP {status} via {route}.",
+                                status=response.status,
+                                route=route.proxy or t("direct connection"),
+                            ),
+                        }
+                        continue
+                except (aiohttp.ClientError, TimeoutError, OSError, network.NetworkConfigurationError) as exc:
+                    kind = network.classify_proxy_error(exc)
+                    if kind == "config_error":
+                        return {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route.proxy,
+                            "latencyMs": None,
+                            "status": None,
+                            "errorCode": "config_error",
+                            "message": str(exc),
+                        }
+                    if kind == "proxy_auth_failed":
+                        return {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route.proxy,
+                            "latencyMs": None,
+                            "status": 407,
+                            "errorCode": "proxy_auth_failed",
+                            "message": t("Proxy authentication failed. Check username and password."),
+                        }
+                    if kind == "proxy_unreachable":
+                        return {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route.proxy,
+                            "latencyMs": None,
+                            "status": None,
+                            "errorCode": "proxy_unreachable",
+                            "message": t("Cannot connect to proxy {proxy}. Check that the proxy is running and the port is open.", proxy=route.proxy or ""),
+                        }
+                    if isinstance(exc, TimeoutError):
+                        last_error = {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route_label,
+                            "latencyMs": None,
+                            "status": None,
+                            "errorCode": "timeout",
+                            "message": t("Connection timed out via {route}.", route=route.proxy or t("direct connection")),
+                        }
+                    else:
+                        last_error = {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route_label,
+                            "latencyMs": None,
+                            "status": None,
+                            "errorCode": "network_error",
+                            "message": t("Connection failed via {route}.", route=route.proxy or t("direct connection")),
+                        }
+        return last_error or {
+            "ok": False,
+            "mode": policy.mode,
+            "route": None,
+            "latencyMs": None,
+            "status": None,
+            "errorCode": "network_error",
+            "message": t("Connection failed."),
+        }
 
     def settings_changed(self, module: str, workspace_id: str, keys: list[str]) -> None:
         # Module processes follow the setting themselves; a process started from now on starts in it.
@@ -272,6 +555,8 @@ class Host:
             i18n.set_language(self.language())
         if module == "platform" and "checkForUpdates" in keys and self.update_checks is not None and self.updates.enabled():
             asyncio.get_running_loop().create_task(self.updates.check())
+        if module == "platform" and PROXY_SETTING_KEYS.intersection(keys):
+            self._apply_network_policy(broadcast=True)
 
     # ── starting and stopping ────────────────────────────────────────────
 
@@ -348,8 +633,11 @@ class Host:
 
     async def close(self) -> None:
         memory.restore(getattr(self, "collector", None))
-        if self.update_checks is not None:
-            self.update_checks.cancel()
+        for task in (self.update_checks, self.updates.checking, self.updates.downloading):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         self.router.end_streams("platform.", ContractError("unavailable", t("TALYX is closing")))
         await self.supervisor.stop_all()
         await self.calls.written()

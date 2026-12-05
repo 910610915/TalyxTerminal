@@ -14,7 +14,11 @@ from .work_records import digest
 
 def declarations(source):
     names = set()
-    for node in ast.walk(ast.parse(source)):
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         function = node.func

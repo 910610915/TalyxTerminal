@@ -10,13 +10,19 @@ type Result = SearchOutput["results"][number];
 type CatalogState = SearchOutput["venues"][number];
 type CallerAction = NonNullable<SearchViewProps["callerActions"]>[number];
 
-const assets = [
+const getAssets = () => [
   { value: "", label: t("All") }, { value: "crypto", label: t("Crypto") }, { value: "equity", label: t("Stocks") },
   { value: "fund", label: t("Funds") }, { value: "index", label: t("Indices") }, { value: "fx", label: t("Forex") },
 ];
-const products: Record<string, string> = { spot: t("Spot"), swap: t("Perpetual"), future: t("Futures"), option: t("Options") };
-const kinds: Record<string, string> = { equity: t("Stock"), fund: t("Fund"), index: t("Index"), fx: t("Forex"), commodity: t("Commodity") };
-const families: Record<string, string> = { listings: t("listings"), ...Object.fromEntries(Object.entries(products).map(([key, label]) => [key, label.toLowerCase()])) };
+const getProducts = (): Record<string, string> => ({ spot: t("Spot"), swap: t("Perpetual"), future: t("Futures"), option: t("Options") });
+const getKinds = (): Record<string, string> => ({
+  equity: t("Stock"), fund: t("Fund"), index: t("Index"), fx: t("Forex"),
+  commodity: t("Commodity"), precious_metal: t("Precious metal"),
+});
+const getFamilies = (): Record<string, string> => {
+  const prods = getProducts();
+  return { listings: t("listings"), ...Object.fromEntries(Object.entries(prods).map(([key, label]) => [key, label.toLowerCase()])) };
+};
 
 const dateOf = (ns: string | null) => ns === null ? "" : new Date(Number(BigInt(ns) / 1_000_000n)).toISOString().slice(0, 10);
 
@@ -27,11 +33,16 @@ function Matched({ text, query }: { text: string; query: string }) {
   if (at < 0) return <>{text}</>;
   return <>{text.slice(0, at)}<mark className="market-search-match">{text.slice(at, at + typed.length)}</mark>{text.slice(at + typed.length)}</>;
 }
-const kindLabel = (instrument: Instrument) => instrument.identityVersion === 2 ? kinds[instrument.assetClass] ?? instrument.assetClass : products[instrument.marketType] ?? instrument.marketType;
+const kindLabel = (instrument: Instrument) => {
+  const kinds = getKinds(), products = getProducts();
+  if (instrument.identityVersion === 2) return kinds[instrument.assetClass] ?? instrument.assetClass.replace(/_/g, " ");
+  return products[instrument.marketType] ?? instrument.marketType;
+};
 
 /** Catalog loading or failing, in the user's words; nothing when every catalog answered. */
 function CatalogFeedback({ states, onRetry }: { states: CatalogState[]; onRetry: () => void }) {
   const failed = states.filter(item => item.state === "failed"), loading = states.filter(item => item.state === "loading");
+  const families = getFamilies();
   const name = (item: CatalogState) => `${item.venueName} ${families[item.family] ?? item.family}`;
   const failures = [...new Set(failed.map(item => [403, 451].includes(item.problem?.status ?? 0)
     ? t("{Source} isn't available in your region. Change your proxy, then retry.", {Source: item.venueName})
@@ -112,11 +123,11 @@ export function SearchBox({ ctx, props, onSelected, onCallerAction, onClosed, au
           if (chosen) { event.preventDefault(); onSelected(chosen.instrument, null); }
         } else if (event.key === "Escape") onClosed?.();
       }} />
-    {!props.constraint && <TxTabs value={asset} options={assets} onChange={setAsset} />}
+    {!props.constraint && <TxTabs value={asset} options={getAssets()} onChange={setAsset} />}
     {(asset === "" || asset === "crypto") && <div className="market-search-filters">
       <TxSelect value={product} aria-label={t("Product type")} onChange={event => setProduct(event.target.value)}>
         <option value="">{t("All products")}</option>
-        {Object.entries(products).filter(([id]) => !allowed || allowed.has(id as "spot")).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+        {Object.entries(getProducts()).filter(([id]) => !allowed || allowed.has(id as "spot")).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
       </TxSelect>
     </div>}
     <CatalogFeedback states={states} onRetry={() => setRetry(value => value + 1)} />

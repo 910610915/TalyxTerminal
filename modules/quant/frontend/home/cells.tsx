@@ -19,7 +19,10 @@ const horizon = (row: ObjectRow) => typeof row.keyNumbers?.horizon === "string" 
 export function RepCell({ o }: { o: ObjectRow }) {
   const rep = o.representative;
   if (o.kind === "notebook") return <span className="qv-objects-dim">{o.reads ?? ""}</span>;
-  if (rep.how === "none") return <span><span className="qv-objects-fix">{t("No successful run")}</span>{rep.note ? <> <span className="qv-objects-dim qv-objects-why" title={rep.note}>{rep.note}</span></> : null}</span>;
+  if (rep.how === "none") {
+    if ((o.runsCount ?? 0) === 0 && !rep.note) return <span className="qv-objects-dim">{t("Not run yet")}</span>;
+    return <span><span className="qv-objects-fix">{t("No successful run")}</span>{rep.note ? <> <span className="qv-objects-dim qv-objects-why" title={rep.note}>{rep.note}</span></> : null}</span>;
+  }
   return <span className="qv-objects-rep"><span className="num">#{rep.number}</span>{rep.how === "published" ? <>{rep.version && <TxTag tone="version">{rep.version}</TxTag>}<span className="qv-objects-dim">{t("published")}</span></>
     : rep.how === "starred" ? <><TxIcon name="star" className="qv-objects-star" /><span className="qv-objects-dim">{t("starred")}</span></> : <span className="qv-objects-dim">{t("latest successful")}</span>}</span>;
 }
@@ -32,7 +35,7 @@ export function KeyNumberCell({ o }: { o: ObjectRow }) {
   if (o.kind === "strategy") {
     const sharpe = num(o, "sharpe"), ret = num(o, "return_a_year");
     if (sharpe === null && ret === null) return <span className="qv-objects-dim">—</span>;
-    return <span className="qv-objects-kn">{sharpe !== null && <><span>{t("Sharpe")}</span><b>{nf(sharpe, 2)}</b></>}{ret !== null && <>{signed(ret, pc(ret, 1))}<span>{t("a year")}</span></>}</span>;
+    return <span className="qv-objects-kn">{sharpe !== null && <><span>{t("Sharpe")}</span><b>{nf(sharpe, 2)}</b></>}{ret !== null && <span>{t.rich("{value} a year", { value: signed(ret, pc(ret, 1)) })}</span>}</span>;
   }
   if (o.kind === "notebook" && typeof o.cells === "number") return <span className="qv-objects-kn"><span>{o.cells === 1 ? t("1 cell") : t("{count} cells", { count: o.cells })}</span></span>;
   return <span className="qv-objects-dim">—</span>;

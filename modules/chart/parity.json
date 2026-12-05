@@ -1,5 +1,5 @@
 {
-  "chart.retry_alert_save": {"userOnly":"状态项重试当前工作区尚未保存的警报操作，其中可能包括用户发起的其他写入。"},
+  "chart.retry_alert_save": {"userOnly":"The status item retries unsaved alert changes in the current workspace, which may include other user-initiated writes."},
   "POST /alerts/create": {"actions":["chart.write_alert"]},
   "POST /alerts/delete": {"actions":["chart.write_alert"]},
   "POST /alerts/log": {"actions":["chart.read_alert"]},
@@ -48,15 +48,8 @@
   "POST /replay/start": {"actions":["chart.replay_chart"]},
   "POST /replay/step": {"actions":["chart.replay_chart"]},
   "POST /replay/stop": {"actions":["chart.replay_chart"]},
-  "POST /screens/cancel": {"actions":["platform.tasks.cancel"]},
-  "POST /screens/delete": {"actions":["chart.write_screen"]},
-  "POST /screens/run": {"actions":["chart.write_screen"]},
-  "POST /screens/save": {"actions":["chart.write_screen"]},
   "POST /templates/delete": {"actions":["chart.write_template","chart.read_chart"]},
   "POST /templates/save": {"actions":["chart.write_template","chart.read_chart"]},
-  "POST /watchlists/create": {"actions":["chart.write_watchlist"]},
-  "POST /watchlists/delete": {"actions":["chart.write_watchlist"]},
-  "POST /watchlists/update": {"actions":["chart.write_watchlist"]},
   "WS /streams/chart/{chart_id}": {"actions":["chart.read_chart","chart.read_data"]},
-  "WS /streams/workspace": {"actions":["chart.read_chart","chart.read_alert","chart.read_watchlist","chart.read_screen"]}
+  "WS /streams/workspace": {"actions":["chart.read_chart","chart.read_alert"]}
 }

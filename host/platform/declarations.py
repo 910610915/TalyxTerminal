@@ -586,6 +586,69 @@ async def network_pac_problem(input: Empty, call) -> bool:
     return await asyncio.to_thread(has_unsupported_pac)
 
 
+ProxyMode = Literal["system", "custom", "direct"]
+ProxyProtocol = Literal["http", "socks5"]
+
+
+class ProxySettingsView(Model):
+    mode: ProxyMode
+    protocol: ProxyProtocol
+    host: str
+    port: int
+    username: str
+    passwordConfigured: bool
+
+
+class ProxyConfigureInput(Model):
+    mode: ProxyMode
+    protocol: ProxyProtocol | None = None
+    host: Annotated[str, Field(max_length=255)] | None = None
+    port: Annotated[int, Field(ge=1, le=65535)] | None = None
+    username: Annotated[str, Field(max_length=255)] | None = None
+    password: Annotated[str, Field(max_length=2500)] | None = None
+    clearPassword: bool = False
+
+
+class ProxyTestInput(Model):
+    url: Annotated[str, Field(max_length=500)] | None = None
+    mode: ProxyMode | None = None
+    protocol: ProxyProtocol | None = None
+    host: Annotated[str, Field(max_length=255)] | None = None
+    port: Annotated[int, Field(ge=1, le=65535)] | None = None
+    username: Annotated[str, Field(max_length=255)] | None = None
+    password: Annotated[str, Field(max_length=2500)] | None = None
+    clearPassword: bool = False
+
+
+class ProxyTestResult(Model):
+    ok: bool
+    mode: ProxyMode
+    route: str | None = None
+    latencyMs: int | None = None
+    status: int | None = None
+    errorCode: Literal["proxy_unreachable", "proxy_auth_failed", "timeout", "config_error", "network_error"] | None = None
+    message: str
+
+
+@module.action("network.proxy_read", effects=["read"], examples=[{}])
+async def network_proxy_read(input: Empty, call) -> ProxySettingsView:
+    """Read the platform's global outbound network proxy settings (never returns the stored password)."""
+    return await s.HOST.read_proxy_settings()
+
+
+@module.action("network.proxy_configure", effects=["write"], callers=["user"])
+async def network_proxy_configure(input: ProxyConfigureInput, call) -> ProxySettingsView:
+    """Save the platform's global outbound proxy settings, store optional password in Credential Manager,
+    and immediately apply the new route across the Host and all running modules."""
+    return await s.HOST.configure_proxy(input.model_dump(exclude_unset=True))
+
+
+@module.action("network.test_proxy", effects=["external"], callers=["user"])
+async def network_test_proxy(input: ProxyTestInput, call) -> ProxyTestResult:
+    """Test outbound connectivity through the active (or provided) proxy route without falling back to direct."""
+    return await s.HOST.test_proxy(input.model_dump(exclude_unset=True))
+
+
 # ── settings ─────────────────────────────────────────────────────────────────
 
 class SettingsRead(Model):
@@ -650,6 +713,18 @@ module.setting("keepAwakeWhileWatching", bool, False, title="Keep the computer a
                global_only=True, group="Desktop",
                description="Only while an open workspace has work running. The screen can still turn off. Works in the "
                "TALYX desktop app.")
+module.setting("proxyMode", ProxyMode, "system", title="Proxy mode", global_only=True, group="Network",
+               options={"system": "Follow system proxy", "custom": "Local proxy", "direct": "Direct"},
+               description="Outbound network route for modules, notifications, and updates.")
+module.setting("proxyProtocol", ProxyProtocol, "http", title="Protocol", global_only=True, group="Network",
+               options={"http": "HTTP", "socks5": "SOCKS5"},
+               description="Protocol spoken by the local forwarding proxy.")
+module.setting("proxyHost", Annotated[str, Field(max_length=255)], "127.0.0.1", title="Host", global_only=True, group="Network",
+               description="Local proxy host address, such as 127.0.0.1.")
+module.setting("proxyPort", Annotated[int, Field(ge=1, le=65535)], 7890, title="Port", global_only=True, group="Network",
+               description="Local proxy listening port, such as 7890.")
+module.setting("proxyUsername", Annotated[str, Field(max_length=255)], "", title="Username", global_only=True, group="Network",
+               description="Optional proxy authentication username.")
 
 
 @module.action("settings.read", effects=["read"], examples=[{"module": "platform", "workspaceId": "global", "keys": ["upColor"]}])

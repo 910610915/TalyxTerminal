@@ -22,7 +22,7 @@ def test_max_position_caps_the_size_a_risk_sized_entry_opens(risk, equity, stop,
 
 
 def test_the_breakout_preset_sizes_its_entries_through_the_cap():
-    assert "q.risk_size(self.risk, self.equity(), self.stop_atr * atr, close, self.max_position)" in P.BREAKOUT
+    assert "q.risk_size(self.risk, self.equity(), stop_dist, unit_price, self.max_position)" in P.BREAKOUT
 
 
 def test_every_refused_order_is_counted_and_the_liquidation_stops_apart():
@@ -72,7 +72,7 @@ def test_funding_the_source_has_no_rates_for_is_a_data_note_of_the_run():
 def test_an_order_still_on_its_way_to_the_venue_counts_as_open():
     # an entry sent on one bar reaches the venue on the next; the next bar's on_bar saw no open order and no position and sent a second
     # entry, which the venue refused for margin once the first had filled (43 of the 109 refusals of the BTC preset).
-    source = Path(q.__file__).read_text(encoding="utf-8")
+    source = (Path(q.__file__).parent / "strategy_base.py").read_text(encoding="utf-8")
     body = source[source.index("        def open_orders(self):"):source.index("        def __init_subclass__")]
     assert "orders_inflight(strategy_id=self.strategy_id)" in body
 

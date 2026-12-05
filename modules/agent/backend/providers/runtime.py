@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import ssl
 from contextlib import AsyncExitStack, asynccontextmanager
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from urllib.parse import urlsplit
 
 import anthropic
@@ -29,20 +29,50 @@ from talyx_sdk.network import (
 
 from ..usage import Price, UsageCallback
 from . import thinking as thinking_levels
-from .errors import TRANSPORT_ERRORS, provider_error
+from .errors import TRANSPORT_ERRORS, provider_error, transport_proxy_url
 from .reasoning import ReasoningChatOpenAI
 from .xai import ResponseUsage, XAIResponses
+
+_LAN_NETWORKS = (
+    ip_network("10.0.0.0/8"),
+    ip_network("172.16.0.0/12"),
+    ip_network("192.168.0.0/16"),
+    ip_network("169.254.0.0/16"),
+    ip_network("fc00::/7"),
+    ip_network("fe80::/10"),
+)
 
 
 def is_loopback(url):
     """The user-entered server address names this computer."""
-    host = urlsplit(url).hostname
-    if host == "localhost":
+    host = (urlsplit(url).hostname or "").strip().rstrip(".").casefold()
+    if host == "localhost" or host.endswith(".localhost"):
         return True
     try:
-        return ip_address(host).is_loopback
+        parsed = ip_address(host)
     except ValueError:
         return False
+    if parsed.version == 6 and parsed.ipv4_mapped is not None:
+        parsed = parsed.ipv4_mapped
+    return parsed.is_loopback
+
+
+def is_local_network(url):
+    """The user-entered server address is on this computer or local LAN (direct connection, bypass proxy)."""
+    if is_loopback(url):
+        return True
+    host = (urlsplit(url).hostname or "").strip().rstrip(".").casefold()
+    if not host:
+        return False
+    if host.endswith((".local", ".lan", ".home.arpa")) or ("." not in host and ":" not in host):
+        return True
+    try:
+        parsed = ip_address(host)
+    except ValueError:
+        return False
+    if parsed.version == 6 and parsed.ipv4_mapped is not None:
+        parsed = parsed.ipv4_mapped
+    return any(parsed in net for net in _LAN_NETWORKS)
 
 
 class RouteCallback(AsyncCallbackHandler):
@@ -121,9 +151,10 @@ class ProviderRuntime:
         fingerprint = proxy_fingerprint()
         epoch = system_route_epoch()
         local = connection.kind == "local"
-        # Explicit user-configured local servers are reached directly, without a remote proxy.
-        transport_proxy = None if local else (await asyncio.to_thread(system_route, connection.baseUrl)).proxy
-        route = RouteCallback(fingerprint, epoch, loopback=local and is_loopback(connection.baseUrl))
+        direct_local = local and is_local_network(connection.baseUrl)
+        # Explicit user-configured loopback and LAN local servers are reached directly, without a remote proxy.
+        transport_proxy = None if direct_local else transport_proxy_url(await asyncio.to_thread(system_route, connection.baseUrl))
+        route = RouteCallback(fingerprint, epoch, loopback=direct_local)
         price = Price(**resolved["price"]) if resolved["price"] is not None else None
         usage = UsageCallback(self.ledger, connection.id, model_id, price=price,
                               search_units=search_units, before_request=route.check,
@@ -178,7 +209,7 @@ class ProviderRuntime:
                 stack.push_async_callback(client.aio.aclose)
             else:
                 model = ChatOllama(**common, base_url=connection.baseUrl, num_ctx=resolved["contextWindow"],
-                    num_predict=output_reserve, client_kwargs={"proxy": None, "trust_env": False, "timeout": 60})
+                    num_predict=output_reserve, client_kwargs={"proxy": transport_proxy, "trust_env": False, "timeout": 60})
                 stack.callback(model._client._client.close)
                 stack.push_async_callback(model._async_client._client.aclose)
             model.profile = {**(model.profile or {}), "max_input_tokens": resolved["contextWindow"],

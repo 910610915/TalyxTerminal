@@ -83,20 +83,22 @@ export function LibraryItem({ctx, api, itemId, versionId, tab, refresh, handlers
   const fixes = issue !== null && (issue.kind === "fail" || issue.kind === "miss");
   return <div className="lb-care">
     <div className="lb-chd">
-      <div className="lb-t1"><h3 title={row.name}>{row.name}</h3><span className="lb-sp" />
-        {fixes && retry && <TxButton size="sm" variant="primary" onClick={retry}><TxIcon name="refresh" />{version.failure?.code === "internal" ? t("Retry") : t("Retry now")}</TxButton>}
-        {issue?.kind === "up" && row.inputs[0] && <TxButton size="sm" variant="primary" onClick={() => handlers.onOpenVersion(row.inputs[0].versionId)}>{t("Go to the input")}</TxButton>}
-        {kind !== "data" && version.state === "producing" && <TxButton size="sm" onClick={() => setSheet("stop")}><TxIcon name="stop" />{t("Stop v{version}", { version: version.version })}</TxButton>}
-        {kind !== "data" && version.state === "stopped" && <TxButton size="sm" onClick={resume}><TxIcon name="refresh" />{t("Produce v{version} again", { version: version.version })}</TxButton>}
-        {kind !== "data" && version.state === "stopped" && <TxButton size="sm" onClick={() => setSheet("archive")}><TxIcon name="archive" />{t("Archive")}</TxButton>}
-        <TxMenu label={t("New from this")} align="end" items={buildOptions(kind, version.version).map(option => ({id: option.kind, label: option.label, onSelect: () => create(option.kind)}))} trigger={<TxButton size="sm"><TxIcon name="plus" />{t("New from this")}</TxButton>} />
-        {kind !== "data" && version.origin?.objectId && version.origin.runId && <TxButton size="sm" title={t("Back to the run it was published from")} onClick={() => handlers.onOpenRun(version.origin!.objectId!, version.origin!.runId!)}>{t("Run #{runNumber}", { runNumber: runNumber ?? "" })}</TxButton>}
-        <TxMenu label={t("More")} align="end" items={moreItems({state: version.state, kind}).map(item => ({...item, onSelect: () => act(item.id)}))} trigger={<TxIconButton label={t("More")} icon="more" />} />
+      <div className="lb-t1"><h3 title={row.name}>{row.name}</h3>
+        <div className="lb-t1-acts">
+          {fixes && retry && <TxButton size="sm" variant="primary" onClick={retry}><TxIcon name="refresh" />{version.failure?.code === "internal" ? t("Retry") : t("Retry now")}</TxButton>}
+          {issue?.kind === "up" && row.inputs[0] && <TxButton size="sm" variant="primary" onClick={() => handlers.onOpenVersion(row.inputs[0].versionId)}>{t("Go to the input")}</TxButton>}
+          {kind !== "data" && version.state === "producing" && <TxButton size="sm" onClick={() => setSheet("stop")}><TxIcon name="stop" />{t("Stop v{version}", { version: version.version })}</TxButton>}
+          {kind !== "data" && version.state === "stopped" && <TxButton size="sm" onClick={resume}><TxIcon name="refresh" />{t("Produce v{version} again", { version: version.version })}</TxButton>}
+          {kind !== "data" && version.state === "stopped" && <TxButton size="sm" onClick={() => setSheet("archive")}><TxIcon name="archive" />{t("Archive")}</TxButton>}
+          <TxMenu label={t("New from this")} align="end" items={buildOptions(kind, version.version).map(option => ({id: option.kind, label: option.label, onSelect: () => create(option.kind)}))} trigger={<TxButton size="sm"><TxIcon name="plus" />{t("New from this")}</TxButton>} />
+          {kind !== "data" && version.origin?.objectId && version.origin.runId && <TxButton size="sm" title={t("Back to the run it was published from")} onClick={() => handlers.onOpenRun(version.origin!.objectId!, version.origin!.runId!)}>{t("Run #{runNumber}", { runNumber: runNumber ?? "" })}</TxButton>}
+          <TxMenu label={t("More")} align="end" items={moreItems({state: version.state, kind}).map(item => ({...item, onSelect: () => act(item.id)}))} trigger={<TxIconButton label={t("More")} icon="more" />} />
+        </div>
       </div>
       <div className="lb-t2r">{detail.versions.map(item => <button type="button" key={item.versionId} className="lb-vchip" data-on={item.versionId === version.versionId} onClick={() => handlers.onVersion(item.versionId)} title={(item.origin?.runNumber ? t("Published {publishedAt} from #{runNumber}", { publishedAt: mdy(item.publishedAt), runNumber: item.origin.runNumber }) : t("Published {publishedAt}", { publishedAt: mdy(item.publishedAt) }))}>
           <b>{`v${item.version}`}</b>{verLabel(item)}{item.users.length ? t(" · {usersCount} using", { usersCount: item.users.length }) : ""}</button>)}
         {kind !== "data" && version.state === "producing" && <span className="lb-autoc">{t("Auto-update")} <TxSwitch label={t("Auto-update")} hideLabel checked={version.auto} onCheckedChange={on => void failed(wanted.ask(version.versionId, on, () => api.setAuto(version.versionId, on)), on ? t("Auto-update on for {name} v{version}", { name: row.name, version: version.version }) : t("Auto-update off for {name} v{version}", { name: row.name, version: version.version }))} /></span>}
-        <span className="lb-meta">{`${KIND_LABEL[kind]} · ${row.freq.toLowerCase()}${row.universe ? ` · ${row.universe}` : ""}`}</span></div>
+        <span className="lb-meta">{`${KIND_LABEL[kind]} · ${{daily: t("daily"), weekly: t("weekly"), monthly: t("monthly"), quarterly: t("quarterly"), hourly: t("hourly"), "one-off": t("one-off")}[row.freq.toLowerCase()] ?? row.freq.toLowerCase()}${row.universe ? ` · ${row.universe}` : ""}`}</span></div>
     </div>
     {issue ? <IssueBlock issue={issue} onLog={() => handlers.onTab("log")} onOpenCode={(file, line) => handlers.onCode(file, line, issue.rows.find(item => item.label === "Error")?.text)} />
       : version.state === "stopped" ? <div className="lb-iss" data-tone="calm"><div className="lb-iss-head"><b>{(version.stoppedAt ? t("Stopped {stoppedAt} by you", { stoppedAt: mdy(version.stoppedAt) }) : t("Stopped by you"))}</b></div>

@@ -258,15 +258,15 @@ class Report:
             self.missing["model.windows.valid-test"] = "This algorithm trains on its validation rows, so it keeps no validation IC"
         attempt("model.windows.valid-test", lambda: G.figure("model.windows.valid-test", [
             {"type": "scatter", "mode": "markers+text", "x": [w["validIc"] for w in self.windows], "y": [w["testIc"] for w in self.windows],
-             "text": [str(w["k"]) for w in self.windows], "textposition": "top center", "name": "Windows", "meta": {"role": "main", "key": "windows"},
-             "hovertemplate": "Window %{text}<br>Validation Rank IC %{x:+.4f}<br>Test Rank IC %{y:+.4f}<extra></extra>"},
-            G.line(*_diagonal(self.windows), "Same", "benchmark", "same", hovertemplate="Test equals validation<extra></extra>")], xaxis={"title": {"text": i18n.t("Validation rank IC")}}, yaxis={"title": {"text": i18n.t("Test rank IC")}}) if validated else None)
+             "text": [str(w["k"]) for w in self.windows], "textposition": "top center", "name": i18n.t("Windows"), "meta": {"role": "main", "key": "windows"},
+             "hovertemplate": i18n.t("Window") + " %{text}<br>" + i18n.t("Validation rank IC") + " %{x:+.4f}<br>" + i18n.t("Test rank IC") + " %{y:+.4f}<extra></extra>"},
+            G.line(*_diagonal(self.windows), i18n.t("Same"), "benchmark", "same", hovertemplate=i18n.t("Test equals validation") + "<extra></extra>")], xaxis={"title": {"text": i18n.t("Validation rank IC")}}, yaxis={"title": {"text": i18n.t("Test rank IC")}}) if validated else None)
         if self.windows:
             names = [str(w["k"]) for w in self.windows]
             attempt("model.windows.each", lambda: G.figure("model.windows.each", [
-                *([{"type": "bar", "name": "Validation", "x": names, "y": [w["validIc"] for w in self.windows], "marker": {"color": "rgba(0,0,0,0)", "line": {"width": 1.2}},
+                *([{"type": "bar", "name": i18n.t("Validation"), "x": names, "y": [w["validIc"] for w in self.windows], "marker": {"color": "rgba(0,0,0,0)", "line": {"width": 1.2}},
                     "meta": {"role": "group", "key": "validation"}}] if validated else []),
-                {"type": "bar", "name": "Test", "x": names, "y": [w["testIc"] for w in self.windows], "meta": {"role": "updown", "key": "test"}}],
+                {"type": "bar", "name": i18n.t("Test"), "x": names, "y": [w["testIc"] for w in self.windows], "meta": {"role": "updown", "key": "test"}}],
                 barmode="group", xaxis={"type": "category", "title": {"text": i18n.t("Window")}}, yaxis={"tickformat": ".3f", "side": "right"},
                 shapes=[{"type": "line", "xref": "paper", "yref": "y", "x0": 0, "x1": 1, "y0": numbers["ric"] or 0, "y1": numbers["ric"] or 0, "meta": {"role": "benchmark", "key": "mean"}}]))
         neural = any(A.is_deep(w.get("algorithm")) for w in self.windows)

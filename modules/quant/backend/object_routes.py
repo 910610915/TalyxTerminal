@@ -187,7 +187,7 @@ class Services:
         self.packages = UserPackages(ctx, records, self.common, self.store)
         self.library = Library(ctx, records)
         self.library.reconcile_strategy_users(records.list(OBJECT, all_workspaces=True))
-        self.store.on_strategy_pins = self.library.sync_strategy_users
+        self.store.on_strategy_pins = self.library.sync_object_users
         self.runs = ObjectRuns(ctx, records, self.store, self.common, self.lists, self.packages, self.library)
         self.factors = FactorRuns(ctx, records, self.store, self.runs, self.lists, self.library, self.packages, self.common)
         self.history = RunHistory(records, self.runs)

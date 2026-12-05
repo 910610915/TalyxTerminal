@@ -74,7 +74,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   redraw(): void { this.stale = true; this.request(); }
 
   get width(): number { return this.chart.timeScale().width(); }
-  get height(): number { return this.series.getPane().getHeight(); }
+  get height(): number { try { return this.series ? this.series.getPane().getHeight() : 0; } catch { return 0; } }
   barSpacing(): number { return this.chart.timeScale().options().barSpacing; }
 
   toPixel(point: Point): OverlayPixelPoint | null {

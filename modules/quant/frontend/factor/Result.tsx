@@ -14,7 +14,7 @@ import { Plot, type PlotFigure } from "../chart/Plot";
 import { DataNotes } from "../shared/DataNotes";
 
 export const CHECK_NAMES: [string, string][] = [[t("Significance"), "≥ 3.00"], [t("Like the library"), "< 0.70"], [t("Group size"), "≥ 30"], [t("Every year"), "≥ 75%"], [t("Cost room"), t("≥ 2× cost")],
-  [t("Group order"), t("in order")], [t("Future data"), "none"], [t("Coverage drop"), t("under 20%")], [t("Suspicious prices"), "none"]];
+  [t("Group order"), t("in order")], [t("Future data"), t("none")], [t("Coverage drop"), t("under 20%")], [t("Suspicious prices"), t("none")]];
 
 export interface ResultHandlers {
   select(runId: string): void;
@@ -223,16 +223,29 @@ function Stage({state, name, what, side}: {state: "on" | "done" | "fail" | "next
 
 /** The stages of a run that is going (or stopped while fetching): prices name by name, values, the numbers, then Results. */
 function Stages({run, rows, failed}: {run: FactorRun; rows: FetchRow[]; failed: boolean}) {
+  const [now, setNow] = useState(() => Date.now());
+  const isRunning = !failed && !["completed", "failed", "cancelled", "interrupted"].includes(run.state);
+  useEffect(() => {
+    if (!isRunning) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [isRunning]);
   const steps = new Map((run.progress?.steps ?? []).map(step => [step.name, step]));
-  const data = steps.get("data"), facts = steps.get("facts"), compute = steps.get("compute"), numbers = steps.get("numbers");
+  const data = steps.get("data"), facts = steps.get("facts"), environment = steps.get("environment"), compute = steps.get("compute"), numbers = steps.get("numbers");
   const none = rows.filter(row => row.result === "none").length;
   const done = data?.done ?? rows.filter(row => row.result !== "waiting").length, total = data?.total ?? rows.length;
-  const seconds = data?.seconds ?? (data?.startedAt ? (Date.now() - data.startedAt) / 1000 : 0);
+  const seconds = data?.seconds ?? (data?.startedAt ? Math.max(0, (now - data.startedAt) / 1000) : 0);
   // The time left is the current count's own (one estimate over four counts went 0:43 -> 7:23 -> 0:09).
-  const inPhase = data?.phaseStartedAt ? (Date.now() - data.phaseStartedAt) / 1000 : seconds;
+  const inPhase = data?.phaseStartedAt ? Math.max(0, (now - data.phaseStartedAt) / 1000) : seconds;
   const left = data && data.state === "running" && done > 0 && total > done ? inPhase / done * (total - done) : null;
   const counted = {names: t("names checked"), prices: t("names fetched"), export: t("series exported"), checking: t("names' prices checked")}[data?.phase ?? "prices"];
   const state = (step: typeof data, fail = false): "on" | "done" | "fail" | "next" => !step ? "next" : step.state === "done" ? "done" : step.state === "failed" || fail ? "fail" : "on";
+  const stepElapsed = (step: typeof data) => {
+    if (!step) return null;
+    if (step.seconds !== undefined) return <span className="fx-num fx-t3">{secondsText(step.seconds)}</span>;
+    if (step.state === "running" && step.startedAt) return <span className="fx-num fx-t3">{elapsed(Math.max(0, (now - step.startedAt) / 1000))}</span>;
+    return null;
+  };
   return <div className="fx-stages">
     {run.progress?.queue ? <Stage state="on" name={t("Queued")} what={<span>{run.progress.queue === 1 ? t("next in Quant's queue") : t("{queue} in Quant's queue", { queue: run.progress.queue })}</span>} /> : null}
     <Stage state={failed ? "fail" : state(data)} name={t("Fetch prices")} what={<>{total ? (failed ? t.rich("{done} of {total} {counted}, stopped", { done: <span className="fx-num">{done}</span>, total, counted }) : t.rich("{done} of {total} {counted} through Market", { done: <span className="fx-num">{done}</span>, total, counted })) : failed ? t("stopped") : t("through Market")}
@@ -240,9 +253,10 @@ function Stages({run, rows, failed}: {run: FactorRun; rows: FetchRow[]; failed: 
       side={!failed && data && data.state === "running" ? <><span className="fx-bar"><i style={{width: `${total ? Math.round(done / total * 100) : 0}%`}} /></span>
         <span className="fx-num fx-t3">{elapsed(seconds)}</span>{left !== null && <span className="fx-t3">{t("about {left} left", { left: elapsed(left) })}</span>}</> : data?.seconds ? <span className="fx-num fx-t3">{elapsed(data.seconds)}</span> : null} />
     {facts && <Stage state={state(facts)} name={t("Industry and shares")} what={facts.state === "running" ? <>{t.rich("{done} of {total}", { done: <span className="fx-num">{facts.done ?? 0}</span>, total: facts.total ?? total })}<span className="fx-t3">{t("from Market's research facts")}</span></> : null}
-      side={facts.seconds ? <span className="fx-num fx-t3">{elapsed(facts.seconds)}</span> : facts.startedAt ? <span className="fx-num fx-t3">{elapsed((Date.now() - facts.startedAt) / 1000)}</span> : null} />}
-    <Stage state={failed ? "next" : state(compute)} name={t("Compute values")} what={failed ? <span className="fx-t4">{t("not run")}</span> : null} side={compute?.seconds ? <span className="fx-num fx-t3">{secondsText(compute.seconds)}</span> : null} />
-    <Stage state={failed ? "next" : state(numbers)} name={t("Groups, IC, checks")} what={failed ? <span className="fx-t4">{t("not run")}</span> : numbers?.total ? <span>{t.rich("{done} of {total}", { done: <span className="fx-num">{numbers.done ?? 0}</span>, total: numbers.total })}</span> : null} />
+      side={facts.seconds ? <span className="fx-num fx-t3">{elapsed(facts.seconds)}</span> : facts.startedAt ? <span className="fx-num fx-t3">{elapsed(Math.max(0, (now - facts.startedAt) / 1000))}</span> : null} />}
+    {environment && <Stage state={failed ? "next" : state(environment)} name={t("Start the research process")} what={environment.detail ? <span className="fx-t3">{environment.detail}</span> : null} side={stepElapsed(environment)} />}
+    <Stage state={failed ? "next" : state(compute)} name={t("Compute values")} what={failed ? <span className="fx-t4">{t("not run")}</span> : compute?.detail ? <span className="fx-t3">{compute.detail}</span> : null} side={stepElapsed(compute)} />
+    <Stage state={failed ? "next" : state(numbers)} name={t("Groups, IC, checks")} what={failed ? <span className="fx-t4">{t("not run")}</span> : numbers?.total ? <span>{t.rich("{done} of {total}", { done: <span className="fx-num">{numbers.done ?? 0}</span>, total: numbers.total })}</span> : null} side={stepElapsed(numbers)} />
     <Stage state="next" name={t("Results")} />
   </div>;
 }

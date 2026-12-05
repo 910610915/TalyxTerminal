@@ -70,7 +70,16 @@ class FactorEngine:
         async with self.starting:
             if self.lease is not None:
                 return
-            environment = await (self.packages.deep_environment(publish) if self.deep else self.packages.research_environment(publish))
+            def env_publish(state):
+                if publish is None:
+                    return
+                if state.get("state") == "completed":
+                    publish({"state": "running", "message": t("Starting the research process…")})
+                else:
+                    publish(state)
+            environment = await (self.packages.deep_environment(env_publish) if self.deep else self.packages.research_environment(env_publish))
+            if publish is not None:
+                publish({"state": "running", "message": t("Starting the research process…")})
             directory = self.root / ("engine-" + uuid4().hex[:12])
             directory.mkdir(parents=True)
             support = research_process.write_support(directory)
@@ -95,6 +104,8 @@ class FactorEngine:
                 raise
             self.lease, self.environment, self.directory, self.started_at = lease, environment, directory, int(time.time() * 1000)
             self.pump = _own(self._pump(lease))
+            if publish is not None:
+                publish({"state": "completed", "message": t("Research process ready.")})
 
     @staticmethod
     def _tail(directory):

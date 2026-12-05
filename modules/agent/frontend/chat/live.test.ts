@@ -88,3 +88,22 @@ it("enables Retry on failed error cards carrying turnId and preserves source pub
   const ans = items.find(i => i.kind === "answer");
   expect(ans && ans.kind === "answer" && ans.sources?.[0]?.published).toBe("2026-11-30");
 });
+
+it("hides successful experience recording steps and places quiet experience-note tail after the answer", () => {
+  const turn: Turn = {id:"t-exp", createdAt:0, startedAt:0, finishedAt:5, state:"completed", conversationId:"bot-conv",
+    workspaceId:"ws", text:"Compare runs", error:null, wake:{kind:"user"}, inbox:[]};
+  const proc: AgentCard = {id:"process_t-exp", type:"process_group", turnId:"t-exp", title:"Working", createdAt:1, updatedAt:3,
+    orderKey:"1", steps:[
+      {id:"s1", title:"Experience record ledger", action:"experience_record_ledger", details:{effects:["write"]},
+        state:"completed", startedAt:1, finishedAt:2, orderKey:"1", createdAt:1, updatedAt:2},
+      {id:"s2", title:"Experience record lesson", action:"experience_record_lesson", details:{effects:["write"]},
+        state:"completed", startedAt:2, finishedAt:3, orderKey:"2", createdAt:2, updatedAt:3},
+    ]};
+  const noteCard = {id:"exp_note_1", type:"experience_note", turnId:"t-exp", botId:"b1", file:"ledger", label:"run-1",
+    createdAt:2, updatedAt:2, orderKey:"2"} as unknown as AgentCard;
+  const answerCard = {id:"ans_exp", type:"answer", role:"assistant", turnId:"t-exp", text:"Comparison complete.",
+    references:[], sources:[], view:null, attachments:[], createdAt:4, updatedAt:4, orderKey:"4"} as unknown as AgentCard;
+  const items = chatItems({turns:[turn], cards:[proc, noteCard, answerCard]});
+  expect(items.map(i => i.kind)).toEqual(["answer", "experience-note"]);
+  expect(items[1].kind === "experience-note" && [items[1].botId, items[1].file]).toEqual(["b1", "ledger"]);
+});

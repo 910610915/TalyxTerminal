@@ -2,7 +2,7 @@ import { t } from "../i18n";
 import { useState } from "react";
 import { TxButton, TxDialog, TxField, TxInput, TxSegmented, TxStateWord, TxStatus, TxTable, TxTd, TxTh, TxTooltip } from "@talyx/sdk";
 import { errorText, kindLabel, panelCall } from "./data";
-import { usePanelContext } from "./MarketPanel";
+import { usePanelContext } from "./context";
 
 type Show = "all" | "matched" | "unmatched";
 

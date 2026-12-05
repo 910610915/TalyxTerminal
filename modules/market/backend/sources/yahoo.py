@@ -35,7 +35,8 @@ _SPAN = {"1m": 7 * 86400, "5m": 59 * 86400, "15m": 59 * 86400, "1h": 729 * 86400
 _TYPES = {"EQUITY": "equity", "ETF": "fund", "MUTUALFUND": "fund", "INDEX": "index", "CURRENCY": "fx",
           "FUTURE": "commodity", "CRYPTOCURRENCY": None}
 _SECURITY = {"EQUITY": "common_stock", "ETF": "etf", "MUTUALFUND": "mutual_fund", "INDEX": "index"}
-SCOPE = {"markets": ["US", "HK", "CN", "FX"]}
+_ASSETS = ["equity", "fund", "index", "fx", "commodity", "rate"]
+SCOPE = {"markets": ["US", "HK", "CN", "FX"], "assetClasses": _ASSETS}
 
 
 class YahooSource(Source):
@@ -43,7 +44,7 @@ class YahooSource(Source):
     descriptor = {
         "name": "Yahoo Finance", "sourceIds": ["yfinance"],
         "kinds": ["bars", "quotes", "actions", "classification", "shares"],
-        "assetClasses": ["equity", "fund", "index", "fx", "commodity", "rate"],
+        "assetClasses": list(_ASSETS),
         "credentials": "none", "paid": False, "supports": ["search", "history", "live", "research"],
     }
 
@@ -58,7 +59,7 @@ class YahooSource(Source):
         # The day's last intraday bar is final only with the closing auction row (Hong Kong's ends by 16:10 and
         # Yahoo's Hong Kong data runs 15 minutes late): 30 minutes, taken conservatively, not measured.
         return coverage([
-            row({"markets": ["US", "CN", "FX"]}, "bars", [*intraday, hourly], live="delayed", live_limit=None,
+            row({"markets": ["US", "CN", "FX"], "assetClasses": _ASSETS}, "bars", [*intraday, hourly], live="delayed", live_limit=None,
                 live_periods=["1m", "5m", "15m", "1h"], publish_delay="PT30M"),
             # Hong Kong 60m bars run from :30 in the afternoon (12:30-16:30), off the exchange's 13:00-16:00 hours:
             # Market builds 1h from 15m there, 60 days deep.
@@ -68,7 +69,7 @@ class YahooSource(Source):
             # New York (the CSI data schedule), about four hours after the 16:00 close; asked for an hour after the
             # close, Yahoo gave unsettled bars (low above open) and no SPY bar at all. Not measured on Yahoo itself
             # (unreachable when this was set): the published schedule, taken conservatively.
-            row({"markets": ["US", "HK", "FX"]}, "bars", [("1d", "1962-01-02", 100000)], live="delayed",
+            row({"markets": ["US", "HK", "FX"], "assetClasses": _ASSETS}, "bars", [("1d", "1962-01-02", 100000)], live="delayed",
                 live_periods=["1d"], publish_delay="PT4H"),
             row({"markets": ["CN"]}, "bars", [("1d", "1990-12-19", 100000)], live="delayed", live_periods=["1d"],
                 publish_delay="PT4H"),

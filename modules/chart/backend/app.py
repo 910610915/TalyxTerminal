@@ -17,7 +17,6 @@ from .flows import ChartFlow
 from .marketdata import Market
 from .pine.engine import PineEngine
 from .pine.indicators import Catalog, Indicators, Pins
-from .screens import Screens
 from .store import Store
 from .watchlists import Watchlists
 from .wire import AlertDefaults
@@ -39,9 +38,8 @@ class ChartApp:
         self.indicators = Indicators(self.engine, self.catalog, self.hub)
         self.workspaces = Workspaces(self.snapshot)
         self.charts = Charts(self.store, self.market, self.workspaces.publish, layer_store=self.layer_store)
-        self.watchlists = Watchlists(self.store, self.market, self.workspaces.publish)
+        self.watchlists = Watchlists(self.market)
         pins = Pins(self.catalog, data / "pinned_code")
-        self.screens = Screens(self.store, self.market, self.engine, pins, self.watchlists, self.workspaces.publish)
         self.alerts = Alerts(self.store, self.hub, self.indicators, pins,
                              self.watchlists, self.charts,
                              self.workspaces.publish, Notifier(ctx))
@@ -49,6 +47,7 @@ class ChartApp:
         self.opening: dict[str, asyncio.Task] = {}
         self.platform_watches = []
         self.warming: asyncio.Task | None = None
+        self.migration_task: asyncio.Task | None = None
         self.sent_health: dict | None = None
         self.engine.health_listeners.append(lambda _health: self.health_changed())
         self.store.failure_listeners.append(self.health_changed)
@@ -60,8 +59,7 @@ class ChartApp:
         self.warming = asyncio.ensure_future(warming())
 
     def snapshot(self, workspace: str) -> dict:
-        return {"alerts": self.alerts.all(workspace), "watchlists": self.watchlists.all(workspace),
-                "screens": self.screens.all(workspace), "templates": self.templates(),
+        return {"alerts": self.alerts.all(workspace), "templates": self.templates(),
                 "alertDefaults": self.defaults.get(workspace, AlertDefaults().model_dump()), "health": self.health()}
 
     def health(self) -> dict:
@@ -76,7 +74,6 @@ class ChartApp:
             self.workspaces.publish_all({"type": "health", **health})
 
     def workspace_stream(self, workspace: str):
-        self.watchlists.seed(workspace)
         return self.workspaces.subscribe(workspace)
 
     async def read_alert_defaults(self, workspace: str) -> dict:
@@ -92,9 +89,9 @@ class ChartApp:
                 self.workspaces.publish(each, {"type": "alert_defaults", "value": await self.read_alert_defaults(each)})
 
     def copy_workspace(self, source: str, copy: str) -> None:
-        """The copy gets its own charts (as they are now, with their saved revisions) and watchlists. Its panels still
-        name the original charts; ``/charts/adopt`` tells them which copies are theirs. The source may itself be a copy
-        not saved since, whose panels still name its own original's charts: those names lead to the copy's charts too."""
+        """The copy gets its own charts (as they are now, with their saved revisions). Its panels still name the
+        original charts; ``/charts/adopt`` tells them which copies are theirs. Watchlists and saved screens are
+        copied by Market."""
         copies = {}
         for chart_id in self.store.charts(source):
             copies[chart_id] = copied = "chart-" + uuid.uuid4().hex[:12]
@@ -104,10 +101,6 @@ class ChartApp:
             named = record["id"].removeprefix(f"{source}:")
             if record["chart"] in copies and named not in copies:
                 self.store.put_object("chart_copy", {"id": f"{copy}:{named}", "chart": copies[record["chart"]]}, copy)
-        for watchlist in self.watchlists.all(source):
-            self.store.put_object("watchlist", {"id": (copied := "wl-" + uuid.uuid4().hex[:12]),
-                                                "value": {**watchlist, "id": copied}}, copy)
-        self.store.put_object("seeded", {"id": copy}, copy)
 
     async def adopt(self, workspace, body):
         """Which charts of this workspace stand for the charts its panels name (a copied workspace's panels name the
@@ -120,26 +113,18 @@ class ChartApp:
 
     async def delete_workspace(self, workspace, preview):
         charts = self.store.charts(workspace)
-        objects = [(kind, row["value"]) for kind in ("alert", "watchlist", "screen")
-                   for row in self.store.objects(kind, workspace)]
+        alerts = [row["value"] for row in self.store.objects("alert", workspace)]
         if preview:
             return [*(f"Chart · {self.store.chart(key)['document']['instrument']['displaySymbol']}" for key in charts),
-                    *(f"{kind.capitalize()} · {value.get('name') or kind.capitalize()}" for kind, value in objects)]
+                    *(f"Alert · {value.get('name') or 'Alert'}" for value in alerts)]
         self.alerts.workspace_closed(workspace)
-        stopping = []
-        for pending in (self.opening.pop(workspace, None), self.watchlists.seeding.pop(workspace, None)):
-            if pending:
-                pending.cancel()
-                stopping.append(pending)
-        for kind, value in objects:
-            key = value["id"]
-            if kind == "screen" and (run := self.screens.runs.pop(key, None)):
-                run.cancel()
-                stopping.append(run)
-            if kind == "alert":
-                self.alerts.records.pop(key, None)
-        if stopping:
-            await asyncio.gather(*stopping, return_exceptions=True)
+        self.watchlists.workspace_closed(workspace)
+        pending = self.opening.pop(workspace, None)
+        if pending:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        for value in alerts:
+            self.alerts.records.pop(value["id"], None)
         self.alerts.loaded.discard(workspace)
         self.defaults.pop(workspace, None)
         for key in charts:
@@ -201,7 +186,8 @@ class ChartApp:
                                                 [str(value) for value in columns["close"][-500:]])}
 
     async def create_chart(self, workspace, body):
-        return await self.charts.create(workspace, body.instrumentId, body.timeframe, body.importId, body.copyOf)
+        return await self.charts.create(workspace, body.instrumentId, body.timeframe, body.importId, body.copyOf,
+                                        price_basis=body.priceBasis)
 
     async def commit(self, workspace, body):
         return await self.charts.commit(workspace, body.chartId, body.baseRevision, body.commands)
@@ -278,10 +264,10 @@ class ChartApp:
         return {}
 
     async def create_alert(self, workspace, body):
-        return self.alerts.create(workspace, body.spec.model_dump())
+        return await self.alerts.create(workspace, body.spec.model_dump())
 
     async def update_alert(self, workspace, body):
-        return self.alerts.update(workspace, body.alertId, body.revision, body.spec.model_dump())
+        return await self.alerts.update(workspace, body.alertId, body.revision, body.spec.model_dump())
 
     async def set_alert_state(self, workspace, body):
         return self.alerts.set_state(workspace, body.alertId, body.revision, body.state)
@@ -292,30 +278,6 @@ class ChartApp:
 
     async def alert_log(self, workspace, body):
         return self.alerts.log(workspace, body.alertId, body.before, body.limit)
-
-    async def save_screen(self, workspace, body):
-        return self.screens.save(workspace, body.screenId, body.revision, body.spec.model_dump())
-
-    async def run_screen(self, workspace, body):
-        return self.screens.run(workspace, body.screenId)
-
-    async def cancel_screen(self, workspace, body):
-        return self.screens.cancel(workspace, body.screenId)
-
-    async def delete_screen(self, workspace, body):
-        self.screens.delete(workspace, body.screenId)
-        return {}
-
-    async def create_watchlist(self, workspace, body):
-        return self.watchlists.create(workspace, body.name, [item.model_dump() for item in body.sections])
-
-    async def update_watchlist(self, workspace, body):
-        sections = None if body.sections is None else [item.model_dump() for item in body.sections]
-        return self.watchlists.update(workspace, body.watchlistId, body.revision, body.name, sections)
-
-    async def delete_watchlist(self, workspace, body):
-        self.watchlists.delete(workspace, body.watchlistId)
-        return {}
 
     async def catalog_entries(self, workspace, body):
         return {"folder": str(self.catalog.user_dir.resolve()), "entries": await self.catalog.entries()}
@@ -338,18 +300,15 @@ class ChartApp:
                 "/charts/backfill": self.backfill, "/charts/view": self.set_view, "/charts/export": self.export_chart,
                 "/replay/start": self.start_replay, "/replay/step": self.step_replay, "/replay/stop": self.stop_replay,
                 "/indicators/catalog": self.catalog_entries, "/indicators/reload": self.reload_indicators,
-                "/watchlists/create": self.create_watchlist,
-                "/watchlists/update": self.update_watchlist, "/watchlists/delete": self.delete_watchlist,
                 "/alerts/create": self.create_alert, "/alerts/update": self.update_alert,
                 "/alerts/state": self.set_alert_state, "/alerts/delete": self.delete_alert, "/alerts/log": self.alert_log,
-                "/screens/save": self.save_screen, "/screens/run": self.run_screen, "/screens/cancel": self.cancel_screen,
-                "/screens/delete": self.delete_screen, "/templates/save": self.save_template,
-                "/templates/delete": self.delete_template}
+                "/templates/save": self.save_template, "/templates/delete": self.delete_template}
 
     def workspace_opened(self, workspace: str) -> None:
         """Alerts follow after merged instruments are replaced (alerts made meanwhile follow at once). Closing the
         workspace ends the opening; one that ends anyway after the close starts nothing."""
         self.alerts.open.add(workspace)
+        self.watchlists.workspace_opened(workspace)
 
         async def opened():
             try:
@@ -369,9 +328,7 @@ class ChartApp:
             opening.cancel()
         self.defaults.pop(workspace, None)
         self.alerts.workspace_closed(workspace)
-        for screen in self.screens.all(workspace):
-            if screen["id"] in self.screens.runs:
-                self.screens.cancel(workspace, screen["id"])
+        self.watchlists.workspace_closed(workspace)
         self.charts.workspace_closed(workspace)
 
     def watch_platform(self, changes, follow) -> None:
@@ -398,8 +355,10 @@ class ChartApp:
             task.cancel()
         if self.warming is not None:
             self.warming.cancel()
+        if self.migration_task is not None and not self.migration_task.done():
+            self.migration_task.cancel()
+            await asyncio.gather(self.migration_task, return_exceptions=True)
         await self.alerts.close()
-        await self.screens.close()
         await self.watchlists.close()
         await self.hub.close()
         await self.engine.close()

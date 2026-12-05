@@ -101,4 +101,17 @@ describe("Settings for validation", () => {
     expect(marked).toContain("Set where the held-out part starts"); expect(marked).toContain("data-error");
     expect(html({view: empty})).not.toContain("Set where the held-out part starts");
   });
+  it("invested parameter shows explicit equity unit and weights_field shows a placeholder", () => {
+    const markup = html({
+      view: view("perpetual"),
+      parameters: [
+        {name: "invested", label: "Invested", type: "float", default: 1, min: 0, max: 1, line: 1},
+        {name: "weights_field", label: "Weights field", type: "text", default: "", min: null, max: null, line: 2},
+      ],
+      params: {invested: 1, weights_field: ""},
+    });
+    expect(markup).toContain("× equity");
+    expect(markup).toContain("1 = 100%");
+    expect(markup).toContain("e.g. weight");
+  });
 });

@@ -2,7 +2,7 @@
     since the shown run has the orange edge; a value the failed run tripped on is marked too. A row shows only where the chosen objective's class accepts it. */
 import { t } from "../i18n";
 import { TxButton, TxCheckbox, TxIcon, TxInput, TxParamGroup, TxParamLayer, TxParamRow, TxParamValue, TxParams, TxPopover, TxSegmented, TxSelect, TxSheet, TxSkeleton } from "@talyx/sdk";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Parameter, ParamValue } from "../objects";
 import type { PoolRow, Prep } from "./api";
 import { visible } from "./settingsRules";
@@ -19,6 +19,53 @@ export const riskCapUnit = (measure: string, align: string) =>
 export const shownDay = (value: string | undefined) => /^\d{4}-\d{2}-\d{2}$/.test(value ?? "") ? mdy(new Date(`${value}T00:00:00Z`)) : value ?? "";
 /** The numbers in a typed list ("126, 252, 504"); anything that is not a number is left out. */
 export const listValues = (text: string): number[] => text.split(",").map(item => item.trim()).filter(Boolean).map(Number).filter(Number.isFinite);
+
+/** Dynamic caption for the Rebalance "At" row so weekly/monthly/quarterly stays accurate. */
+export const rebalanceAtText = (frequency: unknown): string => {
+  const f = String(frequency ?? "monthly");
+  if (f === "weekly") return t("Week-end close; trades at the next close");
+  if (f === "quarterly") return t("Quarter-end close; trades at the next close");
+  return t("Month-end close; trades at the next close");
+};
+
+/** Client-side format validation for custom allocation benchmark text ("SPY 60%, IEF 40%" or "QQQ"). */
+export function benchmarkSyntaxError(text: string): string | null {
+  const raw = text.trim();
+  if (!raw) return t("Enter at least one symbol, e.g. SPY 60%, IEF 40%");
+  const pieces = raw.split(",").map(part => part.trim());
+  if (pieces.some(part => part === "")) return t("Finish the benchmark entry after the comma");
+  let total = 0;
+  for (const piece of pieces) {
+    const words = piece.split(/\s+/);
+    if (words.length > 2) return t("Write each entry as SYMBOL or SYMBOL 60%");
+    if (words.length === 1) {
+      if (pieces.length > 1) return t("Give each symbol a percent weight adding up to 100%");
+      total += 100;
+    } else {
+      if (!words[1].endsWith("%")) return t("Write weights as percentages, e.g. SPY 60%, IEF 40%");
+      const weight = Number(words[1].slice(0, -1));
+      if (!Number.isFinite(weight) || weight <= 0) return t("Each weight must be a positive percent");
+      total += weight;
+    }
+  }
+  if (Math.abs(total - 100) > 1e-3) return t("Weights add up to {total}%, must be 100%", { total: Number(total.toFixed(2)) });
+  return null;
+}
+
+const GROUP_DISPLAY: Record<string, string> = {
+  Stocks: t("Stocks"),
+  Funds: t("Funds"),
+  Bonds: t("Bonds"),
+  Crypto: t("Crypto"),
+  Commodities: t("Commodities"),
+  Currencies: t("Currencies"),
+  Indices: t("Indices"),
+  Cash: t("Cash"),
+  "Uninvested cash": t("Uninvested cash"),
+  Other: t("Other"),
+  Strategies: t("Strategies"),
+};
+export const groupDisplay = (name: string) => GROUP_DISPLAY[name] ?? name;
 
 export interface SettingsProps {
   prep: Prep; values: Values; changed: Set<string>; runLabel: string | null;
@@ -177,21 +224,64 @@ export function Settings({ prep, values, changed, runLabel, otherChanges = [], b
       }} /></TxParamRow>;
   };
   const [limitsOpen, setLimitsOpen] = useState(false);
+  const [ownBenchmark, setOwnBenchmark] = useState(() => String(values.benchmark ?? "").trim() !== "");
+  const [benchDraft, setBenchDraft] = useState(() => String(values.benchmark ?? ""));
+  const benchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const editingOwnBench = useRef(false);
+  useEffect(() => () => { if (benchTimer.current) clearTimeout(benchTimer.current); }, []);
+  useEffect(() => {
+    const raw = String(values.benchmark ?? "");
+    const hasCustom = raw.trim() !== "";
+    if (hasCustom) {
+      setOwnBenchmark(true);
+      if (!editingOwnBench.current) setBenchDraft(raw);
+    } else if (!editingOwnBench.current) {
+      setOwnBenchmark(false);
+      setBenchDraft("");
+    }
+    editingOwnBench.current = false;
+  }, [values.benchmark, prep]);
+  const benchError = ownBenchmark ? benchmarkSyntaxError(benchDraft) : null;
+  const commitBenchmark = (nextText: string, immediate: boolean) => {
+    if (benchTimer.current) { clearTimeout(benchTimer.current); benchTimer.current = null; }
+    if (benchmarkSyntaxError(nextText) !== null) return;
+    const fire = () => {
+      editingOwnBench.current = true;
+      onValue("benchmark", nextText.trim());
+    };
+    if (immediate) fire();
+    else benchTimer.current = setTimeout(fire, 450);
+  };
+  const revertAll = () => {
+    editingOwnBench.current = false;
+    onRevert();
+  };
+  const revertBenchmark = rowReset("benchmark")
+    ? () => {
+      editingOwnBench.current = false;
+      setOwnBenchmark(false);
+      onRevertRow?.("benchmark");
+    }
+    : undefined;
+  const autoBench = prep.defaultBenchmark;
+  const autoBenchLabel = autoBench?.mode === "equal" ? t("Equal weight of the pool") : autoBench?.label === "000300.SH" ? t("CSI 300 (000300.SH)") : (autoBench?.label || "SPY 60%, IEF 40%");
+  const isEqualBench = !ownBenchmark && autoBench?.mode === "equal";
   const names = Array.from(new Set(prep.pool.map(item => item.group)));
   const limits: Values[] = names.map(name => (values.group_limits ?? []).find((row: Values) => row.group === name) ?? { group: name, max: "", min: "", count: "" });
   const budget: Values[] = names.map(name => (values.budget ?? []).find((row: Values) => row.group === name) ?? { group: name, share: 0 });
   const shares = budget.reduce((sum, row) => sum + Number(row.share || 0), 0);
   const setRow = (field: string, rows: Values[], name: string, key: string, value: string) => onValue(field, rows.map(row => row.group === name ? { ...row, [key]: value } : row) as unknown as ParamValue);
   const limitSummary = [blank(values.max_weight) ? "" : t("each ≤ {max}%", { max: String(values.max_weight) }), ...limits.filter(row => !blank(row.max) || !blank(row.min))
-    .map(row => `${row.group}${blank(row.min) ? "" : ` ≥ ${row.min}%`}${blank(row.max) ? "" : ` ≤ ${row.max}%`}`)].filter(Boolean).join(", ") || t("none");
-  const costSummary = names.length ? t("{costs} bps", { costs: names.map(name => `${name} ${Number((values.costs ?? []).find((item: Values) => item.group === name)?.bps ?? 0)}`).join(", ") }) : "";
+    .map(row => `${groupDisplay(row.group)}${blank(row.min) ? "" : ` ≥ ${row.min}%`}${blank(row.max) ? "" : ` ≤ ${row.max}%`}`)].filter(Boolean).join(", ") || t("none");
+  const costSummary = names.length ? t("{costs} bps", { costs: names.map(name => `${groupDisplay(name)} ${Number((values.costs ?? []).find((item: Values) => item.group === name)?.bps ?? 0)}`).join(", ") }) : "";
   const runSummary = [Number(values.capital) > 0 ? `$${Number(values.capital).toLocaleString("en-US")}` : "", label("risk_free"), Number(values.cost_multiple ?? 1) !== 1 ? t("costs ×{multiple}", { multiple: String(values.cost_multiple) }) : "",
     heldOutFrom ? t("held out from {date}", { date: heldOutFrom }) : ""].filter(Boolean).join(", ");
+  const OTHER_CHANGE_LABELS: Record<string, string> = { assets: t("assets"), dates: t("dates") };
   // "2 settings and dates changed since #16 · Revert": one sentence; Revert puts back the settings (the data settings have their own chip).
-  const what = [...(changed.size ? [changed.size === 1 ? t("{count} setting", { count: changed.size }) : t("{count} settings", { count: changed.size })] : []), ...otherChanges].join(t(" and "));
-  return <TxParams footer={what ? <span>{t("{changes} changed since {runLabel}", { changes: what.replace(/^./, first => first.toUpperCase()), runLabel: runLabel ?? "" })}{changed.size > 0 && <> · <button type="button" className="al-link" onClick={onRevert}>{t("Revert")}</button></>}</span>
+  const what = [...(changed.size ? [changed.size === 1 ? t("{count} setting", { count: changed.size }) : t("{count} settings", { count: changed.size })] : []), ...otherChanges.map(item => OTHER_CHANGE_LABELS[item] ?? item)].join(t(" and "));
+  return <TxParams footer={what ? <span>{t("{changes} changed since {runLabel}", { changes: what.replace(/^./, first => first.toUpperCase()), runLabel: runLabel ?? "" })}{changed.size > 0 && <> · <button type="button" className="al-link" onClick={revertAll}>{t("Revert")}</button></>}</span>
     : runLabel ? <span>{t("Same as {runLabel}", { runLabel })}</span> : undefined}>
-    <TxParamLayer title={t("Code settings")} source={t("standard flow")} changed={changed.size} onReset={onRevert} />
+    <TxParamLayer title={t("Code settings")} source={t("standard flow")} changed={changed.size} onReset={revertAll} />
     {group("pool", t("Asset pool"), names.length === 1 ? t("{assets} assets, 1 group", {assets: prep.pool.length}) : t("{assets} assets, {groups} groups", {assets: prep.pool.length, groups: names.length}), ["pool", "align", "currency"], <>
       <TxParamRow label={t("Assets")}><span className="al-inline"><TxParamValue text>{(names.length === 1 ? t("{poolCount} in {namesCount} group", { poolCount: prep.pool.length, namesCount: names.length }) : t("{poolCount} in {namesCount} groups", { poolCount: prep.pool.length, namesCount: names.length }))}</TxParamValue><TxButton variant="quiet" size="sm" onClick={onEditPool}>{t("Edit")}</TxButton></span></TxParamRow>
       {dataLimits.length > 0 && <TxParamRow wide><TxPopover open={limitsOpen} onOpenChange={setLimitsOpen} label={t("Data limits")} align="start"
@@ -201,7 +291,7 @@ export function Settings({ prep, values, changed, runLabel, otherChanges = [], b
     </>)}
     {group("objective", t("Objective"), [label("objective"), caps?.measure ? label("risk_measure").toLowerCase() : ""].filter(Boolean).join(", "), ["objective", "risk_measure", "expected_returns", "min_return", "budget", "robust_returns", "robust_covariance", "confidence", "l1", "l2", "objective_parameters", "distance", "linkage"], <>
       {select("objective", t("Objective"))}
-      {caps?.budget && <TxParamRow wide changed={ch("budget")} onRevert={rowReset("budget")}><table className="tx-params-mini"><thead><tr><th>{t("Risk budget")}</th><th>{t("Share of risk")}</th></tr></thead><tbody>{budget.map(row => <tr key={row.group}><td>{row.group}</td>
+      {caps?.budget && <TxParamRow wide changed={ch("budget")} onRevert={rowReset("budget")}><table className="tx-params-mini"><thead><tr><th>{t("Risk budget")}</th><th>{t("Share of risk")}</th></tr></thead><tbody>{budget.map(row => <tr key={row.group}><td>{groupDisplay(row.group)}</td>
         <td><TxInput numeric value={num(row.share)} suffix="%" onChange={event => setRow("budget", budget, row.group, "share", event.target.value)} /></td></tr>)}</tbody></table>
         {Math.abs(shares - 100) > 1e-6 && <div className="al-bad">{t("Shares add up to {shares}%", { shares })}</div>}</TxParamRow>}
       {caps?.tree && <>{select("distance", t("Distance"))}{["hrp", "herc", "schur"].includes(values.objective) && select("linkage", t("Linkage"))}</>}
@@ -229,7 +319,7 @@ export function Settings({ prep, values, changed, runLabel, otherChanges = [], b
       {text("max_weight", t("Each asset"), t("% at most"))}
       {Number(values.short_cap) > 0 && text("min_weight", t("Each asset"), t("% at least"))}
       {bad.includes("group_limits") || names.length > 0 ? mark("group_limits", <TxParamRow wide changed={ch("group_limits")} onRevert={rowReset("group_limits")}><table className="tx-params-mini"><thead><tr><th>{t("By group")}</th><th>{t("Min")}</th><th>{t("Max")}</th>{caps?.count && <th>{t("At most")}</th>}</tr></thead>
-        <tbody>{limits.map(row => <tr key={row.group}><td>{row.group}</td>
+        <tbody>{limits.map(row => <tr key={row.group}><td>{groupDisplay(row.group)}</td>
           <td><TxInput numeric placeholder="0" value={num(row.min)} suffix="%" onChange={event => setRow("group_limits", limits, row.group, "min", event.target.value)} /></td>
           <td><TxInput numeric placeholder="100" value={num(row.max)} suffix="%" onChange={event => setRow("group_limits", limits, row.group, "max", event.target.value)} /></td>
           {caps?.count && <td><TxInput numeric placeholder={t("any")} value={num(row.count)} onChange={event => setRow("group_limits", limits, row.group, "count", event.target.value)} /></td>}</tr>)}</tbody></table></TxParamRow>) : null}
@@ -247,11 +337,11 @@ export function Settings({ prep, values, changed, runLabel, otherChanges = [], b
     </>)}
     {group("rebalance", t("Rebalance"), label("frequency"), ["frequency"], <>
       {select("frequency", t("When"))}
-      <TxParamRow label={t("At")}><TxParamValue text>{t("Month-end close; trades at the next close")}</TxParamValue></TxParamRow>
+      <TxParamRow label={t("At")}><TxParamValue text>{rebalanceAtText(values.frequency)}</TxParamValue></TxParamRow>
     </>)}
     {group("costs", t("Costs by group"), costSummary, ["costs"], <>
       <TxParamRow wide changed={ch("costs")} onRevert={rowReset("costs")}><table className="tx-params-mini"><thead><tr><th>{t("Group")}</th><th>{t("bps a trade")}</th></tr></thead><tbody>{names.map(name => { const row = (values.costs ?? []).find((item: Values) => item.group === name) ?? { group: name, bps: 0 };
-        return <tr key={name}><td>{name}</td><td><TxInput numeric value={num(row.bps)} onChange={event => { const v = Number(event.target.value); if (!Number.isFinite(v)) return; const rows = (values.costs ?? []).filter((item: Values) => item.group !== name);
+        return <tr key={name}><td>{groupDisplay(name)}</td><td><TxInput numeric value={num(row.bps)} onChange={event => { const v = Number(event.target.value); if (!Number.isFinite(v)) return; const rows = (values.costs ?? []).filter((item: Values) => item.group !== name);
           onValue("costs", [...rows, { group: name, bps: v }] as unknown as ParamValue); }} /></td></tr>; })}</tbody></table></TxParamRow>
     </>)}
     <TxParamLayer title={t("Run settings")} source={t("platform")} />
@@ -259,8 +349,39 @@ export function Settings({ prep, values, changed, runLabel, otherChanges = [], b
       {number("capital", t("Capital"), "USD", t("What a rebalance's trades are sized on"))}
       {select("risk_free", t("Risk-free"), t("What the Sharpe and a maximum ratio are over: the 13-week US T-bill (^IRX) of each day, a fixed rate, or zero"))}
       {values.risk_free === "fixed" && number("risk_free_pct", t("Rate"), t("% a year"))}
-      {text("benchmark", t("Benchmark"), undefined, t("What benchmark tracking and the tracking error follow: Market symbols with weights, in the pool or not"), "SPY 60%, IEF 40%")}
-      <TxParamRow label={t("Also")}><TxParamValue text>{t("Equal weight, same costs")}</TxParamValue></TxParamRow>
+      {mark("benchmark", <div id="fx-row-benchmark">
+        <TxParamRow label={t("Benchmark")} hint={t("Matched to the asset pool automatically, or enter Market symbols with weights")} changed={ch("benchmark")} onRevert={revertBenchmark}>
+          <TxSelect aria-label={t("Benchmark")} value={ownBenchmark ? "own" : "auto"} onChange={event => {
+            if (event.target.value === "auto") {
+              if (benchTimer.current) { clearTimeout(benchTimer.current); benchTimer.current = null; }
+              editingOwnBench.current = false;
+              setOwnBenchmark(false);
+              setBenchDraft("");
+              onValue("benchmark", "");
+            } else {
+              editingOwnBench.current = true;
+              setOwnBenchmark(true);
+              const initial = String(values.benchmark ?? "").trim() || autoBench?.text || "SPY 60%, IEF 40%";
+              setBenchDraft(initial);
+              if (String(values.benchmark ?? "").trim() === "") onValue("benchmark", initial);
+            }
+          }}>
+            <option value="auto">{t("Matched to the asset pool")}</option>
+            <option value="own">{t("My own")}</option>
+          </TxSelect>
+        </TxParamRow>
+        {ownBenchmark
+          ? <TxParamRow label={t("Symbols")} changed={ch("benchmark")}>
+              <div className="sv-rangebox" data-error={benchError ? "" : undefined}>
+                <TxInput aria-label={t("Benchmark symbols")} aria-invalid={benchError ? true : undefined} placeholder="SPY 60%, IEF 40%" value={benchDraft}
+                  onChange={event => { const v = event.target.value; editingOwnBench.current = true; setBenchDraft(v); commitBenchmark(v, false); }}
+                  onBlur={() => commitBenchmark(benchDraft, true)} />
+                {benchError && <span className="sv-rangeerror" role="alert">{benchError}</span>}
+              </div>
+            </TxParamRow>
+          : <TxParamRow label={t("Using")}><TxParamValue text>{autoBenchLabel}</TxParamValue></TxParamRow>}
+      </div>)}
+      {!isEqualBench && <TxParamRow label={t("Also")}><TxParamValue text>{t("Equal weight, same costs")}</TxParamValue></TxParamRow>}
       {number("cost_multiple", t("Costs"), t("× the above"))}
       {onHeldOut ? <TxParamRow label={t("Held out from")} hint={t("Runs and checks stop before it; Validate on held-out scores one run on it")}><HeldOut value={heldOut} onChange={onHeldOut} /></TxParamRow>
         : heldOutFrom && <TxParamRow label={t("Held out from")}><TxParamValue icon="lock">{heldOutFrom}</TxParamValue></TxParamRow>}

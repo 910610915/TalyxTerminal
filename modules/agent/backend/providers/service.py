@@ -21,10 +21,10 @@ from talyx_sdk.network import (
     system_route,
 )
 
-from .errors import PROVIDER_ERRORS, provider_error
+from .errors import PROVIDER_ERRORS, provider_error, transport_proxy_url
 from .projection import project_message
 from .retry import retry_request
-from .runtime import is_loopback
+from .runtime import is_local_network, is_loopback
 
 PROBE = {"name": "talyx_connection_probe", "description": "Return the exact supplied word; this changes nothing.",
          "parameters": {"type": "object", "properties": {"word": {"type": "string"}}, "required": ["word"], "additionalProperties": False}}
@@ -100,7 +100,7 @@ class ProviderService:
                 raise ContractError("permission_denied", t("Local model discovery requires a loopback address or an already-configured local connection"),
                                     {"field": "baseUrl"})
         try:
-            proxy = None if local_target else (await asyncio.to_thread(system_route, base)).proxy
+            proxy = None if is_local_network(base) else transport_proxy_url(await asyncio.to_thread(system_route, base))
             async with httpx2.AsyncClient(base_url=base, proxy=proxy, trust_env=False, verify=ssl.create_default_context(), timeout=3) as client:
                 response = await client.get("/api/tags" if kind == "ollama" else "/api/v0/models")
                 response.raise_for_status()
@@ -136,7 +136,7 @@ class ProviderService:
         fingerprint = proxy_fingerprint()
         route = await asyncio.to_thread(system_route, MODELS_DEV)
         async def fetch():
-            async with httpx2.AsyncClient(proxy=route.proxy, trust_env=False, verify=ssl.create_default_context(), timeout=30) as client:
+            async with httpx2.AsyncClient(proxy=transport_proxy_url(route), trust_env=False, verify=ssl.create_default_context(), timeout=30) as client:
                 async with client.stream("GET", MODELS_DEV) as response:
                     response.raise_for_status()
                     content = bytearray()

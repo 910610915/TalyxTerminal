@@ -10,7 +10,7 @@ export interface Algorithm {
   id: string; label: string; group: string; groupLabel: string; deep?: boolean; shape?: string; route?: "epochs" | "qlib_fit"; needs?: ("base_run" | "concepts" | "aux_labels")[]; optimizers?: {id: string; label: string}[]; earlyStopOn?: {id: string; label: string}[]; note?: string; params: {key: string; label: string; type: string; default: number; hint?: string; setting?: string}[];
   objectives: {id: string; label: string; weights: boolean; param?: {name: string; min: number; max: number | null; default: number}}[];
 }
-export interface Offer {source: "library" | "value" | "run" | "builtin" | "market" | "code"; name: string; ref: string; version?: number; state?: string; kind?: string; unavailable?: string; features?: number;
+export interface Offer {source: "library" | "value" | "run" | "builtin" | "market" | "code"; name: string; ref: string; itemId?: string; version?: number; state?: string; kind?: string; stopped?: boolean; allStopped?: boolean; unavailable?: string; features?: number;
   rankIc?: number | null; published?: {version?: number} | null; note?: string; group?: string; formula?: string}
 export interface RunSettings {cost: number; topN: number}
 export interface Running {concurrency: number; cpus: number; memoryUsed: number; memoryTotal: number; budget: number; running: number; waiting: number}

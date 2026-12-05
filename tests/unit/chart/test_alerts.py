@@ -13,9 +13,6 @@ from modules.chart.backend.wire import (
     AlertCreate,
     AlertLog,
     AlertState,
-    WatchlistCreate,
-    WatchlistId,
-    WatchlistUpdate,
 )
 from tests.unit.chart.fake_market import BTC, ETH, FakeMarket, series_of
 from tests.unit.chart.test_pine_engine import bars
@@ -177,10 +174,10 @@ def test_criterion_7_watchlist_member_two_crosses_and_a_removed_member_is_not_ju
     removed, its crossing is not judged (its subscription ends)."""
     async def main():
         market = FakeMarket(instruments=(BTC, ETH, XRP))
+        listed = market.add_watchlist("w1", "Three", [
+            {"id": "a", "name": "", "members": [{"instrument": item} for item in (BTC, ETH, XRP)]}])
         app = make(tmp_path, market)
         app.workspace_opened("w1")
-        listed = await app.create_watchlist("w1", WatchlistCreate.model_validate({"name": "Three", "sections": [
-            {"id": "a", "name": "", "members": [{"instrument": item} for item in (BTC, ETH, XRP)]}]}))
         alert = await app.create_alert("w1", AlertCreate.model_validate({"spec": {
             "target": {"kind": "watchlist", "watchlistId": listed["id"], "timeframe": "1m"},
             "conditions": [{"left": {"kind": "price", "field": "close"}, "op": "crossing_up",
@@ -198,14 +195,13 @@ def test_criterion_7_watchlist_member_two_crosses_and_a_removed_member_is_not_ju
         events = app.store.fired("w1", alert["id"], None, 10)
         assert len(events) == 1 and events[0]["symbol"] == "ETH/USDT" and events[0]["instrumentId"] == ETH["instrumentId"]
         assert app.alerts.notifier.sent[0][1].startswith("ETH/USDT")
-        await app.update_watchlist("w1", WatchlistUpdate.model_validate({
-            "watchlistId": listed["id"], "revision": 1,
-            "sections": [{"id": "a", "name": "", "members": [{"instrument": BTC}, {"instrument": ETH}]}]}))
+        market.update_watchlist("w1", listed["id"], [{"id": "a", "name": "", "members": [{"instrument": BTC}, {"instrument": ETH}]}])
         await settle(lambda: sessions[2].closed)
         sessions[2].update({**rows[50], "close": 101.0})  # would cross, but nothing reads XRP any more
         assert len(app.store.fired("w1", alert["id"], None, 10)) == 1
         assert not sessions[0].closed and not sessions[1].closed  # the others keep watching, not restarted
-        await app.delete_watchlist("w1", WatchlistId(watchlistId=listed["id"]))
+        market.delete_watchlist("w1", listed["id"])
+        await settle(lambda: app.alerts.get("w1", alert["id"])["state"] == "paused")
         current = app.alerts.get("w1", alert["id"])
         assert current["state"] == "paused" and current["reason"]["code"] == "watchlist_deleted"
         await app.close()

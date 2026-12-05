@@ -93,7 +93,8 @@ elif case == "worker":
     bars = pd.DataFrame({"label": np.repeat(labels, 6), "column": np.tile(close.columns, len(close)), "close": close.to_numpy().ravel()})
     bars.to_parquet(root / "bars.parquet", index=False)
     pool = [{"ticker": c, "group": g} for c, g in zip(close.columns, ["Stocks", "Bonds", "Stocks", "Stocks", "Other", "Other"])]
-    s = R.settings(pool=pool, objective="risk_parity", costs=[{"group": g, "bps": 5} for g in ("Bonds", "Stocks", "Other")])
+    s = R.settings(pool=pool, objective="risk_parity", costs=[{"group": g, "bps": 5} for g in ("Bonds", "Stocks", "Other")],
+                   benchmarkColumns={"SPY": 60.0, "IEF": 40.0}, benchmarkMode="symbols", benchmarkLabel="SPY 60%, IEF 40%")
     job = {"output": str(root / "out"), "data": {"barsPath": str(root / "bars.parquet"), "info": {"annualization": 252}}, "settings": s, "riskFree": {"basis": "zero"}}
     (root / "invocation.json").write_text(json.dumps({"mode": "once", "job": job}))
     from native import allocation_run

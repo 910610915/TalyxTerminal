@@ -7,8 +7,9 @@ midnight as UTC and its ``closeTime`` the actual close. Crypto (24_7) uses UTC d
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 from functools import lru_cache
+from zoneinfo import ZoneInfo
 
 import exchange_calendars as xcals
 import numpy as np
@@ -17,13 +18,54 @@ from exchange_calendars.exchange_calendar_xshg import XSHGExchangeCalendar
 from talyx_sdk.i18n import t
 
 from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
+from vocabulary.trading_day import parse_day_start, trading_day_start_utc
 
 from .common import DAY_NS, NS, MarketError
 
 CONTINUOUS = "24_7"
+FX_24_5 = "FX_24_5"
 EXCHANGES = ("XNYS", "XSHG", "XHKG")
 _ALIASES = {"XNAS": "XNYS", "XASE": "XNYS", "ARCX": "XNYS", "BATS": "XNYS", "OTCM": "XNYS", "XSHE": "XSHG",
             "XBSE": "XSHG"}
+# Rule-driven 24/5 or broker calendars (e.g. FX_24_5 and mt5:<server>).
+_RULE_CALENDARS: dict[str, dict] = {
+    FX_24_5: {"timezone": "America/New_York", "day_start": "17:00", "weekdays": (0, 1, 2, 3, 4), "verified": True},
+}
+
+
+def register_calendar(
+    calendar_id: str,
+    *,
+    timezone: str = "UTC",
+    day_start: str | None = None,
+    weekdays: tuple[int, ...] = (0, 1, 2, 3, 4),
+    verified: bool = True,
+) -> None:
+    """Register or update a rule-based calendar (e.g. an MT5 broker server calendar)."""
+    parse_day_start(day_start)
+    ZoneInfo(timezone)
+    _RULE_CALENDARS[calendar_id.strip()] = {
+        "timezone": timezone,
+        "day_start": day_start,
+        "weekdays": tuple(sorted(set(weekdays))),
+        "verified": verified,
+    }
+
+
+def _rule_spec(calendar_id: str) -> dict | None:
+    raw = calendar_id.strip()
+    if raw in _RULE_CALENDARS:
+        return _RULE_CALENDARS[raw]
+    upper = raw.upper()
+    if upper in _RULE_CALENDARS:
+        return _RULE_CALENDARS[upper]
+    if raw.lower().startswith("mt5:"):
+        for key, spec in _RULE_CALENDARS.items():
+            if key.lower() == raw.lower():
+                return spec
+        # Unregistered MT5 calendar falls back to NY 17:00 rollover with evidence="unknown".
+        return {"timezone": "America/New_York", "day_start": "17:00", "weekdays": (0, 1, 2, 3, 4), "verified": False}
+    return None
 _STARTS = {"XSHG": "1991-01-01"}
 # US extended hours (pre-market 04:00, after hours until 20:00 New York time).
 _EXTENDED = {"XNYS": (4 * 3600, 20 * 3600)}
@@ -46,7 +88,10 @@ class _XSHG(XSHGExchangeCalendar):
 
 
 def canonical(calendar_id: str) -> str:
-    value = calendar_id.strip().upper().replace("24/7", CONTINUOUS)
+    raw = calendar_id.strip()
+    if raw.lower().startswith("mt5:"):
+        return raw
+    value = raw.upper().replace("24/7", CONTINUOUS).replace("24/5", FX_24_5)
     return _ALIASES.get(value, value)
 
 
@@ -74,7 +119,18 @@ def prepare() -> None:
 
 
 def timezone(calendar_id: str) -> str:
-    return "UTC" if canonical(calendar_id) == CONTINUOUS else str(exchange(calendar_id).tz)
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS:
+        return "UTC"
+    spec = _rule_spec(cid)
+    if spec is not None:
+        return spec["timezone"]
+    return str(exchange(cid).tz)
+
+
+def day_start(calendar_id: str) -> str | None:
+    spec = _rule_spec(canonical(calendar_id))
+    return spec["day_start"] if spec is not None else None
 
 
 @lru_cache(maxsize=32)
@@ -93,38 +149,71 @@ def _session_midnights(calendar_id: str) -> np.ndarray:
     return local_midnight(calendar_id, _schedule(calendar_id)[0])
 
 
+def _rule_day_starts(spec: dict, days: np.ndarray) -> np.ndarray:
+    if len(days) == 0:
+        return np.empty(0, dtype=np.int64)
+    tz = spec["timezone"]
+    cutoff = spec["day_start"]
+    out = np.empty(len(days), dtype=np.int64)
+    for idx, d in enumerate(days.astype(object)):
+        dt = trading_day_start_utc(d, tz, cutoff)
+        out[idx] = int(dt.timestamp()) * NS
+    return out
+
+
 def local_midnight(calendar_id: str, days: np.ndarray) -> np.ndarray:
-    """Local 00:00 of each date (datetime64[D]) as UTC nanoseconds."""
-    if canonical(calendar_id) == CONTINUOUS:
+    """Local 00:00 (or rule day_start) of each date (datetime64[D]) as UTC nanoseconds."""
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS:
         return days.astype("datetime64[ns]").astype(np.int64)
-    index = pd.DatetimeIndex(days.astype("datetime64[ns]")).tz_localize(timezone(calendar_id))
+    spec = _rule_spec(cid)
+    if spec is not None:
+        return _rule_day_starts(spec, days)
+    index = pd.DatetimeIndex(days.astype("datetime64[ns]")).tz_localize(timezone(cid))
     return index.asi8.astype(np.int64)
 
 
 def trading_day(calendar_id: str, times: np.ndarray) -> np.ndarray:
     """The local calendar date (datetime64[D]) of UTC nanosecond instants."""
-    if canonical(calendar_id) == CONTINUOUS:
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS:
         return times.astype("datetime64[ns]").astype("datetime64[D]")
-    local = pd.DatetimeIndex(times.astype("datetime64[ns]")).tz_localize("UTC").tz_convert(timezone(calendar_id))
+    spec = _rule_spec(cid)
+    if spec is not None:
+        if len(times) == 0:
+            return np.empty(0, dtype="datetime64[D]")
+        local = pd.DatetimeIndex(times.astype("datetime64[ns]")).tz_localize("UTC").tz_convert(spec["timezone"])
+        days = local.tz_localize(None).values.astype("datetime64[D]")
+        cutoff = parse_day_start(spec["day_start"])
+        if cutoff != time(0, 0, 0):
+            cutoff_sec = cutoff.hour * 3600 + cutoff.minute * 60 + cutoff.second
+            secs = local.hour * 3600 + local.minute * 60 + local.second
+            days = days + np.where(secs >= cutoff_sec, np.timedelta64(1, "D"), np.timedelta64(0, "D"))
+        return days.astype("datetime64[D]")
+    local = pd.DatetimeIndex(times.astype("datetime64[ns]")).tz_localize("UTC").tz_convert(timezone(cid))
     return local.tz_localize(None).values.astype("datetime64[D]")
 
 
 def session_closes(calendar_id: str, days: np.ndarray) -> np.ndarray:
     """Close instant of each trading date; dates outside the calendar close at the
     calendar's latest regular close time on that date."""
-    if canonical(calendar_id) == CONTINUOUS:
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS:
         return days.astype("datetime64[ns]").astype(np.int64) + DAY_NS
-    sessions, _opens, closes, _bs, _be = _schedule(calendar_id)
+    spec = _rule_spec(cid)
+    if spec is not None:
+        return _rule_day_starts(spec, days + np.timedelta64(1, "D"))
+    sessions, _opens, closes, _bs, _be = _schedule(cid)
     position = np.searchsorted(sessions, days)
     position = np.clip(position, 0, len(sessions) - 1)
     found = sessions[position] == days
     result = np.empty(len(days), dtype=np.int64)
     result[found] = closes[position[found]]
     if (~found).any():
-        cal = exchange(calendar_id)
+        cal = exchange(cid)
         seconds = cal.close_times[-1][1]
         offset = (seconds.hour * 3600 + seconds.minute * 60) * NS
-        result[~found] = local_midnight(calendar_id, days[~found]) + offset
+        result[~found] = local_midnight(cid, days[~found]) + offset
     return result
 
 
@@ -133,25 +222,40 @@ def daily_times(calendar_id: str, days: np.ndarray) -> tuple[np.ndarray, np.ndar
 
 
 def coverage(calendar_id: str) -> tuple[date | None, date | None]:
-    if canonical(calendar_id) == CONTINUOUS:
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS or _rule_spec(cid) is not None:
         return None, None
-    cal = exchange(calendar_id)
+    cal = exchange(cid)
     return cal.first_session.date(), cal.last_session.date()
 
 
 def sessions(calendar_id: str, start: date, end: date) -> dict:
     if end < start or (end - start).days > 3660:
         raise MarketError("invalid_input", t("sessions take a window of at most ten years"))
-    if canonical(calendar_id) == CONTINUOUS:
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS:
         days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
         items = [{"date": day.isoformat(), "open": str(_utc(day)), "close": str(_utc(day) + DAY_NS), "breaks": [],
                   "short": False} for day in days]
-        return {"calendarId": CONTINUOUS, "timezone": "UTC", "mode": "continuous", "evidence": "verified",
+        return {"calendarId": CONTINUOUS, "timezone": "UTC", "dayStart": None, "mode": "continuous", "evidence": "verified",
                 "coveredFrom": None, "coveredUntil": None, "sessions": items}
-    first, last = coverage(calendar_id)
-    days, opens, closes, breaks_start, breaks_end = _schedule(calendar_id)
+    spec = _rule_spec(cid)
+    if spec is not None:
+        weekdays = set(spec["weekdays"])
+        days_list = [start + timedelta(days=i) for i in range((end - start).days + 1)
+                     if (start + timedelta(days=i)).weekday() in weekdays]
+        arr = np.asarray(days_list, dtype="datetime64[D]") if days_list else np.empty(0, dtype="datetime64[D]")
+        opens = _rule_day_starts(spec, arr)
+        closes = _rule_day_starts(spec, arr + np.timedelta64(1, "D")) if len(arr) else np.empty(0, dtype=np.int64)
+        items = [{"date": d.isoformat(), "open": str(int(o)), "close": str(int(c)), "breaks": [], "short": False}
+                 for d, o, c in zip(days_list, opens, closes, strict=True)]
+        return {"calendarId": cid, "timezone": spec["timezone"], "dayStart": spec["day_start"], "mode": "continuous",
+                "evidence": "verified" if spec["verified"] else "unknown",
+                "coveredFrom": None, "coveredUntil": None, "sessions": items}
+    first, last = coverage(cid)
+    days, opens, closes, breaks_start, breaks_end = _schedule(cid)
     lo, hi = np.searchsorted(days, np.datetime64(start)), np.searchsorted(days, np.datetime64(end), side="right")
-    regular = _regular_length(calendar_id)
+    regular = _regular_length(cid)
     items = []
     for i in range(lo, hi):
         breaks = []
@@ -161,7 +265,7 @@ def sessions(calendar_id: str, start: date, end: date) -> dict:
         items.append({"date": str(days[i]), "open": str(int(opens[i])), "close": str(int(closes[i])),
                       "breaks": breaks, "short": int(closes[i] - opens[i]) < regular})
     evidence = "verified" if first <= start and end <= last else "unknown"
-    return {"calendarId": canonical(calendar_id), "timezone": timezone(calendar_id), "mode": "exchange",
+    return {"calendarId": cid, "timezone": timezone(cid), "dayStart": None, "mode": "exchange",
             "evidence": evidence, "coveredFrom": first.isoformat(), "coveredUntil": last.isoformat(),
             "sessions": items}
 
@@ -188,10 +292,19 @@ def bar_times(calendar_id: str, timeframe: str, scope: str, start: int, end: int
         opens, closes = opens[keep], closes[keep]
     more = len(opens) > limit
     opens, closes = opens[:limit], closes[:limit]
-    first, last = coverage(calendar_id)
-    continuous = canonical(calendar_id) == CONTINUOUS
+    cid = canonical(calendar_id)
+    spec = _rule_spec(cid)
+    continuous = cid == CONTINUOUS
+    if spec is not None:
+        evidence = "verified" if spec["verified"] else "unknown"
+        return {"timezone": spec["timezone"], "evidence": evidence,
+                "coveredFrom": None, "coveredUntil": None,
+                "open": [str(int(x)) for x in opens], "close": [str(int(x)) for x in closes],
+                "next": str(int(opens[-1])) if more and len(opens) else None,
+                "reason": None if evidence == "verified" else t("Broker server timezone rule not verified yet")}
+    first, last = coverage(cid)
     evidence = "verified" if continuous or (first and _date(start) >= first and _date(end - 1) <= last) else "unknown"
-    return {"timezone": timezone(calendar_id), "evidence": evidence,
+    return {"timezone": timezone(cid), "evidence": evidence,
             "coveredFrom": None if continuous else first.isoformat(),
             "coveredUntil": None if continuous else last.isoformat(),
             "open": [str(int(x)) for x in opens], "close": [str(int(x)) for x in closes],
@@ -208,7 +321,8 @@ def bar_grid(calendar_id: str, timeframe: str, start: int, end: int, scope: str 
     """Every bar [open, close) of a timeframe whose open lies in [start, end)."""
     timeframe = normalize_timeframe(timeframe)
     step = timeframe_nanoseconds(timeframe)
-    if canonical(calendar_id) == CONTINUOUS:
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS:
         if step is None or step >= DAY_NS:
             days = np.arange(np.datetime64(_date(start)), np.datetime64(_date(end - 1)) + np.timedelta64(1, "D")).astype("datetime64[D]")
             opens = period_starts(CONTINUOUS, timeframe, days.astype("datetime64[ns]").astype(np.int64))
@@ -218,6 +332,38 @@ def bar_grid(calendar_id: str, timeframe: str, start: int, end: int, scope: str 
             first = -(-start // step) * step
             opens = np.arange(first, end, step, dtype=np.int64)
             closes = opens + step
+        keep = (opens >= start) & (opens < end)
+        return opens[keep], closes[keep]
+    spec = _rule_spec(cid)
+    if spec is not None:
+        weekdays = set(spec["weekdays"])
+        lo_day = _date(start) - timedelta(days=2)
+        hi_day = _date(end - 1) + timedelta(days=2)
+        days_list = [lo_day + timedelta(days=i) for i in range((hi_day - lo_day).days + 1)
+                     if (lo_day + timedelta(days=i)).weekday() in weekdays]
+        if not days_list:
+            return np.empty(0, np.int64), np.empty(0, np.int64)
+        arr = np.asarray(days_list, dtype="datetime64[D]")
+        s_open = _rule_day_starts(spec, arr)
+        s_close = _rule_day_starts(spec, arr + np.timedelta64(1, "D"))
+        if step is None or step >= DAY_NS:
+            if step == DAY_NS:
+                opens, closes = s_open, s_close
+            else:
+                opens = np.unique(period_starts(cid, timeframe, s_open))
+                closes = period_ends(cid, timeframe, opens)
+            keep = (opens >= start) & (opens < end)
+            return opens[keep], closes[keep]
+        out_open, out_close = [], []
+        for o, c in zip(s_open.tolist(), s_close.tolist(), strict=True):
+            if c <= start or o >= end:
+                continue
+            bars = np.arange(o, c, step, dtype=np.int64)
+            out_open.append(bars)
+            out_close.append(np.minimum(bars + step, c))
+        if not out_open:
+            return np.empty(0, np.int64), np.empty(0, np.int64)
+        opens, closes = np.concatenate(out_open), np.concatenate(out_close)
         keep = (opens >= start) & (opens < end)
         return opens[keep], closes[keep]
     days, s_open, s_close, b_start, b_end = _schedule(calendar_id)
@@ -297,10 +443,13 @@ def period_ends(calendar_id: str, timeframe: str, starts: np.ndarray) -> np.ndar
         nxt = (days.astype("datetime64[M]") + np.timedelta64(count, "M")).astype("datetime64[D]")
     else:
         nxt = (days.astype("datetime64[Y]") + np.timedelta64(count, "Y")).astype("datetime64[D]")
-    if canonical(calendar_id) == CONTINUOUS:
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS:
         return nxt.astype("datetime64[ns]").astype(np.int64)
+    if _rule_spec(cid) is not None:
+        return local_midnight(cid, nxt)
     # The period closes at the last session close before the next period starts.
-    sessions, _o, closes, _bs, _be = _schedule(calendar_id)
+    sessions, _o, closes, _bs, _be = _schedule(cid)
     index = np.searchsorted(sessions, nxt) - 1
     inside = (index >= 0) & (sessions[np.maximum(index, 0)] >= days)
     ends = np.empty(len(days), dtype=np.int64)

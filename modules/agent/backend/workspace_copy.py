@@ -30,7 +30,7 @@ TABLES = [
     ("knowledge_folders", "workspace", "", ""),
     *[(table, "conversation", "conversations", "id") for table in (
         "turns", "cards", "events", "approvals", "calls", "send_requests", "attachments",
-        "references_data", "conversation_runtime", "child_runs",
+        "references_data", "conversation_runtime", "context_trim_boundaries", "child_runs",
         "completion_inbox", "conversation_allowances", "agent_memory_changes")],
     ("child_details", "child", "child_runs", "id"),
     ("compaction_requests", "turn_id", "turns", "id"),
@@ -103,6 +103,8 @@ class Rewrite:
                 result[key] = {k: self(v) for k, v in item.items()}
             elif key == "knowledge":
                 result[key] = [re.sub(r"^/knowledge/([^/]+)", lambda m: "/knowledge/" + self(m[1]), v) for v in item]
+            elif key == "experienceFolder" and isinstance(item, str):
+                result[key] = re.sub(r"^/knowledge/([^/]+)", lambda m: "/knowledge/" + self(m[1]), item)
         return result
 
     def column(self, name, value):
@@ -115,7 +117,8 @@ class Rewrite:
         return value
 
 
-def copy_workspace(service, source: str, copy: str) -> dict[str, str]:
+def copy_workspace_db(service, source: str, copy: str) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """Copy SQLite rows on the DB owner thread and return (conversation_map, attachment_pairs)."""
     store, db = service.store, service.store.db
     rewrite = Rewrite(source, copy)
     rows: dict[str, list] = {}
@@ -160,14 +163,52 @@ def copy_workspace(service, source: str, copy: str) -> dict[str, str]:
                     if card["type"] == "changes":
                         for item in card["items"]:
                             item["reversible"] = False
-                        values[names.index("value")] = json.dumps(card,ensure_ascii=False)
+                        values[names.index("value")] = json.dumps(card, ensure_ascii=False)
                 db.execute(f"INSERT INTO {table} ({','.join(names)}) VALUES ({','.join('?' * len(names))})", values)
         # Work that was under way in the original goes on there only.
         store.recover(copied)
     for conversation in copied:
         store.seen(conversation)
 
-    folder = service.root / "attachments"
-    for row in rows["attachments"]:
-        shutil.copyfile(folder / row["id"], folder / rewrite(row["id"]))
-    return {row["id"]: rewrite(row["id"]) for row in rows["conversations"]}
+    conversations = {row["id"]: rewrite(row["id"]) for row in rows["conversations"]}
+    attachments = [(row["id"], rewrite(row["id"])) for row in rows["attachments"]]
+    return conversations, attachments
+
+
+def _ignore_temp_files(_directory: str, names: list[str]) -> set[str]:
+    return {name for name in names if name.endswith(".tmp") or ".tmp." in name}
+
+
+def _copy_if_present(src: str, dst: str) -> str:
+    try:
+        return shutil.copy2(src, dst, follow_symlinks=False)
+    except FileNotFoundError:
+        return dst
+
+
+def copy_workspace_files(root, conversations: dict[str, str], attachments: list[tuple[str, str]]) -> None:
+    """Copy attachments and per-conversation private files (intended to run in a worker thread)."""
+    folder = root / "attachments"
+    for old_id, new_id in attachments:
+        src = folder / old_id
+        if src.is_file():
+            shutil.copyfile(src, folder / new_id)
+    private = root / "files"
+    for old_cid, new_cid in conversations.items():
+        src_files = private / old_cid
+        if src_files.is_dir():
+            shutil.copytree(
+                src_files,
+                private / new_cid,
+                symlinks=True,
+                ignore=_ignore_temp_files,
+                copy_function=_copy_if_present,
+                ignore_dangling_symlinks=True,
+                dirs_exist_ok=True,
+            )
+
+
+def copy_workspace(service, source: str, copy: str) -> dict[str, str]:
+    conversations, attachments = copy_workspace_db(service, source, copy)
+    copy_workspace_files(service.root, conversations, attachments)
+    return conversations

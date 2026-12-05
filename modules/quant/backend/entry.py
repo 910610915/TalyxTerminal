@@ -279,7 +279,11 @@ async def read_object(input: i.ReadObject, call: Call) -> r.ObjectSummary | r.Ob
                           'params': {'shorts': True}},
                          {'kind': 'model', 'fromRun': '<runId>'},
                          {'kind': 'strategy', 'name': 'RSI reversion', 'code': '<the whole strategy.py>',
-                          'data': {'symbols': ['binance:BTC/USDT'], 'timeframe': '1d', 'start': '2022-01-01'}}])
+                          'data': {'symbols': ['binance:BTC/USDT'], 'timeframe': '1d', 'start': '2022-01-01'}},
+                         {'kind': 'strategy', 'name': 'EURUSD CFD', 'code': '<the whole strategy.py>',
+                          'data': {'symbols': ['mt5:MetaQuotes-Demo:EURUSD'], 'timeframe': '1h', 'start': '2024-01-01'},
+                          'run': {'capital': 10000, 'currency': 'USD', 'executionMode': 'ticks',
+                                  'exchange': {'leverage': 100, 'positionMode': 'hedge'}}}])
 async def create_object(input: i.NewObject, call: Call) -> r.ObjectSummary:
     """Create a strategy, factor, model, allocation or notebook and, in the same call, set its code, data, params, run,
     formula and libraryInputs (checked exactly as update_object checks them; nothing is created if they are refused).

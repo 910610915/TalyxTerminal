@@ -97,7 +97,7 @@ class ModuleProcess:
                i18n.LANGUAGE_ENV: i18n.language(), **self.supervisor.environment}
         self.started_at = time.monotonic()
         self.process, self.job = await spawn(
-            [self.python, "-B", "-X", "utf8", "-m", "talyx_sdk.process"], env=env, cwd=str(root),
+            [self.python, "-B", "-X", "utf8", "-m", "talyx_sdk.process"], allow_breakaway=True, env=env, cwd=str(root),
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         self.watcher = asyncio.create_task(self._watch(self.process))
 
@@ -188,6 +188,8 @@ class ModuleProcess:
 
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, pid: int) -> None:
         self.endpoint = endpoint = ModuleEndpoint(self, writer, pid)
+        if self.supervisor.on_connected is not None:
+            self.supervisor.on_connected(self)
         router = self.supervisor.router
         try:
             while True:
@@ -256,9 +258,10 @@ class ModuleProcess:
 
 class Supervisor:
     def __init__(self, router: Router, platform_root: Path, check_workspace: Callable[[str], None],
-                 on_change: Callable[[ModuleProcess], None], on_module_frame: Callable):
+                 on_change: Callable[[ModuleProcess], None], on_module_frame: Callable,
+                 on_connected: Callable[[ModuleProcess], None] | None = None):
         self.router, self.platform_root, self.check_workspace = router, platform_root, check_workspace
-        self.changed, self.on_module_frame = on_change, on_module_frame
+        self.changed, self.on_module_frame, self.on_connected = on_change, on_module_frame, on_connected
         self.processes: dict[str, ModuleProcess] = {}
         self.tokens: dict[str, ModuleProcess] = {}
         self.environment: dict[str, str] = {}

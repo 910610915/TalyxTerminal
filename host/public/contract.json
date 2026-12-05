@@ -386,6 +386,54 @@
     {}
    ]
   },
+  "network.proxy_configure": {
+   "description": "Save the platform's global outbound proxy settings, store optional password in Credential Manager,\nand immediately apply the new route across the Host and all running modules.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ProxyConfigureInput"
+   },
+   "output": {
+    "$ref": "#/$defs/ProxySettingsView"
+   }
+  },
+  "network.proxy_read": {
+   "description": "Read the platform's global outbound network proxy settings (never returns the stored password).",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/ProxySettingsView"
+   },
+   "examples": [
+    {}
+   ]
+  },
+  "network.test_proxy": {
+   "description": "Test outbound connectivity through the active (or provided) proxy route without falling back to direct.",
+   "effects": [
+    "external"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ProxyTestInput"
+   },
+   "output": {
+    "$ref": "#/$defs/ProxyTestResult"
+   }
+  },
   "notifications.channels": {
    "description": "The user's push channels (Telegram, Feishu, Discord); credentials are never returned.",
    "effects": [
@@ -1420,6 +1468,78 @@
     "type": "boolean"
    },
    "default": false
+  },
+  "proxyMode": {
+   "title": "Proxy mode",
+   "description": "Outbound network route for modules, notifications, and updates.",
+   "globalOnly": true,
+   "group": "Network",
+   "schema": {
+    "enum": [
+     "system",
+     "custom",
+     "direct"
+    ],
+    "type": "string"
+   },
+   "default": "system",
+   "options": {
+    "system": "Follow system proxy",
+    "custom": "Local proxy",
+    "direct": "Direct"
+   }
+  },
+  "proxyProtocol": {
+   "title": "Protocol",
+   "description": "Protocol spoken by the local forwarding proxy.",
+   "globalOnly": true,
+   "group": "Network",
+   "schema": {
+    "enum": [
+     "http",
+     "socks5"
+    ],
+    "type": "string"
+   },
+   "default": "http",
+   "options": {
+    "http": "HTTP",
+    "socks5": "SOCKS5"
+   }
+  },
+  "proxyHost": {
+   "title": "Host",
+   "description": "Local proxy host address, such as 127.0.0.1.",
+   "globalOnly": true,
+   "group": "Network",
+   "schema": {
+    "type": "string",
+    "maxLength": 255
+   },
+   "default": "127.0.0.1"
+  },
+  "proxyPort": {
+   "title": "Port",
+   "description": "Local proxy listening port, such as 7890.",
+   "globalOnly": true,
+   "group": "Network",
+   "schema": {
+    "type": "integer",
+    "maximum": 65535,
+    "minimum": 1
+   },
+   "default": 7890
+  },
+  "proxyUsername": {
+   "title": "Username",
+   "description": "Optional proxy authentication username.",
+   "globalOnly": true,
+   "group": "Network",
+   "schema": {
+    "type": "string",
+    "maxLength": 255
+   },
+   "default": ""
   }
  },
  "$defs": {
@@ -3495,6 +3615,342 @@
     "point"
    ],
    "title": "PointInput",
+   "type": "object"
+  },
+  "ProxyConfigureInput": {
+   "additionalProperties": false,
+   "properties": {
+    "mode": {
+     "enum": [
+      "system",
+      "custom",
+      "direct"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "protocol": {
+     "anyOf": [
+      {
+       "enum": [
+        "http",
+        "socks5"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Protocol"
+    },
+    "host": {
+     "anyOf": [
+      {
+       "maxLength": 255,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Host"
+    },
+    "port": {
+     "anyOf": [
+      {
+       "maximum": 65535,
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Port"
+    },
+    "username": {
+     "anyOf": [
+      {
+       "maxLength": 255,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Username"
+    },
+    "password": {
+     "anyOf": [
+      {
+       "maxLength": 2500,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Password"
+    },
+    "clearPassword": {
+     "default": false,
+     "title": "Clearpassword",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "mode"
+   ],
+   "title": "ProxyConfigureInput",
+   "type": "object"
+  },
+  "ProxySettingsView": {
+   "additionalProperties": false,
+   "properties": {
+    "mode": {
+     "enum": [
+      "system",
+      "custom",
+      "direct"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "protocol": {
+     "enum": [
+      "http",
+      "socks5"
+     ],
+     "title": "Protocol",
+     "type": "string"
+    },
+    "host": {
+     "title": "Host",
+     "type": "string"
+    },
+    "port": {
+     "title": "Port",
+     "type": "integer"
+    },
+    "username": {
+     "title": "Username",
+     "type": "string"
+    },
+    "passwordConfigured": {
+     "title": "Passwordconfigured",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "mode",
+    "protocol",
+    "host",
+    "port",
+    "username",
+    "passwordConfigured"
+   ],
+   "title": "ProxySettingsView",
+   "type": "object"
+  },
+  "ProxyTestInput": {
+   "additionalProperties": false,
+   "properties": {
+    "url": {
+     "anyOf": [
+      {
+       "maxLength": 500,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Url"
+    },
+    "mode": {
+     "anyOf": [
+      {
+       "enum": [
+        "system",
+        "custom",
+        "direct"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Mode"
+    },
+    "protocol": {
+     "anyOf": [
+      {
+       "enum": [
+        "http",
+        "socks5"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Protocol"
+    },
+    "host": {
+     "anyOf": [
+      {
+       "maxLength": 255,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Host"
+    },
+    "port": {
+     "anyOf": [
+      {
+       "maximum": 65535,
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Port"
+    },
+    "username": {
+     "anyOf": [
+      {
+       "maxLength": 255,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Username"
+    },
+    "password": {
+     "anyOf": [
+      {
+       "maxLength": 2500,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Password"
+    },
+    "clearPassword": {
+     "default": false,
+     "title": "Clearpassword",
+     "type": "boolean"
+    }
+   },
+   "title": "ProxyTestInput",
+   "type": "object"
+  },
+  "ProxyTestResult": {
+   "additionalProperties": false,
+   "properties": {
+    "ok": {
+     "title": "Ok",
+     "type": "boolean"
+    },
+    "mode": {
+     "enum": [
+      "system",
+      "custom",
+      "direct"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "route": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Route"
+    },
+    "latencyMs": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Latencyms"
+    },
+    "status": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Status"
+    },
+    "errorCode": {
+     "anyOf": [
+      {
+       "enum": [
+        "proxy_unreachable",
+        "proxy_auth_failed",
+        "timeout",
+        "config_error",
+        "network_error"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Errorcode"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    }
+   },
+   "required": [
+    "ok",
+    "mode",
+    "message"
+   ],
+   "title": "ProxyTestResult",
    "type": "object"
   },
   "Release": {

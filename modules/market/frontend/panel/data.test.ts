@@ -2,17 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 import type { ModuleContext } from "@talyx/sdk";
 import { datasetsOf, heldBySource, kindLabel, marketCall, readSeries, seriesOf, sourceOf, tasksOf, testResultOf, type DatasetRow, type JobRow, type Library, type LibraryRow, type SourceRow } from "./data";
 
-import { offersFor, starters, type Pickable } from "./GetDataDialog";
-
-it("only offers matches for the query currently in the Get data input", () => {
-  const apple: Pickable = { id: "apple", label: "AAPL", detail: "Apple", count: 1, market: "us", target: { symbol: "AAPL" } };
-  const reply = { query: "AAPL", items: [apple] };
-  expect(offersFor(" AAPL ", reply, [])).toEqual([apple]);
-  expect(offersFor("QAXYYUNLISTED", reply, [])).toEqual([]);
-  expect(offersFor("AAPL", reply, [apple])).toEqual([]);
-  expect(offersFor("", reply, [])).toEqual(starters);
-});
-
 const row = (symbol: string, extra: Partial<LibraryRow> = {}): LibraryRow => ({
   instrumentId: `vi2_${symbol}`, symbol, venue: "US", kind: "ohlcv", timeframe: "1d", priceBasis: "last", rows: 252, first: "2024-01-02", last: "2024-12-31", gaps: 0,
   bytes: 9000, source: "yfinance", status: "current", name: `${symbol} Inc.`, delistedAt: null, importId: null, former: null, ...extra,
@@ -51,7 +40,10 @@ describe("the Market panel's rows from Market's library", () => {
       return { ok: true, json: async () => ({ series: { columns, rows: page.map(item => columns.map(name => item[name])) }, next: value.offset + 2 < all.length ? value.offset + 2 : null }) };
     } } } as unknown as ModuleContext;
     const rows = await readSeries(ctx, { dataset: "US|ohlcv|1d" });
-    expect(asked).toEqual([{ op: "library", dataset: "US|ohlcv|1d", offset: 0 }, { op: "library", dataset: "US|ohlcv|1d", offset: 2 }]);
+    expect(asked).toEqual([
+      { op: "library", language: "en", dataset: "US|ohlcv|1d", offset: 0 },
+      { op: "library", language: "en", dataset: "US|ohlcv|1d", offset: 2 },
+    ]);
     const series = seriesOf(rows, library, { yfinance: "Yahoo Finance" }, new Set());
     expect(series.map(item => item.code)).toEqual(["AAPL", "MSFT", "SIVB"]);
     const sivb = series.find(item => item.code === "SIVB")!;

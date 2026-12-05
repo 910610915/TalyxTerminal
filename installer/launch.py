@@ -48,7 +48,17 @@ def _configure_stdio(log: Path):
     return log_handle
 
 
-def main(data):
+def _notify_exit_failure(log: Path, *, is_pythonw: bool, started: bool, quitting: bool) -> None:
+    """Distinguish startup failure from post-startup exit failure; never show 'could not start' on user quit."""
+    if not is_pythonw:
+        return
+    if not started:
+        ctypes.windll.user32.MessageBoxW(None, f"TALYX could not start. See {log}", "TALYX", 16)
+    elif not quitting:
+        ctypes.windll.user32.MessageBoxW(None, f"TALYX exited unexpectedly. See {log}", "TALYX", 16)
+
+
+def main(data, *, on_ready=None):
     os.chdir(ROOT)
     os.environ.update(
         TALYX_DATA_DIR=str(data),
@@ -68,35 +78,48 @@ def main(data):
         LoginStartup(data).configure(False)
         return
     if HostInstance.running(data):
-        desktop()
+        desktop(on_ready=on_ready)
         return
     backend_port = pick_backend_port()
     url = f"http://127.0.0.1:{backend_port}/"
     sys.argv.extend(["--ui-url", url, "--backend-port", str(backend_port)])
-    desktop()
+    desktop(on_ready=on_ready)
 
 
-if __name__ == "__main__":
-    data, desktop_args = launch_arguments(sys.argv[1:])
+def run_launcher(argv):
+    data, desktop_args = launch_arguments(argv)
     data.mkdir(parents=True, exist_ok=True)
     log = data / "desktop.log"
     is_pythonw = Path(sys.executable).name.lower() == "pythonw.exe"
     log_handle = _configure_stdio(log)
+    lifecycle = {"started": False, "desktop": None}
+
+    def on_ready(desktop_instance):
+        lifecycle["started"] = True
+        lifecycle["desktop"] = desktop_instance
+
     try:
         sys.argv[1:] = desktop_args
-        main(data)
+        main(data, on_ready=on_ready)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
-        if code and is_pythonw:
-            ctypes.windll.user32.MessageBoxW(None, f"TALYX could not start. See {log}", "TALYX", 16)
+        if code:
+            desktop_instance = lifecycle["desktop"]
+            quitting = bool(desktop_instance is not None and desktop_instance.quitting)
+            _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"], quitting=quitting)
         raise
     except Exception:
         traceback.print_exc()
         if log_handle is not None:
             log_handle.flush()
-        if is_pythonw:
-            ctypes.windll.user32.MessageBoxW(None, f"TALYX could not start. See {log}", "TALYX", 16)
+        desktop_instance = lifecycle["desktop"]
+        quitting = bool(desktop_instance is not None and desktop_instance.quitting)
+        _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"], quitting=quitting)
         sys.exit(1)
     finally:
         if log_handle is not None:
             log_handle.close()
+
+
+if __name__ == "__main__":
+    run_launcher(sys.argv[1:])

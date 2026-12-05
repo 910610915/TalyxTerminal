@@ -145,7 +145,28 @@ export class ChartFeed {
     let data = this.indicators.get(item.instanceId);
     if (item.op === "replace" || !data) {
       // Every replace names behindChart and noScale; rows without a replace before them have no meta, so they draw nothing.
-      const next = { meta: item.meta ?? data?.meta ?? [], values: item.values, colors: item.colors, drawings: item.drawings ?? null,
+      let values = item.values;
+      let colors = item.colors;
+      const barCount = this.bars.time.length;
+      if (
+        barCount > 0
+        && item.time.length > 0
+        && (item.time.length !== barCount || item.time[0] !== this.bars.time[0])
+      ) {
+        const alignedValues: Record<string, (number | null)[]> = {};
+        const alignedColors: Record<string, unknown[]> = {};
+        for (const id of Object.keys(item.values)) alignedValues[id] = new Array(barCount).fill(null);
+        for (const id of Object.keys(item.colors)) alignedColors[id] = new Array(barCount).fill("na");
+        for (let row = 0; row < item.time.length; row++) {
+          const index = this.rowOf(item.time[row]);
+          if (index < 0) continue;
+          for (const [id, col] of Object.entries(item.values)) alignedValues[id][index] = col[row];
+          for (const [id, col] of Object.entries(item.colors)) alignedColors[id][index] = col[row];
+        }
+        values = alignedValues;
+        colors = alignedColors;
+      }
+      const next = { meta: item.meta ?? data?.meta ?? [], values, colors, drawings: item.drawings ?? null,
         behindChart: item.behindChart ?? data?.behindChart ?? false, noScale: item.noScale ?? data?.noScale ?? false };
       // In place, so an indicator view built on this object sees the new rows when it rebuilds.
       if (data) Object.assign(data, next); else this.indicators.set(item.instanceId, next);
@@ -156,12 +177,16 @@ export class ChartFeed {
       for (const column of [...Object.values(data.values), ...Object.values(data.colors)]) column.length = item.start!;
     }
     let from = item.op === "splice" ? item.start! : this.bars.time.length;
+    let applied = false;
     for (let row = 0; row < item.time.length; row++) {
       const index = this.rowOf(item.time[row]);
+      if (index < 0) continue;
+      applied = true;
       from = Math.min(from, index);
       for (const [id, values] of Object.entries(item.values)) (data.values[id] ??= [])[index] = values[row];
       for (const [id, colors] of Object.entries(item.colors)) (data.colors[id] ??= [])[index] = colors[row];
     }
+    if (!applied && !item.meta && !item.drawings && !item.drawingChanges) return;
     if (item.meta) data.meta = item.meta;
     if (item.drawings) data.drawings = item.drawings;
     if (item.drawingChanges && data.drawings) data.drawings = withDrawingChanges(data.drawings, item.drawingChanges);
@@ -176,20 +201,25 @@ export class ChartFeed {
       if (data) Object.assign(data, { value: item.value, priceFormat: item.priceFormat! });
       else this.comparisons.set(item.comparisonId, { value: item.value, priceFormat: item.priceFormat! });
     } else {
-      const data = this.comparisons.get(item.comparisonId)!;
+      const data = this.comparisons.get(item.comparisonId);
+      if (!data) return;
       from = this.bars.time.length;
+      let applied = false;
       for (let row = 0; row < item.time.length; row++) {
         const index = this.rowOf(item.time[row]);
+        if (index < 0) continue;
+        applied = true;
         data.value[index] = item.value[row];
         from = Math.min(from, index);
       }
+      if (!applied) return;
     }
     this.emit({ kind: "comparison", id: item.comparisonId, replace: item.op === "replace", from });
   }
 
   dropIndicator(id: string): void { this.indicators.delete(id); }
 
-  /** Rows line up one to one with the bars; binary search avoids O(N^2) on chunked 30k-bar replaces. */
+  /** Rows line up one to one with the bars; binary search avoids O(N^2) on chunked 30k-bar replaces (-1 if stale/out-of-window). */
   private rowOf(time: number): number {
     const times = this.bars.time;
     let low = 0, high = times.length - 1;
@@ -200,7 +230,7 @@ export class ChartFeed {
       if (value < time) low = mid + 1;
       else high = mid - 1;
     }
-    throw new Error("An indicator row has no bar at its time");
+    return -1;
   }
 }
 

@@ -62,7 +62,7 @@ export interface Instrument {
    * How the instrument is shown: TradingView-style (BTCUSDT, BTCUSDT.P, BTCUSDTZ2026; listings keep their code). Presentation only; identity is instrumentId.
    */
   displaySymbol: string;
-  marketType: "spot" | "swap" | "future" | "option" | "unknown";
+  marketType: "spot" | "swap" | "future" | "option" | "cfd" | "unknown";
   assetClass:
     | "crypto"
     | "equity"
@@ -124,6 +124,7 @@ export interface SeriesId {
     | "ohlcv"
     | "reference"
     | "ticker"
+    | "quotes"
     | "trades"
     | "order_book"
     | "funding_rate"
@@ -202,6 +203,11 @@ export interface Bar {
    * Exact decimal, no exponent or binary floating point conversion
    */
   volume: string;
+  turnover?: Decimal | null;
+  buyVolume?: Decimal | null;
+  sellVolume?: Decimal | null;
+  delta?: Decimal | null;
+  poc?: Decimal | null;
   closed: boolean;
 }
 /**
@@ -221,6 +227,12 @@ export interface BarColumns {
   low: Decimal[];
   close: Decimal[];
   volume: (Decimal | null)[];
+  turnover?: (Decimal | null)[] | null;
+  buyVolume?: (Decimal | null)[] | null;
+  sellVolume?: (Decimal | null)[] | null;
+  delta?: (Decimal | null)[] | null;
+  poc?: (Decimal | null)[] | null;
+  spread?: (Decimal | null)[] | null;
 }
 /**
  * This interface was referenced by `Vocabulary`'s JSON-Schema

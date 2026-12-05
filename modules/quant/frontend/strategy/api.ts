@@ -5,12 +5,13 @@ import { at, route } from "../types";
 import type { DataSettings, ParamValue, RunState } from "../objects";
 import type { PlotFigure } from "../chart/Plot";
 
-export type Kind = "perpetual" | "spot" | "stock" | "mixed";
+export type Kind = "perpetual" | "spot" | "stock" | "cfd" | "mixed";
 export interface RunSettings {
   capital: number; currency?: string; maxPosition: number; reportCurrency?: string; accounts?: {venue: string; balances: string[]}[];
+  executionMode?: "ticks" | "m1" | "bars";
   exchange: {leverage: number; maxLeverage: number | null; marginModel: "leveraged" | "standard"; liquidation: boolean; maintenancePct: number; stopTrigger: "last" | "mark" | "index"; positionMode: "oneway" | "hedge"};
   limitThroughTicks: number;
-  costs: {feePct?: number | null; makerPct?: number | null; commissionBps?: number | null; feeSource?: string; halfSpreadBps: number; impact: number; volumeCapPct: number | null; funding?: boolean; borrowPct?: number};
+  costs: {feePct?: number | null; makerPct?: number | null; commissionBps?: number | null; commissionPerLot?: number | null; feeSource?: string; halfSpreadBps: number; impact: number; volumeCapPct: number | null; funding?: boolean; borrowPct?: number};
   fill: "nextOpen" | "nextClose"; shorting: "allowed" | "off"; halted?: "keep" | "close";
   benchmark: {kind: "hold" | "symbol" | "equal" | "none"; symbol?: string}; riskFree: {basis: "irx" | "zero" | "fixed"; pct?: number}; heldOutFrom: string | null;
 }
@@ -49,7 +50,7 @@ export interface Rebalance {
   orders: {name: string; side: string; qty: number; filled: number; price: number | null; status: string; reason: string | null}[];
 }
 export interface HeldPart { cagr: number | null; maxDrawdown: number | null; sharpe: number | null; overBenchmark: number | null; costsAYear: number | null; trades: number }
-export interface Costs { fees: number; spread: number; impact: number; funding: number; borrow: number; total: number; gross: number; net: number; incomplete: {instrument: string; from: number; to: number; reason: string | null}[] }
+export interface Costs { fees: number; spread: number; impact: number; funding: number; borrow: number; swap?: number; total: number; gross: number; net: number; incomplete: {instrument: string; from: number; to: number; reason: string | null}[] }
 /** What the page opens a run with (`StrategyViews.page_run`): the numbers, checks, notes and the main figure; the trades, orders, log and rebalances are read a page at a time. */
 export interface StrategyWork {
   kind: "single" | "multi"; currency: string; capital: number; annualization: number; riskFree: {basis: string; label: string; meanPct?: number; unavailable?: string}; benchmarkLabel: string; stats: Stats;
@@ -69,7 +70,10 @@ export interface ResultsView { runId: string; compared?: {runId: string; number:
 export interface Page<T> { rows: T[]; total: number; offset: number; nextOffset: number | null }
 export interface InputCard {
   name: string; kind: "factor" | "model" | "run"; fromModelRun?: {runId: string; number: number; model: string}; line: number | null; file: string | null; pinned: {versionId: string; version?: number; publishedAt?: number; trainedTo?: string};
-  newer?: {versionId: string; version: number; publishedAt?: number}; fromRun: string | null; retired?: boolean; reads?: "values"; pickedOn?: string | null; changedSince?: string; previous?: {version: number}; unavailable?: string;
+  newer?: {versionId: string; version: number; publishedAt?: number}; fromRun: string | null; retired?: boolean; stopped?: boolean; allStopped?: boolean;
+  availableVersions?: {versionId: string; version: number; state: string; archivedAt: number | null}[];
+  reads?: "values"; pickedOn?: string | null; changedSince?: string; previous?: {version: number}; unavailable?: string;
+  signalIntervalDays?: number | null;
 }
 
 export const strategyApi = (ctx: ModuleContext) => ({

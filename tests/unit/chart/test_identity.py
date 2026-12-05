@@ -9,11 +9,20 @@ from talyx_sdk.process import Caller
 
 from modules.chart.backend import actions
 from modules.chart.backend.app import ChartApp
-from modules.chart.backend.wire import ChartCreate, ScreenSave, WatchlistCreate
+from modules.chart.backend.wire import ChartCreate
 from tests.unit.chart.fake_market import BTC, ETH, FakeMarket, series_of
 from tests.unit.chart.test_chart_flow import commit
+from vocabulary.identity import instrument_id
 from vocabulary.instruments import MarketInstrument
 
+BTC_PERP = {
+    **BTC,
+    "symbol": "BTC/USDT:USDT",
+    "displaySymbol": "BTC/USDT:USDT",
+    "marketType": "swap",
+    "contractOrientation": "linear",
+}
+BTC_PERP["instrumentId"] = instrument_id(BTC_PERP)
 AAPL = MarketInstrument(identityVersion=2, instrumentId="vi2_" + "a" * 32, venueId="US", symbol="AAPL",
                         displaySymbol="AAPL", marketType="spot", assetClass="equity", securityType="common_stock",
                         calendarId="XNYS", currency="USD", adjustmentEligible=True).to_dict()
@@ -25,7 +34,7 @@ class RecordingMarket(FakeMarket):
     """Remembers the series of every history read (screens read through ``data.read``)."""
 
     def __init__(self):
-        super().__init__(instruments=(BTC, ETH, AAPL))
+        super().__init__(instruments=(BTC, ETH, BTC_PERP, AAPL))
         self.read_series: list[dict] = []
 
     async def read(self, value):
@@ -59,8 +68,14 @@ def test_criterion_8_a_drawing_stays_with_its_symbol_and_price_basis(tmp_path):
         assert state["document"]["drawings"][state["drawingGroup"]][0]["points"] == [{"time": 1_000, "price": 100}]
         state = await app.commit("w1", commit(chart, 5, {"type": "selection.set", "timeframe": "1h"}))
         assert shown(state) == ["d1"]  # another timeframe of the same symbol: the same drawings
-        state = await app.commit("w1", commit(chart, 6, {"type": "selection.set", "priceBasis": "mark"}))
+
+        perp = await app.create_chart("w1", ChartCreate(instrumentId=BTC_PERP["instrumentId"], timeframe="1h"))
+        state = await app.commit("w1", commit(perp["chartId"], 1, drawing("d_perp", 1_500, 105)))
+        assert shown(state) == ["d_perp"]
+        state = await app.commit("w1", commit(perp["chartId"], 2, {"type": "selection.set", "priceBasis": "mark"}))
         assert shown(state) == []  # the mark price is another series of drawings (TradingView)
+        state = await app.commit("w1", commit(perp["chartId"], 3, {"type": "selection.set", "priceBasis": "last"}))
+        assert shown(state) == ["d_perp"]
 
         stock = await app.create_chart("w1", ChartCreate(instrumentId=AAPL["instrumentId"], timeframe="1d"))
         state = await app.commit("w1", commit(stock["chartId"], 1, drawing("d3", 3_000, 180)))
@@ -71,32 +86,25 @@ def test_criterion_8_a_drawing_stays_with_its_symbol_and_price_basis(tmp_path):
     asyncio.run(main())
 
 
-def test_criterion_8_chart_watchlist_alert_and_screen_read_a_symbol_on_the_same_series(tmp_path):
+def test_criterion_8_chart_and_watchlist_alert_read_a_symbol_on_the_same_series(tmp_path):
     async def main():
         market = RecordingMarket()
         market.histories[AAPL["instrumentId"]] = [
             {"time": 1_700_000_000_000 + index * 60_000, "open": 10.0, "high": 12.0, "low": 9.0, "close": 11.0,
              "volume": 5.0} for index in range(5)]
+        listed = market.add_watchlist("w1", "L", [{"id": "s1", "name": "", "members": [{"instrument": AAPL}]}])
         app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
-        app.store.put_object("seeded", {"id": "w1"}, "w1")
         app.workspace_opened("w1")
         await app.opening["w1"]
 
         chart = await app.create_chart("w1", ChartCreate(instrumentId=AAPL["instrumentId"], timeframe="1d"))
-        listed = await app.create_watchlist("w1", WatchlistCreate.model_validate({"name": "L", "sections": [
-            {"id": "s1", "name": "", "members": [{"instrument": AAPL}]}]}))
         await call(app, "write_alert", {"operation": {"op": "create", "target": {
             "watchlistId": listed["id"], "timeframe": "1d"}, "conditions": ABOVE_ONE}})
         watched = await market.session(AAPL["instrumentId"])
-        screen = await app.save_screen("w1", ScreenSave.model_validate({"spec": {
-            "name": "S", "scope": {"kind": "instruments", "instruments": [AAPL]}, "timeframe": "1d",
-            "conditions": ABOVE_ONE}}))
-        app.screens.run("w1", screen["id"])
-        await app.screens.runs[screen["id"]]
 
         default = series_of(AAPL, "1d")
         assert default["adjustment"] == "split"  # Market's default for US stocks
-        assert chart["document"]["series"] == watched.params["series"] == market.read_series[-1] == default
+        assert chart["document"]["series"] == watched.params["series"] == default
         await app.close()
     asyncio.run(main())
 

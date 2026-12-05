@@ -22,6 +22,7 @@ from .store import DocumentStore, SeriesKey, SeriesStore, Spans
 class Actions:
     def __init__(self, documents: DocumentStore, store: SeriesStore):
         self.documents, self.store = documents, store
+        self.on_commit = None
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
         # instrument -> (actions revision, daily pointer revision, factors): a live bar's adjustment reads no file.
@@ -55,6 +56,8 @@ class Actions:
                    "spans": Spans.add(old["spans"], start, end, "have"), "source": source,
                    "revision": max(old["revision"] + 1, revision) if changed else old["revision"]}
             self.documents.write(instrument_id, doc)
+            if changed and self.on_commit is not None:
+                self.on_commit(instrument_id)
             return changed
 
     def missing(self, instrument_id: str, start: int, end: int) -> list[tuple[int, int]]:

@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { TxButton, TxDialog, TxEmpty, TxIconButton, TxSearch, type ModuleContext } from "@talyx/sdk";
 import { commit, message, openOverlay, openSource, refreshCatalog, store, toggleFavorite, useStore } from "../store";
 import { PRICE_PANE, type CatalogEntry, type IndicatorInput, type Scalar } from "../wire";
+import { useInstrumentCapabilities } from "../chart/capabilities";
 
 const key = (entry: CatalogEntry) => `${entry.source}:${entry.id}`;
 const fresh = (prefix: string) => `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
@@ -32,7 +33,18 @@ export function addIndicator(ctx: ModuleContext, chartId: string, entry: Catalog
 
 export function IndicatorsDialog({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const entries = useStore(state => state.catalog);
-  const catalog = useMemo(() => entries?.map(displayIndicator) ?? null, [entries]);
+  const activeChartId = useStore(state => state.layouts[panelId]?.active);
+  const instrumentId = useStore(state => activeChartId ? state.charts[activeChartId]?.chart?.document.instrument.instrumentId : undefined);
+  const caps = useInstrumentCapabilities(ctx, instrumentId);
+  const allowHeatmap = caps.orderBook;
+  const catalog = useMemo(
+    () => entries?.filter(entry =>
+      !(entry.source === "builtin" && entry.id === "footprint")
+      && !(entry.source === "builtin" && entry.id === "cumulative_volume_delta")
+      && !(entry.source === "builtin" && entry.id === "liquidity_heatmap" && !allowHeatmap),
+    ).map(displayIndicator) ?? null,
+    [entries, allowHeatmap],
+  );
   const favorites = useStore(state => state.layouts[panelId].favorites.indicators);
   // The folder is read again on opening: an indicator put there by hand (or changed outside TALYX) shows without a reload.
   useEffect(() => { refreshCatalog(ctx).catch(error => store.setState({ workspaceError: message(error) })); }, [ctx]);

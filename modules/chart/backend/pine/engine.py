@@ -495,6 +495,9 @@ class PineEngine:
             worker.start(instance)
         elif instance.output is not None:
             listener(instance.replace())
+            forming = instance.output.get("forming")
+            if forming is not None:
+                listener(dict(forming))
         elif instance.error is not None:
             listener(instance.error)
         instance.listeners.append(listener)

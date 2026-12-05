@@ -183,21 +183,12 @@ def test_a_cold_read_gives_the_charts_values_once_market_has_filled_the_window(t
     asyncio.run(main())
 
 
-def test_alerts_watchlists_and_screens_through_their_actions(tmp_path):
+def test_alerts_through_their_actions(tmp_path):
     async def main():
         market, app = opened(tmp_path)
         market.histories = {BTC["instrumentId"]: bars(300, 3), ETH["instrumentId"]: bars(300, 4)}
-        created = await call(app, "write_watchlist", {"operation": {"op": "create", "name": "Majors", "sections": [
-            {"name": "Crypto", "symbols": ["okx:BTC/USDT"]}]}})
-        watchlist_id = created["watchlist"]["id"]
-        updated = await call(app, "write_watchlist", {"operation": {"op": "update", "watchlistId": watchlist_id,
-                                                                    "revision": 1, "add": [{"symbol": "okx:ETH/USDT"}]}})
-        assert updated["watchlist"]["sections"] == [{"name": "Crypto", "members": 2}]
-        one = await call(app, "read_watchlist", {"view": "one", "watchlistId": watchlist_id})
-        assert [(row["symbol"], row["quote"]["price"]) for row in one["members"]] == [
-            ("okx:BTC/USDT", "101.5"), ("okx:ETH/USDT", "101.5")]
-        await raises("conflict", call(app, "write_watchlist", {"operation": {
-            "op": "update", "watchlistId": watchlist_id, "revision": 1, "remove": ["okx:ETH/USDT"]}}))
+        wl = market.add_watchlist("w1", "Majors", [{"id": "s1", "name": "Crypto", "members": [{"instrument": BTC}, {"instrument": ETH}]}])
+        watchlist_id = wl["id"]
 
         alert = (await call(app, "write_alert", {"operation": {"op": "create", "target": {
             "symbol": "okx:BTC/USDT", "timeframe": "1m"}, "conditions": [
@@ -223,27 +214,6 @@ def test_alerts_watchlists_and_screens_through_their_actions(tmp_path):
         await call(app, "write_alert", {"operation": {"op": "delete", "alertId": own["id"]}})
         await call(app, "write_alert", {"operation": {"op": "delete", "alertId": alert["id"]}})
         assert (await call(app, "read_alert", {"view": "log"}))["events"] == []
-
-        saved = (await call(app, "write_screen", {"operation": {"op": "save", "name": "Above my SMA", "scope": {
-            "watchlistId": watchlist_id}, "timeframe": "1m", "conditions": [
-            {"left": {"kind": "price"}, "op": "greater",
-             "right": {"kind": "indicator", "name": "my_sma.py", "output": "sma"}}]}}))["screen"]
-        assert saved["conditions"][0]["right"]["source"] == "user"
-        ran = await call(app, "write_screen", {"operation": {"op": "run", "screenId": saved["id"]}})
-        assert ran["screen"]["lastRun"]["state"] == "completed" and ran["screen"]["lastRun"]["total"] == 2
-        rows = await call(app, "read_screen", {"view": "one", "screenId": saved["id"]})
-        assert {row["symbol"] for row in rows["rows"]} == {"okx:BTC/USDT", "okx:ETH/USDT"}
-        assert sorted(ran["matched"]) == sorted(row["symbol"] for row in rows["rows"] if row["matched"])
-
-        # cancelling the run's platform task cancels the run
-        market.read_gate = asyncio.Event()
-        task = asyncio.ensure_future(call(app, "write_screen", {"operation": {"op": "run", "screenId": saved["id"]}}))
-        while not app.screens.runs:  # the run started and waits on Market's read
-            await asyncio.sleep(0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert app.screens.get("w1", saved["id"])["lastRun"]["state"] == "cancelled"
         await app.close()
     asyncio.run(main())
 
@@ -252,8 +222,7 @@ def test_tool_definitions_stay_small():
     """What AI reads of each action (its contract entry) stays small."""
     contract = json.loads((ROOT / "modules/chart/public/contract.json").read_text(encoding="utf-8"))
     assert set(contract["actions"]) == {"read_chart", "read_data", "write_chart", "read_indicator", "read_alert",
-                                        "write_alert", "read_watchlist", "write_watchlist", "read_screen",
-                                        "write_screen", "restart_indicators", "retry_alert_save", "write_indicator", "backfill_chart",
+                                        "write_alert", "restart_indicators", "retry_alert_save", "write_indicator", "backfill_chart",
                                         "export_chart", "replay_chart", "write_template"}
     assert all(len(json.dumps(spec, ensure_ascii=False)) <= 9_000 for spec in contract["actions"].values())
 

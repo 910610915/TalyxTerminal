@@ -1,0 +1,572 @@
+/* Market Events page: high-density 7-day macro/earnings calendar table on the left,
+   clean timeline news/filings stream and slide-over reader on the right.
+   Uses only --tx-* design tokens and adapts cleanly across full-width and half-screen layouts. */
+
+.mkb-ev2 {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.16fr) minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.mkb-ev2-pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+.mkb-ev2-pane + .mkb-ev2-pane {
+  border-left: var(--tx-hairline) solid var(--tx-line);
+}
+
+/* ── Section 2-row compact toolbars (never clips horizontally) ── */
+.mkb-ev2-head {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-1-half);
+  padding: var(--tx-space-1-half) var(--tx-pad);
+  border-bottom: var(--tx-hairline) solid var(--tx-line);
+}
+
+.mkb-ev2-bar-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--tx-space-1-half) var(--tx-space-2);
+  min-width: 0;
+}
+
+.mkb-ev2-bar-row h3 {
+  margin: 0;
+  font-size: var(--tx-size-lg);
+  font-weight: var(--tx-weight-strong);
+  letter-spacing: var(--tx-tracking-tight);
+  white-space: nowrap;
+  color: var(--tx-text);
+  margin-right: var(--tx-space-half);
+}
+
+.mkb-ev2-bar-end {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--tx-space-1-half) var(--tx-space-2);
+  min-width: 0;
+}
+
+.mkb-ev2-search {
+  flex: 1 1 112px;
+  min-width: 96px;
+}
+
+.mkb-ev2-search .tx-input {
+  height: var(--tx-button-sm);
+  width: 100%;
+}
+
+.mkb-ev2-note {
+  color: var(--tx-text-3);
+  font-size: var(--tx-size-xs);
+  white-space: nowrap;
+}
+
+/* ── Scrollable bodies ── */
+.mkb-ev2-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.mkb-ev2-empty-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--tx-space-2);
+  padding: var(--tx-space-8) var(--tx-pad);
+}
+
+/* ── Left pane: pure high-density calendar table with fixed column grid so empty future cells never shift ── */
+.mkb-ev2-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: var(--tx-size);
+}
+
+.mkb-ev2-cg-time { width: 56px; }
+.mkb-ev2-cg-region { width: 46px; }
+.mkb-ev2-cg-imp { width: 44px; }
+.mkb-ev2-cg-event { width: auto; }
+.mkb-ev2-cg-val { width: 76px; }
+
+.mkb-ev2-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 28px;
+  padding: 0 var(--tx-space-2);
+  background: var(--tx-panel);
+  border-bottom: var(--tx-hairline) solid var(--tx-line-2);
+  font-size: var(--tx-size-xs);
+  font-weight: var(--tx-weight);
+  color: var(--tx-text-3);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.mkb-ev2-table th:first-child,
+.mkb-ev2-table td:first-child {
+  padding-left: var(--tx-pad);
+}
+
+.mkb-ev2-table th:last-child,
+.mkb-ev2-table td:last-child {
+  padding-right: var(--tx-pad);
+}
+
+.mkb-ev2-table th.col-num,
+.mkb-ev2-table td.col-num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.mkb-ev2-table td {
+  height: 30px;
+  padding: var(--tx-space-1) var(--tx-space-2);
+  border-bottom: var(--tx-hairline) solid var(--tx-white-035);
+  vertical-align: middle;
+}
+
+.mkb-ev2-table tbody tr.mkb-ev2-row:hover {
+  background: var(--tx-white-025);
+}
+
+/* Day group divider row */
+.mkb-ev2-table tr.mkb-ev2-day td {
+  height: 28px;
+  padding-top: var(--tx-space-2);
+  padding-bottom: var(--tx-space-1);
+  background: var(--tx-card);
+  border-top: var(--tx-hairline) solid var(--tx-line);
+  border-bottom: var(--tx-hairline) solid var(--tx-line);
+  font-size: var(--tx-size-xs);
+  font-weight: var(--tx-weight-medium);
+  color: var(--tx-text-2);
+  letter-spacing: var(--tx-tracking);
+}
+
+.mkb-ev2-table tr.mkb-ev2-day:first-child td {
+  border-top: 0;
+}
+
+.mkb-ev2-table tr.mkb-ev2-day[data-today] td {
+  color: var(--tx-text);
+}
+
+/* Current time hairline divider */
+.mkb-ev2-table tr.mkb-ev2-now td {
+  height: 18px;
+  padding: 0 var(--tx-pad);
+  border-bottom: 0;
+}
+
+.mkb-ev2-now-line {
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-2);
+  color: var(--tx-ember-text);
+  font-size: var(--tx-size-2xs);
+}
+
+.mkb-ev2-now-line::after {
+  content: "";
+  flex: 1;
+  height: var(--tx-hairline);
+  background: var(--tx-ember-40);
+}
+
+/* Calendar columns */
+.mkb-ev2-col-time {
+  white-space: nowrap;
+  color: var(--tx-text-2);
+  font-size: var(--tx-size-sm);
+}
+
+.mkb-ev2-row[data-out] .mkb-ev2-col-time {
+  color: var(--tx-text-3);
+}
+
+.mkb-ev2-col-region {
+  white-space: nowrap;
+  color: var(--tx-text-2);
+  font-size: var(--tx-size-xs);
+  font-family: var(--tx-font-mono);
+  letter-spacing: var(--tx-tracking-tight);
+}
+
+.mkb-ev2-col-imp {
+  white-space: nowrap;
+}
+
+/* Restrained 1-3 vertical importance bars */
+.mkb-ev2-imp {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+  vertical-align: middle;
+}
+
+.mkb-ev2-imp i {
+  display: block;
+  width: 2.5px;
+  border-radius: 1px;
+  background: var(--tx-white-10);
+}
+
+.mkb-ev2-imp i:nth-child(1) { height: 5px; }
+.mkb-ev2-imp i:nth-child(2) { height: 8px; }
+.mkb-ev2-imp i:nth-child(3) { height: 11px; }
+
+.mkb-ev2-imp[data-level="1"] i:nth-child(1),
+.mkb-ev2-imp[data-level="2"] i:nth-child(-n+2) {
+  background: var(--tx-text-2);
+}
+
+.mkb-ev2-imp[data-level="3"] i {
+  background: var(--tx-ember);
+}
+
+.mkb-ev2-col-event {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--tx-text);
+}
+
+.mkb-ev2-row[data-w="1"] .mkb-ev2-col-event {
+  color: var(--tx-text-2);
+}
+
+.mkb-ev2-row[data-w="3"] .mkb-ev2-col-event {
+  font-weight: var(--tx-weight-medium);
+}
+
+.mkb-ev2-event-sub {
+  margin-left: var(--tx-space-1-half);
+  font-size: var(--tx-size-xs);
+  font-weight: var(--tx-weight);
+  color: var(--tx-text-3);
+}
+
+.mkb-ev2-reaction {
+  margin-left: var(--tx-space-2);
+  font-size: var(--tx-size-xs);
+  font-weight: var(--tx-weight);
+  color: var(--tx-text-3);
+}
+
+.mkb-ev2-reaction .mkb-num {
+  margin-left: var(--tx-space-1);
+}
+
+.mkb-ev2-sym {
+  cursor: pointer;
+  color: var(--tx-text);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.mkb-ev2-sym b {
+  font-family: var(--tx-font-mono);
+  font-weight: var(--tx-weight-strong);
+  letter-spacing: var(--tx-tracking-tight);
+}
+
+.mkb-ev2-sym:hover b {
+  color: var(--tx-ember-text);
+}
+
+/* Numeric figure columns: fixed width with graceful ellipsis so future rows align strictly with historical rows */
+.mkb-ev2-col-val {
+  min-width: 68px;
+  font-size: var(--tx-size-sm);
+  color: var(--tx-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mkb-ev2-col-val.is-actual {
+  color: var(--tx-text);
+  font-weight: var(--tx-weight-medium);
+}
+
+.mkb-ev2-col-val.is-empty {
+  color: var(--tx-text-4);
+}
+
+/* ── Right pane: timeline news & filings stream ── */
+.mkb-ev2-sday {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: var(--tx-space-1-half) var(--tx-pad);
+  background: var(--tx-card);
+  border-top: var(--tx-hairline) solid var(--tx-line);
+  border-bottom: var(--tx-hairline) solid var(--tx-line);
+  font-size: var(--tx-size-xs);
+  font-weight: var(--tx-weight-medium);
+  color: var(--tx-text-2);
+}
+
+.mkb-ev2-sday:first-child {
+  border-top: 0;
+}
+
+.mkb-ev2-sday[data-today] {
+  color: var(--tx-text);
+}
+
+.mkb-ev2-item {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  column-gap: var(--tx-space-2-half);
+  align-items: baseline;
+  padding: var(--tx-space-2) var(--tx-pad);
+  border-bottom: var(--tx-hairline) solid var(--tx-white-035);
+  cursor: pointer;
+}
+
+.mkb-ev2-item:hover {
+  background: var(--tx-white-025);
+}
+
+.mkb-ev2-item[data-selected] {
+  background: var(--tx-ember-select);
+}
+
+.mkb-ev2-item[data-major] {
+  box-shadow: inset 2px 0 0 var(--tx-ember);
+}
+
+.mkb-ev2-item-time {
+  color: var(--tx-text-3);
+  font-size: var(--tx-size-xs);
+  white-space: nowrap;
+}
+
+.mkb-ev2-item-body {
+  min-width: 0;
+}
+
+.mkb-ev2-item-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--tx-space-2);
+  margin-bottom: 2px;
+}
+
+.mkb-ev2-tag {
+  font-size: var(--tx-size-2xs);
+  color: var(--tx-text-3);
+  font-family: var(--tx-font-mono);
+  white-space: nowrap;
+}
+
+.mkb-ev2-item-title {
+  margin: 0;
+  font-size: var(--tx-size);
+  line-height: 1.45;
+  color: var(--tx-text-2);
+  overflow-wrap: anywhere;
+}
+
+.mkb-ev2-item[data-kind="F"] .mkb-ev2-item-title,
+.mkb-ev2-item[data-major] .mkb-ev2-item-title {
+  color: var(--tx-text);
+}
+
+.mkb-ev2-item[data-major] .mkb-ev2-item-title {
+  font-weight: var(--tx-weight-medium);
+}
+
+.mkb-ev2-item-summary {
+  margin: 3px 0 0;
+  font-size: var(--tx-size-xs);
+  line-height: 1.45;
+  color: var(--tx-text-3);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.mkb-ev2-item-src {
+  color: var(--tx-text-3);
+  font-size: var(--tx-size-xs);
+  white-space: nowrap;
+  text-align: right;
+  padding-left: var(--tx-space-2);
+}
+
+/* ── Slide-over clean article / filing reader drawer ── */
+.mkb-ev2-reader {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  background: var(--tx-card);
+  border-left: var(--tx-hairline) solid var(--tx-line-2);
+  box-shadow: var(--tx-glass-shadow);
+}
+
+.mkb-ev2-reader-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-2);
+  min-height: 42px;
+  padding: var(--tx-space-1-half) var(--tx-space-2-half) var(--tx-space-1-half) var(--tx-pad);
+  border-bottom: var(--tx-hairline) solid var(--tx-line);
+}
+
+.mkb-ev2-reader-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--tx-space-1-half);
+  min-width: 0;
+  flex: 1;
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+}
+
+.mkb-ev2-reader-meta strong {
+  color: var(--tx-text-2);
+  font-weight: var(--tx-weight-medium);
+}
+
+.mkb-ev2-reader-acts {
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-1-half);
+  flex-shrink: 0;
+}
+
+.mkb-ev2-ext-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--tx-space-1);
+  height: var(--tx-button-sm);
+  padding: 0 var(--tx-space-2);
+  border-radius: var(--tx-radius-xs);
+  border: var(--tx-hairline) solid var(--tx-line-2);
+  background: var(--tx-raised);
+  color: var(--tx-text);
+  font-size: var(--tx-size-xs);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.mkb-ev2-ext-link:hover {
+  background: var(--tx-hover);
+  border-color: var(--tx-line-3);
+}
+
+.mkb-ev2-ext-link .tx-icon {
+  width: 12px;
+  height: 12px;
+  color: var(--tx-text-2);
+}
+
+.mkb-ev2-reader-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--tx-space-4) var(--tx-pad) var(--tx-space-6);
+}
+
+.mkb-ev2-reader-title {
+  margin: 0 0 var(--tx-space-3);
+  font-size: var(--tx-size-lg);
+  font-weight: var(--tx-weight-strong);
+  line-height: 1.4;
+  color: var(--tx-text);
+}
+
+.mkb-ev2-reader-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2-half);
+  font-size: var(--tx-size);
+  line-height: 1.65;
+  color: var(--tx-text-2);
+  overflow-wrap: anywhere;
+}
+
+.mkb-ev2-reader-text p {
+  margin: 0;
+}
+
+/* ── Half-screen (~800px) responsive stacking ── */
+@container mkb (max-width: 1149px) {
+  .mkb-ev2 {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(260px, 1fr) minmax(260px, 1fr);
+  }
+
+  .mkb-ev2-pane + .mkb-ev2-pane {
+    border-left: 0;
+    border-top: var(--tx-hairline) solid var(--tx-line);
+  }
+
+  .mkb-ev2-head {
+    padding: var(--tx-space-1-half) var(--tx-space-3);
+  }
+
+  .mkb-ev2-table th:first-child,
+  .mkb-ev2-table td:first-child {
+    padding-left: var(--tx-space-3);
+  }
+
+  .mkb-ev2-table th:last-child,
+  .mkb-ev2-table td:last-child {
+    padding-right: var(--tx-space-3);
+  }
+
+  .mkb-ev2-item {
+    padding: var(--tx-space-2) var(--tx-space-3);
+  }
+}
+
+@container mkb (max-width: 760px) {
+  .mkb-ev2-note {
+    display: none;
+  }
+
+  .mkb-ev2-table th,
+  .mkb-ev2-table td {
+    padding-left: var(--tx-space-1-half);
+    padding-right: var(--tx-space-1-half);
+  }
+
+  .mkb-ev2-col-val {
+    min-width: 48px;
+    font-size: var(--tx-size-xs);
+  }
+
+  .mkb-ev2-item {
+    grid-template-columns: 40px minmax(0, 1fr) auto;
+    column-gap: var(--tx-space-2);
+  }
+}

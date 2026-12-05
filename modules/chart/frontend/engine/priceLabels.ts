@@ -26,7 +26,11 @@ export class SeriesLabels implements ISeriesPrimitive<number> {
   /** `first`: the series whose labels stay when not all fit (the main series). */
   constructor(private readonly layout: PriceLabels, readonly labels: (series: Series) => PriceLabel[], readonly first: boolean) {}
   attached(param: SeriesAttachedParameter<number>): void { this.series = param.series as Series; this.request = param.requestUpdate; }
-  detached(): void { this.series = null; this.request = null; }
+  detached(): void {
+    if (this.series) this.layout.forget(this.series);
+    this.series = null;
+    this.request = null;
+  }
   /** Something a label shows changed outside the data (the countdown's second). */
   update(): void { this.request?.(); }
   priceAxisViews(): readonly ISeriesPrimitiveAxisView[] { return this.layout.viewsOf(this); }
@@ -81,13 +85,18 @@ export class PriceLabels {
     const unders = this.groupOf(owner)?.unders.get(owner);
     if (!unders) return;
     const left = this.axis(owner.series!) === "left", font = `${this.fontSize}px ${this.font}`;
-    const widths = target.useMediaCoordinateSpace(({ context }) => {
+    const widths = target.useMediaCoordinateSpace(({ context, mediaSize }) => {
       context.font = font;
-      return unders.map(under => Math.ceil(context.measureText(under.above).width) + 2 * this.inset + 5);
+      const maxBox = Math.max(0, mediaSize.width - 2);
+      return unders.map(under => {
+        const textW = Math.max(context.measureText(under.above).width, context.measureText(under.text).width);
+        return Math.min(maxBox, Math.ceil(textW) + 2 * this.inset + 5);
+      });
     });
     target.useBitmapCoordinateSpace(({ context, bitmapSize, horizontalPixelRatio, verticalPixelRatio }) => {
       unders.forEach((under, index) => {
-        const width = Math.round(widths[index] * horizontalPixelRatio), radius = 2 * horizontalPixelRatio;
+        const maxBmpW = Math.max(0, bitmapSize.width - Math.round(2 * horizontalPixelRatio));
+        const width = Math.min(maxBmpW, Math.round(widths[index] * horizontalPixelRatio)), radius = 2 * horizontalPixelRatio;
         let height = Math.round(this.fontSize * 11 / 6 * verticalPixelRatio);
         const tick = Math.max(1, Math.floor(verticalPixelRatio));
         if (height % 2 !== tick % 2) height += 1;
@@ -102,20 +111,25 @@ export class PriceLabels {
       context.font = font;
       context.textBaseline = "middle";
       context.textAlign = left ? "right" : "left";
-      for (const under of unders) {
+      unders.forEach((under, index) => {
+        const maxTextW = Math.max(4, widths[index] - 5 - 2 * this.inset);
         context.fillStyle = under.color;
-        context.fillText(under.text, left ? mediaSize.width - 5 - this.inset : 5 + this.inset, under.middle);
-      }
+        context.fillText(under.text, left ? mediaSize.width - 5 - this.inset : 5 + this.inset, under.middle, maxTextW);
+      });
     });
   }
 
   private groupOf(owner: SeriesLabels): Group | null {
     const series = owner.series;
     if (!series) return null;
-    const pane = series.getPane(), index = pane.paneIndex(), scaleId = this.axis(series);
+    let pane;
+    try { pane = series.getPane(); } catch { this.owners.delete(series); return null; }
+    const index = pane.paneIndex(), scaleId = this.axis(series);
     const blocks: Block[] = [];
-    for (const [member, labelled] of this.owners) {
-      if (member.getPane().paneIndex() !== index || this.axis(member) !== scaleId || !member.options().visible) continue;
+    for (const [member, labelled] of [...this.owners]) {
+      let memberPane;
+      try { memberPane = member.getPane(); } catch { this.owners.delete(member); continue; }
+      if (memberPane.paneIndex() !== index || this.axis(member) !== scaleId || !member.options().visible) continue;
       for (const label of labelled.labels(member)) {
         const y = member.priceToCoordinate(label.price);
         if (y === null) continue;

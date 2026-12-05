@@ -63,6 +63,7 @@ export class FrontendKernel {
   private viewFlushers = new Map<string, Set<() => void | Promise<void>>>();
   private panelTitles = new Map<string, string>();
   private lastBusinessPanel: PanelRef | null = null;
+  private focusClock = 0;
   private stopGuards = new Map<string, Set<(reason: string) => void | Promise<void>>>();
 
   bindSession(sessionId: string): void {
@@ -214,6 +215,19 @@ export class FrontendKernel {
     };
     const existing = [...this.panels.values()].find(panel => panel.type === type && shows(panel));
     if (existing) { this.shell?.activate(existing.ref); return existing.ref; }
+    const candidates = [...this.panels.values()]
+      .filter(panel => panel.type === type && !panel.scope.disposed && typeof panel.instance.acceptTarget === "function")
+      .sort((a, b) => b.focusedAt - a.focusedAt);
+    for (const candidate of candidates) {
+      const accepted = await candidate.instance.acceptTarget!(target.objectId);
+      if (accepted === true) {
+        this.shell?.activate(candidate.ref);
+        return candidate.ref;
+      }
+      if (accepted && typeof accepted === "object" && "panelId" in accepted) {
+        return accepted;
+      }
+    }
     return this.mountable(type).open(type, { objectId: target.objectId });
   }
   private mountable(type: string): PanelShell {
@@ -325,7 +339,11 @@ export class FrontendKernel {
     return { ref, instance: { ...instance, dispose: () => { prepareDispose(); this.disposeScope(scope, owner); } }, setPresentation: (a, v) => {
       if (scope.disposed || this.presentations.get(panelId)?.ref.mountId !== ref.mountId) return;
       active.set(a); visible.set(v);
-      if (a && v) { panel.focusedAt = Date.now(); this.lastBusinessPanel = { ...ref }; }
+      if (a && v) {
+        this.focusClock = Math.max(Date.now(), this.focusClock + 1);
+        panel.focusedAt = this.focusClock;
+        this.lastBusinessPanel = { ...ref };
+      }
     } };
   }
   /** Where a module draws: a third-party module's in its own shadow root, with the design system installed there. */

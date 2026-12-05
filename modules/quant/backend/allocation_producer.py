@@ -73,8 +73,32 @@ class AllocationProducer:
                 raise UpdateFailure("The allocation could not be fitted on the new data: " + str((answer.get("failure") or {}).get("message") or answer.get("message")), {"code": "code_failed"})
             frame = pd.DataFrame(answer["rows"], columns=["datetime", "instrument", "field", "value"])
             frame["instrument"] = frame["instrument"].map(instruments)
-            _, aligned = await asyncio.to_thread(daily_returns, bars, [row["ticker"] for row in pool], job["settings"])
+            zones = prepared["research"]["info"].get("sessionZones")
+            _, aligned = await asyncio.to_thread(daily_returns, bars, [row["ticker"] for row in pool], job["settings"], zones)
             prices = aligned["closes"].rename(columns=instruments)
+            # Include FX-converted closes of any out-of-pool benchmark columns so library_after computes the same composite benchmark.
+            bench_cols = [col for col in (extras.get("benchmarkColumns") or {}) if col not in aligned["closes"].columns]
+            if bench_cols:
+                all_inst = {item["column"]: item["instrumentId"] for item in prepared["research"]["info"].get("instruments", []) if item.get("instrumentId")}
+                fx_cols = extras.get("fxColumns") or {}
+                ordered = bars[bars["column"].isin(set(bench_cols) | {fx_cols[c]["column"] for c in bench_cols if c in fx_cols})].sort_values("label")
+                if not ordered.empty:
+                    dates = pd.to_datetime(ordered["label"], unit="ms", utc=True)
+                    session = dates.dt.tz_localize(None).dt.normalize()
+                    for name, zone in (zones or {}).items():
+                        selected = ordered["column"] == name
+                        if selected.any():
+                            session.loc[selected] = dates.loc[selected].dt.tz_convert(zone).dt.tz_localize(None).dt.normalize()
+                    wide = ordered.groupby([session, "column"])["close"].last().unstack("column")
+                    for col in bench_cols:
+                        if col in wide.columns:
+                            series = wide[col]
+                            rate_info = fx_cols.get(col)
+                            if rate_info and rate_info["column"] in wide.columns:
+                                factor = wide[rate_info["column"]].ffill()
+                                series = series * (1.0 / factor if rate_info.get("invert") else factor)
+                            inst_id = all_inst.get(col, col)
+                            prices[inst_id] = series.reindex(series.index.union(aligned["closes"].index)).ffill().reindex(aligned["closes"].index)
             prices.index = prices.index.as_unit("ms").asi8
             return Made(rows=frame[frame["instrument"].notna()], present=present, prices=prices, total=len(instruments),
                         risk_free=library_after.rate_per_bar(rate, prices.index, observations_a_year(settings, info["annualization"])), solver={int(key): value for key, value in answer["solver"].items()})

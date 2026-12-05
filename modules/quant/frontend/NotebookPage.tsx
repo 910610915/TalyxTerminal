@@ -31,6 +31,8 @@ const COMPLETION_KINDS: Record<string, NonNullable<Extract<Answer, {kind: "compl
 };
 /** Autosave: a pause in editing, or this long while output keeps arriving. */
 const SAVE_PAUSE = 4000, SAVE_AT_MOST = 20000;
+/** Remembers each notebook's vertical scroll position per panel across Quant object switches. */
+const notebookScroll = new Map<string, number>();
 
 interface Actions {
   edit(cell: string, value: string): void; focus(cell: string): void; key(cell: string, key: Key): void; ask(cell: string, kind: "complete" | "inspect", request: {requestId: string; value: string; offset: number}): void;
@@ -53,6 +55,19 @@ export function NotebookPage({ctx, host, api, detail, title, menu, panelKey, onP
     void api.run(openedRun).then(() => setRunGone(false), reason => setRunGone(reason instanceof ContractError && reason.code === "not_found"));
   }, [openedRun]);
   const docRef = useRef<Doc | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollKey = `${panelKey}:${detail.id}`;
+  const restoredScroll = useRef<string | null>(null);
+  useEffect(() => {
+    if (doc === null || restoredScroll.current === scrollKey) return;
+    const saved = notebookScroll.get(scrollKey);
+    restoredScroll.current = scrollKey;
+    if (saved === undefined || saved <= 0) return;
+    const raf = requestAnimationFrame(() => {
+      if (scrollRef.current) scrollRef.current.scrollTop = saved;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [doc !== null, scrollKey]);
   const socket = useRef<KernelSocket | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [active, setActive] = useState<string | null>(null);
@@ -402,7 +417,7 @@ export function NotebookPage({ctx, host, api, detail, title, menu, panelKey, onP
       <TxButton size="sm" variant="quiet" onClick={() => void keepMine().catch(fail)}>{t("Keep this one")}</TxButton></div>}
     {error !== null && <div className="qx-page-error" role="alert"><span>{error}</span><TxButton size="sm" variant="quiet" onClick={() => setError(null)}>{t("Dismiss")}</TxButton></div>}
     <div className="qv-body">
-      <div className="qx-nb" role="list" aria-label={t("Cells")}>
+      <div ref={scrollRef} className="qx-nb" role="list" aria-label={t("Cells")} onScroll={event => notebookScroll.set(scrollKey, event.currentTarget.scrollTop)}>
         {doc.cells.map(cell => <NotebookCell key={cell.id} ctx={ctx} cell={cell} active={cell.id === active} actions={stable} ticked={ticked.includes(cell.id)} ticking={ticked.length > 0}
           input={doc.inputs[cell.id]} answer={answers[cell.id]} focusRequestId={focus !== null && focus.cell === cell.id ? focus.id : undefined} />)}
         <div className="qx-nb-add">

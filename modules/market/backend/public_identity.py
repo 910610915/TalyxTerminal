@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+import numpy as np
 import orjson
 import pandas as pd
 from talyx_sdk.i18n import t
@@ -21,6 +22,8 @@ def instant(text, calendar, *, inclusive_end=False):
     try:
         if len(text) == 10:
             day = date.fromisoformat(text) + timedelta(days=int(inclusive_end))
+            if calendars.day_start(calendar):
+                return int(calendars.local_midnight(calendar, np.asarray([day], dtype="datetime64[D]"))[0])
             return pd.Timestamp(day, tz=calendars.timezone(calendar)).value
         stamp = pd.Timestamp(text)
         if stamp.tz is None:
@@ -57,6 +60,12 @@ class PublicIdentity:
             return identity
         if record["identityVersion"] == 1:
             return f"{venue}:{code}"
+        if venue.lower().startswith("mt5:"):
+            return f"{venue}:{record.get('displaySymbol') or code}"
+        if venue == "FX" and record.get("assetClass") == "precious_metal":
+            return f"FX:{code}"
+        if str(identity).startswith("live-"):
+            return code
         if self.identity.find_code(venue, code) != identity:
             return identity
         fixed, _ = parse_typed(code)
@@ -164,6 +173,19 @@ class PublicIdentity:
         end = start + len(items)
         return {"items": items, "nextCursor": str(end) if end < len(targets) else None}
 
+    def _capability_summary(self, record: dict) -> list[str]:
+        """Compact capability summary so callers distinguish trades/order_book/cfd/precious_metal in one search step."""
+        caps: list[str] = []
+        reg = self.market.registry
+        for kind in ("bars", "quotes", "trades", "order_book", "funding_rate", "open_interest"):
+            if reg.rank(record, kind, history=False) or reg.rank(record, kind, history=True):
+                caps.append(kind)
+        if record.get("marketType") == "cfd" or str(record.get("venueId") or "").lower().startswith("mt5:"):
+            caps.append("cfd")
+        if record.get("assetClass") == "precious_metal":
+            caps.append("precious_metal")
+        return caps
+
     async def search(self, request):
         value = dict(request)
         for one, many in (
@@ -180,7 +202,12 @@ class PublicIdentity:
             page = await self.search_page(value)
             for result in page["results"]:
                 record = result["instrument"]
-                result.update(symbol=self.spelling(record), instrumentId=record["instrumentId"])
+                result.update(
+                    symbol=self.spelling(record),
+                    instrumentId=record["instrumentId"],
+                    capabilities=self._capability_summary(record),
+                    hasLocalData=self.market.has_local(record["instrumentId"], value.get("environment", "production")),
+                )
             if fits(page):
                 return page
             if len(page["results"]) <= 1:

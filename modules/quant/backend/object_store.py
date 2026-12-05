@@ -174,7 +174,7 @@ class ObjectStore:
         self.root = records.root / "objects"
         self.writing = set()
         self.last_run = None  # set by the services: object id -> its newest run's summary, or None
-        self.on_strategy_pins = None  # update the library users from the saved strategy bindings
+        self.on_strategy_pins = None  # update the library users from the saved strategy/model bindings
         self.on_delete = None  # set by the services: what lets go of a deleted object (the library versions it pins)
 
     def workspace(self):
@@ -199,6 +199,10 @@ class ObjectStore:
         updated = self.records.put(OBJECT, {**record, **changes, "version": record["version"] + 1})
         if updated["kind"] == "strategy" and self.on_strategy_pins and (updated["settings"].get("inputs") != record["settings"].get("inputs")
                 or updated["name"] != record["name"] and updated["settings"].get("inputs")):
+            self.on_strategy_pins(updated)
+        elif updated["kind"] == "model" and self.on_strategy_pins and (
+                (updated["settings"].get("params") or {}).get("inputs") != (record["settings"].get("params") or {}).get("inputs")
+                or updated["name"] != record["name"] and (updated["settings"].get("params") or {}).get("inputs")):
             self.on_strategy_pins(updated)
         self.publish(updated)
         return updated
@@ -349,19 +353,29 @@ class ObjectStore:
 
     async def strategy_data(self, spec, *, default_universe=True):
         """The preset's Market identities, bar size and last `years` years to the latest close."""
-        data = await self.exact_symbols({"symbols": spec["symbols"] if default_universe else []})
+        symbols = []
+        if default_universe:
+            try:
+                symbols = (await self.exact_symbols({"symbols": spec["symbols"]}))["symbols"]
+            except ContractError as error:
+                if error.code not in {"not_found", "unavailable", "source_unavailable", "network_unreachable"}:
+                    raise
         today = date.today()
         try:
             since = today.replace(year=today.year - spec["years"])
         except ValueError:
             since = today.replace(year=today.year - spec["years"], day=28)
-        return {"symbols": data["symbols"], "timeframe": spec["timeframe"], "since": since.isoformat(), "until": "latest"}
+        return {"symbols": symbols, "timeframe": spec["timeframe"], "since": since.isoformat(), "until": "latest"}
 
     async def default_data(self, *, default_universe=True):
         """A new factor starts with Market's S&P 500 identity, never a copied current member list."""
         data = {"timeframe": "1d", "since": "2016-01-01", "until": "latest"}
         if default_universe:
-            data["index"] = {"instrument": await object_data.resolve_text(self.ctx, "^GSPC")}
+            try:
+                data["index"] = {"instrument": await object_data.resolve_text(self.ctx, "^GSPC")}
+            except ContractError as error:
+                if error.code not in {"not_found", "unavailable", "source_unavailable", "network_unreachable"}:
+                    raise
         return data
 
     def taken_names(self, kind, but=None):
@@ -391,6 +405,8 @@ class ObjectStore:
         if preset is None and source is not None:
             record = self.records.put(OBJECT, {**record, "developer": await self.open_in_developer(record)})
         if kind == "strategy" and settings.get("inputs") and self.on_strategy_pins:
+            self.on_strategy_pins(record)
+        elif kind == "model" and (settings.get("params") or {}).get("inputs") and self.on_strategy_pins:
             self.on_strategy_pins(record)
         self.publish(record)
         return self.detail(record)
@@ -519,7 +535,7 @@ class ObjectStore:
                 raise ContractError('invalid_input', t("Shorting is off in the run settings; set {parameter} to 0 or allow shorting.", parameter=parameter))
             return
         blocked = [item["instrument"]["displaySymbol"] for item in data["symbols"]
-                   if item["instrument"]["marketType"] != "swap" and (off or item["instrument"]["assetClass"] not in {"equity", "fund"})]
+                   if item["instrument"]["marketType"] not in {"swap", "cfd"} and (off or item["instrument"]["assetClass"] not in {"equity", "fund"})]
         if blocked:
             raise ContractError("invalid_input", t("{blocked} cannot be shorted: shorting needs perpetuals or stocks with shorting allowed. Set {parameter} to 0, or choose other symbols.", blocked=', '.join(blocked), parameter=parameter),
                                 {"symbols": blocked, "parameter": parameter})
@@ -694,8 +710,10 @@ class ObjectStore:
             held = settings.get("signalRun")
             if held and args["params"].get(held["param"]):
                 settings.pop("signalRun")  # a library signal chosen in its place
-        if record["kind"] == "strategy" and settings.get("inputs") and ("params" in args or code is not None):
-            settings["inputs"] = self.strategy_bindings(record, settings, {}, code)
+        if record["kind"] == "strategy" and ("params" in args or code is not None) and settings.get("inputs"):
+            bound = self.strategy_bindings(record, settings, {}, code)
+            if settings.get("inputs") or bound.get("library") or bound.get("models"):
+                settings["inputs"] = bound
         return settings
 
     async def start_from(self, kind, name, *, data, preset=None, run=None, params=None, keep=None):

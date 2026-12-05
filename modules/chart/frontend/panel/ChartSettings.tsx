@@ -7,15 +7,17 @@ import { TxButton, TxCheckbox, TxColorInput, TxDialog, TxField, TxSelect, type M
 import { commit, openOverlay, useStore } from "../store";
 import { TemplateMenu } from "./TemplateMenu";
 import { chartColors, chartColorsWith } from "../engine/theme";
+import { isMacroEventsEnabled } from "../engine/eventMarksPrimitive";
 import type { Appearance, Display } from "../wire";
 import { ZONES } from "./BottomBar";
 
-type Page = "symbol" | "status" | "scales" | "canvas" | "alerts";
+type Page = "symbol" | "status" | "scales" | "canvas" | "events" | "alerts";
 const PAGES: { id: Page; label: string }[] = [
-  { id: "symbol", label: t("Symbol") }, { id: "status", label: t("Status line") }, { id: "scales", label: t("Scales and lines") }, { id: "canvas", label: t("Canvas") }, { id: "alerts", label: t("Alerts") },
+  { id: "symbol", label: t("Symbol") }, { id: "status", label: t("Status line") }, { id: "scales", label: t("Scales and lines") },
+  { id: "canvas", label: t("Canvas") }, { id: "events", label: t("Events") }, { id: "alerts", label: t("Alerts") },
 ];
 /** What a chart template keeps: the look, not the time zone. */
-const TEMPLATE_KEYS = ["appearance", "precision", "scales", "statusLine", "alertLine"] as const;
+const TEMPLATE_KEYS = ["appearance", "precision", "scales", "statusLine", "alertLine", "footprint", "events"] as const;
 
 export function ChartSettings({ ctx, panelId, chartId }: { ctx: ModuleContext; panelId: string; chartId: string }) {
   const document = useStore(state => state.charts[chartId]?.chart?.document);
@@ -53,6 +55,7 @@ export function ChartSettings({ ctx, panelId, chartId }: { ctx: ModuleContext; p
           ["indicatorLabels", t("Indicator last value labels")],
         ]} />}
         {page === "canvas" && <CanvasPage display={display} update={update} />}
+        {page === "events" && <EventsPage events={display.events} assetClass={document.instrument.assetClass} onChange={events => update({ events })} />}
         {page === "alerts" && <AlertsPage display={display} update={update} />}
       </div>
     </div>
@@ -62,6 +65,21 @@ export function ChartSettings({ ctx, panelId, chartId }: { ctx: ModuleContext; p
 /** Checkboxes over one display group, each on unless turned off. */
 function Checks<K extends string>({ values, items, onChange }: { values: Partial<Record<K, boolean>> | undefined; items: [K, string][]; onChange(next: Partial<Record<K, boolean>>): void }) {
   return <>{items.map(([key, label]) => <TxCheckbox key={key} label={label} checked={values?.[key] !== false} onCheckedChange={checked => onChange({ ...values, [key]: checked } as Partial<Record<K, boolean>>)} />)}</>;
+}
+
+/** Events settings page: macro defaults off on equities and on for other asset classes so the switch matches the chart. */
+function EventsPage({ events, assetClass, onChange }: {
+  events: Display["events"];
+  assetClass: string;
+  onChange(next: NonNullable<Display["events"]>): void;
+}) {
+  const set = (patch: Partial<NonNullable<Display["events"]>>) => onChange({ ...events, ...patch });
+  return <>
+    <TxCheckbox label={t("Show events on chart")} checked={events?.enabled !== false} onCheckedChange={enabled => set({ enabled })} />
+    <TxCheckbox label={t("Dividends & splits (D / S)")} checked={events?.corporate !== false} onCheckedChange={corporate => set({ corporate })} />
+    <TxCheckbox label={t("Earnings (E)")} checked={events?.earnings !== false} onCheckedChange={earnings => set({ earnings })} />
+    <TxCheckbox label={t("High-importance macro (M)")} checked={isMacroEventsEnabled(events, assetClass)} onCheckedChange={macro => set({ macro })} />
+  </>;
 }
 
 function ColorPair({ label, up, down, onChange }: { label: string; up: string; down: string; onChange(up: string, down: string): void }) {

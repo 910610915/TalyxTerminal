@@ -38,15 +38,13 @@ def move_document(document: dict, moved: dict[str, str], records: dict[str, dict
 
 
 async def apply(workspace: str, app) -> None:
-    store, watchlists, alerts = app.store, app.watchlists, app.alerts
+    store, alerts = app.store, app.alerts
     stored = {chart_id: store.chart(chart_id) for chart_id in store.charts(workspace)}
     documents = [document for item in stored.values() for document in (item["document"], item["savedDocument"])
                  if document]
     ids = {holder["instrument"]["instrumentId"] for document in documents
            for holder in (document, *document.get("comparisons", []))}
     ids.update(key.partition(":")[0] for document in documents for key in document["drawings"])
-    ids |= {member["instrument"]["instrumentId"] for listed in watchlists.all(workspace)
-            for section in listed["sections"] for member in section["members"]}
     ids |= {alert["target"]["instrument"]["instrumentId"] for alert in alerts.all(workspace)
             if alert["target"]["kind"] == "series"}
     if not ids:
@@ -66,20 +64,6 @@ async def apply(workspace: str, app) -> None:
         if any(changed):
             store.rewrite_chart(chart_id, item["document"], item["savedDocument"])
             app.charts.entries.pop(chart_id, None)
-    for listed in watchlists.all(workspace):
-        sections, seen, changed = [], set(), False
-        for section in listed["sections"]:
-            members = []
-            for member in section["members"]:
-                old = member["instrument"]["instrumentId"]
-                instrument = records[moved[old]] if old in moved else member["instrument"]
-                changed |= old in moved
-                if instrument["instrumentId"] not in seen:  # the merged pair was listed twice
-                    seen.add(instrument["instrumentId"])
-                    members.append({"instrument": instrument})
-            sections.append({**section, "members": members})
-        if changed:
-            watchlists.update(workspace, listed["id"], listed["revision"], None, sections)
     for alert in alerts.all(workspace):
         target = alert["target"]
         if target["kind"] == "series" and target["instrument"]["instrumentId"] in moved:

@@ -21,7 +21,7 @@ from .base import Source, Target, coverage, row
 
 URL = "https://raw.githubusercontent.com/fja05680/sp500/master/sp500_ticker_start_end.csv"
 INDEX = "^GSPC"
-NOTE = mark("S&P 500 members by effective date from fja05680's public compilation of S&P announcements; "
+NOTE = mark("S&P 500 members by effective date from a public historical compilation of S&P announcements; "
         "it includes companies that later left the index (no survivorship bias), but the announcement "
         "dates are not recorded, so knownAt is the effective date.")
 
@@ -55,7 +55,7 @@ def localize_sp500_dates(rows):
 
 class Sp500History(Source):
     id = "sp500_history"
-    descriptor = {"name": "S&P 500 member history (fja05680)", "sourceIds": ["sp500_history"], "kinds": ["members"],
+    descriptor = {"name": "S&P 500 member history", "sourceIds": ["sp500_history"], "kinds": ["members"],
                   "assetClasses": ["index"], "credentials": "none", "paid": False, "supports": ["research"]}
 
     async def describe(self, source_id: str) -> dict:

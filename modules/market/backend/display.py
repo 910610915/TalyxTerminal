@@ -14,6 +14,65 @@ EXCHANGES = {  # listings by MIC
     "OTCM": "OTC", "XSHG": "SSE", "XSHE": "SZSE", "XBSE": "BSE", "BJSE": "BSE", "XHKG": "HKEX",
 }
 MARKETS = {"COIN": "Crypto", "FX": "Forex", "US": "US", "CN": "China", "HK": "HKEX"}
+VENUE_NAMES = {
+    "binance": "Binance",
+    "bitfinex": "Bitfinex",
+    "bitget": "Bitget",
+    "bybit": "Bybit",
+    "coinbase": "Coinbase",
+    "cryptocom": "Crypto.com",
+    "deribit": "Deribit",
+    "gate": "Gate",
+    "htx": "HTX",
+    "hyperliquid": "Hyperliquid",
+    "kraken": "Kraken",
+    "kucoin": "KuCoin",
+    "mexc": "MEXC",
+    "okx": "OKX",
+}
+SOURCE_NAMES = {
+    "eastmoney": "Eastmoney",
+    "eastmoney_live": "Eastmoney",
+    "eastmoney_filings": "Eastmoney",
+    "tencent": "Tencent",
+    "sina": "Sina Finance",
+    "sina_live": "Sina Finance",
+    "wscn": "WallstreetCN",
+    "wscn_calendar": "WallstreetCN",
+    "wscn_lives": "WallstreetCN",
+    "forexfactory": "ForexFactory",
+    "nasdaq_earnings": "Nasdaq",
+    "yfinance": "Yahoo Finance",
+    "yahoo_news": "Yahoo Finance",
+    "coingecko": "CoinGecko",
+    "dukascopy": "Dukascopy",
+    "tardis": "Tardis.dev",
+    "baostock": "Baostock",
+    "tushare": "Tushare Pro",
+    "alpaca": "Alpaca",
+    "databento": "Databento",
+    "sharadar": "Sharadar",
+    "nasdaqtrader": "Nasdaq Trader",
+    "sp500_history": "S&P 500 member history",
+    "hkex": "HKEX",
+    "hkexnews": "HKEX",
+    "sec": "SEC EDGAR",
+    "sec_edgar": "SEC EDGAR",
+    "ib": "IB Gateway",
+    "futu": "OpenD",
+    "mt5": "MT5",
+    "chaincatcher": "ChainCatcher",
+    "foresight": "Foresight News",
+    "cnbc": "CNBC",
+    "fed": "Federal Reserve",
+    "coindesk": "CoinDesk",
+    "cointelegraph": "Cointelegraph",
+    "theblock": "The Block",
+    "decrypt": "Decrypt",
+    "binance_announcements": "Binance",
+    "okx_announcements": "OKX",
+    "bybit_announcements": "Bybit",
+}
 MONTHS = "FGHJKMNQUVXZ"  # futures month codes, January to December
 
 
@@ -43,7 +102,25 @@ def venue_name(record: dict) -> str:
 
 def place_name(venue: str) -> str:
     """A directory's venue or market as shown: OKX, China; a market a module's source adds keeps its code."""
-    return VENUES[venue]["name"] if venue in VENUES else MARKETS.get(venue, venue)
+    if not venue:
+        return venue
+    if venue in VENUES:
+        return VENUES[venue]["name"]
+    low = venue.lower()
+    if low in VENUES:
+        return VENUES[low]["name"]
+    if low in VENUE_NAMES:
+        return VENUE_NAMES[low]
+    if low in SOURCE_NAMES:
+        return SOURCE_NAMES[low]
+    if low == "mt5:*":
+        return "MetaTrader 5"
+    if venue in MARKETS:
+        return MARKETS[venue]
+    upper = venue.upper()
+    if upper in MARKETS:
+        return MARKETS[upper]
+    return venue
 
 
 def presented(record: dict) -> dict:

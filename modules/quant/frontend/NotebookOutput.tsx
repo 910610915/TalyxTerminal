@@ -205,7 +205,7 @@ function HtmlFrame({html}: {html: string}) {
   useEffect(() => {
     const css = getComputedStyle(host.current!);
     const token = (name: string) => css.getPropertyValue(name).trim();
-    setTheme(`html{color-scheme:dark}body{margin:0;padding:2px 0;background:transparent;color:${token("--tx-text-2")};font:12px/1.5 ${token("--tx-font")};overflow-x:auto;overflow-y:hidden}
+    setTheme(`html{color-scheme:dark;overflow-x:auto;overflow-y:hidden}body{margin:0;padding:2px 0 12px;background:transparent;color:${token("--tx-text-2")};font:12px/1.5 ${token("--tx-font")};overflow-x:auto;overflow-y:hidden}
 table{border:0;border-collapse:collapse;font-family:${token("--tx-font-mono")};font-size:11.5px;color:${token("--tx-text")}}
 th,td{padding:3px 10px;text-align:right;border:0;border-bottom:1px solid ${token("--tx-line-2")};white-space:nowrap;vertical-align:top}
 th{color:${token("--tx-text-3")};font-weight:500}thead th{border-bottom-color:${token("--tx-line-3")}}tbody tr:hover{background:${token("--tx-white-04")}}

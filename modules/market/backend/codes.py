@@ -13,6 +13,7 @@ MARKET_CURRENCIES = {"US": "USD", "CN": "CNY", "HK": "HKD"}
 
 
 _USD_FX = re.compile(r"^USD([A-Z]{3})=X$")
+_HK_INDICES = frozenset({"^HSI", "^HSTECH", "^HSCE"})
 
 
 def fx_canonical(code: str) -> str:
@@ -28,7 +29,7 @@ def yahoo_symbol(market: str, code: str) -> str:
     if market == "FX":
         return fx_canonical(code)
     if market == "US":
-        if code.startswith("^"):
+        if code.startswith("^") or code.endswith(("=F", "=X")) or code.upper() == "DX-Y.NYB":
             return code
         match = re.fullmatch(r"([A-Z0-9]+)\$([A-Z]?)", code)
         if match:
@@ -45,6 +46,8 @@ def yahoo_symbol(market: str, code: str) -> str:
             return f"{number}.SZ"
         raise MarketError("unsupported", t("Yahoo has no Beijing listings ({code})", code=code), source_id="yfinance")
     if market == "HK":
+        if code.startswith("^"):
+            return code
         number = code.split(".")[0]
         return (number[1:] if number.startswith("0") else number) + ".HK"
     return code
@@ -59,9 +62,13 @@ def market_from_yahoo(symbol: str, exchange: str | None = None) -> tuple[str, st
     if symbol.endswith(".HK"):
         return "HK", symbol[:-3].zfill(5) + ".HK"
     if symbol.endswith("=X"):
-        return "FX", symbol
+        return "FX", fx_canonical(symbol)
+    if symbol.upper() == "DX-Y.NYB":
+        return "FX", "DX-Y.NYB"
     if "." in symbol or exchange in {"LSE", "TOR", "GER", "PAR"}:
         return None
+    if symbol.upper() in _HK_INDICES or (symbol.startswith("^") and exchange == "HKG"):
+        return "HK", symbol.upper()
     if symbol.startswith("^") or symbol.endswith("=F"):
         return "US", symbol
     match = re.fullmatch(r"([A-Z0-9]+)-P([A-Z]?)", symbol)
@@ -99,13 +106,23 @@ def alpaca_symbol(code: str) -> str:
 
 
 def parse_typed(text: str) -> tuple[str | None, str]:
-    """User text -> (market or None, code). Handles MARKET:CODE and exchange suffixes."""
-    value = text.strip().upper()
+    """User text -> (market or None, code). Handles MARKET:CODE, mt5:<server>:<symbol> and exchange suffixes."""
+    raw = text.strip()
+    if raw.lower().startswith("mt5:"):
+        rest = raw[4:]
+        if ":" in rest:
+            server, sym = rest.split(":", 1)
+            server, sym = server.strip(), sym.strip()
+            if server and sym:
+                return f"mt5:{server}", sym
+    value = raw.upper()
     if ":" in value:
         prefix, rest = value.split(":", 1)
         if prefix in MARKET_CALENDARS:
             _, normalized = parse_typed(rest)
             return prefix, normalized
+    if value in ("XAUUSD", "XAGUSD"):
+        return "FX", value
     if value.endswith("=X"):
         return "FX", fx_canonical(value)
     match = re.fullmatch(r"(\d{6})\.(SH|SZ|BJ|SS)", value)

@@ -11,6 +11,9 @@ native_directory = Path(__file__).resolve().parent
 # Execute authored imports from the Quant package root, never the adapter directory.
 sys.path[:] = [path for path in sys.path if Path(path or os.getcwd()).resolve() != native_directory]
 sys.path.insert(0, str(native_directory.parent))
+_repo_root = next((parent for parent in native_directory.parents if (parent / "vocabulary").is_dir()), None)
+if _repo_root is not None and str(_repo_root) not in sys.path:
+    sys.path.append(str(_repo_root))
 from native.publish import Publisher
 
 

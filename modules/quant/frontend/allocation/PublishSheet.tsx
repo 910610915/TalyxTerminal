@@ -25,12 +25,18 @@ export function PublishSheet({api, runId, runName, open, onClose, onPublished}: 
   const [state, setState] = useState<{busy: boolean; error: string | null}>({busy: false, error: null});
   const [nameAsked, setNameAsked] = useState(false);
   const nameField = useRef<HTMLInputElement>(null);
-  useEffect(() => {if (open) {setName(runName); setState({busy: false, error: null}); setNameAsked(false);}}, [open, runId]);
+  const userEditedName = useRef(false);
+  useEffect(() => {if (open) {userEditedName.current = false; setName(runName); setPlan(null); setState({busy: false, error: null}); setNameAsked(false);}}, [open, runId]);
   useEffect(() => {
     if (!open) return;
     let live = true;
-    const timer = setTimeout(() => void api.publishPlan(runId, name.trim() || runName).then(value => {if (live) {setPlan(value); setState(now => ({...now, error: null}));}},
-      reason => {if (live) setState(now => ({...now, error: reason instanceof Error ? reason.message : String(reason)}));}), 200);  // the plan's read failing says why
+    const timer = setTimeout(() => void api.publishPlan(runId, userEditedName.current ? (name.trim() || runName) : undefined).then(value => {
+      if (!live) return;
+      setPlan(value);
+      setState(now => ({...now, error: null}));
+      if (!userEditedName.current && value.name && value.name !== name) setName(value.name);
+    },
+      reason => {if (live) setState(now => ({...now, error: reason instanceof Error ? reason.message : String(reason)}));}), userEditedName.current ? 200 : 0);  // the plan's read failing says why
     return () => {live = false; clearTimeout(timer);};
   }, [open, runId, name]);
   const submit = () => {
@@ -44,7 +50,7 @@ export function PublishSheet({api, runId, runName, open, onClose, onPublished}: 
     {state.error && <span className="pb-blocked" role="alert">{t("Not published: {error}", { error: state.error })}</span>}<span className="pb-sp" /><TxButton onClick={onClose}>{t("Cancel")}</TxButton>
     {plan.blocked === null && <TxButton variant="primary" disabled={state.busy} onClick={submit}>{t("Publish v{version}", { version: plan.version })}</TxButton>}</div> : undefined}>
     {plan ? <div className="pb al-pb">
-      <div className="pb-row"><span>{t("Name")}</span><div><TxInput ref={nameField} autoFocus aria-label={t("Name")} value={name} disabled={state.busy} aria-invalid={nameAsked && !name.trim() || undefined} onChange={event => setName(event.target.value)} onKeyDown={event => {if (event.key === "Enter") submit();}} />
+      <div className="pb-row"><span>{t("Name")}</span><div><TxInput ref={nameField} autoFocus aria-label={t("Name")} value={name} disabled={state.busy} aria-invalid={nameAsked && !name.trim() || undefined} onChange={event => {userEditedName.current = true; setName(event.target.value);}} onKeyDown={event => {if (event.key === "Enter") submit();}} />
         {plan.blocked?.field === "name" && <div className="pb-block" role="alert">{plan.blocked.reason}</div>}</div></div>
       {plan.blocked && plan.blocked.field !== "name" && <div className="pb-row" data-solo=""><div className="pb-block" role="alert">{plan.blocked.reason}</div></div>}
       <div className="pb-row"><span>{t("Version")}</span><span>{t("v{version} from run #{runNumber}", { version: plan.version, runNumber: plan.runNumber })}</span></div>

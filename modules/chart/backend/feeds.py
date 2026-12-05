@@ -46,10 +46,11 @@ from .wire import DEFAULT_WINDOW, MAX_WINDOW
 
 LOG = logging.getLogger(__name__)
 COLUMNS = wire_bars.FIELDS
+ALL_COLUMNS = wire_bars.ALL_FIELDS
 
 
 def empty() -> dict:
-    return {name: [] for name in COLUMNS}
+    return {name: [] for name in ALL_COLUMNS}
 
 
 class Feed:
@@ -77,6 +78,7 @@ class Feed:
         self.task: asyncio.Task | None = None
         self.increment: str | None = None
         self.terms: asyncio.Task | None = None
+        self._terms_retried = False
         self.whole = asyncio.Event()  # Market's replace no longer says "filling", and the window reached back
         self.news = asyncio.Event()  # set (and renewed) at each replace and status: ``wait_whole`` looks again
         self._closed = False
@@ -96,6 +98,25 @@ class Feed:
         self.terms = asyncio.create_task(self.read_increment())
         await self.subscribe()
 
+    def _effective_increment(self, closes) -> str | None:
+        if self.increment is not None:
+            return self.increment
+        # Cold US/CN equity loads can arrive before Market caches a daily close for instruments_terms.
+        # Split-adjusted closes carry 4 decimals even when the security trades in $0.01 / ¥0.01 ticks.
+        if (self.instrument.get("assetClass") == "equity"
+                and str(self.instrument.get("venueId") or "").upper() in ("US", "CN")):
+            for raw in reversed(closes):
+                if raw is None:
+                    continue
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError):
+                    continue
+                if val >= 1.0:
+                    return "0.01"
+                break
+        return None
+
     async def read_increment(self) -> None:
         try:
             self.increment = await self.hub.market.price_increment(self.instrument)
@@ -103,7 +124,8 @@ class Feed:
             LOG.warning("No price increment for %s: %s", self.key, error.message)
             return
         if self.ready.is_set():
-            changed = price_format(self.increment, self.columns["close"][-500:])
+            closes = self.columns["close"][-500:]
+            changed = price_format(self._effective_increment(closes), closes)
             if changed != self.price_format:
                 self.set_format(changed)
                 self.notify("on_format")
@@ -187,7 +209,10 @@ class Feed:
         self.forming = wire_bars.row(page["forming"]) if page["forming"] else None
         if self.forming is not None:
             self.forming_seq += 1
-        self.set_format(price_format(self.increment, market["close"][-500:]))
+        self.set_format(price_format(self._effective_increment(market["close"][-500:]), market["close"][-500:]))
+        if whole and self.increment is None and not self._terms_retried and (self.terms is None or self.terms.done()):
+            self._terms_retried = True
+            self.terms = asyncio.create_task(self.read_increment())
         self.has_more_before = page["hasMoreBefore"]
         self.limit_reached = False
         if whole:
@@ -231,7 +256,11 @@ class Feed:
         overlap = len(old) - start
         if start == len(old) or overlap > len(new["time"]):
             return None
-        if any(self.columns[name][start:] != new[name][:overlap] for name in COLUMNS):
+        if any(
+            (self.columns[name][start:] if name in self.columns else [None] * overlap)
+            != (new[name][:overlap] if name in new else [None] * overlap)
+            for name in ALL_COLUMNS
+        ):
             return None
         return overlap
 
@@ -239,10 +268,24 @@ class Feed:
         self.append_columns(wire_bars.columns(market))
 
     def append_columns(self, added: dict) -> None:
-        last = self.columns["time"][-1] if self.columns["time"] else -1
+        prev_len = len(self.columns["time"])
+        last = self.columns["time"][-1] if prev_len else -1
         keep = [index for index, time in enumerate(added["time"]) if time > last]
-        for name in COLUMNS:
-            self.columns[name].extend(added[name][index] for index in keep)
+        if keep:
+            n_keep = len(keep)
+            first_idx = keep[0]
+            for name in ALL_COLUMNS:
+                col = self.columns.setdefault(name, [None] * prev_len)
+                src = added.get(name)
+                if src is None:
+                    if n_keep == 1:
+                        col.append(None)
+                    else:
+                        col.extend([None] * n_keep)
+                elif n_keep == 1:
+                    col.append(src[first_idx])
+                else:
+                    col.extend(src[index] for index in keep)
         if self.forming is not None and self.columns["time"] and self.forming["time"] <= self.columns["time"][-1]:
             self.forming = None
         if keep:
@@ -265,7 +308,7 @@ class Feed:
             if not older["time"]:
                 self.has_more_before = False
                 break
-            for name in COLUMNS:
+            for name in ALL_COLUMNS:
                 self.columns[name][:0] = older[name]
             loaded += len(older["time"])
             self.has_more_before = page["hasMoreBefore"]
@@ -296,16 +339,16 @@ class Feed:
         times = self.columns["time"]
         if times and times[0] <= end:  # the window still reaches the span (Market's replace may have moved it on)
             low, high = bisect_left(times, start), bisect_left(times, end)
-            rows = {times[index]: tuple(self.columns[name][index] for name in COLUMNS) for index in range(low, high)}
-            rows.update((time, tuple(found[name][index] for name in COLUMNS)) for index, time in enumerate(found["time"])
+            rows = {times[index]: tuple(self.columns[name][index] for name in ALL_COLUMNS) for index in range(low, high)}
+            rows.update((time, tuple(found[name][index] for name in ALL_COLUMNS)) for index, time in enumerate(found["time"])
                         if start <= time < end)
             if len(rows) > high - low:
                 merged = [rows[time] for time in sorted(rows)]
-                for position, name in enumerate(COLUMNS):
+                for position, name in enumerate(ALL_COLUMNS):
                     self.columns[name][low:high] = [row[position] for row in merged]
                 drop = len(self.columns["time"]) - self.cap
                 if drop > 0:
-                    for name in COLUMNS:
+                    for name in ALL_COLUMNS:
                         del self.columns[name][:drop]
                 if not low:
                     self.has_more_before = page["hasMoreBefore"]

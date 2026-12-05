@@ -96,8 +96,9 @@ def test_creating_factor_resolves_only_the_selected_universe(tmp_path, monkeypat
             result = await create({"kind": "factor", "formula": "$close", "data": {"symbols": ["SPY"]}}, None)
             assert result["settings"]["data"] == {"symbols": ["SPY"], "timeframe": "1d", "start": "2016-01-01"}
             assert "^GSPC" not in calls
-            with pytest.raises(ContractError, match=r"cannot identify \^GSPC"):
-                await create({"kind": "factor", "data": {"start": "2025-01-01"}}, None)
+            defaulted = await create({"kind": "factor", "data": {"start": "2025-01-01"}}, None)
+            assert "^GSPC" in calls
+            assert "index" not in defaulted["settings"]["data"]
         finally:
             shell.store.records.close()
     asyncio.run(scenario())

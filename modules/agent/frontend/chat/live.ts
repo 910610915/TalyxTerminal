@@ -30,6 +30,7 @@ export function activity(conversation: Conversation, failed = false): ChatActivi
 const nativeActionLabels: Record<string, string> = {
   write_file: t("Write file"), edit_file: t("Edit file"), delete: t("Delete"), run_python: t("Run Python"),
   bot_manage: t("Manage bot"), bot_delete: t("Delete bot"), bot_read: t("Read bot"),
+  experience_promote_lesson: t("Always load this lesson"),
 };
 
 export function approvalAction(action: string): string {
@@ -68,6 +69,17 @@ function describe(card: AgentCard, retryable = false): Item[] {
     }
     case "approval": {
       const input = card.input && typeof card.input === "object" && !Array.isArray(card.input) ? card.input : {};
+      if (card.action === "experience_promote_lesson") {
+        const lines = [
+          typeof input.text === "string" ? input.text : "",
+          typeof input.when === "string" && input.when ? `${t("Holds when")}: ${input.when}` : "",
+          typeof input.evidence === "string" && input.evidence ? `${t("Evidence")}: ${input.evidence}` : "",
+          typeof input.standing === "string" && input.standing ? `${t("Always loaded")}: ${input.standing}` : "",
+        ].filter(Boolean);
+        return [{kind:"approval",id,action:t("Always load this lesson"),target:typeof input.target === "string" ? input.target : "",
+          lines,canAlwaysAllow:true,state:card.state === "consumed" ? "allowed" : card.state === "interrupted" ? "expired" : card.state,
+          expires:card.state === "waiting" && card.expiresAt !== null ? card.expiresAt : undefined}];
+      }
       const lines = Object.entries(input).map(([key,value]) => key.replaceAll("_"," ")+" · "+(typeof value === "string" ? value : JSON.stringify(value)));
       return [{kind:"approval",id,action:approvalAction(card.action),target:card.action.includes(".") ? card.action.split(".")[0] : "",
         lines,canAlwaysAllow:!card.proposal.risks.includes("delete"),state:card.state === "consumed" ? "allowed" : card.state === "interrupted" ? "expired" : card.state,
@@ -86,6 +98,8 @@ function describe(card: AgentCard, retryable = false): Item[] {
     case "compaction": return [{kind:"notice",id,text:t("Conversation compacted")}];
     case "memory_saved": return card.changeId ? [{kind:"memory", id, text:card.memory.body, undone:card.memory.status !== "active"}]
       : [{kind:"notice",id,text:card.memory.status === "active" ? t("Remembered: {text}", { text: card.memory.body }) : t("Forgot: {text}", { text: card.memory.body })}];
+    case "experience_promoted": return [{kind:"experience", id, text:card.text, undone:card.undone}];
+    case "experience_note": return [{kind:"experience-note", id, botId:card.botId, file:card.file, label:card.label, lessonId:card.lessonId}];
     case "child_run": {
       const state: SubAgent["state"] = card.state === "completed" ? "done" : card.state === "queued" ? "queued" :
         ["failed","interrupted","cancelled"].includes(card.state) ? "failed" : "running";
@@ -105,6 +119,7 @@ function workSteps(card: Extract<AgentCard, {type: "thinking" | "process_group"}
     return [{at: card.startedAt, order: card.orderKey, step: {id: card.id, label: card.text, detail: card.text}}];
   }
   return card.steps.flatMap((step): TimedStep[] => {
+    if ((step.action === "experience_record_ledger" || step.action === "experience_record_lesson") && step.state !== "failed") return [];
     const details = step.details !== null && typeof step.details === "object" && !Array.isArray(step.details) ? step.details : {};
     const text = typeof details.text === "string" ? details.text : "";
     if (card.id.startsWith("model_") && step.state === "completed" && (!text || (answer?.modelStepId ? step.id === answer.modelStepId : text.trim() === answer?.text.trim()))) return [];
@@ -133,6 +148,9 @@ export function chatItems(snapshot: Pick<ConversationSnapshot, "cards" | "turns"
   const busy = snapshot.turns.some(turn=>["queued","running","stopping","waiting_approval","waiting_business"].includes(turn.state));
   const answers = new Map(snapshot.cards.flatMap(card => card.type==="answer" && card.role==="assistant"
     ? [[card.turnId || snapshot.turns[0]?.id,card] as const] : []));
+  const answerTurn = new Map([...answers].flatMap(([turnId, card]) => turnId ? [[card.id, turnId] as const] : []));
+  // Quiet experience "tail" notes belong right under the turn's final reply bubble.
+  const tails = new Map<string, Extract<Item, { kind: "experience-note" }>[]>();
   // Messages added to a turn after it began, by turn: where they split its work.
   const added = new Map<string, {id: string; at: number}[]>();
   const groups = new Map<string, {steps: TimedStep[]; first: number; last: number}>();
@@ -143,6 +161,13 @@ export function chatItems(snapshot: Pick<ConversationSnapshot, "cards" | "turns"
     if (woken && woken.wake.kind !== "user" && !marked.has(woken.id)) {
       marked.add(woken.id);
       entries.push({kind:"wake", id:"wake_" + woken.id, at:woken.createdAt, wake:woken.wake});
+    }
+    if (card.type === "experience_note") {
+      const owner = card.turnId || snapshot.turns[0]?.id || "";
+      const existing = (tails.get(owner) ?? []).filter(item => item.file !== card.file);
+      existing.push({kind:"experience-note", id:card.id, botId:card.botId, file:card.file, label:card.label, lessonId:card.lessonId});
+      tails.set(owner, existing);
+      continue;
     }
     if (card.type !== "process_group" && card.type !== "thinking") {
       const turn = turns.get(card.turnId ?? "");
@@ -191,9 +216,18 @@ export function chatItems(snapshot: Pick<ConversationSnapshot, "cards" | "turns"
   for (const entry of entries) {
     if ("turn" in entry) { const first = segments.get(entry.turn)?.[0]; if (first) items.push(first); continue; }
     items.push(entry);
+    if (entry.kind === "answer") {
+      const owner = answerTurn.get(entry.id);
+      const attached = owner ? tails.get(owner) : undefined;
+      if (owner && attached) {
+        items.push(...attached);
+        tails.delete(owner);
+      }
+    }
     const next = after.get(entry.id);
     if (next) items.push(next);
   }
+  for (const remaining of tails.values()) items.push(...remaining);
   return items.filter(item=>item.kind!=="work" || item.steps.length>0);
 }
 

@@ -1,23 +1,24 @@
 import { t } from "../i18n";
-/* TradingView's bottom panel under the chart (the screener, the indicator editor). Its tabs sit in the bottom bar; a tab
-   opens the panel under the bar; the panel's top edge drags its height; the open tab, or the chevron, closes it. */
+/* The bottom panel under the chart (indicator editor) and the Screener launcher opening Market's screener. */
 import { useRef } from "react";
 import { TxButton, TxIconButton, type ModuleContext } from "@talyx/sdk";
 import { setUi, useStore, type PanelUi } from "../store";
 import { EditorTab } from "./EditorTab";
-import { ScreenerTab } from "./ScreenerTab";
 
 type Tab = NonNullable<PanelUi["bottomPanel"]>;
-const TABS: { id: Tab; label: string }[] = [{ id: "screener", label: t("Screener") }, { id: "editor", label: t("Editor") }];
 const MIN_HEIGHT = 140;
 
-/** The panel's tabs, for the bottom bar. */
-export function BottomTabs({ panelId }: { panelId: string }) {
+/** The panel's tabs, for the bottom bar. Screener opens Market's screener panel. */
+export function BottomTabs({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const tab = useStore(state => state.ui[panelId].bottomPanel);
   const open = (id: Tab | null) => setUi(panelId, { bottomPanel: id });
   return <div className="chart-bottom-tabs" role="tablist" aria-label={t("Bottom panel")}>
-    {TABS.map(item => <TxButton key={item.id} variant="tool" size="sm" role="tab" aria-selected={tab === item.id} aria-pressed={tab === item.id}
-      onClick={() => open(tab === item.id ? null : item.id)}>{item.label}</TxButton>)}
+    <TxButton variant="tool" size="sm"
+      onClick={() => void ctx.platform.panels.openTarget({ module: "market", panelType: "main", objectId: "screen:" })}>
+      {t("Screener")}
+    </TxButton>
+    <TxButton variant="tool" size="sm" role="tab" aria-selected={tab === "editor"} aria-pressed={tab === "editor"}
+      onClick={() => open(tab === "editor" ? null : "editor")}>{t("Editor")}</TxButton>
     {tab && <TxIconButton variant="tool" size="sm" icon="chevron-down" label={t("Close panel")} onClick={() => open(null)} />}
   </div>;
 }
@@ -36,7 +37,6 @@ export function BottomPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: str
         setUi(panelId, { bottomHeight: Math.round(Math.max(MIN_HEIGHT, Math.min(room, bounds.bottom - event.clientY))) });
       }}
       onPointerUp={event => event.currentTarget.releasePointerCapture(event.pointerId)} />
-    {tab === "screener" && <ScreenerTab ctx={ctx} panelId={panelId} />}
     {tab === "editor" && <EditorTab ctx={ctx} panelId={panelId} />}
   </section>;
 }

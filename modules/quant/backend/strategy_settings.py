@@ -15,12 +15,14 @@ from ..native import metrics as M
 
 CAPITAL = 100_000
 EXCHANGE = {"leverage", "marginModel", "liquidation", "maintenancePct", "stopTrigger", "positionMode"}
-COSTS = {"feePct", "makerPct", "commissionBps", "halfSpreadBps", "impact", "volumeCapPct", "funding", "borrowPct"}
-TOP = {"capital", "maxPosition", "exchange", "costs", "fill", "shorting", "halted", "benchmark", "riskFree", "heldOutFrom", "limitThroughTicks", "accounts"}
+COSTS = {"feePct", "makerPct", "commissionBps", "commissionPerLot", "halfSpreadBps", "slippageBps", "impact", "volumeCapPct", "funding", "borrowPct"}
+TOP = {"capital", "currency", "maxPosition", "exchange", "costs", "fill", "executionMode", "shorting", "halted", "benchmark", "riskFree", "heldOutFrom", "limitThroughTicks", "accounts"}
 BENCHMARKS = ("hold", "symbol", "equal", "none")
 BALANCE = re.compile(r"^\d+(\.\d+)? [A-Za-z0-9]+$")
 GIB = 1024 ** 3
 FILLS = ("nextOpen", "nextClose")
+EXECUTION_MODES = ("ticks", "m1", "bars")
+ACCOUNT_CURRENCIES = ("USD", "EUR", "GBP", "JPY", "CNY", "CHF", "AUD", "CAD", "HKD")
 RISK_FREE = ("irx", "zero", "fixed")
 
 
@@ -43,6 +45,15 @@ def check(run, limits=None):
             continue
         if key == "capital":
             out[key] = number(value, "capital", strict=True)
+        elif key == "currency":
+            code = str(value).strip().upper()
+            if not re.fullmatch(r"[A-Z]{3,4}", code):
+                raise ContractError("invalid_input", t("Account currency must be a 3-letter currency code such as USD or EUR."))
+            out[key] = code
+        elif key == "executionMode":
+            if value not in EXECUTION_MODES:
+                raise ContractError("invalid_input", t("executionMode is ticks (real quote ticks), m1 (1-minute OHLC with spread), or bars (strategy bars, coarse)."))
+            out[key] = value
         elif key == "maxPosition":
             out[key] = number(value, "maxPosition", strict=True, high=100)
         elif key == "limitThroughTicks":
@@ -59,7 +70,7 @@ def check(run, limits=None):
                 if item is None:
                     continue
                 if name == "leverage":
-                    exchange[name] = number(item, "leverage", strict=True, high=200)
+                    exchange[name] = number(item, "leverage", strict=True, high=2000)
                     if limits and limits.get("maxLeverage") and item > limits["maxLeverage"]:
                         raise ContractError("invalid_input", t("Max {maxLeverage}× for {label} (Market)", maxLeverage=f"{limits['maxLeverage']:g}", label=limits.get('label', 'this instrument')), {"field": "leverage", **limits})
                 elif name == "maintenancePct":
@@ -86,8 +97,8 @@ def check(run, limits=None):
                         raise ContractError("invalid_input", t("funding is true or false."))
                     costs[name] = item
                 else:
-                    costs[name] = number(item, name, high={"volumeCapPct": 100, "feePct": 5, "makerPct": 5, "commissionBps": 500, "halfSpreadBps": 1000,
-                                                            "impact": 10, "borrowPct": 100}[name], strict=name == "volumeCapPct")
+                    costs[name] = number(item, name, high={"volumeCapPct": 100, "feePct": 5, "makerPct": 5, "commissionBps": 500, "commissionPerLot": 1000,
+                                                            "halfSpreadBps": 1000, "slippageBps": 1000, "impact": 10, "borrowPct": 100}[name], strict=name == "volumeCapPct")
             out[key] = costs
         elif key == "fill":
             if value not in FILLS:
@@ -137,14 +148,15 @@ def accounts_check(value):
 
 
 def traded(instruments):
-    """What is traded: 'perpetual', 'spot' or 'stock' (the run mixes them only when the symbols do; stock rules win)."""
-    kinds = {"stock" if item["assetClass"] in {"equity", "fund"} else "perpetual" if item["marketType"] == "swap" else "spot" for item in instruments}
-    return "stock" if "stock" in kinds else "spot" if "spot" in kinds else "perpetual"
+    """What is traded: 'cfd', 'perpetual', 'spot' or 'stock' (the run mixes them only when the symbols do; stock/cfd rules win)."""
+    kinds = {"cfd" if item.get("marketType") == "cfd" else "stock" if item["assetClass"] in {"equity", "fund"} else "perpetual" if item["marketType"] == "swap" else "spot" for item in instruments}
+    return "cfd" if "cfd" in kinds else "stock" if "stock" in kinds else "spot" if "spot" in kinds else "perpetual"
 
 
-CURRENCY = {"perpetual": "USDT", "spot": "USDT", "stock": "USD"}
-CAPITAL_BY = {"perpetual": 10_000, "spot": 10_000, "stock": 100_000}
-EXCHANGE_FIELDS = {"perpetual": ["leverage", "marginModel", "liquidation", "maintenancePct", "stopTrigger", "positionMode"], "stock": ["margin"], "spot": []}
+CURRENCY = {"perpetual": "USDT", "spot": "USDT", "stock": "USD", "cfd": "USD"}
+CAPITAL_BY = {"perpetual": 10_000, "spot": 10_000, "stock": 100_000, "cfd": 10_000}
+EXCHANGE_FIELDS = {"perpetual": ["leverage", "marginModel", "liquidation", "maintenancePct", "stopTrigger", "positionMode"], "stock": ["margin"], "spot": [],
+                   "cfd": ["leverage", "liquidation", "maintenancePct", "positionMode"]}
 
 
 def exchange_fields(kind):
@@ -193,6 +205,12 @@ def defaults(kind, account, fee=None, fee_source=None, commission=None, market=N
     stock_currency = MARKET_CURRENCY.get(market) or account.get("currency") or CURRENCY[base_kind]
     base = {"capital": account.get("capital", CAPITAL_BY[base_kind]), "currency": stock_currency if base_kind == "stock" and market else CURRENCY[base_kind], "maxPosition": 1, "fill": "nextOpen",
             "benchmark": benchmark_default(base_kind, market), "heldOutFrom": None, "limitThroughTicks": 0}
+    if base_kind == "cfd":
+        return {**base, "currency": account.get("currency") or CURRENCY["cfd"], "executionMode": "ticks",
+                "exchange": {"leverage": account.get("leverage", 100), "maxLeverage": None, "marginModel": "standard", "liquidation": True,
+                             "maintenancePct": 50.0, "stopTrigger": "last", "positionMode": "hedge"},
+                "costs": {"commissionPerLot": 0.0, "feeSource": "set here", "halfSpreadBps": 0.0, "impact": 0.0, "volumeCapPct": None},
+                "shorting": "allowed", "riskFree": {"basis": "zero"}}
     if base_kind == "perpetual":
         return {**base, "exchange": {"leverage": leverage, "maxLeverage": None, "marginModel": "leveraged", "liquidation": True, "maintenancePct": 0.5,
                                      "stopTrigger": "last", "positionMode": "oneway"},
@@ -237,13 +255,20 @@ def effective(kind, stored, account, fee=None, fee_source=None, commission=None,
         value["heldOutFrom"] = held_out
     exchange = value["exchange"]
     real = first
+    if real == "cfd":
+        # CFD costs never add stock impact, volume cap, funding or borrow; user-set slippage (halfSpreadBps/slippageBps) is preserved (default 0).
+        value["costs"].update(impact=0.0, volumeCapPct=None)
+        value["costs"].setdefault("halfSpreadBps", 0.0)
+        value["costs"].pop("funding", None)
+        value["costs"].pop("borrowPct", None)
+        value.setdefault("executionMode", "ticks")
     if real == "spot":
         exchange.update(leverage=1, marginModel="standard", liquidation=False, stopTrigger="last", positionMode="oneway")
         value["shorting"] = "off"
     if real == "stock":
         exchange.update(stopTrigger="last", positionMode="oneway", marginModel="standard")
         value["costs"].pop("funding", None)
-    if "feePct" in stored.get("costs", {}) or "makerPct" in stored.get("costs", {}) or "commissionBps" in stored.get("costs", {}):
+    if "feePct" in stored.get("costs", {}) or "makerPct" in stored.get("costs", {}) or "commissionBps" in stored.get("costs", {}) or "commissionPerLot" in stored.get("costs", {}):
         value["costs"]["feeSource"] = "set here"
     if venues and len(venues) > 1:
         value["accounts"] = stored.get("accounts") or default_accounts(venues)
@@ -280,9 +305,14 @@ def memory_estimate(names, bars):
 
 
 def account_for(account, settings, kind):
-    """The account the venue is built from: capital, leverage and (when set here) the fee come from the run settings."""
+    """The account the venue is built from: capital, currency, leverage and (when set here) the fee come from the run settings."""
     out = {**account, "capital": settings["capital"], "leverage": settings["exchange"]["leverage"] if kind != "spot" else 1}
+    if settings.get("currency"):
+        out["currency"] = settings["currency"]
     costs = settings["costs"]
+    if kind == "cfd":
+        out["commissionPerLot"] = float(costs.get("commissionPerLot") or 0.0)
+        return out
     if kind != "stock" and ("feePct" in costs and costs["feePct"] is not None) and costs.get("feeSource") == "set here":
         taker = costs["feePct"] / 100
         out["fee"] = {"taker": taker, "maker": (costs.get("makerPct") if costs.get("makerPct") is not None else costs["feePct"]) / 100}
@@ -302,6 +332,15 @@ def native_venue(venue, settings, kind):
         # a venue's own balances; two currencies in one account make a multi-currency cash account with no base currency
         currencies = {amount.split()[1] for amount in mine["balances"]}
         venue.update(balances=list(mine["balances"]), baseCurrency=next(iter(currencies)) if len(currencies) == 1 else None)
+    if kind == "cfd":
+        acct_ccy = settings.get("currency") or "USD"
+        so_pct = exchange.get("maintenancePct")
+        so_ratio = float(so_pct) / 100.0 if so_pct is not None else 0.5
+        venue.update(accountType="MARGIN", marginModel="standard", baseCurrency=acct_ccy,
+                     balances=[f"{settings['capital']} {acct_ccy}"], leverage=exchange["leverage"],
+                     liquidation=bool(exchange.get("liquidation", True)), liquidationTriggerRatio=so_ratio,
+                     liquidityConsumption=False, barExecution=settings.get("executionMode") == "bars",
+                     fees={"type": "cfd_per_lot", "commissionPerLot": float(settings["costs"].get("commissionPerLot") or 0.0), "currency": acct_ccy})
     if kind == "perpetual":
         venue.update(marginModel=exchange["marginModel"], liquidation=bool(exchange["liquidation"]))
     if kind == "stock" and settings["shorting"] == "allowed":
@@ -310,9 +349,31 @@ def native_venue(venue, settings, kind):
     return venue
 
 
-def native_instrument(item, settings, kind):
-    """Margin rates on the instrument: initial from the leverage, maintenance from the setting."""
+def native_instrument(item, settings, kind, *, fx_rates=None):
+    """Margin rates on the instrument: initial from the leverage (or MQL5 calcMode for CFDs), maintenance from the setting."""
     exchange = settings["exchange"]
+    if kind == "cfd" and item["type"] == "cfd":
+        lev = max(float(exchange["leverage"]), 1e-9)
+        cfd_spec = item.get("cfd") or {}
+        acct_ccy = settings.get("currency") or "USD"
+        ref_price = float(item.get("referencePrice") or 0.0)
+        margin_text = None
+        if cfd_spec and ref_price > 0:
+            from ..native.cfd_execution import effective_nautilus_margin_init
+            try:
+                margin_text = str(effective_nautilus_margin_init(
+                    cfd_spec, ref_price, leverage=lev, account_currency=acct_ccy, fx_rates=fx_rates,
+                ))
+            except ValueError:
+                margin_text = None
+        if margin_text is None:
+            if item.get("marginInit"):
+                margin_text = str(item["marginInit"])
+            else:
+                from ..native.cfd_execution import fallback_nautilus_margin_init
+                margin_text = fallback_nautilus_margin_init(cfd_spec, leverage=lev)
+        return {**item, "commissionPerLot": float(settings["costs"].get("commissionPerLot") or 0.0),
+                "marginInit": margin_text, "marginMaint": margin_text}
     if kind == "perpetual" and item["type"] == "perpetual":
         return {**item, "marginInit": format(1 / exchange["leverage"], ".6f"), "marginMaint": format(exchange["maintenancePct"] / 100, ".6f")}
     if kind == "stock" and item["type"] == "equity" and settings["shorting"] == "allowed":
@@ -323,7 +384,8 @@ def native_instrument(item, settings, kind):
 def invocation_settings(settings):
     """What the backtest process reads: the cost model and fill timing (`native/strategy_costs.py`), the stop trigger, the shorting rule."""
     costs = {key: value for key, value in settings["costs"].items() if key != "feeSource"}
-    return {"capital": settings["capital"], "maxPosition": settings["maxPosition"], "fill": settings["fill"], "costs": costs,
+    return {"capital": settings["capital"], "currency": settings.get("currency"), "maxPosition": settings["maxPosition"], "fill": settings["fill"],
+            "executionMode": settings.get("executionMode"), "costs": costs,
             "limitThroughTicks": settings.get("limitThroughTicks", 0), "reportCurrency": settings.get("reportCurrency"), "accounts": settings.get("accounts"),
             "exchange": {key: value for key, value in settings["exchange"].items() if key != "notes"},
             "shorting": settings["shorting"], "halted": settings.get("halted", "keep")}

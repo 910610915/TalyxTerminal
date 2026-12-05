@@ -3,7 +3,7 @@
    actions fetch, export, write_data, read_source and write_source. */
 
 import { t } from "../i18n";
-import { failure, Platform, type Json, type ModuleContext, type TaskRef } from "@talyx/sdk";
+import { failure, language, Platform, type Json, type ModuleContext, type TaskRef } from "@talyx/sdk";
 import { createClient, type ContractTypes } from "../../public/ts/types";
 
 export type SeriesStatus = "current" | "behind" | "updating" | "failed" | "delisted" | "ended";
@@ -216,7 +216,7 @@ export interface Source {
   lastTest: SourceTest | null;
 }
 export interface CoverageRow { scope: { markets?: string[]; venues?: string[]; assetClasses?: string[]; marketTypes?: string[] }; kind: string;
-  periods?: { timeframe: string; depth: string }[]; live: string; historyRole?: string; delisted?: boolean }
+  periods?: { timeframe: string; depth: string }[]; priceBases?: string[]; live: string; historyRole?: string; delisted?: boolean }
 export interface SettingSpec { name: string; label: string; type: string; secret: boolean; required: boolean; choices?: string[] }
 
 export interface SourceRow {
@@ -240,7 +240,7 @@ export function sourceOf(row: SourceRow): Source {
     : row.problem?.status === 403 || row.problem?.status === 451 ? t("Blocked in your region. Change your proxy.")
     : status === "cooling" ? "" : row.problem?.retryAt ? t("Unreachable, retrying at {time}", {
       time: new Date(Number(BigInt(row.problem.retryAt) / 1_000_000n)).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", hour12:false}),
-    }) : row.problem?.code === "source_unavailable" && !local ? t("Can't reach {Source}. Check your network or proxy.", {Source: row.source.name})
+    }) : row.problem?.code === "source_unavailable" && !local ? t("Can't reach {Source}. Check your network or proxy.", {Source: t(row.source.name)})
       : row.problem?.message ?? t("Unreachable");
   return { id: row.source.sourceId, name: t(row.source.name), status, statusText, retrying: Boolean(row.problem?.retryAt && status === "unreachable"),
     needsAction: status === "key-rejected" || status === "ended" || row.problem?.status === 403 || row.problem?.status === 451, key, keySet: row.keyConfigured ?? undefined, enabled: row.enabled,
@@ -273,10 +273,73 @@ export function testResultOf(test: SourceTest): TestResult {
 /* ── calls ───────────────────────────────────────────────────────────────── */
 
 /** The panel's own requests go to Market's private route, not to its public actions. */
-export async function panelCall<T>(ctx: ModuleContext, op: string, value: Record<string, unknown> = {}): Promise<T> {
-  const response = await ctx.routes.fetch("panel", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ op, ...value }) });
-  const answer = await response.json();
-  if (!response.ok) throw failure(answer.code ?? "handler_error", answer.message ?? answer.detail ?? t("Market answered {status}", { status: response.status }), undefined, answer.execution ?? "failed", answer.effects ?? "none");
+export async function panelCall<T>(
+  ctx: ModuleContext,
+  op: string,
+  value: Record<string, unknown> = {},
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  const payload = value.language === undefined ? { op, language: language(), ...value } : { op, ...value };
+  const init: RequestInit = {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
+  };
+  const fetchPromise = ctx.routes.fetch("panel", init);
+  const response = signal
+    ? await new Promise<Response>((resolve, reject) => {
+        if (signal.aborted) { reject(new DOMException("Aborted", "AbortError")); return; }
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        fetchPromise.then(
+          res => { signal.removeEventListener("abort", onAbort); resolve(res); },
+          err => { signal.removeEventListener("abort", onAbort); reject(err); },
+        );
+      })
+    : await fetchPromise;
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  const rawBody = typeof response.text === "function" ? await response.text() : null;
+  let answer: Record<string, unknown> | null = null;
+  if (rawBody !== null) {
+    if (rawBody.trim()) {
+      try {
+        const parsed = JSON.parse(rawBody);
+        if (parsed && typeof parsed === "object") answer = parsed as Record<string, unknown>;
+      } catch (err) {
+        if (err instanceof SyntaxError) answer = null;
+        else throw err;
+      }
+    }
+  } else {
+    try {
+      const parsed = await response.json();
+      if (parsed && typeof parsed === "object") answer = parsed as Record<string, unknown>;
+    } catch (err) {
+      if (err instanceof SyntaxError) answer = null;
+      else throw err;
+    }
+  }
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  if (!response.ok) {
+    const code = typeof answer?.code === "string" ? answer.code : "handler_error";
+    const msg = typeof answer?.message === "string"
+      ? answer.message
+      : typeof answer?.detail === "string"
+        ? answer.detail
+        : t("Market answered {status}", { status: response.status });
+    const exec = (answer?.execution === "not_started" || answer?.execution === "failed" || answer?.execution === "unknown")
+      ? answer.execution
+      : "failed";
+    const eff = (answer?.effects === "none" || answer?.effects === "may_have_occurred")
+      ? answer.effects
+      : "none";
+    throw failure(code, msg, undefined, exec, eff);
+  }
+  if (answer === null) {
+    throw failure("handler_error", t("Market returned a non-JSON response (HTTP {status})", { status: response.status }), undefined, "failed", "none");
+  }
   return answer as T;
 }
 

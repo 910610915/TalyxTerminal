@@ -291,8 +291,15 @@ def test_new_factor_propagates_market_index_resolution_failure(tmp_path, monkeyp
         async def missing(args):
             raise ContractError("not_found", "Market has no S&P 500 identity")
         ctx.require("market.instruments").resolve = missing
-        with pytest.raises(ContractError, match=r"Market cannot identify \^GSPC"):
-            await shell.store.create({"kind": "factor", "name": "Reversal"})
+        # Cold-start missing ^GSPC degrades gracefully (no index) rather than crashing creation.
+        created = await shell.store.create({"kind": "factor", "name": "Reversal"})
+        assert "index" not in shell.store.read(created["id"])["settings"]["data"]
+        # Unexpected Market errors still propagate loudly.
+        async def broken(args):
+            raise ContractError("internal", "Market backend failure for ^GSPC")
+        ctx.require("market.instruments").resolve = broken
+        with pytest.raises(ContractError, match=r"Market backend failure for \^GSPC"):
+            await shell.store.create({"kind": "factor", "name": "Reversal 2"})
     asyncio.run(scenario())
 
 

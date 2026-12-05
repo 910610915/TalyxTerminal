@@ -1,22 +1,31 @@
 {
   "manifestVersion": 5,
   "id": "market",
-  "ai": {"guide": "GUIDE.md"},
+  "ai": {
+    "guide": "GUIDE.md",
+    "docs": [
+      {"topic": "mt5", "title": "MetaTrader 5 terminals, server timezones, and precious metals", "file": "docs/mt5.md"},
+      {"topic": "ashare", "title": "A-shares & HK sources, price limits, ST, LHB, margin, filings", "file": "docs/ashare.md"},
+      {"topic": "screener", "title": "Full-market screener formulas, Pine indicators, and Python scripts", "file": "docs/screener.md"}
+    ]
+  },
   "name": "Market",
   "version": "2.1.0",
-  "description": "Market data: instruments, local history, live data and sources",
+  "description": "Market data: instruments, watchlists, screener, events, local history, live data and sources",
   "locales": {"zh-CN": "locales/zh-CN.json"},
   "entries": {
     "backend": "backend.entry",
     "frontend": "frontend/module.tsx"
   },
-  "requires": {},
+  "requires": {
+    "developer": {"optional": true}
+  },
   "panels": {
     "main": {
       "title": "Market",
       "icon": "layers",
       "launcher": true,
-      "description": "Local data library, data detail and sources. Open targets: objectId \"data:<instrumentId>\" or \"data:<instrumentId>:<capability>[:<timeframe>]\" opens one data item's detail; \"source:<sourceId>\" opens a source with its key and test; \"job:<jobId>\" shows a fetch job."
+      "description": "Market overview, watchlists, full-market screener, economic calendar & filings, and local data library/sources. Open targets: \"data:<instrumentId>[:<capability>[:<timeframe>]]\", \"source:<sourceId>\", \"job:<jobId>\", \"watchlist:<watchlistId>\", \"screen:<screenId>\"."
     }
   },
   "views": {
@@ -252,7 +261,7 @@
       {
         "id": "sp500_history",
         "descriptor": {
-          "name": "S&P 500 member history (fja05680)",
+          "name": "S&P 500 member history",
           "sourceIds": [
             "sp500_history"
           ],
@@ -344,7 +353,8 @@
             "actions",
             "classification",
             "shares",
-            "members"
+            "members",
+            "st"
           ],
           "assetClasses": [
             "equity",
@@ -513,7 +523,9 @@
             "databento"
           ],
           "kinds": [
-            "bars"
+            "bars",
+            "trades",
+            "order_book"
           ],
           "assetClasses": [
             "equity",
@@ -624,6 +636,210 @@
               "type": "integer",
               "secret": false,
               "required": true
+            }
+          ]
+        }
+      },
+      {
+        "id": "dukascopy",
+        "descriptor": {
+          "name": "Dukascopy & Swissquote",
+          "sourceIds": [
+            "dukascopy"
+          ],
+          "kinds": [
+            "bars",
+            "quotes"
+          ],
+          "assetClasses": [
+            "precious_metal"
+          ],
+          "credentials": "none",
+          "paid": false,
+          "supports": [
+            "catalog",
+            "history",
+            "live"
+          ]
+        }
+      },
+      {
+        "id": "mt5",
+        "descriptor": {
+          "name": "MetaTrader 5",
+          "sourceIds": [
+            "mt5"
+          ],
+          "kinds": [
+            "listings",
+            "bars",
+            "quotes",
+            "trades"
+          ],
+          "assetClasses": [
+            "fx",
+            "precious_metal",
+            "index",
+            "commodity",
+            "crypto",
+            "equity"
+          ],
+          "credentials": "none",
+          "paid": false,
+          "supports": [
+            "catalog",
+            "history",
+            "live",
+            "configure"
+          ],
+          "localGateway": true,
+          "settings": [
+            {
+              "name": "terminalPath",
+              "label": "Terminal",
+              "type": "string",
+              "secret": false,
+              "required": false
+            },
+            {
+              "name": "timezoneRule",
+              "label": "Server timezone rule",
+              "type": "choice",
+              "choices": [
+                "auto",
+                "eu",
+                "ny17",
+                "utc",
+                "fixed:-12",
+                "fixed:-11",
+                "fixed:-10",
+                "fixed:-9",
+                "fixed:-8",
+                "fixed:-7",
+                "fixed:-6",
+                "fixed:-5",
+                "fixed:-4",
+                "fixed:-3",
+                "fixed:-2",
+                "fixed:-1",
+                "fixed:0",
+                "fixed:1",
+                "fixed:2",
+                "fixed:3",
+                "fixed:4",
+                "fixed:5",
+                "fixed:6",
+                "fixed:7",
+                "fixed:8",
+                "fixed:9",
+                "fixed:10",
+                "fixed:11",
+                "fixed:12",
+                "fixed:13",
+                "fixed:14"
+              ],
+              "secret": false,
+              "required": false
+            }
+          ]
+        }
+      },
+      {
+        "id": "sina",
+        "descriptor": {
+          "name": "Sina Finance",
+          "sourceIds": [
+            "sina"
+          ],
+          "kinds": [
+            "bars"
+          ],
+          "assetClasses": [
+            "equity",
+            "fund",
+            "index"
+          ],
+          "credentials": "none",
+          "paid": false,
+          "supports": [
+            "history"
+          ]
+        }
+      },
+      {
+        "id": "tencent",
+        "descriptor": {
+          "name": "Tencent Finance",
+          "sourceIds": [
+            "tencent"
+          ],
+          "kinds": [
+            "quotes",
+            "trades"
+          ],
+          "assetClasses": [
+            "equity",
+            "fund",
+            "index"
+          ],
+          "credentials": "none",
+          "paid": false,
+          "supports": [
+            "history",
+            "live"
+          ]
+        }
+      },
+      {
+        "id": "eastmoney",
+        "descriptor": {
+          "name": "Eastmoney",
+          "sourceIds": [
+            "eastmoney"
+          ],
+          "kinds": [
+            "listings",
+            "dragon_tiger",
+            "margin"
+          ],
+          "assetClasses": [
+            "equity"
+          ],
+          "credentials": "none",
+          "paid": false,
+          "supports": [
+            "catalog",
+            "research"
+          ]
+        }
+      },
+      {
+        "id": "tardis",
+        "descriptor": {
+          "name": "Tardis.dev",
+          "sourceIds": [
+            "tardis"
+          ],
+          "kinds": [
+            "trades",
+            "order_book"
+          ],
+          "assetClasses": [
+            "crypto"
+          ],
+          "credentials": "optional",
+          "paid": true,
+          "supports": [
+            "history",
+            "configure"
+          ],
+          "settings": [
+            {
+              "name": "apiKey",
+              "label": "Tardis API key (optional for 1st of month)",
+              "type": "string",
+              "secret": true,
+              "required": false
             }
           ]
         }

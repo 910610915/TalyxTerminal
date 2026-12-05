@@ -21,7 +21,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from native import allocation_results as R  # noqa: E402
 from native import allocation_work as W  # noqa: E402
 from native import i18n
-from native.allocation_holdings import benchmark_returns, hold_period, new_period  # noqa: E402
+from native.allocation_holdings import (  # noqa: E402
+    benchmark_returns,
+    composite_benchmark,
+    composite_benchmark_from_closes,
+    hold_period,
+    new_period,
+)
 from native.allocation_prices import aligned_lookback, daily_returns  # noqa: E402
 from native.figures import num  # noqa: E402
 
@@ -47,11 +53,23 @@ def clean(value):
 
 
 def returns_of(job):
-    """Daily returns of the pool from the frozen bars (see `daily_returns`), and in `info["benchmark"]` the benchmark's on the same days (`benchmark_daily`)."""
+    """Daily returns of the pool from the frozen bars (see `daily_returns`), and in `info["benchmark"]` / `info["benchmarkWeights"]` the unified composite
+    benchmark on the same days (calendar month-end close reset, intra-month drift, zero cost, FX-converted)."""
     bars = pd.read_parquet(job["data"]["barsPath"], columns=["label", "column", "close"])
     zones = job["data"].get("info", {}).get("sessionZones")
-    returns, info = daily_returns(bars, [row["ticker"] for row in job["settings"].get("pool", [])], job["settings"], zones)
-    info["benchmark"] = W.benchmark_daily(bars, job["settings"]["benchmarkColumns"], info["closes"].index, zones)
+    settings = job["settings"]
+    pool = [row["ticker"] for row in settings.get("pool", [])]
+    returns, info = daily_returns(bars, pool, settings, zones)
+    bench_cols = settings.get("benchmarkColumns") or {}
+    if bench_cols:
+        bench_series, bench_weights = composite_benchmark(bars, bench_cols, info["closes"].index, zones=zones, fx_columns=settings.get("fxColumns"))
+    elif settings.get("benchmarkMode") == "equal" and len(info["closes"].columns):
+        eq_w = {col: 1.0 / len(info["closes"].columns) for col in info["closes"].columns}
+        bench_series, bench_weights = composite_benchmark_from_closes(info["closes"], eq_w)
+    else:
+        bench_series, bench_weights = None, None
+    info["benchmark"] = bench_series
+    info["benchmarkWeights"] = bench_weights
     return returns, info
 
 
@@ -61,7 +79,7 @@ RETURNS = {}  # frozen bars path -> (returns, info): the resident process keeps 
 def cached_returns(job):
     settings = job["settings"]
     key = (job["data"]["barsPath"], tuple(row["ticker"] for row in settings.get("pool", [])), settings.get("align"), str(settings.get("proxyColumns")), str(settings.get("fxColumns")),
-           str(settings["benchmarkColumns"]))
+           str(settings.get("benchmarkColumns") or {}), settings.get("benchmarkMode"))
     if key not in RETURNS:
         RETURNS[key] = returns_of(job)
         while len(RETURNS) > 2:
@@ -313,10 +331,24 @@ def run(job):
     (1 + daily).cumprod().rename("equity").to_frame().to_parquet(output / "equity.parquet")
     closes = [period["heldFrom"] for period in result["periods"]]
     equal = benchmark_returns(returns, closes, settings).reindex(daily.index)
-    six = None
-    if {"SPY", "IEF"} <= set(pool):
-        six = benchmark_returns(returns, closes, settings, {"SPY": 0.6, "IEF": 0.4}).reindex(daily.index)
-    metrics = W.metrics(daily, benchmark_daily=six, equal_daily=equal, periods=periods, annual=annual, risk_free=rate)
+    bench_mode = settings.get("benchmarkMode") or ("symbols" if settings.get("benchmarkColumns") else "equal")
+    is_equal_bench = bench_mode == "equal"
+    bench_label = settings.get("benchmarkLabel") or (settings.get("benchmark") or "").strip() or ("Equal weight" if is_equal_bench else "Benchmark")
+    bench_series = info.get("benchmark")
+    bench_weights = info.get("benchmarkWeights")
+    buy_in_day = result["periods"][0]["heldFrom"] if result.get("periods") else None
+    if is_equal_bench:
+        bench_valid = equal.dropna()
+    elif bench_series is not None:
+        bench_valid = bench_series.reindex(daily.index).dropna()
+        if buy_in_day is not None and buy_in_day in bench_valid.index:
+            # The portfolio buys in at Day 0's close (0% market return on buy_in_day); align the composite benchmark on Day 0.
+            bench_valid = bench_valid.copy()
+            bench_valid.loc[buy_in_day] = 0.0
+    else:
+        bench_valid = pd.Series(dtype=float)
+    metrics = W.metrics(daily, benchmark_daily=bench_valid if len(bench_valid) else None, equal_daily=equal, periods=periods, annual=annual, risk_free=rate,
+                        benchmark_label=bench_label, benchmark_is_equal=is_equal_bench)
     equal_metrics = W.metrics(equal, annual=annual, risk_free=rate)
     fitter = ACTIVE.get("fitter") if job.get("code") else None
     sens_detail = {}
@@ -324,7 +356,7 @@ def run(job):
     raw = returns
     returns = returns.fillna(0.0)   # from here on only reports read the returns: an asset that left earns nothing after its last price
     checks = W.checks(periods, metrics, equal_metrics, settings, sens, cut_short=info["cutShort"])
-    lines = [("Allocation", daily, "main"), ("Equal weight", equal, "benchmark")] + ([("60/40", six, "benchmark")] if six is not None else [])
+    lines = [("Allocation", daily, "main"), ("Equal weight", equal, "benchmark")] + ([(bench_label, bench_valid, "benchmark")] if (not is_equal_bench and len(bench_valid)) else [])
     weights, shares = R.periods_frame(periods)
     last = periods[-1]
     groups = W.groups_of(settings)
@@ -339,9 +371,11 @@ def run(job):
     vol_figure = R.guarded(R.vol_calibration, periods, returns, lookback, annual, settings)
     last_window = raw.loc[:last["date"]].iloc[-lookback:].fillna(0.0)
     covariance = W.fitted_covariance(last_window, settings)   # the shocks move with the newest period's own estimate of risk
+    te_bench = bench_valid if len(bench_valid) > 2 else None
+    tracking_error = float((daily.loc[te_bench.index] - te_bench).std() * np.sqrt(annual)) if te_bench is not None else None
     results = {
         "summary": {"growth": R.growth_figure(lines), "drawdown": R.drawdown_figure(lines), "crises": R.crisis_table(lines), "years": R.year_rows(lines),
-                    "notes": {"trackingError": float((daily - six).std() * np.sqrt(annual)) if six is not None and len(daily) > 2 else None,
+                    "notes": {"trackingError": tracking_error, "benchmarkLabel": bench_label, "benchmarkIsEqual": is_equal_bench,
                               "traded": sum(1 for p in periods[1:] if p["turnover"] > 5e-4), "periods": max(len(periods) - 1, 0), "to": str(daily.index[-1].date())}},
         "weights": {"weights": R.stacked("allocation.results.weights", weights, "Weights", groups=groups, order=order), "byGroup": R.stacked("allocation.results.weights", weights_by_group, "Weights", order=order),
                     "heldWeights": R.stacked("allocation.results.weights", held_frame, "Weights", groups=groups, order=order),
@@ -349,7 +383,7 @@ def run(job):
                     "turnover": R.turnover_figure(periods), "periods": R.period_table(periods)},
         "risk": {"riskShares": R.stacked("allocation.results.risk_shares", shares, "Risk shares", groups=groups, order=order),
                  "riskSharesByGroup": R.stacked("allocation.results.risk_shares", shares.T.groupby(lambda a: groups.get(a, "Other")).sum().T.reindex(columns=order), "Risk shares", order=order),
-                 "measures": R.risk_measures(daily, six, annual, vol_figure), "weightRisk": R.weight_risk_figure({"weights": last["weights"], "riskShare": last["riskShare"]}),
+                 "measures": R.risk_measures(daily, te_bench, annual, vol_figure, benchmark_label=bench_label), "weightRisk": R.weight_risk_figure({"weights": last["weights"], "riskShare": last["riskShare"]}),
                  "corr": R.guarded(R.correlation_figure, returns.iloc[-lookback:]),
                  "volCalibration": vol_figure,
                  "frontier": R.guarded(R.frontier_figure, last["weights"], returns, settings, lookback, annual),
@@ -367,11 +401,17 @@ def run(job):
         other = W.backtest(raw, {**settings, "cost_multiple": multiple}, benchmark=benchmark, fitter=fitter, risk_free=W.risk_free_per_bar(job["riskFree"], raw.index, annual))
         other_daily = other["daily"].loc[daily.index[0]:]
         cost_rows.append((label, W.metrics(other_daily, periods=[p for p in other["periods"] if p["heldFrom"] >= periods[0]["heldFrom"]], annual=annual, risk_free=rate)))
+    held_daily = result["held"].reindex(daily.index).fillna(0.0)
+    if buy_in_day is not None and len(held_daily) > 1 and held_daily.index[0] == buy_in_day and float(np.abs(held_daily.iloc[0]).sum()) <= 1e-12:
+        brinson_held = held_daily.iloc[1:]
+    else:
+        brinson_held = held_daily
+    brinson_groups = R.brinson(brinson_held, returns, groups, bench_weights=bench_weights, bench_returns=bench_valid if len(bench_valid) else bench_series)
     try:
         from native import styles
         stock_pool = [a for a in pool if groups.get(a, "Other") == "Stocks"]
         if not stock_pool:
-            style = {"noStocks": True}
+            style = {"noStocks": True, "groups": brinson_groups, "benchmarkLabel": bench_label}
         else:
             amount, volume_why = None, None
             try:
@@ -382,18 +422,19 @@ def run(job):
                 amount = wide[~wide.index.duplicated(keep="last")].reindex(returns.index)
             except Exception as error:  # noqa: BLE001 - without volume only the styles from prices, and the section says why
                 amount, volume_why = None, R.reason_of(error)
-            style = {"version": styles.VERSION, "rows": R.style_exposures(returns, result["held"].reindex(daily.index).fillna(0.0), groups, amount, annual, daily), "groups": R.brinson(result["held"].reindex(daily.index).fillna(0.0), returns, groups, annual) if six is not None else None,
-                     "volumeWhy": volume_why}
+            style = {"version": styles.VERSION, "rows": R.style_exposures(returns, held_daily, groups, amount, annual, daily),
+                     "groups": brinson_groups, "benchmarkLabel": bench_label, "volumeWhy": volume_why}
     except Exception as error:  # noqa: BLE001
-        style = {"why": R.reason_of(error)}
+        style = {"why": R.reason_of(error), "groups": brinson_groups, "benchmarkLabel": bench_label}
     results["style"] = style
     results["robust"] = {"costs": R.cost_table(cost_rows) if cost_rows else None,
                          "sensitivity": [{"name": name, "label": (sens_detail.get(name) or {}).get("label", name), "move": value, "sharpe": (sens_detail.get(name) or {}).get("sharpe"),
                                          "changed": (sens_detail.get(name) or {}).get("changed")} for name, value in (sens or {}).items()], "heldOut": None}
     holdout = None
-    if kind == "heldout":  # the held-out stretch scored once: the lines, and the numbers of the allocation, 60/40 and equal weight over it
+    if kind == "heldout":  # the held-out stretch scored once: the lines, and the numbers of the allocation, benchmark and equal weight over it
         holdout = {"from": str(daily.index[0].date()), "to": str(daily.index[-1].date()), "growth": R.growth_figure(lines, key="allocation.work.holdout"),
-                   "rows": {"held": metrics, "sixty": W.metrics(six, annual=annual, risk_free=rate) if six is not None else None, "equal": equal_metrics}}
+                   "rows": {"held": metrics, "benchmark": W.metrics(bench_valid, annual=annual, risk_free=rate) if (not is_equal_bench and len(bench_valid)) else None,
+                            "benchmarkLabel": bench_label, "benchmarkIsEqual": is_equal_bench, "equal": equal_metrics}}
     (output / "results").mkdir(exist_ok=True)
     for name, body in results.items():
         write_json(output / "results" / f"{name}.json", clean(body))
@@ -404,6 +445,10 @@ def run(job):
     # What a shock added later needs: the last weights, the covariance of the returns and the groups (read by `add_allocation_shock` without the research process).
     write_json(output / "shock-basis.json", {"names": list(returns.columns), "weights": {k: float(v) for k, v in last["weights"].items()}, "cov": covariance.tolist(), "groups": groups})
     notes = []
+    if settings.get("benchmarkUnavailable"):
+        notes.append(settings["benchmarkUnavailable"])
+    if (job.get("riskFree") or {}).get("unavailable"):
+        notes.append(job["riskFree"]["unavailable"])
     if info["missing"]:
         notes.append(f"{sum(info['missing'].values())} missing closes ({', '.join(f'{k} {v}' for k, v in info['missing'].items())}): returns run across the gap")
     notes += info["cutShort"] + spliced_text(info)

@@ -62,10 +62,18 @@ def test_bound_classmethod_gets_one_class_argument_and_preserves_parameter_type(
 
 
 def test_language_materials_use_exact_interpreter_and_do_not_change_execution_environment(tmp_path, monkeypatch):
+    import inspect
+
+    from modules.quant.backend import native_environment
+
     calls = []
-    async def command(ctx, argv, cwd, directory, name, **options):
-        calls.append(argv)
-        (directory / "receipt.json").write_text(json.dumps({"identity": "installed-stubs", "files": 3}))
+    real_sig = inspect.signature(native_environment.command)
+
+    async def command(*args, **kwargs):
+        bound = real_sig.bind(*args, **kwargs)
+        calls.append(bound.arguments["argv"])
+        (bound.arguments["directory"] / "receipt.json").write_text(json.dumps({"identity": "installed-stubs", "files": 3}))
+
     monkeypatch.setattr(editing_language, "command", command)
     original = {"interpreterPath": "selected-native-python", "environmentPath": "fixed-lock-environment", "pythonVersion": "3.13"}
     async def scenario():

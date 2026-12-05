@@ -13,7 +13,8 @@ export function settingsScope(ctx: ModuleContext): Scope {
   return (ctx.props as {scope?: string} | null)?.scope === "workspace" ? "workspace" : "global";
 }
 interface Defaults extends AgentDefaults {
-  autoCompact:boolean; compactAt:number; memoryTokens:number; botApprovalMinutes:number; botRunMinutes:number;
+  autoCompact:boolean; compactAt:number; idleCompact:boolean; idleCompactMinutes:number;
+  memoryTokens:number; botApprovalMinutes:number; botRunMinutes:number;
   botFailureLimit:number; botRoundLimit:number; chatNotification:string; notifyNeedsYou:boolean; notifyResults:boolean; notifyChannel:string;
 }
 type Data = { defaults: Defaults; overrides: Partial<Defaults>; channels: {id:string; name:string}[] };
@@ -40,8 +41,8 @@ function DefaultsForm({scope,kind,settings,client}:{scope:Scope;kind:Kind;settin
   const select = (key:keyof Defaults,title:string,options:Option[],tip?:string) => row(key,title,
     <TxSelect aria-label={title} className="sm-select" value={String(d[key] ?? "")} onChange={e=>save(key,options.find(o=>String(o[0])===e.target.value)?.[0])}>
       {options.map(([v,label])=><option value={v} key={v}>{label}</option>)}</TxSelect>,tip);
-  const toggle = (key:keyof Defaults,title:string) => row(key,title,
-    <TxSwitch hideLabel label={title} checked={d[key]===true} onCheckedChange={v=>save(key,v)}/>);
+  const toggle = (key:keyof Defaults,title:string,tip?:string) => row(key,title,
+    <TxSwitch hideLabel label={title} checked={d[key]===true} onCheckedChange={v=>save(key,v)}/>,tip);
   const model = (key:"modelId"|"childModelId"|"summaryModelId",title:string,empty:string) => row(key,title,
     <TxSelect aria-label={title} className="sm-select" value={d[key] ?? ""} onChange={e=>save(key,e.target.value || null)}>
       <option value="">{empty}</option>
@@ -51,7 +52,12 @@ function DefaultsForm({scope,kind,settings,client}:{scope:Scope;kind:Kind;settin
   return <TxSettingsPage>{error && <TxAlert title={t("Settings could not be saved")}>{error}</TxAlert>}
     {kind==="general" ? <>
       <TxSettingsGroup title={t("Models for helpers")}>{model("childModelId",t("Subagents"),t("Same as the chat or bot"))}{model("summaryModelId",t("Summaries and memory"),t("Same as the chat or bot"))}</TxSettingsGroup>
-      <TxSettingsGroup title={t("Context")}>{toggle("autoCompact",t("Compact automatically"))}{d.autoCompact && select("compactAt",t("Compact at"),[60,70,80,90].map(v=>[v,v+"%"]))}</TxSettingsGroup>
+      <TxSettingsGroup title={t("Context")}>
+        {toggle("autoCompact",t("Compact automatically"))}
+        {d.autoCompact && select("compactAt",t("Compact at"),[60,70,80,90].map(v=>[v,v+"%"]))}
+        {toggle("idleCompact",t("Compact when idle"),t("After a chat or bot has been idle this long, old large tool outputs are cleared from its context, leaving a line that says how to get them back. Memory and approvals are kept. No model is called."))}
+        {d.idleCompact && select("idleCompactMinutes",t("After idle for"),[[15,t("15 minutes")],[30,t("30 minutes")],[60,t("1 hour")],[120,t("2 hours")],[240,t("4 hours")]])}
+      </TxSettingsGroup>
       <TxSettingsGroup title={t("Memory")}>{toggle("memoryEnabled",t("Use memory"))}{d.memoryEnabled && select("memoryTokens",t("Always in context"),[1000,2000,4000,8000].map(v=>[v,t("{tokens} tokens", { tokens: v.toLocaleString("en-US") })]))}</TxSettingsGroup>
     </> : <>
       <TxSettingsGroup title={kind==="chat"?t("New chats"):t("New bots")}>{model("modelId",t("Model"),t("Choose a model"))}

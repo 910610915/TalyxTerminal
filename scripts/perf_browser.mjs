@@ -22,7 +22,10 @@ const waitForGo = async () => { const line = await input.next(); if (line.done |
 // What "usable" means per module panel in the workspace: the panel shows what a user came for, not a placeholder.
 // Modules not listed only need the page free of loading skeletons.
 const PANEL_READY = {
-  "module:market": () => Boolean(document.querySelector(".market-start, .market-sets tbody tr, .market-series tbody tr")),
+  "module:market": () => Boolean(
+    (document.querySelector(".mkb .mkb-top") && !document.querySelector(".mkb .mkb-blank"))
+    || document.querySelector(".market-start, .market-sets tbody tr, .market-series tbody tr")
+  ),
 };
 // A chart's legend is its "name · timeframe · venue" line; its card (two levels up) has the prices once data is there.
 // By its class, not its text: Market's running download rows ("AAPL +603 · Daily · from …") read the same way, and
@@ -228,8 +231,36 @@ async function waitFor(condition, limit = 5000) {
 
 /** The batch download the Market panel offers: S&P 500 members, one year of one bar size; or its "Update all". */
 async function startBatch(frame) {
+  const dataBtn = frame.locator(".mkb-data");
+  if (await dataBtn.count()) {
+    await dataBtn.first().click();
+    await sleep(500);
+  }
   if (options.batch === "update all") {
-    await frame.getByRole("button", { name: "Update all" }).click();
+    const libTab = frame.getByRole("tab", { name: "Library" });
+    if (await libTab.count()) {
+      await libTab.first().click();
+      await sleep(400);
+    }
+    const btn = frame.getByRole("button", { name: /^(Update all|Fill gaps)$/ });
+    await btn.first().click();
+    await sleep(1000);
+    return;
+  }
+  const getTab = frame.getByRole("tab", { name: "Get data" });
+  if (await getTab.count()) {
+    await getTab.first().click();
+    await sleep(600);
+    const scope = frame.locator(".mkb-dp-get");
+    await scope.getByRole("option", { name: /S&P 500 members/ }).click();
+    await sleep(400);
+    for (const [name, want] of [["Daily", false], ["Corporate actions", false], ["1 hour", options.batch === "1 hour"], ["1 minute", options.batch === "1 minute"]]) {
+      const box = scope.getByRole("checkbox", { name });
+      if (await box.count() && (await box.isChecked()) !== want) await box.click();
+    }
+    await scope.getByRole("button", { name: "1 year" }).click();
+    await sleep(300);
+    await scope.getByRole("button", { name: /^(Get \d|Start)/ }).click();
     await sleep(1000);
     return;
   }

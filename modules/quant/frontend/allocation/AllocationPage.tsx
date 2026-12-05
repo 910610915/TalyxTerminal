@@ -15,7 +15,7 @@ import { Work, StripActions, changePlain, changeWriter } from "./Work";
 import { HistoryChart, PeriodTable, ReviewBox, TradesTable, trialStatus } from "./ThisPeriod";
 import { Results } from "./Results";
 import { differsFrom } from "./differs";
-import { PoolSheet, Settings, listValues } from "./Settings";
+import { PoolSheet, Settings, benchmarkSyntaxError, listValues } from "./Settings";
 import { PublishSheet } from "./PublishSheet";
 import { SweepDialog, SweepGrid, sweepSummary } from "./SweepGrid";
 import { CodeArea } from "../shared/CodeArea";
@@ -51,7 +51,8 @@ export function outsideChanges(settings: {data: Record<string, any>; pool: {tick
   if (pool !== null && pool.map(row => row.ticker).join(",") !== (settings.pool ?? []).map(row => row.ticker).join(",")) out.push("assets");
   const was = settings.data ?? {};
   const day = (value: unknown) => value ? String(value).slice(0, 10) : "";
-  if (day(was.since) !== day(data.since) || day(was.heldOutFrom) !== day(data.heldOutFrom) || (!data.untilLatest && day(was.until) !== day(data.until))) out.push("dates");
+  const isLatest = Boolean(data.untilLatest) || data.until === "latest" || !data.until;
+  if (day(was.since) !== day(data.since) || day(was.heldOutFrom) !== day(data.heldOutFrom) || (!isLatest && day(was.until) !== day(data.until))) out.push("dates");
   return out;
 }
 
@@ -62,8 +63,13 @@ export function AllocationPage({ctx, api, detail, onDetail, state, update, title
   const [error, setError] = useState<string | null>(null);
   const fail = (reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason));
   const data = detail.settings.data;
-  // with no asset in the pool there is nothing to run, so there is no Run.
+  // With no asset or data period, keep the Run button visible but disabled with a clear prerequisite hint.
   const pooled = dataReady(data) && (data.symbols ?? []).length > 0;
+  const runBlocked = !(data.symbols ?? []).length
+    ? t("Add assets to the pool first")
+    : !dataReady(data)
+    ? t("Set data period first")
+    : null;
   const view = state.allocationView === "results" ? "results" : "work";
   const settingsKey = JSON.stringify([detail.settings.data]);
 
@@ -88,7 +94,12 @@ export function AllocationPage({ctx, api, detail, onDetail, state, update, title
     if ((name === "objective" || name === "risk_measure") && detail.name === nameOf(values) && nameOf(next) && nameOf(next) !== detail.name)
       void api.update(detail.id, {name: nameOf(next)}).then(() => api.read(detail.id)).then(onDetail, fail);
     if (saving.current) clearTimeout(saving.current);
+    if (String(next.benchmark ?? "").trim() !== "" && benchmarkSyntaxError(String(next.benchmark ?? "")) !== null) {
+      saving.current = null;
+      return;
+    }
     saving.current = setTimeout(() => {
+      saving.current = null;
       const {__id, ...params} = next;
       void api.settings(detail.id, {params}).then(onDetail, fail).then(loadPrep);
     }, 500);
@@ -173,7 +184,8 @@ export function AllocationPage({ctx, api, detail, onDetail, state, update, title
   const trialOn = prep !== null && trialWanted(trialCase);
   const forReview = reviewOnly(trialCase);
   useEffect(() => {
-    if (!trialOn || !Object.keys(values).length) {setTrial({trial: null, error: null, busy: false}); return;}
+    const benchRaw = String(values.benchmark ?? "").trim();
+    if (!trialOn || !Object.keys(values).length || (benchRaw !== "" && benchmarkSyntaxError(benchRaw) !== null)) {setTrial({trial: null, error: null, busy: false}); return;}
     let live = true;
     setTrial(current => ({...current, busy: true}));
     const timer = setTimeout(() => {
@@ -372,6 +384,15 @@ export function AllocationPage({ctx, api, detail, onDetail, state, update, title
     {periodWork && <HistoryChart by={by} onBy={setBy} figures={{group: periodWork.periodsGroupFigure, asset: periodWork.periodsFigure}} onSelect={pickDate} />}
   </section> : null;
 
+  const activeBenchmark = useMemo(() => {
+    const runBench = String(run?.settings?.params?.benchmark ?? "").trim();
+    const curBench = String(values.benchmark ?? "").trim();
+    const chosenText = run ? runBench : curBench;
+    if (chosenText) return {mode: "symbols", label: chosenText};
+    if (prep?.defaultBenchmark) return {mode: prep.defaultBenchmark.mode, label: prep.defaultBenchmark.label};
+    return null;
+  }, [run?.settings?.params?.benchmark, values.benchmark, prep?.defaultBenchmark]);
+
   const firstLines: FirstLine[] | null = prep === null ? null : [
     {label: t("Assets"), value: prep.pool.length ? (prep.pool.length === 1 ? t("{count} asset in the pool", { count: prep.pool.length }) : t("{count} assets in the pool", { count: prep.pool.length })) : t("none yet"), missing: prep.pool.length === 0, onClick: () => setPoolOpen(true)},
     {label: t("Period"), value: period ? <>{period}{heldYear !== null && <span className="fx-t3">{t(", then held out")}</span>}</> : t("Set data"), missing: period === null, onClick: () => setDataOpen(true)},
@@ -387,7 +408,10 @@ export function AllocationPage({ctx, api, detail, onDetail, state, update, title
       <span className="tx-spacer" />
       {active !== null ? <TxRunProgress run={`#${active.number}`} stage={progress.stage} count={progress.count} value={progress.value} elapsed={elapsed((now - active.createdAt) / 1000)}
         onStop={() => void aapi.stop(active.id).then(() => loadRuns(), fail)} />
-        : pooled && <TxRunButton label={sweepCount > 1 ? t("Sweep {sweepCount}", { sweepCount }) : t("Run backtest")} kinds={[{id: "run", label: t("Run backtest")}, {id: "sweep", label: t("Run a sweep…")}, {id: "heldout", label: t("Validate on held-out…")}]} onRun={() => void start()} onKind={id => {if (id === "sweep") setSweepOpen(true); if (id === "heldout") void aapi.heldStatus(detail.id, usable(selected) ? selected!.id : undefined).then(status => setHeld(status), fail);}} title={t("Run backtest (Ctrl+Enter)")} />}
+        : <span className="al-runwrap" title={runBlocked ?? undefined}><TxRunButton label={sweepCount > 1 ? t("Sweep {sweepCount}", { sweepCount }) : t("Run backtest")}
+          kinds={[{id: "run", label: t("Run backtest"), disabled: !pooled, reason: runBlocked ?? undefined}, {id: "sweep", label: t("Run a sweep…"), disabled: !pooled, reason: runBlocked ?? undefined}, {id: "heldout", label: t("Validate on held-out…"), disabled: !pooled, reason: runBlocked ?? undefined}]}
+          onRun={() => {if (pooled) void start();}} onKind={id => {if (!pooled) return; if (id === "sweep") setSweepOpen(true); if (id === "heldout") void aapi.heldStatus(detail.id, usable(selected) ? selected!.id : undefined).then(status => setHeld(status), fail);}}
+          disabled={!pooled} title={runBlocked ?? t("Run backtest (Ctrl+Enter)")} /></span>}
       <TxSegmented label={t("Work or Results")} value={view} options={[{value: "work", label: t("Work")}, {value: "results", label: t("Results")}]} onChange={next => update({allocationView: next === "results" ? "results" : undefined})} />
       {(ownCode || snapRun !== null) && <button type="button" className="tx-codetoggle" aria-pressed={codeShown} onClick={() => update({side: codeShown ? undefined : "code"})}><TxIcon name="code" /><span>{codeShown ? t("Hide code") : t("Show code")}</span></button>}
       <TxMenu label={t("Allocation actions")} align="end" items={[...(selected?.state === "completed" ? [{id: "apply", label: t("Use this version"), onSelect: () => void useVersion(selected.id).catch(fail)}] : []), ...menu]} trigger={<TxIconButton label={t("Allocation actions")} icon="more" />} />
@@ -404,7 +428,7 @@ export function AllocationPage({ctx, api, detail, onDetail, state, update, title
           <div className="fx-main qx-wmain">
             {selected === null && !trial.trial && !trial.busy && !trial.error ? firstLines === null ? <div className="fx-pad"><TxSkeleton width="40%" /></div> : <FirstRun lines={firstLines} /> : <>
               {strip}
-              <Work onRetry={id => void api.retryRun(id).then(() => loadRuns(), fail)} lead={selected?.sweep && <SweepGrid runs={list} selected={selected.id} onSelect={id => update({runId: id})} onUse={id => void useVersion(id).catch(fail)} />} run={selected ? run ?? selected : null} metrics={work?.metrics ?? selected?.metrics ?? undefined} checks={work?.checks} runs={list} compared={compared} review={review} period={periodSection} notes={runView?.old && runView.run.id === selected?.id ? [runView.old] : []}
+              <Work onRetry={id => void api.retryRun(id).then(() => loadRuns(), fail)} lead={selected?.sweep && <SweepGrid runs={list} selected={selected.id} onSelect={id => update({runId: id})} onUse={id => void useVersion(id).catch(fail)} />} run={selected ? run ?? selected : null} metrics={work?.metrics ?? selected?.metrics ?? undefined} benchmark={activeBenchmark} checks={work?.checks} runs={list} compared={compared} review={review} period={periodSection} notes={runView?.old && runView.run.id === selected?.id ? [runView.old] : []}
                 held={selected?.runKind === "heldout" && work?.holdout ? <HeldView run={selected} work={work} base={list.find(item => item.id === selected.of) ?? null} baseWork={baseView?.id === selected.of ? baseView.work : null} onGo={goTo} /> : undefined}
                 onRow={id => update({runId: id})} onStar={item => void aapi.annotate(item.id, {starred: !item.starred}).then(() => loadRuns(), fail)} onGo={goTo} write={write} /></>}
           </div></>}
@@ -424,7 +448,7 @@ export function AllocationPage({ctx, api, detail, onDetail, state, update, title
     {long !== null && <LongRunConfirm title={t("Run {count} backtests?", { count: long.count })} seconds={long.seconds} label={t("Run {count} backtests", { count: long.count })} onCancel={() => setLong(null)} onConfirm={() => {const {go} = long; setLong(null); go();}} />}
     <HeldOutConfirm open={held !== null} status={held} onCancel={() => setHeld(null)} onConfirm={() => {const status = held!; setHeld(null); void aapi.start(detail.id, {kind: "heldout", of: status.runId}).then(row => {update({runId: row.id, allocationView: undefined}); return loadRuns();}, fail);}} />
     {prep && <PoolSheet open={poolOpen} pool={prep.pool} rows={values.pool ?? []} align={String(values.align ?? "common")} currency={String(values.currency ?? "")} candidates={links}
-      onClose={() => setPoolOpen(false)} onChange={rows => edit("pool", rows as unknown as ParamValue)} onSymbols={() => {setPoolOpen(false); setDataOpen(true);}}
+      onClose={() => setPoolOpen(false)} onChange={rows => edit("pool", rows as unknown as ParamValue)} onSymbols={() => {setPoolOpen(false); window.setTimeout(() => setDataOpen(true), 60);}}
       onAlign={value => edit("align", value)} onCurrency={value => edit("currency", value)} onOpenLinks={() => {void aapi.links(detail.id).then(setLinks, fail);}} />}
   </div>;
 }

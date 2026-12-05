@@ -8,6 +8,7 @@ import contextvars
 import hashlib
 import json
 import mimetypes
+import posixpath
 import re
 import shutil
 import time
@@ -47,7 +48,7 @@ from .skills import SkillsService
 from .store import ConversationStore, encode
 from .tools import observed_task
 from .usage import UsageContext, UsageLedger
-from .workspace_copy import copy_workspace
+from .workspace_copy import copy_workspace_db, copy_workspace_files
 
 CLIENT = "TALYX Agent"
 # How often a running long task of a tool call is read again.
@@ -173,7 +174,7 @@ class AgentService:
     def _is_skill_target(target) -> bool:
         if not isinstance(target, str) or not target.strip():
             return False
-        normalized = "/" + target.strip().replace("\\", "/").lstrip("/")
+        normalized = posixpath.normpath("/" + target.strip().replace("\\", "/").lstrip("/")).casefold()
         return normalized in {"/skills", "/workspace/skills"} or normalized.startswith(("/skills/", "/workspace/skills/"))
 
     def decision(self, turn, action, effects, *, target=None):
@@ -353,6 +354,8 @@ class AgentService:
         card, turn = json.loads(row["value"]), self.store.turn(row["turn_id"])
         if operation == "memory_decision" and card["type"] == "memory_saved":
             return self.knowledge.memory_decision(turn, card, redo=args["direction"] == "redo")
+        if operation == "experience_decision" and card["type"] == "experience_promoted":
+            return await self.bots.experience.undo_promotion_card(turn, card, redo=args["direction"] == "redo")
         if operation == "plan_decision" and card["type"] == "plan":
             if card["state"] != "waiting" or type(args.get("accepted")) is not bool:
                 raise ContractError("conflict", t("This plan is no longer waiting for a decision"))
@@ -405,7 +408,9 @@ class AgentService:
         if active is not None and supplemental and active["state"] != "stopping":
             with self.store.transaction():
                 waiting = self.store.db.execute(
-                    "SELECT value FROM approvals WHERE turn_id=? AND state='waiting'", (active["id"],)
+                    "SELECT value FROM approvals WHERE turn_id=? AND state='waiting' "
+                    "AND COALESCE(json_extract(value,'$.action'),'')!='experience_promote_lesson'",
+                    (active["id"],),
                 ).fetchall()
                 for row in waiting:
                     approval = json.loads(row[0])
@@ -644,6 +649,9 @@ class AgentService:
             workspace=turn["workspaceId"])
 
     async def decide(self, approval_id, workspace, version, decision, reason=""):
+        current = self.store.approval(approval_id, workspace)
+        if current["action"] == "experience_promote_lesson":
+            return await self.bots.experience.decide_promotion(current, workspace, version, decision, reason)
         with self.store.transaction():
             approval = self.store.decide(approval_id, workspace, version, decision, reason)
             if decision == "allow_conversation":
@@ -749,7 +757,7 @@ class AgentService:
                 if business["status"] == "completed":
                     try:
                         await self.changes.collect(turn, business["action"], call_id, record_empty=False)
-                    except Exception:
+                    except (ContractError, OSError, ValueError):
                         pass
                 self.completions.put(turn, call_id, observed)
 
@@ -899,14 +907,16 @@ class AgentService:
         """A copied workspace gets its own copies of the workspace's conversations and memories."""
         if source == copy or self.store.db.execute("SELECT 1 FROM conversations WHERE workspace=?", (copy,)).fetchone():
             raise ContractError("conflict", t("Choose a new workspace for the copy"))
+        copied_experience = False
         try:
-            for original, copied in copy_workspace(self, source, copy).items():
+            conversations, attachments = copy_workspace_db(self, source, copy)
+            await asyncio.to_thread(copy_workspace_files, self.root, conversations, attachments)
+            for original, copied in conversations.items():
                 await checkpoints.copy_thread(self.engine.checkpointer, self.history.thread(original), copied)
-                private = self.root / "files"
-                if (private / original).is_dir():
-                    await asyncio.to_thread(shutil.copytree, private / original, private / copied)
+            copied_experience = True
+            await self.bots.experience.copy_workspace_state(source, copy)
         except BaseException:
-            await self.delete_workspace(copy, preview=False)
+            await self.delete_workspace(copy, preview=False, _delete_experience=copied_experience)
             raise
 
     async def delete(self, conversation_id, workspace):
@@ -944,7 +954,7 @@ class AgentService:
             self.store.db.execute('DELETE FROM completion_inbox WHERE conversation=?', (conversation_id,))
             self.store.delete(conversation_id, workspace)
 
-    async def delete_workspace(self, workspace, *, preview):
+    async def delete_workspace(self, workspace, *, preview, _delete_experience=True):
         db = self.store.db
         conversations = [json.loads(row[0]) for row in db.execute("SELECT value FROM conversations WHERE workspace=?", (workspace,))]
         bots = await self.bots.delete_workspace(workspace, preview=preview)
@@ -963,5 +973,7 @@ class AgentService:
             db.execute("DELETE FROM workspace_files WHERE workspace=?", (workspace,))
             self.changes.forget_images()
             db.execute("DELETE FROM scoped_defaults WHERE workspace=?", (workspace,))
+        if _delete_experience:
+            await self.bots.experience.delete_workspace_state(workspace)
         return []
 

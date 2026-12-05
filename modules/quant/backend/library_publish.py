@@ -137,7 +137,7 @@ class Publisher:
         source = self.runs.read(run_id)
         if source.get("objectKind") != "factor" or source["runKind"] != "run" or source["state"] != "completed":
             raise ContractError("conflict", t("Publish a completed factor run; a sweep or a held-out validation cannot be published."))
-        name = (name or source["name"]).strip()
+        name = (name or self.library.store.last_published_name(source.get("objectId"), "factor") or source["name"]).strip()
         existing = self.store.find_item(name)
         blocked = {"reason": t("{name} is already a {kind} in the library; choose another name.", name=name, kind=existing[0]['kind'])} if existing and existing[0]["kind"] != "factor" else None
         versions = self.store.item_versions(existing[0]["id"]) if existing and blocked is None else []

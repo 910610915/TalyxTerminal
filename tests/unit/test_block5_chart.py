@@ -213,7 +213,7 @@ def test_drawing_alert_historical_anchor_stays_active_and_pauses_on_delete(tmp_p
             return await orig_bar_times(instrument, series, start, end)
 
         app.market.bar_times = guarded_bar_times
-        alert = app.alerts.create("w1", spec)
+        alert = await app.alerts.create("w1", spec)
         session = await market.session(BTC["instrumentId"])
         session.replace(bar_rows)
         await asyncio.sleep(0.05)
@@ -240,7 +240,7 @@ def test_drawing_alert_historical_anchor_stays_active_and_pauses_on_delete(tmp_p
         brick_spec = {**spec, "conditions": [{"left": {"kind": "price", "field": "close"}, "op": "crossing_up",
                                               "right": {"kind": "drawing", "chartId": chart_id, "drawingId": "hl-1"}}]}
         with pytest.raises(ContractError) as exc2:
-            app.alerts.create("w1", brick_spec)
+            await app.alerts.create("w1", brick_spec)
         assert exc2.value.code == "invalid_input"
         await app.close()
 

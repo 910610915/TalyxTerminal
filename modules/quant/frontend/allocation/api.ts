@@ -5,7 +5,7 @@ import type { Parameter, ParamValue } from "../objects";
 import type { PlotFigure } from "../chart/Plot";
 
 export type Figure = PlotFigure | {why: string} | null | undefined;
-export interface Metrics {total: number; cagr: number; vol: number; sharpe: number | null; maxDrawdown: number; turnover: number; costDrag: number; vs6040?: number; vsEqualWeight?: number}
+export interface Metrics {total: number; cagr: number; vol: number; sharpe: number | null; maxDrawdown: number; turnover: number; costDrag: number; vs6040?: number; vsBenchmark?: number | null; benchmarkLabel?: string | null; benchmarkIsEqual?: boolean; vsEqualWeight?: number}
 export interface Change {name: string; from: unknown; to: unknown}
 export interface Check {id: string; name: string; value: string | null; need: string; state: "pass" | "fail" | "unknown"; at?: {date: string; asset?: string; fix?: string | null}}
 export interface AllocationRun {
@@ -16,12 +16,13 @@ export interface AllocationRun {
 export interface Row {asset: string; group: string | null; weight: number; riskShare: number; published: number | null; bound: "cap" | "zero" | "group" | "over cap" | "over group" | "under group" | null; drifted?: number | null}
 export interface Work {
   metrics: Metrics; equalMetrics: Metrics; checks: Check[]; notes: string[]; periods: number; from: string; to: string; thisPeriod: Row[]; periodsFigure: Figure; periodsGroupFigure: Figure; periodDates: string[]; groups: string[]; seconds: number; spliced?: string[]; cutShort: string[];
-  holdout?: {from: string; to: string; growth: Figure; rows: {held: Metrics; sixty: Metrics | null; equal: Metrics}} | null;
+  holdout?: {from: string; to: string; growth: Figure; rows: {held: Metrics; sixty?: Metrics | null; benchmark?: Metrics | null; benchmarkLabel?: string | null; benchmarkIsEqual?: boolean; equal: Metrics}} | null;
 }
 export interface RunView {run: AllocationRun & {settings: {mode?: string; data: Record<string, any>; params: Record<string, ParamValue>; pool: PoolRow[]}}; work: Work | null; periods: PeriodRow[] | null; old?: string}
 export interface PeriodRow {date: string; heldFrom: string; weights: Record<string, number>; riskShare: Record<string, number>; turnover: number; cost: number; status: string; note: string; bound: Record<string, string>; seconds: number}
 export interface PoolRow {ticker: string; name: string; instrumentId: string | null; group: string; currency: string | null; from: string; proxy: string; kind?: "run" | "library"; runId?: string}
 export interface Prep {objectId: string; mode: string; groups: {name: string; settings: Parameter[]}[]; values: Record<string, ParamValue>; errors: {line: number | null; message: string}[]; pool: PoolRow[];
+  defaultBenchmark?: {mode: "symbols" | "equal"; label: string; text: string};
   capabilities: Record<string, Capability>; engineWarm?: boolean}
 export interface Capability {short: boolean; costAware: boolean; robustReturns: boolean; robustCovariance: boolean; regularization: boolean; riskCaps: string[]; count: boolean; turnover: boolean; tracking: boolean;
   returns: boolean; measure: boolean; tree: boolean; budget: boolean}
@@ -45,7 +46,7 @@ export const allocationApi = (ctx: ModuleContext) => ({
   period: (runId: string, index: number) => route<PeriodRow>(ctx, "GET", at`/allocation-runs/${runId}/periods/${String(index)}`),
   heldStatus: (objectId: string, runId?: string) => route<{runId: string; number: number | null; from: string; to: string; days: number; short: boolean; used: {runId: string; number: number | null; same: boolean} | null}>(ctx, "GET", at`/objects/${objectId}/allocation-held-out`, runId ? {runId} : {}),
   published: (objectId: string) => route<Published>(ctx, "GET", at`/objects/${objectId}/allocation-published`),
-  publishPlan: (runId: string, name: string) => route<PublishPlan>(ctx, "GET", at`/allocation-runs/${runId}/publish-plan`, {name}),
+  publishPlan: (runId: string, name?: string) => route<PublishPlan>(ctx, "GET", at`/allocation-runs/${runId}/publish-plan`, name ? {name} : {}),
   publish: (runId: string, name: string, auto: boolean) => route<{versionId: string; version: number; name: string}>(ctx, "POST", at`/allocation-runs/${runId}/publish`, {name, auto}),
   review: (versionId: string, input: {period: number; how: "accept" | "one_off"; weights?: Record<string, number>; reason?: string}) => route<{review: {how: string}}>(ctx, "POST", at`/library-versions/${versionId}/allocation-review`, input),
   sweep: (objectId: string, axes: {name: string; values: (string | number)[]}[]) => route<{sweepId: string; runs: AllocationRun[]}>(ctx, "POST", at`/objects/${objectId}/allocation-sweeps`, {axes}),

@@ -49,12 +49,12 @@ El diseño se describe en [docs/architecture.md](../architecture.md) (en inglés
 **[Chart](../../modules/chart/README.md): gráficos y seguimiento del mercado.** Un gráfico al estilo de TradingView cuyos indicadores se escriben en Python.
 - Decenas de indicadores integrados, más de una docena de tipos de gráfico (Heikin Ashi, Renko, Kagi, punto y figura…) y hasta ocho gráficos enlazados por espacio de trabajo
 - Los indicadores son Python: todo lo que Pine puede expresar, y además bibliotecas como scikit-learn o PyTorch, para dibujar un modelo de aprendizaje automático directamente en el gráfico
-- Alertas sobre precio, indicadores y dibujos; reproducción de barras; filtros que criban una lista de instrumentos según condiciones de indicadores
+- Gráficos de flujo de órdenes (footprint), mapa de calor de liquidez y profundidad de mercado (DOM), además de marcadores de resultados, datos macro y noticias sobre el gráfico; alertas sobre precio, indicadores y dibujos; reproducción de barras; filtros por condiciones de indicadores
 
 **[Quant](../../modules/quant/README.md): investigación cuantitativa y backtesting.** Todo el camino desde una idea hasta una estrategia en la que puedas confiar.
 - Factores: escribe una fórmula de una línea y ve en segundos el IC, los rendimientos por cuantiles y la rotación
 - Modelos: combina factores en una señal con aprendizaje automático, entrenada y validada en ventanas móviles (walk-forward)
-- Backtests con el motor Nautilus, con comisiones, spread, impacto, préstamo de valores y costes de financiación; el resultado es un informe completo con curva de capital y drawdowns, periodos de crisis, atribución por estilos, costes y capacidad
+- Backtests con el motor Nautilus, con comisiones, spread, impacto, préstamo de valores y costes de financiación, más backtesting de CFD de MetaTrader 5 en tres niveles (velas, M1 OHLC y ticks reales); el resultado es un informe completo con curva de capital y drawdowns, periodos de crisis, atribución por estilos, costes y capacidad
 - Asignación de carteras, cuadernos y una biblioteca que publica resultados de investigación y los mantiene actualizados para que las estrategias los usen
 
 <p align="center"><img src="../../.github/assets/screenshot-quant-results.png" alt="Resultados de una estrategia en Quant"></p>
@@ -66,10 +66,12 @@ El diseño se describe en [docs/architecture.md](../architecture.md) (en inglés
 
 <p align="center"><img src="../../.github/assets/screenshot-bot.png" alt="Un bot trabajando"></p>
 
-**[Market](../../modules/market/README.md): la base de todos los datos de mercado.** Los demás módulos piden los datos a Market; de dónde vienen y cómo se guardan es cosa de Market.
-- Acciones de EE. UU., acciones A de China y de Hong Kong, criptomonedas e índices, con fuentes gratuitas que funcionan desde el primer momento
-- Las lecturas empiezan por tu propia máquina, así que los datos guardados siguen disponibles sin conexión
-- Añade la clave de una fuente de pago y Market cambia a la mejor fuente; no hay que tocar nada más
+**[Market](../../modules/market/README.md): espacio de mercado en tiempo real y base de todos los datos.** Los demás módulos piden los datos a Market; de dónde vienen y cómo se guardan es cosa de Market.
+- Vistas generales y mapas de calor en vivo para mercados globales, EE. UU., acciones A de China, Hong Kong y criptomonedas, con amplitud de mercado, treemaps sectoriales, resultados, valores destacados y listas de seguimiento
+- Buscador de todo el mercado con fórmulas personalizadas y calendario de eventos con publicaciones macroeconómicas, resultados y noticias
+- Fuentes gratuitas desde el primer momento e integración local con MetaTrader 5 (divisas, oro, índices y CFD); lecturas locales primero para trabajar sin conexión y cambio automático al añadir claves de pago
+
+<p align="center"><img src="../../.github/assets/screenshot-market.png" alt="Vista general de Market y mapa de calor del S&P 500"></p>
 
 **[Developer](../../modules/developer/README.md): donde se escriben módulos e indicadores.** Código, documentación y ejemplos en un mismo lugar, con depuración con puntos de interrupción en VS Code.
 
@@ -105,7 +107,7 @@ Cada fuente tiene sus propias condiciones de uso. Consulta [docs/limits.md](../l
 
 ## Hoja de ruta
 
-Trade (operativa y ejecución en real) · Intel (noticias y eventos) · un mercado de módulos en Community
+Trade (operativa y ejecución en real) · un mercado de módulos en Community
 
 ## Apoya el proyecto
 

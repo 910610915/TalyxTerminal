@@ -5,7 +5,18 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 MODULE = Path(__file__).resolve().parents[1]
+REPO_ROOT = next((parent for parent in Path(__file__).resolve().parents if (parent / "vocabulary").is_dir()), MODULE.parents[1])
 EXCLUDED = {".venv", "node_modules", ".git", "__pycache__", "mlruns", "output", "dist"}
+
+
+def with_repo_pythonpath(env: dict[str, str]) -> dict[str, str]:
+    """Ensure worker subprocesses can import top-level shared packages such as `vocabulary`."""
+    root = str(REPO_ROOT)
+    existing = env.get("PYTHONPATH") or os.environ.get("PYTHONPATH") or ""
+    parts = [part for part in existing.split(os.pathsep) if part]
+    if root not in parts:
+        parts.insert(0, root)
+    return {**env, "PYTHONPATH": os.pathsep.join(parts)}
 
 
 def local_path(uri):

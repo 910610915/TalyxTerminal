@@ -35,6 +35,7 @@ from .source_settings import SourceSettings
 
 INTERACTIVE, LIVE, QUOTES, JOBS = range(4)
 PRIORITY: contextvars.ContextVar[int] = contextvars.ContextVar("market_priority", default=INTERACTIVE)
+BILLING: contextvars.ContextVar[str] = contextvars.ContextVar("market_billing", default="free")
 LIVE_KINDS = {"quotes", "trades", "order_book"}
 # A request or live stream that did not get through (the source down, refusing, or the network gone); rate limits, rejected
 # keys and plans have their own states, and an answer that a symbol or kind is not there is an answer.
@@ -272,7 +273,9 @@ class Registry:
             entry.problem = None
         except MarketError as exc:
             entry.coverage, entry.problem = None, exc.problem()
-            if exc.code == "unauthorized":
+            if exc.code == "unauthorized" and (
+                entry.descriptor["credentials"] == "required" or getattr(entry.source, "key_configured", False)
+            ):
                 self.set_rejected(source_id, "unauthorized", exc.problem())
             return
         entry.gate.configure(entry.coverage["concurrency"], entry.coverage["requestsPerMinute"])
@@ -282,7 +285,9 @@ class Registry:
     def rank(self, instrument: dict, kind: str, timeframe: str | None = None, *, history: bool = True,
              include_unusable: bool = False) -> list[tuple[str, dict]]:
         """Sources able to serve this instrument and kind, best first, with the matching coverage row."""
-        daily = timeframe is None or not _intraday(timeframe)
+        any_intraday = timeframe == "intraday"
+        daily = not any_intraday and (timeframe is None or not _intraday(timeframe))
+        target_ns = None if (daily or any_intraday or timeframe is None) else timeframe_nanoseconds(timeframe)
         candidates = []
         now = now_ns()
         for source_id, entry in self.entries.items():
@@ -295,7 +300,15 @@ class Registry:
             for item in coverage["rows"]:
                 if item["kind"] != kind or not _in_scope(item["scope"], instrument):
                     continue
-                periods = [p for p in item.get("periods", []) if (timeframe is None or not _intraday(p["timeframe"])) == daily]
+                if any_intraday:
+                    periods = [p for p in item.get("periods", []) if _intraday(p["timeframe"])]
+                elif daily:
+                    periods = [p for p in item.get("periods", []) if timeframe is None or not _intraday(p["timeframe"])]
+                else:
+                    periods = [
+                        p for p in item.get("periods", [])
+                        if _intraday(p["timeframe"]) and _divides_intraday(p["timeframe"], target_ns)
+                    ]
                 if kind == "bars" and not periods:
                     continue
                 if instrument.get("delistedAt") and kind in ("bars", "actions") and not item.get("delisted"):
@@ -306,8 +319,14 @@ class Registry:
                     continue
                 first = min((period_start(p, "last", now) for p in periods), default=now)
                 live = {"realtime": 2, "delayed": 1, "none": 0}[item["live"]]
+                unkeyed_paid = bool(
+                    entry.descriptor.get("paid")
+                    and entry.descriptor.get("credentials") == "optional"
+                    and not getattr(entry.source, "key_configured", False)
+                )
                 key = (
                     0 if usable else 1,
+                    1 if unkeyed_paid else 0,
                     first,
                     0 if item.get("delisted") or item.get("pointInTime") else 1,
                     -live if kind in LIVE_KINDS or not history else 0,
@@ -351,9 +370,11 @@ class Registry:
         try:
             answer = await getattr(entry.source, method)(source_id, *args)
         except MarketError as exc:
-            if exc.code == "rate_limited":
+            if exc.code == "rate_limited" or exc.status == 429:
                 entry.gate.cool(exc.retry_at or now_ns() + 60 * 10**9, exc.message)
-            if exc.code == "unauthorized":
+            if exc.code == "unauthorized" and (
+                entry.descriptor["credentials"] == "required" or getattr(entry.source, "key_configured", False)
+            ):
                 self.set_rejected(source_id, "unauthorized", exc.problem())
             if exc.code == "forbidden" and exc.status != 451 and entry.descriptor["credentials"] == "required":
                 denied = (exc.details or {}).get("dataKind")
@@ -376,9 +397,21 @@ def _intraday(timeframe: str) -> bool:
     return step is not None and step < DAY_NS
 
 
+def _divides_intraday(base: str, target_ns: int | None) -> bool:
+    if target_ns is None:
+        return True
+    base_ns = timeframe_nanoseconds(base)
+    return base_ns is not None and base_ns <= target_ns and target_ns % base_ns == 0
+
+
 def _in_scope(scope: dict, instrument: dict) -> bool:
     if instrument["identityVersion"] == 2:
-        if "markets" not in scope or instrument["venueId"] not in scope["markets"]:
+        venue = instrument["venueId"]
+        markets = scope.get("markets") or ()
+        matched = venue in markets or (venue.lower().startswith("mt5:") and any(
+            m == "mt5:*" or m.lower() == venue.lower() for m in markets
+        ))
+        if not matched:
             return False
     elif "venues" not in scope or instrument["venueId"] not in scope["venues"]:
         return False

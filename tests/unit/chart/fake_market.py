@@ -95,6 +95,30 @@ class Session:
         self.queue.put_nowait({"type": "status", "state": state, "problem": problem, "since": "1000000"})
 
 
+class WatchlistStream:
+    def __init__(self, market: FakeMarket, workspace: str):
+        self.market, self.workspace = market, workspace
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        item = await self.queue.get()
+        if item is None:
+            raise StopAsyncIteration
+        return item
+
+    async def close(self):
+        if not self.closed:
+            self.closed = True
+            subs = self.market._wl_subs.get(self.workspace)
+            if subs:
+                subs.discard(self)
+            self.queue.put_nowait(None)
+
+
 class FakeMarket:
     """The ``ctx`` Chart's marketdata.py calls Market through; ``sessions`` lists every subscription made."""
 
@@ -111,19 +135,106 @@ class FakeMarket:
         self.reads: list[dict] = []
         self.redirects: dict[str, str] = {}
         self.settings = {"alertPopup": True, "alertSound": True}  # Chart's, as the platform answers them
+        self.watchlists: dict[str, dict[str, dict]] = {}
+        self._wl_subs: dict[str, set[WatchlistStream]] = {}
+
+    def add_watchlist(self, workspace: str, name: str, sections: list[dict], *, wl_id: str | None = None) -> dict:
+        import uuid
+        record = {
+            "id": wl_id or ("wl-" + uuid.uuid4().hex[:12]),
+            "name": name,
+            "revision": 1,
+            "sections": sections,
+        }
+        self.watchlists.setdefault(workspace, {})[record["id"]] = record
+        for sub in list(self._wl_subs.get(workspace, ())):
+            sub.queue.put_nowait({"type": "watchlist", "value": record})
+        return record
+
+    def update_watchlist(self, workspace: str, wl_id: str, sections: list[dict], name: str | None = None) -> dict:
+        cur = self.watchlists[workspace][wl_id]
+        record = {**cur, "revision": cur["revision"] + 1, "name": cur["name"] if name is None else name, "sections": sections}
+        self.watchlists[workspace][wl_id] = record
+        for sub in list(self._wl_subs.get(workspace, ())):
+            sub.queue.put_nowait({"type": "watchlist", "value": record})
+        return record
+
+    def delete_watchlist(self, workspace: str, wl_id: str) -> None:
+        self.watchlists.get(workspace, {}).pop(wl_id, None)
+        for sub in list(self._wl_subs.get(workspace, ())):
+            sub.queue.put_nowait({"type": "watchlist_removed", "id": wl_id})
 
     async def subscribe(self, name, params=None, *, workspace=None, cursor=None):
+        if name == "market.watchlists":
+            ws = workspace or "w1"
+            sub = WatchlistStream(self, ws)
+            self._wl_subs.setdefault(ws, set()).add(sub)
+            sub.queue.put_nowait({"type": "snapshot", "watchlists": list(self.watchlists.get(ws, {}).values())})
+            return sub
         assert name == "market.session"
         session = Session(self, params)
         self.sessions.append(session)
         return session
 
     async def call(self, name, value, *, workspace=None):
+        if name == "market.read_watchlist":
+            return await self.read_watchlist(value, workspace=workspace or "w1")
+        if name == "market.write_watchlist":
+            return {"watchlist": None, "migrated": 0, "skipped": 0}
+        if name == "market.write_screen":
+            return {"screen": None, "migrated": 0, "skipped": 0}
         handler = {"market.instruments.get": self.get, "market.instruments.terms": self.terms,
                    "market.read_series": self.read,
                    "market.calendar.sessions": self.calendar_sessions, "market.calendar.bar_times": self.bar_times,
                    "market.read_quotes": self.quotes, "platform.settings.read": self.read_settings}[name]
         return await handler(value)
+
+    async def read_watchlist(self, value, *, workspace="w1"):
+        lists = self.watchlists.get(workspace, {})
+        if value.get("view", "list") == "list":
+            return {
+                "view": "list",
+                "watchlists": [
+                    {
+                        "id": w["id"],
+                        "name": w["name"],
+                        "revision": w["revision"],
+                        "sections": [{"id": s["id"], "name": s["name"], "members": len(s["members"])} for s in w["sections"]],
+                        "memberCount": sum(len(s["members"]) for s in w["sections"]),
+                    }
+                    for w in lists.values()
+                ],
+                "nextCursor": None,
+            }
+        wl_id = value["watchlistId"]
+        if wl_id not in lists:
+            raise ContractError("not_found", f"No watchlist {wl_id}")
+        w = lists[wl_id]
+        members = [
+            {
+                "symbol": f"{m['instrument']['venueId']}:{m['instrument']['symbol']}",
+                "instrumentId": m["instrument"]["instrumentId"],
+                "section": s["name"],
+                "sectionId": s["id"],
+                "name": m["instrument"].get("name"),
+                "instrument": m["instrument"],
+                "quote": None,
+            }
+            for s in w["sections"]
+            for m in s["members"]
+        ]
+        return {
+            "view": "one",
+            "watchlist": {
+                "id": w["id"],
+                "name": w["name"],
+                "revision": w["revision"],
+                "sections": [{"id": s["id"], "name": s["name"], "members": len(s["members"])} for s in w["sections"]],
+                "memberCount": len(members),
+            },
+            "members": members,
+            "nextCursor": None,
+        }
 
     async def read_settings(self, value):
         return {"module": "chart", "workspaceId": value["workspaceId"],

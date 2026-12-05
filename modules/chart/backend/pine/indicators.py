@@ -21,6 +21,14 @@ from talyx_sdk.i18n import t
 from ..derived import PRICE_SUFFIXES, PointsFeed, derived_of
 from ..feeds import Feed, Hub, ProjectedFeed
 from ..marketdata import market_timeframe
+from ..orderflow import (
+    NativeInstance,
+    NativeOrderFlowManager,
+    is_native_builtin,
+    native_catalog_entry,
+    native_definition,
+    native_refs,
+)
 from . import visible
 from .engine import Definition, Instance, PineEngine, series_unavailable
 from .history import FIELDS as PINE_FIELDS
@@ -61,6 +69,8 @@ class Catalog:
         self.described: dict[tuple[str, str, str], dict] = {}
 
     def definition(self, ref: dict) -> Definition:
+        if is_native_builtin(ref):
+            return native_definition(ref)
         if ref["source"] == "builtin":
             path = BUILTIN / f"{ref['id']}.py"
             if not path.is_file() or path.parent != BUILTIN:
@@ -79,15 +89,27 @@ class Catalog:
     @staticmethod
     def reads_view(definition: Definition) -> bool:
         """Whether the code reads the chart's visible range: it runs on charts only."""
+        if definition.digest.startswith("native:"):
+            return False
         return visible.uses(definition.digest, definition.path, definition.root)
 
+    # Built-in Pine scripts superseded by native backend implementations stay resolvable by id
+    # for saved charts, but are hidden from catalog listings to avoid duplicate entries (e.g. CVD).
+    _HIDDEN_BUILTINS = frozenset({"cumulative_volume_delta"})
+
     def refs(self) -> list[dict]:
-        builtin = [{"source": "builtin", "id": path.stem} for path in sorted(BUILTIN.glob("*.py"))]
+        builtin = [
+            {"source": "builtin", "id": path.stem}
+            for path in sorted(BUILTIN.glob("*.py"))
+            if path.stem not in self._HIDDEN_BUILTINS
+        ] + native_refs()
         user = [{"source": "user", "id": path.name} for path in sorted(self.user_dir.iterdir())
                 if path.suffix == ".py" or path.is_dir() and (path / "main.py").is_file()]
         return builtin + user
 
     async def describe(self, ref: dict) -> dict:
+        if is_native_builtin(ref):
+            return native_catalog_entry(ref)
         definition = self.definition(ref)
         key = (ref["source"], ref["id"], definition.digest)
         cached = self.described.get(key)
@@ -238,6 +260,8 @@ class Pins:
 
     def pin(self, ref: dict) -> str:
         definition = self.catalog.definition(ref)
+        if definition.digest.startswith("native:"):
+            return definition.digest
         if self.catalog.reads_view(definition):
             raise ContractError("unsupported", t("{id} reads the chart's visible range, so it runs on charts only", id=ref['id']))
         copy = self.directory / definition.digest
@@ -256,6 +280,9 @@ class Pins:
 
     def definition(self, ref: dict, digest: str) -> tuple[Definition, bool]:
         """The code to run for this pin, and whether the indicator changed since."""
+        if is_native_builtin(ref):
+            current = native_definition(ref)
+            return current, current.digest != digest
         try:
             current = self.catalog.definition(ref)
         except ContractError:  # the indicator is gone; its copy still runs
@@ -275,6 +302,7 @@ class Indicators:
     def __init__(self, engine: PineEngine, catalog: Catalog, hub: Hub):
         self.engine, self.catalog, self.hub = engine, catalog, hub
         self.links: dict[str, PineLink] = {}
+        self.native = NativeOrderFlowManager()
         engine.supply = self.supply
 
     def supply(self, symbol: str, timeframe: str, start: int | None) -> Callable[[], None]:
@@ -337,8 +365,14 @@ class Indicators:
 
     async def attach(self, feed: Feed | ProjectedFeed, ref: dict, params: dict,
                      listener: Callable[[dict], None], definition: Definition | None = None
-                     ) -> Instance:
+                     ) -> Instance | NativeInstance:
         """``definition``: exact code to run instead of the catalog's current one (an alert's pin)."""
+        if is_native_builtin(ref):
+            if not await feed.wait_ready():
+                problem = (feed.status or {}).get("problem") or {}
+                raise ContractError(problem.get("code", "unavailable"),
+                                    problem.get("message") or t("That didn't go through"), execution="failed")
+            return await self.native.attach(feed, ref, params, listener)
         definition = definition or self.catalog.definition(ref)
         link = self.links.get(feed.key)
         if link is None:
@@ -358,7 +392,10 @@ class Indicators:
                 link.close()
             raise
 
-    def detach(self, feed: Feed | ProjectedFeed, instance: Instance, listener: Callable[[dict], None]) -> None:
+    def detach(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance, listener: Callable[[dict], None]) -> None:
+        if isinstance(instance, NativeInstance):
+            self.native.detach(instance, listener)
+            return
         self.engine.detach(instance, listener)
         link = self.links[feed.key]
         link.users -= 1

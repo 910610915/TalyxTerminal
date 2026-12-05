@@ -4,43 +4,89 @@ import { t } from "../i18n";
 import { useState } from "react";
 import { TxButton, TxEmpty, TxIcon, TxIconButton, TxInput, TxMenu, TxTag, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
-import { post } from "../api";
 import { compactZeros } from "../engine/precision";
 import { message, openOverlay, switchSymbol, useStore } from "../store";
-import type { Watchlist } from "../wire";
-import { editWatchlist, removeFromWatchlist, useQuotes, type QuoteRow } from "./watchlists";
+import { createWatchlist, deleteWatchlist, editWatchlist, isChartWatchlistEligible, removeFromWatchlist, useQuotes, watchlistDisplayName, type QuoteRow } from "./watchlists";
+import { formatInstrumentTitle } from "../chart/Legend";
 
 type Column = "last" | "change" | "changePercent";
-const COLUMNS: { id: Column; label: string }[] = [{ id: "last", label: t("Last") }, { id: "change", label: t("Chg") }, { id: "changePercent", label: t("Chg%") }];
+function getColumns(): { id: Column; label: string }[] {
+  return [
+    { id: "last", label: t("Last") },
+    { id: "change", label: t("Chg") },
+    { id: "changePercent", label: t("Chg%") },
+  ];
+}
 
-const ASSETS = {
-  crypto: t.c("asset", "Crypto"),
-  equity: t.c("asset", "Equity"),
-  tokenized_equity: t.c("asset", "Tokenized equity"),
-  fund: t.c("asset", "Fund"),
-  index: t.c("asset", "Index"),
-  fixed_income: t.c("asset", "Fixed income"),
-  warrant: t.c("asset", "Warrant"),
-  fx: t.c("asset", "FX"),
-  precious_metal: t.c("asset", "Precious metal"),
-  commodity: t.c("asset", "Commodity"),
-  rate: t.c("asset", "Rate"),
-  unknown: t.c("asset", "Unknown"),
-};
-const PRODUCTS: Record<string, string> = { spot: t("Spot"), swap: t("Perpetual"), future: t("Futures"), option: t("Option"), margin: t("Margin") };
-/** The kind of instrument as a word: crypto products by their market type, listings by their asset class. */
-const kindOf = (instrument: Instrument) => {
-  const kind = instrument.identityVersion === 2 ? ASSETS[instrument.assetClass] : PRODUCTS[instrument.marketType] ?? instrument.marketType;
+export function assetLabel(assetClass: string | undefined): string {
+  switch (assetClass) {
+    case "crypto": return t.c("asset", "Crypto");
+    case "equity": return t.c("asset", "Equity");
+    case "tokenized_equity": return t.c("asset", "Tokenized equity");
+    case "fund": return t.c("asset", "Fund");
+    case "index": return t.c("asset", "Index");
+    case "fixed_income": return t.c("asset", "Fixed income");
+    case "warrant": return t.c("asset", "Warrant");
+    case "fx": return t.c("asset", "FX");
+    case "precious_metal": return t.c("asset", "Precious metal");
+    case "commodity": return t.c("asset", "Commodity");
+    case "rate": return t.c("asset", "Rate");
+    case "unknown": return t.c("asset", "Unknown");
+    default: return assetClass ? assetClass.replace(/_/g, " ") : "";
+  }
+}
+
+function productLabel(marketType: string | undefined): string {
+  switch (marketType) {
+    case "spot": return t("Spot");
+    case "swap": return t("Perpetual");
+    case "future": return t("Futures");
+    case "option": return t("Option");
+    case "margin": return t("Margin");
+    case "cfd": return t("CFD");
+    default: return assetLabel(marketType);
+  }
+}
+
+/** The kind of instrument as a localized label: listings by their asset class, crypto products by market type (with translated precious_metal fallback). */
+export const kindOf = (instrument: Instrument): string => {
+  const kind = instrument.identityVersion === 2 || instrument.assetClass === "precious_metal"
+    ? assetLabel(instrument.assetClass)
+    : productLabel(instrument.marketType);
   return kind ? kind[0].toUpperCase() + kind.slice(1) : "";
 };
 const direction = (row: QuoteRow | undefined) => { const change = Number(row?.quote?.change ?? 0); return change > 0 ? "up" : change < 0 ? "down" : undefined; };
-/** Market's decimal strings without trailing zeros (0.06129000 → 0.06129). */
-const trim = (value: string | null | undefined) => value === null || value === undefined ? null : value.includes(".") ? value.replace(/\.?0+$/, "") : value;
-/** Market's percent as TradingView shows it: two decimals. */
-const percent = (value: string | null | undefined) => value === null || value === undefined ? "—" : `${Number(value) > 0 ? "+" : ""}${Number(value).toFixed(2)}%`;
+/** Market's decimal strings without trailing zeros or IEEE-754 float tails (0.06129000 → 0.06129,
+    513.8389999999999 → 513.839), preserving tiny prices like -0.0000000000568 in plain decimal form. */
+export const trim = (value: string | null | undefined): string | null => {
+  if (value === null || value === undefined) return null;
+  const text = value.trim();
+  if (!text) return null;
+  const num = Number(text);
+  if (!Number.isFinite(num)) return text.includes(".") ? text.replace(/\.?0+$/, "") : text;
+  if (num === 0) return "0";
+  const sig = num.toPrecision(12);
+  const expMatch = /^([+-]?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(sig);
+  if (!expMatch) return sig.includes(".") ? sig.replace(/\.?0+$/, "") : sig;
+  const [, sign, intPart, fracPart = "", expStr] = expMatch;
+  const digits = (intPart + fracPart).replace(/0+$/, "") || "0";
+  const pointPos = intPart.length + Number(expStr);
+  if (pointPos <= 0) return `${sign}0.${"0".repeat(-pointPos)}${digits}`;
+  if (pointPos >= digits.length) return `${sign}${digits}${"0".repeat(pointPos - digits.length)}`;
+  return `${sign}${digits.slice(0, pointPos)}.${digits.slice(pointPos)}`;
+};
+/** Market's percent as TradingView shows it: two decimals; empty or non-finite values always show "—". */
+export const percent = (value: string | null | undefined): string => {
+  if (value === null || value === undefined) return "—";
+  const text = value.trim();
+  if (!text) return "—";
+  const num = Number(text);
+  if (!Number.isFinite(num)) return "—";
+  return `${num > 0 ? "+" : ""}${num.toFixed(2)}%`;
+};
 /** A change as Market gives it, signed (Market forms it from the prices' decimals, so it carries the price's precision
     however small: BABYDOGE's -0.0000000000568 is not rounded away). */
-const signed = (value: string | null | undefined) => {
+export const signed = (value: string | null | undefined) => {
   const exact = trim(value);
   return exact === null ? "—" : Number(exact) === 0 ? "0" : `${Number(exact) > 0 ? "+" : ""}${exact}`;
 };
@@ -61,7 +107,7 @@ export function WatchlistPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: 
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [naming, setNaming] = useState<{ mode: "create" | "rename"; name: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const lists = Object.values(watchlists).sort((a, b) => a.name.localeCompare(b.name));
+  const lists = Object.values(watchlists).filter(isChartWatchlistEligible).sort((a, b) => a.name.localeCompare(b.name));
   const list = lists.find(item => item.id === chosen) ?? lists[0];
   const members = list ? list.sections.flatMap(section => section.members.map(member => member.instrument)) : [];
   const { quotes, error: quoteError } = useQuotes(ctx, members);
@@ -70,8 +116,7 @@ export function WatchlistPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: 
   const saveName = () => {
     const name = naming!.name.trim();
     if (!name) return;
-    const done = (value: Watchlist) => { setChosen(value.id); setNaming(null); };
-    if (naming!.mode === "create") post(ctx, "/watchlists/create", { name }).then(done, fail);
+    if (naming!.mode === "create") createWatchlist(ctx, name).then(id => { if (id) setChosen(id); setNaming(null); }, fail);
     else editWatchlist(ctx, list!.id, () => ({ name })).then(() => setNaming(null), fail);
   };
   if (naming) return <div className="chart-rail-panel">
@@ -89,19 +134,20 @@ export function WatchlistPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: 
     <div className="chart-rail-center"><TxButton size="sm" variant="primary" onClick={() => setNaming({ mode: "create", name: t("Watchlist") })}>{t("Create watchlist")}</TxButton></div>
   </div>;
 
+  const allColumns = getColumns();
   const menu: TxMenuItem[] = [
-    ...lists.map(item => ({ id: item.id, label: item.name, checked: item.id === list.id, onSelect: () => setChosen(item.id) })),
+    ...lists.map(item => ({ id: item.id, label: watchlistDisplayName(item.name), checked: item.id === list.id, onSelect: () => setChosen(item.id) })),
     { id: "create", label: t("Create new list…"), icon: "plus", separated: true, onSelect: () => setNaming({ mode: "create", name: "" }) },
     { id: "rename", label: t("Rename…"), icon: "edit", onSelect: () => setNaming({ mode: "rename", name: list.name }) },
-    { id: "delete", label: t("Delete list"), icon: "trash", onSelect: () => post(ctx, "/watchlists/delete", { watchlistId: list.id }).then(() => setChosen(null), fail) },
+    { id: "delete", label: t("Delete list"), icon: "trash", onSelect: () => deleteWatchlist(ctx, list.id).then(() => setChosen(null), fail) },
   ];
-  const columnMenu: TxMenuItem[] = COLUMNS.map(column => ({ id: column.id, label: column.label, checked: columns.includes(column.id),
-    onSelect: () => setColumns(value => value.includes(column.id) ? value.filter(item => item !== column.id) : COLUMNS.map(item => item.id).filter(id => id === column.id || value.includes(id))) }));
-  const shown = COLUMNS.filter(column => columns.includes(column.id));
+  const columnMenu: TxMenuItem[] = allColumns.map(column => ({ id: column.id, label: column.label, checked: columns.includes(column.id),
+    onSelect: () => setColumns(value => value.includes(column.id) ? value.filter(item => item !== column.id) : allColumns.map(item => item.id).filter(id => id === column.id || value.includes(id))) }));
+  const shown = allColumns.filter(column => columns.includes(column.id));
   const pickedInstrument = members.find(item => item.instrumentId === picked) ?? members.find(item => item.instrumentId === current?.instrumentId);
   return <div className="chart-rail-panel">
     <div className="chart-rail-head">
-      <TxMenu label={t("Watchlists")} items={menu} trigger={<TxButton variant="quiet" size="sm" className="chart-rail-title">{list.name}<TxIcon name="chevron-down" /></TxButton>} />
+      <TxMenu label={t("Watchlists")} items={menu} trigger={<TxButton variant="quiet" size="sm" className="chart-rail-title">{watchlistDisplayName(list.name)}<TxIcon name="chevron-down" /></TxButton>} />
       <span className="chart-tb-spacer" />
       <TxIconButton size="sm" icon="plus" label={t("Add symbol")} onClick={() => openOverlay(panelId, { kind: "symbol", mode: "watchlist", query: "", watchlistId: list.id })} />
       <TxMenu label={t("Columns")} align="end" items={columnMenu} trigger={<TxIconButton size="sm" icon="columns" label={t("Columns")} />} />
@@ -115,7 +161,12 @@ export function WatchlistPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: 
       <div className="chart-watch-row chart-watch-columns" role="presentation">
         <span>{t("Symbol")}</span>{shown.map(column => <span key={column.id}>{column.label}</span>)}
       </div>
-      {members.length === 0 && <TxEmpty title={t("Empty list")} />}
+      {members.length === 0 && <div className="chart-watch-empty">
+        <TxEmpty title={t("Empty list")} />
+        <TxButton size="sm" variant="primary" onClick={() => openOverlay(panelId, { kind: "symbol", mode: "watchlist", query: "", watchlistId: list.id })}>
+          <TxIcon name="plus" />{t("Add symbol")}
+        </TxButton>
+      </div>}
       {list.sections.map(section => <div key={section.id} role="group" aria-label={section.name || list.name}>
         {section.name && <TxButton variant="row" size="sm" className="chart-watch-section" aria-expanded={!collapsed[section.id]} onClick={() => setCollapsed(value => ({ ...value, [section.id]: !value[section.id] }))}>
           <TxIcon name={collapsed[section.id] ? "chevron" : "chevron-down"} />{section.name}
@@ -136,7 +187,7 @@ function Row({ instrument, row, columns, current, onPick, onRemove }: { instrume
   return <div className="chart-watch-item" role="listitem" data-current={current || undefined}>
     <TxButton variant="row" size="sm" className="chart-watch-row" onClick={onPick} title={row?.problem?.message}>
       <span className="chart-watch-symbol" title={instrument.displaySymbol}>{instrument.displaySymbol}</span>
-      {COLUMNS.filter(column => columns.includes(column.id)).map(column => <span key={column.id} className="chart-watch-value" data-direction={column.id === "last" ? undefined : direction(row)}>{compactZeros(cells[column.id])}</span>)}
+      {getColumns().filter(column => columns.includes(column.id)).map(column => <span key={column.id} className="chart-watch-value" data-direction={column.id === "last" ? undefined : direction(row)}>{compactZeros(cells[column.id])}</span>)}
     </TxButton>
     <TxIconButton size="sm" icon="close" label={t("Remove {displaySymbol}", { displaySymbol: instrument.displaySymbol })} onClick={onRemove} />
   </div>;
@@ -145,8 +196,11 @@ function Row({ instrument, row, columns, current, onPick, onRemove }: { instrume
 /** TradingView's card under the list: the picked symbol's name, price and change, exchange and type. */
 function Details({ instrument, row }: { instrument: Instrument; row: QuoteRow | undefined }) {
   const quote = row?.quote;
+  const subTitle = formatInstrumentTitle(instrument) !== instrument.displaySymbol
+    ? (instrument.name ?? "").trim()
+    : (instrument.base ?? instrument.symbol);
   return <section className="chart-watch-details" aria-label={t("{displaySymbol} details", { displaySymbol: instrument.displaySymbol })}>
-    <div className="chart-watch-details-head"><strong>{instrument.displaySymbol}</strong><span className="chart-muted">{instrument.name ?? instrument.base ?? instrument.symbol}</span></div>
+    <div className="chart-watch-details-head"><strong>{instrument.displaySymbol}</strong><span className="chart-muted">{subTitle}</span></div>
     <div className="chart-watch-details-price">
       <span className="chart-watch-big">{trim(quote?.last ?? quote?.price) ?? "—"}</span>
       <span className="chart-watch-value" data-direction={direction(row)}>{cellsOf(row).change} ({percent(quote?.changePercent)})</span>

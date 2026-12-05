@@ -4,7 +4,7 @@ import { t } from "../i18n";
 import { useState, type ReactNode } from "react";
 import { TxChecks, TxIcon, TxKeyNumbers, TxPopover, TxRunTable, TxStateWord, TxTag, txDelta, type TxCheck, type TxKeyNumber, type TxRunColumn, type TxRunRow } from "@talyx/sdk";
 import { dayText, mdy, nf, pc, pct, pp, secondsText, sgn, tone, when } from "../factor/format";
-import { buttonFor } from "./validation/ChecksColumn";
+import { buttonFor, checkDetailText, checkNameText, checkNeedText, checkValueText } from "./validation/ChecksColumn";
 import type { CheckGo } from "./validation/types";
 import type { Check, Stats, StrategyRun, StrategyRunRow, StrategyWork } from "./api";
 import type { Parameter } from "../objects";
@@ -78,7 +78,9 @@ export function checkItems(checks: Check[], go: (target: CheckGo | string) => vo
     const target = check.go;
     const runnable = check.state === "notrun" && typeof target === "object" && target !== null;
     const click = target === null ? undefined : check.state === "notrun" ? (runnable ? () => go(target) : undefined) : () => go(target);
-    return {name: check.name, value: check.detail && check.state !== "notrun" ? `${check.value} · ${check.detail}` : check.value, need: check.need, state: stateOf(check), title: check.title, onClick: click,
+    const val = checkValueText(check.value);
+    const detail = checkDetailText(check.detail);
+    return {name: checkNameText(check.name), value: detail && check.state !== "notrun" ? `${val} · ${detail}` : val, need: checkNeedText(check.need), state: stateOf(check), title: check.title, onClick: click,
       ...(runnable ? {runLabel: buttonFor(check)?.label} : {})};
   });
 }

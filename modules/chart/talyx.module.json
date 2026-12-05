@@ -7,9 +7,10 @@
   "ai": {"guide": "GUIDE.md", "docs": [
     {"topic": "indicators", "title": "Write a chart indicator: the Pine-style API, where it goes, saving and checking", "file": "backend/authoring.md"},
     {"topic": "editing", "title": "Chart editing commands, templates, history, replay and file export", "file": "backend/editing.md"},
-    {"topic": "pine", "title": "Bring over a TradingView Pine script: how to turn it into a Chart indicator", "file": "backend/pine.md"}
+    {"topic": "pine", "title": "Bring over a TradingView Pine script: how to turn it into a Chart indicator", "file": "backend/pine.md"},
+    {"topic": "mql5", "title": "Bring over an MQL5 indicator (.mq5): how to rewrite it as a Chart indicator", "file": "backend/mql5.md"}
   ]},
-  "description": "Charts, indicators, drawings, alerts, watchlists and screens. Charts by TradingView Lightweight Charts™ (Apache-2.0), https://www.tradingview.com/",
+  "description": "Charts, indicators, drawings and alerts. Charts by TradingView Lightweight Charts™ (Apache-2.0), https://www.tradingview.com/",
   "entries": {
     "backend": "backend.entry",
     "frontend": "frontend/module.tsx"
@@ -23,7 +24,7 @@
       "title": "Chart",
       "icon": "chart",
       "launcher": true,
-      "description": "Charts. Open targets: objectId \"instrument:<instrumentId>/<timeframe>@<YYYY-MM-DD>\" opens a new chart of that instrument on that timeframe with that day in view; \";import=<importId>\" may follow for an imported dataset."
+      "description": "Charts. Open targets: objectId \"instrument:<instrumentId>/<timeframe>@<YYYY-MM-DD>\" opens a new chart of that instrument on that timeframe with that day in view; \";basis=last|mark|index\" or \";import=<importId>\" may follow."
     }
   },
   "views": {
