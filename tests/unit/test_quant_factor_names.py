@@ -21,7 +21,7 @@ def test_awkward_symbols_are_prepared_each_as_a_column_of_its_own(tmp_path, monk
                     "series": SERIES, "revision": "r1", "source": {"sourceId": "test"}} for item in chosen]}
         return {"research": {"barsPath": str(path), "info": info}, "references": [], "summary": {"requested": len(chosen),
                 "fetchRows": [{"instrumentId": item["instrumentId"], "ticker": item["displaySymbol"], "result": "fetched"} for item in chosen]}}
-    async def describe(ctx, instruments):
+    async def describe(ctx, instruments, *, field_sources=None):
         return {"fields": [], "limits": [], "sources": []}
     monkeypatch.setattr(D.research_data, "prepare", prepare)
     monkeypatch.setattr(D.research_inputs, "describe", describe)

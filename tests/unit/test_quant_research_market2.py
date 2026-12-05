@@ -77,7 +77,7 @@ def test_same_day_new_revision_creates_new_frozen_data_and_keeps_old_prices(tmp_
                     "series": {"sessionScope": "continuous"}, "revision": state["revision"], "source": {"sourceId": "source"}}]}
         return {"research": {"barsPath": str(path), "info": info}, "references": [],
                 "summary": {"requested": 1, "fetchRows": [{"instrumentId": "a", "ticker": "A", "result": "fetched"}]}}
-    async def describe(ctx, instruments):
+    async def describe(ctx, instruments, *, field_sources=None):
         return {"sources": [], "fields": [], "limits": []}
     monkeypatch.setattr(D.research_data, "prepare", prepare)
     monkeypatch.setattr(R, "describe", describe)
@@ -126,7 +126,7 @@ def test_shares_freeze_uses_announcement_time_instead_of_statistical_date(tmp_pa
     def stamp(day):
         return pd.Timestamp(day, tz="UTC").value // 1000000
     previous, announcement, until = stamp("2024-01-01"), stamp("2024-04-30"), stamp("2024-05-01")
-    async def describe(ctx, instruments):
+    async def describe(ctx, instruments, *, field_sources=None):
         return {"fields": [{"key": "industry", "basis": None}, {"key": "shares", "basis": "shares"}]}
     async def task(ctx, name, request, progress=None):
         assert name == "market.fetch" and request["data"] == [{"kind": "shares"}]
