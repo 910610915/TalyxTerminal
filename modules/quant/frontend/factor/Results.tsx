@@ -1,3 +1,4 @@
+import { ReviewRunButton } from "../shared/ReviewRunButton";
 /* A factor's Results: the full report of one run, a tab at a time. Work's numbers come first; the tabs build in the background after them and say so.
    Every figure is the backend's Plotly figure shown by Plot; a figure that could not be drawn says why in its place. */
 import { t } from "../i18n";
@@ -403,7 +404,7 @@ function ResultsBody({fapi, run, selected, runs, tab, onTab, vs, onVs, cell, uni
     tags={<>{run.version !== null && <TxTag tone="version">v{run.version}</TxTag>}{run.kind === "heldout" && <TxTag icon="lock">{t("Held-out")}</TxTag>}
       {run.kind !== "heldout" && run.heldOut && <button type="button" className="fx-vtag" title={t("Open the held-out run #{number}", { number: run.heldOut.number })} onClick={() => handlers.select(run.heldOut!.runId)}><TxTag icon="lock">{t("Validated by #{number}", { number: run.heldOut.number })}</TxTag></button>}
       {building && <span className="fx-livetag"><TxLive label={t("Building")} value={run.resultsProgress} /></span>}</>}
-    actions={<><DataNotes notes={run.data?.notes ?? []} />
+    actions={<><ReviewRunButton runId={run.id} state={run.state} /><DataNotes notes={run.data?.notes ?? []} />
       <TxIconButton label={run.starred ? t("Kept") : t("Keep")} icon="star" size="sm" data-on={run.starred ? "" : undefined} onClick={() => handlers.star(run)} />
       <UseMenu run={run} label={`#${run.number}`} onCreate={handlers.create} cell={cell} onNotebook={handlers.notebook} /><PublishButton run={run} onPublish={handlers.publish} /></>} />;
   return <div className="fx-results">

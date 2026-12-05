@@ -659,7 +659,10 @@ class FactorRuns:
         if record["mode"] == "formula":
             job["formula"] = record["formula"]
         else:
-            job["code"] = {"source": record["code"]["snapshotPath"], "entry": record["code"]["entry"],
+            from .intelligence import freeze
+            file = await freeze(self.ctx, self.directory(identity),
+                                [entry.get("displaySymbol") for entry in ready["info"].get("instruments", [])])
+            job["code"] = {"intelligenceFile": file, "source": record["code"]["snapshotPath"], "entry": record["code"]["entry"],
                            "common": record["common"]["snapshotPath"] if record.get("common") else None, "params": record["settings"]["params"]}
         if record["runKind"] == "sweep":
             job["sweep"] = record["sweep"]["axes"]

@@ -38,6 +38,10 @@ export type Path = string
 export type UnmatchedItem = string
 
 export interface ContractTypes {
+"view:stock_intelligence": {
+symbol: string
+asOf: string
+}
 "view:search_box": {
 placeholder?: string
 query?: string
@@ -154,6 +158,14 @@ output: MarketTable
 read_data: {
 input: ReadData
 output: (DataPage | MarketFile)
+}
+read_intelligence: {
+input: IntelligenceQuery
+output: IntelligenceResult
+}
+read_intelligence_archive: {
+input: IntelligenceArchive
+output: IntelligenceArchivePage
 }
 read_option_chain: {
 input: OptionChain
@@ -973,6 +985,58 @@ path: string
 sha256: string
 bytes: number
 }
+export interface IntelligenceQuery {
+symbol?: (string | null)
+asOf?: (string | null)
+}
+export interface IntelligenceResult {
+symbol: (string | null)
+asOf: (string | null)
+sections: IntelligenceSection[]
+}
+export interface IntelligenceSection {
+kind: string
+source: string
+asAt: (number | null)
+note: (string | null)
+rows: IntelligenceRow[]
+}
+export interface IntelligenceRow {
+provider?: (string | null)
+title: string
+symbol?: (string | null)
+detail?: (string | null)
+url?: (string | null)
+at?: (number | null)
+availableAt?: (number | null)
+amount?: (number | null)
+five?: (number | null)
+score?: (number | null)
+percent?: (number | null)
+up?: (number | null)
+down?: (number | null)
+}
+export interface IntelligenceArchive {
+/**
+ * @minItems 1
+ * @maxItems 10000
+ */
+symbols: [Symbol, ...(Symbol)[]]
+cursor?: number
+through?: (number | null)
+}
+export interface IntelligenceArchivePage {
+through: number
+nextCursor: (number | null)
+rows: IntelligenceVersion[]
+}
+export interface IntelligenceVersion {
+symbol: string
+kind: string
+key: string
+availableAt: number
+row: IntelligenceRow
+}
 export interface OptionChain {
 limit?: number
 /**
@@ -1674,7 +1738,7 @@ required: boolean
 }
 
 export const MODULE = "market";
-export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "read_coverage", "read_data", "read_option_chain", "read_quotes", "read_research", "read_series", "read_source", "scan_import", "write_data", "write_source"] as const;
+export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "read_coverage", "read_data", "read_intelligence", "read_intelligence_archive", "read_option_chain", "read_quotes", "read_research", "read_series", "read_source", "scan_import", "write_data", "write_source"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = ["export", "fetch", "write_data", "write_source"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

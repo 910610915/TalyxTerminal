@@ -781,6 +781,9 @@ class ObjectRuns:
                               runSettings=strategy_settings.invocation_settings(run), benchmark=prepared["benchmark"], riskFree=prepared["riskFree"],
                               fundingRates=prepared["fundingRates"], stockSessions=prepared["stockSessions"], heldOutFrom=prepared["heldOutFrom"],
                               display=[{"nativeInstrument": item["nativeInstrument"], "symbol": item["instrument"]["displaySymbol"]} for item in prepared["sources"]])
+        from .intelligence import freeze
+        invocation["intelligenceFile"] = await freeze(self.ctx, snapshot,
+            [entry.get("instrument", {}).get("displaySymbol") for entry in prepared.get("sources", [])])
         invocation.update({key: extra[key] for key in ("report", "window") if key in extra})
         if "tradeFrom" in extra:
             invocation["backtest"]["tradeFrom"] = extra["tradeFrom"]

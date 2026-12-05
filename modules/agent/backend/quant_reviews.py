@@ -17,6 +17,25 @@ PROMPT = """请用中文为刚开始学习量化的用户详细解析这次已�
 区分本次结果与历史对照，指出待复核项、数据不足和结论的适用范围。只解读现有结果，不启动新实验。"""
 
 
+STOCK_RESEARCH_GUIDE = """先从本次运行确认研究对象、股票代码和名称、信号或调仓时点、回测截止日。按需用 quant.read_run_table 读取本次运行列出的调仓、成交或因子截面表。
+单股就查该股票。Top N 策略优先查最近一次调仓选出的股票，区分目标名单和实际成交持仓。仅有因子分组或模型排名时，标明候选股及排名日期；股票池很大时，说明选取哪些代表股票及依据。无法确认标的时说明缺失，勿拿当前图表股票代替。没有股票的实验跳过个股检索。
+确认股票后，先对相关股票调用 market.read_intelligence，symbol 用带交易所后缀的代码，asOf 用当次决策的带时区时间。引用返回的来源并说明覆盖缺口。再使用 agent.search_web 按公司名和代码查询相关新闻、公告和财报，优先核对交易所公告、公司披露和财报原文。结合持仓和行业，说明与标的直接相关的政策或社会事件。每项事实附来源链接、首次公开时间，财报另列报告期。
+对每个分析时点分列「调仓时已公开」与「调仓后新消息」；无调仓记录时以信号时点为界。比较首次公开时间与当时做决定的时间，若盘中调仓，同日盘后披露归入后续消息；只有日期而先后不明时标为待核实。回测截止后才披露的信息仅用于最新变化。
+结合量化排名、收益和回撤，解释哪些事实支持原信号、哪些提示相反风险。区分事后解读与策略实际使用的输入，不因时间相近就认定因果。若搜索不可用、权限未获准或查不到可靠来源，说明哪些资料缺失，继续解读已核实的运行结果。"""
+
+RESULT_GUIDES = {
+    "factor": "结合分组收益曲线解释高分组和低分组、Rank IC 的方向与强度、换手和扣费表现。区分因子检验与可交易组合。",
+    "model": "说明预测目标、训练和测试窗口、样本外 Rank IC、基线对照与各窗口稳定性。区分预测评分和实际组合收益。",
+    "allocation": "解释权重如何分配、集中度和风险贡献、换手成本、回撤与相对基准表现。",
+    "strategy": "先回答扣费后累计和年化收益、最大回撤、同期是否跑赢基准。核对基准和费用口径，再解释调仓、交易和贡献来源。",
+}
+VALIDATION_GUIDES = {
+    "sweep": "说明比较了哪些组合、选择参数的依据以及多次试验的影响。",
+    "walkForward": "逐窗口区分训练期和测试期，说明各段样本外表现与稳定性。",
+    "heldOut": "分别列出原实验和留出期验证的区间与表现，只用留出期结果评价样本外表现。",
+}
+
+
 class QuantReviews:
     def __init__(self, agent):
         self.agent = agent
@@ -49,6 +68,18 @@ class QuantReviews:
             if chat:
                 self.link_chat(workspace, run_id, chat[0])
         return chat[0] if chat else None
+
+    def needs_stock_research(self, chat_id):
+        if self.store.active(chat_id):
+            return False
+        # Only completed research chats created before the stock-research prompt need this follow-up.
+        row = self.store.db.execute(
+            "SELECT json_extract(value,'$.text') FROM turns WHERE conversation=? ORDER BY created LIMIT 1", (chat_id,)
+        ).fetchone()
+        return bool(row and row[0].startswith(PROMPT) and not self.store.db.execute(
+            "SELECT 1 FROM turns WHERE conversation=? AND instr(json_extract(value,'$.text'),?)>0 LIMIT 1",
+            (chat_id, STOCK_RESEARCH_GUIDE)
+        ).fetchone())
 
     def link_chat(self, workspace, run_id, chat_id):
         self.store.db.execute("INSERT OR REPLACE INTO quant_review_runs(workspace,run,conversation) VALUES (?,?,?)",
@@ -141,6 +172,11 @@ class QuantReviews:
             "已记录的原因、有哪些可用结果，以及用户可以检查什么。缺失的信息请明确说明。只读取历史记录，不启动新实验。"
         )
         text = prompt + "\n\n运行 " + run_id + " · " + title + "\n" + encode(facts)
+        if summary.get("state", "completed") == "completed":
+            for guide in (RESULT_GUIDES.get(summary.get("kind")), VALIDATION_GUIDES.get(summary.get("runKind"))):
+                if guide:
+                    text += "\n" + guide
+            text += "\n量化指标以本次运行记录为准，列明缺失指标。\n" + STOCK_RESEARCH_GUIDE
         chat_id = self.store.create(workspace, title=title, model=model)["id"]
         self.link_chat(workspace, run_id, chat_id)
         self.store.update(chat_id, workspace, {"permission": "read_only"})

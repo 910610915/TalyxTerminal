@@ -114,6 +114,7 @@ def code_values(code, panel, roots):
         if str(root) not in sys.path:
             sys.path.insert(0, str(root))
     q._bind_parameters(code.get("params") or {})
+    q._bind_intelligence(code.get("intelligenceFile"))
     q._bind_work(panel, {"mode": "work", "research": {"info": panel.info}})
     previous = os.getcwd()
     os.chdir(source)

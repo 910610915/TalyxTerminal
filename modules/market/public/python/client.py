@@ -58,6 +58,14 @@ class MarketClient:
         """Candles (data "bars", the default) or a crypto series of one or many instruments, or of an index's members, Returns the result."""
         return await self.ctx.call("market.read_data", input, workspace=workspace)
 
+    async def read_intelligence(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read shared A-share market intelligence: sector movers, attention, news and daily main flows. Returns the result."""
+        return await self.ctx.call("market.read_intelligence", input, workspace=workspace)
+
+    async def read_intelligence_archive(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Page through local, versioned stock observations for reproducible research. Pin through across pages. Returns the result."""
+        return await self.ctx.call("market.read_intelligence_archive", input, workspace=workspace)
+
     async def read_option_chain(self, input: dict, *, workspace: str | None = None) -> Any:
         """The listed options on an underlying with their quotes, a page at a time, and the available expiries; expiry Returns the result."""
         return await self.ctx.call("market.read_option_chain", input, workspace=workspace)

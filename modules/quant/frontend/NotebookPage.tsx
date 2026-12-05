@@ -47,12 +47,18 @@ export function NotebookPage({ctx, host, api, detail, title, menu, panelKey, onP
   // Closing the panel ends the panel's own routes; what must still happen then goes through the module's.
   const lasting = useMemo(() => notebookApi(host.module), [host.module]);
   const [doc, setDoc] = useState<Doc | null>(null);
-  const [runGone, setRunGone] = useState(false);
+  const [sourceStatus, setSourceStatus] = useState<{id: string; state: string} | null>(null);
   const openedRun = (detail.settings as {openedFrom?: {runId?: string}} | undefined)?.openedFrom?.runId;
   useEffect(() => {
     if (openedRun === undefined) return;
-    void api.run(openedRun).then(() => setRunGone(false), reason => setRunGone(reason instanceof ContractError && reason.code === "not_found"));
-  }, [openedRun]);
+    let live = true;
+    void api.run(openedRun).then(run => {
+      if (live) setSourceStatus({id: openedRun, state: run.state});
+    }, reason => {
+      if (live && reason instanceof ContractError && reason.code === "not_found") setSourceStatus({id: openedRun, state: "deleted"});
+    });
+    return () => {live = false;};
+  }, [api, openedRun]);
   const docRef = useRef<Doc | null>(null);
   const socket = useRef<KernelSocket | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -371,6 +377,8 @@ export function NotebookPage({ctx, host, api, detail, title, menu, panelKey, onP
     {error !== null ? <div className="qx-page-error" role="alert"><span>{error}</span></div> : <p className="qx-muted qx-pad">{t("Opening notebook…")}</p>}</div>;
   const busy = running.length > 0;
   const source = (detail.settings as {openedFrom?: OpenedFrom} | undefined)?.openedFrom;
+  const sourceState = sourceStatus?.id === source?.runId ? sourceStatus?.state : undefined;
+  const runGone = sourceState === "deleted";
   const opened: OpenedFrom | null = source === undefined ? null : {...source, deleted: runGone, objectName: detail.name.replace(/ #\d+$/, ''), number: Number(/#(\d+)$/.exec(detail.name)?.[1]) || undefined};
   const cellLabel = (id: string) => t("Cell {number}", {number: doc.cells.findIndex(cell => cell.id === id) + 1});
   const kernelBase = kernelLabel(doc, environments.find(item => item.id === (doc.kernel.environmentId ?? "research"))?.device, now);
@@ -395,7 +403,7 @@ export function NotebookPage({ctx, host, api, detail, title, menu, panelKey, onP
       onRunAll={runAll} onInterrupt={() => send({op: "interrupt"})} onRestart={() => {if (busy) setRestartAsk(true); else restart();}}
       onAdd={type => insertAfter(null, type)} onExtract={() => openExtract()} onClear={() => setTicked([])} />
     {busy && <RunActivity current={{stage: doc.sent ? cellLabel(doc.sent.cell) : kernel.text}} next={doc.queue[0] ? cellLabel(doc.queue[0].cell) : t("Kernel idle")} />}
-    {opened !== null && <RunBand from={opened} onOpen={() => onOpenObject(opened.objectId, opened.runId)} />}
+    {opened !== null && <RunBand from={opened} state={sourceState} onOpen={() => onOpenObject(opened.objectId, opened.runId)} />}
     {doc.kernel.state === "dead" && doc.kernel.message !== null && <div className="qx-page-error" role="alert"><span>{doc.kernel.message}</span>
       <TxButton size="sm" onClick={() => send({op: "restart"})}>{t("Restart kernel")}</TxButton></div>}
     {restartForPackages && doc.kernel.state !== "dead" && <div className="qx-nb-strip"><TxIcon name="box" /><span>{t("Packages changed. Restart the kernel to use them.")}</span>

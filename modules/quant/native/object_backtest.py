@@ -8,6 +8,7 @@ import talyx_quant as q
 
 def load_strategy(invocation, config):
     from nautilus_trader.model import BarType, InstrumentId
+    q._bind_intelligence(invocation.get('intelligenceFile'))
     q._bind_index(invocation.get('index'))
     module = importlib.import_module(config["strategy"]["module"])
     classes = [value for value in vars(module).values()

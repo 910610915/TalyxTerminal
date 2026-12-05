@@ -1718,6 +1718,11 @@
      "minLength": 1,
      "title": "Runid",
      "type": "string"
+    },
+    "updateResearch": {
+     "default": false,
+     "title": "Updateresearch",
+     "type": "boolean"
     }
    },
    "required": [
@@ -1732,10 +1737,15 @@
     "conversationId": {
      "title": "Conversationid",
      "type": "string"
+    },
+    "canUpdateResearch": {
+     "title": "Canupdateresearch",
+     "type": "boolean"
     }
    },
    "required": [
-    "conversationId"
+    "conversationId",
+    "canUpdateResearch"
    ],
    "title": "QuantReviewResult",
    "type": "object"

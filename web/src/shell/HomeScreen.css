@@ -70,7 +70,8 @@
 .talyx-home-city-note { font-size: var(--tx-size-xs); color: var(--tx-text-3); white-space: nowrap; }
 
 /* The two cards: glass, one layer, the stone showing through */
-.talyx-home-cards { flex: none; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: var(--tx-space-5); height: var(--talyx-home-cards-height); }
+#talyx-layout-manager-candidate .talyx-home-card.talyx-home-intelligence { align-items: flex-start; justify-content: center; padding: var(--tx-space-5); gap: var(--tx-space-3); text-align: left; }
+.talyx-home-cards { flex: none; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1fr); gap: var(--tx-space-5); height: var(--talyx-home-cards-height); }
 #talyx-layout-manager-candidate .talyx-home-card {
   position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
   border-radius: var(--talyx-home-card-radius);

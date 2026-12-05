@@ -362,9 +362,11 @@ expectedRevision: number
 }
 export interface QuantReviewInput {
 runId: string
+updateResearch?: boolean
 }
 export interface QuantReviewResult {
 conversationId: string
+canUpdateResearch: boolean
 }
 export interface SearchWebInput {
 mode: ("search" | "page")

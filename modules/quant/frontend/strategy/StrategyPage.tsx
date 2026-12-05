@@ -1,3 +1,4 @@
+import { ReviewRunButton } from "../shared/ReviewRunButton";
 /* A strategy's page: one row on top (name, data, Run), the settings column (the code's own, then the platform's), Work or Results in the middle, the code area beside, and
    under Work the runs, the trades or the portfolio's tables and the log. The state of every run comes from the backend; what the page keeps is what the user is looking at. */
 import { RunActivity } from "../RunActivity";
@@ -419,6 +420,8 @@ export function StrategyPage({ctx, api, detail, onDetail, state, update, title, 
                   {selected.kind !== "backtest" && <TxTag tone="muted">{selected.kind === "sweep" ? t("Sweep") : selected.kind === "walk" ? t("Walk-forward") : t("Held-out")}</TxTag>}{selected.state === "failed" && <TxTag tone="fix">{t("Failed")}</TxTag>}{(selected.state === "cancelled" || selected.state === "interrupted") && <TxTag tone="muted">{t("Stopped")}</TxTag>}
                   {usable(selected) && comparePicker}
                   <span className="tx-spacer" />
+                  {/* The work tab also shows parameter sweeps and walk-forward reports. */}
+                  <ReviewRunButton runId={selected.id} state={selected.state} />
                   {selected.state === "completed" && !ownless && <TxButton size="sm" variant="quiet" onClick={() => update({strategyView: "results"})}>{t("Results")}<TxIcon name="chevron" /></TxButton>}
                 </>}
               </div>

@@ -5,10 +5,14 @@ from talyx_sdk import ContractError
 
 from langchain_core.messages import AIMessage
 
+from modules.agent.backend.quant_reviews import STOCK_RESEARCH_GUIDE
 from tests.unit.test_agent_runtime import WORKSPACE, agent, settled
 
 
-def test_quant_result_creates_one_completed_chat(tmp_path):
+@pytest.mark.parametrize(("kind", "guide"), [
+    ("factor", "高分组"), ("model", "预测目标"), ("allocation", "风险贡献"), ("strategy", "同期是否跑赢基准"),
+])
+def test_quant_result_creates_one_completed_chat(tmp_path, kind, guide):
     async def check():
         async with agent(tmp_path, [AIMessage(content="Quant result explained")]) as (service, platform):
             reviews = service.bots.worker.quant_reviews
@@ -17,7 +21,7 @@ def test_quant_result_creates_one_completed_chat(tmp_path):
             async def read(name, value, *, workspace=None):
                 if name == "platform.ai.call" and value["action"] == "quant.read_run":
                     assert value["workspaceId"] == WORKSPACE and value["input"] == {"runId": "run-example"}
-                    return {"result": {"objectName": "Momentum", "number": 4, "runId": "run-example", "numbers": {"rankIc": 0.0198}}}
+                    return {"result": {"kind": kind, "runKind": "heldOut", "objectName": "Momentum", "number": 4, "runId": "run-example", "numbers": {"rankIc": 0.0198}}}
                 return await platform.call(name, value, workspace=workspace)
             service.ctx.call = read
             await reviews.consume(WORKSPACE, {**event, "payload": {"state": "failed", "runId": "failed"}}, "a")
@@ -28,6 +32,9 @@ def test_quant_result_creates_one_completed_chat(tmp_path):
             assert items[0]["modelId"] == "model" and items[0]["permission"] == "read_only"
             cid = items[0]["id"]
             snapshot = await settled(service, cid)
+            assert await reviews.manual(WORKSPACE, "run-example") == cid
+            assert STOCK_RESEARCH_GUIDE in snapshot["turns"][0]["text"]
+            assert guide in str(snapshot) and "留出期验证" in str(snapshot)
             assert "Quant result explained" in str(snapshot)
             assert "0.0198" in str(snapshot) and "run-example" in str(snapshot)
             service.store.configure_defaults({"quantRunAnalysis": False}, WORKSPACE)
@@ -51,6 +58,7 @@ def test_history_uses_selected_run_once_and_reopens_legacy_chat(tmp_path):
             first, second = await asyncio.gather(*(reviews.manual(WORKSPACE, "history-4") for _ in range(2)))
             assert first == second
             snapshot = await settled(service, first)
+            assert STOCK_RESEARCH_GUIDE in snapshot["turns"][0]["text"]
             assert "0.0198" in str(snapshot)
             with service.store.transaction():
                 service.store.db.execute("UPDATE quant_review_runs SET conversation=NULL")
@@ -72,6 +80,36 @@ def test_history_explains_failure_and_waits_for_running_task(tmp_path):
                 await reviews.manual(WORKSPACE, "running")
             cid = await reviews.manual(WORKSPACE, "failed")
             snapshot = await settled(service, cid)
+            assert STOCK_RESEARCH_GUIDE not in snapshot["turns"][0]["text"]
             assert "too few symbols" in str(snapshot) and "未完成" in str(snapshot)
             assert len(service.store.list(WORKSPACE)["items"]) == 1
+    asyncio.run(check())
+
+
+def test_old_review_explicitly_adds_latest_research_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from modules.agent.backend import entry
+    from modules.agent.backend.quant_reviews import PROMPT
+
+    async def check():
+        async with agent(tmp_path, [AIMessage(content="Updated analysis")]) as (service, _):
+            monkeypatch.setattr(entry, "service", service)
+            reviews = service.bots.worker.quant_reviews
+            cid = service.store.create(WORKSPACE, model="model")["id"]
+            with service.store.transaction():
+                turn = service.store.new_turn(cid, WORKSPACE, PROMPT + "\n\n运行 old · Momentum #4")
+                service.store.state(turn["id"], "completed")
+                reviews.link_chat(WORKSPACE, "old", cid)
+            call = SimpleNamespace(workspace_id=WORKSPACE)
+            request = entry.QuantReviewInput(runId="old")
+            result = await entry.review_quant_run(request, call)
+            assert result.canUpdateResearch and result.conversationId == cid
+            assert len(service.store.read(cid, WORKSPACE)["turns"]) == 1
+            request.updateResearch = True
+            for _ in range(2):
+                assert not (await entry.review_quant_run(request, call)).canUpdateResearch
+            snapshot = await settled(service, cid)
+            assert len(snapshot["turns"]) == 2
+            assert STOCK_RESEARCH_GUIDE in snapshot["turns"][-1]["text"]
+            assert not (await entry.review_quant_run(request, call)).canUpdateResearch
     asyncio.run(check())

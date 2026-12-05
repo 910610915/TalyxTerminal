@@ -113,8 +113,8 @@ function Clock() {
   </section>;
 }
 
-function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunity }: {
-  recent: SavedWorkspace | null; onOpenRecent: () => void; onNew: () => void; onOpenLayouts: () => void; onOpenCommunity: () => void;
+function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunity, onIntelligence }: {
+  recent: SavedWorkspace | null; onOpenRecent: () => void; onNew: () => void; onOpenLayouts: () => void; onOpenCommunity: () => void; onIntelligence: () => void;
 }) {
   const modules = moduleTiles();
   const tiles = recent?.summary?.tiles ?? null;
@@ -143,6 +143,10 @@ function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunit
             </span>
           </button>}
       </section>
+      <button type="button" className="talyx-home-card talyx-home-intelligence" onClick={onIntelligence}>
+        <ModuleIcon module="market" /><span className="talyx-home-name">信息差</span>
+        <span className="talyx-home-modules">市场热点 · 主力资金 · 个股动态</span>
+      </button>
       <button type="button" className="talyx-home-card talyx-home-community" aria-label={t("Open Community")} onClick={onOpenCommunity}>
         <span className="talyx-home-plane-clip" aria-hidden="true"><span className="talyx-home-plane">
           {modules.length > 0 && Array.from({ length: 80 }, (_, index) =>
@@ -232,7 +236,10 @@ export function HomeWindow() {
       <main>
         <section className={`screen${screen === "home" ? " is-active" : ""}`}>
           <HomeScreen recent={catalog.saved[0] ?? null} onOpenLayouts={goManager} onOpenCommunity={goCommunity}
-            onOpenRecent={() => openSaved(catalog.saved[0])} onNew={() => openNew(t("Untitled"))} />
+            onIntelligence={() => {
+              const panel = freshPanel("market", "信息差");
+              openNew("信息差", [{...panel, state: {panelType: "market.intelligence", state: null}}]);
+            }} onOpenRecent={() => openSaved(catalog.saved[0])} onNew={() => openNew(t("Untitled"))} />
         </section>
         <section className={`screen${screen === "manager" ? " is-active" : ""}`}>
           {screen === "manager" && <Suspense fallback={null}>

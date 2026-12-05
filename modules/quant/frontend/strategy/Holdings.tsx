@@ -1,7 +1,7 @@
 /* A portfolio's tables: the rebalances (what it aimed for, what it held, what did not fill and why), what it holds now, and what each name contributed. */
 import { t } from "../i18n";
 import { useEffect, useState } from "react";
-import { TxIcon, TxIconButton } from "@talyx/sdk";
+import { ModuleView, TxIcon, TxIconButton } from "@talyx/sdk";
 import { mdy, nf, pct, tone } from "../factor/format";
 import type { ContributionRow, Rebalance, StrategyApi, StrategyWork } from "./api";
 
@@ -9,6 +9,7 @@ export function RebalanceTable({api, runId, during, onClearDuring}: {api: Strate
   const [rows, setRows] = useState<Rebalance[]>([]);
   const [total, setTotal] = useState(0);
   const [next, setNext] = useState<number | null>(null);
+  const [selected, setSelected] = useState("");
   const [at, setAt] = useState(0);
   const load = (offset: number) => api.rebalances(runId, {filter: "changed", offset, limit: 20, ...(during ? {since: during.from, until: during.to} : {})}).then(page => {
     setRows(current => offset ? [...current, ...page.rows] : page.rows); setTotal(page.total); setNext(page.nextOffset);
@@ -33,8 +34,10 @@ export function RebalanceTable({api, runId, during, onClearDuring}: {api: Strate
     {row && <div className="fx-rtable"><table className="fx-g" aria-label={t("Rebalance")}><thead><tr><th className="l">{t("Name")}</th><th className="l">{t("Side")}</th>{hasRank && <><th>{t("Rank")}</th><th>{t.c("portfolio", "Signal")}</th></>}<th>{t("After")}</th><th className="l">{t.c("execution", "Fill")}</th></tr></thead>
       <tbody>{names.map(name => {
         const target = row.targets[name] ?? 0, held = row.actual[name] ?? 0, miss = row.unfilled.find(item => item.name === name);
-        return <tr key={name}><td className="l">{name}</td><td className="l fx-t2">{(target || held) < 0 ? t.c("position side", "Short") : (target || held) > 0 ? t.c("position side", "Long") : t("Not held")}</td>{hasRank && <><td>{row.ranks?.[name] ?? ""}</td><td className={tone(row.values?.[name] ?? null)}>{row.values?.[name] == null ? "" : signed(row.values[name])}</td></>}
+        return <tr key={name}><td className="l">{/^\d{6}\.(SH|SZ|BJ)$/.test(name)
+          ? <button type="button" className="qx-chip" title="查看调仓时的信息差" onClick={()=>setSelected(name)}>{name}</button> : name}</td><td className="l fx-t2">{(target || held) < 0 ? t.c("position side", "Short") : (target || held) > 0 ? t.c("position side", "Long") : t("Not held")}</td>{hasRank && <><td>{row.ranks?.[name] ?? ""}</td><td className={tone(row.values?.[name] ?? null)}>{row.values?.[name] == null ? "" : signed(row.values[name])}</td></>}
           <td className={tone(held)}>{(held < 0 ? "−" : "") + pct(Math.abs(held), 2)}</td><td className="l fx-t2">{miss ? t("Not filled: {reason}", { reason: miss.reason }) : row.skipped ?? (target || held ? t("Filled") : "")}</td></tr>;})}</tbody></table></div>}
+    {row && names.includes(selected) && <ModuleView id="market.stock_intelligence" props={{symbol:selected,asOf:new Date(row.at).toISOString()}}/>}
   </div>;
 }
 

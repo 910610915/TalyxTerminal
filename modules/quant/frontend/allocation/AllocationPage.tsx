@@ -1,3 +1,4 @@
+import { ReviewRunButton } from "../shared/ReviewRunButton";
 import { intlLocale } from "@talyx/sdk";
 /* An allocation's page: one row on top (name, data, Run, Work or Results), the settings column, and in the middle either Work (key numbers, this period beside every period's stack, checks,
    runs) or Results (tabs). The state of every run comes from the backend; this period is a trial of the newest period whenever the settings differ from the run shown. */
@@ -323,9 +324,9 @@ export function AllocationPage({ctx, api, detail, onDetail, state, update, title
     when={when(selected.createdAt)} meta={[run?.data?.dataFrom ? `${dayText(run.data.dataFrom)} – ${dayText(run.data.dataTo)}` : "", sweepSummary(list, selected) ?? (selected.runKind === "heldout" && work?.holdout ? t("held-out of #{number}, {start} – {end}, scored once", { number: list.find(item => item.id === selected.of)?.number ?? "", start: dayText(work.holdout.from), end: dayText(work.holdout.to) }) : "")].filter(Boolean)}
     tags={<>{selected.sweep && <TxTag>{t("Sweep")}</TxTag>}{selected.state === "failed" && <TxTag tone="fix">{t("Failed")}</TxTag>}{(selected.state === "cancelled" || selected.state === "interrupted") && <TxTag tone="muted">{t("Stopped")}</TxTag>}{selected.runKind === "heldout" && <TxTag icon="lock">{t("Held-out")}</TxTag>}{view === "work" && selected.runKind !== "heldout" && <DataNotes notes={work?.notes ?? []} />}</>}
     compare={comparePicker}
-    actions={<StripActions inResults={view === "results"} starred={selected.starred} onStar={() => void aapi.annotate(selected.id, {starred: !selected.starred}).then(() => loadRuns(), fail)}
+    actions={<><ReviewRunButton runId={selected.id} state={selected.state} /><StripActions inResults={view === "results"} starred={selected.starred} onStar={() => void aapi.annotate(selected.id, {starred: !selected.starred}).then(() => loadRuns(), fail)}
       onResults={() => update({allocationView: view === "work" ? "results" : undefined})} onPublish={usable(selected) && selected.runKind === "backtest" ? () => setPublishOpen(true) : undefined}
-      onNotebook={view === "results" && usable(selected) ? () => void aapi.notebook(selected.id).then(opened => update({objectId: opened.notebookId, runId: undefined}), fail) : undefined} />} />;
+      onNotebook={view === "results" && usable(selected) ? () => void aapi.notebook(selected.id).then(opened => update({objectId: opened.notebookId, runId: undefined}), fail) : undefined} /></>} />;
 
   const reviewing = published.versionId !== undefined && published.period !== undefined && !published.review && !picked;
   const monthOf = (ms: number) => new Date(ms).toLocaleString(intlLocale(), {month: "long", year: "numeric", timeZone: "UTC"});

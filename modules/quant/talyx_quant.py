@@ -403,6 +403,53 @@ def _bind_research(invocation, publisher):
         sys.path.insert(0, invocation["support"])
 
 
+_intelligence_file = None
+_frozen_intelligence = False
+_intelligence_rows = None
+
+
+def _bind_intelligence(file):
+    global _intelligence_file, _frozen_intelligence, _intelligence_rows
+    _intelligence_file, _frozen_intelligence, _intelligence_rows = file, True, None
+
+
+def intelligence(symbol, *, as_of=None):
+    """Stock news, disclosures and flows known at a timezone-aware instant. Strategies default to their simulation clock."""
+    import pandas as pd
+    global _intelligence_rows
+    ceiling = _now_ms() if _strategy is not None else _Run.cutoff
+    if as_of is None:
+        if ceiling is None:
+            raise ValueError("Specify as_of as a timezone-aware research instant.")
+        moment = pd.Timestamp(ceiling, unit="ms", tz="UTC")
+    else:
+        moment = pd.Timestamp(as_of)
+        if moment.tzinfo is None:
+            raise ValueError("as_of requires a timezone.")
+    cutoff = moment.value // 1_000_000
+    if ceiling is not None and cutoff > ceiling:
+        raise ValueError("The requested information is later than the simulation clock.")
+    symbol = str(symbol).upper()
+    if not _frozen_intelligence:
+        data = _channel()("market.read_intelligence", {"symbol":symbol, "asOf":moment.isoformat()}, timeout=None)
+        return [{**row, "kind":section["kind"]} for section in data["sections"] for row in section["rows"]]
+    if _intelligence_rows is None:
+        _intelligence_rows = {}
+        if _intelligence_file:
+            with open(_intelligence_file, encoding="utf-8") as archive:
+                for line in archive:
+                    record = json.loads(line)
+                    _intelligence_rows.setdefault(record["symbol"], []).append(record)
+            for rows in _intelligence_rows.values():
+                rows.sort(key=lambda r:r["availableAt"])
+    by_key = {}
+    for record in _intelligence_rows.get(symbol, []):
+        if record["availableAt"] > cutoff:
+            break
+        by_key[record["kind"], record["key"]] = {**record["row"], "kind":record["kind"], "availableAt":record["availableAt"]}
+    return sorted(by_key.values(), key=lambda r:r["availableAt"], reverse=True)
+
+
 def _channel():
     from talyx_call import call
     return call

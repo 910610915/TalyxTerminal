@@ -7,16 +7,18 @@ const finished = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
 export function ReviewRunButton({runId, state}: {runId: string; state: string}) {
   const ctx = useContext(ModuleContextProvider);
-  return ctx && finished.has(state) ? <ReviewAction ctx={ctx} runId={runId} /> : null;
+  return ctx && finished.has(state) ? <ReviewAction key={runId} ctx={ctx} runId={runId} /> : null;
 }
 
 function ReviewAction({ctx, runId}: {ctx: ModuleContext; runId: string}) {
   const [pending, setPending] = useState(false);
+  const [canUpdate, setCanUpdate] = useState(false);
   const toast = useTxToast();
-  async function open() {
+  async function open(updateResearch = false) {
     setPending(true);
     try {
-      const {conversationId} = await createClient(ctx).review_quant_run({runId});
+      const {conversationId, canUpdateResearch} = await createClient(ctx).review_quant_run({runId, updateResearch});
+      setCanUpdate(canUpdateResearch);
       const panels = ctx.platform.panels;
       const [existing] = panels.list("agent.chat");
       if (existing) {
@@ -25,13 +27,18 @@ function ReviewAction({ctx, runId}: {ctx: ModuleContext; runId: string}) {
       } else {
         await panels.openTarget({module: "agent", panelType: "chat", objectId: conversationId});
       }
+      toast({tone: "done", title: t("Opened the Agent analysis"),
+        detail: canUpdateResearch ? t("This analysis predates news and filings. You can update it here.") : undefined});
     } catch (error) {
       toast({title: t("Could not open the run analysis"), detail: error instanceof Error ? error.message : String(error)});
     } finally {
       setPending(false);
     }
   }
-  return <TxButton size="sm" loading={pending} onClick={e => {e.stopPropagation(); void open();}}
+  return <><TxButton variant="primary" size="sm" loading={pending} onClick={e => {e.stopPropagation(); void open();}}
     onDoubleClick={e => e.stopPropagation()} onKeyDown={e => {if (e.key === "Enter" || e.key === " ") e.stopPropagation();}}>
-    {t("Analyze with Agent")}</TxButton>;
+    {t("Analyze with Agent")}</TxButton>
+    {canUpdate && <TxButton size="sm" disabled={pending} onClick={e => {e.stopPropagation(); void open(true);}}
+      onDoubleClick={e => e.stopPropagation()} onKeyDown={e => {if (e.key === "Enter" || e.key === " ") e.stopPropagation();}}>
+      {t("Update with news and filings")}</TxButton>}</>;
 }

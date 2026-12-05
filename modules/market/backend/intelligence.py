@@ -1,0 +1,350 @@
+"""Public A-share feeds. Snapshots are shared across workspaces and versioned at observation."""
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import re
+import sqlite3
+import time
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
+
+from talyx_sdk import ContractError
+
+CN = timezone(timedelta(hours=8))
+BOARD = ("sectors", "hot", "trends", "headlines", "buyers")
+STOCK = ("news", "filings", "intraday", "daily")
+SOURCES = {"sectors": "东方财富", "buyers": "东方财富", "hot": "同花顺热榜",
+           "trends": "百度热搜 · 财经相关", "headlines": "新浪财经滚动", "news": "新浪财经个股关联", "filings": "巨潮资讯",
+           "intraday": "东方财富", "daily": "东方财富"}
+STOCK_RE = re.compile(r"^\d{6}\.(SZ|SH|BJ)$")
+FLOWS = ("intraday", "daily")
+SINA_FLOW = "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow."
+A_SHARE = re.compile(r"^(sh(?:60|68)|sz(?:00|30)|bj(?:4|8|92))\d+$")
+
+
+def clock(text):
+    return int(datetime.fromisoformat(text).replace(tzinfo=CN).timestamp() * 1000)
+
+
+def web_link(url):
+    return url if urlparse(url).scheme in {"https", "http"} else None
+
+
+def code_of(number):
+    return f"{number}.{'SH' if number[0] in '569' and not number.startswith('92') else 'BJ' if number[0] in '489' else 'SZ'}"
+
+
+def item(title, **fields):
+    return {"title": str(title), **{k: v for k, v in fields.items() if v is not None}}
+
+
+class Intelligence:
+    def __init__(self, root, egress):
+        self.path = root / "market-intelligence.sqlite"
+        self.egress = egress
+        self.locks = {}
+        self.gate = asyncio.Semaphore(6)
+        self.stock_gate = asyncio.Semaphore(3)
+        self.orgs = {}
+        self.retry = {}
+        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
+            db.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS snapshots(
+                    scope TEXT, feed TEXT, observed INTEGER, data TEXT,
+                    PRIMARY KEY(scope,feed,observed));
+                CREATE TABLE IF NOT EXISTS refreshed(
+                    scope TEXT, feed TEXT, checked INTEGER, PRIMARY KEY(scope,feed));
+                CREATE TABLE IF NOT EXISTS versions(
+                    scope TEXT, feed TEXT, id TEXT, known INTEGER, payload TEXT,
+                    PRIMARY KEY(scope,feed,id,known));
+                CREATE INDEX IF NOT EXISTS versions_time ON versions(scope,feed,known);
+            """)
+
+    def cached(self, scope, feed, cutoff):
+        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
+            row = db.execute("SELECT observed,data FROM snapshots WHERE scope=? AND feed=? AND observed<=? "
+                             "ORDER BY observed DESC LIMIT 1", (scope,feed,cutoff)).fetchone()
+            check = db.execute("SELECT checked FROM refreshed WHERE scope=? AND feed=?", (scope,feed)).fetchone()
+        return (row[0],json.loads(row[1]),check[0]) if row else (None,[],0)
+
+    def save(self, scope, feed, stamp, rows, archive_key=None):
+        snapshot_key = archive_key or feed
+        payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
+            previous = db.execute("SELECT data FROM snapshots WHERE scope=? AND feed=? ORDER BY observed DESC LIMIT 1",
+                                  (scope,snapshot_key)).fetchone()
+            if not previous or previous[0] != payload:
+                db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?,?)", (scope,snapshot_key,stamp,payload))
+                if feed in STOCK:
+                    db.execute("DELETE FROM snapshots WHERE scope=? AND feed=? AND observed<?", (scope,snapshot_key,stamp))
+                    for row in rows:
+                        key = row.get("url") or row["title"]
+                        encoded = json.dumps(row, ensure_ascii=False)
+                        old = db.execute("SELECT payload FROM versions WHERE scope=? AND feed=? AND id=? "
+                                         "ORDER BY known DESC LIMIT 1", (scope,feed,key)).fetchone()
+                        if not old or old[0] != encoded:
+                            # Dated disclosures/headlines can be backfilled. Corrections and retrospective
+                            # vendor flow classifications are only usable once actually observed.
+                            known = stamp if old or feed in FLOWS else min(stamp, row["availableAt"])
+                            db.execute("INSERT OR REPLACE INTO versions VALUES (?,?,?,?,?)",
+                                       (scope,feed,key,known,encoded))
+            db.execute("INSERT OR REPLACE INTO refreshed VALUES (?,?,?)",(scope,snapshot_key,stamp))
+
+    def archive(self, symbols, cursor, through):
+        with closing(sqlite3.connect(self.path, timeout=15)) as db:
+            if through is None:
+                through = db.execute("SELECT coalesce(max(rowid),0) FROM versions").fetchone()[0]
+            batch = db.execute("SELECT rowid,scope,feed,id,known,payload FROM versions "
+                               "WHERE rowid>? AND rowid<=? AND scope IN (SELECT value FROM json_each(?)) "
+                               "ORDER BY rowid LIMIT 501", (cursor, through, json.dumps(symbols))).fetchall()
+        return {"through": through, "nextCursor": batch[499][0] if len(batch)>500 else None,
+                "rows": [{"symbol": s, "kind": f, "key": key, "availableAt": known, "row": json.loads(raw)}
+                         for _,s,f,key,known,raw in batch[:500]]}
+
+    def history(self, scope, feed, cutoff):
+        if feed in BOARD:
+            observed, rows, _ = self.cached(scope,feed,cutoff)
+            return observed, rows
+        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
+            rows = db.execute("SELECT known,payload FROM (SELECT known,payload,"
+                              "row_number() OVER(PARTITION BY id ORDER BY known DESC) AS pos "
+                              "FROM versions WHERE scope=? AND feed=? AND known<=?) WHERE pos=1 "
+                              "ORDER BY json_extract(payload,'$.at') DESC LIMIT ?",
+                              (scope,feed,cutoff,240 if feed=='intraday' else 120)).fetchall()
+        values = [dict(json.loads(p),availableAt=k) for k,p in rows]
+        if feed in FLOWS and values:
+            # Different vendors classify orders differently. Keep a series on one convention.
+            provider = values[0].get("provider", "东方财富")
+            values = [v for v in values if v.get("provider", "东方财富") == provider]
+        if feed == "intraday" and values:
+            values = [v for v in values if v["title"][:10] == values[0]["title"][:10]]
+        return max((v["availableAt"] for v in values),default=None), values
+
+    async def read(self, symbol=None, as_of=None):
+        scope = symbol.upper() if symbol else "market"
+        if symbol and not STOCK_RE.fullmatch(scope):
+            raise ContractError("invalid_input","请使用带交易所后缀的 A 股代码，如 000425.SZ")
+        cutoff = None
+        if as_of:
+            when = datetime.fromisoformat(as_of.replace("Z","+00:00"))
+            if not when.tzinfo:
+                raise ContractError("invalid_input","历史查询必须指定带时区的时刻")
+            cutoff = int(when.timestamp()*1000)
+        feeds = STOCK if symbol else BOARD
+        async def section(feed):
+            issue = None
+            if cutoff is not None:
+                if feed in {"news", "filings"}:
+                    # Resolve a historical query on a cold installation too. An announcement search spans
+                    # the selected month and its preceding quarter; the PIT filter below still applies.
+                    end = datetime.fromtimestamp(cutoff/1000,CN)
+                    archive_key = feed+"@"+end.strftime("%Y-%m") if feed=="filings" else "news"
+                    async with self.locks.setdefault((scope,archive_key),asyncio.Lock()):
+                        now = int(time.time()*1000)
+                        _,_,checked = await asyncio.to_thread(self.cached,scope,archive_key,now)
+                        if now-checked>3_600_000:
+                            try:
+                                async with self.gate:
+                                    records = await self.fetch(scope,feed,end)
+                                await asyncio.to_thread(self.save,scope,feed,now,records,archive_key)
+                            except Exception:
+                                issue = SOURCES[feed]+" 历史来源暂不可用"
+                stamp,rows = await asyncio.to_thread(self.history,scope,feed,cutoff)
+                if not rows and not issue:
+                    issue = "该时点暂无已公开且已收录的记录"
+            else:
+                key = (scope,feed)
+                async with self.locks.setdefault(key,asyncio.Lock()):
+                    now = int(time.time()*1000)
+                    stamp,rows,checked = await asyncio.to_thread(self.cached,scope,feed,now)
+                    ttl = 300_000 if feed in {"news","filings","daily","headlines","hot"} else 60_000
+                    retry_at, last_issue = self.retry.get(key,(0,None))
+                    if now < retry_at:
+                        issue = last_issue
+                    elif now-checked >= ttl:
+                        try:
+                            async with self.gate:
+                                fresh = await self.fetch(scope,feed)
+                            seen = int(time.time()*1000)
+                            await asyncio.to_thread(self.save,scope,feed,seen,fresh)
+                            rows,stamp = fresh,seen
+                            self.retry.pop(key,None)
+                        except Exception as exc:
+                            issue = f"{SOURCES[feed]} 暂不可用（{type(exc).__name__}）"
+                            self.retry[key] = (now+60_000,issue)
+                    else:
+                        stamp = checked
+            return {"kind":feed,"source":(rows[0].get("provider") if rows else None) or SOURCES[feed],"asAt":stamp,"note":issue,"rows":rows}
+        return {"symbol":symbol,"asOf":as_of,"sections":list(await asyncio.gather(*(section(f) for f in feeds)))}
+
+    async def fetch(self, scope, feed, until=None):
+        async def get(url, **kw):
+            return await self.egress.json(SOURCES[feed],url,timeout=9,**kw)
+        number = scope.split(".")[0]
+        if feed == "buyers":
+            try:
+                ranks = await get(SINA_FLOW+"ssl_bkzj_ssggzj", params={
+                    "page":1, "num":100, "sort":"r0_net", "asc":0, "bankuai":"", "shichang":""})
+                stocks = [r for r in ranks if A_SHARE.fullmatch(r["symbol"]) and num(r.get("r0_net")) is not None]
+                if stocks:
+                    return [item(r["name"], symbol=r["symbol"][2:]+"."+r["symbol"][:2].upper(), amount=num(r["r0_net"]),
+                                 percent=100*float(r["changeratio"]), provider="新浪财经 · 主力口径") for r in stocks[:20]]
+            except (ValueError, TypeError, KeyError, ContractError):
+                pass
+        if feed in {"sectors","buyers"}:
+            sector = feed=="sectors"
+            p = dict(pn=1,pz=20,po=1,np=1,fltt=2,invt=2,fid="f3" if sector else "f62",
+                     fs="m:90+t:2" if sector else "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
+                     fields="f12,f14,f3,f62,f104,f105,f124")
+            try:
+                j = await get("https://push2.eastmoney.com/api/qt/clist/get",params=p)
+                if not (j.get("data") or {}).get("diff"):
+                    raise ValueError("empty ranking")
+            except Exception:
+                if sector:
+                    raw = await self.egress.bytes("新浪行业行情","https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php",timeout=8)
+                    records = json.loads(raw.decode("gb18030").split("=",1)[1].strip().rstrip(";"))
+                    ranks = [line.split(",") for line in records.values()]
+                    return [item(x[1],percent=num(x[5]),detail="新浪行业行情 · "+x[2]+" 只成份股",provider="新浪行业行情")
+                            for x in sorted(ranks,key=lambda a:float(a[5]),reverse=True)[:20]]
+                # A bounded fallback avoids issuing thousands of requests. Mark its narrower universe.
+                popular = (await self.fetch("market","hot"))[:10]
+                async def daily_stock(row):
+                    async with self.stock_gate:
+                        daily = await self.fetch(row["symbol"],"daily")
+                    if daily:
+                        first = daily[0]
+                        return item(row["title"],symbol=row["symbol"],amount=first["amount"],at=first["at"],
+                                    detail="热门股样本 · "+first["title"],provider=first["provider"]+" · 同花顺热榜样本")
+                candidates = await asyncio.gather(*(daily_stock(r) for r in popular),return_exceptions=True)
+                valid = [r for r in candidates if isinstance(r,dict)]
+                if not valid:
+                    raise ValueError("no flow coverage")
+                latest = max(r["at"] for r in valid)
+                return sorted((r for r in valid if r["at"]==latest),key=lambda r:r["amount"],reverse=True)
+
+            rows = j["data"]["diff"]
+            return [item(x["f14"],symbol=None if sector else code_of(x["f12"]),percent=num(x["f3"]),
+                         amount=num(x["f62"]),up=num(x["f104"]),down=num(x["f105"]),
+                         at=int(x["f124"])*1000 if num(x.get("f124")) else None) for x in rows]
+        if feed=="hot":
+            j = await get("https://eq.10jqka.com.cn/open/api/hot_list/v1/hot_stock/a/hour/data.txt")
+            return [item(x["name"],symbol=code_of(x["code"]),detail=(x.get("analyse") or "")[:280],
+                         score=num(x.get("rate"))) for x in j["data"]["stock_list"][:20]]
+        if feed=="trends":
+            raw = await self.egress.bytes(SOURCES[feed], "https://top.baidu.com/board", params={"tab":"realtime"}, timeout=8)
+            data = re.search(r"<!--s-data:(.*?)-->",raw.decode("utf-8"),re.S)
+            if not data:
+                raise ValueError("trend list missing")
+            topics = json.loads(data[1])["data"]["cards"][0]["content"]
+            relevant = re.compile("财经|交易所|降息|加息|股价|股市|股指|上市|经济|投资|银行|资本|芯片|半导体|新能源|黄金|油价|汇率|关税|人工智能|科技|机器人|财报|营收|利润|楼市|楼价|房地产|航天|人民币|英伟达|AI")
+            return [item(x["word"],url=web_link(x.get("rawUrl") or x.get("url") or ""),score=num(x.get("hotScore")))
+                    for x in topics if relevant.search(x.get("word","")+" "+x.get("desc",""))][:12]
+        if feed=="headlines":
+            j = await get("https://feed.mix.sina.com.cn/api/roll/get",params=dict(pageid=153,lid=2516,num=25,page=1))
+            return [item(x["title"],url=web_link(x["url"]),at=int(x["ctime"])*1000) for x in j["result"]["data"]]
+        if feed=="news":
+            market = scope[-2:].lower()
+            raw = await self.egress.bytes(SOURCES[feed],"https://vip.stock.finance.sina.com.cn/corp/view/vCB_AllNewsStock.php",
+                                          params={"symbol":market+number,"Page":1},timeout=9)
+            from bs4 import BeautifulSoup
+            box = BeautifulSoup(raw.decode("gb18030",errors="replace"),"html.parser").select_one(".datelist")
+            if box is None:
+                raise ValueError("news list missing")
+            rows = []
+            for link in box.select("a[href]"):
+                date = re.search(r"\d{4}-\d\d-\d\d\s+\d\d:\d\d",str(link.previous_sibling))
+                url = web_link(link["href"])
+                if date and url:
+                    at = clock(" ".join(date[0].split()))
+                    rows.append(item(link.get_text(strip=True),url=url,at=at,availableAt=at+59999))
+            return rows[:30]
+        if feed=="filings":
+            base = "https://www.cninfo.com.cn"
+            if scope not in self.orgs:
+                hits = await get(base+"/new/information/topSearch/query",method="POST",data={"keyWord":number,"maxNum":"10"})
+                self.orgs[scope] = next(h["orgId"] for h in hits if h["code"]==number and h.get("category")=="A股")
+            dates = {}
+            if until:
+                from calendar import monthrange
+                last = until.date().replace(day=monthrange(until.year,until.month)[1])
+                dates["seDate"] = (last-timedelta(days=120)).isoformat()+"~"+last.isoformat()
+            j = await get(base+"/new/hisAnnouncement/query",method="POST",headers={"Referer":base+"/"},
+                          data=dict(stock=number+","+self.orgs[scope],column={"SH":"sse","SZ":"szse","BJ":"bse"}[scope[-2:]],
+                                    tabName="fulltext",pageNum="1",pageSize="50" if until else "30",isHLtitle="false",**dates))
+            rows = []
+            for a in j["announcements"] or []:
+                if a["secCode"] != number:
+                    continue
+                at = int(a["announcementTime"])
+                day = datetime.fromtimestamp(at/1000,CN).date()
+                available = clock((day+timedelta(days=1)).isoformat())
+                rows.append(item(html.unescape(re.sub("<[^>]*>","",a["announcementTitle"])),at=at,availableAt=available,
+                                 url="https://static.cninfo.com.cn/"+a["adjunctUrl"].lstrip("/")))
+            return rows
+        intraday = feed=="intraday"
+        exchange = "1" if scope.endswith(".SH") else "0"
+        params = dict(secid=exchange+"."+number,klt=1 if intraday else 101,lmt=0 if intraday else 120,
+                      fields1="f1,f2,f3,f7",fields2="f51,f52,f53,f54,f55,f56")
+        host = "push2" if intraday else "push2his"
+        ticker = scope[-2:].lower()+number
+        try:
+            options = {"daima":ticker, "page":1, "num":250 if intraday else 120}
+            if intraday:
+                packet = await get(SINA_FLOW+"ssx_ggzj_fszs", params=options)
+                samples = {}
+                for record in packet[1]:
+                    day = record["opendate"]
+                    ratio = num(record.get("ratioamount"))
+                    net, share = num(record.get("netamount")), num(record.get("r0_ratio"))
+                    if ratio and net is not None and share is not None:
+                        samples[day+" "+record["ticktime"][:5]] = net/ratio*share
+                if samples:
+                    return flow_rows(sorted(samples.items()), True, "新浪财经 · 依披露净流入占比估算")
+            else:
+                records = await get(SINA_FLOW+"ssl_qsfx_zjlrqs", params={**options,"sort":"opendate","asc":0})
+                samples = [(r["opendate"], num(r.get("r0_net"))) for r in records]
+                if samples:
+                    return flow_rows(sorted(samples), False, "新浪财经 · 主力口径")
+        except (KeyError, IndexError, ValueError, TypeError, ContractError):
+            pass
+        j = await get(f"https://{host}.eastmoney.com/api/qt/stock/fflow/kline/get",params=params,
+                      headers={"Referer":"https://data.eastmoney.com/"})
+        data = j["data"]
+        if not data or data.get("code")!=number:
+            raise ValueError("no matching quote")
+        samples = [(fields[0], num(fields[1])) for fields in (line.split(",") for line in data["klines"])]
+        return flow_rows(samples, intraday, "东方财富")
+
+
+def flow_rows(samples, intraday, provider):
+    points = {}
+    rows = []
+    for date, amount in samples:
+        if amount is None:
+            continue
+        at = clock(date if intraday else date+" 15:00")
+        points[date] = amount
+        five = None
+        if intraday:
+            start = datetime.fromisoformat(date)-timedelta(minutes=5)
+            baseline = points.get(start.strftime("%Y-%m-%d %H:%M"))
+            if start.strftime("%H:%M")=="09:30" and baseline is None:
+                baseline = 0
+            if start.strftime("%H:%M")=="13:00":
+                baseline = points.get(date[:10]+" 11:30")
+            if baseline is not None:
+                five = amount-baseline
+        rows.append(item(date,at=at,amount=amount,five=five,provider=provider))
+    return rows[::-1]
+
+
+def num(value):
+    try:
+        return float(value)
+    except (TypeError,ValueError):
+        return None

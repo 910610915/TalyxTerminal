@@ -1,3 +1,4 @@
+import { StockIntelligence } from "../Intelligence";
 import { t } from "../i18n";
 import { useEffect, useMemo, useState } from "react";
 import { intlLocale, TxButton, TxField, TxIcon, TxIconButton, TxInspector, TxPeriods, TxSection, TxSegmented, TxStatus, TxTable, TxTd, TxTh, type TxPeriodState } from "@talyx/sdk";
@@ -86,6 +87,7 @@ const columnHeader = (name: string): string => {
 const eventText = (action: DetailAction) => action.events.map(event => event.kind === "split" || event.kind === "stock_dividend"
   ? t("Split {ratio}:1", { ratio: String(event.ratio) }) : event.kind === "cash_dividend" ? t("Dividend {amount}", { amount: `${event.amount}${event.currency ? ` ${event.currency}` : ""}` }) : event.kind).join(", ") || t("Adjustment");
 
+
 export function DataDetail({ series, onClose, onStep, onFill, onChart }: { series: Series; onClose: () => void; onStep: (delta: number) => void;
   onFill: () => void; onChart: (date?: string) => void }) {
   const ctx = usePanelContext();
@@ -129,6 +131,7 @@ export function DataDetail({ series, onClose, onStep, onFill, onChart }: { serie
       {series.status !== "current" && <TxField label={t("Status")}><span className="market-fact-status"><SeriesStatus series={series} />{series.statusText && <span className="tx-secondary">{series.statusText}</span>}</span></TxField>}
       {problem && <TxStatus tone="failed" label={problem} />}
     </TxSection>
+    {stock && series.group==="cn" && /^\d{6}\.(SZ|SH|BJ)$/.test(series.code) && <StockIntelligence key={series.instrumentId} ctx={ctx} symbol={series.code}/>}
     <TxSection title={t("Coverage")} actions={picked && <TxButton size="sm" variant="quiet" onClick={() => setPicked(null)}>{t("Latest rows")}</TxButton>}>
       <div className="market-coverage">{lines.map(line => <div key={line.label} className="market-coverage-year">
         <span className="tx-num tx-muted market-coverage-label">{line.label}</span>

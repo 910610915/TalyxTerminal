@@ -612,12 +612,15 @@ export function TxMenu({ label, trigger, items, align = "start", preview = false
   </DropdownMenuPrimitive.Root>;
 }
 
-export function TxTooltip({ label, children }: { label: string; children: ReactNode }) {
+export function TxTooltip({ label, children, disableHoverableContent }: {
+  label: string; children: ReactNode; disableHoverableContent?: boolean;
+}) {
   const container = usePortalTarget();
-  return <TooltipPrimitive.Root>
+  return <TooltipPrimitive.Root disableHoverableContent={disableHoverableContent}>
     <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
     <TooltipPrimitive.Portal container={container}>
-      <TooltipPrimitive.Content className="tx-root tx-tip" sideOffset={floatGap()}>{label}</TooltipPrimitive.Content>
+      <TooltipPrimitive.Content className="tx-root tx-tip" sideOffset={floatGap()}
+        style={disableHoverableContent ? {pointerEvents: "none", whiteSpace: "pre-line"} : undefined}>{label}</TooltipPrimitive.Content>
     </TooltipPrimitive.Portal>
   </TooltipPrimitive.Root>;
 }

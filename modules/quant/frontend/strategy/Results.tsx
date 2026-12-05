@@ -1,3 +1,4 @@
+import { ReviewRunButton } from "../shared/ReviewRunButton";
 import { intlLocale } from "@talyx/sdk";
 /* A strategy's Results: one page that scrolls, the sections in the contents on the left (the one on screen is marked), each as tall as its content. The charts come from the
    backend with their roles and read-outs; what could not be drawn says why in its place. */
@@ -364,7 +365,7 @@ export function ResultsView({api, run, picking, view, section, onSection, onStar
     <div className="qx-rscroll" ref={box} aria-busy={pending || undefined}>
       <header className="qx-rhead">{onWork && <TxButton size="sm" variant="quiet" onClick={onWork}><TxIcon name="arrow-left" />{t("Work")}</TxButton>}{picker ?? <b>#{run.number}</b>}<span className="fx-t3">{when(run.createdAt)}</span>
         <span className="fx-t3 qx-per">{dataToText(run.settings.data.since)} – {dataToText(run.settings.data.until)}{dataToText(run.dataTo) ? t(", data to {dataTo}", { dataTo: dataToText(run.dataTo) }) : ""}</span>
-        {compare}<span className="tx-spacer" />
+        {compare}<span className="tx-spacer" /><ReviewRunButton runId={run.id} state={run.state} />
         {onNotebook && <TxButton size="sm" variant="quiet" onClick={onNotebook}>{t("Notebook")}</TxButton>}<TxButton size="sm" variant="quiet" aria-pressed={run.starred} onClick={onStar}>{run.starred ? t("★ Kept") : t("☆ Keep")}</TxButton></header>
       <div className="qx-rsecs"><Sections api={api} run={run} view={view} picking={picking} multi={multi} parameters={parameters} actions={actions} /></div>
     </div>

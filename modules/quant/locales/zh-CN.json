@@ -1,5 +1,8 @@
 {
   "Could not open the run analysis": "无法打开这次运行的解析",
+  "Opened the Agent analysis": "已打开这次运行的 Agent 解析",
+  "This analysis predates news and filings. You can update it here.": "这份旧解析尚未使用新闻和财报提示词，可点「补充新闻和财报」。",
+  "Update with news and filings": "补充新闻和财报",
   "Analyze with Agent": "让 Agent 解析",
   "\nOutput before the error\n{output}": "\n报错前的输出\n{output}",
   " (best {loss} at {epoch})": "（最佳值 {loss}，第 {epoch} 轮）",

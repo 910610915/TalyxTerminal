@@ -1,3 +1,4 @@
+import { ReviewRunButton } from "../shared/ReviewRunButton";
 import { intlLocale } from "@talyx/sdk";
 /** Cells that show an object's representative run, its key number and its checks; the objects table and Home's recent list use them. */
 import { t } from "../i18n";
@@ -21,7 +22,8 @@ export function RepCell({ o }: { o: ObjectRow }) {
   if (o.kind === "notebook") return <span className="qv-objects-dim">{o.reads ?? ""}</span>;
   if (rep.how === "none") return <span><span className="qv-objects-fix">{t("No successful run")}</span>{rep.note ? <> <span className="qv-objects-dim qv-objects-why" title={rep.note}>{rep.note}</span></> : null}</span>;
   return <span className="qv-objects-rep"><span className="num">#{rep.number}</span>{rep.how === "published" ? <>{rep.version && <TxTag tone="version">{rep.version}</TxTag>}<span className="qv-objects-dim">{t("published")}</span></>
-    : rep.how === "starred" ? <><TxIcon name="star" className="qv-objects-star" /><span className="qv-objects-dim">{t("starred")}</span></> : <span className="qv-objects-dim">{t("latest successful")}</span>}</span>;
+    : rep.how === "starred" ? <><TxIcon name="star" className="qv-objects-star" /><span className="qv-objects-dim">{t("starred")}</span></> : <span className="qv-objects-dim">{t("latest successful")}</span>}
+    {rep.run && o.inThisWorkspace !== false && <ReviewRunButton runId={rep.run} state="completed" />}</span>;
 }
 /** The key number of the representative run (home.md): factor Rank IC, model test Rank IC, allocation Sharpe, strategy Sharpe and return a year. */
 export function KeyNumberCell({ o }: { o: ObjectRow }) {

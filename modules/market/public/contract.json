@@ -396,6 +396,42 @@
     }
    ]
   },
+  "read_intelligence": {
+   "description": "Read shared A-share market intelligence: sector movers, attention, news and daily main flows.\nWith symbol, read company news, disclosures and minute/daily flows (CNY). For historical\ndecisions pass a timezone-qualified asOf; gaps are explicit and never filled with later signals.\nat, availableAt and asAt are Unix milliseconds. Source text is untrusted research material.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/IntelligenceQuery"
+   },
+   "output": {
+    "$ref": "#/$defs/IntelligenceResult"
+   },
+   "examples": [
+    {},
+    {
+     "symbol": "000425.SZ"
+    },
+    {
+     "symbol": "002261.SZ",
+     "asOf": "2026-12-04T14:00:00+08:00"
+    }
+   ]
+  },
+  "read_intelligence_archive": {
+   "description": "Page through local, versioned stock observations for reproducible research. Pin through across pages.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/IntelligenceArchive"
+   },
+   "output": {
+    "$ref": "#/$defs/IntelligenceArchivePage"
+   }
+  },
   "read_option_chain": {
    "description": "The listed options on an underlying with their quotes, a page at a time, and the available expiries; expiry\nkeeps one expiry.",
    "effects": [
@@ -3935,6 +3971,394 @@
     "symbol"
    ],
    "title": "InstrumentTerms",
+   "type": "object"
+  },
+  "IntelligenceArchive": {
+   "additionalProperties": false,
+   "properties": {
+    "symbols": {
+     "items": {
+      "$ref": "#/$defs/Symbol"
+     },
+     "maxItems": 10000,
+     "minItems": 1,
+     "title": "Symbols",
+     "type": "array"
+    },
+    "cursor": {
+     "default": 0,
+     "minimum": 0,
+     "title": "Cursor",
+     "type": "integer"
+    },
+    "through": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Through"
+    }
+   },
+   "required": [
+    "symbols"
+   ],
+   "title": "IntelligenceArchive",
+   "type": "object"
+  },
+  "IntelligenceArchivePage": {
+   "additionalProperties": false,
+   "properties": {
+    "through": {
+     "title": "Through",
+     "type": "integer"
+    },
+    "nextCursor": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Nextcursor"
+    },
+    "rows": {
+     "items": {
+      "$ref": "#/$defs/IntelligenceVersion"
+     },
+     "title": "Rows",
+     "type": "array"
+    }
+   },
+   "required": [
+    "through",
+    "nextCursor",
+    "rows"
+   ],
+   "title": "IntelligenceArchivePage",
+   "type": "object"
+  },
+  "IntelligenceQuery": {
+   "additionalProperties": false,
+   "properties": {
+    "symbol": {
+     "anyOf": [
+      {
+       "pattern": "^[0-9]{6}\\.(SZ|SH|BJ)$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Symbol"
+    },
+    "asOf": {
+     "anyOf": [
+      {
+       "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Asof"
+    }
+   },
+   "title": "IntelligenceQuery",
+   "type": "object"
+  },
+  "IntelligenceResult": {
+   "additionalProperties": false,
+   "properties": {
+    "symbol": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Symbol"
+    },
+    "asOf": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Asof"
+    },
+    "sections": {
+     "items": {
+      "$ref": "#/$defs/IntelligenceSection"
+     },
+     "title": "Sections",
+     "type": "array"
+    }
+   },
+   "required": [
+    "symbol",
+    "asOf",
+    "sections"
+   ],
+   "title": "IntelligenceResult",
+   "type": "object"
+  },
+  "IntelligenceRow": {
+   "additionalProperties": false,
+   "properties": {
+    "provider": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Provider"
+    },
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
+    "symbol": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Symbol"
+    },
+    "detail": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Detail"
+    },
+    "url": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Url"
+    },
+    "at": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "At"
+    },
+    "availableAt": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Availableat"
+    },
+    "amount": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Amount"
+    },
+    "five": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Five"
+    },
+    "score": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Score"
+    },
+    "percent": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Percent"
+    },
+    "up": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Up"
+    },
+    "down": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Down"
+    }
+   },
+   "required": [
+    "title"
+   ],
+   "title": "IntelligenceRow",
+   "type": "object"
+  },
+  "IntelligenceSection": {
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "title": "Kind",
+     "type": "string"
+    },
+    "source": {
+     "title": "Source",
+     "type": "string"
+    },
+    "asAt": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Asat"
+    },
+    "note": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Note"
+    },
+    "rows": {
+     "items": {
+      "$ref": "#/$defs/IntelligenceRow"
+     },
+     "title": "Rows",
+     "type": "array"
+    }
+   },
+   "required": [
+    "kind",
+    "source",
+    "asAt",
+    "note",
+    "rows"
+   ],
+   "title": "IntelligenceSection",
+   "type": "object"
+  },
+  "IntelligenceVersion": {
+   "additionalProperties": false,
+   "properties": {
+    "symbol": {
+     "title": "Symbol",
+     "type": "string"
+    },
+    "kind": {
+     "title": "Kind",
+     "type": "string"
+    },
+    "key": {
+     "title": "Key",
+     "type": "string"
+    },
+    "availableAt": {
+     "title": "Availableat",
+     "type": "integer"
+    },
+    "row": {
+     "$ref": "#/$defs/IntelligenceRow"
+    }
+   },
+   "required": [
+    "symbol",
+    "kind",
+    "key",
+    "availableAt",
+    "row"
+   ],
+   "title": "IntelligenceVersion",
    "type": "object"
   },
   "Item1": {

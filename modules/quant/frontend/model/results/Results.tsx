@@ -1,3 +1,4 @@
+import { ReviewRunButton } from "../../shared/ReviewRunButton";
 /* One run's Results, a tab at a time: Windows, Returns, Information, Turnover, Inputs, Robustness, Values and Settings. Every figure is the backend's Plotly figure shown
    by Plot, taken by its key; one that could not be drawn says why in its place. Tables are read from the run's results. */
 import { t } from "../../i18n";
@@ -87,7 +88,7 @@ export function Results({mapi, run, runs, tab, vs, onTab, onVs, onPublish, onSel
   const head = <div className="mx-rhead"><TxRunPicker run={`#${run.number}`} items={runItems} /><span className="mx-nw">{what}</span><span className="mx-t3 mx-nw">{day(run.createdAt)}{run.time ? ` · ${minutes(run.time)}` : ""}</span>
     <span className="mx-t3 mx-nw">{run.dataFrom && run.dataTo ? `${month(run.dataFrom)} – ${month(run.dataTo)}` : ""}</span><span className="mx-t3 mx-nw">{run.dataTo ? t("data to {dataTo}", { dataTo: dayYear(run.dataTo) }) : ""}</span>
     <TxCompare run={other ? `#${other.number}` : null} items={compareItems} />{run.status === "running" && <TxTag tone="muted">{t("Running")}</TxTag>}{run.heldOut && <TxTag tone="muted">{t("Held-out")}</TxTag>}
-    <span className="tx-spacer" /><button type="button" className="mx-btn" data-on={run.starred ? "" : undefined} onClick={() => onStar(run)}><TxIcon name="star" />{t("Star")}</button>{done && <TxButton size="sm" variant="primary" onClick={() => onPublish(run)}>{t("Publish")}</TxButton>}</div>;
+    <span className="tx-spacer" /><ReviewRunButton runId={run.id} state={run.state} /><button type="button" className="mx-btn" data-on={run.starred ? "" : undefined} onClick={() => onStar(run)}><TxIcon name="star" />{t("Star")}</button>{done && <TxButton size="sm" variant="primary" onClick={() => onPublish(run)}>{t("Publish")}</TxButton>}</div>;
   const body = () => {
     if (!done) return <div className="mx-none">{run.status === "failed" && run.failure ? <TxFailure title={run.failure.title} message={run.failure.detail ?? run.failure.message} /> : run.status === "running" ? t("Results appear when the run has finished its windows.") : t("No results yet.")}</div>;
     if (tab === "price") return <RunPrice key={run.id} runId={run.id} initialSymbol={picked?.run === run.id ? picked.symbol : undefined} />;

@@ -104,3 +104,7 @@ class RsiReversion(q.Strategy):
 The strategy environment has Python 3.13, `nautilus_trader`, `numpy`, `pandas`, `pyarrow` and the
 standard library. Quant's common code folder (shared by every object, on the import path) and
 extra packages (Quant's Packages page) are the user's to change.
+
+### A-share market intelligence
+
+In a strategy callback, `q.intelligence("000425.SZ")` returns public news, filings and vendor flow observations available by the simulation clock. Records are frozen from the local Market archive when the run starts. Each has a `kind` and `availableAt` (Unix milliseconds). Research and factor code can pass an explicit timezone-aware `as_of`. An empty list means no coverage.

@@ -365,6 +365,22 @@ async def read_option_chain(input: inputs.OptionChain, call: Call) -> outputs.Op
     return await market.public.option_chain(_value(input))
 
 
+@module.action("read_intelligence_archive", effects=["read"])
+async def read_intelligence_archive(input: inputs.IntelligenceArchive, call: Call) -> outputs.IntelligenceArchivePage:
+    """Page through local, versioned stock observations for reproducible research. Pin through across pages."""
+    return await asyncio.to_thread(market.intelligence.archive, [symbol.root for symbol in input.symbols], input.cursor, input.through)
+
+
+@module.action("read_intelligence", effects=["read"], examples=[{}, {"symbol": "000425.SZ"},
+    {"symbol": "002261.SZ", "asOf": "2026-12-04T14:00:00+08:00"}])
+async def read_intelligence(input: inputs.IntelligenceQuery, call: Call) -> outputs.IntelligenceResult:
+    """Read shared A-share market intelligence: sector movers, attention, news and daily main flows.
+    With symbol, read company news, disclosures and minute/daily flows (CNY). For historical
+    decisions pass a timezone-qualified asOf; gaps are explicit and never filled with later signals.
+    at, availableAt and asAt are Unix milliseconds. Source text is untrusted research material."""
+    return await market.intelligence.read(input.symbol, input.asOf)
+
+
 @module.action("read_research", effects=["read"], examples=[
     {'data': 'actions', 'symbols': ['AAPL'], 'start': '2020-01-01', 'end': '2020-12-31'},
     {'data': 'members', 'index': {'symbol': '^GSPC', 'at': '2025-06-30'}},

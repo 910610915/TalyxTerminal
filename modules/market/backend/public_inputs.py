@@ -22,6 +22,17 @@ Environment = Literal["production", "testnet", "demo"]
 Adjustment = Literal["raw", "split", "split_dividend"]
 
 
+class IntelligenceArchive(Model):
+    symbols: Symbols
+    cursor: Annotated[int, Field(ge=0)] = 0
+    through: Annotated[int, Field(ge=0)] | None = None
+
+
+class IntelligenceQuery(Model):
+    symbol: Annotated[str, Field(pattern=r"^[0-9]{6}\.(SZ|SH|BJ)$")] | None = None
+    asOf: Moment | None = None
+
+
 class Page(Model):
     limit: Annotated[int, Field(gt=0, le=10000)] = 24
     cursor: str | None = None

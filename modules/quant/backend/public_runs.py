@@ -12,7 +12,7 @@ from talyx_sdk.i18n import t
 from . import ai_views, chart_layers, market_inputs, public_settings, strategy_ai
 from .public_pages import complete_json, offset, table
 from .quant_home import run_summary
-from .run_materials import run_directory
+from .run_materials import RunMaterials, run_directory
 
 PARTS = {
     "strategy": "statistics equity periods rolling longShort tradeStats orderStats account chartLayer sectors instruments style costs crisis settings code",
@@ -137,7 +137,7 @@ async def summary(services, record):
         **receipt(record),
         "objectId": record["objectId"],
         "objectName": record["name"],
-        "number": record.get("number") or 0,
+        "number": RunMaterials(services.store, services.runs).number_of(record),
         "kind": kind,
         "runKind": run_kind(record),
         "summary": run_summary(record),

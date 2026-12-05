@@ -12,6 +12,7 @@
   },
   "requires": {},
   "panels": {
+    "intelligence": {"title": "Market intelligence", "icon": "layers", "launcher": false, "description": "A-share movers, headlines, disclosures and fund flows"},
     "main": {
       "title": "Market",
       "icon": "layers",
@@ -20,6 +21,10 @@
     }
   },
   "views": {
+    "stock_intelligence": {
+      "description": "Point-in-time A-share stock intelligence",
+      "props": {"type":"object","properties":{"symbol":{"type":"string"},"asOf":{"type":"string"}},"required":["symbol","asOf"],"additionalProperties":false}
+    },
     "search_box": {
       "props": {
         "type": "object",

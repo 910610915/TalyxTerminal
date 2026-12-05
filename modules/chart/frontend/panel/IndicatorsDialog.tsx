@@ -1,10 +1,10 @@
-import { displayIndicator } from "../indicatorText";
+import { displayIndicator, indicatorGuide } from "../indicatorText";
 import { t } from "../i18n";
 /* Indicators, Metrics & Strategies, TradingView's library: categories on the left (favorites, built-in by kind, the
    user's indicators), search by full name and short name on top; a click adds to the active chart and the dialog stays.
    A row's {} on hover opens its code in the editor under the chart. */
 import { useEffect, useMemo, useState } from "react";
-import { TxButton, TxDialog, TxEmpty, TxIconButton, TxSearch, type ModuleContext } from "@talyx/sdk";
+import { TxButton, TxDialog, TxEmpty, TxIconButton, TxSearch, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import { commit, message, openOverlay, openSource, refreshCatalog, store, toggleFavorite, useStore } from "../store";
 import { PRICE_PANE, type CatalogEntry, type IndicatorInput, type Scalar } from "../wire";
 
@@ -28,6 +28,15 @@ export function addIndicator(ctx: ModuleContext, chartId: string, entry: Catalog
   return commit(ctx, chartId, [{ type: "indicator.add", value: {
     id: fresh("ind"), definition: { source: entry.source, id: entry.id }, params, paneId: entry.overlay ? PRICE_PANE : fresh("pane"), visible: true, styles: {},
   } }]);
+}
+
+function IndicatorName({ entry, onAdd }: { entry: CatalogEntry; onAdd: () => void }) {
+  const guide = indicatorGuide(entry);
+  const button = <TxButton variant="row" size="sm" disabled={Boolean(entry.error)}
+    title={guide ? undefined : entry.error ?? entry.description} onClick={onAdd}>
+    <span>{entry.title}</span>{entry.error && <span className="chart-library-error">{entry.error}</span>}
+  </TxButton>;
+  return guide ? <TxTooltip label={guide} disableHoverableContent>{button}</TxTooltip> : button;
 }
 
 export function IndicatorsDialog({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
@@ -61,10 +70,7 @@ export function IndicatorsDialog({ ctx, panelId }: { ctx: ModuleContext; panelId
           {rows.map(entry => <div key={key(entry)} className="chart-library-row" role="listitem">
             <TxIconButton size="sm" icon="star" tone={favorites.includes(key(entry)) ? "active" : "default"}
               label={favorites.includes(key(entry)) ? t("Remove from favorites") : t("Add to favorites")} onClick={() => toggleFavorite(panelId, "indicators", key(entry))} />
-            <TxButton variant="row" size="sm" disabled={Boolean(entry.error)} title={entry.error ?? entry.description}
-              onClick={() => void addIndicator(ctx, store.getState().layouts[panelId].active, entry)}>
-              <span>{entry.title}</span>{entry.error && <span className="chart-library-error">{entry.error}</span>}
-            </TxButton>
+            <IndicatorName entry={entry} onAdd={() => void addIndicator(ctx, store.getState().layouts[panelId].active, entry)} />
             <TxIconButton size="sm" icon="code" label={t("Source code")}
               onClick={() => { openSource(panelId, { source: entry.source, id: entry.id }); openOverlay(panelId, null); }} />
           </div>)}

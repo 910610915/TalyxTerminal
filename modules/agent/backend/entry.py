@@ -15,6 +15,7 @@ from talyx_sdk.declare import Model, Module
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Call, Context
 
+from .quant_reviews import PROMPT, STOCK_RESEARCH_GUIDE
 from .action_inputs import BotInput, ChatInput, OperationResult, ResultFile, SettingsInput
 
 module = Module("agent")
@@ -42,10 +43,12 @@ class SearchWebInput(Model):
 
 class QuantReviewInput(Model):
     runId: Annotated[str, Field(min_length=1)]
+    updateResearch: bool = False
 
 
 class QuantReviewResult(Model):
     conversationId: str
+    canUpdateResearch: bool
 
 
 @module.action(effects=["write", "external"], examples=[{"runId": "run-example"}])
@@ -53,8 +56,14 @@ async def review_quant_run(input: QuantReviewInput, call: Call) -> QuantReviewRe
     """Open or create the Agent analysis of a finished Quant run in this workspace."""
     if not call.workspace_id:
         raise ContractError("invalid_target", t("Open a workspace before using a conversation"))
-    chat_id = await service.bots.worker.quant_reviews.manual(call.workspace_id, input.runId)
-    return QuantReviewResult(conversationId=chat_id)
+    reviews = service.bots.worker.quant_reviews
+    chat_id = await reviews.manual(call.workspace_id, input.runId)
+    can_update = reviews.needs_stock_research(chat_id)
+    if input.updateResearch and can_update:
+        await service.send(chat_id, call.workspace_id, PROMPT + "\n\n运行 " + input.runId + "\n" + STOCK_RESEARCH_GUIDE,
+                           include_view=False, supplemental=False)
+        can_update = False
+    return QuantReviewResult(conversationId=chat_id, canUpdateResearch=can_update)
 
 
 class ConversationChanged(Model):

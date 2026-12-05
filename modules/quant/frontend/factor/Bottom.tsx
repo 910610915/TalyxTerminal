@@ -2,7 +2,7 @@ import { ReviewRunButton } from "../shared/ReviewRunButton";
 /* Under the result on a factor's Work: every run, the values of one day, and the library factors most like this one. */
 import { t } from "../i18n";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { TxEmpty, TxIcon, TxRunTable, TxSkeleton, TxSegmented, TxTag, type TxRunColumn, type TxRunRow } from "@talyx/sdk";
+import { ModuleView, TxEmpty, TxIcon, TxRunTable, TxSkeleton, TxSegmented, TxTag, type TxRunColumn, type TxRunRow } from "@talyx/sdk";
 import { type CrossSection, type FactorRun, type SimilarFactor } from "./api";
 import { changeText } from "./draft";
 import { clock, mdy, my, nf, pc, pct, sgn, tone } from "./format";
@@ -154,14 +154,15 @@ export function ValuesTable({cross, order, query, picked, onPick}: {
   if (order === "missing") return <table className="fx-g"><thead><tr><th className="l">{t("Name")}</th><th className="l">{t("Sector")}</th><th className="l">{t("Why no value")}</th>{inputs.map(name => <th key={name} title={TITLES[name] ?? name}>{name}</th>)}</tr></thead>
     <tbody>{rows.map(row => <tr key={row.ticker} data-unmapped={row.unmapped ? "" : undefined}><td className="l fx-tk">{row.ticker}</td><td className="l fx-sec">{row.sector ?? ""}</td><td className="l fx-t2">{row.missing}</td>
       {inputs.map(name => <td key={name} className="fx-t2">{number(row.inputs[name])}</td>)}</tr>)}</tbody></table>;
-  return <table className="fx-g"><thead><tr><th style={{width: 44}}>{t("Rank")}</th><th className="l">{t("Name")}</th><th className="l">{t("Sector")}</th>
+  return <>{picked && /^\d{6}\.(SZ|SH|BJ)$/.test(picked) && <ModuleView id="market.stock_intelligence"
+    props={{symbol:picked,asOf:new Date(cross.date).toISOString()}}/>}<table className="fx-g"><thead><tr><th style={{width: 44}}>{t("Rank")}</th><th className="l">{t("Name")}</th><th className="l">{t("Sector")}</th>
     {inputs.map(name => <th key={name} title={name}>{name}</th>)}<th title={t("The value before preprocessing")}>{t("Raw")}</th><th title={t("After the run's extremes, scale and neutralize")}>{t("After")}</th>
     <th>{t("Group")}</th><th title={t("Return over the next {holding} days", { holding: cross.holding })}>{t("Next {holding}D", { holding: cross.holding })}</th></tr></thead>
     <tbody>{rows.map(row => <tr key={row.ticker} ref={row.ticker === picked ? ref : undefined} data-flag={row.flag ? "" : undefined} data-pick={row.ticker === picked ? "" : undefined} title={row.flag} onClick={() => onPick(row.ticker)}>
       <td className="fx-t3">{row.rank ?? ""}</td><td className="l fx-tk">{row.ticker}</td><td className="l fx-sec">{row.sector ?? ""}</td>
       {inputs.map(name => <td key={name} className={row.flag ? "fx-attn" : "fx-t2"}>{number(row.inputs[name])}</td>)}
       <td className="fx-t2">{sgn(row.raw, Math.abs(row.raw ?? 0) >= 1 ? 2 : 4)}</td><td className={tone(row.after)}>{sgn(row.after, 2)}</td><td className="fx-t2">{row.group ? `Q${row.group}` : ""}</td>
-      <td className={tone(row.next)}>{row.next == null ? "" : pc(row.next, 1)}</td></tr>)}</tbody></table>;
+      <td className={tone(row.next)}>{row.next == null ? "" : pc(row.next, 1)}</td></tr>)}</tbody></table></>;
 }
 
 // ---------------------------------------------------------------- similar in the library

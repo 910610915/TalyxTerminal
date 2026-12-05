@@ -10,6 +10,50 @@ from vocabulary.python.types import TableFile, TablePage
 from . import models as m
 
 
+class IntelligenceRow(Model):
+    provider: str | None = None
+    title: str
+    symbol: str | None = None
+    detail: str | None = None
+    url: str | None = None
+    at: int | None = None
+    availableAt: int | None = None
+    amount: float | None = None
+    five: float | None = None
+    score: float | None = None
+    percent: float | None = None
+    up: float | None = None
+    down: float | None = None
+
+
+class IntelligenceVersion(Model):
+    symbol: str
+    kind: str
+    key: str
+    availableAt: int
+    row: IntelligenceRow
+
+
+class IntelligenceArchivePage(Model):
+    through: int
+    nextCursor: int | None
+    rows: list[IntelligenceVersion]
+
+
+class IntelligenceSection(Model):
+    kind: str
+    source: str
+    asAt: int | None
+    note: str | None
+    rows: list[IntelligenceRow]
+
+
+class IntelligenceResult(Model):
+    symbol: str | None
+    asOf: str | None
+    sections: list[IntelligenceSection]
+
+
 class SearchResult(m.SearchResult):
     symbol: str
     instrumentId: str

@@ -43,6 +43,8 @@ class Market:
         self.ctx, self.root = ctx, root
         root.mkdir(parents=True, exist_ok=True)
         self.egress = egress or Egress()
+        from .intelligence import Intelligence
+        self.intelligence = Intelligence(root, self.egress)
         self.identity = IdentityStore(root / "identity.sqlite")
         self.store = SeriesStore(root)
         self.actions = Actions(DocumentStore(root, "actions"), self.store)
