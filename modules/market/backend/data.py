@@ -234,7 +234,7 @@ class Data:
         calendar = instrument["calendarId"]
         if calendars.canonical(calendar) == calendars.CONTINUOUS and step is not None:
             return moment - moment % step if step < DAY_NS else moment - moment % DAY_NS
-        if timeframe == "1d":
+        if timeframe == "1d" and calendars.canonical(calendar) in calendars.EXCHANGES:
             closes = calendars._schedule(calendar)[2]
             count = closes.searchsorted(moment, side="right")
             if count:
@@ -318,7 +318,7 @@ class Data:
         gaps = [(max(a, lo), min(b, hi)) for lo, hi in reach for a, b in Spans.missing(held, start, end)
                 if a < hi and lo < b]
         if (gaps and pointer and pointer["last"] is not None and plan.kind == "bars" and plan.base == "1d"
-                and calendars.canonical(plan.instrument["calendarId"]) != calendars.CONTINUOUS):
+                and calendars.canonical(plan.instrument["calendarId"]) in calendars.EXCHANGES):
             # A legacy pointer can end mid-session; between Friday's close and Monday's label
             # there is no daily row to fetch. Keep genuine holes within the historical series too.
             daily = calendars._session_midnights(plan.instrument["calendarId"])
