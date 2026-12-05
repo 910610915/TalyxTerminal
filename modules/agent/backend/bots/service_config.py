@@ -329,6 +329,8 @@ async def delete_workspace(bots, ws, *, preview):
             "bot_entries",
             "bot_sections",
             "bot_edits",
+            "quant_review_cursor",
+            "quant_review_runs",
         ):
             bots.db.execute(f"DELETE FROM {table} WHERE workspace=?", (ws,))
     bots.agent.usage.delete_groups(ws)
