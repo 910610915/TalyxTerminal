@@ -1,29 +1,40 @@
 import { t } from "../i18n";
 /* Create or edit an alert (TradingView's alert dialog): Condition (the symbol's price, an indicator output on the
    chart, or a drawing; against a value or another source), Trigger, Expiration, Message and Notifications. A watchlist
-   can stand in for the symbol: one alert watches every member. Delivery is the platform's notifications. */
-import { useState } from "react";
-import { TxButton, TxCheckbox, TxDialog, TxField, TxInput, TxSelect, TxTextarea, type ModuleContext } from "@talyx/sdk";
+   can stand in for the symbol: one alert watches every member. Delivery is the platform's notifications + local sound. */
+import { useEffect, useRef, useState } from "react";
+import { TxButton, TxCheckbox, TxDialog, TxField, TxIconButton, TxInput, TxSelect, TxTextarea, type ModuleContext } from "@talyx/sdk";
 import { post } from "../api";
 import { chartEntry, message, openOverlay, useStore } from "../store";
 import { overlayTool } from "../drawings/registry";
 import { timeframeLabel, timeframeMs } from "../chart/timeframes";
 import { useInstrumentCapabilities } from "../chart/capabilities";
-import { isChartWatchlistEligible, watchlistAlertLabel } from "../rail/watchlists";
-import type { Alert, AlertSpec, Frequency, Scalar } from "../wire";
-import { ConditionFields, OPS, indicatorSources, type Sources } from "./conditions";
+import { isChartWatchlistEligible, watchlistAlertLabel, watchlistDisplayName } from "../rail/watchlists";
+import type { Alert, AlertSpec, Frequency, Operand, Scalar, SoundEntry } from "../wire";
+import { ConditionFields, NumericDraftInput, OPS, indicatorSources, matchOperandSource, type Sources } from "./conditions";
+import { fileToWavBase64 } from "./audioEncode";
 
 const FREQUENCIES: { value: Frequency; label: string }[] = [
   { value: "once", label: t("Only once") }, { value: "once_per_bar", label: t("Once per bar") },
   { value: "once_per_bar_close", label: t("Once per bar close") }, { value: "once_per_minute", label: t("Once per minute") },
 ];
 
+const BUILTIN_SOUND_LABELS: Record<string, () => string> = {
+  default: () => t("Default"),
+  chime: () => t("Chime"),
+  bell: () => t("Bell"),
+  pulse: () => t("Pulse"),
+  ping: () => t("Ping"),
+};
+
+const DURATION_PRESETS = [0, 3, 5, 10, 15, 30];
+
 /** Drawings an alert can watch: lines and channels. */
 export const ALERT_TOOLS: string[] = ["trendline", "ray", "extended_line", "hline", "horizontal_ray", "parallel_channel"];
 
 /** The fields of an alert that are its spec: an update takes these and nothing else. */
 const specOf = ({ target, conditions, frequency, expiresAt, message, name, channels }: Alert): AlertSpec =>
-  ({ target, conditions, frequency, expiresAt, message, name, channels });
+  ({ target, conditions, frequency, expiresAt, message, name, channels: { ...channels } });
 
 /** Footprint alerts support intraday and daily timeframes (<= 1 day). */
 export function supportsFootprintAlertTimeframe(timeframe: string): boolean {
@@ -43,17 +54,63 @@ export function parseExpiryInput(value: string): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
-/** The sources this chart offers, keyed for a select. */
-function useSources(ctx: ModuleContext, chartId: string): Sources {
-  const entry = useStore(state => state.charts[chartId]);
+function soundDisplayName(sound: SoundEntry): string {
+  return sound.builtin && BUILTIN_SOUND_LABELS[sound.id] ? BUILTIN_SOUND_LABELS[sound.id]() : sound.name;
+}
+
+function operandFallbackLabel(operand: Operand, priceSymbol: string): string {
+  if (operand.kind === "price") return operand.field === "close" ? priceSymbol : `${priceSymbol} (${operand.field})`;
+  if (operand.kind === "drawing") return t("Drawing");
+  if (operand.kind === "alertcondition") return `${operand.definition.id}: ${operand.condition}`;
+  if (operand.kind === "indicator") return `${operand.definition.id}: ${operand.output}`;
+  return String(operand.value);
+}
+
+/** Ensure any existing alert operands that are not on the active chart remain selectable in the dropdown. */
+function ensureExistingOperands(sources: Sources, existing: Alert | undefined, priceSymbol: string): Sources {
+  if (!existing) return sources;
+  const merged = new Map(sources);
+  for (const cond of existing.conditions) {
+    for (const op of [cond.left, cond.right, cond.right2]) {
+      if (!op || op.kind === "value") continue;
+      if (matchOperandSource(op, merged) === "value") {
+        merged.set(`existing:${merged.size}`, { label: operandFallbackLabel(op, priceSymbol), operand: op });
+      }
+    }
+  }
+  return merged;
+}
+
+/** The sources this alert can reference: from its own chart when matched, plus its own symbol & existing operands. */
+function useSources(ctx: ModuleContext, chartId: string, existing: Alert | undefined): Sources {
+  const targetChartId = existing?.target.kind === "series" && existing.target.chartId ? existing.target.chartId : chartId;
+  const entry = useStore(state => state.charts[targetChartId] ?? state.charts[chartId]);
   const catalog = useStore(state => state.catalog);
   const chart = entry?.chart;
-  const caps = useInstrumentCapabilities(ctx, chart?.document.instrument.instrumentId);
-  if (!chart) return new Map();
-  const sources: Sources = new Map([["price", { label: chart.document.instrument.displaySymbol, operand: { kind: "price", field: "close" } }], ...indicatorSources(entry, catalog, true)]);
-  const tf = chart.document.series.timeframe ?? "1d";
+  const instrumentId = existing?.target.kind === "series"
+    ? existing.target.instrument.instrumentId
+    : chart?.document.instrument.instrumentId;
+  const caps = useInstrumentCapabilities(ctx, instrumentId);
+  const priceSymbol = existing?.target.kind === "series"
+    ? existing.target.instrument.displaySymbol
+    : chart?.document.instrument.displaySymbol ?? t("Price");
+  const tf = existing?.target.kind === "series"
+    ? (existing.target.series.timeframe ?? "1d")
+    : existing?.target.kind === "watchlist"
+      ? existing.target.timeframe
+      : (chart?.document.series.timeframe ?? "1d");
+
+  const sources: Sources = new Map([["price", { label: priceSymbol, operand: { kind: "price", field: "close" } }]]);
+  const chartMatchesTarget = Boolean(
+    chart && (!existing
+      || existing.target.kind === "watchlist"
+      || existing.target.instrument.instrumentId === chart.document.instrument.instrumentId),
+  );
+  if (chart && chartMatchesTarget) {
+    for (const [k, v] of indicatorSources(entry, catalog, true)) sources.set(k, v);
+  }
   if (caps.trades && supportsFootprintAlertTimeframe(tf)) {
-    const fp = chart.document.display.footprint ?? {};
+    const fp = chart?.document.display.footprint ?? {};
     const fpParams: Record<string, Scalar> = {
       priceStep: fp.step ?? 0,
       imbalanceRatio: fp.imbalanceRatio ?? 3,
@@ -69,49 +126,223 @@ function useSources(ctx: ModuleContext, chartId: string): Sources {
       operand: { kind: "alertcondition", definition: fpDef, params: fpParams, condition: "stacked_sell" },
     });
   }
-  for (const drawing of chart.document.drawings[chart.drawingGroup] ?? []) if (ALERT_TOOLS.includes(drawing.tool))
-    sources.set(`drw:${drawing.id}`, { label: drawing.name ?? overlayTool(drawing.tool).label, operand: { kind: "drawing", chartId, drawingId: drawing.id } });
-  return sources;
+  if (chart && chartMatchesTarget && (!existing || existing.target.kind === "series")) {
+    const drawingChartId = chart.chartId;
+    for (const drawing of chart.document.drawings[chart.drawingGroup] ?? []) {
+      if (ALERT_TOOLS.includes(drawing.tool)) {
+        sources.set(`drw:${drawing.id}`, {
+          label: drawing.name ?? overlayTool(drawing.tool).label,
+          operand: { kind: "drawing", chartId: drawingChartId, drawingId: drawing.id },
+        });
+      }
+    }
+  }
+  return ensureExistingOperands(sources, existing, priceSymbol);
 }
+
+const wallOf = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 
 export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }: { ctx: ModuleContext; panelId: string; chartId: string; alertId?: string; price?: number; drawingId?: string }) {
   const chart = useStore(state => state.charts[chartId]?.chart);
   const existing = useStore(state => alertId ? state.alerts[alertId] : undefined);
+  const alertsLoaded = useStore(state => state.health !== null || Object.keys(state.alerts).length > 0);
   const defaults = useStore(state => state.alertDefaults);
   const watchlists = useStore(state => state.watchlists);
-  const sources = useSources(ctx, chartId);
-  const feed = chartEntry(chartId).feed, last = feed.bars.close[feed.bars.close.length - 1] ?? 0;
-  const [spec, setSpec] = useState<AlertSpec | null>(() => existing ? specOf(existing) : (chart ? {
-    target: { kind: "series", instrument: chart.document.instrument, series: chart.document.series, chartId },
-    conditions: [{ left: drawingId ? { kind: "drawing", chartId, drawingId } : { kind: "price", field: "close" }, op: "crossing", right: drawingId ? { kind: "price", field: "close" } : { kind: "value", value: price ?? last } }],
-    frequency: "once", expiresAt: null, message: "", name: null,
-    channels: { toast: defaults?.toast ?? true, sound: defaults?.sound ?? true, mobile: false },
-  } : null));
-  const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
-  const close = () => openOverlay(panelId, null);
-  if (!spec || !chart) return null;
+  const sources = useSources(ctx, chartId, existing);
+  const feed = chartEntry(chartId)?.feed, last = feed?.bars.close[feed.bars.close.length - 1] ?? 0;
+
+  const [spec, setSpec] = useState<AlertSpec | null>(() => {
+    if (alertId) return existing ? specOf(existing) : null;
+    if (!chart) return null;
+    return {
+      target: { kind: "series", instrument: chart.document.instrument, series: chart.document.series, chartId },
+      conditions: [{ left: drawingId ? { kind: "drawing", chartId, drawingId } : { kind: "price", field: "close" }, op: "crossing", right: drawingId ? { kind: "price", field: "close" } : { kind: "value", value: price ?? last } }],
+      frequency: "once", expiresAt: null, message: "", name: null,
+      channels: {
+        toast: defaults?.toast ?? true,
+        sound: defaults?.sound ?? true,
+        mobile: false,
+        soundId: defaults?.soundId ?? "default",
+        soundDuration: defaults?.soundDuration ?? 0,
+        soundVolume: defaults?.soundVolume ?? 80,
+      },
+    };
+  });
+  const [openEnded, setOpenEnded] = useState<boolean>(() => !existing?.expiresAt);
+  const [expiryDraft, setExpiryDraft] = useState<string>(() => existing?.expiresAt ? wallOf(existing.expiresAt) : "");
+  const [sounds, setSounds] = useState<SoundEntry[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [playingPreview, setPlayingPreview] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewTimerRef = useRef<number | null>(null);
+  const initializedRef = useRef<boolean>(spec !== null);
+  const clearPreviewTimer = () => {
+    if (previewTimerRef.current !== null) {
+      window.clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+  };
+
+  // Handle openTarget ("alert:<id>") arriving before workspace snapshot populates state.alerts.
+  useEffect(() => {
+    if (initializedRef.current) return;
+    if (alertId && existing) {
+      initializedRef.current = true;
+      const next = specOf(existing);
+      setSpec(next);
+      setOpenEnded(!next.expiresAt);
+      setExpiryDraft(next.expiresAt ? wallOf(next.expiresAt) : "");
+    } else if (!alertId && chart) {
+      initializedRef.current = true;
+      setSpec({
+        target: { kind: "series", instrument: chart.document.instrument, series: chart.document.series, chartId },
+        conditions: [{ left: drawingId ? { kind: "drawing", chartId, drawingId } : { kind: "price", field: "close" }, op: "crossing", right: drawingId ? { kind: "price", field: "close" } : { kind: "value", value: price ?? last } }],
+        frequency: "once", expiresAt: null, message: "", name: null,
+        channels: {
+          toast: defaults?.toast ?? true,
+          sound: defaults?.sound ?? true,
+          mobile: false,
+          soundId: defaults?.soundId ?? "default",
+          soundDuration: defaults?.soundDuration ?? 0,
+          soundVolume: defaults?.soundVolume ?? 80,
+        },
+      });
+    }
+  }, [alertId, existing, chart, chartId, drawingId, price, last, defaults]);
+
+  useEffect(() => {
+    post(ctx, "/sounds/list", {}).then(res => setSounds(res.sounds), () => undefined);
+    return () => {
+      clearPreviewTimer();
+      void post(ctx, "/sounds/stop", {}).catch(() => undefined);
+    };
+  }, [ctx]);
+
+  const close = () => {
+    clearPreviewTimer();
+    void post(ctx, "/sounds/stop", {}).catch(() => undefined);
+    openOverlay(panelId, null);
+  };
+
+  if (alertId && !existing) {
+    if (!alertsLoaded) {
+      return <TxDialog open onOpenChange={open => { if (!open) close(); }} title={t("Edit alert")}
+        footer={<TxButton size="sm" onClick={close}>{t("Cancel")}</TxButton>}>
+        <p className="chart-muted">{t("Loading…")}</p>
+      </TxDialog>;
+    }
+    return <TxDialog open onOpenChange={open => { if (!open) close(); }} title={t("Edit alert")}
+      footer={<TxButton size="sm" onClick={close}>{t("Close")}</TxButton>}>
+      <p className="chart-alert-error" role="alert">{t("Alert was not found")}</p>
+    </TxDialog>;
+  }
+  if (!spec) return null;
   const condition = spec.conditions[0];
   const shape = OPS.find(item => item.op === condition.op)!;
-  const symbol = chart.document.instrument.displaySymbol, timeframe = timeframeLabel(chart.document.series.timeframe!);
-  const autoMessage = `${symbol} ${shape.label}`;
+
+  // Use the alert's OWN target symbol & timeframe when editing; fall back to chart when creating.
+  const targetSymbol = spec.target.kind === "series"
+    ? spec.target.instrument.displaySymbol
+    : (watchlists[spec.target.watchlistId] ? watchlistDisplayName(watchlists[spec.target.watchlistId].name) : t("Watchlist"));
+  const targetTfRaw = spec.target.kind === "series"
+    ? (spec.target.series.timeframe ?? chart?.document.series.timeframe ?? "1d")
+    : spec.target.timeframe;
+  const timeframe = timeframeLabel(targetTfRaw);
+  const autoMessage = `${targetSymbol} ${shape.label}`;
+  const isWatchlist = spec.target.kind === "watchlist";
+  const seriesOptionLabel = existing?.target.kind === "series"
+    ? existing.target.instrument.displaySymbol
+    : (chart?.document.instrument.displaySymbol ?? targetSymbol);
+
+  const rawSoundId = spec.channels.soundId ?? defaults?.soundId ?? "default";
+  const selectedSound = sounds.find(item => item.id === rawSoundId);
+  const effectiveSoundId = sounds.length > 0 && !selectedSound ? "default" : rawSoundId;
+  const effectiveDuration = spec.channels.soundDuration ?? defaults?.soundDuration ?? 0;
+  const effectiveVolume = spec.channels.soundVolume ?? defaults?.soundVolume ?? 80;
+
+  const previewSound = () => {
+    clearPreviewTimer();
+    if (playingPreview) {
+      setPlayingPreview(false);
+      void post(ctx, "/sounds/stop", {}).catch(() => undefined);
+      return;
+    }
+    setPlayingPreview(true);
+    setError(null);
+    void post(ctx, "/sounds/preview", { soundId: effectiveSoundId, volume: effectiveVolume, duration: effectiveDuration })
+      .then(() => {
+        const ms = effectiveDuration > 0 ? effectiveDuration * 1000 : Math.max(800, Math.round((selectedSound?.duration ?? 1) * 1000));
+        previewTimerRef.current = window.setTimeout(() => {
+          previewTimerRef.current = null;
+          setPlayingPreview(false);
+        }, ms);
+      }, failed => { setPlayingPreview(false); setError(message(failed)); });
+  };
+
+  const uploadCustomSound = async (file: File) => {
+    setUploading(true);
+    setError(null);
+    try {
+      const data = await fileToWavBase64(file);
+      const baseName = file.name.replace(/\.[^.]+$/, "").slice(0, 80) || t("Custom sound");
+      const created = await post(ctx, "/sounds/upload", { name: baseName, data });
+      setSounds(prev => [...prev, created]);
+      setSpec(cur => cur ? { ...cur, channels: { ...cur.channels, sound: true, soundId: created.id } } : cur);
+    } catch (failed) {
+      setError(message(failed));
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const deleteCustomSound = (soundId: string) => {
+    setError(null);
+    void post(ctx, "/sounds/delete", { soundId }).then(() => {
+      setSounds(prev => prev.filter(item => item.id !== soundId));
+      setSpec(cur => cur ? { ...cur, channels: { ...cur.channels, soundId: "default" } } : cur);
+    }, failed => setError(message(failed)));
+  };
+
   const save = () => {
     setBusy(true); setError(null);
-    const body = { ...spec, message: spec.message || autoMessage };
+    const expiresAt = openEnded ? null : parseExpiryInput(expiryDraft);
+    if (!openEnded && expiresAt === null) {
+      setBusy(false);
+      setError(t("Choose a valid expiration date and time"));
+      return;
+    }
+    // Watchlist alerts leave empty message empty so backend fills each firing symbol dynamically.
+    const msg = spec.message.trim() ? spec.message : (isWatchlist ? "" : autoMessage);
+    const channels = effectiveSoundId !== rawSoundId ? { ...spec.channels, soundId: effectiveSoundId } : spec.channels;
+    const body: AlertSpec = { ...spec, channels, expiresAt, message: msg };
     (existing ? post(ctx, "/alerts/update", { alertId: existing.id, revision: existing.revision, spec: body }) : post(ctx, "/alerts/create", { spec: body }))
       .then(close, failed => { setBusy(false); setError(message(failed)); });
   };
+
   const eligibleWatchlists = Object.values(watchlists).filter(isChartWatchlistEligible);
   const watchlistId = spec.target.kind === "watchlist" ? spec.target.watchlistId : "";
-  const wall = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
-  return <TxDialog open onOpenChange={open => { if (!open) close(); }} title={existing ? t("Edit alert on {symbol}", { symbol }) : t("Create alert on {symbol}", { symbol })}
-    footer={<><span className="chart-alert-error" role={error ? "alert" : undefined}>{error}</span><TxButton size="sm" onClick={close}>{t("Cancel")}</TxButton>
+  const seriesTargetForRevert = existing?.target.kind === "series"
+    ? existing.target
+    : chart ? { kind: "series" as const, instrument: chart.document.instrument, series: chart.document.series, chartId } : null;
+
+  return <TxDialog open onOpenChange={open => { if (!open) close(); }}
+    title={existing ? t("Edit alert on {symbol}", { symbol: targetSymbol }) : t("Create alert on {symbol}", { symbol: targetSymbol })}
+    footer={<><span className="chart-alert-error chart-alert-footer-error" role={error ? "alert" : undefined}>{error}</span><TxButton size="sm" onClick={close}>{t("Cancel")}</TxButton>
       <TxButton size="sm" variant="primary" loading={busy} onClick={save}>{existing ? t("Save") : t("Create")}</TxButton></>}>
     <div className="chart-form chart-settings-form chart-alert-form">
-      {eligibleWatchlists.length > 0 && <TxField label={t("Symbols")} layout="inline">
-        <TxSelect aria-label={t("Symbols")} value={watchlistId} onChange={event => setSpec({ ...spec, target: event.target.value
-          ? { kind: "watchlist", watchlistId: event.target.value, timeframe: chart.document.series.timeframe! }
-          : { kind: "series", instrument: chart.document.instrument, series: chart.document.series, chartId } })}>
-          <option value="">{symbol}</option>
+      {(eligibleWatchlists.length > 0 || isWatchlist) && <TxField label={t("Symbols")} layout="inline">
+        <TxSelect aria-label={t("Symbols")} value={watchlistId} onChange={event => {
+          const val = event.target.value;
+          if (val) {
+            setSpec({ ...spec, target: { kind: "watchlist", watchlistId: val, timeframe: targetTfRaw } });
+          } else if (seriesTargetForRevert) {
+            setSpec({ ...spec, target: seriesTargetForRevert });
+          }
+        }}>
+          {seriesTargetForRevert && <option value="">{seriesOptionLabel}</option>}
           {eligibleWatchlists.map(list => <option key={list.id} value={list.id}>{watchlistAlertLabel(list.name)}</option>)}
         </TxSelect>
       </TxField>}
@@ -119,21 +350,32 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
         <ConditionFields condition={condition} sources={sources} last={last} onChange={next => setSpec({ ...spec, conditions: replacePrimaryCondition(spec.conditions, next) })} />
         {spec.conditions.length > 1 && <span className="chart-muted">{t("+{count} additional condition(s) preserved", { count: spec.conditions.length - 1 })}</span>}
       </TxField>
-      <TxField label={t("Interval")} layout="inline"><span className="chart-muted">{t("Same as chart ({timeframe})", { timeframe })}</span></TxField>
+      <TxField label={t("Interval")} layout="inline"><span className="chart-muted">{existing ? timeframe : t("Same as chart ({timeframe})", { timeframe })}</span></TxField>
       <TxField label={t("Trigger")} layout="inline">
         <TxSelect aria-label={t("Trigger")} value={spec.frequency} onChange={event => setSpec({ ...spec, frequency: event.target.value as Frequency })}>
           {FREQUENCIES.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
         </TxSelect>
       </TxField>
       <TxField label={t("Expiration")} layout="inline"><div className="chart-style-row">
-        <TxCheckbox label={t("Open-ended")} checked={!spec.expiresAt} onCheckedChange={open => setSpec({ ...spec, expiresAt: open ? null : Date.now() + 30 * 86_400_000 })} />
-        {spec.expiresAt != null && <TxInput type="datetime-local" aria-label={t("Expires")} value={wall(spec.expiresAt)} onChange={event => {
-          const parsed = parseExpiryInput(event.target.value);
-          setSpec({ ...spec, expiresAt: parsed });
+        <TxCheckbox label={t("Open-ended")} checked={openEnded} onCheckedChange={checked => {
+          setOpenEnded(checked);
+          if (checked) {
+            setSpec({ ...spec, expiresAt: null });
+          } else {
+            const nextMs = spec.expiresAt ?? (Date.now() + 30 * 86_400_000);
+            setExpiryDraft(wallOf(nextMs));
+            setSpec({ ...spec, expiresAt: nextMs });
+          }
+        }} />
+        {!openEnded && <TxInput type="datetime-local" aria-label={t("Expires")} value={expiryDraft} onChange={event => {
+          const raw = event.target.value;
+          setExpiryDraft(raw);
+          const parsed = parseExpiryInput(raw);
+          if (parsed !== null) setSpec({ ...spec, expiresAt: parsed });
         }} />}
       </div></TxField>
       <TxField label={t("Alert name")} layout="inline"><TxInput value={spec.name ?? ""} placeholder={autoMessage} onChange={event => setSpec({ ...spec, name: event.target.value || null })} /></TxField>
-      <TxField label={t("Message")} layout="inline"><TxTextarea rows={3} value={spec.message} placeholder={autoMessage} onChange={event => setSpec({ ...spec, message: event.target.value })} /></TxField>
+      <TxField label={t("Message")} layout="inline"><TxTextarea rows={3} value={spec.message} placeholder={isWatchlist ? t("Auto per firing symbol") : autoMessage} onChange={event => setSpec({ ...spec, message: event.target.value })} /></TxField>
       <TxField label={t("Notifications")} layout="inline"
         hint={t("Sends via configured notification channels (Telegram / Feishu / Discord) in Settings → Notifications.")}>
         <div className="chart-style-row">
@@ -142,6 +384,51 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
           <TxCheckbox label={t("Push via channels")} checked={spec.channels.mobile} onCheckedChange={mobile => setSpec({ ...spec, channels: { ...spec.channels, mobile } })} />
         </div>
       </TxField>
+      {spec.channels.sound && <>
+        <TxField label={t("Alert sound")} layout="inline">
+          <div className="chart-sound-row">
+            <TxSelect aria-label={t("Alert sound")} value={effectiveSoundId}
+              onChange={event => setSpec({ ...spec, channels: { ...spec.channels, soundId: event.target.value } })}>
+              {(sounds.length ? sounds : [{ id: "default", name: "Default", builtin: true, duration: 0.6 }]).map(item =>
+                <option key={item.id} value={item.id}>{soundDisplayName(item)}</option>)}
+            </TxSelect>
+            <TxButton size="sm" onClick={previewSound}>{playingPreview ? t("Stop") : t("Preview")}</TxButton>
+            <TxButton size="sm" loading={uploading} onClick={() => fileInputRef.current?.click()}>{t("Upload…")}</TxButton>
+            {selectedSound && !selectedSound.builtin && (
+              <TxIconButton size="sm" icon="trash" label={t("Delete sound")} onClick={() => deleteCustomSound(selectedSound.id)} />
+            )}
+            <TxInput ref={fileInputRef} type="file" hidden accept="audio/*"
+              onChange={event => { const file = event.target.files?.[0]; if (file) void uploadCustomSound(file); }} />
+          </div>
+        </TxField>
+        <TxField label={t("Sound duration")} layout="inline">
+          <div className="chart-sound-duration-row">
+            <TxSelect aria-label={t("Sound duration")} value={DURATION_PRESETS.includes(effectiveDuration) ? String(effectiveDuration) : "custom"}
+              onChange={event => {
+                const raw = event.target.value;
+                if (raw === "custom") return;
+                setSpec({ ...spec, channels: { ...spec.channels, soundDuration: Number(raw) } });
+              }}>
+              <option value="0">{t("Play once")}</option>
+              <option value="3">{t("{n} seconds", { n: 3 })}</option>
+              <option value="5">{t("{n} seconds", { n: 5 })}</option>
+              <option value="10">{t("{n} seconds", { n: 10 })}</option>
+              <option value="15">{t("{n} seconds", { n: 15 })}</option>
+              <option value="30">{t("{n} seconds", { n: 30 })}</option>
+              {!DURATION_PRESETS.includes(effectiveDuration) && <option value="custom">{t("{n} seconds", { n: effectiveDuration })}</option>}
+            </TxSelect>
+            <NumericDraftInput value={effectiveDuration} min={0} max={60} integer ariaLabel={t("Sound duration (seconds)")} suffix={t("s")}
+              onCommit={next => setSpec({ ...spec, channels: { ...spec.channels, soundDuration: next } })} />
+          </div>
+        </TxField>
+        <TxField label={t("Sound volume")} layout="inline">
+          <div className="chart-sound-volume-row">
+            <TxInput type="range" min={0} max={100} step={1} aria-label={t("Sound volume")} value={effectiveVolume}
+              onChange={event => setSpec({ ...spec, channels: { ...spec.channels, soundVolume: Number(event.target.value) } })} />
+            <span className="chart-muted">{effectiveVolume}%</span>
+          </div>
+        </TxField>
+      </>}
     </div>
   </TxDialog>;
 }

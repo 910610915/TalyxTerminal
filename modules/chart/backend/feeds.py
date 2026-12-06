@@ -140,6 +140,7 @@ class Feed:
         self.task = asyncio.create_task(self.run())
 
     async def run(self) -> None:
+        failed_already = False
         try:
             async for delivered in self.subscription:
                 await self.take(delivered)
@@ -149,7 +150,11 @@ class Feed:
             LOG.exception("Series %s stopped", self.key)
             problem = {"code": getattr(error, "code", "unavailable"), "message": error.message if isinstance(error, ContractError) else t("That didn't go through")}
             await self.take({"type": "status", "state": "failed", "problem": problem, "since": str(now_ms() * 1_000_000)})
+            failed_already = True
         self._ended = True
+        if not self._closed and not failed_already and (self.status is None or self.status["state"] != "failed"):
+            problem = {"code": "stream_ended", "message": t("Market data stream ended unexpectedly")}
+            await self.take({"type": "status", "state": "failed", "problem": problem, "since": str(now_ms() * 1_000_000)})
         self.renew()
 
     async def take(self, item: dict) -> None:
@@ -198,7 +203,13 @@ class Feed:
         market = page["columns"]
         # Up to 10,000 rows of decimal text: parsed in a worker thread, not on the Host's event loop.
         columns = await asyncio.to_thread(wire_bars.columns, market)
-        whole = page["fill"]["state"] != "filling"
+        fill_state = page["fill"]["state"]
+        whole = fill_state not in ("filling", "failed")
+        if fill_state == "filling" and not columns["time"] and not page.get("forming"):
+            # Skip empty placeholder filling pages so indicators and charts don't recompute on 0 bars.
+            self.whole.clear()
+            self.renew()
+            return
         if self.ready.is_set() and whole == self.whole.is_set() and (kept := self.extended_by(columns)) is not None:
             # Market merged a catch-up into a replace: the bars we have stand, the new ones append.
             self.append_columns({name: values[kept:] for name, values in columns.items()})
@@ -363,10 +374,10 @@ class Feed:
         return result
 
     async def retry(self) -> None:
-        """Market stops a failed series; the user's retry subscribes again, as it does one still not live after 30 s
-        (the chart then offers Retry: a connection through a proxy node switched away)."""
+        """Market stops a failed series; the user's retry subscribes again, as it does one whose stream ended
+        or is still not live after 30 s (the chart then offers Retry: a connection through a proxy node switched away)."""
         state = self.status["state"] if self.status is not None else None
-        if state == "failed" or state in ("connecting", "recovering") and now_ms() - self.status["since"] >= 30_000:
+        if self._ended or state == "failed" or state in ("connecting", "recovering") and now_ms() - self.status["since"] >= 30_000:
             await self.close_subscription()
             self.status = None
             await self.subscribe()

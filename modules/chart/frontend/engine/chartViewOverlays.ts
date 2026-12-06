@@ -104,7 +104,7 @@ export class ChartOverlayManager {
     const main = this.host.getMain();
     const whitespace = this.host.getWhitespace();
     while (this.drawingLayers.length < panes.length) {
-      this.drawingLayers.push({ layer: this.newLayer(), host: null });
+      this.drawingLayers.push(this.newLayer());
     }
     while (this.drawingLayers.length > panes.length) {
       const gone = this.drawingLayers.pop()!;
@@ -120,16 +120,18 @@ export class ChartOverlayManager {
     });
   }
 
-  private newLayer(): DrawingLayer {
+  private newLayer(): { layer: DrawingLayer; host: ISeriesApi<SeriesType, number> | null } {
     const host = this.host;
-    return new DrawingLayer({
+    const entry: { layer: DrawingLayer; host: ISeriesApi<SeriesType, number> | null } = { layer: null!, host: null };
+    entry.layer = new DrawingLayer({
       timeMap: () => host.getTimeMap(),
       geometryBars: () => this.geometryBars(),
       get colors() { return host.getColors(); },
       formatTime: time => host.scale.formatHorzItem(host.scale.convertHorzItemToInternal(time)),
-      formatPrice: price => this.labels.formatValue(host.getMain(), price),
+      formatPrice: price => this.labels.formatValue(entry.host ?? host.getMain(), price),
       get pointValue() { return host.getPointValue(); },
     });
+    return entry;
   }
 
   /** Bars as objects for drawings that read them; rebuilt only when the bars changed. */

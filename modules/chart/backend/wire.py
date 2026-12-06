@@ -285,17 +285,23 @@ Frequency = Literal["once", "once_per_bar", "once_per_bar_close", "once_per_minu
 
 
 class Channels(Model):
-    """Delivered by Chart through the platform's notifications (desktop toast, the platform's
-    sound, mobile), with or without a Chart panel open."""
+    """Delivered by Chart through the platform's notifications (desktop toast, Chart's local
+    sound engine, mobile), with or without a Chart panel open."""
     toast: bool = True
     sound: bool = True
     mobile: bool = False
+    soundId: str | None = None
+    soundDuration: Annotated[int, Field(ge=0, le=60)] | None = None
+    soundVolume: Annotated[int, Field(ge=0, le=100)] | None = None
 
 
 class AlertDefaults(Model):
-    """What a new alert's notification starts with: Chart's settings alertPopup and alertSound (Settings → Chart)."""
+    """What a new alert's notification starts with: Chart's settings (Settings → Chart)."""
     toast: bool = True
     sound: bool = True
+    soundId: str = "default"
+    soundDuration: int = 0
+    soundVolume: int = 80
 
 
 class AlertSpec(Model):
@@ -313,6 +319,7 @@ class Reason(Model):
     code: str
     message: str
     detail: str | None = None
+    line: int | None = None
 
 
 class Alert(AlertSpec):
@@ -327,6 +334,7 @@ class Alert(AlertSpec):
     source: Reason | None = None
     outdated: bool = False
     createdAt: Ms
+    updatedAt: Ms | None = None
     lastFiredAt: Ms | None = None
     fireCount: int = 0
 
@@ -341,6 +349,12 @@ class AlertUpdate(Model):
     spec: AlertSpec
 
 
+class AlertUpdateLatest(Model):
+    """Switch an outdated alert to the latest on-disk versions of its indicators after validation."""
+    alertId: Id
+    revision: int
+
+
 class AlertState(Model):
     """``active`` resumes or retries; ``paused`` pauses."""
     alertId: Id
@@ -350,6 +364,32 @@ class AlertState(Model):
 
 class AlertTargetId(Model):
     alertId: Id
+
+
+class SoundEntry(Model):
+    id: str
+    name: str
+    builtin: bool
+    duration: float
+
+
+class SoundList(Model):
+    sounds: list[SoundEntry]
+
+
+class SoundUpload(Model):
+    name: Annotated[str, Field(min_length=1, max_length=80)]
+    data: str  # base64-encoded PCM WAV
+
+
+class SoundId(Model):
+    soundId: Annotated[str, Field(min_length=1, max_length=120)]
+
+
+class SoundPreview(Model):
+    soundId: str | None = None
+    volume: Annotated[int, Field(ge=0, le=100)] = 80
+    duration: Annotated[int, Field(ge=0, le=60)] = 0
 
 
 class Fired(Model):
@@ -426,9 +466,16 @@ ROUTES = {
     "/indicators/reload": (Empty, Empty),
     "/alerts/create": (AlertCreate, Alert),
     "/alerts/update": (AlertUpdate, Alert),
+    "/alerts/update-latest": (AlertUpdateLatest, Alert),
+    "/alerts/check-health": (Empty, Empty),
     "/alerts/state": (AlertState, Alert),
     "/alerts/delete": (AlertTargetId, Empty),
     "/alerts/log": (AlertLog, AlertLogPage),
+    "/sounds/list": (Empty, SoundList),
+    "/sounds/upload": (SoundUpload, SoundEntry),
+    "/sounds/delete": (SoundId, Empty),
+    "/sounds/preview": (SoundPreview, Empty),
+    "/sounds/stop": (Empty, Empty),
     "/templates/save": (TemplateSave, Template),
     "/templates/delete": (TemplateId, Empty),
 }

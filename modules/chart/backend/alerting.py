@@ -21,7 +21,9 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from .alert_drawings import ALERT_TOOLS, CHANNEL_TOOLS, furthest, geometry, prices
+from .alert_health import compute_outdated_map, diagnose_source, validate_latest_indicators
 from .alert_rules import CHANNEL_OPS, MOVING_OPS, Rule, Values
+from .alert_sound import DEFAULT_DURATION, DEFAULT_SOUND_ID, DEFAULT_VOLUME, SoundPlayer
 from .charts import Charts
 from .document import BRICK_TYPES, drawing_group
 from .feeds import Feed, Hub
@@ -146,21 +148,33 @@ class Tap:
         self.instance = None
         self.definition = None  # the pinned code it runs
         self.ready = False
+        self.restarting = False
+        self.meta_ids: set[str] | None = None
 
     def __call__(self, message: dict) -> None:
         op = message["op"]
         if op == "error":
             self.ready = False
+            code = message.get("code") or "unavailable"
+            if code == "worker_restarted":
+                self.restarting = True
+                self.watching.alerts.source_changed_for(self.watching.alert_id)
+                return
+            self.restarting = False
             self.watching.on_indicator_error(
-                message.get("code") or "unavailable",
+                code,
                 message.get("message") or t("Indicator failed"),
+                message.get("line"),
             )
             return
         if op == "replace":
             self.times = list(message["time"])
             self.values = {key: list(value) for key, value in message["values"].items()}
-            self.forming, self.forming_seq, self.ready = None, None, True
+            if "meta" in message:
+                self.meta_ids = {item["id"] for item in message["meta"] if isinstance(item, dict) and "id" in item}
+            self.forming, self.forming_seq, self.ready, self.restarting = None, None, True, False
             self.watching.rebase()
+            self.watching.alerts.source_changed_for(self.watching.alert_id)
             return
         if not self.ready:
             return
@@ -271,8 +285,8 @@ class Watching:
     def from_bars(self) -> bool:
         return not self.taps
 
-    def on_indicator_error(self, code: str, message: str) -> None:
-        self.alerts.schedule_indicator_failed(self.alert_id, code, message)
+    def on_indicator_error(self, code: str, message: str, line: int | None = None) -> None:
+        self.alerts.schedule_indicator_failed(self.alert_id, code, message, line)
 
     def rebase(self) -> None:
         if any(not tap.ready for tap in self.taps.values()):
@@ -387,29 +401,42 @@ class SeriesWatch:
 class Notifier:
     """The platform's notifications, per channel of an alert."""
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, sound_player: SoundPlayer | None = None):
         self.ctx = ctx
+        self.sound_player = sound_player
 
     async def deliver(self, channels: dict, title: str, body: str, notification_id: str) -> dict[str, str]:
         delivered = {}
         for channel, send in (("toast", lambda: self.ctx.call("platform.notifications.toast",
-                                                               {"title": title, "message": body})),
-                              ("sound", self.sound),
+                                                               {"title": title, "message": body, "silent": True})),
+                              ("sound", lambda: self.sound(channels)),
                               ("mobile", lambda: self.mobile(title, body, notification_id))):
             if channels.get(channel):
                 try:
                     await send()
                     delivered[channel] = "sent"
-                except (ContractError, RuntimeError) as error:  # the log shows which channel failed
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:  # noqa: BLE001 -- isolate per-channel delivery/audio/IO errors
                     LOG.warning("Alert notification by %s failed: %s", channel, error)
                     delivered[channel] = "failed"
         return delivered
 
-    @staticmethod
-    async def sound() -> None:
-        """The alert sound, played by Chart's own process on this computer."""
-        import winsound
-        await asyncio.to_thread(winsound.MessageBeep, winsound.MB_ICONASTERISK)
+    async def sound(self, channels: dict | None = None) -> None:
+        """Start local alert audio asynchronously (non-blocking so mobile delivery is never delayed)."""
+        if self.sound_player is None:
+            return
+        cfg = channels or {}
+        sound_id = cfg.get("soundId") or DEFAULT_SOUND_ID
+        volume_pct = cfg.get("soundVolume")
+        volume = DEFAULT_VOLUME if volume_pct is None else int(volume_pct)
+        duration = cfg.get("soundDuration")
+        dur = DEFAULT_DURATION if duration is None else int(duration)
+        self.sound_player.play(sound_id, volume=volume / 100.0, duration=float(dur))
+
+    def close(self) -> None:
+        if self.sound_player is not None:
+            self.sound_player.close()
 
     async def mobile(self, title: str, body: str, notification_id: str) -> None:
         channels = [item["id"] for item in await self.ctx.call("platform.notifications.channels", {})
@@ -420,14 +447,21 @@ class Notifier:
                                                             "channelIds": channels, "title": title, "body": body})
 
 
+HEALTH_CHECK_INTERVAL_S = 30.0
+
+
 class Alerts:
     def __init__(self, store: Store, hub: Hub, indicators: Indicators, pins: Pins, watchlists: Watchlists,
-                 charts: Charts, publish: Callable[[str, dict], None], notifier: Notifier):
+                 charts: Charts, publish: Callable[[str, dict], None], notifier: Notifier, *,
+                 defaults_of: Callable[[str], dict] | None = None,
+                 health_interval: float = HEALTH_CHECK_INTERVAL_S):
         self.store, self.hub, self.indicators, self.watchlists = store, hub, indicators, watchlists
         self.pins = pins
         self.charts = charts
         charts.changed.append(self.chart_changed)
         self.publish, self.notifier = publish, notifier
+        self.defaults_of = defaults_of
+        self.health_interval = health_interval
         self.open: set[str] = set()
         self.records: dict[str, tuple[str, dict]] = {}  # alert id → (workspace, alert), loaded lazily per workspace
         self.loaded: set[str] = set()
@@ -436,6 +470,8 @@ class Alerts:
         self.starting: dict[str, asyncio.Task] = {}
         self.expiry: dict[str, asyncio.TimerHandle] = {}
         self.sending: set[asyncio.Task] = set()
+        self._health_task: asyncio.Task | None = None
+        self._pending_meta: dict[str, tuple[dict, dict]] = {}
         watchlists.changed.append(self.watchlist_changed)
         store.prune_fired(now_ms() - KEEP_FIRED_MS)
 
@@ -444,7 +480,10 @@ class Alerts:
     def load(self, workspace: str) -> None:
         if workspace not in self.loaded:
             for record in self.store.objects("alert", workspace):
-                self.records[record["id"]] = (workspace, record["value"])
+                value = record["value"]
+                if value.get("updatedAt") is None and "createdAt" in value:
+                    value = {**value, "updatedAt": value["createdAt"]}
+                self.records[record["id"]] = (workspace, value)
             self.loaded.add(workspace)
 
     def all(self, workspace: str) -> list[dict]:
@@ -472,8 +511,14 @@ class Alerts:
         with self.store.transaction():
             self.store.write("DELETE FROM objects WHERE 0", ())  # goes through even with no alerts: clears the item
             for alert in alerts:
-                self.store.put_object("alert", {"id": alert["id"], "value": alert}, workspace)
+                aid = alert["id"]
+                if aid in self._pending_meta:
+                    shapes, pins = self._pending_meta[aid]
+                    self.store.put_object("alert_drawings", {"id": aid, "shapes": shapes}, workspace)
+                    self.store.put_object("alert_pins", {"id": aid, "pins": pins}, workspace)
+                self.store.put_object("alert", {"id": aid, "value": alert}, workspace)
         for alert in alerts:
+            self._pending_meta.pop(alert["id"], None)
             self.publish(workspace, {"type": "alert", "value": alert})
             self.follow(workspace, alert)
 
@@ -488,28 +533,65 @@ class Alerts:
     async def create(self, workspace: str, spec: dict) -> dict:
         await check_spec(spec, self.watchlists, workspace)
         shapes = self.capture(workspace, spec)
+        pins = self.pin(spec)
         self.load(workspace)
         alert_id = "al-" + uuid.uuid4().hex[:12]
-        self.store.put_object("alert_drawings", {"id": alert_id, "shapes": shapes}, workspace)
-        self.store.put_object("alert_pins", {"id": alert_id, "pins": self.pin(spec)}, workspace)
-        alert = self.put(workspace, {**spec, "id": alert_id, "revision": 1, "state": "active",
-                                     "reason": None, "source": None, "outdated": False, "createdAt": now_ms(),
-                                     "lastFiredAt": None, "fireCount": 0})
+        ts = now_ms()
+        alert = {**spec, "id": alert_id, "revision": 1, "state": "active",
+                 "reason": None, "source": None, "outdated": False, "createdAt": ts,
+                 "updatedAt": ts, "lastFiredAt": None, "fireCount": 0}
+        self.records[alert_id] = (workspace, alert)
+        self._pending_meta[alert_id] = (shapes, pins)
+        with self.store.transaction():
+            self.store.put_object("alert_drawings", {"id": alert_id, "shapes": shapes}, workspace)
+            self.store.put_object("alert_pins", {"id": alert_id, "pins": pins}, workspace)
+            self.store.put_object("alert", {"id": alert_id, "value": alert}, workspace)
+        self._pending_meta.pop(alert_id, None)
+        self.publish(workspace, {"type": "alert", "value": alert})
         self.follow(workspace, alert)
-        return alert
+        return self.records[alert_id][1]
 
     async def update(self, workspace: str, alert_id: str, revision: int, spec: dict) -> dict:
-        current = self.checked_revision(workspace, alert_id, revision)
+        self.checked_revision(workspace, alert_id, revision)
         await check_spec(spec, self.watchlists, workspace)
+        current = self.checked_revision(workspace, alert_id, revision)
         shapes = self.capture(workspace, spec)
+        pins = self.pin(spec)
         self.stop(alert_id)
-        self.store.delete_object("alert_fired_bar", alert_id)
-        self.store.put_object("alert_drawings", {"id": alert_id, "shapes": shapes}, workspace)
-        self.store.put_object("alert_pins", {"id": alert_id, "pins": self.pin(spec)}, workspace)
-        alert = self.put(workspace, {**current, **spec, "revision": revision + 1, "state": "active", "reason": None,
-                                     "source": None, "outdated": False})
+        alert = {**current, **spec, "revision": revision + 1, "state": "active", "reason": None,
+                 "source": None, "outdated": False, "updatedAt": now_ms()}
+        self.records[alert_id] = (workspace, alert)
+        self._pending_meta[alert_id] = (shapes, pins)
+        with self.store.transaction():
+            self.store.delete_object("alert_fired_bar", alert_id)
+            self.store.put_object("alert_drawings", {"id": alert_id, "shapes": shapes}, workspace)
+            self.store.put_object("alert_pins", {"id": alert_id, "pins": pins}, workspace)
+            self.store.put_object("alert", {"id": alert_id, "value": alert}, workspace)
+        self._pending_meta.pop(alert_id, None)
+        self.publish(workspace, {"type": "alert", "value": alert})
         self.follow(workspace, alert)
-        return alert
+        return self.records[alert_id][1]
+
+    async def update_to_latest(self, workspace: str, alert_id: str, revision: int) -> dict:
+        """Validate latest on-disk indicator scripts first, then atomically re-pin and restart."""
+        current = self.checked_revision(workspace, alert_id, revision)
+        await validate_latest_indicators(self.pins.catalog, current["conditions"])
+        current = self.checked_revision(workspace, alert_id, revision)
+        pins = self.pin(current)
+        self.stop(alert_id)
+        reason = current.get("reason")
+        if reason and reason.get("code") in ("script_error", "missing_data", "not_found"):
+            reason = None
+        alert = {**current, "revision": revision + 1, "outdated": False,
+                 "reason": reason, "source": None, "updatedAt": now_ms()}
+        with self.store.transaction():
+            self.store.put_object("alert_pins", {"id": alert_id, "pins": pins}, workspace)
+            self.store.put_object("alert", {"id": alert_id, "value": alert}, workspace)
+        self.records[alert_id] = (workspace, alert)
+        self.publish(workspace, {"type": "alert", "value": alert})
+        if alert["state"] == "active":
+            self.follow(workspace, alert)
+        return self.records[alert_id][1]
 
     def set_state(self, workspace: str, alert_id: str, revision: int, state: str) -> dict:
         current = self.checked_revision(workspace, alert_id, revision)
@@ -528,16 +610,17 @@ class Alerts:
         alert = self.put(workspace, {**current, "revision": revision + 1, "state": state, "reason": None,
                                      "source": None})
         self.follow(workspace, alert, retry=state == "active")
-        return alert
+        return self.records[alert_id][1]
 
     def delete(self, workspace: str, alert_id: str) -> None:
         self.get(workspace, alert_id)
         self.stop(alert_id)
         del self.records[alert_id]
-        self.store.delete_object("alert", alert_id)
-        self.store.delete_object("alert_fired_bar", alert_id)
-        self.store.delete_object("alert_drawings", alert_id)
-        self.store.delete_object("alert_pins", alert_id)
+        with self.store.transaction():
+            self.store.delete_object("alert", alert_id)
+            self.store.delete_object("alert_fired_bar", alert_id)
+            self.store.delete_object("alert_drawings", alert_id)
+            self.store.delete_object("alert_pins", alert_id)
         self.publish(workspace, {"type": "alert_removed", "id": alert_id})
 
     def log(self, workspace: str, alert_id: str | None, before: int | None, limit: int) -> dict:
@@ -548,8 +631,64 @@ class Alerts:
 
     def workspace_opened(self, workspace: str) -> None:
         self.open.add(workspace)
+        self._ensure_health_loop()
         for alert in self.all(workspace):
             self.follow(workspace, alert)
+
+    def _ensure_health_loop(self) -> None:
+        if self.health_interval <= 0:
+            return
+        if self._health_task is None or self._health_task.done():
+            try:
+                self._health_task = asyncio.create_task(self._health_loop(), name="chart-alert-health")
+            except RuntimeError:
+                pass
+
+    async def _health_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.health_interval)
+            try:
+                await self.check_health_async()
+            except Exception:  # noqa: BLE001 -- periodic check must never crash background task
+                LOG.exception("Periodic alert health check failed")
+
+    def _collect_health_items(self, workspace: str | None = None) -> list[tuple[str, str, dict, dict[str, str]]]:
+        targets = [workspace] if workspace is not None else list(self.open)
+        items: list[tuple[str, str, dict, dict[str, str]]] = []
+        for ws in targets:
+            for alert in list(self.all(ws)):
+                alert_id = alert["id"]
+                stored_pins = (self.store.object("alert_pins", alert_id) or {}).get("pins", {})
+                items.append((ws, alert_id, alert, stored_pins))
+        return items
+
+    def _apply_health_results(self, items: list[tuple[str, str, dict, dict[str, str]]], outdated_map: dict[str, bool]) -> None:
+        for ws, alert_id, _snap, _pins in items:
+            entry = self.records.get(alert_id)
+            if entry is None:
+                continue
+            latest = entry[1]
+            if alert_id in outdated_map and outdated_map[alert_id] != latest.get("outdated", False):
+                self.put(ws, {**latest, "outdated": outdated_map[alert_id]})
+                latest = self.records[alert_id][1]
+            if latest["state"] == "active" and alert_id in self.running:
+                self.source_changed_for(alert_id)
+
+    def check_health(self, workspace: str | None = None) -> None:
+        """Refresh ``outdated`` digests against disk and re-evaluate live feed & indicator health."""
+        items = self._collect_health_items(workspace)
+        outdated_map = compute_outdated_map(self.pins, [(aid, al, sp) for _, aid, al, sp in items], tap_key)
+        self._apply_health_results(items, outdated_map)
+
+    async def check_health_async(self, workspace: str | None = None) -> None:
+        """Non-blocking version of ``check_health`` that offloads disk SHA-256 hashing off the event loop."""
+        items = self._collect_health_items(workspace)
+        if not items:
+            return
+        outdated_map = await asyncio.to_thread(
+            compute_outdated_map, self.pins, [(aid, al, sp) for _, aid, al, sp in items], tap_key
+        )
+        self._apply_health_results(items, outdated_map)
 
     def workspace_closed(self, workspace: str) -> None:
         self.open.discard(workspace)
@@ -633,13 +772,30 @@ class Alerts:
             outdated = any(changed for _definition, changed in codes.values())
             if codes and outdated != self.records[alert_id][1]["outdated"]:
                 self.put(workspace, {**self.records[alert_id][1], "outdated": outdated})
-            await asyncio.gather(*(self.attach(tap) for _watching, _key, tap in unattached),
-                                 *(watching.watch.ensure_future(watching.furthest()) for watching in added
-                                   if watching.shapes))
+            tasks = [
+                *(asyncio.create_task(self.attach(tap)) for _watching, _key, tap in unattached),
+                *(asyncio.create_task(watching.watch.ensure_future(watching.furthest()))
+                  for watching in added if watching.shapes),
+            ]
+            if tasks:
+                try:
+                    await asyncio.gather(*tasks)
+                except BaseException:
+                    for pending in tasks:
+                        if not pending.done():
+                            pending.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
             self.source_changed_for(alert_id)
+        except asyncio.CancelledError:
+            raise
         except ContractError as error:
             self.stop(alert_id)
             self.pause(workspace, alert_id, error.code, error.message)
+        except Exception as error:  # noqa: BLE001 -- unexpected failures must pause the alert cleanly
+            LOG.exception("Alert %s failed to start", alert_id)
+            self.stop(alert_id)
+            self.pause(workspace, alert_id, "unavailable", str(error) or t("That didn't go through"))
         finally:
             if self.starting.get(alert_id) is asyncio.current_task():
                 self.starting.pop(alert_id, None)
@@ -676,18 +832,19 @@ class Alerts:
             del self.watches[watch.feed.series["seriesId"]]
             asyncio.ensure_future(self.hub.release(watch.feed))
 
-    def pause(self, workspace: str, alert_id: str, code: str, message: str) -> None:
+    def pause(self, workspace: str, alert_id: str, code: str, message: str, line: int | None = None) -> None:
         alert = self.records[alert_id][1]
+        reason = {"code": code, "message": message, **({"line": line} if line is not None else {})}
         self.put(workspace, {**alert, "state": "paused", "revision": alert["revision"] + 1,
-                             "reason": {"code": code, "message": message}, "source": None})
+                             "reason": reason, "source": None})
 
-    def schedule_indicator_failed(self, alert_id: str, code: str, message: str) -> None:
+    def schedule_indicator_failed(self, alert_id: str, code: str, message: str, line: int | None = None) -> None:
         try:
-            asyncio.get_running_loop().call_soon(self.indicator_failed, alert_id, code, message)
+            asyncio.get_running_loop().call_soon(self.indicator_failed, alert_id, code, message, line)
         except RuntimeError:
-            self.indicator_failed(alert_id, code, message)
+            self.indicator_failed(alert_id, code, message, line)
 
-    def indicator_failed(self, alert_id: str, code: str, message: str) -> None:
+    def indicator_failed(self, alert_id: str, code: str, message: str, line: int | None = None) -> None:
         entry = self.records.get(alert_id)
         if entry is None:
             return
@@ -695,7 +852,7 @@ class Alerts:
         if alert["state"] != "active":
             return
         self.stop(alert_id)
-        self.pause(workspace, alert_id, code, message)
+        self.pause(workspace, alert_id, code, message, line)
 
     def expire(self, workspace: str, alert_id: str) -> None:
         self.stop(alert_id)
@@ -796,22 +953,20 @@ class Alerts:
             self.source_changed_for(alert_id)
 
     def source_changed_for(self, alert_id: str) -> None:
-        """Failed pauses the alert (the user retries); recovering shows on it while it waits;
-        connecting (before the first live) is only waiting and shows nothing."""
-        workspace, alert = self.records[alert_id]
-        statuses = [watching.watch.feed.status for watching in self.running.get(alert_id, [])
-                    if watching.watch.feed.status is not None]
-        failed = next((status for status in statuses if status["state"] == "failed"), None)
-        if failed is not None:
-            self.stop(alert_id)
-            problem = failed["problem"] or {}
-            self.pause(workspace, alert_id, "source_failed", problem.get("message") or t("That didn't go through"))
+        """Evaluate feed & indicator runtime health for an active alert; failed pauses it."""
+        entry = self.records.get(alert_id)
+        if entry is None:
             return
-        recovering = next((status for status in statuses if status["state"] == "recovering"), None)
-        source = None if recovering is None else {
-            "code": "recovering", "message": (recovering["problem"] or {}).get("message") or t("Market is recovering the data")}
-        if source != alert["source"]:
-            self.put(workspace, {**alert, "source": source})
+        workspace, alert = entry
+        if alert["state"] != "active":
+            return
+        action, info = diagnose_source(alert, self.running.get(alert_id, []), tap_key)
+        if action == "pause" and info is not None:
+            self.stop(alert_id)
+            self.pause(workspace, alert_id, info["code"], info["message"])
+            return
+        if info != alert.get("source"):
+            self.put(workspace, {**alert, "source": info})
 
     # ── firing ──
 
@@ -846,13 +1001,26 @@ class Alerts:
         task.add_done_callback(self.sending.discard)
 
     async def notify(self, workspace: str, alert: dict, event: dict) -> None:
-        title = alert["name"] or f"Alert on {event['symbol']}"
-        event["delivered"] = await self.notifier.deliver(alert["channels"], title, event["message"], event["id"])
+        title = alert["name"] or t("Alert on {symbol}", symbol=event["symbol"])
+        channels = dict(alert["channels"])
+        if self.defaults_of is not None:
+            defaults = self.defaults_of(workspace)
+            for key in ("soundId", "soundDuration", "soundVolume"):
+                if channels.get(key) is None and defaults.get(key) is not None:
+                    channels[key] = defaults[key]
+        event["delivered"] = await self.notifier.deliver(channels, title, event["message"], event["id"])
         self.store.update_fired(event)
         self.publish(workspace, {"type": "fired", "event": event})
 
     async def close(self) -> None:
+        if self._health_task is not None and not self._health_task.done():
+            self._health_task.cancel()
+            await asyncio.gather(self._health_task, return_exceptions=True)
+            self._health_task = None
+        close_notifier = getattr(self.notifier, "close", None)
+        if close_notifier is not None:
+            close_notifier()
         for alert_id in list(self.running) + list(self.starting):
             self.stop(alert_id)
-        for task in list(self.sending):
-            await task
+        if self.sending:
+            await asyncio.gather(*list(self.sending), return_exceptions=True)

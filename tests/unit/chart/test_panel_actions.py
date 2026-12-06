@@ -99,7 +99,8 @@ def test_chart_commands_imports_copies_and_global_templates(tmp_path, monkeypatc
         changes.revert(app, call.call_id, "redo")
         assert len(app.templates()) == 2
         state = await entry.read_chart(models.ReadChartInput(view="workspace"), call)
-        assert state == {"health": app.health(), "alertDefaults": {"toast": True, "sound": True}}
+        assert state == {"health": app.health(),
+                         "alertDefaults": {"toast": True, "sound": True, "soundId": "default", "soundDuration": 0, "soundVolume": 80}}
         await app.close()
     asyncio.run(main())
 

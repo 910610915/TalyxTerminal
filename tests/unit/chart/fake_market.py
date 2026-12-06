@@ -134,7 +134,8 @@ class FakeMarket:
         self.unavailable: list[tuple[int, int, int]] = []
         self.reads: list[dict] = []
         self.redirects: dict[str, str] = {}
-        self.settings = {"alertPopup": True, "alertSound": True}  # Chart's, as the platform answers them
+        self.settings = {"alertPopup": True, "alertSound": True, "alertSoundId": "default",
+                         "alertSoundDuration": 0, "alertSoundVolume": 80}  # Chart's, as the platform answers them
         self.watchlists: dict[str, dict[str, dict]] = {}
         self._wl_subs: dict[str, set[WatchlistStream]] = {}
 

@@ -1194,7 +1194,7 @@ class Host:
 
             def activate():
                 loop.call_soon_threadsafe(lambda: [queue.put_nowait(event) for queue in self.click_listeners])
-        await self.toasts.show(value["title"], value["message"], activate=activate)
+        await self.toasts.show(value["title"], value["message"], activate=activate, silent=bool(value.get("silent", False)))
 
     async def toast_clicks(self):
         queue: asyncio.Queue = asyncio.Queue()

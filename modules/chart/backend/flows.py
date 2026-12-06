@@ -28,6 +28,7 @@ from .streams import Outbox
 
 PROJECTED = ("heikin_ashi", *BRICK_TYPES)
 DEFAULT_VIEW = {"bars": 200}  # a chart opens on about its newest 200 bars; it sends its own range at once
+VIEW_GRACE_SECONDS = 0.15     # wait briefly for the frontend's initial /charts/view before running visible-range indicators
 LOG = logging.getLogger(__name__)
 
 
@@ -203,6 +204,8 @@ class ComparisonBinding:
 
 
 class ChartFlow:
+    _view_grace: asyncio.Task | None = None
+
     def __init__(self, charts: Charts, hub: Hub, indicators: Indicators, workspace: str, chart_id: str):
         self.charts, self.hub, self.indicators = charts, hub, indicators
         self.workspace, self.chart_id = workspace, chart_id
@@ -231,6 +234,8 @@ class ChartFlow:
         self.replay: Replay | None = None
         self.replay_bindings: dict[str, IndicatorBinding] = {}
         self.view: dict = DEFAULT_VIEW
+        self._view_received: bool = False
+        self._view_grace: asyncio.Task | None = None
         self.viewing: asyncio.Task | None = None
         self.failure: str | None = None  # why the document's bars did not open (its chart type, Market), while they have not
 
@@ -447,12 +452,33 @@ class ChartFlow:
             bindings.pop(indicator_id).unbind()
         for indicator_id, (ref, params) in wanted.items():
             if indicator_id not in bindings:
+                if not replay and not self._view_received:
+                    try:
+                        defn = self.indicators.catalog.definition(ref)
+                    except ContractError:
+                        defn = None
+                    if defn is not None and self.indicators.catalog.reads_view(defn):
+                        self._schedule_view_grace()
+                        continue
                 binding = bindings[indicator_id] = IndicatorBinding(self, indicator_id, ref, params, replay)
                 try:
                     await binding.bind(feed)
                 except ContractError as error:  # a definition that is gone fails only itself
                     self.out.put({"type": "indicator_error", "instanceId": indicator_id, "code": error.code,
                                   "message": error.message})
+
+    def _schedule_view_grace(self) -> None:
+        if self._view_grace is not None and not self._view_grace.done():
+            return
+
+        async def fallback():
+            await asyncio.sleep(VIEW_GRACE_SECONDS)
+            if not self._closed and not self._view_received:
+                self._view_received = True
+                self.reload_requested = True
+                self.schedule_follow()
+
+        self._view_grace = self.spawn(fallback())
 
     async def follow_comparisons(self, document: ChartDocument) -> None:
         wanted = {item.id: item.model_dump() for item in document.comparisons}
@@ -529,7 +555,14 @@ class ChartFlow:
         """The chart's visible range: ``{"left", "right"}`` bar times, or ``{"bars"}``, the newest bars.
         The indicators that read it start again on it; while the chart is dragged only the newest range
         runs (an instance on an older one is stopped when the next starts)."""
+        first_view = not self._view_received
+        self._view_received = True
+        if self._view_grace is not None and not self._view_grace.done():
+            self._view_grace.cancel()
         self.view = view
+        if first_view:
+            self.reload_requested = True
+            self.schedule_follow()
         if self.viewing is None or self.viewing.done():
             self.viewing = self.spawn(self.follow_view())
 
@@ -657,7 +690,7 @@ class ChartFlow:
 
     async def close(self) -> None:
         self._closed = True
-        tasks = [task for task in (*self._tasks, self.viewing, self._acquire_task) if task is not None and not task.done()]
+        tasks = [task for task in (*self._tasks, self.viewing, self._acquire_task, self._view_grace) if task is not None and not task.done()]
         for task in tasks:
             task.cancel()
         if tasks:

@@ -13,6 +13,7 @@ import ctypes.wintypes
 import json
 import os
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from typing import Any
 # Windows process inspection via Toolhelp32 + QueryFullProcessImageNameW (zero subprocess overhead).
 _TH32CS_SNAPPROCESS = 0x00000002
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_PID_CHECK_TTL = 2.0
 
 
 class _PROCESSENTRY32W(ctypes.Structure):
@@ -141,6 +143,9 @@ class _WorkerState:
     def __init__(self):
         self.mt5 = None
         self.connected_path: str | None = None
+        self._cached_pid: int | None = None
+        self._pid_checked_at: float = 0.0
+        self._selected_symbols: set[str] = set()
 
     def _import_mt5(self):
         if self.mt5 is None:
@@ -148,26 +153,48 @@ class _WorkerState:
             self.mt5 = mt5
         return self.mt5
 
+    def _disconnect_local(self) -> None:
+        if self.connected_path is not None and self.mt5 is not None:
+            try:
+                self.mt5.shutdown()
+            except (RuntimeError, OSError) as exc:
+                sys.stderr.write(f"mt5.shutdown warning: {exc}\n")
+        self.connected_path = None
+        self._cached_pid = None
+        self._pid_checked_at = 0.0
+        self._selected_symbols.clear()
+
+    def _select_symbol(self, mt5, symbol: str) -> None:
+        if symbol not in self._selected_symbols:
+            mt5.symbol_select(symbol, True)  # add-only, never remove from Market Watch
+            self._selected_symbols.add(symbol)
+
     def ensure_connected(self, path: str) -> dict[str, Any]:
         if not path or not Path(path).is_file():
             raise _WorkerFault("local_program_off", "mt5_not_found")
-        pid = find_running_terminal_pid(path)
-        if pid is None:
-            if self.connected_path is not None and self.mt5 is not None:
-                try:
-                    self.mt5.shutdown()
-                except (RuntimeError, OSError) as exc:
-                    sys.stderr.write(f"mt5.shutdown warning: {exc}\n")
-                self.connected_path = None
-            raise _WorkerFault("local_program_off", "mt5_not_running")
-        mt5 = self._import_mt5()
         norm = os.path.normcase(os.path.abspath(path))
+        now = time.monotonic()
+        if (
+            self.connected_path == norm
+            and self._cached_pid is not None
+            and (now - self._pid_checked_at) < _PID_CHECK_TTL
+        ):
+            pid = self._cached_pid
+        else:
+            pid = find_running_terminal_pid(path)
+            if pid is None:
+                self._disconnect_local()
+                raise _WorkerFault("local_program_off", "mt5_not_running")
+            self._cached_pid = pid
+            self._pid_checked_at = now
+        mt5 = self._import_mt5()
         if self.connected_path != norm:
             if self.connected_path is not None:
                 try:
                     mt5.shutdown()
                 except (RuntimeError, OSError) as exc:
                     sys.stderr.write(f"mt5.shutdown warning: {exc}\n")
+                self._selected_symbols.clear()
             is_portable = is_portable_terminal(path)
             if not mt5.initialize(path=path, portable=is_portable):
                 err = mt5.last_error()
@@ -176,7 +203,9 @@ class _WorkerState:
         term = mt5.terminal_info()
         acct = mt5.account_info()
         if term is None or acct is None:
-            self.connected_path = None
+            self._disconnect_local()
+            if find_running_terminal_pid(path) is None:
+                raise _WorkerFault("local_program_off", "mt5_not_running")
             raise _WorkerFault("source_unavailable", "mt5_not_logged_in")
         return {
             "pid": pid,
@@ -251,7 +280,7 @@ class _WorkerState:
         tf_code = tf_map.get(timeframe)
         if tf_code is None:
             raise _WorkerFault("unsupported", f"unsupported_timeframe:{timeframe}")
-        mt5.symbol_select(symbol, True)  # add-only, never remove from Market Watch
+        self._select_symbol(mt5, symbol)
         dt_from = datetime.fromtimestamp(max(start_sec, 0), tz=UTC)
         dt_to = datetime.fromtimestamp(max(end_sec, 0), tz=UTC)
         rates = mt5.copy_rates_range(symbol, tf_code, dt_from, dt_to)
@@ -270,7 +299,7 @@ class _WorkerState:
     def ticks_range(self, path: str, symbol: str, start_sec: int, end_sec: int) -> dict[str, Any]:
         self.ensure_connected(path)
         mt5 = self._import_mt5()
-        mt5.symbol_select(symbol, True)
+        self._select_symbol(mt5, symbol)
         dt_from = datetime.fromtimestamp(max(start_sec, 0), tz=UTC)
         dt_to = datetime.fromtimestamp(max(end_sec, 0), tz=UTC)
         ticks = mt5.copy_ticks_range(symbol, dt_from, dt_to, mt5.COPY_TICKS_ALL)
@@ -287,7 +316,7 @@ class _WorkerState:
         """Fetch real exchange trade ticks (``COPY_TICKS_TRADE`` with BUY/SELL flags and real volume)."""
         self.ensure_connected(path)
         mt5 = self._import_mt5()
-        mt5.symbol_select(symbol, True)
+        self._select_symbol(mt5, symbol)
         dt_from = datetime.fromtimestamp(max(start_sec, 0), tz=UTC)
         dt_to = datetime.fromtimestamp(max(end_sec, 0), tz=UTC)
         ticks = mt5.copy_ticks_range(symbol, dt_from, dt_to, mt5.COPY_TICKS_TRADE)
@@ -306,7 +335,8 @@ class _WorkerState:
 
     def rates_last(self, path: str, symbol: str, timeframe: str, count: int = 2) -> dict[str, Any]:
         """Fetch the most recent ``count`` bars including real ``tick_volume`` and ``real_volume``."""
-        self.ensure_connected(path)
+        info = self.ensure_connected(path)
+        connected = info["terminal"]["connected"]
         mt5 = self._import_mt5()
         tf_map = {
             "1m": mt5.TIMEFRAME_M1, "2m": mt5.TIMEFRAME_M2, "3m": mt5.TIMEFRAME_M3,
@@ -318,10 +348,12 @@ class _WorkerState:
         tf_code = tf_map.get(timeframe)
         if tf_code is None:
             raise _WorkerFault("unsupported", f"unsupported_timeframe:{timeframe}")
-        mt5.symbol_select(symbol, True)
+        self._select_symbol(mt5, symbol)
         rates = mt5.copy_rates_from_pos(symbol, tf_code, 0, max(1, int(count)))
         if rates is None or len(rates) == 0:
-            return {"rows": []}
+            if rates is None:
+                self._selected_symbols.discard(symbol)
+            return {"rows": [], "connected": connected}
         names = getattr(rates.dtype, "names", None) or ()
         has_spread = "spread" in names
         rows = [
@@ -330,17 +362,20 @@ class _WorkerState:
              int(r["spread"]) if has_spread else 0]
             for r in rates
         ]
-        return {"rows": rows}
+        return {"rows": rows, "connected": connected}
 
     def ticks_from(self, path: str, symbol: str, from_msc: int, count: int = 5000) -> dict[str, Any]:
         """Fetch incremental trade ticks starting from ``from_msc`` using ``copy_ticks_from``."""
-        self.ensure_connected(path)
+        info = self.ensure_connected(path)
+        connected = info["terminal"]["connected"]
         mt5 = self._import_mt5()
-        mt5.symbol_select(symbol, True)
+        self._select_symbol(mt5, symbol)
         dt_from = datetime.fromtimestamp(max(int(from_msc), 0) / 1000.0, tz=UTC)
         ticks = mt5.copy_ticks_from(symbol, dt_from, max(1, min(int(count), 100_000)), mt5.COPY_TICKS_TRADE)
         if ticks is None or len(ticks) == 0:
-            return {"time_msc": [], "last": [], "volume": [], "flags": []}
+            if ticks is None:
+                self._selected_symbols.discard(symbol)
+            return {"time_msc": [], "last": [], "volume": [], "flags": [], "connected": connected}
         names = getattr(ticks.dtype, "names", None) or ()
         vol_real = ticks["volume_real"].astype("float64") if "volume_real" in names else ticks["volume"].astype("float64")
         vol_int = ticks["volume"].astype("float64") if "volume" in names else vol_real
@@ -350,16 +385,19 @@ class _WorkerState:
             "last": ticks["last"].astype("float64").tolist(),
             "volume": volumes,
             "flags": ticks["flags"].astype("int32").tolist(),
+            "connected": connected,
         }
 
     def ticks_last(self, path: str, symbols: list[str]) -> dict[str, Any]:
-        self.ensure_connected(path)
+        info = self.ensure_connected(path)
+        connected = info["terminal"]["connected"]
         mt5 = self._import_mt5()
         out: dict[str, Any] = {}
         for sym in symbols:
-            mt5.symbol_select(sym, True)
+            self._select_symbol(mt5, sym)
             tick = mt5.symbol_info_tick(sym)
             if tick is None:
+                self._selected_symbols.discard(sym)
                 out[sym] = None
             else:
                 out[sym] = {
@@ -370,15 +408,10 @@ class _WorkerState:
                     "volume": float(getattr(tick, "volume_real", 0.0) or getattr(tick, "volume", 0.0) or 0.0),
                     "flags": int(getattr(tick, "flags", 0) or 0),
                 }
-        return {"ticks": out}
+        return {"ticks": out, "connected": connected}
 
     def shutdown(self) -> dict[str, Any]:
-        if self.mt5 is not None and self.connected_path is not None:
-            try:
-                self.mt5.shutdown()
-            except (RuntimeError, OSError) as exc:
-                sys.stderr.write(f"mt5.shutdown warning: {exc}\n")
-            self.connected_path = None
+        self._disconnect_local()
         return {"ok": True}
 
 

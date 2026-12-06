@@ -368,6 +368,31 @@ class IdentityStore:
         }
         return {key: value for key, value in record.items() if value is not None or key in _REQUIRED_NULLS}
 
+    def repair_mt5_crypto_calendars(self) -> int:
+        """Upgrade existing v0.3.0 MT5 crypto listings from 24/5 ``mt5:<server>`` to ``24_7`` in place."""
+        updated = 0
+        with self._write:
+            db = self.db()
+            rows = db.execute(
+                "select id, record from instruments where market like 'mt5:%' and asset_class='crypto'"
+            ).fetchall()
+            changes: list[tuple[str, str]] = []
+            for instrument_id, raw in rows:
+                record = json.loads(raw)
+                if record.get("calendarId") != "24_7":
+                    record["calendarId"] = "24_7"
+                    changes.append((json.dumps(record), instrument_id))
+            if changes:
+                db.execute("begin")
+                try:
+                    db.executemany("update instruments set record=? where id=?", changes)
+                    db.execute("commit")
+                    updated = len(changes)
+                except BaseException:
+                    db.execute("rollback")
+                    raise
+        return updated
+
     def seed_builtin_precious_metals(self, store=None) -> list[str]:
         """Ensure built-in FX:XAUUSD and FX:XAGUSD exist, migrating legacy (FX, XAUUSD=X)/(FX, XAGUSD=X) in place.
 

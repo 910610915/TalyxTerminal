@@ -20,6 +20,7 @@ Key invariants:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -80,6 +81,10 @@ MS = 1_000_000
 _NY = ZoneInfo("America/New_York")
 _ATHENS = ZoneInfo("Europe/Athens")
 _TIMEFRAMES = ("1m", "5m", "15m", "30m", "1h", "4h", "1d")
+MT5_HISTORY_PAGE_BARS = 2_000
+MT5_CHUNK_BARS = 1_000
+_LIVE_OPS = frozenset({"rates_last", "ticks_last", "ticks_from"})
+_CLOSED = object()
 
 # Preset timezone rules selectable when auto-inference is ambiguous.
 TZ_CHOICES = ("auto", "eu", "ny17", "utc", *(f"fixed:{h}" for h in range(-12, 15)))
@@ -262,7 +267,7 @@ def infer_asset_class(name: str, path: str) -> str:
     upper_name = name.upper()
     if any(tok in low_path for tok in ("metal", "gold", "silver")) or upper_name.startswith(("XAU", "XAG", "XPT", "XPD")):
         return "precious_metal"
-    if any(tok in low_path for tok in ("crypto", "coin", "btc", "eth")):
+    if any(tok in low_path for tok in ("crypto", "coin", "btc", "eth")) or upper_name.startswith(("BTC", "ETH")):
         return "crypto"
     if any(tok in low_path for tok in ("indic", "index", "cfd\\ind")):
         return "index"
@@ -389,13 +394,82 @@ def _off_error(message: str | None = None) -> MarketError:
     )
 
 
+def _disconnected_error() -> MarketError:
+    return MarketError(
+        "source_unavailable",
+        t("MetaTrader 5 lost connection to the broker server"),
+        source_id="mt5",
+        details={"reason": "broker_disconnected"},
+    )
+
+
+class _PriorityGate:
+    """Exclusive async gate that lets live RPCs jump ahead of queued history RPCs without starving history."""
+
+    def __init__(self, *, max_high_streak: int = 8):
+        self._locked = False
+        self._high: deque[asyncio.Future[None]] = deque()
+        self._normal: deque[asyncio.Future[None]] = deque()
+        self._high_streak = 0
+        self._max_high_streak = max_high_streak
+
+    async def acquire(self, *, high: bool = False) -> None:
+        if not self._locked and not self._high and not self._normal:
+            self._locked = True
+            self._high_streak = 1 if high else 0
+            return
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        queue = self._high if high else self._normal
+        queue.append(fut)
+        try:
+            await fut
+        except BaseException:
+            if fut.done() and not fut.cancelled():
+                self.release()
+            else:
+                with contextlib.suppress(ValueError):
+                    queue.remove(fut)
+            raise
+
+    def release(self) -> None:
+        while self._high and self._high[0].done():
+            self._high.popleft()
+        while self._normal and self._normal[0].done():
+            self._normal.popleft()
+        pick_high = bool(self._high) and (not self._normal or self._high_streak < self._max_high_streak)
+        if pick_high:
+            fut = self._high.popleft()
+            self._high_streak += 1
+            fut.set_result(None)
+        elif self._normal:
+            fut = self._normal.popleft()
+            self._high_streak = 0
+            fut.set_result(None)
+        elif self._high:
+            fut = self._high.popleft()
+            self._high_streak = 1
+            fut.set_result(None)
+        else:
+            self._locked = False
+            self._high_streak = 0
+
+    @contextlib.asynccontextmanager
+    async def hold(self, *, high: bool = False):
+        await self.acquire(high=high)
+        try:
+            yield
+        finally:
+            self.release()
+
+
 class _WorkerClient:
     """Async JSON-RPC client owning one ``mt5_worker.py`` subprocess."""
 
     def __init__(self, *, default_timeout: float = 60.0):
         self._proc: asyncio.subprocess.Process | None = None
         self._job = None
-        self._lock = asyncio.Lock()
+        self._gate = _PriorityGate()
         self._seq = 0
         self._default_timeout = float(default_timeout)
         self._stderr_task: asyncio.Task[None] | None = None
@@ -486,7 +560,7 @@ class _WorkerClient:
             if timeout is not None
             else (min(15.0, self._default_timeout) if op == "ticks_last" else self._default_timeout)
         )
-        async with self._lock:
+        async with self._gate.hold(high=op in _LIVE_OPS):
             if self._dirty:
                 await self._reset_proc()
             proc = await self._ensure_proc()
@@ -557,7 +631,7 @@ class _WorkerClient:
             return reply["result"]
 
     async def close(self) -> None:
-        async with self._lock:
+        async with self._gate.hold(high=True):
             proc = self._proc
             job = self._job
             stderr_task = self._stderr_task
@@ -597,6 +671,131 @@ class _WorkerClient:
                 job.close()
 
 
+class _Mt5QuotePoller:
+    """Single batched ``ticks_last`` poller shared by all live MT5 quote subscriptions."""
+
+    def __init__(self, source: Mt5Source):
+        self.source = source
+        self._subscribers: dict[str, set[asyncio.Queue]] = {}
+        self._rules: dict[str, str] = {}
+        self._subscribed_queues: set[asyncio.Queue] = set()
+        self._last_msc: dict[str, int] = {}
+        self._task: asyncio.Task | None = None
+        self._closed = False
+
+    def subscribe(self, symbol: str, rule: str) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue()
+        self._closed = False
+        self._subscribers.setdefault(symbol, set()).add(queue)
+        self._rules[symbol] = rule
+        if self._task is None or self._task.done():
+            self._task = asyncio.ensure_future(self._poll())
+        return queue
+
+    def unsubscribe(self, symbol: str, queue: asyncio.Queue) -> None:
+        self._subscribed_queues.discard(queue)
+        listeners = self._subscribers.get(symbol)
+        if listeners is not None:
+            listeners.discard(queue)
+            if not listeners:
+                self._subscribers.pop(symbol, None)
+                self._rules.pop(symbol, None)
+                self._last_msc.pop(symbol, None)
+        if not self._subscribers and self._task is not None and not self._task.done():
+            self._task.cancel()
+            self._task = None
+
+    def _broadcast_all(self, event: dict) -> None:
+        for listeners in tuple(self._subscribers.values()):
+            for queue in tuple(listeners):
+                queue.put_nowait(event)
+
+    async def _poll(self) -> None:
+        # Let sibling Feeds attached in the same quotes.open() batch register before the first IPC call.
+        await asyncio.sleep(0)
+        degraded = False
+        while self._subscribers and not self._closed:
+            path = self.source._resolved_terminal_path()
+            if not path:
+                err = _off_error("mt5_not_found")
+                if not degraded:
+                    degraded = True
+                    self._subscribed_queues.clear()
+                    self._broadcast_all({"type": "gap", "problem": err.problem()})
+                await asyncio.sleep(min(2.0, max(self.source.poll_seconds * 20, 0.02)))
+                continue
+            symbols = sorted(self._subscribers)
+            try:
+                res = await self.source.worker.call("ticks_last", path=path, symbols=symbols)
+            except MarketError as exc:
+                self.source._connected_path = None
+                degraded = True
+                self._subscribed_queues.clear()
+                self._broadcast_all({"type": "gap", "problem": exc.problem()})
+                await asyncio.sleep(min(2.0, max(self.source.poll_seconds * 20, 0.02)))
+                continue
+            if res.get("connected") is False:
+                if not degraded:
+                    degraded = True
+                    self._subscribed_queues.clear()
+                    self._broadcast_all({"type": "gap", "problem": _disconnected_error().problem()})
+                await asyncio.sleep(min(2.0, max(self.source.poll_seconds * 10, 0.02)))
+                continue
+            degraded = False
+            for listeners in tuple(self._subscribers.values()):
+                for queue in tuple(listeners):
+                    if queue not in self._subscribed_queues:
+                        self._subscribed_queues.add(queue)
+                        queue.put_nowait({"type": "subscribed", "mode": "live"})
+            ticks = res.get("ticks") or {}
+            for sym in symbols:
+                tick = ticks.get(sym)
+                if tick is None:
+                    continue
+                msc = int(tick["time_msc"])
+                if self._last_msc.get(sym) == msc:
+                    continue
+                self._last_msc[sym] = msc
+                rule = self._rules.get(sym, "ny17")
+                ts_ns = int(server_to_utc_ns_array(np.asarray([msc], dtype=np.int64), rule)[0])
+                bid, ask = float(tick["bid"]), float(tick["ask"])
+                last_px = float(tick["last"]) if tick.get("last") else 0.0
+                price = last_px if last_px > 0 else bid if bid > 0 else ask
+                ts_s = str(ts_ns)
+                event = {
+                    "type": "ticker",
+                    "quote": make_quote(
+                        price=price,
+                        last=last_px if last_px > 0 else None,
+                        bid=bid if bid > 0 else None,
+                        ask=ask if ask > 0 else None,
+                        as_of=ts_ns,
+                        field_as_of={"price": ts_s, **({"bid": ts_s} if bid > 0 else {}),
+                                     **({"ask": ts_s} if ask > 0 else {})},
+                        delayed=False,
+                    ),
+                }
+                for queue in tuple(self._subscribers.get(sym, ())):
+                    queue.put_nowait(event)
+            await asyncio.sleep(self.source.poll_seconds)
+
+    async def close(self) -> None:
+        self._closed = True
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        for listeners in tuple(self._subscribers.values()):
+            for queue in tuple(listeners):
+                queue.put_nowait(_CLOSED)
+        self._subscribers.clear()
+        self._rules.clear()
+        self._subscribed_queues.clear()
+        self._last_msc.clear()
+
+
 class Mt5Source(Source):
     """Local MetaTrader 5 source (subprocess IPC, server timezone inference, bars + ticks)."""
 
@@ -626,6 +825,10 @@ class Mt5Source(Source):
         self._state: dict[str, Any] = self.cache.read("state") or {}
         self._state.setdefault("inferredByServer", {})
         self._specs: dict[str, dict[str, Any]] = {}
+        self._connected_path: str | None = None
+        self._connect_lock = asyncio.Lock()
+        self._tz_failed_servers: set[str] = set()
+        self._quote_poller = _Mt5QuotePoller(self)
         self._restore_cached_calendar()
 
     def _restore_cached_calendar(self) -> None:
@@ -832,11 +1035,11 @@ class Mt5Source(Source):
         markets = [f"mt5:{server}"] if server else ["mt5:*"]
         scope = {"markets": markets}
         maxbars = int(self._state.get("maxbars") or 100000)
-        bar_rows = max(500, min(50000, maxbars - 100))
+        bar_rows = max(500, min(MT5_HISTORY_PAGE_BARS, maxbars - 100))
         periods = [(tf, "2010-01-01", bar_rows) for tf in _TIMEFRAMES]
         return coverage([
             row(scope, "listings"),
-            row(scope, "bars", periods, live="realtime", live_periods=["1m"], price_bases=["last"]),
+            row(scope, "bars", periods, live="realtime", live_periods=list(_TIMEFRAMES), price_bases=["last"]),
             row(scope, "quotes", live="realtime"),
             row(scope, "trades", [("1m", "2020-01-01", 100000)], live="realtime"),
         ], concurrency=1, rpm=None)
@@ -868,20 +1071,38 @@ class Mt5Source(Source):
 
     async def probe(self, source_id: str) -> dict[str, Any]:
         """Connectivity check used by write_source(test / test_all) without launching MT5."""
+        self._tz_failed_servers.clear()
+        self._connected_path = None
         info = await self._connect(auto_catalog=False)
         server = info["account"]["server"] or self._state.get("server") or "MetaTrader5"
         await self._on_connected(server, wait_catalog=True)
         return info
+
+    async def _ensure_session(self, path: str) -> str:
+        """Reuse the active MT5 connection metadata instead of firing a connect RPC before every history page."""
+        server = self._state.get("server")
+        if self._connected_path == path and server:
+            return server
+        async with self._connect_lock:
+            server = self._state.get("server")
+            if self._connected_path == path and server:
+                return server
+            info = await self._connect()
+            return info["account"]["server"] or self._state.get("server") or "MetaTrader5"
 
     async def _connect(self, *, auto_catalog: bool = True) -> dict[str, Any]:
         path = self._resolved_terminal_path()
         if not path:
             raise _off_error("mt5_not_found")
         prev_server = self._state.get("server")
+        prev_path = self._connected_path
         info = await self.worker.call("connect", path=path)
         acct = info["account"]
         term = info["terminal"]
         server = acct["server"] or "MetaTrader5"
+        if prev_server != server or prev_path != path:
+            self._tz_failed_servers.clear()
+        self._connected_path = path
         self._state.update({
             "terminalPath": path,
             "server": server,
@@ -898,7 +1119,10 @@ class Mt5Source(Source):
     async def _ensure_timezone(self, path: str, server: str, symbols: list[dict[str, Any]] | None = None) -> str:
         rule = self._effective_rule(server)
         if rule:
+            self._tz_failed_servers.discard(server)
             return rule
+        if server in self._tz_failed_servers:
+            return "ny17"
         # Pick benchmark FX symbol for H1 timezone inference.
         if symbols is None:
             cached = self.cached_specs(server).get("symbols") or {}
@@ -946,7 +1170,8 @@ class Mt5Source(Source):
                 break
             except MarketError:
                 continue
-        # Default fallback until user picks in preset selector; calendar stays unverified.
+        # Default fallback until user picks in preset selector; cache negative result for this session.
+        self._tz_failed_servers.add(server)
         self._restore_cached_calendar()
         return "ny17"
 
@@ -960,6 +1185,7 @@ class Mt5Source(Source):
         term = res["terminal"]
         server = acct["server"] or "MetaTrader5"
         observed = iso_of_ns(now_ns())
+        self._connected_path = path
         self._state.update({
             "terminalPath": path,
             "server": server,
@@ -969,6 +1195,7 @@ class Mt5Source(Source):
         })
         await in_worker(self._save_state)
         raw_symbols = res.get("symbols") or []
+        self._tz_failed_servers.discard(server)
         await self._ensure_timezone(path, server, raw_symbols)
 
         spec_map = {item["name"]: item for item in raw_symbols}
@@ -1000,7 +1227,7 @@ class Mt5Source(Source):
                 "base": item.get("currencyBase") or None,
                 "quote": item.get("currencyProfit") or None,
                 "contractSize": np.format_float_positional(float(item.get("contractSize") or 1.0), trim="-"),
-                "calendarId": calendar_id,
+                "calendarId": "24_7" if asset_class == "crypto" else calendar_id,
             })
         return candidates, None
 
@@ -1009,8 +1236,7 @@ class Mt5Source(Source):
         path = self._resolved_terminal_path()
         if not path:
             raise _off_error()
-        info = await self._connect()
-        server = info["account"]["server"] or self._state.get("server") or "MetaTrader5"
+        server = await self._ensure_session(path)
         rule = await self._ensure_timezone(path, server)
         native = target.instrument.get("nativeId") or target.instrument.get("displaySymbol") or target.instrument["symbol"]
 
@@ -1024,16 +1250,27 @@ class Mt5Source(Source):
         tf = timeframe or "1m"
         step = timeframe_nanoseconds(tf)
         maxbars = int(self._state.get("maxbars") or 100000)
-        page_bars = max(500, min(50000, maxbars - 100))
+        page_bars = max(500, min(MT5_HISTORY_PAGE_BARS, maxbars - 100))
         page_span = page_bars * step
         stop = min(end, start + page_span)
         nxt = stop if stop < end else None
 
-        req_start_s = utc_to_server_sec(max(start, 0) // NS, rule)
-        req_end_s = utc_to_server_sec(max(stop, 0) // NS, rule)
-        res = await self.worker.call("rates_range", path=path, symbol=native, timeframe=tf,
-                                     start=req_start_s, end=req_end_s)
-        raw_rows = res.get("rows") or []
+        # Chunk large ranges so live 100ms polls can preempt between IPC chunks via _PriorityGate.
+        chunk_span = min(page_bars, MT5_CHUNK_BARS) * step
+        raw_rows: list[list[float]] = []
+        chunk_start = start
+        try:
+            while chunk_start < stop:
+                chunk_stop = min(stop, chunk_start + chunk_span)
+                req_start_s = utc_to_server_sec(max(chunk_start, 0) // NS, rule)
+                req_end_s = utc_to_server_sec(max(chunk_stop, 0) // NS, rule)
+                res = await self.worker.call("rates_range", path=path, symbol=native, timeframe=tf,
+                                             start=req_start_s, end=req_end_s)
+                raw_rows.extend(res.get("rows") or [])
+                chunk_start = chunk_stop
+        except MarketError:
+            self._connected_path = None
+            raise
 
         # Detect MT5's maxbars silent out-of-range behavior (empty or 1 boundary bar outside requested span).
         skip_weekends = (target.instrument.get("assetClass") or "") != "crypto"
@@ -1056,8 +1293,8 @@ class Mt5Source(Source):
         real_vol = arr[:, 6]
         tick_vol = arr[:, 5]
         vol = np.where(real_vol > 0, real_vol, tick_vol)
-        if tf == "1d":
-            cal_id = target.instrument.get("calendarId") or f"mt5:{server}"
+        cal_id = target.instrument.get("calendarId") or f"mt5:{server}"
+        if tf == "1d" and calendars.canonical(cal_id) != calendars.CONTINUOUS:
             _, close_times = calendars.daily_times(cal_id, calendars.trading_day(cal_id, times + 12 * 3600 * NS))
         else:
             close_times = times + step
@@ -1089,7 +1326,11 @@ class Mt5Source(Source):
         nxt = stop if stop < end else None
         req_start_s = utc_to_server_sec(max(start, 0) // NS, rule)
         req_end_s = utc_to_server_sec(max(stop, 0) // NS, rule)
-        res = await self.worker.call("ticks_range", path=path, symbol=native, start=req_start_s, end=req_end_s)
+        try:
+            res = await self.worker.call("ticks_range", path=path, symbol=native, start=req_start_s, end=req_end_s)
+        except MarketError:
+            self._connected_path = None
+            raise
         t_msc = res.get("time_msc") or []
         if not t_msc:
             return History({}, next=nxt, empty_reason=None if nxt else "source_has_none")
@@ -1116,7 +1357,11 @@ class Mt5Source(Source):
         nxt = stop if stop < end else None
         req_start_s = utc_to_server_sec(max(start, 0) // NS, rule)
         req_end_s = utc_to_server_sec(max(stop, 0) // NS, rule)
-        res = await self.worker.call("trades_range", path=path, symbol=native, start=req_start_s, end=req_end_s)
+        try:
+            res = await self.worker.call("trades_range", path=path, symbol=native, start=req_start_s, end=req_end_s)
+        except MarketError:
+            self._connected_path = None
+            raise
         cols = parse_mt5_trade_ticks(res, rule, start, stop)
         if not cols:
             return History({}, next=nxt, empty_reason=None if nxt else "source_has_none")
@@ -1126,15 +1371,15 @@ class Mt5Source(Source):
         path = self._resolved_terminal_path()
         if not path:
             raise _off_error()
-        server = self._state.get("server")
-        rule = self._effective_rule()
-        if not server or not rule:
-            info = await self._connect()
-            server = info["account"]["server"] or self._state.get("server") or "MetaTrader5"
-            rule = await self._ensure_timezone(path, server)
+        server = await self._ensure_session(path)
+        rule = await self._ensure_timezone(path, server)
         names = [t_.instrument.get("nativeId") or t_.instrument.get("displaySymbol") or t_.instrument["symbol"]
                  for t_ in targets]
-        res = await self.worker.call("ticks_last", path=path, symbols=names)
+        try:
+            res = await self.worker.call("ticks_last", path=path, symbols=names)
+        except MarketError:
+            self._connected_path = None
+            raise
         ticks = res.get("ticks") or {}
         out: dict[str, dict] = {}
         for target, name in zip(targets, names, strict=True):
@@ -1167,22 +1412,43 @@ class Mt5Source(Source):
             }
         return out
 
+    async def _live_quotes(self, native: str, rule: str):
+        queue = self._quote_poller.subscribe(native, rule)
+        try:
+            while True:
+                event = await queue.get()
+                if event is _CLOSED:
+                    return
+                yield event
+        finally:
+            self._quote_poller.unsubscribe(native, queue)
+
     async def live(self, source_id: str, target: Target, kind: str, timeframe: str | None,
                    price_basis: str = "last", depth: int | None = None):
         path = self._resolved_terminal_path()
         if not path:
             raise _off_error()
+        native = target.instrument.get("nativeId") or target.instrument.get("displaySymbol") or target.instrument["symbol"]
+        if kind == "quotes":
+            server = await self._ensure_session(path)
+            rule = await self._ensure_timezone(path, server)
+            async for event in self._live_quotes(native, rule):
+                yield event
+            return
         info = await self._connect()
         server = info["account"]["server"] or self._state.get("server") or "MetaTrader5"
         rule = await self._ensure_timezone(path, server)
-        native = target.instrument.get("nativeId") or target.instrument.get("displaySymbol") or target.instrument["symbol"]
         tf = timeframe or "1m"
         step = timeframe_nanoseconds(tf) if kind == "bars" else 60 * NS
         cal_id = target.instrument.get("calendarId") or f"mt5:{server}"
-        yield {"type": "subscribed", "mode": "live"}
-        degraded = False
+        term_info = info.get("terminal") or {}
+        if term_info.get("connected") is False:
+            degraded = True
+            yield {"type": "gap", "problem": _disconnected_error().problem()}
+        else:
+            degraded = False
+            yield {"type": "subscribed", "mode": "live"}
 
-        last_msc: int | None = None
         last_trade_msc = utc_to_server_sec(now_ns() // NS, rule) * 1000
         last_msc_counts: Counter[tuple[float, float, int]] = Counter()
         last_msc_emitted = 0
@@ -1192,14 +1458,19 @@ class Mt5Source(Source):
             try:
                 if kind == "trades":
                     res = await self.worker.call("ticks_from", path=path, symbol=native, from_msc=last_trade_msc)
-                elif kind == "bars":
-                    res = await self.worker.call("rates_last", path=path, symbol=native, timeframe=tf, count=2)
                 else:
-                    res = await self.worker.call("ticks_last", path=path, symbols=[native])
+                    res = await self.worker.call("rates_last", path=path, symbol=native, timeframe=tf, count=2)
             except MarketError as exc:
+                self._connected_path = None
                 degraded = True
                 yield {"type": "gap", "problem": exc.problem()}
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(min(2.0, max(self.poll_seconds * 20, 0.02)))
+                continue
+            if res.get("connected") is False:
+                if not degraded:
+                    degraded = True
+                    yield {"type": "gap", "problem": _disconnected_error().problem()}
+                await asyncio.sleep(min(2.0, max(self.poll_seconds * 10, 0.02)))
                 continue
             if degraded:
                 degraded = False
@@ -1256,7 +1527,7 @@ class Mt5Source(Source):
                     arr = np.asarray(raw_rows, dtype=np.float64)
                     server_ms = arr[:, 0].astype(np.int64) * 1000
                     times = server_to_utc_ns_array(server_ms, rule)
-                    if tf == "1d":
+                    if tf == "1d" and calendars.canonical(cal_id) != calendars.CONTINUOUS:
                         _, closes = calendars.daily_times(cal_id, calendars.trading_day(cal_id, times + 12 * 3600 * NS))
                     else:
                         closes = times + step
@@ -1288,41 +1559,21 @@ class Mt5Source(Source):
                     if sig != last_bar_sig:
                         last_bar_sig = sig
                         yield {"type": "bar", "row": latest, "closed": False}
-            else:
-                tick = (res.get("ticks") or {}).get(native)
-                if tick is not None:
-                    msc = int(tick["time_msc"])
-                    if msc != last_msc:
-                        last_msc = msc
-                        ts_ns = int(server_to_utc_ns_array(np.asarray([msc], dtype=np.int64), rule)[0])
-                        bid, ask = float(tick["bid"]), float(tick["ask"])
-                        last_px = float(tick["last"]) if tick.get("last") else 0.0
-                        price = last_px if last_px > 0 else bid if bid > 0 else ask
-                        if kind == "quotes":
-                            ts_s = str(ts_ns)
-                            yield {
-                                "type": "ticker",
-                                "quote": make_quote(
-                                    price=price,
-                                    last=last_px if last_px > 0 else None,
-                                    bid=bid if bid > 0 else None,
-                                    ask=ask if ask > 0 else None,
-                                    as_of=ts_ns,
-                                    field_as_of={"price": ts_s, **({"bid": ts_s} if bid > 0 else {}),
-                                                 **({"ask": ts_s} if ask > 0 else {})},
-                                    delayed=False,
-                                ),
-                            }
             await asyncio.sleep(self.poll_seconds)
 
     async def configure(self, source_id: str, values: dict[str, Any]) -> bool:
         await super().configure(source_id, values)
         if "timezoneRule" in values:
+            self._tz_failed_servers.clear()
             self._restore_cached_calendar()
         if "terminalPath" in values and values["terminalPath"]:
+            self._tz_failed_servers.clear()
+            self._connected_path = None
             self._state["terminalPath"] = str(values["terminalPath"])
             await in_worker(self._save_state)
         return self.key_configured
 
     async def close(self) -> None:
+        self._connected_path = None
+        await self._quote_poller.close()
         await self.worker.close()

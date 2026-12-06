@@ -4897,6 +4897,12 @@
      ],
      "default": null,
      "description": "Where clicking it leads (notifications.activated reports the click)."
+    },
+    "silent": {
+     "default": false,
+     "description": "Suppress Windows' default notification sound.",
+     "title": "Silent",
+     "type": "boolean"
     }
    },
    "required": [

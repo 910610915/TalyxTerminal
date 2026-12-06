@@ -31,6 +31,7 @@ from ..orderflow import (
 )
 from . import visible
 from .engine import Definition, Instance, PineEngine, series_unavailable
+from .feed import split_symbol
 from .history import FIELDS as PINE_FIELDS
 
 BUILTIN = Path(__file__).parents[1] / "builtin"
@@ -258,6 +259,11 @@ class Pins:
     def __init__(self, catalog: Catalog, directory: Path):
         self.catalog, self.directory = catalog, directory
 
+    def _pinned_entry(self, ref: dict, copy: Path) -> Definition:
+        if ref["source"] == "user" and not ref["id"].endswith(".py"):  # a project folder
+            return Definition(digest=copy.name, path=copy / "main.py", root=copy)
+        return Definition(digest=copy.name, path=copy / (ref["id"] if ref["source"] == "user" else f"{ref['id']}.py"))
+
     def pin(self, ref: dict) -> str:
         definition = self.catalog.definition(ref)
         if definition.digest.startswith("native:"):
@@ -265,34 +271,57 @@ class Pins:
         if self.catalog.reads_view(definition):
             raise ContractError("unsupported", t("{id} reads the chart's visible range, so it runs on charts only", id=ref['id']))
         copy = self.directory / definition.digest
+        expected = self._pinned_entry(ref, copy)
         if not copy.exists():
-            sources = [definition.path] if definition.root is None else \
-                [item for item in definition.root.rglob("*.py") if "__pycache__" not in item.parts]
-            base = definition.path.parent if definition.root is None else definition.root
             staging = copy.with_name(copy.name + ".tmp")
             shutil.rmtree(staging, ignore_errors=True)
-            for source in sources:
-                target = staging / source.relative_to(base)
+            if definition.root is None:
+                target = staging / expected.path.relative_to(copy)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source, target)
+                shutil.copyfile(definition.path, target)
+            else:
+                sources = [item for item in definition.root.rglob("*.py") if "__pycache__" not in item.parts]
+                for source in sources:
+                    target = staging / source.relative_to(definition.root)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target)
             staging.rename(copy)
+        elif not expected.path.exists():
+            if definition.root is None:
+                expected.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = expected.path.with_name(expected.path.name + ".tmp")
+                shutil.copyfile(definition.path, tmp)
+                tmp.replace(expected.path)
+            else:
+                sources = [item for item in definition.root.rglob("*.py") if "__pycache__" not in item.parts]
+                for source in sources:
+                    target = copy / source.relative_to(definition.root)
+                    if target.exists():
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = target.with_name(target.name + ".tmp")
+                    shutil.copyfile(source, tmp)
+                    tmp.replace(target)
         return definition.digest
 
     def definition(self, ref: dict, digest: str) -> tuple[Definition, bool]:
-        """The code to run for this pin, and whether the indicator changed since."""
+        """The immutable pinned code to run for this alert, and whether the indicator changed since."""
         if is_native_builtin(ref):
-            current = native_definition(ref)
-            return current, current.digest != digest
+            return native_definition(ref), False
         try:
             current = self.catalog.definition(ref)
         except ContractError:  # the indicator is gone; its copy still runs
             current = None
-        if current is not None and current.digest == digest:
-            return current, False
+        changed = current is None or current.digest != digest
         copy = self.directory / digest
-        if ref["source"] == "user" and not ref["id"].endswith(".py"):  # a project folder
-            return Definition(digest=digest, path=copy / "main.py", root=copy), True
-        return Definition(digest=digest, path=copy / (ref["id"] if ref["source"] == "user" else f"{ref['id']}.py")), True
+        pinned = self._pinned_entry(ref, copy)
+        if not pinned.path.exists() and current is not None and current.digest == digest:
+            self.pin(ref)
+        if pinned.path.exists():
+            return pinned, changed
+        if current is not None:
+            return current, changed
+        return pinned, True
 
 
 class Indicators:
@@ -323,11 +352,8 @@ class Indicators:
         try:
             try:
                 base = derived[0] if derived else symbol
-                if ":" in base:
-                    venue, _, code = base.partition(":")
-                    lookup = f"{venue.lower()}:{code}"
-                else:
-                    lookup = base
+                venue, code = split_symbol(base)
+                lookup = f"{venue.lower()}:{code}" if venue else code
                 instrument, = await market.records([lookup])
                 series_timeframe = market_timeframe(timeframe)
                 if derived and derived[1] in PRICE_SUFFIXES and instrument["marketType"] not in ("swap", "future"):

@@ -64,6 +64,7 @@ class Market:
         self.workspace_store = WorkspaceStore(root / "workspace.sqlite")
         self.store = SeriesStore(root)
         self.identity.seed_builtin_precious_metals(store=self.store)
+        self.identity.repair_mt5_crypto_calendars()
         self.actions = Actions(DocumentStore(root, "actions"), self.store)
         self.registry = Registry(root)
         self.data = Data(self)
@@ -328,6 +329,8 @@ class Market:
         if entry.failed is not None:
             entry.failed = None
         self.admin.last_tests.pop(source_id, None)
+        self.sessions.retry_region_refusals(source_id)
+        self.quotes.retry_region_refusals(source_id)
         return self.source_network_view(source_id)
 
     async def route_changed(self) -> None:

@@ -234,13 +234,21 @@ class FootprintAlertSession:
         step = float(self.params.get("priceStep") or 0.0)
         if step > 0:
             params["priceStep"] = step
+        terminated = False
         try:
             self._sub = await self.raw.hub.market.ctx.subscribe("market.footprint_session", params)
             async for item in self._sub:
                 if self._closed:
                     break
                 if not self.handle_item(item):
+                    terminated = True
                     return
+            if not self._closed and not terminated:
+                self._broadcast({
+                    "op": "error",
+                    "code": "unavailable",
+                    "message": t("Footprint data stream ended unexpectedly"),
+                })
         except asyncio.CancelledError:
             raise
         except ContractError as exc:
@@ -249,6 +257,13 @@ class FootprintAlertSession:
                 "op": "error",
                 "code": exc.code,
                 "message": exc.message,
+            })
+        except Exception as exc:  # noqa: BLE001 -- report unexpected stream failures so alerts never stay falsely Active
+            LOG.warning("Footprint session for %s failed: %s", self.feed.key, exc)
+            self._broadcast({
+                "op": "error",
+                "code": "unavailable",
+                "message": str(exc) or t("Footprint data is not available for this symbol"),
             })
         finally:
             if self._sub is not None:

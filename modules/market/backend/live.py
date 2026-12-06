@@ -263,6 +263,7 @@ class SeriesSession:
         self._mender: asyncio.Task | None = None
         self._mend_wake = asyncio.Event()
         self.closer: asyncio.Task | None = None
+        self._closed_span: tuple[int, int] | None = None
 
     # consumers
 
@@ -276,10 +277,31 @@ class SeriesSession:
         self.consumers.add(consumer)
         return consumer
 
+    def _is_unhealthy(self) -> bool:
+        if self.state in ("connecting", "recovering", "failed"):
+            return True
+        upstream = self.upstream
+        if upstream is not None:
+            if upstream.state in ("connecting", "recovering", "failed"):
+                return True
+            if upstream.task is not None and upstream.task.done():
+                return True
+        return False
+
     def remove(self, consumer: Consumer) -> None:
         self.consumers.discard(consumer)
-        if not self.consumers and self.closer is None:
-            self.closer = asyncio.ensure_future(self._close_later())
+        if not self.consumers:
+            if self._is_unhealthy():
+                if self.closer is not None:
+                    self.closer.cancel()
+                    self.closer = None
+                if self.upstream is not None:
+                    upstream = self.upstream
+                    self.upstream = None
+                    upstream.detach(self)
+                self.live.session_idle(self)
+            elif self.closer is None:
+                self.closer = asyncio.ensure_future(self._close_later())
 
     async def _close_later(self) -> None:
         await asyncio.sleep(self.live.grace)
@@ -313,8 +335,20 @@ class SeriesSession:
         if calendars.canonical(calendar) == calendars.CONTINUOUS:
             return False
         now = now_ns()
-        opens, closes = calendars.bar_grid(calendar, "1d", now - 3 * 86_400 * 10**9, now + 86_400 * 10**9)
-        return not bool(np.any((opens <= now) & (closes > now)))
+        if self._closed_span is not None and self._closed_span[0] <= now < self._closed_span[1]:
+            return True
+        opens, closes = calendars.bar_grid(calendar, "1d", now - 3 * 86_400 * 10**9, now + 10 * 86_400 * 10**9)
+        if bool(np.any((opens <= now) & (closes > now))):
+            self._closed_span = None
+            return False
+        future_opens = opens[opens > now]
+        next_open = int(future_opens[0]) if len(future_opens) else now + 3600 * 10**9
+        self._closed_span = (now, next_open)
+        return True
+
+    def _recheck_market_open(self) -> None:
+        if self.state == "market_closed" and self.upstream is not None and self.upstream.state in ("live", "delayed"):
+            self.set_status(self.upstream.mode)
 
     # lifecycle
 
@@ -352,6 +386,9 @@ class SeriesSession:
     def same_base(self) -> bool:
         return self.live_plan is not None and self.live_plan.key == self.plan.key
 
+    def same_timeframe(self) -> bool:
+        return self.live_plan is not None and self.live_plan.base == self.target
+
     def _unwritten(self, plan: Plan) -> bars.Columns | None:
         if self.upstream is not None and plan.key == self.upstream.plan.key:
             return self.upstream.unwritten
@@ -380,7 +417,7 @@ class SeriesSession:
         it)."""
         now = now_ns()
         step = timeframe_nanoseconds(self.target) or 86_400 * 10**9
-        if self.same_base():
+        if self.same_timeframe():
             if not self.window.done.is_set():
                 return None
             if self.last_closed is not None:
@@ -411,13 +448,21 @@ class SeriesSession:
         start = int(calendars.period_starts(calendar, target, np.asarray([time], dtype=np.int64))[0])
         return start, calendars.period_end(calendar, target, start)
 
-    def _load_period(self, time: int) -> None:
-        self.period = self.period_of(time)
-        start, end = self.period
-        raw = self.market.store.read(self.live_plan.key, start, end)
+    def _read_period(self, time: int, live_key: SeriesKey) -> tuple[tuple[int, int], bars.Columns]:
+        period = self.period_of(time)
+        start, end = period
+        return period, self.market.store.read(live_key, start, end)
+
+    async def _load_period(self, time: int) -> None:
+        live_plan = self.live_plan
+        if live_plan is None:
+            return
+        period, raw = await in_worker(self._read_period, time, live_plan.key)
+        start, end = period
         unwritten = self.upstream.unwritten if self.upstream else None
         if unwritten is not None and bars.length(unwritten):
             raw = bars.merge(raw, bars.window(unwritten, start, end))
+        self.period = period
         self.period_rows = raw if raw and bars.length(raw) else bars.empty()
 
     def _render(self, raw: bars.Columns) -> bars.Columns:
@@ -447,12 +492,13 @@ class SeriesSession:
 
     # events from the upstream
 
-    def on_closed(self, row: dict) -> None:
-        if self.same_base():
+    async def on_closed(self, row: dict) -> None:
+        self._recheck_market_open()
+        if self.same_timeframe():
             self._append(self._render(_row_columns(row)))
             return
         if self.period is None or row["time"] >= self.period[1] or row["time"] < self.period[0]:
-            self._load_period(row["time"])
+            await self._load_period(row["time"])
         self.period_rows = bars.merge(self.period_rows, _row_columns(row))
         if row["close_time"] >= self.period[1]:
             self._append(self._render(self.period_rows))
@@ -460,19 +506,20 @@ class SeriesSession:
         else:
             self._update(self._render(self.period_rows))
 
-    def on_forming(self, row: dict) -> None:
-        if self.same_base():
+    async def on_forming(self, row: dict) -> None:
+        self._recheck_market_open()
+        if self.same_timeframe():
             self._update(self._render(_row_columns(row)))
             return
         if self.period is None or row["time"] >= self.period[1] or row["time"] < self.period[0]:
-            self._load_period(row["time"])
+            await self._load_period(row["time"])
         rows = bars.merge(bars.window(self.period_rows, None, row["time"]), _row_columns(row))
         self._update(self._render(rows))
 
     async def on_filled(self, *, fill_self: bool = False) -> None:
         """New stored rows (catch-up after subscribe or reconnect): send what closed since."""
         if not self.window.done.is_set():  # the opening replace carries them
-            self._form_from_store()
+            await self._form_from_store()
             return
         data = self.market.data
         now = now_ns()
@@ -500,12 +547,12 @@ class SeriesSession:
                     self.broadcast({"type": "_replace"})
                 else:
                     self._append(rows)
-        self._form_from_store()
+        await self._form_from_store()
 
-    def _form_from_store(self) -> None:
+    async def _form_from_store(self) -> None:
         """An aggregated series' forming bar from the stored live-base rows of its period."""
-        if not self.same_base() and self.live_plan is not None:
-            self._load_period(now_ns())
+        if not self.same_timeframe() and self.live_plan is not None:
+            await self._load_period(now_ns())
             if bars.length(self.period_rows):
                 self._update(self._render(self.period_rows))
 
@@ -520,7 +567,7 @@ class SeriesSession:
         one a hole is whole bars of the series."""
         if start >= end:
             return
-        if not self.same_base():
+        if not self.same_timeframe():
             start, end = self.period_of(start)[0], self.period_of(end - 1)[1]
         start = max(start, self.window_start(now_ns()))
         if start >= end:
@@ -625,8 +672,19 @@ class Upstream:
 
     def detach(self, session: SeriesSession) -> None:
         self.sessions.discard(session)
-        if not self.sessions and self.closer is None:
-            self.closer = asyncio.ensure_future(self._close_later())
+        if not self.sessions:
+            unhealthy = self.state in ("connecting", "recovering", "failed") or (
+                self.task is not None and self.task.done()
+            )
+            if unhealthy:
+                if self.closer is not None:
+                    self.closer.cancel()
+                    self.closer = None
+                if self.live.upstreams.get(self.key) is self:
+                    del self.live.upstreams[self.key]
+                self.live.market.track_task(asyncio.ensure_future(self.stop()))
+            elif self.closer is None:
+                self.closer = asyncio.ensure_future(self._close_later())
 
     async def _close_later(self) -> None:
         await asyncio.sleep(self.live.grace)
@@ -647,12 +705,35 @@ class Upstream:
         for session in tuple(self.sessions):
             session.set_status(state, problem)
 
+    async def _handle_run_error(self, exc: Exception, attempt: int) -> bool:
+        """Handle a run() error: return True if fatal (caller should exit), else sleep backoff and return False."""
+        if not isinstance(exc, MarketError):
+            log.exception("Live stream %s failed", self.key)
+            exc = MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.",
+                                  Source=self.market.source_ref(self.source_id)["name"]),
+                              source_id=self.source_id)
+        self.subscribed = False
+        if exc.code in FATAL:
+            if self.writer is not None and not self.writer.done():
+                self.writer.cancel()
+            self.set_state("failed", exc.problem())
+            return True
+        self.set_state("connecting" if self.state == "connecting" else "recovering", exc.problem())
+        delay = BACKOFF[min(attempt, len(BACKOFF) - 1)]
+        if exc.retry_at:
+            delay = max(delay, (exc.retry_at - now_ns()) / 1e9)
+        self.market.registry.unreached(self.source_id, exc, now_ns() + int(delay * 1e9))
+        await asyncio.sleep(delay)
+        return False
+
     async def run(self) -> None:
         attempt = 0
         registry = self.market.registry
-        target = await in_worker(self.market.data.target, self.instrument, self.environment, self.source_id)
+        target = None
         while True:
             try:
+                if target is None:
+                    target = await in_worker(self.market.data.target, self.instrument, self.environment, self.source_id)
                 entry = registry.entry(self.source_id)
                 events = entry.source.live(self.source_id, target, self.plan.kind, self.plan.base,
                                            self.plan.series.priceBasis)
@@ -674,46 +755,37 @@ class Upstream:
                                 self.writer.cancel()
                             self.set_state("failed", problem)
                             return
-                        self.set_state("recovering", problem)
+                        self.set_state("connecting" if self.state == "connecting" else "recovering", problem)
                     elif kind == "bar":
-                        self.on_bar(event["row"], event["closed"])
+                        await self.on_bar(event["row"], event["closed"])
                 raise MarketError("source_unavailable", t("Reconnecting…"),
                                   source_id=self.source_id)
             except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - a live stream never dies of an unexpected error
-                if not isinstance(exc, MarketError):
-                    log.exception("Live stream %s failed", self.key)
-                    exc = MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.",
-                                          Source=self.market.source_ref(self.source_id)["name"]),
-                                      source_id=self.source_id)
-                self.subscribed = False
-                if exc.code in FATAL:
-                    if self.writer is not None and not self.writer.done():
-                        self.writer.cancel()
-                    self.set_state("failed", exc.problem())
+                task = asyncio.current_task()
+                if task is not None and task.cancelling() > 0:
+                    raise
+                exc = MarketError("source_unavailable", t("Reconnecting…"), source_id=self.source_id)
+                if await self._handle_run_error(exc, attempt):
                     return
-                self.set_state("connecting" if self.state == "connecting" else "recovering", exc.problem())
-                delay = BACKOFF[min(attempt, len(BACKOFF) - 1)]
-                if exc.retry_at:
-                    delay = max(delay, (exc.retry_at - now_ns()) / 1e9)
-                registry.unreached(self.source_id, exc, now_ns() + int(delay * 1e9))
                 attempt += 1
-                await asyncio.sleep(delay)
+            except Exception as exc:  # noqa: BLE001 - a live stream never dies of an unexpected error
+                if await self._handle_run_error(exc, attempt):
+                    return
+                attempt += 1
 
-    def on_bar(self, row: dict, closed: bool) -> None:
+    async def on_bar(self, row: dict, closed: bool) -> None:
         if closed:
             if self.last_closed is not None and row["time"] <= self.last_closed:
                 return
             self.last_closed = row["time"]
             self.unwritten = bars.merge(self.unwritten, _row_columns(row))
             for session in tuple(self.sessions):
-                session.on_closed(row)
+                await session.on_closed(row)
         else:
             if self.last_closed is not None and row["time"] <= self.last_closed:
                 return
             for session in tuple(self.sessions):
-                session.on_forming(row)
+                await session.on_forming(row)
 
     async def catch_up(self) -> None:
         """Fill the live base from where the sessions need it up to the last closed bar."""
@@ -747,6 +819,8 @@ class Upstream:
     async def write_loop(self) -> None:
         while True:
             await asyncio.sleep(WRITE_EVERY)
+            for session in tuple(self.sessions):
+                session._recheck_market_open()
             await self.flush()
             problem = await self.settle()
             if problem is not None and problem["code"] in FATAL:
@@ -848,7 +922,7 @@ class Sessions:
             depth = int(params.get("depth") or 0)
             key = (series.seriesId, environment, depth)
             session = self.sessions.get(key)
-            if session is not None and session.state == "failed":
+            if session is not None and (session.state == "failed" or (session.task is not None and session.task.done())):
                 self.sessions.pop(key, None)
                 await session.end()
                 if session.source_id in self.market.registry.entries:
@@ -876,12 +950,19 @@ class Sessions:
         key = (series.seriesId, environment)
         session = self.sessions.get(key)
         if session is not None:
-            failed = session.state == "failed" or (session.upstream is not None and session.upstream.state == "failed")
-            if not failed:
+            upstream = session.upstream
+            dead = (
+                session.state == "failed"
+                or (upstream is not None and (
+                    upstream.state == "failed"
+                    or (upstream.task is not None and upstream.task.done())
+                ))
+            )
+            if not dead:
                 return session
             self.sessions.pop(key, None)
-            if session.upstream is not None and session.upstream.source_id in self.market.registry.entries:
-                self.market.registry.entry(session.upstream.source_id).failed = None
+            if upstream is not None and upstream.source_id in self.market.registry.entries:
+                self.market.registry.entry(upstream.source_id).failed = None
             await session.end()
         start = int(params["start"]) if params.get("start") else None
         plan = await in_worker(data.plan, instrument, series, start, environment=environment)
@@ -912,10 +993,14 @@ class Sessions:
                 if session.upstream is not None:
                     session.upstream.detach(session)
                     session.upstream = None
+                    session.live_plan = None
                 fresh = self.upstream_for(session)
                 if fresh is not None:
                     session.upstream = fresh
-                    fresh.attach(session)
+                    session.live_plan = fresh.plan
+                    self.market.track_task(asyncio.ensure_future(fresh.attach(session)))
+                else:
+                    session.set_status("history_only")
             session.revision = None
             session.broadcast({"type": "_replace"})
 
@@ -958,23 +1043,46 @@ class Sessions:
             self.upstreams[key] = upstream
         return upstream
 
-    def retry_region_refusals(self) -> None:
+    def retry_region_refusals(self, source_id: str | None = None) -> None:
         from .live_aux import AuxSession
 
         streams = [*self.upstreams.values(), *(s for s in self.sessions.values() if isinstance(s, AuxSession))]
         for stream in streams:
-            if stream.state == "failed" and stream.problem and stream.problem.get("status") in (403, 451):
-                if stream.task is not None and not stream.task.done():
-                    stream.task.cancel()
-                if isinstance(stream, AuxSession):
-                    stream.set_status("recovering")
-                    if stream.follower is not None and stream.follower.done():
-                        stream.follower = asyncio.create_task(stream._follow_stored())
-                else:
-                    stream.set_state("recovering")
-                    if stream.writer is None or stream.writer.done():
-                        stream.writer = asyncio.create_task(stream.write_loop())
-                stream.task = asyncio.create_task(stream.run())
+            if source_id is not None and stream.source_id != source_id:
+                continue
+            entry = self.market.registry.entries.get(stream.source_id)
+            if source_id is None and entry is not None and entry.descriptor.get("localGateway"):
+                continue
+            has_consumers = bool(stream.consumers) if isinstance(stream, AuxSession) else bool(stream.sessions)
+            if not has_consumers:
+                continue
+            region_refused = stream.state == "failed" and stream.problem and stream.problem.get("status") in (403, 451)
+            stuck = (
+                stream.state in ("connecting", "recovering")
+                or (stream.state != "failed" and stream.task is not None and stream.task.done())
+            )
+            if not (region_refused or stuck):
+                continue
+            prev = stream.task
+            if prev is not None and not prev.done():
+                prev.cancel()
+            next_state = "connecting" if stream.state == "connecting" else "recovering"
+            if isinstance(stream, AuxSession):
+                stream.set_status(next_state)
+                if stream.follower is not None and stream.follower.done():
+                    stream.follower = asyncio.create_task(stream._follow_stored())
+            else:
+                stream.subscribed = False
+                stream.set_state(next_state)
+                if stream.writer is None or stream.writer.done():
+                    stream.writer = asyncio.create_task(stream.write_loop())
+
+            async def _restart(old_task, runner):
+                if old_task is not None and not old_task.done():
+                    await asyncio.gather(old_task, return_exceptions=True)
+                await runner()
+
+            stream.task = asyncio.create_task(_restart(prev, stream.run))
         for session in self.sessions.values():
             if isinstance(session, SeriesSession) and session.holes:
                 session._mend_wake.set()

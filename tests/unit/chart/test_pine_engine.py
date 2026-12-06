@@ -57,6 +57,11 @@ class Collector:
             self.event.clear()
             await asyncio.wait_for(self.event.wait(), 60)
 
+    async def wait_until(self, predicate):
+        while not predicate(self.items):
+            self.event.clear()
+            await asyncio.wait_for(self.event.wait(), 60)
+
     def rows(self):
         """Closed rows: the replace, then every append (updates are forming values)."""
         values, times = {}, []
@@ -343,9 +348,11 @@ def test_bars_queued_behind_a_long_start_have_their_own_time(tmp_path, monkeypat
                 engine.bar("s", tick, False)
             engine.bar("s", row, True)
         for listener in listeners:
-            await listener.wait(1 + 5 * 301)
+            await listener.wait_until(lambda items: sum(1 for item in items if item["op"] == "append") >= 5)
             assert listener.items[0]["op"] == "replace"
             assert [item for item in listener.items if item["op"] == "error"] == []
+            assert listener.rows()[0][-1] == rows[-1]["time"]
+            assert len(listener.items) <= 1 + 5 * 301
         await engine.close()
     run(main())
 

@@ -32,6 +32,7 @@ READ_REQUEST_LIMIT = 50
 # A live session's window (up to 10,000 rows, 30,000 scrolled back) is filled in the background with its own bound:
 # 10,000 rows at OKX's 100 rows a page for mark and index prices is 100 requests.
 WINDOW_FILL_LIMIT = 400
+FIRST_PAGE_MAX_ROWS = 1_000
 MAX_PAGE = 10_000
 PRICE_KINDS = {"ohlcv": "bars"}
 SERIES_CAPABILITIES = {"funding_rate", "open_interest", "long_short_account_ratio", "top_trader_account_ratio",
@@ -480,8 +481,9 @@ class Data:
             return Fill("not_needed")
         layers = self.layers(plan, now)
         gap_start = gaps[-1][0] if layers is None else max(gaps[-1][0], min(layers.api_from, gaps[-1][1] - 1))
-        page_start = gap_start if layers is None or layers.rows is None else \
-            max(gap_start, self.window_start(plan.instrument, plan.base or "1d", gaps[-1][1], layers.rows))
+        page_rows = min(layers.rows, FIRST_PAGE_MAX_ROWS) if layers is not None and layers.rows is not None else None
+        page_start = gap_start if page_rows is None else \
+            max(gap_start, self.window_start(plan.instrument, plan.base or "1d", gaps[-1][1], page_rows))
         result = await self.fill(plan, page_start, end, limit=None)
         if plan.series.adjustment in ("split", "split_dividend") and plan.kind == "bars":
             await self.fill_actions(plan, page_start, end, READ_REQUEST_LIMIT, environment)

@@ -225,11 +225,30 @@ class AuxSession:
         target = await in_worker(self.market.data.target, self.instrument, self.environment, self.source_id)
         return (await recent(self.source_id, target, self.warmup))[-self.warmup:]
 
+    async def _handle_run_error(self, exc: Exception, attempt: int) -> bool:
+        if not isinstance(exc, MarketError):
+            log.exception("Live %s stream %s failed", self.capability, self.key)
+            exc = MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.",
+                                  Source=self.market.source_ref(self.source_id)["name"]),
+                              source_id=self.source_id)
+        if exc.code in FATAL:
+            self.set_status("failed", exc.problem())
+            return True
+        self.set_status("connecting" if self.state == "connecting" else "recovering", exc.problem())
+        delay = BACKOFF[min(attempt, len(BACKOFF) - 1)]
+        if exc.retry_at:
+            delay = max(delay, (exc.retry_at - now_ns()) / 1e9)
+        self.market.registry.unreached(self.source_id, exc, now_ns() + int(delay * 1e9))
+        await asyncio.sleep(delay)
+        return False
+
     async def run(self) -> None:
         attempt = 0
-        target = await in_worker(self.market.data.target, self.instrument, self.environment, self.source_id)
+        target = None
         while True:
             try:
+                if target is None:
+                    target = await in_worker(self.market.data.target, self.instrument, self.environment, self.source_id)
                 entry = self.market.registry.entry(self.source_id)
                 events = entry.source.live(self.source_id, target, KIND[self.capability], None, "last", self.depth)
                 async for event in events:
@@ -243,7 +262,7 @@ class AuxSession:
                         if problem is not None and problem["code"] in FATAL:  # a reconnect the source refused
                             self.set_status("failed", problem)
                             return
-                        self.set_status("recovering", problem)
+                        self.set_status("connecting" if self.state == "connecting" else "recovering", problem)
                     elif kind == "observation":
                         self.set_status("live")
                         self.latest = event["row"]
@@ -255,23 +274,17 @@ class AuxSession:
                 raise MarketError("source_unavailable", t("Reconnecting…"),
                                   source_id=self.source_id)
             except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - a live stream never dies of an unexpected error
-                if not isinstance(exc, MarketError):
-                    log.exception("Live %s stream %s failed", self.capability, self.key)
-                    exc = MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.",
-                                          Source=self.market.source_ref(self.source_id)["name"]),
-                                      source_id=self.source_id)
-                if exc.code in FATAL:
-                    self.set_status("failed", exc.problem())
+                task = asyncio.current_task()
+                if task is not None and task.cancelling() > 0:
+                    raise
+                exc = MarketError("source_unavailable", t("Reconnecting…"), source_id=self.source_id)
+                if await self._handle_run_error(exc, attempt):
                     return
-                self.set_status("connecting" if self.state == "connecting" else "recovering", exc.problem())
-                delay = BACKOFF[min(attempt, len(BACKOFF) - 1)]
-                if exc.retry_at:
-                    delay = max(delay, (exc.retry_at - now_ns()) / 1e9)
-                self.market.registry.unreached(self.source_id, exc, now_ns() + int(delay * 1e9))
                 attempt += 1
-                await asyncio.sleep(delay)
+            except Exception as exc:  # noqa: BLE001 - a live stream never dies of an unexpected error
+                if await self._handle_run_error(exc, attempt):
+                    return
+                attempt += 1
 
     def _on_trades(self, rows: list[dict]) -> None:
         known = {row["id"] for row in self.trades[-MAX_TRADES:] if row.get("id") is not None}

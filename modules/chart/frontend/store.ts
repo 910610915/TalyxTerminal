@@ -236,16 +236,8 @@ function receive(chartId: string, item: ChartItem): void {
     case "document": takeChart(chartId, { chartId, revision: item.revision, document: item.document, drawingGroup: item.drawingGroup, canUndo: item.canUndo, canRedo: item.canRedo }); break;
     case "bars":
       entry.feed.takeBars(item);
-      if (item.time.length > 0 && (entry.error || entry.status?.state === "failed" || entry.status?.problem)) {
-        setChart(chartId, current => ({
-          error: null,
-          retryOperation: undefined,
-          ...(current.status?.state === "failed"
-            ? { status: null }
-            : current.status?.problem
-              ? { status: { ...current.status, problem: null } }
-              : {}),
-        }));
+      if (item.time.length > 0 && entry.error) {
+        setChart(chartId, () => ({ error: null, retryOperation: undefined }));
       }
       break;
     case "update": entry.feed.takeUpdate(item); break;

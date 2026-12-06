@@ -1203,5 +1203,8 @@
   "{venue} · Perpetual": "{venue} · 永续",
   "{venue} · Spot": "{venue} · 现货",
   "•••••••• (set)": "••••••••（已设置）",
-  "•••••••••••••••• (set)": "••••••••••••••••（已设置）"
+  "•••••••••••••••• (set)": "••••••••••••••••（已设置）",
+  "Binance subscription failed": "Binance 订阅失败",
+  "MetaTrader 5 lost connection to the broker server": "MetaTrader 5 与券商服务器断开连接",
+  "OKX subscription failed": "OKX 订阅失败"
 }

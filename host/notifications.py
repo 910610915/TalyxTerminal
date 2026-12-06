@@ -159,7 +159,7 @@ class Toasts:
     """Windows toasts; ``activate`` runs (on another thread) when the user clicks one."""
 
     def __init__(self) -> None:
-        self.toaster = self.kind = None
+        self.toaster = self.kind = self.audio_kind = self.audio_default = None
         self.error_type = ""
         self.reason = mark("Windows toasts are not available on this system")
         self._lock = asyncio.Lock()
@@ -167,13 +167,14 @@ class Toasts:
             try:
                 module = importlib.import_module("windows_toasts")
                 self.kind, self.toaster = module.Toast, module.WindowsToaster("TALYX")
+                self.audio_kind, self.audio_default = module.ToastAudio, module.AudioSource.Default
             except ImportError:
                 self.reason = mark("The Windows-Toasts package is not installed")
             except Exception as exc:  # noqa: BLE001 - the WinRT runtime itself may be missing
                 self.reason = mark("Windows toasts are unavailable: {reason}")
                 self.error_type = type(exc).__name__
 
-    async def show(self, title: str, message: str, *, activate=None) -> None:
+    async def show(self, title: str, message: str, *, activate=None, silent: bool = False) -> None:
         if self.toaster is None:
             raise ContractError("unavailable", t(self.reason, reason=self.error_type))
 
@@ -182,6 +183,8 @@ class Toasts:
             for attempt in range(4):
                 toast = self.kind()
                 toast.text_fields = [title, message]
+                if silent and self.audio_kind is not None:
+                    toast.audio = self.audio_kind(self.audio_default, silent=True)
                 if activate is not None:
                     toast.on_activated = lambda _event: activate()
                 try:
