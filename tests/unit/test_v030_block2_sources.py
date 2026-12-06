@@ -56,9 +56,7 @@ from modules.market.backend.sources.tencent import parse_tencent_quotes, parse_t
 from modules.market.backend.store import SeriesKey
 from modules.market.backend.terms import cn_price_limits
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-SAMPLES_DEVPC = _REPO_ROOT / "output" / "tmp" / "v030" / "samples-devpc"
-SAMPLES_OTHER = _REPO_ROOT / "output" / "tmp" / "v030" / "samples-otherpc" / "samples"
+RECORDED = Path(__file__).resolve().parents[1] / "fixtures" / "market" / "recorded"
 
 
 # ── #9: MT5 worker check, timezone inference, maxbars, quotes Parquet, offline cache
@@ -204,7 +202,8 @@ def test_mt5_quotes_parquet_export_and_read_data_and_offline_cfd_cache(tmp_path)
 
 
 def test_sina_daily_real_sample_replay_drops_zero_placeholders():
-    raw = json.loads((SAMPLES_DEVPC / "sina_daily_bj920000.txt").read_text(encoding="utf-8"))
+    raw = json.loads((RECORDED / "sina" / "bj920000-daily.json").read_text(encoding="utf-8"))
+    assert any(row["day"] == "2019-05-23" and float(row["close"]) == 0 for row in raw)
     cols = parse_sina_daily(raw)
     assert len(cols["time"]) > 1000
     assert np.all(cols["open"] > 0)
@@ -290,32 +289,32 @@ def test_quick_probes_validate_a_quote_without_loading_history(tmp_path):
 
 
 def test_tencent_real_samples_volume_turnover_and_ticks():
-    raw_quotes = (SAMPLES_DEVPC / "tencent_quotes.txt").read_text(encoding="gb18030")
+    raw_quotes = (RECORDED / "tencent" / "quotes-2026-12-04.txt").read_text(encoding="gb18030")
     parsed = parse_tencent_quotes(raw_quotes)
     # Mainboard/ChiNext/BSE: hands * 100 shares; exact yuan turnover from field 35 3rd slash-item
-    assert parsed["sh600000"]["volume"] == 728977 * 100
-    assert parsed["sh600000"]["turnover"] == pytest.approx(749426325.0)
-    assert parsed["sz000001"]["volume"] == 1216819 * 100
-    assert parsed["sz000001"]["turnover"] == pytest.approx(1472524022.0)
-    assert parsed["sz300750"]["volume"] == 740387 * 100
-    assert parsed["sz300750"]["turnover"] == pytest.approx(15694049694.0)
-    assert parsed["bj920000"]["volume"] == 4632 * 100
-    assert parsed["bj920000"]["turnover"] == pytest.approx(4678155.0)
+    assert parsed["sh600000"]["volume"] == 781019 * 100
+    assert parsed["sh600000"]["turnover"] == pytest.approx(804847063.0)
+    assert parsed["sz000001"]["volume"] == 1533255 * 100
+    assert parsed["sz000001"]["turnover"] == pytest.approx(1849946977.0)
+    assert parsed["sz300750"]["volume"] == 485596 * 100
+    assert parsed["sz300750"]["turnover"] == pytest.approx(10080954904.0)
+    assert parsed["bj920000"]["volume"] == 5211 * 100
+    assert parsed["bj920000"]["turnover"] == pytest.approx(5165127.0)
     # STAR (sh688981), HK, US: raw shares (NOT * 100!)
-    assert parsed["sh688981"]["volume"] == 47300269
-    assert parsed["sh688981"]["turnover"] == pytest.approx(6252385590.0)
-    assert parsed["hk00700"]["volume"] == pytest.approx(24026461.0)
-    assert parsed["hk00700"]["turnover"] == pytest.approx(8252315394.088)
-    assert parsed["usAAPL"]["volume"] == 6530677
-    assert parsed["usAAPL"]["turnover"] == pytest.approx(2293503930.0)
+    assert parsed["sh688981"]["volume"] == 58225089
+    assert parsed["sh688981"]["turnover"] == pytest.approx(7517558702.0)
+    assert parsed["hk00700"]["volume"] == pytest.approx(24833868.0)
+    assert parsed["hk00700"]["turnover"] == pytest.approx(8369057535.560)
+    assert parsed["usAAPL"]["volume"] == 34402411
+    assert parsed["usAAPL"]["turnover"] == pytest.approx(11935005858.0)
 
     # Stale old BSE 43/83/87 codes dropped
     stale = parse_tencent_quotes('v_bj430047="62~诺思兰德~430047~10.0~10.0~10.0~100~0~0~";')
     assert "bj430047" not in stale
 
     # Intraday ticks B/S/M
-    raw_ticks = (SAMPLES_DEVPC / "tencent_ticks_sz000001.txt").read_text(encoding="utf-8")
-    ticks = parse_tencent_ticks(raw_ticks, "sz000001", datetime(2026, 12, 2).date())
+    raw_ticks = (RECORDED / "tencent" / "sz000001-trades-2026-12-04.txt").read_text(encoding="utf-8")
+    ticks = parse_tencent_ticks(raw_ticks, "sz000001", datetime(2026, 12, 4).date())
     assert len(ticks) == 70
     assert {row["side"] for row in ticks} == {"buy", "sell", None}  # B=buy, S=sell, M=None
 
@@ -323,7 +322,7 @@ def test_tencent_real_samples_volume_turnover_and_ticks():
 def test_eastmoney_real_samples_lhb_margin_known_at_and_rate_limit():
     from zoneinfo import ZoneInfo
     cst = ZoneInfo("Asia/Shanghai")
-    raw_lhb = json.loads((SAMPLES_DEVPC / "em_dragon_tiger.txt").read_text(encoding="utf-8"))
+    raw_lhb = json.loads((RECORDED / "eastmoney" / "301313-dragon-tiger.json").read_text(encoding="utf-8"))
     lhb_rows = parse_dragon_tiger(raw_lhb)
     assert len(lhb_rows) == 5
     first = lhb_rows[0]
@@ -352,7 +351,7 @@ def test_eastmoney_real_samples_lhb_margin_known_at_and_rate_limit():
     assert Decimal(sh_summary["sellAmount"]) == Decimal("60.00")
     assert Decimal(sh_summary["netAmount"]) == Decimal("40.00")
 
-    raw_margin = json.loads((SAMPLES_DEVPC / "em_margin.txt").read_text(encoding="utf-8"))
+    raw_margin = json.loads((RECORDED / "eastmoney" / "688819-margin.json").read_text(encoding="utf-8"))
     margin_rows = parse_margin(raw_margin)
     assert len(margin_rows) == 5
     m0 = margin_rows[0]
