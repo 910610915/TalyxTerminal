@@ -103,6 +103,10 @@ export function useFrameRequests(workspaceId: string, ref: MutableRefObject<Work
         await flush?.();
         return false;
       }
+      if (request.chartTarget) {
+        await kernel.openTarget({ module: "chart", panelType: "main", objectId: request.chartTarget, tabKey: request.chartTarget });
+        return false;
+      }
       if (request.notificationNavigation) {
         const target: PanelNavigation = request.notificationNavigation;
         if (target.workspaceId !== workspaceId) throw new Error(t("This notification belongs to another workspace."));
@@ -130,7 +134,7 @@ export function useFrameRequests(workspaceId: string, ref: MutableRefObject<Work
         }
         return;
       }
-      if (!(request.workspaceAction || request.notificationNavigation || request.flush)) return;
+      if (!(request.chartTarget || request.workspaceAction || request.notificationNavigation || request.flush)) return;
       void answer(request).then(value => window.parent.postMessage({ channel: workspaceWindowChannel, requestId, unsaved: value }, location.origin),
         reason => window.parent.postMessage({ channel: workspaceWindowChannel, requestId, error: reason instanceof Error ? reason.message : String(reason) }, location.origin));
     };

@@ -20,6 +20,7 @@ from vocabulary.instruments import MarketInstrument, MarketSeries, market_data_s
 
 from . import bars, calendars, library
 from .common import DAY_NS, MarketError, iso_of_ns, now_ns
+from .home_rankings import HomeRankings
 from .library import time_text
 from .network import UI_LANGUAGE
 from .routing import in_worker, period_start
@@ -61,6 +62,7 @@ def density(spans: list[tuple[str, str]], axis: tuple) -> list[float]:
 class Panel:
     def __init__(self, market):
         self.market = market
+        self.home_rankings = HomeRankings(market)
 
     async def call(self, value: dict, workspace_id=None) -> dict:
         req_lang = value.get("language")
@@ -82,6 +84,9 @@ class Panel:
                 UI_LANGUAGE.reset(lang_token)
 
     # ── library ─────────────────────────────────────────────────────────────
+
+    async def _home_gainers(self, value: dict, _ctx) -> dict:
+        return await self.home_rankings.read(value.get("market"))
 
     async def _library(self, value: dict, _ctx) -> dict:
         # Thousands of rows each read their identity record and codes: off the event loop (the panel asks every

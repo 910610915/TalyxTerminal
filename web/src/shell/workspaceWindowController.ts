@@ -1,3 +1,4 @@
+import { isHomeModule } from "./homeModules";
 import { t } from "./i18n";
 import { platformRuntime } from "../kernel/runtime";
 import type { Subscription } from "@talyx/sdk";
@@ -13,6 +14,7 @@ interface View { opened: OpenWorkspace[]; owned: string[]; active: string | null
     closing, go to a notification's panel, keep unsaved work before the page reloads for a restarted Host). */
 export class WorkspaceWindowController {
   private view: View = { opened: [], owned: [], active: null };
+  private visited: string[] = [];
   private frames = new Map<string, HTMLIFrameElement>();
   private frameRemoval = new Map<string, () => void>();
   private releases = new Map<string, () => void>();
@@ -42,13 +44,17 @@ export class WorkspaceWindowController {
     for (const [id, release] of this.releases) if (!ids.has(id)) { release(); this.releases.delete(id); this.readyFrames.delete(id); this.dirtyIds.delete(id); }
     for (const id of [...this.dirtyIds]) if (!ids.has(id)) this.dirtyIds.delete(id);
     this.set({ opened: records, owned: this.view.owned.filter(id => ids.has(id)) });
-    if (this.view.active && !ids.has(this.view.active)) this.select(null);
+    if (this.view.active && !ids.has(this.view.active)) await this.selectRemaining(this.view.active);
     const dirtyIds = [...this.dirtyIds];
     this.post(window, { opened: records, dirtyIds });
     for (const frame of this.frames.values()) this.post(frame.contentWindow, { opened: records, dirtyIds });
     return records;
   }
   private select(id: string | null): void {
+    if (id && !isHomeModule(id)) {
+      this.visited = [...this.visited.filter(item => item !== id), id];
+      try { localStorage.setItem("talyx:last-user-workspace", id); } catch { /* storage unavailable */ }
+    }
     this.set({ active: id });
     for (const [frameId, frame] of this.frames) this.post(frame.contentWindow, { displayed: frameId === id });
     const url = new URL(location.href);
@@ -72,14 +78,24 @@ export class WorkspaceWindowController {
     if (!this.view.owned.includes(id)) this.set({ owned: [...this.view.owned, id] });
     this.select(id);
   }
+  private async selectRemaining(removed: string): Promise<void> {
+    const others = this.view.opened.map(record => record.workspaceId).filter(id => id !== removed && !isHomeModule(id));
+    this.visited = this.visited.filter(id => others.includes(id));
+    const next = this.visited.at(-1) ?? others.at(-1);
+    if (next) {
+      try { await this.claim(next); }
+      catch (reason) { this.fail(reason); }
+    }
+    if (this.view.active === removed) this.select(null);
+  }
   private letGo(id: string): void {
     this.readyFrames.delete(id);
     this.releases.get(id)?.(); this.releases.delete(id);
-    if (this.view.active === id) this.select(null);
   }
   /** Lets a workspace go and waits until its frame is gone: before it shows in another window, and before it closes
       (the Host refuses a closed workspace's calls, and a frame still running would go on making them). */
   async removeFrame(id: string): Promise<void> {
+    if (this.view.active === id) await this.selectRemaining(id);
     this.letGo(id);
     if (this.frames.has(id)) await new Promise<void>(resolve => {
       this.frameRemoval.set(id, resolve);
@@ -98,6 +114,7 @@ export class WorkspaceWindowController {
       });
       await this.claim(record.workspaceId);
     } else if (command.kind === "select") await this.claim(command.id);
+    else if (command.kind === "chart-sheet") await this.request(command.id, { chartTarget: command.chartTarget });
     else if (command.kind === "ready") {
       this.readyFrames.add(command.id); this.waiting.get(command.id)?.(); this.waiting.delete(command.id);
       this.post(this.frames.get(command.id)!.contentWindow, { displayed: this.view.active === command.id, dirtyIds: [...this.dirtyIds] });
@@ -110,6 +127,9 @@ export class WorkspaceWindowController {
         for (const frame of this.frames.values()) this.post(frame.contentWindow, { opened: this.view.opened, dirtyIds });
       }
       return this.view.opened;
+    } else if (command.kind === "delete-saved") {
+      await this.removeFrame(command.id);
+      await platform["workspace.delete"]({ snapshotId: command.snapshotId, expectedRevision: command.revision });
     } else if (command.kind === "detach") {
       await this.removeFrame(command.id);
       return this.view.opened;
@@ -211,7 +231,7 @@ export class WorkspaceWindowController {
     this.navigation.onmessage = event => {
       const { id, request, requestId } = event.data as { id: string; request?: FrameRequest; requestId: string };
       if (!request || !this.releases.has(id)) return;
-      if (request.notificationNavigation) this.select(id);
+      if (request.notificationNavigation || request.chartTarget) this.select(id);
       void this.reveal(id, request).then(unsaved => this.navigation.postMessage({ requestId, unsaved }), reason => this.navigation.postMessage({ requestId, error: String(reason) }));
     };
     const receive = (event: MessageEvent) => {
@@ -220,6 +240,13 @@ export class WorkspaceWindowController {
       if (event.data.restart) { void this.reloadKeepingUnsaved(); return; }
       if (!event.data.command) return;
       const { command, requestId } = event.data as { command: Command; requestId: string };
+      // A close may be waiting for an unmounted frame to report its status.
+      // Its readiness handshake must be able to finish while the close command is pending.
+      if (command.kind === "ready" || command.kind === "list") {
+        void this.execute(command).then(opened => this.post(event.source as Window, { requestId, opened }),
+          reason => this.post(event.source as Window, { requestId, error: String(reason) }));
+        return;
+      }
       this.tail = this.tail.then(async () => {
         try { this.post(event.source as Window, { requestId, opened: await this.execute(command) }); }
         catch (reason) { this.fail(reason); this.post(event.source as Window, { requestId, error: reason instanceof Error ? reason.message : String(reason) }); }
@@ -259,7 +286,8 @@ export class WorkspaceWindowController {
         await runtime.platform["workspace.open"]({ workspaceId: requested });
         await this.refresh();
       }
-      const id = requested ?? (reloadPlace === "shell" ? undefined : records.at(-1)?.workspaceId);
+      const last = records.at(-1)?.workspaceId;
+      const id = requested ?? (reloadPlace === "shell" || (last && isHomeModule(last)) ? undefined : last);
       if (!stopped && id) await this.claim(id);
     })().catch(reason => { if (!stopped) this.fail(reason); });
     return () => {

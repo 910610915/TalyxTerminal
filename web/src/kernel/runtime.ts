@@ -105,7 +105,7 @@ export class PlatformRuntime {
       if (!file) { this.dictionaries.delete(definition.id); return; }
       if (this.dictionaries.get(definition.id)?.digest === definition.digest) return;
       try {
-        const response = await fetch(`${definition.assetBase}${file}?digest=${definition.digest}`);
+        const response = await fetch(`${definition.assetBase}${file}?digest=${definition.digest}`, { cache: definition.id === "platform" ? "no-cache" : "default" });
         if (!response.ok) throw failure("not_found", t("Its {language} dictionary could not be read ({status})", { language: this.language, status: response.status }));
         this.dictionaries.set(definition.id, { digest: definition.digest, dictionary: await response.json() as Dictionary });
       } catch (error) {

@@ -29,9 +29,11 @@ export async function activate(ctx: ModuleContext): Promise<void> {
   ctx.panels.provide("intelligence", (element, panel) => {
     const root = createRoot(element);
     element.style.height = "100%";
+    let state = panel.initialState;
+    const changed = (next: Json) => { state = next; panel.panel?.stateChanged({derived:true}); };
     root.render(<ModuleContextProvider.Provider value={panel}><TxRoot overlay={panel.overlayRoot} style={{height:"100%"}}>
-      <IntelligencePanel ctx={panel}/></TxRoot></ModuleContextProvider.Provider>);
-    return {dispose: () => root.unmount()};
+      <IntelligencePanel ctx={panel} initial={panel.initialState} onChange={changed}/></TxRoot></ModuleContextProvider.Provider>);
+    return {captureState: () => state, dispose: () => root.unmount()};
   });
   ctx.views.provide("stock_intelligence", (element, view) => {
     const root = createRoot(element);

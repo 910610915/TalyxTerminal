@@ -1,3 +1,5 @@
+import { ShellHomeBar } from "./ShellTopBar";
+import { isHomeModule } from "./homeModules";
 import { t } from "./i18n";
 import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { SerializedDockview } from "dockview-react";
@@ -48,7 +50,7 @@ export function WorkspaceFrame() {
     if (!workspace) return;
     void workspaceWindowCommand({ kind: "dirty", id: workspaceId, dirty: isDirty }).catch(() => undefined);
   }, [workspace, workspaceId, isDirty]);
-  const tabs = useWorkspaceTabs(openWorkspaces.map(record => ({
+  const tabs = useWorkspaceTabs(openWorkspaces.filter(record => !isHomeModule(record.workspaceId)).map(record => ({
     id: record.workspaceId,
     name: record.name,
     dirty: record.workspaceId === workspaceId ? isDirty : dirtyIds.includes(record.workspaceId),
@@ -121,9 +123,10 @@ export function WorkspaceFrame() {
 
   const saveFromUser = useCallback(() => {
     if (savingRef.current || !ref.current) return;
+    if (isHomeModule(workspaceId)) { void flush().catch(reportSaveError); return; }
     if (!ref.current.snapshotId) { setNameInput(ref.current.name === t("Untitled") ? "" : ref.current.name); setNameMode("save"); return; }
     void save().catch(reportSaveError);
-  }, [ref, save, reportSaveError]);
+  }, [ref, save, reportSaveError, workspaceId, flush]);
   const commitName = useCallback(() => {
     const name = nameInput.trim();
     if (!name || !ref.current) return;
@@ -150,6 +153,7 @@ export function WorkspaceFrame() {
     setModuleMenu(anchor ?? document.querySelector<HTMLElement>(".talyx-ws-tab[aria-pressed='true']"));
   }, []);
 
+  const standalone = isHomeModule(workspaceId);
   if (!workspace) return <ExperienceShellStyles />;
   const openSnapshots = new Set(openWorkspaces.map(record => record.snapshotId).filter(Boolean));
   const launcherItems: ShellSavedWorkspace[] = catalog.saved.map(item => ({ id: item.snapshotId, name: item.name, savedAt: item.savedAt, open: openSnapshots.has(item.snapshotId) }));
@@ -167,7 +171,11 @@ export function WorkspaceFrame() {
     <ExperienceShellStyles />
     <div className="product">
       <Suspense fallback={null}>
-        <WorkspaceCommandHeader tabs={tabs} attention={alerts.faults} settingsAlert={alerts.settings} modules={moduleChoices}
+        {standalone ? <ShellHomeBar active={null} attention={alerts.faults} settingsAlert={alerts.settings} onFault={openFault}
+          onNavigate={target => {
+            if (target === "workspace") command({ kind: "home" });
+            else goHomeTo(target === "home" ? "talyx:shell-home" : "talyx:shell-community");
+          }} /> : <WorkspaceCommandHeader tabs={tabs} attention={alerts.faults} settingsAlert={alerts.settings} modules={moduleChoices}
           onCommunity={() => goHomeTo("talyx:shell-community")} onFault={openFault} addWorkspace={launcher} onOpenLauncher={() => setLauncherOpen(true)}
           name={workspace.name} saving={saving} nameMode={nameMode} nameInput={nameInput} onBack={() => goHomeTo("talyx:shell-home")}
           onError={message => say(message, true)} onNotice={message => say(message)} workspaceId={workspaceId} onSelectWorkspace={selectTab}
@@ -178,7 +186,7 @@ export function WorkspaceFrame() {
           }}
           onAddModule={openModulePicker} onAddModuleKind={panels.addModule} onSave={saveFromUser}
           onStartRename={() => { setNameInput(workspace.name); setNameMode("rename"); }}
-          onNameInput={setNameInput} onCommitName={commitName} onCancelName={() => setNameMode(null)} />
+          onNameInput={setNameInput} onCommitName={commitName} onCancelName={() => setNameMode(null)} />}
       </Suspense>
       <ModuleMenu anchor={moduleMenu} modules={moduleChoices} onOpenChange={open => { if (!open) setModuleMenu(null); }} onPick={panels.addModule} />
       <ShellConfirm open={panelConfirm !== null} title={panelConfirm?.title ?? ""} confirm={t("Close")}
@@ -205,7 +213,10 @@ export function WorkspaceFrame() {
                       return change(current, { panels: current.panels.map(item => item.id === panel.id ? { ...item, state } : item) }, how);
                     })}
                     registerState={(id, read) => { if (read) readers.current.set(id, read); else readers.current.delete(id); }} />}
-                  onActivatePanel={panels.activatePanel} onRemovePanel={panels.removePanel} onRequestRemovePanel={panels.requestPanelClose}
+                  onActivatePanel={panels.activatePanel} onRemovePanel={panels.removePanel} onRequestRemovePanel={id => {
+                    if (standalone && id === workspaceId + "-main") { goHomeTo("talyx:shell-home"); return false; }
+                    return panels.requestPanelClose(id);
+                  }}
                   onLayoutChange={(dockLayout, source) => commit(current => change(current, { dockLayout }, { derived: source === "panel-sync" }))}
                   registerLayoutReader={reader => { layoutReader.current = reader; }}
                   onAddModule={openModulePicker} modules={moduleChoices} onAddModuleKind={panels.addModule} />

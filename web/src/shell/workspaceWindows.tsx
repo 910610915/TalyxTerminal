@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { TxToastProvider, useTxToast, type Json } from "@talyx/sdk";
 import type { Platform } from "@talyx/sdk";
 import type { WorkspaceState } from "./workspaceChanges";
@@ -13,11 +13,14 @@ type OpenRecord = Platform.OpenRecord;
 /** An open workspace as the Host lists it; `presentation` is what its frame keeps there (its unsaved state). */
 export type OpenWorkspace = Omit<OpenRecord, "presentation"> & { presentation?: WorkspaceState | null };
 /** Where a notification leads: a panel of its sender, in a workspace. */
+export const OpenWorkspacesContext = createContext<OpenWorkspace[]>([]);
 export interface PanelNavigation { workspaceId: string; panel: string; state: Json }
 /** What the home window asks of a frame. */
-export type FrameRequest = { workspaceAction?: "status" | "save"; name?: string; notificationNavigation?: PanelNavigation; stash?: boolean; flush?: boolean };
+export type FrameRequest = { chartTarget?: string; workspaceAction?: "status" | "save"; name?: string; notificationNavigation?: PanelNavigation; stash?: boolean; flush?: boolean };
 export type Command = { kind: "open"; snapshotId: string | null; name: string; presentation: WorkspaceState | null }
   | { kind: "select" | "new-window" | "close" | "ready" | "detach"; id: string }
+  | { kind: "chart-sheet"; id: string; chartTarget: string }
+  | { kind: "delete-saved"; id: string; snapshotId: string; revision: string }
   | { kind: "dirty"; id: string; dirty: boolean }
   | { kind: "home" | "list" | "changed" };
 export const workspaceWindowChannel = "talyx-workspace-window";
@@ -56,7 +59,7 @@ function WorkspaceWindowsBody({ home }: { home: ReactNode }) {
   return <>
     <WorkspaceCloseFlow ref={closeFlow} onClosing={id => controller.removeFrame(id)} onClosed={() => controller.refresh().then(() => undefined)}
       onError={reason => controller.fail(reason)} onWorkspaceAction={(id, action, name) => controller.request(id, { workspaceAction: action, ...(name ? { name } : {}) })} />
-    <div hidden={view.active !== null}>{home}</div>
+    <div hidden={view.active !== null}><OpenWorkspacesContext.Provider value={view.opened}>{home}</OpenWorkspacesContext.Provider></div>
     {view.owned.map(id => {
       const url = new URL(location.href); url.searchParams.set("workspaceId", id); url.searchParams.set("workspaceFrame", "1"); url.hash = "";
       return <iframe key={id} ref={frame => controller.frame(id, frame)}

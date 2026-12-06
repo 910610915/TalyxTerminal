@@ -1,5 +1,5 @@
 import {useEffect, useState} from "react";
-import {TxButton, TxInput, TxTabs, type ModuleContext} from "@talyx/sdk";
+import {TxButton, TxInput, TxTabs, type Json, type ModuleContext} from "@talyx/sdk";
 import {createClient, type IntelligenceResult, type IntelligenceSection, type IntelligenceRow} from "../public/ts/types";
 
 const tabs = ["市场涨什么", "全网聊什么", "主力买什么", "资金跟踪"];
@@ -88,8 +88,12 @@ export function StockIntelligence({ctx,symbol,asOf,flowsOnly=false}: {ctx:Module
   </div>;
 }
 
-export function IntelligencePanel({ctx}: {ctx:ModuleContext}) {
-  const [tab,setTab] = useState(tabs[0]), [symbol,setSymbol] = useState(""), [draft,setDraft]=useState(""),[issue,setIssue]=useState("");
+export function IntelligencePanel({ctx, initial, onChange}: {ctx:ModuleContext; initial:Json; onChange:(state:Json)=>void}) {
+  const saved = initial && typeof initial === "object" && !Array.isArray(initial) ? initial : {};
+  const [tab,setTab] = useState(typeof saved.tab === "string" && tabs.includes(saved.tab) ? saved.tab : tabs[0]);
+  const [symbol,setSymbol] = useState(typeof saved.symbol === "string" ? saved.symbol : "");
+  const [draft,setDraft] = useState(symbol), [issue,setIssue]=useState("");
+  useEffect(() => { onChange({tab, symbol}); }, [onChange, tab, symbol]);
   const {data,error} = useFeed(ctx);
   const follow=(s:string)=>{setSymbol(s);setDraft(s);setIssue("");setTab(tabs[3]);};
   const current = tab===tabs[0]?["sectors"]:tab===tabs[1]?["hot","trends","headlines"]:["buyers"];

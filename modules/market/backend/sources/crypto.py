@@ -271,6 +271,28 @@ class CryptoSource(Source):
         self.files = {"binance": binance_files.BinanceFiles(self), "bybit": bybit_files.BybitFiles(self),
                       "gate": gate_files.GateFiles(self), "okx": okx_files.OkxFiles(self)}
 
+    async def probe(self, source_id: str):
+        """Check a public spot price without loading all spot and derivatives instruments."""
+        if source_id == "binance":
+            data = await self.egress.json(source_id, network.BINANCE_SPOT_DATA_API + "/ticker/price",
+                                          params={"symbol": "BTCUSDT"})
+            price = data.get("price") if isinstance(data, dict) and data.get("symbol") == "BTCUSDT" else None
+        elif source_id == "okx":
+            data = await self.egress.json(source_id, "https://www.okx.com/api/v5/market/ticker",
+                                          params={"instId": "BTC-USDT"})
+            rows = data.get("data") if isinstance(data, dict) and data.get("code") == "0" else None
+            ticker = rows[0] if isinstance(rows, list) and len(rows) == 1 else None
+            price = ticker.get("last") if isinstance(ticker, dict) and ticker.get("instId") == "BTC-USDT" else None
+        else:
+            return NotImplemented  # Keep the registered venue's standard historical sample.
+        try:
+            value = float(price)
+        except (TypeError, ValueError, OverflowError):
+            value = 0.0
+        if not np.isfinite(value) or value <= 0:
+            raise MarketError("no_data", t("No quote returned for {symbol}", symbol="BTC/USDT"), source_id=source_id)
+        return value
+
     async def describe(self, source_id: str) -> dict:
         venue = VENUES[source_id]
         scope = {"venues": [source_id]}

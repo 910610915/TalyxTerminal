@@ -218,7 +218,7 @@ export type HomeBarTarget = "home" | "workspace" | "community";
 /** Home, Workspaces and Community, and News as a place that isn't open yet. The same bar as a workspace's (height, mark, edges, right end), so going
     into a workspace doesn't move it; the places are the same glass capsule, centered. */
 export function ShellHomeBar({ active, attention, settingsAlert, onNavigate, onFault }: {
-  active: HomeBarTarget;
+  active: HomeBarTarget | null;
   attention: ShellAttention[];
   settingsAlert: boolean;
   onNavigate: (target: HomeBarTarget) => void;

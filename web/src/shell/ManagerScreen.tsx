@@ -10,7 +10,8 @@ import { openWorkspaceFolder } from "./shellChrome";
 import type { CatalogPhase, SavedWorkspace } from "./savedWorkspaces";
 import { ModuleIcon } from "./ModuleIcon";
 import { moduleLine, savedWhen, type LayoutTile } from "./workspaceSummary";
-import { workspaceWindowChannel, workspaceWindowCommand, type OpenWorkspace } from "./workspaceWindows";
+import type { WorkspaceEntry as Row } from "./workspaceCatalog";
+import { workspaceWindowCommand } from "./workspaceWindows";
 import "./ManagerScreen.css";
 
 /* All workspaces: a list in the manner of saved layouts. Each row starts with a small sketch of the
@@ -19,14 +20,6 @@ import "./ManagerScreen.css";
    duplicate, show its folder, delete). */
 
 type Sort = "modified" | "name";
-
-interface Row {
-  item: SavedWorkspace;
-  /** Null for a record saved before workspaces carried their layout summary. */
-  tiles: LayoutTile[] | null;
-  /** The open workspace it is (its folder can be shown), or null. */
-  openId: string | null;
-}
 
 const percent = (value: number) => `${value * 100}%`;
 
@@ -42,10 +35,10 @@ function Sketch({ tiles }: { tiles: LayoutTile[] | null }) {
 }
 
 export interface ManagerScreenProps {
-  saved: SavedWorkspace[];
+  entries: Row[];
   phase: CatalogPhase;
   error: string | null;
-  onOpen: (item: SavedWorkspace) => void;
+  onOpen: (item: Row) => void;
   onCreate: () => void;
   onRetry: () => void;
   onRename: (item: SavedWorkspace) => void;
@@ -58,24 +51,12 @@ export default function ManagerScreen(props: ManagerScreenProps) {
   </TxRoot>;
 }
 
-function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRename, onDelete }: ManagerScreenProps) {
+function WorkspacePage({ entries: all, phase, error, onOpen, onCreate, onRetry, onRename, onDelete }: ManagerScreenProps) {
   const toast = useTxToast();
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<Sort>("modified");
-  const [open, setOpen] = useState<OpenWorkspace[]>([]);
   const [desktop, setDesktop] = useState<TalyxDesktop | undefined>();
 
-  // Which saved workspaces are open: the home window lists them, and says again whenever the list changes.
-  useEffect(() => {
-    let live = true;
-    void workspaceWindowCommand({ kind: "list" }).then(records => { if (live) setOpen(records); }, () => undefined);
-    const receive = (event: MessageEvent) => {
-      if (event.origin === location.origin && event.data?.channel === workspaceWindowChannel && Array.isArray(event.data.opened) && !event.data.requestId)
-        setOpen(event.data.opened);
-    };
-    window.addEventListener("message", receive);
-    return () => { live = false; window.removeEventListener("message", receive); };
-  }, []);
   useEffect(() => {
     const host = window.top!;
     const ready = () => setDesktop(host.talyxDesktop);
@@ -84,23 +65,16 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
     return () => host.removeEventListener("talyx-desktop-ready", ready);
   }, []);
 
-  const all = useMemo<Row[]>(() => {
-    if (phase !== "ready") return [];
-    return saved.map((item): Row => ({
-      item, tiles: item.summary?.tiles ?? null, openId: open.some(record => record.workspaceId === item.workspaceId) ? item.workspaceId : null,
-    }));
-  }, [saved, open, phase]);
-
   const shown = useMemo(() => {
     const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     return all
-      .filter(row => words.every(word => `${row.item.name} ${row.tiles ? moduleLine(row.tiles) : ""}`.toLowerCase().includes(word)))
+      .filter(row => words.every(word => `${row.name} ${row.tiles ? moduleLine(row.tiles) : ""}`.toLowerCase().includes(word)))
       .sort(sort === "name"
-        ? (a, b) => a.item.name.localeCompare(b.item.name, undefined, { sensitivity: "base", numeric: true })
-        : (a, b) => b.item.savedAt.localeCompare(a.item.savedAt));
+        ? (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true })
+        : (a, b) => (b.saved?.savedAt ?? "").localeCompare(a.saved?.savedAt ?? ""));
   }, [all, query, sort]);
 
-  const duplicate = async ({ item }: Row) => {
+  const duplicate = async (item: SavedWorkspace) => {
     try {
       const copy = await platformRuntime().platform["workspace.copy"]({ workspaceId: item.workspaceId });
       onRetry();
@@ -110,20 +84,25 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
     }
   };
 
-  const showFolder = async ({ item, openId }: Row) => {
-    try { await openWorkspaceFolder(openId!); }
+  const showFolder = async (item: Row) => {
+    try { await openWorkspaceFolder(item.workspaceId); }
     catch (reason) {
       toast({ title: t("Couldn't show the folder of {name}", { name: item.name }), detail: reason instanceof Error ? reason.message : String(reason), tone: "failed" });
     }
   };
 
-  const menu = (row: Row): TxMenuItem[] => [
-    { id: "open", label: t("Open"), icon: "external", onSelect: () => onOpen(row.item) },
-    { id: "rename", label: t("Rename"), icon: "edit", onSelect: () => onRename(row.item) },
-    { id: "duplicate", label: t("Duplicate"), icon: "copy", onSelect: () => void duplicate(row) },
-    ...(desktop && row.openId ? [{ id: "folder", label: t("Show folder"), icon: "folder" as const, onSelect: () => void showFolder(row) }] : []),
-    { id: "delete", label: t("Delete"), icon: "trash", tone: "danger", separated: true, onSelect: () => onDelete(row.item) },
-  ];
+  const menu = (row: Row): TxMenuItem[] => {
+    const item = row.saved;
+    const items: TxMenuItem[] = [{ id: "open", label: t("Open"), icon: "external", onSelect: () => onOpen(row) }];
+    if (item) items.push(
+      { id: "rename", label: t("Rename"), icon: "edit", onSelect: () => onRename(item) },
+      { id: "duplicate", label: t("Duplicate"), icon: "copy", onSelect: () => void duplicate(item) });
+    if (desktop && row.open) items.push({ id: "folder", label: t("Show folder"), icon: "folder", onSelect: () => void showFolder(row) });
+    if (item) items.push({ id: "delete", label: t("Delete"), icon: "trash", tone: "danger", separated: true, onSelect: () => onDelete(item) });
+    else items.push({ id: "close", label: t("Close workspace"), icon: "close", separated: true,
+      onSelect: () => { void workspaceWindowCommand({ kind: "close", id: row.workspaceId }).catch(reason => toast({ title: String(reason), tone: "failed" })); } });
+    return items;
+  };
 
   const nothingSaved = phase === "ready" && !error && all.length === 0;
 
@@ -167,22 +146,22 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
               </div>}
               {phase === "ready" && error && <TxAlert title={t("Some saved workspaces could not be read")}>{error}</TxAlert>}
               {shown.map(row => {
-                const when = savedWhen(row.item.savedAt);
-                return <div key={row.item.snapshotId} className="ws-row" role="row">
-                  <button type="button" className="ws-hit" aria-label={t("Open {name}", { name: row.item.name })} onClick={() => onOpen(row.item)} />
+                const when = row.saved && savedWhen(row.saved.savedAt);
+                return <div key={row.workspaceId} className="ws-row" role="row">
+                  <button type="button" className="ws-hit" aria-label={t("Open {name}", { name: row.name })} onClick={() => onOpen(row)} />
                   <Sketch tiles={row.tiles} />
                   <span className="ws-name" role="cell">
                     <span className="ws-name-line">
-                      <strong title={row.item.name}>{row.item.name}</strong>
-                      {row.openId && <span className="ws-open"><i />{t("Active")}</span>}
+                      <strong title={row.name}>{row.name}</strong>
+                      {row.open && <span className="ws-open"><i />{t("Active")}</span>}
                     </span>
                     <span className="ws-sub">{row.tiles ? moduleLine(row.tiles) : ""}</span>
                   </span>
-                  <span role="cell" className="ws-when" title={when.full}>{when.label}</span>
+                  <span role="cell" className="ws-when" title={when?.full}>{when?.label ?? t("Not saved")}</span>
                   <span role="cell" className="ws-actions">
-                    <TxButton size="sm" onClick={() => onOpen(row.item)}>{t("Open")}</TxButton>
-                    <TxMenu label={t("Actions for {name}", { name: row.item.name })} align="end" items={menu(row)}
-                      trigger={<TxIconButton size="sm" icon="more" label={t("More actions for {name}", { name: row.item.name })} />} />
+                    <TxButton size="sm" onClick={() => onOpen(row)}>{t("Open")}</TxButton>
+                    <TxMenu label={t("Actions for {name}", { name: row.name })} align="end" items={menu(row)}
+                      trigger={<TxIconButton size="sm" icon="more" label={t("More actions for {name}", { name: row.name })} />} />
                   </span>
                 </div>;
               })}

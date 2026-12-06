@@ -401,7 +401,9 @@ class SourceAdmin:
         source = entry.source
         custom = getattr(source, "probe", None)
         if custom is not None:
-            return await custom(source_id)
+            sample = await custom(source_id)
+            if sample is not NotImplemented:
+                return sample
         if "history" in entry.descriptor["supports"]:
             target = sample_target(entry, identity=self.market.identity)
             coverage = entry.coverage or await source.describe(source_id)

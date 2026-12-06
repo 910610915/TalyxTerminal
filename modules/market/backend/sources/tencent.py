@@ -288,6 +288,14 @@ class TencentSource(Source):
                 live="realtime"),
         ], concurrency=4, rpm=None)
 
+    async def probe(self, source_id: str) -> dict:
+        # The latest snapshot is also available when the exchange is closed.
+        text = await self._fetch_text(f"{self.quotes_url}sh600519")
+        item = parse_tencent_quotes(text).get("sh600519")
+        if not item or item["asOfNs"] is None or not np.isfinite(item["price"]):
+            raise MarketError("no_data", t("No quote returned for {symbol}", symbol="600519.SH"), source_id=source_id)
+        return item["quote"]
+
     async def _latest_trading_day(self, tcode: str) -> date | None:
         """Query the lightweight Tencent quote snapshot to determine the actual trading date of the tick feed."""
         text = await self._fetch_text(f"{self.quotes_url}{tcode}")

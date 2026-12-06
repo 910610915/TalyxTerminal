@@ -35,6 +35,7 @@ from modules.market.backend.sources.crypto import (
 )
 from modules.market.backend.sources.eastmoney import (
     EastmoneySource,
+    parse_bse_listings,
     parse_dragon_tiger,
     parse_margin,
     summarize_lhb_seats,
@@ -256,6 +257,38 @@ def test_ashare_price_limits_round_half_up_and_all_boards():
     assert hi is None and lo is None
 
 
+def test_quick_probes_validate_a_quote_without_loading_history(tmp_path):
+    async def run():
+        market = Market(None, tmp_path / "m")
+        valid = True
+        fields = [""] * 40
+        fields[3], fields[30] = "12.30", "20261204150000"
+
+        async def snapshot(url, params=None):
+            assert url.endswith("sh600519")
+            return 'v_sh600519="' + "~".join(fields) + '";' if valid else 'v_pv_none_match="1";'
+
+        async def ticker(source_id, url, *, params):
+            if source_id == "okx":
+                assert params == {"instId": "BTC-USDT"}
+                return {"code": "0", "data": [{"instId": "BTC-USDT", "last": "12" if valid else "0"}]}
+            assert source_id == "binance" and params == {"symbol": "BTCUSDT"}
+            return {"symbol": "BTCUSDT" if valid else "ETHUSDT", "price": "12"}
+
+        market.registry.entry("tencent").source._fetch_text = snapshot
+        market.egress.json = ticker
+        try:
+            for valid in (True, False):
+                for venue in ("tencent", "okx", "binance"):
+                    check = await market.admin.probe(venue)
+                    assert check["passed"] == int(valid)
+                    assert bool(check["failed"] or check["unreachable"]) != valid
+        finally:
+            await market.close()
+
+    asyncio.run(run())
+
+
 def test_tencent_real_samples_volume_turnover_and_ticks():
     raw_quotes = (SAMPLES_DEVPC / "tencent_quotes.txt").read_text(encoding="gb18030")
     parsed = parse_tencent_quotes(raw_quotes)
@@ -327,6 +360,38 @@ def test_eastmoney_real_samples_lhb_margin_known_at_and_rate_limit():
     assert float(m0["financingBalance"]) == pytest.approx(199276331.0)
     assert float(m0["lendingVolume"]) == pytest.approx(191982.0)
     assert datetime.fromtimestamp(int(m0["knownAt"]) / 1e9, tz=cst).isoformat().startswith("2026-12-02T15:00:00+08:00")
+
+
+def test_eastmoney_bse_catalog_reads_every_page(tmp_path):
+    async def run():
+        market = Market(None, tmp_path / "market")
+        em = market.registry.entry("eastmoney").source
+        pages = []
+
+        async def response(source, url, *, params, timeout):
+            assert params["filter"] == '(MARKET="北京证券交易所")'
+            page = int(params["p"])
+            pages.append(page)
+            return {"success": True, "result": {"currentpage": page, "nextpage": page == 1,
+                    "data": [{"SECUCODE": f"92000{page}.BJ", "SECURITY_NAME_ABBR": f"股票{page}"}]}}
+
+        market.egress.json = response
+        rows, cursor = await em.catalog("eastmoney", {}, "production", None)
+        assert pages == [1, 2] and cursor is None
+        assert [(r["code"], r["name"], r["mic"]) for r in rows] == [
+            ("920001.BJ", "股票1", "XBSE"), ("920002.BJ", "股票2", "XBSE")]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("result", [
+    None, {"currentpage": 1, "nextpage": False, "data": []},
+    {"currentpage": 2, "nextpage": False, "data": [{"SECUCODE": "920001.BJ", "SECURITY_NAME_ABBR": "股票"}]},
+    {"currentpage": 1, "nextpage": False, "data": [{"SECUCODE": "000001.SZ", "SECURITY_NAME_ABBR": "股票"}]},
+])
+def test_eastmoney_bse_catalog_rejects_invalid_page(result):
+    with pytest.raises(MarketError):
+        parse_bse_listings({"success": True, "result": result}, 1)
 
 
 def test_eastmoney_datacenter_rate_limiter_no_burst(tmp_path):

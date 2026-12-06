@@ -9,12 +9,13 @@ Rate-limit & timeout invariants:
   ``(date, code, explanation, tradeId)`` so multiple listing reasons on one day never collide,
   exact to 0.01 CNY, with ``knownAt = T+1 08:00 CST``.
 - Margin rows are exact to 1 CNY / 1 share, with ``knownAt = T+1 15:00 CST``.
-- BSE listing fallback follows ``push2.eastmoney.com`` -> ``push2delay.eastmoney.com`` 302 redirects.
+- BSE listings come from Eastmoney's exchange-filtered stock screener.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -28,7 +29,7 @@ from ..common import NS, MarketError
 from .base import Source, Target, coverage, row
 
 DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
-BSE_LIST_URL = "https://push2delay.eastmoney.com/api/qt/clist/get"
+STOCK_SELECTION_URL = "https://datacenter.eastmoney.com/stock/selection/api/data/get"
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _CENT = Decimal("0.01")
 _ONE = Decimal("1")
@@ -192,37 +193,35 @@ def parse_margin(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
-def parse_bse_listings(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """Parse Eastmoney BSE stock list (``push2delay``) into Market listing candidates."""
-    diff = ((payload or {}).get("data") or {}).get("diff")
-    if isinstance(diff, dict):
-        items = list(diff.values())
-    elif isinstance(diff, list):
-        items = diff
-    else:
-        return []
-    out: list[dict[str, Any]] = []
+def parse_bse_listings(payload: Any, page: int) -> tuple[list[dict[str, Any]], bool]:
+    error = MarketError("source_unavailable", t("{Source} sent data TALYX can't read", Source="Eastmoney"),
+                        source_id="eastmoney")
+    result = payload.get("result") if isinstance(payload, dict) and payload.get("success") is True else None
+    if not isinstance(result, dict) or result.get("currentpage") != page or not isinstance(result.get("nextpage"), bool):
+        raise error
+    items = result.get("data")
+    if not isinstance(items, list) or not items:
+        raise error
+    out = []
     for item in items:
-        if not isinstance(item, dict):
-            continue
-        code = str(item.get("f12") or "").strip()
-        name = str(item.get("f14") or "").strip()
-        if not code or not code.isdigit():
-            continue
-        if not code.startswith(("92", "8", "4")):
-            continue
+        code = item.get("SECUCODE") if isinstance(item, dict) else None
+        if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}\.BJ", code):
+            raise error
+        name = item.get("SECURITY_NAME_ABBR")
+        if not isinstance(name, str) or not name.strip():
+            raise error
         out.append({
             "type": "listing",
             "market": "CN",
-            "code": f"{code}.BJ",
-            "name": name or None,
+            "code": code,
+            "name": name.strip(),
             "assetClass": "equity",
             "securityType": "common_stock",
             "currency": "CNY",
             "mic": "XBSE",
             "calendarId": "XSHG",
         })
-    return out
+    return out, result["nextpage"]
 
 
 class EastmoneySource(Source):
@@ -241,7 +240,7 @@ class EastmoneySource(Source):
     }
 
     datacenter_url = DATACENTER_URL
-    bse_list_url = BSE_LIST_URL
+    bse_list_url = STOCK_SELECTION_URL
     datacenter_interval_seconds = 1.0  # strict 1 req/s, zero burst
     margin_timeout_seconds = 20.0      # >= 15s for 7M-row RPTA_WEB_RZRQ_GGMX
 
@@ -270,19 +269,26 @@ class EastmoneySource(Source):
 
     async def catalog(self, source_id: str, scope: dict, environment: str, cursor: str | None
                       ) -> tuple[list[dict], str | None]:
-        params = {
-            "pn": "1",
-            "pz": "500",
-            "po": "1",
-            "np": "1",
-            "fltt": "2",
-            "invt": "2",
-            "fid": "f12",
-            "fs": "m:0+t:81+s:2048",
-            "fields": "f12,f14",
-        }
-        payload = await self.egress.json(self.id, self.bse_list_url, params=params, timeout=20)
-        return parse_bse_listings(payload), None
+        page = 1
+        listings = []
+        seen: set[str] = set()
+        while True:
+            params = {
+                "type": "RPTA_APP_STOCKSELECT", "sty": "SECUCODE,SECURITY_NAME_ABBR",
+                "source": "SELECT_SECURITIES", "client": "WEB", "filter": '(MARKET="北京证券交易所")',
+                "st": "SECURITY_CODE", "sr": "1", "p": str(page), "ps": "500",
+            }
+            payload = await self.egress.json(self.id, self.bse_list_url, params=params, timeout=20)
+            rows, more = parse_bse_listings(payload, page)
+            for item in rows:
+                if item["code"] in seen:
+                    raise MarketError("source_unavailable", t("{Source} sent data TALYX can't read", Source="Eastmoney"),
+                                      source_id=self.id)
+                seen.add(item["code"])
+            listings.extend(rows)
+            if not more:
+                return listings, None
+            page += 1
 
     async def _dc_pages(self, base_params: dict[str, Any], *, timeout: float, max_pages: int = 100) -> list[dict[str, Any]]:
         """Fetch every page of a datacenter-web report using ``result.pages``."""

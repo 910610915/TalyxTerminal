@@ -30,7 +30,14 @@ export function useSavedWorkspaces() {
       setPhase("error"); setError(reason instanceof Error ? reason.message : String(reason));
     }
   }, []);
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    void refresh();
+    const changes = platformRuntime().bridge.subscribe("platform.workspace.changes", {}, event => {
+      if (!event || typeof event !== "object" || Array.isArray(event)) return;
+      if (event.kind === "saved" || event.kind === "deleted") void refresh();
+    });
+    return () => { void changes.then(subscription => subscription.close()); };
+  }, [refresh]);
   return { saved, phase, error, refresh };
 }
 
@@ -78,8 +85,7 @@ export function SavedWorkspaceDialogs({ rename, remove, onClose, onRenamed, onDe
     setBusy(true);
     try {
       // Tear down the open frame (if any) before deleting the workspace on the Host.
-      await workspaceWindowCommand({ kind: "detach", id: item.workspaceId }).catch(() => undefined);
-      await platformRuntime().platform["workspace.delete"]({ snapshotId: item.snapshotId, expectedRevision: item.revision });
+      await workspaceWindowCommand({ kind: "delete-saved", id: item.workspaceId, snapshotId: item.snapshotId, revision: item.revision });
       onDeleted(item);
       onClose();
     } catch (reason) { say(t("Couldn't delete {name}: {reason}", { name: item.name, reason: detail(reason) }), true); }
