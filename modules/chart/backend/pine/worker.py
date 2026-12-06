@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from enum import Enum
@@ -261,6 +262,7 @@ class Instance(threading.Thread):
         self.no_scale = False  # indicator(scale=scale.none): its own scale, not shown
         self.format = "inherit"  # the script's indicator(format=...), which plots without their own take
         self.precision: int | None = None
+        self.calc_bars_count: int | None = None
         self.context = None
         self.needs: set[str] = set()  # other (symbol, timeframe) feeds, "SYMBOL@TF"
         self.stopped = False
@@ -336,7 +338,7 @@ class Instance(threading.Thread):
         yield LIVE_TRANSITION
         if self.forming is not None:
             # TradingView's dataset ends with the real-time bar: its barstate.islast output (drawings)
-            # is in the replace, its row follows as the update.
+            # is in the replace, its row follows as the update (marked initial so watchdog doesn't double-pop).
             bar, self.forming = self.forming, None
             if self.range is not None:
                 self.range.bar(bar["time"])
@@ -347,17 +349,38 @@ class Instance(threading.Thread):
                 self.times.append(bar["time"])
                 self.read_row(lib._plot_data)
                 update = self.columns("update")
+                update["initial"] = True
             emit(replace, self)  # written outside the engine lock: other instances keep stepping
             emit(update, self)
         else:
             with runner_context.inside(self.context):
                 replace = self.columns("replace")
             emit(replace, self)
+        # Drain any bars queued during warmup and coalesce consecutive forming ticks
+        # so the worker doesn't replay hundreds of stale ticks accumulated while warming up.
+        backlog: deque[tuple[dict, bool, int | None, int]] = deque()
         while True:
-            item = self.queue.get()
-            if item is _STOP:
+            try:
+                queued_item = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            if queued_item is _STOP:
                 return
-            bar, closed, seq = item
+            q_bar, q_closed, q_seq = queued_item
+            if not q_closed and backlog and not backlog[-1][1]:
+                _, _, _, prev_skipped = backlog[-1]
+                backlog[-1] = (q_bar, False, q_seq, prev_skipped + 1)
+            else:
+                backlog.append((q_bar, q_closed, q_seq, 0))
+        while True:
+            if backlog:
+                bar, closed, seq, skipped = backlog.popleft()
+            else:
+                item = self.queue.get()
+                if item is _STOP:
+                    return
+                bar, closed, seq = item
+                skipped = 0
             if self.range is not None:
                 self.range.bar(bar["time"])
             intrabars.closing(bar["time"], bar["closeTime"])
@@ -369,8 +392,10 @@ class Instance(threading.Thread):
                 message = self.columns("append" if closed else "update")
                 if not closed and seq is not None:
                     message["seq"] = seq
+                if skipped:
+                    message["skipped"] = skipped
             emit(message, self)
-            self.done += 1
+            self.done += 1 + skipped
 
     def give_way(self) -> None:
         """Between history slices: real-time bars waiting elsewhere are handled first (the lock
@@ -412,6 +437,8 @@ class Instance(threading.Thread):
                 self.no_scale = runner.script.scale is lib.scale.none
                 self.format = str(runner.script.format)
                 self.precision = runner.script.precision
+                raw_calc_bars = getattr(runner.script, "calc_bars_count", None)
+                self.calc_bars_count = int(raw_calc_bars) if isinstance(raw_calc_bars, int) and raw_calc_bars > 0 else None
                 # Every context's child follows the chart's observations (TALYX's patch).
                 modules = [runner.script_module, *(sys.modules[main.__module__] for _title, main
                                                   in script._registered_libraries if main.__module__ in sys.modules)]
@@ -446,7 +473,8 @@ class Instance(threading.Thread):
             return  # the run stops at the limit in ``need``
         for item in pairs:
             if f"{item.symbol}@{item.timeframe}" not in READY:
-                emit({"id": self.instance_id, "op": "need", "symbol": item.symbol, "timeframe": item.timeframe}, self)
+                emit({"id": self.instance_id, "op": "need", "symbol": item.symbol, "timeframe": item.timeframe,
+                      **({"calc_bars_count": self.calc_bars_count} if self.calc_bars_count else {})}, self)
 
     def need(self, symbol: str, timeframe: str) -> None:
         """Another symbol's or timeframe's bars, when PyneCore resolves a context: Chart is asked
@@ -459,7 +487,8 @@ class Instance(threading.Thread):
         self.needs.add(key)
         with _feeds:
             FAILED.pop(key, None)
-        emit({"id": self.instance_id, "op": "need", "symbol": symbol, "timeframe": timeframe}, self)
+        emit({"id": self.instance_id, "op": "need", "symbol": symbol, "timeframe": timeframe,
+              **({"calc_bars_count": self.calc_bars_count} if self.calc_bars_count else {})}, self)
         deadline = time.monotonic() + NEED_SECONDS
         with unlocked(), _feeds:
             while key not in READY:

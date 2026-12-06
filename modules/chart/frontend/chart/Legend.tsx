@@ -65,7 +65,6 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
   const [stalled, stall] = useState(false);
   const connecting = status?.state === "connecting" || status?.state === "recovering";
   const seriesKey = entry?.chart?.document.series.seriesId;
-  const barCount = entry?.feed.bars.time.length ?? 0;
   useEffect(() => {
     setInfoOpen(false);
     setFpOpen(false);
@@ -78,10 +77,10 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
     const age = Date.now() - status!.since;
     const timers: ReturnType<typeof setTimeout>[] = [];
     if (quiet) timers.push(setTimeout(() => show(quiet), Math.max(0, 3000 - age)));
-    // Still not live after 30 s with no bars loaded: most likely the network or proxy, which the user can act on.
-    if (connecting && barCount === 0) timers.push(setTimeout(() => stall(true), Math.max(0, 30_000 - age)));
+    // Still not live after 30 s (even when cached bars are shown): most likely the network or proxy, which the user can act on.
+    if (connecting) timers.push(setTimeout(() => stall(true), Math.max(0, 30_000 - age)));
     return () => timers.forEach(clearTimeout);
-  }, [quiet, connecting, status?.since, barCount]);
+  }, [quiet, connecting, status?.since]);
   if (!entry?.chart) return null;
   const { document } = entry.chart, feed = entry.feed, bars = feed.bars;
   const count = bars.time.length;
@@ -102,15 +101,15 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
       .catch(() => undefined)
       .finally(() => setRemedyBusy(false));
   };
-  // A series that stopped always says why; once live/loaded with bars, stale network_unreachable notices clear immediately.
+  // A series that stopped or stalled always says why, even when cached historical bars are already on screen.
   const healthy = status?.state === "live" || status?.state === "delayed" || status?.state === "history_only" || status?.state === "market_closed";
   const sourceFailure = problem && (
     status?.state === "failed"
     || problem.program
     || problem.remedy
-    || (!healthy && count === 0 && problem.code === "network_unreachable")
+    || (!healthy && (count === 0 || stalled) && problem.code === "network_unreachable")
   ) ? problem : null;
-  const unreachable = !healthy && count === 0 && stalled && connecting ? t("Can't reach {Source}. Check your network or proxy.", { Source: document.instrument.venueName ?? document.instrument.venueId }) : "";
+  const unreachable = !healthy && stalled && connecting ? t("Can't reach {Source}. Check your network or proxy.", { Source: document.instrument.venueName ?? document.instrument.venueId }) : "";
   const issue = sourceFailure?.message || unreachable || (entry.error ? t("That didn't go through") : "");
   const details = [...new Set([sourceFailure?.message, entry.error && t("That didn't go through"), shown === quiet && quiet].filter(Boolean))];
   const more = details.length > 1 ? <TxButton variant="quiet" size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>+{details.length - 1}</TxButton> : null;
@@ -313,12 +312,14 @@ function IndicatorRow({ ctx, panelId, chartId, entry, indicator, index, precisio
       { id: "down", label: t("Move down"), icon: "arrow-down", onSelect: () => void commit(ctx, chartId, [{ type: "indicator.reorder", id: indicator.id, direction: 1 }]) },
     ]} trigger={<TxIconButton size="sm" icon="more" label={t("More")} />} />
   </span>;
+  const calculating = indicator.visible && !error && !isHeatmap && (!data || (!data.received && data.meta.length === 0));
   // TradingView: the actions appear after the name on hover; the values follow and drop first when the chart is narrow.
   return <div className="chart-legend-row chart-legend-indicator chart-legend-fit" data-hidden={!indicator.visible}>
     <span className="chart-legend-head"><span className="chart-legend-name">{displayName}{showArguments && inputs ? ` ${inputs}` : ""}</span></span>
     {actions}
     {error ? <span className="chart-legend-error" title={error.message}>{error.message}</span>
       : heatmapNote ? <span className="chart-muted chart-of-note">{heatmapNote}</span>
+      : calculating ? <span className="chart-muted chart-of-note">{t("Calculating…")}</span>
       : <>
           {showValues && indicator.visible && index >= 0 && <span className="chart-legend-values">{plots.map(meta => {
             const rawVal = data!.values[meta.id]?.[index];

@@ -126,6 +126,9 @@ def real_market_egress(request, monkeypatch):
         return
     from modules.market.backend import network
 
+    real = getattr(network, "_real_for_tests", None)
+    if real is None:
+        return
     for name in ("request", "probe", "websocket"):
-        monkeypatch.setattr(network.Egress, name, network._real_for_tests[name])
-    monkeypatch.setattr(network, "ccxt_client", network._real_for_tests["ccxt_client"])
+        monkeypatch.setattr(network.Egress, name, real[name])
+    monkeypatch.setattr(network, "ccxt_client", real["ccxt_client"])

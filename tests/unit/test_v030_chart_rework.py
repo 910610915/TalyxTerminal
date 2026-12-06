@@ -256,6 +256,8 @@ def test_p1_9_footprint_alert_rejects_weekly_pauses_on_unsupported_and_tap_dedup
             rebase=lambda: None,
             observe=lambda ts, closed, seq=None: observed.append((ts, closed)),
             on_indicator_error=lambda code, msg: None,
+            alerts=SimpleNamespace(source_changed_for=lambda *_: None),
+            alert_id="a1",
         )
         tap = alerting.Tap(watching, {"kind": "indicator", "definition": {"source": "builtin", "id": "delta"}, "output": "delta"})
         tap({"op": "replace", "time": [1000, 2000], "values": {"delta": [10.0, 20.0]}})

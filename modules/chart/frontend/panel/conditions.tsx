@@ -2,6 +2,7 @@ import { indicatorLabel } from "../indicatorText";
 import { t } from "../i18n";
 /* One condition, as alerts and screens write it (TradingView's alert condition row): a source, the operator, what it is
    compared with (another source or a value, or a channel's two bounds), or an amount within some bars. */
+import { useEffect, useState } from "react";
 import { TxInput, TxSelect } from "@talyx/sdk";
 import type { ChartEntry } from "../store";
 import type { CatalogEntry, Condition, ConditionOp, Operand } from "../wire";
@@ -70,19 +71,79 @@ export function indicatorSources(entry: ChartEntry, catalog: CatalogEntry[] | nu
   return sources;
 }
 
-const keyOf = (operand: Operand | null | undefined, sources: Sources) =>
-  !operand || operand.kind === "value" ? "value" : [...sources].find(([, item]) => JSON.stringify(item.operand) === JSON.stringify(operand))?.[0] ?? "value";
+/** Canonical comparison key for operands so param key order or missing defaults never break matching. */
+export function canonicalOperandKey(operand: Operand): string {
+  if (operand.kind === "price") return `price:${operand.field}`;
+  if (operand.kind === "value") return `value:${operand.value}`;
+  if (operand.kind === "drawing") return `drawing:${operand.chartId}/${operand.drawingId}`;
+  const sortedParams = Object.keys(operand.params ?? {})
+    .filter(key => operand.params[key] !== undefined && operand.params[key] !== null)
+    .sort()
+    .map(key => [key, operand.params[key]]);
+  const tail = operand.kind === "alertcondition" ? operand.condition : operand.output;
+  return JSON.stringify([operand.kind, operand.definition.source, operand.definition.id, tail, sortedParams]);
+}
+
+export function matchOperandSource(operand: Operand | null | undefined, sources: Sources): string {
+  if (!operand || operand.kind === "value") return "value";
+  const targetKey = canonicalOperandKey(operand);
+  const exact = [...sources].find(([, item]) => canonicalOperandKey(item.operand) === targetKey);
+  if (exact) return exact[0];
+  // Fallback: match same indicator/output/condition if only omitted default params differ.
+  if (operand.kind === "indicator" || operand.kind === "alertcondition") {
+    const loose = [...sources].find(([, item]) => {
+      const other = item.operand;
+      if (other.kind !== operand.kind) return false;
+      if (other.definition.source !== operand.definition.source || other.definition.id !== operand.definition.id) return false;
+      const sameOutput = operand.kind === "alertcondition"
+        ? other.kind === "alertcondition" && other.condition === operand.condition
+        : other.kind === "indicator" && other.output === operand.output;
+      if (!sameOutput) return false;
+      const a = operand.params ?? {}, b = other.params ?? {};
+      const sharedKeys = Object.keys(a).filter(k => k in b && a[k] !== undefined && b[k] !== undefined);
+      return sharedKeys.every(k => a[k] === b[k]);
+    });
+    if (loose) return loose[0];
+  }
+  return "value";
+}
+
+export function NumericDraftInput({ value, onCommit, min, max, integer, ariaLabel, suffix }: {
+  value: number; onCommit(next: number): void; min?: number; max?: number; integer?: boolean; ariaLabel: string; suffix?: string;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => {
+    const parsed = Number(draft);
+    if (draft === "" || !Number.isFinite(parsed) || parsed !== value) setDraft(String(value));
+  }, [value]);
+  return <TxInput numeric type="number" step={integer ? 1 : "any"} min={min} max={max} aria-label={ariaLabel} suffix={suffix} value={draft}
+    onChange={event => {
+      const raw = event.target.value;
+      setDraft(raw);
+      if (raw.trim() === "" || raw === "-" || raw === "." || raw === "-.") return;
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed)) return;
+      const next = integer ? Math.round(parsed) : parsed;
+      const clamped = max !== undefined ? Math.min(max, next) : next;
+      if (min === undefined || clamped >= min) onCommit(clamped);
+    }}
+    onBlur={() => {
+      const raw = draft.trim();
+      const next = Number(raw);
+      if (!raw || !Number.isFinite(next) || (min !== undefined && next < min) || (max !== undefined && next > max)) setDraft(String(value));
+    }} />;
+}
 
 /** The left side offers alertconditions too; a side compared against offers values instead. */
 function OperandPick({ label, sources, value, onChange, allowValue }: { label: string; sources: Sources; value: Operand | null; onChange(value: Operand): void; allowValue: boolean }) {
   if (allowValue) sources = new Map([...sources].filter(([, item]) => item.operand.kind !== "alertcondition"));
   return <div className="chart-style-row">
-    <TxSelect aria-label={label} value={keyOf(value, sources)} onChange={event => onChange(event.target.value === "value" ? { kind: "value", value: value?.kind === "value" ? value.value : 0 } : sources.get(event.target.value)!.operand)}>
+    <TxSelect aria-label={label} value={matchOperandSource(value, sources)} onChange={event => onChange(event.target.value === "value" ? { kind: "value", value: value?.kind === "value" ? value.value : 0 } : sources.get(event.target.value)!.operand)}>
       {allowValue && <option value="value">{t("Value")}</option>}
       {[...sources].map(([id, item]) => <option key={id} value={id}>{item.label}</option>)}
     </TxSelect>
-    {value?.kind === "value" && <TxInput numeric type="number" step="any" aria-label={t("{label} value", { label })} value={String(value.value)}
-      onChange={event => { const next = Number(event.target.value); if (event.target.value !== "" && Number.isFinite(next)) onChange({ kind: "value", value: next }); }} />}
+    {value?.kind === "value" && <NumericDraftInput value={value.value} ariaLabel={t("{label} value", { label })}
+      onCommit={next => onChange({ kind: "value", value: next })} />}
   </div>;
 }
 
@@ -110,9 +171,9 @@ export function ConditionFields({ condition, sources, last, onChange }: { condit
     {shape.right >= 1 && <OperandPick label={shape.right === 2 ? t("Upper bound") : t("Against")} sources={sources} value={condition.right ?? null} onChange={right => set({ right })} allowValue />}
     {shape.right === 2 && <OperandPick label={t("Lower bound")} sources={sources} value={condition.right2 ?? null} onChange={right2 => set({ right2 })} allowValue />}
     {shape.amount && <div className="chart-style-row">
-      <TxInput numeric type="number" step="any" aria-label={t("Amount")} value={String(condition.amount ?? 1)} onChange={event => set({ amount: Number(event.target.value) })} />
+      <NumericDraftInput value={condition.amount ?? 1} ariaLabel={t("Amount")} onCommit={amount => set({ amount })} />
       <span className="chart-muted">{t("within")}</span>
-      <TxInput numeric type="number" min={1} aria-label={t("Number of bars")} suffix={t("bars")} value={String(condition.bars ?? 1)} onChange={event => set({ bars: Math.max(1, Math.round(Number(event.target.value))) })} />
+      <NumericDraftInput value={condition.bars ?? 1} min={1} ariaLabel={t("Number of bars")} suffix={t("bars")} onCommit={bars => set({ bars: Math.max(1, Math.round(bars)) })} />
     </div>}
   </div>;
 }

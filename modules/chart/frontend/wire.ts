@@ -122,18 +122,27 @@ export type Operand =
 export type ConditionOp = "crossing" | "crossing_up" | "crossing_down" | "greater" | "less" | "entering_channel" | "exiting_channel" | "inside_channel" | "outside_channel" | "moving_up" | "moving_down" | "moving_up_percent" | "moving_down_percent" | "triggered";
 export interface Condition { left: Operand; op: ConditionOp; right?: Operand | null; right2?: Operand | null; amount?: number | null; bars?: number | null }
 export type Frequency = "once" | "once_per_bar" | "once_per_bar_close" | "once_per_minute";
+export interface AlertChannels {
+  toast: boolean;
+  sound: boolean;
+  mobile: boolean;
+  soundId?: string | null;
+  soundDuration?: number | null;
+  soundVolume?: number | null;
+}
 export interface AlertSpec {
   target: { kind: "series"; instrument: Instrument; series: SeriesId; chartId?: string | null } | { kind: "watchlist"; watchlistId: string; timeframe: string };
   conditions: Condition[]; frequency: Frequency; expiresAt?: number | null; message: string; name?: string | null;
-  channels: { toast: boolean; sound: boolean; mobile: boolean };
+  channels: AlertChannels;
 }
-export interface Reason { code: string; message: string }
-/** What a new alert's notification starts with; global (Settings › Notifications). Delivery is the platform's. */
-export interface AlertDefaults { toast: boolean; sound: boolean }
+export interface Reason { code: string; message: string; detail?: string | null; line?: number | null }
+/** What a new alert's notification starts with; global (Settings › Chart). Delivery is the platform's. */
+export interface AlertDefaults { toast: boolean; sound: boolean; soundId?: string; soundDuration?: number; soundVolume?: number }
 export interface Alert extends AlertSpec {
   id: string; revision: number; state: "active" | "paused" | "triggered" | "expired"; reason?: Reason | null; source?: Reason | null;
-  outdated: boolean; createdAt: number; lastFiredAt?: number | null; fireCount: number;
+  outdated: boolean; createdAt: number; updatedAt?: number | null; lastFiredAt?: number | null; fireCount: number;
 }
+export interface SoundEntry { id: string; name: string; builtin: boolean; duration: number }
 export interface Fired { id: string; alertId: string; at: number; barTime: number; instrumentId: string; symbol: string; message: string; value?: number | null; delivered: Record<string, "sent" | "failed"> }
 export interface Section { id: string; name: string; members: { instrument: Instrument }[] }
 export interface Watchlist { id: string; name: string; revision: number; sections: Section[] }
@@ -172,9 +181,16 @@ export interface Routes {
   "/indicators/reload": [Empty, Empty];
   "/alerts/create": [{ spec: AlertSpec }, Alert];
   "/alerts/update": [{ alertId: string; revision: number; spec: AlertSpec }, Alert];
+  "/alerts/update-latest": [{ alertId: string; revision: number }, Alert];
+  "/alerts/check-health": [Empty, Empty];
   "/alerts/state": [{ alertId: string; revision: number; state: "active" | "paused" }, Alert];
   "/alerts/delete": [{ alertId: string }, Empty];
   "/alerts/log": [{ alertId?: string; before?: number; limit?: number }, { events: Fired[]; next: number | null }];
+  "/sounds/list": [Empty, { sounds: SoundEntry[] }];
+  "/sounds/upload": [{ name: string; data: string }, SoundEntry];
+  "/sounds/delete": [{ soundId: string }, Empty];
+  "/sounds/preview": [{ soundId?: string | null; volume?: number; duration?: number }, Empty];
+  "/sounds/stop": [Empty, Empty];
   "/templates/save": [{ templateId?: string; kind: Template["kind"]; name: string; content: Record<string, unknown> }, Template];
   "/templates/delete": [{ templateId: string }, Empty];
 }

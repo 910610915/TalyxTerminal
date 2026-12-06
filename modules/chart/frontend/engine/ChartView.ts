@@ -210,8 +210,14 @@ export class ChartView implements DrawingSurface {
 
   private point(index: number) {
     const point = mainPoint(this.type, this.bars, index, this.options.colors, this.options.box);
+    if (this.type === "footprint" && this.footprintCanvasActive) return point;
     const color = this.barColorSources.size ? this.barColorAt(index) : null;
-    return color ? { ...point, color, wickColor: color, borderColor: color } : point;
+    if (!color) return point;
+    if (this.type === "hollow_candles") {
+      const rising = this.bars.close[index] >= this.bars.open[index];
+      return { ...point, color: rising ? this.options.colors.clear : color, wickColor: color, borderColor: color };
+    }
+    return { ...point, color, wickColor: color, borderColor: color };
   }
 
   /** The series' points are the applied rows: bars that came since are the next flush's (setting them here would put
@@ -362,6 +368,7 @@ export class ChartView implements DrawingSurface {
     if (next === this.footprintCanvasActive) return;
     this.footprintCanvasActive = next;
     this.applyMainFootprintVisibility();
+    if (this.barColorSources.size) this.main.setData(this.allPoints());
     this.syncMainPriceLineColor();
     this.overlays.updateMainLabels();
   }
@@ -402,7 +409,10 @@ export class ChartView implements DrawingSurface {
 
   /** Bars from `start` drawn again (their colours changed). */
   repaintBars(start: number): void {
-    for (let index = Math.max(this.firstRow, start); index < this.applied; index++) this.main.update(this.point(index));
+    const last = this.applied - 1;
+    for (let index = Math.max(this.firstRow, start); index < this.applied; index++) {
+      this.main.update(this.point(index), index < last);
+    }
   }
 
   barCount(): number { return this.applied; }

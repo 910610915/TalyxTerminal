@@ -342,7 +342,8 @@ class CryptoSource(Source):
         task = self._loading.get(key)
         if task is None or task.done():
             task = self._loading[key] = asyncio.create_task(self._load(venue, client, environment))
-        await task
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        await asyncio.shield(task)
         return client.markets
 
     async def _load(self, venue: str, client, environment: str) -> None:

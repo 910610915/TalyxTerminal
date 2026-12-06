@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import logging
 import uuid
 from pathlib import Path
@@ -10,6 +12,13 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from . import bars, exports, redirects, research
+from .alert_sound import (
+    DEFAULT_DURATION,
+    DEFAULT_SOUND_ID,
+    DEFAULT_VOLUME,
+    SoundLibrary,
+    SoundPlayer,
+)
 from .alerting import Alerts, Notifier
 from .charts import Charts
 from .feeds import Hub
@@ -24,7 +33,7 @@ from .workspace import Workspaces
 
 
 class ChartApp:
-    def __init__(self, ctx, data: Path, user_indicators: Path):
+    def __init__(self, ctx, data: Path, user_indicators: Path, user_sounds: Path | None = None):
         self.ctx = ctx
         self.defaults: dict[str, dict] = {}   # workspace → what its new alerts start with (Chart's settings)
         self.store = Store(data / "chart.db")
@@ -39,10 +48,14 @@ class ChartApp:
         self.workspaces = Workspaces(self.snapshot)
         self.charts = Charts(self.store, self.market, self.workspaces.publish, layer_store=self.layer_store)
         self.watchlists = Watchlists(self.market)
+        sounds_dir = user_sounds if user_sounds is not None else (user_indicators.parent / "module-files" / "chart" / "sounds")
+        self.sound_library = SoundLibrary(sounds_dir)
+        self.sound_player = SoundPlayer(self.sound_library)
         pins = Pins(self.catalog, data / "pinned_code")
         self.alerts = Alerts(self.store, self.hub, self.indicators, pins,
                              self.watchlists, self.charts,
-                             self.workspaces.publish, Notifier(ctx))
+                             self.workspaces.publish, Notifier(ctx, sound_player=self.sound_player),
+                             defaults_of=lambda ws: self.defaults.get(ws, AlertDefaults().model_dump()))
         self.flows: dict[tuple[str, str], list[ChartFlow]] = {}
         self.opening: dict[str, asyncio.Task] = {}
         self.platform_watches = []
@@ -77,9 +90,16 @@ class ChartApp:
         return self.workspaces.subscribe(workspace)
 
     async def read_alert_defaults(self, workspace: str) -> dict:
-        values = (await self.ctx.call("platform.settings.read", {"module": "chart", "keys": ["alertPopup", "alertSound"],
+        keys = ["alertPopup", "alertSound", "alertSoundId", "alertSoundDuration", "alertSoundVolume"]
+        values = (await self.ctx.call("platform.settings.read", {"module": "chart", "keys": keys,
                                                                  "workspaceId": workspace}))["values"]
-        self.defaults[workspace] = {"toast": values["alertPopup"]["value"], "sound": values["alertSound"]["value"]}
+        self.defaults[workspace] = {
+            "toast": values.get("alertPopup", {}).get("value", True),
+            "sound": values.get("alertSound", {}).get("value", True),
+            "soundId": values.get("alertSoundId", {}).get("value", DEFAULT_SOUND_ID),
+            "soundDuration": values.get("alertSoundDuration", {}).get("value", DEFAULT_DURATION),
+            "soundVolume": values.get("alertSoundVolume", {}).get("value", DEFAULT_VOLUME),
+        }
         return self.defaults[workspace]
 
     async def alert_defaults_changed(self, workspace: str) -> None:
@@ -269,6 +289,40 @@ class ChartApp:
     async def update_alert(self, workspace, body):
         return await self.alerts.update(workspace, body.alertId, body.revision, body.spec.model_dump())
 
+    async def update_alert_latest(self, workspace, body):
+        return await self.alerts.update_to_latest(workspace, body.alertId, body.revision)
+
+    async def check_alert_health(self, workspace, body):
+        await self.alerts.check_health_async(workspace)
+        return {}
+
+    async def list_sounds(self, workspace, body):
+        return {"sounds": await asyncio.to_thread(self.sound_library.list)}
+
+    async def upload_sound(self, workspace, body):
+        try:
+            raw = base64.b64decode(body.data, validate=True)
+        except (ValueError, binascii.Error):
+            raise ContractError("invalid_input", t("Invalid audio upload payload")) from None
+        return await asyncio.to_thread(self.sound_library.upload, body.name, raw)
+
+    async def delete_sound(self, workspace, body):
+        await asyncio.to_thread(self.sound_library.delete, body.soundId)
+        return {}
+
+    async def preview_sound(self, workspace, body):
+        self.sound_player.play(
+            body.soundId,
+            volume=body.volume / 100.0,
+            duration=float(body.duration),
+            fallback_default=False,
+        )
+        return {}
+
+    async def stop_sound(self, workspace, body):
+        self.sound_player.stop()
+        return {}
+
     async def set_alert_state(self, workspace, body):
         return self.alerts.set_state(workspace, body.alertId, body.revision, body.state)
 
@@ -283,11 +337,12 @@ class ChartApp:
         return {"folder": str(self.catalog.user_dir.resolve()), "entries": await self.catalog.entries()}
 
     def notify_indicators_changed(self) -> None:
-        """Broadcast catalog refresh and hot-reload changed user indicators on all open charts."""
+        """Broadcast catalog refresh, hot-reload open charts, and refresh alert outdated flags."""
         self.workspaces.publish_all({"type": "catalog"})
         for flows in list(self.flows.values()):
             for flow in list(flows):
                 flow.reload_indicators()
+        self.alerts.check_health()
 
     async def reload_indicators(self, workspace, body):
         self.notify_indicators_changed()
@@ -301,7 +356,10 @@ class ChartApp:
                 "/replay/start": self.start_replay, "/replay/step": self.step_replay, "/replay/stop": self.stop_replay,
                 "/indicators/catalog": self.catalog_entries, "/indicators/reload": self.reload_indicators,
                 "/alerts/create": self.create_alert, "/alerts/update": self.update_alert,
+                "/alerts/update-latest": self.update_alert_latest, "/alerts/check-health": self.check_alert_health,
                 "/alerts/state": self.set_alert_state, "/alerts/delete": self.delete_alert, "/alerts/log": self.alert_log,
+                "/sounds/list": self.list_sounds, "/sounds/upload": self.upload_sound,
+                "/sounds/delete": self.delete_sound, "/sounds/preview": self.preview_sound, "/sounds/stop": self.stop_sound,
                 "/templates/save": self.save_template, "/templates/delete": self.delete_template}
 
     def workspace_opened(self, workspace: str) -> None:
@@ -312,7 +370,13 @@ class ChartApp:
 
         async def opened():
             try:
-                await self.read_alert_defaults(workspace)
+                previous = self.defaults.get(workspace, AlertDefaults().model_dump())
+                try:
+                    loaded = await self.read_alert_defaults(workspace)
+                    if loaded != previous:
+                        self.workspaces.publish(workspace, {"type": "alert_defaults", "value": loaded})
+                except Exception as error:  # noqa: BLE001 -- settings read errors must never block workspace alerts
+                    logging.getLogger("talyx.chart").warning("Could not read alert defaults for %s: %s", workspace, error)
                 await redirects.apply(workspace, self)
                 if self.opening.get(workspace) is task:
                     self.alerts.workspace_opened(workspace)
@@ -359,6 +423,7 @@ class ChartApp:
             self.migration_task.cancel()
             await asyncio.gather(self.migration_task, return_exceptions=True)
         await self.alerts.close()
+        self.sound_player.close()
         await self.watchlists.close()
         await self.hub.close()
         await self.engine.close()

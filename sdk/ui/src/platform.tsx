@@ -703,6 +703,10 @@ message: string
  * Where clicking it leads (notifications.activated reports the click).
  */
 navigation?: (Navigation | null)
+/**
+ * Suppress Windows' default notification sound.
+ */
+silent?: boolean
 }
 export interface PanelId {
 panelId: string

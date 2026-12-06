@@ -313,6 +313,9 @@ export interface AlertChannels {
 toast?: (boolean | null)
 sound?: (boolean | null)
 mobile?: (boolean | null)
+soundId?: (string | null)
+soundDuration?: (number | null)
+soundVolume?: (number | null)
 }
 export interface AlertUpdate {
 op: "update"

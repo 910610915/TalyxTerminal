@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 
 from talyx_sdk.i18n import t
 
@@ -19,6 +20,7 @@ from .common import MarketError, now_ns
 from .live import BACKOFF, FATAL
 from .routing import in_worker
 
+log = logging.getLogger(__name__)
 MAX_RATE = 4.0
 GRACE = 10.0
 FRESH_NS = 15 * 10**9
@@ -33,6 +35,7 @@ class Feed:
         self.listeners: set[QuoteConsumer] = set()
         self.task: asyncio.Task | None = None
         self.closer: asyncio.Task | None = None
+        self.source_id: str | None = None
         self.started = 0
 
     def attach(self, consumer: QuoteConsumer) -> None:
@@ -66,6 +69,23 @@ class Feed:
         for consumer in tuple(self.listeners):
             consumer.changed(self.instrument["instrumentId"])
 
+    async def _handle_run_error(self, source_id: str, exc: Exception, attempt: int) -> bool:
+        market = self.hub.market
+        if not isinstance(exc, MarketError):
+            log.exception("Live quote feed %s failed", self.key)
+            exc = MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.",
+                                  Source=market.source_ref(source_id)["name"]),
+                              source_id=source_id)
+        self.set(self.quote if exc.code not in FATAL else None, exc.problem())
+        if exc.code in FATAL:
+            return True
+        delay = BACKOFF[min(attempt, len(BACKOFF) - 1)]
+        if exc.retry_at:
+            delay = max(delay, (exc.retry_at - now_ns()) / 1e9)
+        market.registry.unreached(source_id, exc, now_ns() + int(delay * 1e9))
+        await asyncio.sleep(delay)
+        return False
+
     async def run(self) -> None:
         market = self.hub.market
         ranked = market.registry.rank(self.instrument, "quotes")
@@ -73,11 +93,14 @@ class Feed:
             self.set(None, MarketError("unsupported", t("No source quotes {symbol}", symbol=self.instrument['symbol'])).problem())
             return
         source_id, row = ranked[0]
+        self.source_id = source_id
         entry = market.registry.entry(source_id)
-        target = await in_worker(market.data.target, self.instrument, self.environment, source_id)
+        target = None
         attempt = 0
         while True:
             try:
+                if target is None:
+                    target = await in_worker(market.data.target, self.instrument, self.environment, source_id)
                 if row.get("live", "none") != "none" and "live" in entry.descriptor["supports"]:
                     async for event in entry.source.live(source_id, target, "quotes", None):
                         if event["type"] == "subscribed":
@@ -88,7 +111,11 @@ class Feed:
                             market.registry.reached(source_id)
                             self.set(event["quote"], None)
                         elif event["type"] == "gap" and event.get("problem"):
-                            self.set(self.quote, event["problem"])
+                            problem = event["problem"]
+                            if problem["code"] in FATAL:
+                                self.set(None, problem)
+                                return
+                            self.set(self.quote, problem)
                     raise MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.", Source=market.source_ref(source_id)["name"]),
                                       source_id=source_id)
                 result = await market.registry.call(source_id, "quotes", [target], "rolling_24h")
@@ -96,17 +123,17 @@ class Feed:
                 self.set(item.get("quote"), item.get("problem"))
                 await asyncio.sleep(15)
             except asyncio.CancelledError:
-                raise
-            except MarketError as exc:
-                self.set(self.quote if exc.code not in FATAL else None, exc.problem())
-                if exc.code in FATAL:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling() > 0:
+                    raise
+                exc = MarketError("source_unavailable", t("Reconnecting…"), source_id=source_id)
+                if await self._handle_run_error(source_id, exc, attempt):
                     return
-                delay = BACKOFF[min(attempt, len(BACKOFF) - 1)]
-                if exc.retry_at:
-                    delay = max(delay, (exc.retry_at - now_ns()) / 1e9)
-                market.registry.unreached(source_id, exc, now_ns() + int(delay * 1e9))
                 attempt += 1
-                await asyncio.sleep(delay)
+            except Exception as exc:  # noqa: BLE001 - a live quote feed never dies silently
+                if await self._handle_run_error(source_id, exc, attempt):
+                    return
+                attempt += 1
 
 
 class QuoteConsumer:
@@ -144,10 +171,31 @@ class Quotes:
             feed = self.feeds[key] = Feed(self, key, instrument, environment)
         return feed
 
-    def retry_region_refusals(self) -> None:
+    def retry_region_refusals(self, source_id: str | None = None) -> None:
         for feed in self.feeds.values():
-            if feed.listeners and feed.problem and feed.problem.get("status") in (403, 451) and feed.task.done():
-                feed.task = asyncio.create_task(feed.run())
+            if not feed.listeners:
+                continue
+            if source_id is not None and feed.source_id != source_id:
+                continue
+            entry = self.market.registry.entries.get(feed.source_id) if feed.source_id else None
+            if source_id is None and entry is not None and entry.descriptor.get("localGateway"):
+                continue
+            region_refused = feed.problem and feed.problem.get("status") in (403, 451)
+            fatal_non_region = bool(feed.problem and feed.problem.get("code") in FATAL and not region_refused)
+            stuck = not fatal_non_region and (
+                feed.quote is None or feed.problem is not None or feed.task is None or feed.task.done()
+            )
+            if region_refused or stuck:
+                prev = feed.task
+                if prev is not None and not prev.done():
+                    prev.cancel()
+
+                async def _restart(old_task, runner):
+                    if old_task is not None and not old_task.done():
+                        await asyncio.gather(old_task, return_exceptions=True)
+                    await runner()
+
+                feed.task = asyncio.create_task(_restart(prev, feed.run))
 
     def open(self, params: dict):
         return self._items(params)

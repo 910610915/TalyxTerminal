@@ -31,6 +31,7 @@ from ..common import MarketError
 
 BACKOFF = (0.5, 1, 2, 5, 10, 30)
 PING = 6.0
+_CLOSED = object()
 
 
 class _Connection:
@@ -90,14 +91,21 @@ class _Connection:
                     events = self.pool.route(data)
                 except Exception:  # noqa: BLE001 - one bad frame does not end the stream
                     continue
-                self.first_message.set()
+                if not events or any(event.get("type") not in ("gap", "error") for _stream, event in events):
+                    self.first_message.set()
                 for stream, event in events:
-                    if stream not in self.streams:
+                    if stream == "*":
+                        targets = [s for s in self.streams if s not in self.delivered] or list(self.streams)
+                    elif stream in self.streams:
+                        targets = [stream]
+                    else:
                         continue
-                    if stream not in self.delivered:
-                        self.delivered.add(stream)
-                        self.pool.deliver(stream, {"type": "subscribed", "mode": "live"})
-                    self.pool.deliver(stream, event)
+                    is_data = event.get("type") not in ("gap", "error")
+                    for target_stream in targets:
+                        if is_data and target_stream not in self.delivered:
+                            self.delivered.add(target_stream)
+                            self.pool.deliver(target_stream, {"type": "subscribed", "mode": "live"})
+                        self.pool.deliver(target_stream, event)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - any transport failure ends this connection
@@ -143,6 +151,7 @@ class WsPool:
         self.connections: list[_Connection] = []
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
+        self._closed = False
         self.opened_connections = 0
 
     def is_pong(self, data) -> bool:
@@ -160,6 +169,8 @@ class WsPool:
     async def subscribe(self, stream: str) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue()
         async with self._lock:
+            if self._closed:
+                raise MarketError("source_unavailable", t("Reconnecting…"), source_id=self.source_id)
             listeners = self.subscribers.setdefault(stream, set())
             listeners.add(queue)
             if len(listeners) > 1:
@@ -174,6 +185,8 @@ class WsPool:
                 self.connections.append(connection)
                 try:
                     await connection.open()
+                    if self._closed:
+                        raise MarketError("source_unavailable", t("Reconnecting…"), source_id=self.source_id)
                 except BaseException:
                     if connection in self.connections:
                         self.connections.remove(connection)
@@ -189,6 +202,8 @@ class WsPool:
                 connection.streams.add(stream)
                 try:
                     await connection.send_subscribe([stream])
+                    if self._closed:
+                        raise MarketError("source_unavailable", t("Reconnecting…"), source_id=self.source_id)
                 except BaseException:
                     connection.streams.discard(stream)
                     listeners.discard(queue)
@@ -243,10 +258,21 @@ class WsPool:
                     self.deliver(stream, {"type": "gap", "problem": problem})
                 continue
             async with self._lock:
-                if connection not in self.connections:
+                if connection not in self.connections or not connection.streams or self._closed:
                     await fresh.close()
                     return
+                added = sorted(connection.streams - fresh.streams)
+                removed = sorted(fresh.streams - connection.streams)
+                if added:
+                    try:
+                        await fresh.send_subscribe(added)
+                    except Exception:  # noqa: BLE001 - retry on transport failure
+                        await fresh.close()
+                        continue
+                if removed:
+                    await fresh.send_unsubscribe(removed)
                 fresh.streams = set(connection.streams)
+                fresh.delivered &= fresh.streams
                 self.connections[self.connections.index(connection)] = fresh
                 self.opened_connections += 1
             await connection.close()
@@ -257,7 +283,7 @@ class WsPool:
     async def _rotate_later(self, connection: _Connection) -> None:
         """Replace a connection before the venue's planned disconnect, without a gap."""
         await asyncio.sleep(self.rotate_after)
-        while connection in self.connections:
+        while connection in self.connections and not self._closed:
             fresh = _Connection(self, connection.streams)
             # No new "subscribed" for streams that never stopped; a stream the old connection lost does get one.
             fresh.delivered = set(connection.delivered)
@@ -268,24 +294,57 @@ class WsPool:
                 await fresh.close()
                 await asyncio.sleep(5)
                 continue
+            sync_failed = False
             async with self._lock:
-                if connection not in self.connections:
+                if connection not in self.connections or not connection.streams or self._closed:
                     await fresh.close()
                     return
-                fresh.streams = set(connection.streams)
-                self.connections[self.connections.index(connection)] = fresh
-                self.opened_connections += 1
+                added = sorted(connection.streams - fresh.streams)
+                removed = sorted(fresh.streams - connection.streams)
+                if added:
+                    try:
+                        await fresh.send_subscribe(added)
+                    except Exception:  # noqa: BLE001 - retry rotation if subscribe on new socket fails
+                        sync_failed = True
+                if not sync_failed:
+                    if removed:
+                        await fresh.send_unsubscribe(removed)
+                    fresh.streams = set(connection.streams)
+                    fresh.delivered = (fresh.delivered | connection.delivered) & fresh.streams
+                    self.connections[self.connections.index(connection)] = fresh
+                    self.opened_connections += 1
+            if sync_failed:
+                await fresh.close()
+                await asyncio.sleep(5)
+                continue
             await connection.close()
             self._spawn(self._rotate_later(fresh))
             return
 
+    def _notify_closed(self) -> None:
+        problem = {
+            "code": "source_unavailable",
+            "message": t("Reconnecting…"),
+            "sourceId": self.source_id,
+            "status": None,
+            "retryAt": None,
+        }
+        gap = {"type": "gap", "problem": problem}
+        for listeners in tuple(self.subscribers.values()):
+            for queue in tuple(listeners):
+                queue.put_nowait(gap)
+                queue.put_nowait(_CLOSED)
+        self.subscribers.clear()
+
     async def close(self) -> None:
+        self._closed = True
         for task in list(self._tasks):
             task.cancel()
+        self._notify_closed()
         for connection in list(self.connections):
             await connection.close()
         self.connections.clear()
-        self.subscribers.clear()
+        self._notify_closed()
 
 
 async def events(pool: WsPool, stream: str):
@@ -293,6 +352,9 @@ async def events(pool: WsPool, stream: str):
     queue = await pool.subscribe(stream)
     try:
         while True:
-            yield await queue.get()
+            event = await queue.get()
+            if event is _CLOSED:
+                return
+            yield event
     finally:
         await pool.unsubscribe(stream, queue)

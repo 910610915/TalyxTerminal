@@ -10,6 +10,7 @@ Pro's watch methods. Every stream yields the source events Market expects:
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal
 
 from talyx_sdk.i18n import t
@@ -53,11 +54,38 @@ def okx_channel(timeframe: str, price_basis: str) -> str:
     raise MarketError("unsupported", t("OKX publishes no {price_basis} candles", price_basis=price_basis), source_id="okx")
 
 
+_OKX_ERR_STREAM = re.compile(r"channel:([^\s,;]+)[,\s]+instId:([^\s,;]+)", re.IGNORECASE)
+
+
+def _okx_error_event(message: dict) -> list[tuple[str, dict]]:
+    code = str(message.get("code") or "")
+    msg = str(message.get("msg") or t("OKX subscription failed"))
+    low = msg.lower()
+    if code == "60022" or "too many" in low or "rate limit" in low:
+        err_code = "rate_limited"
+    elif code.startswith("50"):
+        err_code = "source_unavailable"
+    elif code == "60018" or "doesn't exist" in low or "not exist" in low or "invalid instid" in low:
+        err_code = "not_found"
+    else:
+        err_code = "unsupported"
+    arg = message.get("arg")
+    if isinstance(arg, dict) and arg.get("channel") and arg.get("instId"):
+        key = f"{arg['channel']}:{arg['instId']}"
+    else:
+        match = _OKX_ERR_STREAM.search(msg)
+        key = f"{match.group(1)}:{match.group(2)}" if match else "*"
+    problem = MarketError(err_code, msg, source_id="okx").problem()
+    return [(key, {"type": "gap", "problem": problem})]
+
+
 def okx_route(contracts: dict[str, bool]):
     """Parse OKX pushes; ``contracts`` says whether an instId is a derivative (volume in volCcy)."""
 
     def route(data) -> list[tuple[str, dict]]:
         message = json.loads(data)
+        if message.get("event") == "error":
+            return _okx_error_event(message)
         if "event" in message or "data" not in message:
             return []
         arg = message["arg"]
@@ -116,8 +144,43 @@ def okx_pool(egress, url: str, contracts: dict[str, bool]) -> stream.WsPool:
 # ── Binance ────────────────────────────────────────────────────────────────
 
 
-def binance_route(data, *, inverse: bool = False) -> list[tuple[str, dict]]:
+def _binance_error_events(message: dict, pending_subs: dict[int, list[str]] | None,
+                          pending_unsubs: set[int] | None = None) -> list[tuple[str, dict]]:
+    req_id = message.get("id")
+    if pending_unsubs is not None and req_id is not None and req_id in pending_unsubs:
+        pending_unsubs.discard(req_id)
+        return []
+    err = message["error"] if isinstance(message.get("error"), dict) else message
+    raw_code = err.get("code")
+    msg = str(err.get("msg") or err.get("message") or t("Binance subscription failed"))
+    low = msg.lower()
+    if raw_code in (-1003, 429) or "too many" in low or "rate limit" in low:
+        err_code = "rate_limited"
+    elif "not exist" in low or "invalid symbol" in low or "invalid stream" in low:
+        err_code = "not_found"
+    else:
+        err_code = "unsupported"
+    targets = pending_subs.pop(req_id, None) if (pending_subs is not None and req_id is not None) else None
+    if not targets:
+        if req_id is not None and pending_subs is not None and err_code != "rate_limited":
+            return []
+        targets = ["*"]
+    problem = MarketError(err_code, msg, source_id="binance").problem()
+    return [(key, {"type": "gap", "problem": problem}) for key in targets]
+
+
+def binance_route(data, *, inverse: bool = False,
+                  pending_subs: dict[int, list[str]] | None = None,
+                  pending_unsubs: set[int] | None = None) -> list[tuple[str, dict]]:
     message = json.loads(data)
+    if "error" in message or ("code" in message and "msg" in message and "stream" not in message):
+        return _binance_error_events(message, pending_subs, pending_unsubs)
+    if "result" in message and "id" in message:
+        if pending_subs is not None:
+            pending_subs.pop(message["id"], None)
+        if pending_unsubs is not None:
+            pending_unsubs.discard(message["id"])
+        return []
     if "stream" not in message:
         return []
     key, payload = message["stream"], message["data"]
@@ -146,14 +209,26 @@ def binance_route(data, *, inverse: bool = False) -> list[tuple[str, dict]]:
 def binance_pool(egress, url: str, rotate_after: float = BINANCE_ROTATE, heartbeat: float = 60.0,
                  *, inverse: bool = False) -> stream.WsPool:
     counter = iter(range(1, 1 << 62))
+    pending_subs: dict[int, list[str]] = {}
+    pending_unsubs: set[int] = set()
 
     def subscribe(keys):
-        return [{"method": "SUBSCRIBE", "params": list(keys), "id": next(counter)}]
+        req_id = next(counter)
+        pending_subs[req_id] = list(keys)
+        if len(pending_subs) > 2048:
+            pending_subs.pop(next(iter(pending_subs)))
+        return [{"method": "SUBSCRIBE", "params": list(keys), "id": req_id}]
 
     def unsubscribe(keys):
-        return [{"method": "UNSUBSCRIBE", "params": list(keys), "id": next(counter)}]
+        req_id = next(counter)
+        pending_unsubs.add(req_id)
+        if len(pending_unsubs) > 2048:
+            pending_unsubs.pop()
+        return [{"method": "UNSUBSCRIBE", "params": list(keys), "id": req_id}]
 
-    route = (lambda data: binance_route(data, inverse=True)) if inverse else binance_route
+    def route(data):
+        return binance_route(data, inverse=inverse, pending_subs=pending_subs, pending_unsubs=pending_unsubs)
+
     return stream.WsPool(egress, "binance", url, route=route, subscribe=subscribe, unsubscribe=unsubscribe,
                          max_streams=1000, rotate_after=rotate_after, heartbeat=heartbeat)
 

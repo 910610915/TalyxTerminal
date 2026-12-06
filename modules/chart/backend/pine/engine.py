@@ -198,10 +198,14 @@ class Worker:
         if message["op"] == "need":  # PyneCore resolved a request.security context of the script
             need = (message["symbol"], message["timeframe"])
             instance.needs.add(need)
-            self.engine.need(self, need, instance)
+            self.engine.need(self, need, instance, calc_bars_count=message.get("calc_bars_count"))
             return
-        if instance.pending:
-            instance.pending.popleft()
+        initial = bool(message.pop("initial", False))
+        skipped = int(message.pop("skipped", 0) or 0)
+        if not initial:
+            for _ in range(1 + max(0, skipped)):
+                if instance.pending:
+                    instance.pending.popleft()
             instance.since = time.monotonic()
         if message["op"] == "error":
             instance.pending.clear()
@@ -323,15 +327,22 @@ class PineEngine:
 
     # ── other symbols and timeframes (request.security) ──
 
-    def need(self, worker: Worker, need: tuple[str, str], instance: Instance) -> None:
-        """A feed an instance reads, from the start of its chart's window (TradingView: request.security
-        covers the chart's bars). A supply that starts later is replaced by one from the earlier start,
+    def need(self, worker: Worker, need: tuple[str, str], instance: Instance, *, calc_bars_count: int | None = None) -> None:
+        """A feed an instance reads, from the start of its chart's window (or bounded by the script's
+        ``calc_bars_count``). A supply that starts later is replaced by one from the earlier start,
         whose history this worker then gets (not the narrower one: the instance would start again
         when it is replaced). On Market's newest page the feed is supplied as its own standard window
         (no start), so the script draws at once; the whole window starts it again from its own first
         bar, and that start replaces the supply."""
         feed = self.feeds[instance.key]
-        start = feed["bars"]["time"][0] if feed["whole"] and feed["bars"]["time"] else None
+        times = feed["bars"]["time"]
+        if feed["whole"] and times:
+            if isinstance(calc_bars_count, int) and calc_bars_count > 0:
+                start = times[max(0, len(times) - calc_bars_count)]
+            else:
+                start = times[0]
+        else:
+            start = None
         supplied = self.supplies.get(need)
         if supplied is None or start is not None and (supplied[1] is None or start < supplied[1]):
             if supplied is not None:

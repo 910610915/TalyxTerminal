@@ -110,11 +110,13 @@ def target_out(target: dict) -> dict:
 
 
 def alert_out(alert: dict) -> dict:
+    updated = alert.get("updatedAt")
     return {"id": alert["id"], "name": alert.get("name"), "state": alert["state"], "reason": alert.get("reason"),
             "source": alert.get("source"), "outdated": alert.get("outdated", False), "revision": alert["revision"],
             "target": target_out(alert["target"]), "conditions": conditions_out(alert["conditions"]),
             "frequency": alert["frequency"], "expiresAt": iso(alert.get("expiresAt")), "message": alert["message"],
             "channels": alert["channels"], "createdAt": iso(alert["createdAt"]),
+            "updatedAt": iso(updated if updated is not None else alert["createdAt"]),
             "lastFiredAt": iso(alert.get("lastFiredAt")), "fireCount": alert.get("fireCount", 0)}
 
 

@@ -389,11 +389,11 @@ def test_routes_validate_bodies_and_responses(tmp_path):
         client.portal.call(composed["app"].read_alert_defaults, "w2")
         other = composed["app"].workspaces.subscribe("w2")
         snapshot = client.portal.call(anext, other)
-        assert snapshot["alertDefaults"] == {"toast": True, "sound": True}
+        assert snapshot["alertDefaults"] == {"toast": True, "sound": True, "soundId": "default", "soundDuration": 0, "soundVolume": 80}
         market.settings["alertPopup"] = False
         client.portal.call(composed["app"].alert_defaults_changed, "global")
-        assert client.portal.call(anext, other) == {"type": "alert_defaults", "value": {"toast": False, "sound": True}}
-        assert composed["app"].snapshot("w2")["alertDefaults"] == {"toast": False, "sound": True}
+        assert client.portal.call(anext, other) == {"type": "alert_defaults", "value": {"toast": False, "sound": True, "soundId": "default", "soundDuration": 0, "soundVolume": 80}}
+        assert composed["app"].snapshot("w2")["alertDefaults"] == {"toast": False, "sound": True, "soundId": "default", "soundDuration": 0, "soundVolume": 80}
 
         # Templates: global, sent to every workspace, in every snapshot.
         content = {"indicators": [{"definition": {"source": "builtin", "id": "rsi"}, "params": {"period": 21}}],

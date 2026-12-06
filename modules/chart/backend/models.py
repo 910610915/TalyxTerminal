@@ -427,6 +427,9 @@ class AlertChannels(Model):
     toast: bool | None = None
     sound: bool | None = None
     mobile: bool | None = None
+    soundId: str | None = None
+    soundDuration: Annotated[int | None, Field(ge=0, le=60)] = None
+    soundVolume: Annotated[int | None, Field(ge=0, le=100)] = None
 
 
 class AlertCreate(Model):

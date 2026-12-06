@@ -930,6 +930,8 @@ class Toast(Model):
     message: Annotated[str, Field(max_length=4000)]
     navigation: Navigation | None = None
     """Where clicking it leads (notifications.activated reports the click)."""
+    silent: bool = False
+    """Suppress Windows' default notification sound."""
 
 
 class Activated(Model):

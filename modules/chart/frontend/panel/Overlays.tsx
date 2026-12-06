@@ -17,7 +17,7 @@ export function Overlays({ ctx, panelId }: { ctx: ModuleContext; panelId: string
     case "indicators": return <IndicatorsDialog ctx={ctx} panelId={panelId} />;
     case "indicatorSettings": return <IndicatorSettings ctx={ctx} panelId={panelId} chartId={overlay.chartId} indicatorId={overlay.indicatorId} />;
     case "drawingSettings": return <DrawingSettings ctx={ctx} panelId={panelId} chartId={overlay.chartId} drawingId={overlay.drawingId} tab={overlay.tab} />;
-    case "alert": return <AlertDialog ctx={ctx} panelId={panelId} chartId={overlay.chartId} alertId={overlay.alertId} price={overlay.price} drawingId={overlay.drawingId} />;
+    case "alert": return <AlertDialog key={overlay.alertId ?? `new:${overlay.chartId}:${overlay.drawingId ?? ""}:${overlay.price ?? ""}`} ctx={ctx} panelId={panelId} chartId={overlay.chartId} alertId={overlay.alertId} price={overlay.price} drawingId={overlay.drawingId} />;
     case "goto": return <GoToDialog panelId={panelId} chartId={overlay.chartId} />;
     case "settings": return <ChartSettings ctx={ctx} panelId={panelId} chartId={overlay.chartId} />;
   }

@@ -149,7 +149,12 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
     let runtime = buildOverlayRuntimeData(drawing.tool, points, bars, drawing.text ?? undefined, drawing.settings, this.context.pointValue);
     runtime = { ...runtime, selected: drawing.id === this.focus.selected };
     const scale = this.chart.timeScale();
-    if (runtime.levelValues) runtime.projectedLevels = runtime.levelValues.map(value => ({ x: 0, y: this.series.priceToCoordinate(value) ?? 0 }));
+    if (runtime.levelValues) {
+      runtime.projectedLevels = runtime.levelValues.map(value => {
+        const y = this.series.priceToCoordinate(value);
+        return y === null ? null : { x: 0, y };
+      });
+    }
     if (drawing.tool === "anchored_vwap") {
       const curve = createAnchoredVwapAccumulator(points, bars).points.flatMap(point => {
         if (point.value === null) return [];
@@ -197,10 +202,22 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   }
 }
 
-function onScreen(figures: OverlayGeometryFigure[], pixels: OverlayPixelPoint[], width: number, height: number): boolean {
+export function onScreen(figures: OverlayGeometryFigure[], pixels: OverlayPixelPoint[], width: number, height: number): boolean {
   if (pixels.some(point => point.x >= -50 && point.x <= width + 50 && point.y >= -50 && point.y <= height + 50)) return true;
-  // A line crossing the screen with both ends outside still shows: keep anything whose figures reach the visible area.
+  // A line or rect crossing the screen with anchors outside still shows: keep anything whose bounding box intersects viewport.
   for (const figure of figures) {
+    if (figure.type === "rect") {
+      const { x, y, width: w, height: h } = figure.attrs as { x: number; y: number; width: number; height: number };
+      const left = Math.min(x, x + w), right = Math.max(x, x + w);
+      const top = Math.min(y, y + h), bottom = Math.max(y, y + h);
+      if (right >= 0 && left <= width && bottom >= 0 && top <= height) return true;
+      continue;
+    }
+    if (figure.type === "circle") {
+      const { x, y, r } = figure.attrs as { x: number; y: number; r: number };
+      if (x + r >= 0 && x - r <= width && y + r >= 0 && y - r <= height) return true;
+      continue;
+    }
     const coordinates = (figure.attrs.coordinates as OverlayPixelPoint[] | undefined) ?? [{ x: Number(figure.attrs.x), y: Number(figure.attrs.y) }];
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (const point of coordinates) { minX = Math.min(minX, point.x); maxX = Math.max(maxX, point.x); minY = Math.min(minY, point.y); maxY = Math.max(maxY, point.y); }

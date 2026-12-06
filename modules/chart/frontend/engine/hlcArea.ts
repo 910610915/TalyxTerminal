@@ -57,8 +57,10 @@ export class HlcAreaSeries implements ICustomSeriesPaneView<number, HlcAreaPoint
   private draw(target: CanvasRenderingTarget2D, toY: PriceToCoordinateConverter): void {
     const data = this.data, options = this.options;
     if (!data?.visibleRange || !options || !data.bars.length) return;
-    const from = Math.max(0, data.visibleRange.from - 1);
-    const to = Math.min(data.bars.length, data.visibleRange.to + 1);
+    const visFrom = data.visibleRange.from, visTo = data.visibleRange.to;
+    if (visTo <= visFrom) return;
+    const from = Math.max(0, visFrom - 1);
+    const to = Math.min(data.bars.length, visTo + 1);
     if (to <= from) return;
 
     type Plotted = { x: number; high: number; low: number; close: number };
@@ -74,7 +76,13 @@ export class HlcAreaSeries implements ICustomSeriesPaneView<number, HlcAreaPoint
         if (current.length) { runs.push(current); current = []; }
         continue;
       }
-      current.push({ x: bar.x, high, low, close });
+      // Never read uncomputed/stale bar.x outside visibleRange; derive boundary x from adjacent visible bar.
+      const x = index < visFrom
+        ? data.bars[visFrom].x - (visFrom - index) * data.barSpacing
+        : index >= visTo
+          ? data.bars[visTo - 1].x + (index - (visTo - 1)) * data.barSpacing
+          : bar.x;
+      current.push({ x, high, low, close });
     }
     if (current.length) runs.push(current);
     if (!runs.length) return;

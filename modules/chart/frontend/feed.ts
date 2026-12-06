@@ -125,7 +125,7 @@ export class ChartFeed {
     this.hasForming = false;
     this.bars = emptyBars();
     this.hasMoreBefore = false; this.limitReached = false; this.loaded = false;
-    for (const data of this.indicators.values()) Object.assign(data, { values: {}, colors: {}, drawings: null });
+    for (const data of this.indicators.values()) Object.assign(data, { meta: [], values: {}, colors: {}, drawings: null, received: false });
     for (const data of this.comparisons.values()) data.value = [];
     this.emit({ kind: "bars", replace: true });
   }
@@ -167,7 +167,8 @@ export class ChartFeed {
         colors = alignedColors;
       }
       const next = { meta: item.meta ?? data?.meta ?? [], values, colors, drawings: item.drawings ?? null,
-        behindChart: item.behindChart ?? data?.behindChart ?? false, noScale: item.noScale ?? data?.noScale ?? false };
+        behindChart: item.behindChart ?? data?.behindChart ?? false, noScale: item.noScale ?? data?.noScale ?? false,
+        received: true };
       // In place, so an indicator view built on this object sees the new rows when it rebuilds.
       if (data) Object.assign(data, next); else this.indicators.set(item.instanceId, next);
       this.emit({ kind: "indicator", id: item.instanceId, rebuild: true, drawings: false, from: 0 });

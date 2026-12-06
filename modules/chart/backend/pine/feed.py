@@ -30,6 +30,21 @@ from talyx_sdk.atomic import open_shared_read
 from modules.chart.backend.pine import history
 
 
+def split_symbol(symbol: str) -> tuple[str, str]:
+    """Split a canonical Pine tickerid into ``(prefix, ticker)``.
+
+    MT5 venues carry a two-part prefix (``MT5:<server>:<symbol>``), while crypto derivatives
+    carry a settlement suffix after a second colon (``OKX:BTC/USDT:USDT``).
+    """
+    if ":" not in symbol:
+        return "", symbol
+    if symbol.upper().startswith("MT5:") and symbol.count(":") >= 2:
+        parts = symbol.split(":", 2)
+        return f"{parts[0]}:{parts[1]}", parts[2]
+    prefix, _, ticker = symbol.partition(":")
+    return prefix, ticker
+
+
 def feed_file(directory: str | Path, symbol: str, timeframe: str) -> Path:
     return Path(directory) / (re.sub(r"[^A-Za-z0-9]+", "_", f"{symbol}@{timeframe}") + ".jsonl")
 
@@ -146,7 +161,7 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
         need = getattr(threading.current_thread(), "need", None)  # in the worker: an instance's thread
         if need is not None:
             need(self.symbol, self.timeframe)
-        prefix, _, ticker = self.symbol.partition(":")
+        prefix, ticker = split_symbol(self.symbol)
         self.syminfo = SymInfo(prefix=prefix, ticker=ticker, description=ticker, period=self.timeframe,
                                currency="", basecurrency=None, type="crypto", mintick=1e-8, pricescale=100_000_000,
                                pointvalue=1, mincontract=1, opening_hours=[], session_starts=[], session_ends=[],
