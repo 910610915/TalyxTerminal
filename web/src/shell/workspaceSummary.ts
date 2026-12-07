@@ -38,10 +38,11 @@ export function savedWhen(iso: string) {
   const age = Date.now() - date.getTime();
   const full = date.toLocaleString(intlLocale(), { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
   const hours = Math.round(age / hour);
-  const label = age < hour ? t("{minutes} min ago", { minutes: Math.max(1, Math.round(age / minute)) })
-    : age < day ? (hours === 1 ? t("1 hour ago") : t("{hours} hours ago", { hours }))
-      : age < 2 * day ? t("Yesterday")
-        : age < 7 * day ? t("{days} days ago", { days: Math.floor(age / day) })
-          : date.toLocaleDateString(intlLocale(), { month: "short", day: "numeric", ...(date.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
+  const label = age < minute ? t("just now")
+    : age < hour ? t("{minutes} min ago", { minutes: Math.max(1, Math.round(age / minute)) })
+      : age < day ? (hours === 1 ? t("1 hour ago") : t("{hours} hours ago", { hours }))
+        : age < 2 * day ? t("Yesterday")
+          : age < 7 * day ? t("{days} days ago", { days: Math.floor(age / day) })
+            : date.toLocaleDateString(intlLocale(), { month: "short", day: "numeric", ...(date.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
   return { label, full };
 }

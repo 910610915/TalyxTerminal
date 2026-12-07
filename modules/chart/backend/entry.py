@@ -35,6 +35,8 @@ module.setting("alertPopup", bool, True, title="Show popup", group="New alerts",
                description="Whether a new alert starts with a desktop popup; each alert can change it.")
 module.setting("alertSound", bool, True, title="Play sound", group="New alerts",
                description="Whether a new alert starts with a sound; each alert can change it.")
+module.setting("alertMobile", bool, False, title="Push via channels", group="New alerts",
+               description="Whether a new alert pushes to configured notification channels; each alert can change it.")
 module.setting("alertSoundId", Literal["default", "chime", "bell", "pulse", "ping"], "default",
                title="Alert sound", group="New alerts",
                description="Default sound played when an alert fires; each alert can pick a built-in or custom sound.",
@@ -287,6 +289,7 @@ async def read_alert(input: m.ReadAlertInput, call: Call) -> Answer:
     "pause": {"effects": ["write"], "target": "operation.alertId"},
     "resume": {"effects": ["write"], "target": "operation.alertId"},
     "delete": {"effects": ["delete"], "target": "operation.alertId"},
+    "clear_log": {"effects": ["delete"]},
 }}, errors=["not_found", "invalid_input", "conflict"],
                examples=[{"operation": {"op": "create", "target": {"symbol": "okx:BTC/USDT", "timeframe": "1h"}, "conditions": [{"left": {"kind": "price"}, "op": "crossing_up", "right": {"kind": "value", "value": 100000}}]}},
                          {"operation": {"op": "update", "alertId": "<alertId>", "revision": 2, "frequency": "once_per_bar_close"}}])
@@ -298,7 +301,7 @@ async def write_alert(input: m.WriteAlertInput, call: Call) -> Answer:
     channel drawing or right and right2; moving ops take left, amount and bars; triggered takes an alertcondition.
     frequency once (default), once_per_bar, once_per_bar_close, once_per_minute. op=update at its revision merges:
     the fields given replace, null clears an optional one, the rest stay; op=pause, op=resume (also retries a failed
-    one) at its revision; op=delete."""
+    one) at its revision; op=delete; op=clear_log clears the workspace alert log (or one firingId)."""
     with changes.recording(call):
         return await object_actions.write_alert(app, _value(input), call)
 

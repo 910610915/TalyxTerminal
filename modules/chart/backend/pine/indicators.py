@@ -173,13 +173,16 @@ class PineLink:
             forming,
             whole=feed.raw.whole.is_set(),
             replay=bool(getattr(feed.raw, "replay", False)),
+            forming_seq=getattr(feed, "forming_seq", None) if not feed.projected and feed.forming is not None else None,
         )
         self.fed = closed
         self.last = pine_bar(feed.columns, closed - 1) if closed else None
 
     def on_appended(self, feed, count: int) -> None:
-        for index in range(len(feed.columns["time"]) - count, len(feed.columns["time"])):
-            self.engine.bar(feed.key, pine_bar(feed.columns, index), True)
+        start = max(0, len(feed.columns["time"]) - count)
+        rows = [pine_bar(feed.columns, index) for index in range(start, len(feed.columns["time"]))]
+        if rows:
+            self.engine.bars(feed.key, rows)
         self.fed = len(feed.columns["time"])
 
     def on_forming(self, feed) -> None:
@@ -196,8 +199,9 @@ class PineLink:
         if closed < self.fed or self.fed and pine_bar(feed.columns, self.fed - 1) != self.last:
             self.on_replaced(feed)
             return
-        for index in range(self.fed, closed):
-            self.engine.bar(feed.key, pine_bar(feed.columns, index), True)
+        rows = [pine_bar(feed.columns, index) for index in range(self.fed, closed)]
+        if rows:
+            self.engine.bars(feed.key, rows)
         self.fed = closed
         self.last = pine_bar(feed.columns, closed - 1) if closed else None
         if forming is not None:
@@ -417,6 +421,13 @@ class Indicators:
                 del self.links[feed.key]
                 link.close()
             raise
+
+    async def retry(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance) -> None:
+        """Restart one indicator instance on ``feed`` (clears stuck/error state and recomputes)."""
+        if isinstance(instance, NativeInstance):
+            instance.restart()
+            return
+        await self.engine.retry_instance(instance)
 
     def detach(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance, listener: Callable[[dict], None]) -> None:
         if isinstance(instance, NativeInstance):

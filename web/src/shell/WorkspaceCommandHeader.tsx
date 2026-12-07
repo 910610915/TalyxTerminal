@@ -29,8 +29,16 @@ interface WorkspaceCommandHeaderProps {
   onNotice: (message: string) => void;
   name: string;
   saving: boolean;
+  autoSave: boolean;
+  onToggleAutoSave: () => void;
+  savedAt: string | null;
+  canDuplicate: boolean;
+  duplicateBusy: boolean;
+  onDuplicate: () => void;
   nameMode: NameMode;
   nameInput: string;
+  nameBusy?: boolean;
+  nameError?: string | null;
   onBack: () => void;
   /** Opens the module picker under the given element (the workspace's tab when none). */
   onAddModule: (anchor?: HTMLElement | null) => void;
@@ -148,6 +156,7 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
     return [
       { id: "save", group: t("This workspace"), label: t("Save"), icon: "download", shortcut: "Ctrl S", run: call(value => value.onSave()) },
       { id: "rename", group: t("This workspace"), label: t("Rename…"), icon: "edit", keywords: "name", run: call(value => value.onStartRename()) },
+      ...(current.canDuplicate ? [{ id: "duplicate", group: t("This workspace"), label: t("Duplicate"), icon: "copy" as IconName, keywords: "copy clone", run: call(value => value.onDuplicate()) }] : []),
       { id: "folder", group: t("This workspace"), label: t("Folder…"), icon: "folder", run: () => setFolder(true) },
       { id: "ai", group: t("This workspace"), label: t("Copy AI connection address"), icon: "copy", keywords: "mcp", run: copyAiAddress },
       { id: "window", group: t("This workspace"), label: t("Open in new window"), icon: "external", keywords: "screen monitor", run: call(value => value.onOpenNewWindow()) },
@@ -163,7 +172,7 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
       { id: "community", group: t("Go to"), label: t("Community"), icon: "globe", keywords: "modules install discover", run: call(value => value.onCommunity()) },
       { id: "settings", group: t("Go to"), label: t("Settings"), icon: "settings", keywords: "preferences options", run: () => openPlatformSettings() },
     ];
-  }, [tabKey, moduleKey]);
+  }, [tabKey, moduleKey, props.canDuplicate]);
 
   return (
     <>
@@ -181,6 +190,12 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
       />
       <WorkspaceMenu name={name} point={menu} onOpenChange={open => { if (!open) setMenu(null); }} actions={{
         saveBusy: saving,
+        autoSave: props.autoSave,
+        onToggleAutoSave: props.onToggleAutoSave,
+        savedAt: props.savedAt,
+        canDuplicate: props.canDuplicate,
+        duplicateBusy: props.duplicateBusy,
+        onDuplicate: props.onDuplicate,
         aiWork: props.tabs.find(tab => tab.id === workspaceId)?.aiWork ?? 0,
         onStopAiWork: stopAiWork,
         // Opened only after the menu has closed and handed focus back to the capsule (a task the menu queues as it
@@ -193,8 +208,8 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
         onOpenNewWindow: props.onOpenNewWindow,
         onClose: props.onCloseWorkspace,
       }} />
-      <ShellNameDialog open={props.nameMode !== null} mode={props.nameMode ?? "save"} value={props.nameInput} busy={saving}
-        onValue={props.onNameInput} onCancel={props.onCancelName} onCommit={props.onCommitName} />
+      <ShellNameDialog open={props.nameMode !== null} mode={props.nameMode ?? "save"} value={props.nameInput} busy={saving || props.nameBusy}
+        error={props.nameError} onValue={props.onNameInput} onCancel={props.onCancelName} onCommit={props.onCommitName} />
       {folder && <FolderDialog workspaceId={workspaceId} name={name} onClose={() => setFolder(false)} />}
       <CommandPalette commands={commands} />
     </>

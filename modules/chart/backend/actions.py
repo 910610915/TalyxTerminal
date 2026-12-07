@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import ntpath
 import shutil
 import uuid
@@ -331,6 +332,24 @@ async def read_data(app, value: dict, call_ctx) -> dict:
 # ── write_chart ──
 
 
+def _with_default_params(inputs: list[dict], params: dict | None) -> dict:
+    """Fill scalar indicator input defaults so AI-added indicators persist explicit parameters."""
+    merged = dict(params or {})
+    for item in inputs:
+        key = item.get("id")
+        default = item.get("default")
+        if not key or key in merged or default is None:
+            continue
+        if isinstance(default, bool):
+            merged[key] = default
+        elif isinstance(default, (int, float)):
+            if math.isfinite(default):
+                merged[key] = default
+        elif isinstance(default, str):
+            merged[key] = default
+    return merged
+
+
 async def edit_commands(app, document, changes: list[dict]) -> tuple[list[dict], dict]:
     commands, added = [], {"indicators": [], "drawings": [], "comparisons": []}
     indicators = {item.id: item.definition.id for item in document.indicators}
@@ -365,9 +384,10 @@ async def edit_commands(app, document, changes: list[dict]) -> tuple[list[dict],
                 raise ContractError("invalid_input", t("A new indicator needs its name"))
             ref = indicator_ref(change, app.catalog)
             indicator_id = change.get("id") or new_id("indicator")
+            definition = await app.catalog.describe(ref)
+            patch["params"] = _with_default_params(definition.get("inputs") or [], patch.get("params"))
             if "paneId" not in patch:
-                overlay = (await app.catalog.describe(ref))["overlay"]
-                patch["paneId"] = PRICE_PANE if overlay else f"pane-{indicator_id}"
+                patch["paneId"] = PRICE_PANE if definition["overlay"] else f"pane-{indicator_id}"
             commands.append({"type": "indicator.add", "value": {"id": indicator_id, "definition": ref, **patch}})
             indicators[indicator_id] = ref["id"]
             added["indicators"].append(indicator_id)
@@ -425,8 +445,12 @@ async def write_chart(app, value: dict, call_ctx) -> dict:
             definition = await app.catalog.describe(ref)
             identity = new_id("indicator")
             try:
-                indicators.append(Indicator(id=identity, definition=ref, params=item.get("params", {}),
-                                            paneId=PRICE_PANE if definition["overlay"] else f"pane-{identity}"))
+                indicators.append(Indicator(
+                    id=identity,
+                    definition=ref,
+                    params=_with_default_params(definition.get("inputs") or [], item.get("params")),
+                    paneId=PRICE_PANE if definition["overlay"] else f"pane-{identity}",
+                ))
             except ValidationError as error:
                 raise ContractError("invalid_input", str(error)) from error
         layers = [await app.research_file(FileRef.model_validate(item)) if "path" in item

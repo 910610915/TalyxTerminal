@@ -8,7 +8,12 @@ export class PaneLayout {
   constructor(private readonly element: HTMLElement, private readonly changed: (rects: Map<string, PaneRect>) => void) {}
 
   set(rows: Map<string, HTMLElement>): void {
-    if (rows.size === this.rows.size && [...rows].every(([id, row]) => this.rows.get(id) === row)) return;
+    const prevKeys = [...this.rows.keys()];
+    const nextKeys = [...rows.keys()];
+    if (
+      prevKeys.length === nextKeys.length
+      && nextKeys.every((id, index) => prevKeys[index] === id && this.rows.get(id) === rows.get(id))
+    ) return;
     this.observer.disconnect();
     this.rows = rows;
     for (const row of rows.values()) this.observer.observe(row);

@@ -43,6 +43,7 @@ def test_a_copy_of_an_unsaved_copy_gives_the_panels_its_own_charts(tmp_path):
     async def main():
         app = ChartApp(FakeMarket(), tmp_path / "data", tmp_path / "indicators")
         app.store.put_chart("chart-a", "A", 1, {"id": "chart-a"})
+        app.store.save_chart("chart-a")
         app.copy_workspace("A", "B")     # B's panels name chart-a (A was saved, B is not)
         app.copy_workspace("B", "C")     # so C's panels name chart-a too
         b = (await app.adopt("B", SimpleNamespace(chartIds=["chart-a"])))["charts"]["chart-a"]

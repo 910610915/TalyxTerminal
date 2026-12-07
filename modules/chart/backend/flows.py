@@ -80,7 +80,7 @@ class IndicatorBinding:
                 "time": message["time"], "colors": message["colors"],
                 "values": {key: value for key, value in message["values"].items()
                            if not key.startswith(ALERT_CONDITION)}}  # alertcondition values are for alerts
-        for key in ("meta", "behindChart", "noScale", "drawings", "drawingChanges"):
+        for key in ("meta", "behindChart", "noScale", "drawings", "drawingChanges", "barIndexOffset"):
             if key in message:
                 item[key] = message[key]
         self.flow.out.put(item)
@@ -463,8 +463,56 @@ class ChartFlow:
                 binding = bindings[indicator_id] = IndicatorBinding(self, indicator_id, ref, params, replay)
                 try:
                     await binding.bind(feed)
+                    err = getattr(binding.instance, "error", None)
+                    if err is not None and err.get("code") != "worker_restarted":
+                        await self.indicators.retry(feed, binding.instance)
                 except ContractError as error:  # a definition that is gone fails only itself
                     self.out.put({"type": "indicator_error", "instanceId": indicator_id, "code": error.code,
+                                  "message": error.message})
+
+    async def retry_indicator(self, instance_id: str | None = None) -> None:
+        """Recompute one indicator (or all indicators when ``instance_id`` is None) on this chart."""
+        async with self.lock:
+            if self._closed or self.document is None:
+                raise self.no_feed()
+            targets = [item for item in self.document.indicators if instance_id is None or item.id == instance_id]
+            if instance_id is not None and not targets:
+                raise ContractError("not_found", t("No indicator {id} on this chart", id=instance_id))
+            replay = self.replay is not None
+            feed = self.replay.feed if replay else self.feed
+            bindings = self.replay_bindings if replay else self.bindings
+            if feed is None:
+                raise self.no_feed()
+            if not feed.ready.is_set():
+                if not replay:
+                    await feed.raw.retry()
+                return
+            for item in targets:
+                binding = bindings.get(item.id)
+                ref = item.definition.model_dump()
+                current_digest = self._current_digest(ref)
+                same = (
+                    binding is not None
+                    and binding.instance is not None
+                    and binding.feed is feed
+                    and binding.ref == ref
+                    and binding.params == item.params
+                    and (ref.get("source") != "user" or binding.digest == current_digest)
+                )
+                if same:
+                    await self.indicators.retry(feed, binding.instance)
+                    continue
+                if binding is not None:
+                    bindings.pop(item.id, None)
+                    binding.unbind()
+                fresh = bindings[item.id] = IndicatorBinding(self, item.id, ref, item.params, replay)
+                try:
+                    await fresh.bind(feed)
+                    err = getattr(fresh.instance, "error", None)
+                    if err is not None and err.get("code") != "worker_restarted":
+                        await self.indicators.retry(feed, fresh.instance)
+                except ContractError as error:
+                    self.out.put({"type": "indicator_error", "instanceId": item.id, "code": error.code,
                                   "message": error.message})
 
     def _schedule_view_grace(self) -> None:

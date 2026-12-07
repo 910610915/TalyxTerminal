@@ -93,6 +93,11 @@ class ChartTarget(Model):
     chartId: Id
 
 
+class ChartIndicatorRetry(Model):
+    chartId: Id
+    instanceId: Id | None = None
+
+
 class SavedChart(Model):
     chartId: Id
     revision: int
@@ -299,6 +304,7 @@ class AlertDefaults(Model):
     """What a new alert's notification starts with: Chart's settings (Settings → Chart)."""
     toast: bool = True
     sound: bool = True
+    mobile: bool = False
     soundId: str = "default"
     soundDuration: int = 0
     soundVolume: int = 80
@@ -418,6 +424,14 @@ class AlertLogPage(Model):
     next: Ms | None
 
 
+class AlertLogClear(Model):
+    id: Id | None = None
+
+
+class AlertLogCleared(Model):
+    cleared: int
+
+
 # ── Templates (global, every workspace) ──
 
 
@@ -458,6 +472,7 @@ ROUTES = {
     "/charts/save": (ChartSave, Empty),
     "/charts/backfill": (Backfill, BackfillResult),
     "/charts/view": (VisibleRange, Empty),
+    "/charts/retry-indicator": (ChartIndicatorRetry, Empty),
     "/charts/export": (ExportChart, ExportResult),
     "/replay/start": (ReplayStart, Empty),
     "/replay/step": (ReplayStep, Empty),
@@ -471,6 +486,7 @@ ROUTES = {
     "/alerts/state": (AlertState, Alert),
     "/alerts/delete": (AlertTargetId, Empty),
     "/alerts/log": (AlertLog, AlertLogPage),
+    "/alerts/log/clear": (AlertLogClear, AlertLogCleared),
     "/sounds/list": (Empty, SoundList),
     "/sounds/upload": (SoundUpload, SoundEntry),
     "/sounds/delete": (SoundId, Empty),
@@ -581,6 +597,8 @@ class IndicatorItem(TypedDict):
     values: dict[str, list[float | None]]
     colors: dict[str, list[JsonValue]]
     drawings: NotRequired[dict]
+    drawingChanges: NotRequired[dict]
+    barIndexOffset: NotRequired[int]
 
 
 class IndicatorErrorItem(TypedDict):
@@ -688,6 +706,11 @@ class FiredItem(TypedDict):
     event: dict   # Fired
 
 
+class FiredClearedItem(TypedDict):
+    type: Literal["fired_cleared"]
+    id: str | None
+
+
 class HealthItem(Health):
     """Chart's health changed (sent to every workspace)."""
     type: Literal["health"]
@@ -699,5 +722,5 @@ class CatalogChangedItem(TypedDict):
 
 
 WorkspaceItem = SnapshotItem | ChartChangedItem | ObjectItem | RemovedItem | AlertDefaultsItem | FiredItem \
-    | HealthItem | CatalogChangedItem
+    | FiredClearedItem | HealthItem | CatalogChangedItem
 __all__ = ["ROUTES", "ChartItem", "WorkspaceItem", "Json", "Id", "Name"]

@@ -3,7 +3,7 @@
 import { createStore } from "zustand/vanilla";
 import { useStore as useZustand } from "zustand";
 import type { ErrorValue, ModuleContext, Subscription } from "@talyx/sdk";
-import { post, subscribeChart, subscribeWorkspace } from "./api";
+import { onPageVisible, post, reconnectDelay, subscribeChart, subscribeWorkspace } from "./api";
 import { ChartFeed } from "./feed";
 import type { Magnet } from "./drawings/controller";
 import type { OverlayType } from "./drawings/registry";
@@ -59,6 +59,8 @@ export interface ChartEntry {
   heatmapState: HeatmapNoteState;
   /** Live order-book state for the independent right-hand DOM Ladder panel. */
   domBook: DomBookSnapshot | null;
+  /** Whether the chart's ChartView canvas instance is mounted and ready for snapshots. */
+  viewReady?: boolean;
 }
 
 /** `seriesId` / `instrumentId`: wait for that target's bars so an old symbol never consumes a pending focus. */
@@ -121,6 +123,8 @@ export interface State {
   watchlists: Record<string, Watchlist>;
   templates: Record<string, Template>;
   fired: Fired[];
+  firedClearedAll: number;
+  clearedFiringIds: Record<string, true>;
   alertDefaults: AlertDefaults | null;
   catalog: CatalogEntry[] | null;
   /** The absolute path of the user's indicators folder (from the catalog). */
@@ -134,7 +138,7 @@ export interface State {
   capabilities: Record<string, InstrumentCapabilities>;
 }
 
-export const store = createStore<State>(() => ({ charts: {}, overlays: {}, layouts: {}, ui: {}, alerts: {}, watchlists: {}, templates: {}, fired: [], alertDefaults: null, catalog: null, indicatorsFolder: null, health: null, workspaceError: null, unsaved: {}, capabilities: {} }));
+export const store = createStore<State>(() => ({ charts: {}, overlays: {}, layouts: {}, ui: {}, alerts: {}, watchlists: {}, templates: {}, fired: [], firedClearedAll: 0, clearedFiringIds: {}, alertDefaults: null, catalog: null, indicatorsFolder: null, health: null, workspaceError: null, unsaved: {}, capabilities: {} }));
 export const useStore = <T,>(select: (state: State) => T): T => useZustand(store, select);
 
 export function newPanelUi(): PanelUi {
@@ -159,6 +163,7 @@ export function shownZone(entry: ChartEntry | undefined): string {
 function takeChart(chartId: string, chart: ChartState): void {
   const entry = store.getState().charts[chartId];
   if (!entry || (entry.chart && entry.chart.revision >= chart.revision)) return;
+  lastSyncErrors.delete(chartId);
   // Another series: the old one's bars, rows, order-flow caches and data state go at once; the new series' items follow on the stream.
   if (entry.chart && entry.chart.document.series.seriesId !== chart.document.series.seriesId) {
     const instrumentChanged = entry.chart.document.instrument.instrumentId !== chart.document.instrument.instrumentId;
@@ -178,17 +183,113 @@ function takeChart(chartId: string, chart: ChartState): void {
 
 // ── charts ───────────────────────────────────────────────────────────────
 
+interface ChartStreamHandle {
+  ctx: ModuleContext;
+  subscription: Promise<Subscription | null>;
+  timer: ReturnType<typeof setTimeout> | null;
+  stopVisibility: (() => void) | null;
+  attempt: number;
+  disconnected: boolean;
+  closed: boolean;
+}
+
+/** Terminal WebSocket/stream rejection codes that must not trigger infinite reconnect loops. */
+const TERMINAL_STREAM_CODES = new Set(["not_found", "permission_denied", "invalid_input"]);
+
 /** Each open chart's stream, and the module context (one activation of Chart) that opened it. */
-const streams = new Map<string, { ctx: ModuleContext; subscription: Promise<Subscription | null> }>();
+const streams = new Map<string, ChartStreamHandle>();
 const commitQueues = new Map<string, Promise<unknown>>();
 /** Changes of a typed field (chart and field) that wait behind another change of their chart. */
 const waitingCommits = new Map<string, { commands: Command[]; done: Promise<boolean> }>();
+/** Pending initial `/charts/open` requests, awaited by `prepareSave()` so newly opening charts have a revision. */
+const openPromises = new Map<string, Promise<unknown>>();
+/** Most recent unresolved open/commit failure per chart, propagated by `settleCharts` so `prepareSave()` never silently saves stale revisions. */
+const lastSyncErrors = new Map<string, Error>();
 
-/** A refused subscription (the module stopping, a missing chart) is shown on the chart; there is then nothing to close. */
+function disposeStreamHandle(handle: ChartStreamHandle | undefined): void {
+  if (!handle) return;
+  handle.closed = true;
+  if (handle.timer !== null) {
+    clearTimeout(handle.timer);
+    handle.timer = null;
+  }
+  handle.stopVisibility?.();
+  handle.stopVisibility = null;
+  void handle.subscription.then(subscription => subscription?.close()).catch(() => undefined);
+}
+
+/** A refused subscription (the module stopping, a missing chart) is shown on the chart; transient drops auto-reconnect. */
 function openStream(ctx: ModuleContext, chartId: string): void {
-  const subscription = subscribeChart(ctx, chartId, item => receive(chartId, item), error => streamEnded(chartId, error))
-    .then(value => value, error => { setChart(chartId, () => ({ error: message(error) })); return null; });
-  streams.set(chartId, { ctx, subscription });
+  disposeStreamHandle(streams.get(chartId));
+  const handle: ChartStreamHandle = {
+    ctx,
+    subscription: Promise.resolve(null),
+    timer: null,
+    stopVisibility: null,
+    attempt: 0,
+    disconnected: false,
+    closed: false,
+  };
+  streams.set(chartId, handle);
+
+  const scheduleReconnect = () => {
+    if (handle.closed || streams.get(chartId) !== handle || handle.timer !== null) return;
+    handle.disconnected = true;
+    const delay = reconnectDelay(handle.attempt++);
+    handle.timer = setTimeout(() => {
+      handle.timer = null;
+      connect();
+    }, delay);
+  };
+
+  const onDrop = (error?: ErrorValue) => {
+    if (handle.closed || streams.get(chartId) !== handle) return;
+    if (!error) return; // explicit server {"end": null}: clean termination, do not reconnect
+    setChart(chartId, () => ({ error: error.message }));
+    if (TERMINAL_STREAM_CODES.has(error.code)) return;
+    scheduleReconnect();
+  };
+
+  const connect = () => {
+    if (handle.closed || streams.get(chartId) !== handle) return;
+    if (handle.timer !== null) {
+      clearTimeout(handle.timer);
+      handle.timer = null;
+    }
+    handle.disconnected = false;
+    handle.subscription = subscribeChart(
+      ctx,
+      chartId,
+      item => {
+        if (handle.closed || streams.get(chartId) !== handle) return;
+        handle.attempt = 0;
+        receive(chartId, item);
+      },
+      onDrop,
+    ).then(
+      sub => {
+        if (handle.closed || streams.get(chartId) !== handle) {
+          void sub.close();
+          return null;
+        }
+        handle.attempt = 0;
+        return sub;
+      },
+      error => {
+        if (handle.closed || streams.get(chartId) !== handle) return null;
+        const rawCode = (error as { code?: string })?.code;
+        const code = rawCode && TERMINAL_STREAM_CODES.has(rawCode) ? rawCode : "connection_lost";
+        onDrop({ code, message: message(error) } as ErrorValue);
+        return null;
+      },
+    );
+  };
+
+  handle.stopVisibility = onPageVisible(() => {
+    if (handle.closed || streams.get(chartId) !== handle) return;
+    if (handle.disconnected || handle.timer !== null) connect();
+  });
+  connect();
 }
 
 /** Opens a chart of this workspace: its document and its stream, started together. A chart a previous activation of
@@ -198,32 +299,85 @@ export function openChart(ctx: ModuleContext, chartId: string): void {
     if (streams.get(chartId)?.ctx === ctx) return;
     closeChart(chartId);
   }
+  lastSyncErrors.delete(chartId);
   const feed = new ChartFeed();
   store.setState(state => ({ charts: { ...state.charts, [chartId]: { chart: null, status: null, indicatorErrors: {}, replay: null, error: null, feed, hover: null, selectedDrawing: null, focus: null, exchangeZone: null, atStart: false, autoScale: true, pricePointer: null, footprintDegraded: null, footprintLoading: false, heatmapState: null, domBook: null } } }));
-  void post(ctx, "/charts/open", { chartId }).then(chart => takeChart(chartId, chart), error => setChart(chartId, () => ({ error: message(error) })));
+  const opened = Promise.resolve().then(async () => {
+    try {
+      const chart = await post(ctx, "/charts/open", { chartId });
+      lastSyncErrors.delete(chartId);
+      takeChart(chartId, chart);
+    } catch (error) {
+      lastSyncErrors.set(chartId, error instanceof Error ? error : new Error(message(error)));
+      setChart(chartId, () => ({ error: message(error) }));
+    } finally {
+      if (openPromises.get(chartId) === opened) openPromises.delete(chartId);
+    }
+  });
+  openPromises.set(chartId, opened);
   openStream(ctx, chartId);
+}
+
+/** Wait until all in-flight opens and commits (including follow-up commits queued while waiting) finish,
+    then rethrow the most recent unresolved open/commit failure so `prepareSave()` never saves stale revisions. */
+export async function settleCharts(chartIds: readonly string[]): Promise<void> {
+  while (true) {
+    const pending: Promise<unknown>[] = [];
+    for (const chartId of chartIds) {
+      const opening = openPromises.get(chartId);
+      if (opening) pending.push(opening);
+      const committing = commitQueues.get(chartId);
+      if (committing) pending.push(committing);
+    }
+    if (!pending.length) break;
+    await Promise.allSettled(pending);
+  }
+  for (const chartId of chartIds) {
+    const syncError = lastSyncErrors.get(chartId);
+    if (syncError) throw syncError;
+  }
 }
 
 /** Whether this activation of Chart opened the chart (a panel of a stopped activation leaves it to the new one). */
 export function opensChart(ctx: ModuleContext, chartId: string): boolean { return streams.get(chartId)?.ctx === ctx; }
 
-/** A failed source stays failed until the user retries: the stream opens again. */
+/** A failed source stays failed until the user retries: invalidate old stream first, then open a fresh one. */
 export function retryChart(ctx: ModuleContext, chartId: string): void {
-  void streams.get(chartId)?.subscription.then(subscription => subscription?.close());
-  setChart(chartId, () => ({ error: null, status: null, retryOperation: undefined }));
+  lastSyncErrors.delete(chartId);
+  setChart(chartId, () => ({ error: null, status: null, indicatorErrors: {}, retryOperation: undefined }));
   openStream(ctx, chartId);
 }
 
-export function closeChart(chartId: string): void {
-  void streams.get(chartId)?.subscription.then(subscription => subscription?.close());
-  streams.delete(chartId);
-  commitQueues.delete(chartId);
-  for (const key of waitingCommits.keys()) if (key.startsWith(`${chartId}\n`)) waitingCommits.delete(key);
-  store.setState(state => { const charts = { ...state.charts }; delete charts[chartId]; return { charts }; });
+/** Recompute one indicator (or all indicators when `instanceId` is omitted) on an open chart. */
+export async function retryIndicator(ctx: ModuleContext, chartId: string, instanceId?: string): Promise<void> {
+  setChart(chartId, current => {
+    if (!instanceId) return { indicatorErrors: {} };
+    if (!current.indicatorErrors[instanceId]) return {};
+    const next = { ...current.indicatorErrors };
+    delete next[instanceId];
+    return { indicatorErrors: next };
+  });
+  try {
+    await post(ctx, "/charts/retry-indicator", instanceId ? { chartId, instanceId } : { chartId });
+  } catch (error) {
+    if (instanceId) {
+      setChart(chartId, current => ({
+        indicatorErrors: { ...current.indicatorErrors, [instanceId]: { code: "unavailable", message: message(error) } },
+      }));
+    } else {
+      reportChartError(chartId, message(error));
+    }
+  }
 }
 
-function streamEnded(chartId: string, error?: ErrorValue): void {
-  if (error) setChart(chartId, () => ({ error: error.message }));
+export function closeChart(chartId: string): void {
+  disposeStreamHandle(streams.get(chartId));
+  streams.delete(chartId);
+  openPromises.delete(chartId);
+  commitQueues.delete(chartId);
+  lastSyncErrors.delete(chartId);
+  for (const key of waitingCommits.keys()) if (key.startsWith(`${chartId}\n`)) waitingCommits.delete(key);
+  store.setState(state => { const charts = { ...state.charts }; delete charts[chartId]; return { charts }; });
 }
 
 function receive(chartId: string, item: ChartItem): void {
@@ -254,7 +408,10 @@ function receive(chartId: string, item: ChartItem): void {
       entry.feed.takeIndicator(item);
       if (entry.indicatorErrors[item.instanceId]) setChart(chartId, current => { const errors = { ...current.indicatorErrors }; delete errors[item.instanceId]; return { indicatorErrors: errors }; });
       break;
-    case "indicator_error": setChart(chartId, current => ({ indicatorErrors: { ...current.indicatorErrors, [item.instanceId]: { code: item.code, message: item.message, line: item.line } } })); break;
+    case "indicator_error":
+      if (item.code !== "worker_restarted") entry.feed.clearIndicator(item.instanceId);
+      setChart(chartId, current => ({ indicatorErrors: { ...current.indicatorErrors, [item.instanceId]: { code: item.code, message: item.message, line: item.line } } }));
+      break;
     case "comparison": entry.feed.takeComparison(item); break;
     case "replay": setChart(chartId, () => ({ replay: item.active ? { active: true, at: item.at, end: item.end } : null })); break;
   }
@@ -267,23 +424,31 @@ export function commit(ctx: ModuleContext, chartId: string, commands: Command[],
   const slot = field === undefined ? null : `${chartId}\n${field}`;
   const waiting = slot === null ? undefined : waitingCommits.get(slot);
   if (waiting) { waiting.commands = commands; return waiting.done; }
-  const change = { commands, done: Promise.resolve(true) };
+  const change: { commands: Command[]; done: Promise<boolean> } = { commands, done: Promise.resolve(true) };
   const previous = commitQueues.get(chartId) ?? Promise.resolve(true);
-  change.done = previous.then(async () => {
-    if (slot !== null) waitingCommits.delete(slot);
-    const current = chartEntry(chartId)?.chart;
-    if (!current) return false;
+  const done = previous.then(async () => {
     try {
-      takeChart(chartId, await post(ctx, "/charts/commit", { chartId, baseRevision: current.revision, commands: change.commands }));
-      return true;
-    } catch (error) {
-      reportChartError(chartId, message(error), () => { void commit(ctx, chartId, commands, field); });
-      return false;
+      if (slot !== null) waitingCommits.delete(slot);
+      const current = chartEntry(chartId)?.chart;
+      if (!current) return false;
+      try {
+        const next = await post(ctx, "/charts/commit", { chartId, baseRevision: current.revision, commands: change.commands });
+        lastSyncErrors.delete(chartId);
+        takeChart(chartId, next);
+        return true;
+      } catch (error) {
+        lastSyncErrors.set(chartId, error instanceof Error ? error : new Error(message(error)));
+        reportChartError(chartId, message(error), () => { void commit(ctx, chartId, change.commands, field); });
+        return false;
+      }
+    } finally {
+      if (commitQueues.get(chartId) === done) commitQueues.delete(chartId);
     }
   });
+  change.done = done;
   if (slot !== null) waitingCommits.set(slot, change);
-  commitQueues.set(chartId, change.done);
-  return change.done;
+  commitQueues.set(chartId, done);
+  return done;
 }
 
 /** Delete a comparison symbol; when the last comparison is removed while in percent mode, reset scale back to regular. */
@@ -361,12 +526,17 @@ export function setDomBook(chartId: string, domBook: DomBookSnapshot | null): vo
   setChart(chartId, () => ({ domBook }));
 }
 
+export function setViewReady(chartId: string, viewReady: boolean): void {
+  setChart(chartId, current => (current.viewReady === viewReady ? {} : { viewReady }));
+}
+
 export function toggleChartLock(panelId: string, chartId: string): void {
   setLayout(panelId, layout => {
-    const locked = { ...(layout.lockedCharts ?? {}) };
+    const { lockedCharts, ...rest } = layout;
+    const locked = { ...(lockedCharts ?? {}) };
     if (locked[chartId]) delete locked[chartId];
     else locked[chartId] = true;
-    return { ...layout, lockedCharts: locked };
+    return Object.keys(locked).length ? { ...rest, lockedCharts: locked } : rest;
   });
 }
 
@@ -423,12 +593,16 @@ let workspace: {
   ctx: ModuleContext;
   listeners: Set<ChartChanged>;
   stream: Promise<Subscription | null>;
+  streamTimer: ReturnType<typeof setTimeout> | null;
+  streamAttempt: number;
+  streamDisconnected: boolean;
   watchlists: Promise<Subscription | null>;
   watchlistTimer: ReturnType<typeof setTimeout> | null;
+  watchlistAttempt: number;
+  watchlistDisconnected: boolean;
+  stopVisibility: (() => void) | null;
   closed: boolean;
 } | null = null;
-
-const WATCHLIST_RETRY_MS = [1000, 2000, 5000, 10000];
 
 /** The workspace stream runs while any Chart panel of this activation is open; a restarted Chart opens its own. */
 export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged): () => void {
@@ -436,40 +610,116 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
     const listeners = new Set<ChartChanged>();
     const failed = (error: unknown) => { store.setState({ workspaceError: message(error) }); return null; };
     store.setState({ workspaceError: null });
-    const stream = subscribeWorkspace(ctx, item => {
-      if (item.type === "catalog") void refreshCatalog(ctx).catch(failed);
-      else takeWorkspace(item, listeners);
-    }, error => { if (error) failed(new Error(error.message)); }).then(value => value, failed);
     const holder = {
       ctx,
       listeners,
-      stream,
+      stream: Promise.resolve<Subscription | null>(null),
+      streamTimer: null as ReturnType<typeof setTimeout> | null,
+      streamAttempt: 0,
+      streamDisconnected: false,
       watchlists: Promise.resolve<Subscription | null>(null),
       watchlistTimer: null as ReturnType<typeof setTimeout> | null,
+      watchlistAttempt: 0,
+      watchlistDisconnected: false,
+      stopVisibility: null as (() => void) | null,
       closed: false,
     };
-    const connectWatchlists = (attempt: number): void => {
+    const connectWorkspace = (): void => {
       if (holder.closed) return;
+      if (holder.streamTimer !== null) {
+        clearTimeout(holder.streamTimer);
+        holder.streamTimer = null;
+      }
+      holder.streamDisconnected = false;
+      const scheduleWorkspaceRetry = (error?: ErrorValue | unknown) => {
+        if (holder.closed) return;
+        holder.streamDisconnected = true;
+        if (error) failed(error instanceof Error ? error : new Error(message(error)));
+        if (holder.streamTimer !== null) return;
+        const delay = reconnectDelay(holder.streamAttempt++);
+        holder.streamTimer = setTimeout(() => {
+          holder.streamTimer = null;
+          connectWorkspace();
+        }, delay);
+      };
+      holder.stream = subscribeWorkspace(ctx, item => {
+        if (holder.closed) return;
+        holder.streamAttempt = 0;
+        if (store.getState().workspaceError) store.setState({ workspaceError: null });
+        if (item.type === "catalog") void refreshCatalog(ctx).catch(failed);
+        else takeWorkspace(item, listeners);
+      }, error => {
+        if (holder.closed) return;
+        if (!error) return; // explicit server {"end": null}: clean termination, do not reconnect
+        if (TERMINAL_STREAM_CODES.has(error.code)) {
+          failed(error instanceof Error ? error : new Error(message(error)));
+          return;
+        }
+        scheduleWorkspaceRetry(error);
+      }).then(value => {
+        if (holder.closed) {
+          void value.close();
+          return null;
+        }
+        holder.streamAttempt = 0;
+        return value;
+      }, error => {
+        if (holder.closed) return null;
+        const rawCode = (error as { code?: string })?.code;
+        if (rawCode && TERMINAL_STREAM_CODES.has(rawCode)) {
+          failed(error);
+          return null;
+        }
+        scheduleWorkspaceRetry(error);
+        return null;
+      });
+    };
+    const connectWatchlists = (): void => {
+      if (holder.closed) return;
+      if (holder.watchlistTimer !== null) {
+        clearTimeout(holder.watchlistTimer);
+        holder.watchlistTimer = null;
+      }
+      holder.watchlistDisconnected = false;
       const scheduleRetry = () => {
-        if (holder.closed || holder.watchlistTimer !== null) return;
-        const delay = WATCHLIST_RETRY_MS[Math.min(attempt, WATCHLIST_RETRY_MS.length - 1)];
+        if (holder.closed) return;
+        holder.watchlistDisconnected = true;
+        if (holder.watchlistTimer !== null) return;
+        const delay = reconnectDelay(holder.watchlistAttempt++);
         holder.watchlistTimer = setTimeout(() => {
           holder.watchlistTimer = null;
-          connectWatchlists(attempt + 1);
+          connectWatchlists();
         }, delay);
       };
       holder.watchlists = ctx.streams.subscribe("market.watchlists", {}, item => {
+        if (holder.closed) return;
+        holder.watchlistAttempt = 0;
         takeWatchlistItem(item as unknown as MarketTypes["stream:watchlists"]["item"]);
       }, {
         onEnd: error => {
-          if (error) scheduleRetry();
+          if (!holder.closed && error && !TERMINAL_STREAM_CODES.has(error.code)) scheduleRetry();
         },
-      }).then(value => value, () => {
+      }).then(value => {
+        if (holder.closed) {
+          void value.close();
+          return null;
+        }
+        holder.watchlistAttempt = 0;
+        return value;
+      }, error => {
+        const rawCode = (error as { code?: string })?.code;
+        if (rawCode && TERMINAL_STREAM_CODES.has(rawCode)) return null;
         scheduleRetry();
         return null;
       });
     };
-    connectWatchlists(0);
+    holder.stopVisibility = onPageVisible(() => {
+      if (holder.closed) return;
+      if (holder.streamDisconnected || holder.streamTimer !== null) connectWorkspace();
+      if (holder.watchlistDisconnected || holder.watchlistTimer !== null) connectWatchlists();
+    });
+    connectWorkspace();
+    connectWatchlists();
     workspace = holder;
     void refreshCatalog(ctx).catch(failed);
   }
@@ -479,10 +729,16 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
     mine.listeners.delete(onChartChanged);
     if (mine.listeners.size) return;
     mine.closed = true;
+    if (mine.streamTimer !== null) {
+      clearTimeout(mine.streamTimer);
+      mine.streamTimer = null;
+    }
     if (mine.watchlistTimer !== null) {
       clearTimeout(mine.watchlistTimer);
       mine.watchlistTimer = null;
     }
+    mine.stopVisibility?.();
+    mine.stopVisibility = null;
     void mine.stream.then(subscription => subscription?.close());
     void mine.watchlists.then(subscription => subscription?.close());
     if (workspace === mine) workspace = null;
@@ -529,8 +785,21 @@ function takeWorkspace(item: Exclude<WorkspaceItem, { type: "catalog" }>, listen
       store.setState(state => ({ unsaved: { ...state.unsaved, [item.chartId]: !item.saved } }));
       for (const listener of listeners) listener(item.chartId, item.saved);
       return;
-    // A fire comes again once its notifications are delivered: the newer copy replaces it.
-    case "fired": store.setState(state => ({ fired: [item.event, ...state.fired.filter(event => event.id !== item.event.id)].slice(0, 500) })); return;
+    // A fire comes again once its notifications are delivered: the newer copy replaces it (unless already cleared).
+    case "fired": store.setState(state => (state.clearedFiringIds[item.event.id]
+      ? {}
+      : { fired: [item.event, ...state.fired.filter(event => event.id !== item.event.id)].slice(0, 500) })); return;
+    case "fired_cleared":
+      if (item.id === null) {
+        store.setState(state => ({ fired: [], firedClearedAll: state.firedClearedAll + 1, clearedFiringIds: {} }));
+      } else {
+        const clearedId = item.id;
+        store.setState(state => ({
+          fired: state.fired.filter(event => event.id !== clearedId),
+          clearedFiringIds: { ...state.clearedFiringIds, [clearedId]: true },
+        }));
+      }
+      return;
     case "alert": case "template": {
       const key = COLLECTIONS[item.type];
       store.setState(state => ({ [key]: { ...state[key], [item.value.id]: item.value } }) as Partial<State>);

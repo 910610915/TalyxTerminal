@@ -3,7 +3,7 @@ import type { ModuleContext } from "@talyx/sdk";
 import { ChartFeed } from "./feed";
 import { reportHealth } from "./health";
 import { defaultParams } from "./panel/IndicatorsDialog";
-import { chartEntry, closeChart, commit, store, switchSymbol, type ChartEntry } from "./store";
+import { chartEntry, closeChart, commit, openChart, settleCharts, store, switchSymbol, type ChartEntry } from "./store";
 import type { ChartState, Command, IndicatorInput } from "./wire";
 
 it("folds a typed field's keystrokes that wait behind another change into its newest value", async () => {
@@ -120,4 +120,58 @@ it("switchSymbol coalesces rapid clicks and closeChart discards queued commits c
   await new Promise(resolve => setTimeout(resolve));
   expect(chartEntry("c1").chart!.document.instrument.instrumentId).toBe("okx:DOGE/USDT");
   store.setState({ charts: {}, layouts: {} });
+});
+
+it("settleCharts loops through newly queued commits and propagates fatal open/commit errors", async () => {
+  const mkChart = (revision: number) => ({
+    chartId: "c-settle", revision, drawingGroup: "g", canUndo: false, canRedo: false,
+    document: { series: { seriesId: "s1" } },
+  }) as unknown as ChartState;
+  store.setState({ charts: { "c-settle": { chart: mkChart(1), feed: new ChartFeed() } as ChartEntry } });
+  let resolveFirst!: (val: unknown) => void;
+  let resolveSecond!: (val: unknown) => void;
+  let callNum = 0;
+  const ctx = {
+    routes: {
+      fetch: vi.fn(() => {
+        callNum += 1;
+        if (callNum === 1) return new Promise(resolve => { resolveFirst = resolve; });
+        if (callNum === 2) return new Promise(resolve => { resolveSecond = resolve; });
+        return Promise.resolve({ ok: false, status: 409, json: async () => ({ error: { code: "conflict", message: "stale revision" } }) });
+      }),
+      websocket: vi.fn(() => ({ binaryType: "", close: vi.fn(), onopen: null, onmessage: null, onerror: null, onclose: null })),
+    },
+  } as unknown as ModuleContext;
+
+  // Start commit 1, start settleCharts, then queue commit 2 before commit 1 finishes -> settleCharts waits for BOTH!
+  const c1 = commit(ctx, "c-settle", [{ type: "display.update", patch: { a: 1 } }]);
+  const settled = settleCharts(["c-settle"]);
+  let settleFinished = false;
+  void settled.then(() => { settleFinished = true; });
+  const c2 = commit(ctx, "c-settle", [{ type: "display.update", patch: { a: 2 } }]);
+  await new Promise(resolve => setTimeout(resolve));
+  resolveFirst({ ok: true, json: async () => mkChart(2) });
+  await c1;
+  await new Promise(resolve => setTimeout(resolve));
+  expect(settleFinished).toBe(false); // must still wait for commit 2!
+  resolveSecond({ ok: true, json: async () => mkChart(3) });
+  await Promise.all([c2, settled]);
+  expect(settleFinished).toBe(true);
+  expect(chartEntry("c-settle").chart!.revision).toBe(3);
+
+  // Failed commit (callNum === 3) causes settleCharts to reject instead of silently saving stale revision.
+  await commit(ctx, "c-settle", [{ type: "display.update", patch: { a: 3 } }]);
+  await expect(settleCharts(["c-settle"])).rejects.toThrow("stale revision");
+  closeChart("c-settle");
+
+  // Failed /charts/open also rejects settleCharts.
+  const failingCtx = {
+    routes: {
+      fetch: vi.fn(async () => ({ ok: false, status: 503, json: async () => ({ error: { code: "unavailable", message: "open failed" } }) })),
+      websocket: vi.fn(() => ({ binaryType: "", close: vi.fn(), onopen: null, onmessage: null, onerror: null, onclose: null })),
+    },
+  } as unknown as ModuleContext;
+  openChart(failingCtx, "c-open-fail");
+  await expect(settleCharts(["c-open-fail"])).rejects.toThrow("open failed");
+  closeChart("c-open-fail");
 });

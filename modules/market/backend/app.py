@@ -417,6 +417,7 @@ class Market:
             logger.warning("Failed to flush merged store on close: %s", exc)
         self.intel.close()
         self.workspace_store.close()
+        self.identity.close()
 
     def track_task(self, task: asyncio.Task) -> asyncio.Task:
         self._tasks.add(task)

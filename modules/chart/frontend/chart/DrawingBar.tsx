@@ -5,12 +5,14 @@ import { TxButton, TxColorInput, TxIconButton, TxMenu, TxTooltip, type ModuleCon
 import { commit, openOverlay, useStore } from "../store";
 import { chartColors } from "../engine/theme";
 import { ALERT_TOOLS } from "../panel/AlertDialog";
+import { BRICK_TYPES } from "../wire";
 import type { Drawing, DrawingStyle } from "../drawings/types";
 
 const WIDTHS = [1, 2, 3, 4];
 const STYLES: { id: NonNullable<DrawingStyle["lineStyle"]>; label: string }[] = [{ id: "solid", label: t("Solid") }, { id: "dashed", label: t("Dashed") }, { id: "dotted", label: t("Dotted") }];
 
 export function DrawingBar({ ctx, panelId, chartId }: { ctx: ModuleContext; panelId: string; chartId: string }) {
+  const chartType = useStore(state => state.charts[chartId]?.chart?.document.chartType);
   const drawing = useStore(state => {
     const entry = state.charts[chartId], chart = entry?.chart;
     return entry?.selectedDrawing && chart ? chart.document.drawings[chart.drawingGroup]?.find(item => item.id === entry.selectedDrawing) : undefined;
@@ -27,7 +29,7 @@ export function DrawingBar({ ctx, panelId, chartId }: { ctx: ModuleContext; pane
       trigger={<TxButton variant="tool" size="sm" aria-label={t("Line style")}>{STYLES.find(item => item.id === line)!.label}</TxButton>} />
     <span className="chart-tb-divider" />
     <TxTooltip label={t("Settings")}><TxIconButton variant="tool" size="sm" icon="settings" label={t("Settings")} onClick={() => openOverlay(panelId, { kind: "drawingSettings", chartId, drawingId: drawing.id })} /></TxTooltip>
-    {ALERT_TOOLS.includes(drawing.tool) && <TxTooltip label={t("Add alert")}><TxIconButton variant="tool" size="sm" icon="bell" label={t("Add alert")} onClick={() => openOverlay(panelId, { kind: "alert", chartId, drawingId: drawing.id })} /></TxTooltip>}
+    {(!chartType || !BRICK_TYPES.includes(chartType)) && ALERT_TOOLS.includes(drawing.tool) && <TxTooltip label={t("Add alert")}><TxIconButton variant="tool" size="sm" icon="bell" label={t("Add alert")} onClick={() => openOverlay(panelId, { kind: "alert", chartId, drawingId: drawing.id })} /></TxTooltip>}
     <TxTooltip label={drawing.locked ? t("Unlock") : t("Lock")}><TxIconButton variant="tool" size="sm" icon="lock" label={drawing.locked ? t("Unlock") : t("Lock")} tone={drawing.locked ? "active" : "default"} onClick={() => update({ locked: !drawing.locked })} /></TxTooltip>
     <TxTooltip label={t("Remove")}><TxIconButton variant="tool" size="sm" icon="trash" label={t("Remove")} onClick={() => void commit(ctx, chartId, [{ type: "drawing.delete", id: drawing.id }])} /></TxTooltip>
   </div>;

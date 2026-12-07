@@ -94,3 +94,27 @@ export async function writeSaved(input: { name: string; workspace: Workspace; re
     ...(input.replace ? { snapshotId: input.replace.snapshotId, expectedRevision: input.replace.revision } : {}),
   });
 }
+
+/** Restores the prior snapshot after a failed module save, or deletes an unfinished first-save snapshot. */
+export async function rollbackSaved(input: { snapshotId: string; revision: string }): Promise<Platform.RollbackSaveOutput> {
+  return platformRuntime().platform["workspace.rollback_save"](input);
+}
+
+/** Renames a saved workspace directly on disk, preserving its saved layout and validating uniqueness/revision. */
+export async function renameSavedWorkspace(input: {
+  snapshotId: string;
+  expectedRevision: string | null;
+  name: string;
+}): Promise<Saved> {
+  const next = input.name.trim();
+  const loaded = await loadSaved(input.snapshotId);
+  if (input.expectedRevision !== null && loaded.revision !== input.expectedRevision) {
+    throw new Error(t("It changed since the list was read. Try again."));
+  }
+  restoreWorkspace(loaded.workspace);
+  return await writeSaved({
+    name: next,
+    workspace: loaded.workspace as unknown as Workspace,
+    replace: { snapshotId: input.snapshotId, revision: loaded.revision },
+  });
+}

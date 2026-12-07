@@ -34,7 +34,10 @@ START_SECONDS = 120.0
 STEP_SECONDS = 10.0
 DESCRIBE_SECONDS = 15.0
 RETIRE_SECONDS = 60.0  # a replaced history file stays this long: children of the runs it fed may still read it
-POOL = min(4, max(2, (os.cpu_count() or 2) // 2))  # default worker processes
+SLEEP_JUMP_SECONDS = 3.0  # monotonic gap larger than this indicates OS sleep/suspend/process freeze
+MAX_BARS = 30_000
+MAX_SECONDARY_BARS = 200_000
+POOL = min(8, max(2, (os.cpu_count() or 2) // 2))  # default worker processes
 
 
 def pool_size(sites: tuple[str, ...]) -> int:
@@ -91,13 +94,50 @@ class Instance:
     listeners: list[Listener] = field(default_factory=list)
     output: dict | None = None
     error: dict | None = None
-    # seconds allowed for each step sent and not answered yet; the first one's clock runs from
-    # ``since``, when the script got to it (bars queued behind a long window wait their turn)
-    pending: deque = field(default_factory=deque)
+    # Pending step budgets sent and not answered yet (kept as floats for direct inspection);
+    # execution time is charged only while the worker actually holds ``runner_context._lock``.
+    pending: deque[float] = field(default_factory=deque)
+    pending_meta: deque[list] = field(default_factory=deque)  # parallel [kind, count] per pending entry
     since: float = 0.0
+    elapsed: float = 0.0
+    running: bool = False
+    stuck: bool = False
     needs: set = field(default_factory=set)  # (symbol, timeframe) of request.security
     worker: tuple | None = None  # the key of the worker process it runs in
     run: int = 0  # each start is a new run; messages of an earlier run are dropped
+
+    def share_key(self) -> tuple:
+        return (self.key, self.definition, json.dumps(self.params, sort_keys=True))
+
+    def enqueue_step(self, budget: float, kind: str) -> None:
+        if kind == "forming" and self.pending_meta and self.pending_meta[-1][0] == "forming":
+            self.pending_meta[-1][1] += 1
+            return
+        if not self.pending:
+            self.since = time.monotonic()
+            self.elapsed = 0.0
+        self.pending.append(budget)
+        self.pending_meta.append([kind, 1])
+
+    def complete_steps(self, count: int) -> None:
+        remaining = max(1, count)
+        while remaining > 0 and self.pending:
+            if self.pending_meta:
+                meta = self.pending_meta[0]
+                if meta[1] > remaining:
+                    meta[1] -= remaining
+                    remaining = 0
+                else:
+                    remaining -= meta[1]
+                    self.pending_meta.popleft()
+                    self.pending.popleft()
+            else:
+                self.pending.popleft()
+                remaining -= 1
+
+    def clear_pending(self) -> None:
+        self.pending.clear()
+        self.pending_meta.clear()
 
     def apply(self, message: dict) -> dict:
         """Folds a worker message into the kept output; returns the item to hand on."""
@@ -111,9 +151,9 @@ class Instance:
                            "drawings": keyed(message["drawings"]) if "drawings" in message else None,
                            "values": {key: list(value) for key, value in message["values"].items()},
                            "colors": {key: list(value) for key, value in message["colors"].items()},
-                           "forming": None}
+                           "barIndexOffset": 0, "forming": None}
             self.error = None
-            return message
+            return {**message, "barIndexOffset": 0}
         output = self.output
         if output is None:
             return message
@@ -130,8 +170,9 @@ class Instance:
                 for key in change["drop"]:
                     items.pop(key, None)
         if op == "update":
-            output["forming"] = message
-            return message
+            updated = {**message, "barIndexOffset": output["barIndexOffset"]}
+            output["forming"] = updated
+            return updated
         output["forming"] = None
         count = len(output["time"])
         output["time"].extend(message["time"])
@@ -141,7 +182,14 @@ class Instance:
                 columns[key].extend([None] * len(message["time"]))
             for key, value in part.items():
                 columns.setdefault(key, [None] * count).extend(value)
-        return message
+        drop = len(output["time"]) - MAX_BARS
+        if drop > 0:
+            del output["time"][:drop]
+            for store in ("values", "colors"):
+                for col in output[store].values():
+                    del col[:drop]
+            output["barIndexOffset"] += drop
+        return {**message, "barIndexOffset": output["barIndexOffset"]}
 
     def replace(self) -> dict:
         """The kept output as one replace item (for a consumer attaching late), copied: the kept
@@ -150,7 +198,8 @@ class Instance:
         item = {"op": "replace", "meta": output["meta"], "behindChart": output["behindChart"],
                 "noScale": output["noScale"], "time": list(output["time"]),
                 "values": {key: list(value) for key, value in output["values"].items()},
-                "colors": {key: list(value) for key, value in output["colors"].items()}}
+                "colors": {key: list(value) for key, value in output["colors"].items()},
+                "barIndexOffset": output.get("barIndexOffset", 0)}
         if output["drawings"] is not None:
             item["drawings"] = {family: list(items.values()) for family, items in output["drawings"].items()}
         return item
@@ -180,9 +229,31 @@ class Worker:
         self.secondaries: set[str] = set()  # feeds for request.security this process has
         self.instances: dict[str, Instance] = {}
         self.stuck: list[Instance] = []
+        self.active: Instance | None = None
+        self.last_tick: float = time.monotonic()
+        self.silent_restart: bool = False
         self.started = asyncio.ensure_future(self.process.start())
         self.started.add_done_callback(lambda _: engine.health_changed())
         self.watchdog = asyncio.ensure_future(self.watch())
+
+    def _shift_sleep(self, now: float) -> bool:
+        """Detect OS sleep/suspend/process freeze via monotonic clock jump and shift clocks forward."""
+        delta = now - self.last_tick
+        self.last_tick = now
+        if delta > SLEEP_JUMP_SECONDS:
+            for instance in self.instances.values():
+                if instance.pending or instance.running:
+                    instance.since += delta
+            return True
+        return False
+
+    def _pause_active(self, now: float) -> None:
+        if self.active is not None:
+            inst = self.active
+            if inst.running:
+                inst.elapsed += max(0.0, now - inst.since)
+                inst.running = False
+            self.active = None
 
     def state(self) -> tuple[str, str | None]:
         if not self.started.done():
@@ -195,37 +266,58 @@ class Worker:
         instance = self.instances.get(message["id"])
         if instance is None or message.pop("run") != instance.run:
             return  # stopped meanwhile, or written by a run started over since
-        if message["op"] == "need":  # PyneCore resolved a request.security context of the script
+        now = time.monotonic()
+        self._shift_sleep(now)
+        op = message["op"]
+        if op == "running":
+            if self.active is not instance:
+                self._pause_active(now)
+                self.active = instance
+                instance.running = True
+                instance.since = now
+            return
+        if op == "need":  # PyneCore resolved a request.security context of the script
+            if self.active is instance:
+                self._pause_active(now)
             need = (message["symbol"], message["timeframe"])
             instance.needs.add(need)
             self.engine.need(self, need, instance, calc_bars_count=message.get("calc_bars_count"))
             return
+        if self.active is instance:
+            self._pause_active(now)
         initial = bool(message.pop("initial", False))
         skipped = int(message.pop("skipped", 0) or 0)
         if not initial:
-            for _ in range(1 + max(0, skipped)):
-                if instance.pending:
-                    instance.pending.popleft()
-            instance.since = time.monotonic()
-        if message["op"] == "error":
-            instance.pending.clear()
+            instance.complete_steps(1 + max(0, skipped))
+            instance.elapsed = 0.0
+            instance.since = now
+        if op == "error":
+            instance.clear_pending()
+            instance.elapsed = 0.0
+            instance.running = False
             if "series" in message:  # a series the script reads that the worker could not get: said in words
                 message["message"] = worker_series_error(*message.pop("series"))
         item = instance.apply(message)
         for listener in list(instance.listeners):
             listener(item)
-        if message["op"] in ("replace", "error") and self.engine.release_waiting:
+        if op in ("replace", "error") and self.engine.release_waiting:
             self.engine.release_secondaries()  # it has asked for every feed it reads
 
     def exited(self) -> None:
         self.engine.restart(self)
 
     async def watch(self) -> None:
+        self.last_tick = time.monotonic()
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
-            stuck = [instance for instance in self.instances.values()
-                     if instance.pending and instance.since + instance.pending[0] < now]
+            if self._shift_sleep(now):
+                continue
+            stuck = [
+                instance for instance in self.instances.values()
+                if instance.running and instance.pending
+                and instance.elapsed + max(0.0, now - instance.since) > instance.pending[0]
+            ]
             if stuck:
                 self.stuck = stuck
                 self.process.kill()
@@ -235,18 +327,26 @@ class Worker:
         if key not in self.series:
             self.series.add(key)
             self.process.send(self.engine.series_message(key))
-            forming = self.engine.feeds[key]["forming"]
+            feed = self.engine.feeds[key]
+            forming = feed["forming"]
             if forming is not None:
-                self.process.send({"op": "bar", "series": key, "bar": forming, "closed": False})
+                seq = feed.get("forming_seq")
+                self.process.send({"op": "bar", "series": key, "bar": forming, "closed": False,
+                                   **({"seq": seq} if seq is not None else {})})
 
     def start(self, instance: Instance) -> None:
         self.ensure_series(instance.key)
         self.instances[instance.id] = instance
+        if self.active is instance:
+            self.active = None
         # The earlier run's output stands for no window any more: a consumer attaching now waits for this run.
         instance.output = instance.error = None
+        instance.stuck = False
         instance.run += 1
-        instance.pending.clear()
-        instance.pending.append(START_SECONDS)
+        instance.clear_pending()
+        instance.enqueue_step(START_SECONDS, "start")
+        instance.elapsed = 0.0
+        instance.running = False
         instance.since = time.monotonic()
         definition = instance.definition
         self.process.send({"op": "start", "id": instance.id, "run": instance.run, "series": instance.key,
@@ -267,6 +367,7 @@ class PineEngine:
         self.logs = logs
         self.workers: dict[tuple[str, ...], Worker] = {}
         self.instances: dict[tuple, Instance] = {}
+        self.abandoned: set[Instance] = set()
         self.feeds: dict[str, dict] = {}
         # request.security: Chart supplies another symbol's or timeframe's bars from a start time
         # (``supply`` starts that, the returned callable ends it); bars go to the workers that asked.
@@ -282,6 +383,7 @@ class PineEngine:
         # Chart's health item: each listener gets ``health()`` whenever the pool's state changes.
         self.health_listeners: list[Callable[[dict], None]] = []
         self.closing = False
+        self._bg_tasks: set[asyncio.Task] = set()
 
     # ── series ──
 
@@ -291,19 +393,23 @@ class PineEngine:
                 "replay": feed.get("replay", False)}
 
     def set_series(self, key: str, syminfo: dict, bars: dict, forming: dict | None, *,
-                   whole: bool = True, replay: bool = False) -> None:
+                   whole: bool = True, replay: bool = False, forming_seq: int | None = None) -> None:
         """A feed's window (closed bars as columns) and its forming bar; every instance on it
         recomputes and sends a replace. ``whole`` is False for Market's newest page while it fills
         the rest: shown at once, its instances get no request.security feeds until the whole window."""
         self.feeds[key] = {"syminfo": syminfo, "bars": {name: list(values) for name, values in bars.items()},
-                           "forming": forming, "whole": whole, "replay": replay}
+                           "forming": forming, "forming_seq": forming_seq if forming is not None else None,
+                           "whole": whole, "replay": replay}
         for worker in self.workers.values():
             if key in worker.series and worker.state()[0] == "ok":
                 worker.process.send(self.series_message(key))
                 if forming is not None:
-                    worker.process.send({"op": "bar", "series": key, "bar": forming, "closed": False})
+                    worker.process.send({"op": "bar", "series": key, "bar": forming, "closed": False,
+                                         **({"seq": forming_seq} if forming_seq is not None else {})})
                 for instance in [item for item in worker.instances.values() if item.key == key]:
                     worker.start(instance)
+        for instance in [item for item in list(self.abandoned) if item.key == key and item.listeners]:
+            self._schedule_revive(instance)
 
     def bar(self, key: str, bar: dict, closed: bool, *, seq: int | None = None) -> None:
         """``bar``: {time, open, high, low, close, volume}."""
@@ -311,19 +417,49 @@ class PineEngine:
         if closed:
             for name in feed["bars"]:
                 feed["bars"][name].append(bar[name])
+            drop = len(feed["bars"]["time"]) - MAX_BARS
+            if drop > 0:
+                for col in feed["bars"].values():
+                    del col[:drop]
             feed["forming"] = None
+            feed["forming_seq"] = None
         else:
             feed["forming"] = bar
+            feed["forming_seq"] = seq
         payload = {"op": "bar", "series": key, "bar": bar, "closed": closed,
                    **({"seq": seq} if seq is not None and not closed else {})}
+        kind = "closed" if closed else "forming"
         for worker in self.workers.values():
             if key in worker.series and worker.state()[0] == "ok":
                 worker.process.send(payload)
                 for instance in worker.instances.values():
                     if instance.key == key and instance.error is None:
-                        if not instance.pending:
-                            instance.since = time.monotonic()
-                        instance.pending.append(STEP_SECONDS)
+                        instance.enqueue_step(STEP_SECONDS, kind)
+
+    def bars(self, key: str, rows: list[dict]) -> None:
+        """Append a catch-up batch of closed bars in one worker round-trip with a proportional budget."""
+        if not rows:
+            return
+        if len(rows) == 1:
+            self.bar(key, rows[0], True)
+            return
+        feed = self.feeds[key]
+        for name in feed["bars"]:
+            feed["bars"][name].extend(row[name] for row in rows)
+        drop = len(feed["bars"]["time"]) - MAX_BARS
+        if drop > 0:
+            for col in feed["bars"].values():
+                del col[:drop]
+        feed["forming"] = None
+        feed["forming_seq"] = None
+        budget = min(START_SECONDS, STEP_SECONDS + len(rows) * 0.25)
+        payload = {"op": "bars", "series": key, "bars": rows}
+        for worker in self.workers.values():
+            if key in worker.series and worker.state()[0] == "ok":
+                worker.process.send(payload)
+                for instance in worker.instances.values():
+                    if instance.key == key and instance.error is None:
+                        instance.enqueue_step(budget, "closed")
 
     # ── other symbols and timeframes (request.security) ──
 
@@ -355,25 +491,31 @@ class PineEngine:
             worker.process.send(self.secondary_message(need))
 
     def secondary_message(self, need: tuple[str, str]) -> dict:
-        """The history file and the bars that came after it was written."""
+        """The history file (with its exact on-disk row count ``file_count``) and the bars after it."""
         data = self.secondaries[need]
-        columns, count = data["columns"], data["count"]
+        columns, count, file_count = data["columns"], data["count"], data["file_count"]
         tail = [{name: columns[name][index] for name in history.FIELDS} for index in range(count, len(columns["time"]))]
         return {"op": "feed", "symbol": need[0], "timeframe": need[1], "kind": "replace", "file": str(data["file"]),
-                "count": count, "tail": tail, "forming": data["forming"]}
+                "count": file_count, "tail": tail, "forming": data["forming"]}
 
     def set_secondary(self, need: tuple[str, str], columns: dict, forming: dict | None) -> None:
         """The whole history of a feed a script reads with request.security (closed bars as columns:
         time, closeTime, open, high, low, close, volume), handed to the workers as a file
         (``history.py``). When it replaces one a worker had, the instances reading it start again,
         with a start's time to recompute."""
+        drop = len(columns["time"]) - MAX_SECONDARY_BARS
+        if drop > 0:
+            columns = {name: list(columns[name][drop:]) for name in history.FIELDS}
         old = self.secondaries.get(need)
-        data = self.secondaries[need] = {"columns": columns, "forming": forming, "file": None, "count": 0}
-        data["writing"] = asyncio.ensure_future(self.publish(need, data))
+        data = self.secondaries[need] = {
+            "columns": columns, "forming": forming, "file": None, "file_count": 0,
+            "count": 0, "generation": 1, "pending_restart": True,
+        }
+        data["writing"] = asyncio.ensure_future(self.publish(need, data, 1))
         if old is not None:
             self.discard(old)
 
-    async def publish(self, need: tuple[str, str], data: dict) -> None:
+    async def publish(self, need: tuple[str, str], data: dict, generation: int | None = None) -> None:
         count = len(data["columns"]["time"])
         path = self.history / f"{uuid.uuid4().hex}.bin"
         try:
@@ -383,10 +525,19 @@ class PineEngine:
             raise
         except OSError as error:  # the disk: the scripts reading the feed say why
             path.unlink(missing_ok=True)
-            self.secondary_failed(need, series_unavailable(*need, t("Chart could not write them to disk for the script ({error})",
-                                                                    error=error.strerror or str(error))))
+            if generation is None or (self.secondaries.get(need) is data and data["generation"] == generation):
+                self.secondary_failed(need, series_unavailable(*need, t("Chart could not write them to disk for the script ({error})",
+                                                                        error=error.strerror or str(error))))
             return
-        data["file"], data["count"] = path, count
+        if self.secondaries.get(need) is not data or (generation is not None and data["generation"] != generation):
+            path.unlink(missing_ok=True)
+            return
+        old_file = data["file"]
+        data["file"], data["file_count"], data["count"] = path, count, count
+        restart = data["pending_restart"]
+        data["pending_restart"] = False
+        if old_file is not None:
+            asyncio.get_running_loop().call_later(RETIRE_SECONDS, retire, old_file)
         for worker in self.workers.values():
             if worker.state()[0] != "ok":
                 continue
@@ -394,7 +545,7 @@ class PineEngine:
             if changed or any(need in item.needs for item in worker.instances.values()):
                 worker.secondaries.add(need)
                 worker.process.send(self.secondary_message(need))
-            if changed:
+            if changed and restart:
                 for instance in [item for item in worker.instances.values() if need in item.needs]:
                     worker.start(instance)
 
@@ -412,6 +563,16 @@ class PineEngine:
         if closed:
             for name in history.FIELDS:
                 data["columns"][name].append(bar[name])
+            drop = len(data["columns"]["time"]) - MAX_SECONDARY_BARS
+            if drop > 0:
+                for name in history.FIELDS:
+                    del data["columns"][name][:drop]
+                data["count"] = max(0, data["count"] - drop)
+                data["generation"] += 1
+                writing = data.get("writing")
+                if writing is not None and not writing.done():
+                    writing.cancel()
+                data["writing"] = asyncio.ensure_future(self.publish(need, data, data["generation"]))
             data["forming"] = None
         else:
             data["forming"] = bar
@@ -466,6 +627,8 @@ class PineEngine:
                     del worker.instances[instance_id]
         for share in [share for share, instance in self.instances.items() if instance.key == key]:
             del self.instances[share]
+        for instance in [item for item in list(self.abandoned) if item.key == key]:
+            self.abandoned.discard(instance)
 
     # ── instances ──
 
@@ -518,21 +681,75 @@ class PineEngine:
         instance.listeners.remove(listener)
         if instance.listeners:
             return
-        share = (instance.key, instance.definition, json.dumps(instance.params, sort_keys=True))
+        self.abandoned.discard(instance)
+        share = instance.share_key()
         if self.instances.get(share) is instance:
             del self.instances[share]
         worker = self.workers.get(instance.worker)  # a stopped instance's worker may be gone
-        if worker is not None and worker.instances.pop(instance.id, None) is not None and worker.state()[0] == "ok":
-            worker.process.send({"op": "stop", "id": instance.id})
+        if worker is not None:
+            if worker.active is instance:
+                worker.active = None
+            if worker.instances.pop(instance.id, None) is not None and worker.state()[0] == "ok":
+                worker.process.send({"op": "stop", "id": instance.id})
         asyncio.get_running_loop().call_later(self.grace, self.release_secondaries)
 
+    def _schedule_revive(self, instance: Instance) -> None:
+        """Re-place and start an abandoned/stuck instance on a live worker."""
+        self.abandoned.discard(instance)
+        if not instance.listeners or instance.key not in self.feeds:
+            return
+        instance.stuck = False
+        instance.output = instance.error = None
+        worker = self.place(instance.definition.sites, instance.params)
+        instance.worker = worker.key
+        worker.instances[instance.id] = instance
+        self.instances.setdefault(instance.share_key(), instance)
+        if worker.state()[0] == "ok":
+            worker.start(instance)
+            return
+
+        async def run():
+            try:
+                await worker.started
+            except BaseException as error:
+                failed = {"op": "error", "code": "worker_down",
+                          "message": str(error) or t("The indicator process could not start"), "line": None}
+                instance.error = failed
+                for listener in list(instance.listeners):
+                    listener(failed)
+                return
+            if instance.listeners and instance.key in self.feeds and worker.instances.get(instance.id) is instance:
+                worker.start(instance)
+
+        task = asyncio.ensure_future(run())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def retry_instance(self, instance: Instance) -> None:
+        """Explicitly restart a single indicator instance (clearing stuck/error state and recomputing)."""
+        if not instance.listeners or instance.key not in self.feeds:
+            return
+        self.abandoned.discard(instance)
+        instance.stuck = False
+        worker = self.workers.get(instance.worker) if instance.worker is not None else None
+        if worker is None or instance.id not in worker.instances or worker.state()[0] == "down":
+            worker = self.place(instance.definition.sites, instance.params)
+            instance.worker = worker.key
+            worker.instances[instance.id] = instance
+        self.instances.setdefault(instance.share_key(), instance)
+        await worker.started
+        if instance.listeners and instance.key in self.feeds:
+            worker.start(instance)
+
     async def describe(self, definition: Definition) -> dict:
-        worker = self.worker(definition.sites)
+        worker = min((self.worker(definition.sites, index) for index in range(pool_size(definition.sites))),
+                     key=lambda item: len(item.instances))
         try:
             await asyncio.wait_for(asyncio.shield(worker.started), DESCRIBE_SECONDS)
             return await asyncio.wait_for(worker.process.describe(definition.path, definition.root), DESCRIBE_SECONDS)
         except TimeoutError:
             if worker.state()[0] == "ok":
+                worker.silent_restart = True
                 worker.process.kill()
             return {"error": t("The indicator took too long to load"), "line": None}
         except (WorkerGone, OSError, AssertionError, ValueError) as error:
@@ -571,7 +788,20 @@ class PineEngine:
     def restart_pool(self) -> None:
         """Every default process anew (the health item's restart): a running one is killed (its
         instances say so and start again, as after a crash); one that could not start is
-        started again."""
+        started again. Previously stuck default-pool instances are revived too."""
+        revive = [inst for inst in list(self.abandoned)
+                  if not inst.definition.sites and inst.listeners and inst.key in self.feeds]
+        deferred: list[Instance] = []
+        for inst in revive:
+            self.abandoned.discard(inst)
+            target = self.place(inst.definition.sites, inst.params)
+            if target.started.done() and target.state()[0] == "ok":
+                inst.stuck = False
+                inst.worker = target.key
+                target.instances[inst.id] = inst
+                self.instances.setdefault(inst.share_key(), inst)
+            else:
+                deferred.append(inst)
         for index in self.default_indexes():
             worker = self.workers.get(((), index))
             if worker is None:
@@ -582,26 +812,44 @@ class PineEngine:
                 del self.workers[worker.key]
                 worker.watchdog.cancel()
                 self.worker((), index, restarted=True)
+        for inst in deferred:
+            self._schedule_revive(inst)
 
     def restart(self, worker: Worker) -> None:
-        """The process died or was killed: its instances say so, then start again in a new one."""
+        """The process died or was killed: its instances say so, then start again in a new one.
+        When killed solely because a single script timed out, innocent sibling instances recover
+        silently in the replacement worker without surfacing spurious errors."""
         del self.workers[worker.key]
         worker.watchdog.cancel()
+        worker.active = None
+        silent = bool(worker.stuck) or worker.silent_restart
         instances = [instance for instance in worker.instances.values() if instance not in worker.stuck]
         for instance in worker.stuck:
-            instance.pending.clear()
+            instance.clear_pending()
+            instance.elapsed = 0.0
+            instance.running = False
+            instance.stuck = True
+            instance.worker = None
+            share = instance.share_key()
+            if self.instances.get(share) is instance:
+                del self.instances[share]
+            if instance.listeners:
+                self.abandoned.add(instance)
             item = instance.apply({"op": "error", "code": "script_error", "line": None,
                                    "message": t("The script did not finish a bar in time and was stopped.")})
             for listener in list(instance.listeners):
                 listener(item)
         for instance in instances:
-            instance.output = None
-            instance.pending.clear()
-            notice = {"op": "error", "code": "worker_restarted",
-                      "message": t("The indicator process stopped; it is starting again."), "line": None}
-            instance.error = notice
-            for listener in list(instance.listeners):
-                listener(notice)
+            instance.clear_pending()
+            instance.elapsed = 0.0
+            instance.running = False
+            if not silent:
+                instance.output = None
+                notice = {"op": "error", "code": "worker_restarted",
+                          "message": t("The indicator process stopped; it is starting again."), "line": None}
+                instance.error = notice
+                for listener in list(instance.listeners):
+                    listener(notice)
         if not instances and (worker.sites or worker.index == view_index(worker.sites)):
             return  # a project's or the visible-range process starts again when something asks for it
         replacement = self.worker(worker.sites, worker.index, restarted=True)  # the pool stays whole
@@ -618,13 +866,20 @@ class PineEngine:
                         listener(failed)
                 return
             for instance in instances:
-                if instance.listeners:
+                if instance.listeners and instance.key in self.feeds:
                     instance.worker = replacement.key
                     replacement.start(instance)
-        asyncio.ensure_future(again())
+        task = asyncio.ensure_future(again())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def close(self) -> None:
         self.closing = True
+        for task in list(self._bg_tasks):
+            task.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+            self._bg_tasks.clear()
         for data in self.secondaries.values():
             data["writing"].cancel()
         for worker in list(self.workers.values()):

@@ -176,8 +176,35 @@ class Updates:
                     self.refused, self.get_full = str(found["version"]), True
                     write_json_atomic(refused, {"version": self.refused})
                 elif wanted is not None and wanted > release(current):
-                    self.state["problem"] = self.install_problem = t("The update to {version} did not install (its installer ended with code {code}); this is still {current}.",
-                                              version=found["version"], code=found["code"], current=current)
+                    raw_error = found.get("error")
+                    detail = " ".join(raw_error.split())[:200] if isinstance(raw_error, str) and raw_error.strip() else ""
+                    if found["code"] not in (0, REFUSED) and detail:
+                        log.warning(
+                            "The update to %s did not install (code %s): %s",
+                            found["version"],
+                            found["code"],
+                            detail,
+                        )
+                        self.state["problem"] = self.install_problem = t(
+                            "The update to {version} did not install (its installer ended with code {code}: {error}); this is still {current}.",
+                            version=found["version"],
+                            code=found["code"],
+                            error=detail,
+                            current=current,
+                        )
+                    else:
+                        if found["code"] != 0:
+                            log.warning(
+                                "The update to %s did not install (code %s)",
+                                found["version"],
+                                found["code"],
+                            )
+                        self.state["problem"] = self.install_problem = t(
+                            "The update to {version} did not install (its installer ended with code {code}); this is still {current}.",
+                            version=found["version"],
+                            code=found["code"],
+                            current=current,
+                        )
             except (OSError, ValueError, KeyError, TypeError):
                 log.warning("Unreadable installer result %s", result)
             result.unlink(missing_ok=True)

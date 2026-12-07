@@ -7,6 +7,7 @@ import { chartEntry, commit, openOverlay, removeObjects, setAutoScale, setUi, us
 import type { ChartView, ScaleMode } from "../engine/ChartView";
 import { overlayTool } from "../drawings/registry";
 import { formatPrice, shownFormat } from "../engine/precision";
+import { BRICK_TYPES } from "../wire";
 import { ALERT_TOOLS } from "./AlertDialog";
 
 export interface ChartMenuAt { chartId: string; x: number; y: number; drawingId?: string; price?: number | null; scale?: true }
@@ -41,7 +42,7 @@ export function ChartMenu({ ctx, panelId, at, onClose, view }: { ctx: ModuleCont
   } else if (drawing) {
     items = [
       { id: "settings", label: t("Settings…"), icon: "settings", onSelect: () => openOverlay(panelId, { kind: "drawingSettings", chartId, drawingId: drawing.id }) },
-      ...(ALERT_TOOLS.includes(drawing.tool) ? [{ id: "alert", label: t("Add alert on {value}…", { value: drawing.name || overlayTool(drawing.tool).label }), icon: "bell" as const, onSelect: () => openOverlay(panelId, { kind: "alert", chartId, drawingId: drawing.id }) }] : []),
+      ...(!BRICK_TYPES.includes(document.chartType) && ALERT_TOOLS.includes(drawing.tool) ? [{ id: "alert", label: t("Add alert on {value}…", { value: drawing.name || overlayTool(drawing.tool).label }), icon: "bell" as const, onSelect: () => openOverlay(panelId, { kind: "alert", chartId, drawingId: drawing.id }) }] : []),
       { id: "lock", label: drawing.locked ? t("Unlock") : t("Lock"), icon: "lock", separated: true, onSelect: () => void commit(ctx, chartId, [{ type: "drawing.update", id: drawing.id, patch: { locked: !drawing.locked } }]) },
       { id: "hide", label: t("Hide"), icon: "eye-off", onSelect: () => void commit(ctx, chartId, [{ type: "drawing.update", id: drawing.id, patch: { visible: false } }]) },
       { id: "remove", label: t("Remove"), icon: "trash", tone: "danger", separated: true, onSelect: () => void commit(ctx, chartId, [{ type: "drawing.delete", id: drawing.id }]) },

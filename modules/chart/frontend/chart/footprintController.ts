@@ -2,6 +2,7 @@
 import type { Json, ModuleContext, Subscription } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
 import { createClient as marketClient, type ContractTypes as MarketTypes } from "../../../market/public/ts/types";
+import { onPageVisible, reconnectDelay } from "../api";
 import { footprintInitialSpacing, type ChartView } from "../engine/ChartView";
 import {
   FootprintPrimitive, MAX_FOOTPRINT_BARS, hasBarTradeData, isPartialHistoricalFootprintBar,
@@ -225,6 +226,11 @@ export class FootprintController {
   private fpSpacedKey = "";
   private revertedUnsupportedKey = "";
   private fpSub: Promise<Subscription | null> | null = null;
+  private fpSubSeq = 0;
+  private fpSubAttempt = 0;
+  private fpSubReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private fpSubStopVisible: (() => void) | null = null;
+  private fpSubDisconnected = false;
   private fpTimer: ReturnType<typeof setTimeout> | null = null;
   private fpRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private fpLiveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -362,7 +368,7 @@ export class FootprintController {
         this.fpSubKey = this.fpKey;
         this.startStream(document, fpSettings);
       }
-    } else if (capsLoaded && this.fpSub) {
+    } else if (capsLoaded && (this.fpSub || this.fpSubKey)) {
       this.closeStream();
     }
   }
@@ -410,7 +416,7 @@ export class FootprintController {
 
   /** On non-trade instruments (e.g. US equities in auto mode >= 5m), refresh the latest bars when a new bar opens/closes. */
   onLiveBarUpdate(): void {
-    if (this.disposed || !this.document || !this.fpKey || this.fpSub) return;
+    if (this.disposed || !this.document || !this.fpKey || this.fpSub || this.fpSubKey) return;
     const settings = this.document.display.footprint ?? {};
     if ((settings.mode ?? "auto") !== "auto") return;
     const tf = this.document.series.timeframe ?? "1m";
@@ -441,8 +447,39 @@ export class FootprintController {
     }, 400);
   }
 
+  private clearStreamReconnect(): void {
+    if (this.fpSubReconnectTimer) {
+      clearTimeout(this.fpSubReconnectTimer);
+      this.fpSubReconnectTimer = null;
+    }
+    this.fpSubStopVisible?.();
+    this.fpSubStopVisible = null;
+  }
+
+  private scheduleStreamReconnect(document: ChartDocument, settings: FootprintSettings, subSeq: number, key: string): void {
+    if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq || this.fpSubKey !== key) return;
+    this.fpSubDisconnected = true;
+    this.clearStreamReconnect();
+    const delay = reconnectDelay(this.fpSubAttempt++);
+    this.fpSubReconnectTimer = setTimeout(() => {
+      this.fpSubReconnectTimer = null;
+      if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq || this.fpSubKey !== key) return;
+      this.startStream(document, settings);
+    }, delay);
+    this.fpSubStopVisible = onPageVisible(() => {
+      if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq || this.fpSubKey !== key || !this.fpSubDisconnected) return;
+      this.fpSubAttempt = 0;
+      this.clearStreamReconnect();
+      this.startStream(document, settings);
+    });
+  }
+
   private closeStream(): void {
+    this.fpSubSeq += 1;
     this.fpSubKey = "";
+    this.fpSubAttempt = 0;
+    this.fpSubDisconnected = false;
+    this.clearStreamReconnect();
     if (this.fpSub) {
       const sub = this.fpSub;
       this.fpSub = null;
@@ -480,6 +517,9 @@ export class FootprintController {
 
   private startStream(document: ChartDocument, settings: FootprintSettings): void {
     const key = this.fpKey;
+    const subSeq = ++this.fpSubSeq;
+    this.fpSubDisconnected = false;
+    this.clearStreamReconnect();
     const params: MarketTypes["stream:footprint_session"]["params"] = {
       instrument: document.instrument as unknown as MarketTypes["stream:footprint_session"]["params"]["instrument"],
       timeframe: document.series.timeframe ?? "1m",
@@ -494,11 +534,16 @@ export class FootprintController {
       if (existing && existing.volume > bar.volume * 2.5) return false;
       return true;
     };
+    const permanent = (err: unknown) => {
+      const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+      return code === "unsupported" || code === "not_found" || code === "invalid_input";
+    };
     this.fpSub = this.ctx.streams.subscribe("market.footprint_session", params as unknown as Json, raw => {
-      if (this.disposed || this.fpKey !== key) return;
+      if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq) return;
       const item = raw as unknown as MarketTypes["stream:footprint_session"]["item"] & { priceStep?: number | null };
       const streamStep = typeof item.priceStep === "number" && item.priceStep > 0 ? item.priceStep : undefined;
       if (item.type === "snapshot" && Array.isArray(item.bars)) {
+        this.fpSubAttempt = 0;
         const parsed = item.bars.map(b => normalizeFootprintBar(b)).filter((b): b is FootprintBarData => b !== null);
         if (parsed.length) {
           const step = settings.step ?? streamStep ?? inferFootprintPriceStep(parsed[0], this.minMove());
@@ -507,6 +552,7 @@ export class FootprintController {
           }
         }
       } else if (item.type === "bar" && item.bar) {
+        this.fpSubAttempt = 0;
         const parsed = normalizeFootprintBar(item.bar);
         if (parsed && acceptStreamBar(parsed)) {
           const barStep = typeof (item.bar as Record<string, unknown>).priceStep === "number"
@@ -516,7 +562,25 @@ export class FootprintController {
           this.primitive.upsertBar(parsed, step);
         }
       }
-    }).then(sub => sub, () => null);
+    }, {
+      onEnd: error => {
+        if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq) return;
+        this.fpSub = null;
+        if (!permanent(error)) this.scheduleStreamReconnect(document, settings, subSeq, key);
+      },
+    }).then(sub => {
+      if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq) {
+        sub.close();
+        return null;
+      }
+      return sub;
+    }, err => {
+      if (!this.disposed && this.fpKey === key && subSeq === this.fpSubSeq) {
+        this.fpSub = null;
+        if (!permanent(err)) this.scheduleStreamReconnect(document, settings, subSeq, key);
+      }
+      return null;
+    });
   }
 
   private hasFootprintBar(timeMs: number, checkCompleteness = false, mode: "auto" | "trades" = "auto"): boolean {

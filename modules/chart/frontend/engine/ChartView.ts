@@ -388,7 +388,8 @@ export class ChartView implements DrawingSurface {
 
   barSpacing(): number { return this.nav.barSpacing(); }
   viewportWidth(): number { return this.nav.viewportWidth(); }
-  anchorToLatest(spacing?: number): void { this.nav.anchorToLatest(spacing); }
+  isAwayFromLatest(): boolean { return this.nav.isAwayFromLatest(); }
+  anchorToLatest(spacing?: number, interactive?: boolean): void { this.nav.anchorToLatest(spacing, interactive); }
   ensureMinBarSpacing(minSpacing: number): void { this.nav.ensureMinBarSpacing(minSpacing); }
   restoreNormalBarSpacing(): void { this.nav.restoreNormalBarSpacing(); }
 
@@ -438,7 +439,11 @@ export class ChartView implements DrawingSurface {
       pane.setPreserveEmptyPane(true);
       pane.setStretchFactor(panes[index].collapsed ? 0.05 : panes[index].height);
       if (index !== this.pricePane) {
-        for (const side of ["left", "right"]) this.chart.priceScale(side, index).applyOptions({ scaleMargins: SUBPANE_SCALE_MARGINS });
+        for (const side of ["left", "right"]) {
+          this.chart.priceScale(side, index).applyOptions({
+            mode: PriceScaleMode.Normal, invertScale: false, autoScale: true, scaleMargins: SUBPANE_SCALE_MARGINS,
+          });
+        }
       }
     });
     this.schedule(this.observePanes);
@@ -510,7 +515,7 @@ export class ChartView implements DrawingSurface {
   }
 
   autoScale(): boolean { return this.priceScale.autoScale(); }
-  resetView(): void { this.nav.resetView(); }
+  resetView(interactive?: boolean): void { this.nav.resetView(interactive); }
   onCrosshair(listener: (at: CrosshairAt | null) => void): () => void { return this.nav.onCrosshair(listener); }
   onReadout(listener: (index: number | null) => void): () => void { return this.nav.onReadout(listener); }
   onVisibleRange(listener: (range: LogicalRange | null, interactive: boolean) => void): () => void { return this.nav.onVisibleRange(listener); }

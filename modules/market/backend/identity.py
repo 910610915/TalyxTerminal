@@ -61,6 +61,7 @@ class IdentityStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self._local = threading.local()
+        self._connections: set[sqlite3.Connection] = set()
         self._write = threading.RLock()
         with self.db() as db:
             db.executescript(SCHEMA)
@@ -73,7 +74,17 @@ class IdentityStore:
             connection.execute("pragma journal_mode=wal")
             connection.execute("pragma synchronous=normal")
             self._local.connection = connection
+            with self._write:
+                self._connections.add(connection)
         return connection
+
+    def close(self) -> None:
+        with self._write:
+            conns = list(self._connections)
+            self._connections.clear()
+        for connection in conns:
+            connection.close()
+        self._local.connection = None
 
     # ── records ─────────────────────────────────────────────────────────────
 

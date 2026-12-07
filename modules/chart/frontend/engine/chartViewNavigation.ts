@@ -74,6 +74,7 @@ export interface NavigationHost {
 export interface PlacingToken {
   keep: TimeWindow | null;
   frame: number;
+  interactive: boolean;
 }
 
 export class ChartNavigationController {
@@ -127,7 +128,7 @@ export class ChartNavigationController {
 
   beginPlacing(keep: TimeWindow | null): PlacingToken {
     if (this.placing) cancelAnimationFrame(this.placing.frame);
-    const placing: PlacingToken = { keep, frame: 0 };
+    const placing: PlacingToken = { keep, frame: 0, interactive: false };
     this.placing = placing;
     return placing;
   }
@@ -135,9 +136,10 @@ export class ChartNavigationController {
   finishPlacing(placing: PlacingToken): void {
     // Lightweight Charts asked for its paint during setBars, so this frame comes after it.
     placing.frame = requestAnimationFrame(() => {
+      const interactive = placing.interactive;
       this.placing = null;
       const range = this.host.chart.timeScale().getVisibleLogicalRange();
-      for (const listener of this.rangeListeners) listener(range, false);
+      for (const listener of this.rangeListeners) listener(range, interactive);
     });
   }
 
@@ -153,6 +155,13 @@ export class ChartNavigationController {
   isFollowing(): boolean {
     const range = this.host.chart.timeScale().getVisibleLogicalRange();
     return range !== null && range.to >= this.host.getApplied() - 1;
+  }
+
+  isAwayFromLatest(): boolean {
+    const applied = this.host.getApplied();
+    if (applied === 0) return false;
+    const range = this.host.chart.timeScale().getVisibleLogicalRange();
+    return range !== null && range.to < applied - 2;
   }
 
   shift(bars: number): void {
@@ -233,7 +242,7 @@ export class ChartNavigationController {
   }
 
   /** Anchor the viewport cleanly to the newest real bar with bounded right whitespace (never jumping into future whitespace). */
-  anchorToLatest(spacing?: number): void {
+  anchorToLatest(spacing?: number, interactive = false): void {
     this.resetPendingWheel();
     const scale = this.host.chart.timeScale();
     const width = this.viewportWidth();
@@ -245,7 +254,12 @@ export class ChartNavigationController {
       scale.applyOptions({ barSpacing: targetSpacing, rightOffset: RIGHT_MARGIN });
       return;
     }
-    this.suppressRangeSync();
+    if (interactive) {
+      this.markUserDriven();
+      if (this.placing) this.placing.interactive = true;
+    } else {
+      this.suppressRangeSync();
+    }
     scale.applyOptions({ rightOffset: anchored.rightMargin });
     scale.setVisibleLogicalRange({ from: anchored.from, to: anchored.to });
   }
@@ -296,12 +310,12 @@ export class ChartNavigationController {
   }
 
   /** TradingView's Reset chart view: newest bars at the default spacing (preserving footprint width when active), price scale back on auto. */
-  resetView(): void {
+  resetView(interactive = true): void {
     this.resetPendingWheel();
-    this.markUserDriven();
+    if (interactive) this.markUserDriven();
     const spacing = this.host.getType() === "footprint" ? footprintInitialSpacing(this.viewportWidth()) : DEFAULT_BAR_SPACING;
     if (this.host.getBars().time.length) {
-      this.anchorToLatest(spacing);
+      this.anchorToLatest(spacing, interactive);
     } else {
       this.host.chart.timeScale().applyOptions({ barSpacing: spacing, rightOffset: RIGHT_MARGIN });
     }
@@ -413,6 +427,7 @@ export class ChartNavigationController {
     if (start === null || end === null) return;
     this.resetPendingWheel();
     this.markUserDriven();
+    if (this.placing) this.placing.interactive = true;
     this.host.chart.timeScale().setVisibleLogicalRange({ from: start, to: end + 2 });
   }
 
@@ -435,6 +450,7 @@ export class ChartNavigationController {
     const half = (range.to - range.from) / 2;
     this.resetPendingWheel();
     this.markUserDriven();
+    if (this.placing) this.placing.interactive = true;
     this.host.chart.timeScale().setVisibleLogicalRange({ from: at - half, to: at + half });
   }
 

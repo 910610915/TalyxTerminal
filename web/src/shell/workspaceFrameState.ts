@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import type { SerializedDockview } from "dockview-react";
 import type { JsonValue } from "@talyx/sdk-ui";
 import { platformRuntime } from "../kernel/runtime";
-import { clearStash, followSaved, peekStash, unsaved, type SavedChange, type WorkspaceState } from "./workspaceChanges";
+import { clearStash, followSaved, peekStash, rolledBackKey, unsaved, type SavedChange, type WorkspaceState } from "./workspaceChanges";
 import { hydrateDockLayout, keptDockLayout, loadSaved, restoreWorkspace } from "./workspacePersistence";
 import { workspaceFrameId, workspaceWindowChannel, workspaceWindowCommand } from "./workspaceWindows";
 
@@ -35,7 +35,7 @@ async function openingState(workspaceId: string): Promise<{ state: WorkspaceStat
     dockLayout: null, changes: 0, savedChanges: 0 };
   if (!record.snapshotId) return { state: blank, fromStash: false };
   const saved = await loadSaved(record.snapshotId);
-  return { state: { ...blank, ...restoreWorkspace(saved.workspace), snapshotId: saved.snapshotId, snapshotRevision: saved.revision, name: saved.name }, fromStash: false };
+  return { state: { ...blank, ...restoreWorkspace(saved.workspace), snapshotId: saved.snapshotId, snapshotRevision: saved.revision, lastSavedAt: saved.savedAt, name: saved.name }, fromStash: false };
 }
 
 const moduleInstances = (workspace: WorkspaceState) => {
@@ -53,6 +53,7 @@ export function useWorkspaceFrameState(
   const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
   const ref = useRef<WorkspaceState | null>(null);
   const pendingStashClear = useRef(false);
+  const rolledBackSaves = useRef(new Set<string>());
   const commit = useCallback((next: (current: WorkspaceState) => WorkspaceState) => {
     const current = ref.current;
     if (!current) return;
@@ -80,7 +81,11 @@ export function useWorkspaceFrameState(
       kernel.workspace.bind({ workspaceId, snapshotId: next.snapshotId });
       await platformRuntime().ready();
       if (!disposed) await workspaceWindowCommand({ kind: "ready", id: workspaceId });
-    }).catch(reason => say(t("Workspace not opened: {reason}", { reason: detail(reason) }), true));
+    }).catch(reason => {
+      const message = detail(reason);
+      say(t("Workspace not opened: {reason}", { reason: message }), true);
+      if (!disposed) void workspaceWindowCommand({ kind: "failed", id: workspaceId, reason: message }).catch(() => undefined);
+    });
     return () => { disposed = true; };
   }, [workspaceId, kernel, say]);
 
@@ -88,9 +93,29 @@ export function useWorkspaceFrameState(
   useEffect(() => {
     const subscription = platformRuntime().bridge.subscribe("platform.workspace.changes", {}, value => {
       const item = value as unknown as SavedChange & { workspaceId: string };
-      if (item.workspaceId === workspaceId && item.kind === "saved") commit(current => followSaved(current, item));
+      if (item.workspaceId !== workspaceId || item.kind !== "saved") return;
+      if (item.snapshotId !== null && item.revision !== null) {
+        const key = rolledBackKey(item.snapshotId, item.revision);
+        if (rolledBackSaves.current.has(key)) {
+          rolledBackSaves.current.delete(key);
+          return;
+        }
+      }
+      commit(current => followSaved(current, item, rolledBackSaves.current));
     });
-    return () => { void subscription.then(value => value.close()); };
+    const stopReconnect = platformRuntime().bridge.onReconnect?.(() => {
+      hostSync.current.shown = "";
+      const current = ref.current;
+      if (!current) return;
+      const counts = moduleInstances(current);
+      void platformRuntime().platform["workspace.shown"]({ workspaceId, moduleInstances: counts })
+        .then(() => { hostSync.current.shown = JSON.stringify(counts); })
+        .catch(() => undefined);
+    });
+    return () => {
+      stopReconnect?.();
+      void subscription.then(value => value.close());
+    };
   }, [workspaceId, commit]);
 
   // Its saved state changes on its first save, and when that is deleted.
@@ -139,6 +164,7 @@ export function useWorkspaceFrameState(
 
   const flush = useCallback(async () => {
     if (!ref.current) return;
+    hostSync.current.next = null;
     await pushPresentation(live(ref.current));
   }, [live, pushPresentation]);
 
@@ -154,5 +180,5 @@ export function useWorkspaceFrameState(
     return () => window.removeEventListener("beforeunload", beforeUnload);
   }, [kernel]);
 
-  return { workspace, ref, commit, readers, live, flush };
+  return { workspace, ref, commit, readers, live, flush, rolledBackSaves };
 }

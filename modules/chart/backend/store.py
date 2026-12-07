@@ -47,17 +47,21 @@ class Store:
         changes.install(self.db)
         with self.transaction():
             self.db.execute(FIRED_SCHEMA)
+            fired_cols = {row[1] for row in self.db.execute("PRAGMA table_info(fired)")}
+            if "cleared" not in fired_cols:
+                self.db.execute("ALTER TABLE fired ADD COLUMN cleared INTEGER NOT NULL DEFAULT 0")
             self.db.execute("CREATE INDEX IF NOT EXISTS fired_alert ON fired(workspace,alert,at)")
             self.db.execute("CREATE INDEX IF NOT EXISTS fired_workspace_seq ON fired(workspace,seq)")
         self.firing = asyncio.Event()
         self.failure: str | None = None
         self.failure_listeners: list[Callable[[], None]] = []
 
-    def write(self, sql: str, args: tuple) -> None:
+    def write(self, sql: str, args: tuple) -> int:
         failure = self.failure
         try:
-            self.db.execute(sql, args)
+            cursor = self.db.execute(sql, args)
             self.failure = None
+            return cursor.rowcount
         except sqlite3.Error as error:
             self.failure = str(error)
             raise
@@ -114,14 +118,16 @@ class Store:
         self.write("UPDATE charts SET document = ?, saved_document = ? WHERE id = ?",
                    (dumps(document), dumps(saved_document) if saved_document else None, chart_id))
 
-    def copy_chart(self, chart_id: str, copy_id: str, workspace: str) -> None:
-        """A chart of another workspace as it is now, with its saved revision, under a new id."""
+    def copy_chart(self, chart_id: str, copy_id: str, workspace: str) -> bool:
+        """Copy a chart's saved state into another workspace under a new id; returns False if never saved."""
         stored = self.chart(chart_id)
-        saved = stored["savedDocument"]
+        if stored is None or stored["savedDocument"] is None or stored["savedRevision"] is None:
+            return False
+        saved = dumps({**stored["savedDocument"], "id": copy_id})
         self.write("INSERT INTO charts (id, workspace, revision, document, saved_revision, saved_document) "
                    "VALUES (?, ?, ?, ?, ?, ?)",
-                   (copy_id, workspace, stored["revision"], dumps({**stored["document"], "id": copy_id}),
-                    stored["savedRevision"], dumps({**saved, "id": copy_id}) if saved else None))
+                   (copy_id, workspace, stored["savedRevision"], saved, stored["savedRevision"], saved))
+        return True
 
     def save_chart(self, chart_id: str) -> None:
         self.write("UPDATE charts SET saved_revision = revision, saved_document = document WHERE id = ?",
@@ -185,17 +191,32 @@ class Store:
             if len(rows) < 128:
                 await waiting.wait()
 
-    def update_fired(self, record: dict) -> None:
-        self.write("UPDATE fired SET record = ? WHERE id = ?", (dumps(record), record["id"]))
+    def update_fired(self, record: dict) -> int:
+        return self.write(
+            "UPDATE fired SET record = ? WHERE id = ? AND cleared = 0",
+            (dumps(record), record["id"]),
+        )
 
     def fired(self, workspace: str, alert: str | None, before: int | None, limit: int) -> list[dict]:
-        query, args = "SELECT record FROM fired WHERE workspace = ?", [workspace]
+        query, args = "SELECT record FROM fired WHERE workspace = ? AND cleared = 0", [workspace]
         if alert:
             query, args = query + " AND alert = ?", [*args, alert]
         if before is not None:
             query, args = query + " AND at < ?", [*args, before]
         rows = self.db.execute(query + " ORDER BY at DESC LIMIT ?", (*args, limit))
         return [json.loads(row[0]) for row in rows]
+
+    def clear_fired(self, workspace: str, firing_id: str | None = None) -> int:
+        """Soft-clear alert log rows for display while preserving ``last_fired`` and stream cursors."""
+        if firing_id is not None:
+            return self.write(
+                "UPDATE fired SET cleared = 1 WHERE workspace = ? AND id = ? AND cleared = 0",
+                (workspace, firing_id),
+            )
+        return self.write(
+            "UPDATE fired SET cleared = 1 WHERE workspace = ? AND cleared = 0",
+            (workspace,),
+        )
 
     def last_fired(self, alert: str) -> dict[str, int]:
         """When the alert last fired on each member (instrument id → ms)."""

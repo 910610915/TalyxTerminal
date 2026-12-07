@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Platform } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
 import { ShellConfirm, ShellNameDialog } from "./ShellMenus";
-import { loadSaved, restoreWorkspace, writeSaved } from "./workspacePersistence";
+import { renameSavedWorkspace } from "./workspacePersistence";
 import { workspaceWindowCommand } from "./workspaceWindows";
 type SavedWorkspace = Platform.SavedInfo;
 
@@ -71,10 +71,7 @@ export function SavedWorkspaceDialogs({ rename, remove, onClose, onRenamed, onDe
     if (!next || next === item.name) { onClose(); return; }
     setBusy(true);
     try {
-      const loaded = await loadSaved(item.snapshotId);
-      if (loaded.revision !== item.revision) throw new Error(t("It changed since the list was read. Try again."));
-      restoreWorkspace(loaded.workspace);
-      const receipt = await writeSaved({ name: next, workspace: loaded.workspace as never, replace: { snapshotId: item.snapshotId, revision: loaded.revision } });
+      const receipt = await renameSavedWorkspace({ snapshotId: item.snapshotId, expectedRevision: item.revision, name: next });
       onRenamed(item, receipt, next);
       onClose();
     } catch (reason) { say(t("Couldn't rename {name}: {reason}", { name: item.name, reason: detail(reason) }), true); }

@@ -46,6 +46,8 @@ class Workspaces:
         self.closing: set[str] = set()
         self.sessions: dict[str, dict] = {}       # window session -> {workspaceId, moduleInstances}
         self.listeners: set[asyncio.Queue] = set()
+        self.change_listeners: set[asyncio.Queue] = set()
+        self._rollback_history: dict[str, tuple[str, dict | None, str]] = {}
         self.lock = asyncio.Lock()
         self.persisting = asyncio.Lock()
         if self.path.exists():
@@ -74,21 +76,36 @@ class Workspaces:
 
     # ── changes ──────────────────────────────────────────────────────────
 
-    def publish(self, change: dict | None) -> None:
+    def publish(self, change: dict | None, *, track_delivery: bool = False) -> list[asyncio.Event]:
         """A workspace opened, closed or was copied (``None``: only what a window shows changed)."""
         for queue in self.listeners:
             queue.put_nowait(change)
+        acks: list[asyncio.Event] = []
+        if change is not None:
+            for queue in self.change_listeners:
+                ack = asyncio.Event() if track_delivery else None
+                if ack is not None:
+                    acks.append(ack)
+                queue.put_nowait((change, ack))
+        return acks
 
     async def changes(self) -> AsyncIterator[dict]:
         queue: asyncio.Queue = asyncio.Queue()
-        self.listeners.add(queue)
+        self.change_listeners.add(queue)
         try:
             while True:
-                change = await queue.get()
-                if change is not None:
+                change, ack = await queue.get()
+                try:
                     yield change
+                finally:
+                    if ack is not None:
+                        ack.set()
         finally:
-            self.listeners.discard(queue)
+            self.change_listeners.discard(queue)
+            while not queue.empty():
+                _, pending_ack = queue.get_nowait()
+                if pending_ack is not None:
+                    pending_ack.set()
 
     async def windows(self) -> AsyncIterator[dict]:
         """Every open workspace with the window showing it: now, then again whenever anything about that changes."""
@@ -142,7 +159,12 @@ class Workspaces:
             if value["workspaceId"] == workspace_id:
                 del self.sessions[session]
         await self.persist()
-        self.publish({"kind": "closed", "workspaceId": workspace_id})
+        acks = self.publish({"kind": "closed", "workspaceId": workspace_id}, track_delivery=True)
+        if acks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*(ack.wait() for ack in acks)), 1.0)
+            except TimeoutError:
+                pass
 
     # ── which window shows which workspace ───────────────────────────────
 
@@ -303,11 +325,13 @@ class Workspaces:
         async with self.lock:
             saved = await asyncio.to_thread(self._all)
             snapshot_id = args.get("snapshotId")
+            previous: dict | None = None
             if snapshot_id is not None:
                 current = await self.load(snapshot_id)
                 if current["revision"] != args.get("expectedRevision"):
                     raise ContractError("conflict", t("The saved workspace changed since it was read"))
                 workspace_id = current["workspaceId"]
+                previous = current
             elif workspace_id is None:
                 raise ContractError("invalid_target", t("Save a workspace from its window"))
             elif any(item["workspaceId"] == workspace_id for item in saved):
@@ -326,7 +350,48 @@ class Workspaces:
             record["revision"] = hashlib.sha256(orjson.dumps(
                 {key: record[key] for key in ("name", "summary", "workspace")}, option=orjson.OPT_SORT_KEYS)).hexdigest()
             await finish_before_cancel(self._write_snapshot(record))
+            self._rollback_history[record["snapshotId"]] = (record["revision"], previous, workspace_id)
         return {key: record[key] for key in ("snapshotId", "workspaceId", "savedAt", "revision")}
+
+    async def rollback_save(self, snapshot_id: str, revision: str) -> dict:
+        """Restore the previous snapshot after a failed module save, or unlink an unfinished first-save snapshot
+        without deleting the workspace's folder or module data."""
+        async with self.lock:
+            path = self._snapshot_path(snapshot_id)
+            current = await asyncio.to_thread(self._read, path)
+            if current["revision"] != revision:
+                raise ContractError("conflict", t("The saved workspace changed since it was read"))
+            entry = self._rollback_history.get(snapshot_id)
+            if entry is None or entry[0] != revision:
+                raise ContractError("not_found", t("No prior saved state is available to restore"))
+            self._rollback_history.pop(snapshot_id, None)
+            _, previous, workspace_id = entry
+            if previous is not None:
+                await finish_before_cancel(self._write_snapshot(previous))
+                return {
+                    "snapshotId": previous["snapshotId"],
+                    "revision": previous["revision"],
+                    "savedAt": previous["savedAt"],
+                    "name": previous["name"],
+                }
+            await finish_before_cancel(asyncio.to_thread(path.unlink, True))
+            if workspace_id in self.opened:
+                self.opened[workspace_id]["snapshotId"] = None
+                await self.persist()
+                self.publish({
+                    "kind": "saved",
+                    "workspaceId": workspace_id,
+                    "snapshotId": None,
+                    "name": self.opened[workspace_id]["name"],
+                    "revision": None,
+                    "savedAt": None,
+                })
+            return {
+                "snapshotId": None,
+                "revision": None,
+                "savedAt": None,
+                "name": self.opened[workspace_id]["name"] if workspace_id in self.opened else None,
+            }
 
     async def _write_snapshot(self, record: dict) -> None:
         await asyncio.to_thread(write_json, self._snapshot_path(record["snapshotId"]), record)
@@ -335,7 +400,7 @@ class Workspaces:
             await self.persist()
             # The window holding it follows, whichever window saved or renamed it.
             self.publish({"kind": "saved", "workspaceId": record["workspaceId"], "snapshotId": record["snapshotId"],
-                          "name": record["name"], "revision": record["revision"]})
+                          "name": record["name"], "revision": record["revision"], "savedAt": record["savedAt"]})
 
     async def _saved_for(self, workspace_id: str) -> dict | None:
         saved = await asyncio.to_thread(self._all)
@@ -380,6 +445,7 @@ class Workspaces:
             await cleanup(workspace_id)
             await self.discard_folder(workspace_id)
             await asyncio.to_thread(path.unlink)
+            self._rollback_history.pop(snapshot_id, None)
             await self.closed(workspace_id)
         finally:
             self.closing.discard(workspace_id)

@@ -182,7 +182,7 @@ def create_app(host: Host) -> FastAPI:
         window = WindowEndpoint(host, socket, session)
         host.sessions[session] = window
         writer = asyncio.create_task(window.pump())
-        window.deliver({"t": "welcome", "session": session, "host": host.instance})
+        window.deliver({"t": "welcome", "session": session, "host": host.instance, "bootId": host.boot_id})
         try:
             while True:
                 message = await socket.receive()
@@ -288,7 +288,8 @@ def create_app(host: Host) -> FastAPI:
         try:
             # No per-message compression on loopback (``server_options``): the module would deflate each page of bars on its loop.
             upstream = await websockets.connect(f"ws://{address}/{path}" + (f"?{query}" if query else ""),
-                                                additional_headers=extra, proxy=None, max_size=None, compression=None)
+                                                additional_headers=extra, proxy=None, max_size=None, compression=None,
+                                                ping_interval=60, ping_timeout=None)
         except InvalidStatus as exc:
             # The module refused the handshake (no such socket, refused): the window hears it as a close code, 4000 + the
             # HTTP status, not as a broken connection.
@@ -422,9 +423,10 @@ def run(host: Host, port: int, *, stop_on_stdin_close: bool = False) -> None:
 
 
 def server_options(port: int) -> dict:
-    """Loopback only. No per-message compression: deflating a page of bars costs more than sending it."""
+    """Loopback only. No per-message compression: deflating a page of bars costs more than sending it.
+    Keep periodic pings for real dead-socket detection, without a short pong timeout that drops sleeping tabs."""
     return {"host": "127.0.0.1", "port": port, "log_level": "warning", "ws": "websockets-sansio",
-            "ws_per_message_deflate": False}
+            "ws_per_message_deflate": False, "ws_ping_interval": 60.0, "ws_ping_timeout": None}
 
 
 __all__ = ["create_app", "run", "wire", "Path"]

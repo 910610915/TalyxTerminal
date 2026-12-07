@@ -169,13 +169,12 @@ def _make_1m_bars_and_trades(n_mins: int, base: float, step: float, seed: int, *
 
 
 def _write_dirty_indicators(indicators_dir: Path) -> None:
-    """Create 3 stress custom indicators: 100-param, na-default, and erroring no-output."""
+    """Create 3 stress custom indicators: 100-param, na-default, and broken syntax."""
     indicators_dir.mkdir(parents=True, exist_ok=True)
     # 1. 100-parameter indicator
     lines = [
         '"""@pyne"""',
-        "from pynecore import Series, input, plot, script",
-        "from pynecore.lib import close, ta",
+        "from pynecore.lib import close, color, input, plot, script, ta",
         "",
         '@script.indicator("Dirty 100 Params", shorttitle="D100", overlay=True)',
         "def main(",
@@ -185,15 +184,14 @@ def _write_dirty_indicators(indicators_dir: Path) -> None:
     lines += [
         "):",
         "    avg = ta.sma(close, p10)",
-        '    plot(avg, "D100", color="#2962FF")',
+        '    plot(avg, "D100", color=color.rgb(41, 98, 255))',
         "",
     ]
     (indicators_dir / "dirty_100_params.py").write_text("\n".join(lines), encoding="utf-8")
 
     # 2. Indicator with na-default / optional handling
     na_src = '''"""@pyne"""
-from pynecore import na, input, plot, script
-from pynecore.lib import close, ta
+from pynecore.lib import close, color, input, na, plot, script, ta
 
 @script.indicator("Dirty NA Default", shorttitle="DNA", overlay=False)
 def main(
@@ -202,17 +200,17 @@ def main(
 ):
     val = ta.rsi(close, length)
     out = na if val is None else (val - threshold)
-    plot(out, "DNA", color="#FF9800")
+    plot(out, "DNA", color=color.rgb(255, 152, 0))
 '''
     (indicators_dir / "dirty_na_default.py").write_text(na_src, encoding="utf-8")
 
-    # 3. Broken / erroring no-output indicator
+    # 3. Broken syntax indicator (must surface error & disabled button in library)
     broken_src = '''"""@pyne"""
-from pynecore import script
+from pynecore.lib import script
 
 @script.indicator("Dirty Broken", shorttitle="DBRK", overlay=False)
-def main():
-    return undefined_symbol_that_fails + 1
+def main(
+    broken_syntax =
 '''
     (indicators_dir / "dirty_broken.py").write_text(broken_src, encoding="utf-8")
 
@@ -360,14 +358,66 @@ async def _seed_trial_data(data_dir: Path) -> dict[str, str]:
         ids["cfd"] = cfd_id
         cfd_1d = _make_daily_bars(60, 1.085, seed=401)
         market.store.write(SeriesKey(cfd_id, "ohlcv", "last", "continuous", "1d"), cfd_1d,
-                           fetched=[(int(cfd_1d["time"][0]), int(cfd_1d["close_time"][-1]))],
-                           none=[(0, int(cfd_1d["time"][0]))], source="seed")
+                           fetched=[(int(cfd_1d["time"][0]) - DAY_NS, int(cfd_1d["close_time"][-1]) + DAY_NS)],
+                           none=[(0, int(cfd_1d["time"][0]) - DAY_NS)], source="mt5")
+        cfd_1m, _ = _make_1m_bars_and_trades(120, 1.085, 0.0001, seed=402, with_trades=False)
+        market.store.write(SeriesKey(cfd_id, "ohlcv", "last", "continuous", "1m"), cfd_1m,
+                           fetched=[(int(cfd_1m["time"][0]), int(cfd_1m["close_time"][-1]))],
+                           none=[(0, int(cfd_1m["time"][0]))], source="mt5")
+
+        # Seed default OKX pairs and US watchlist locally so Chart and Market never fail on external network.
+        for idx, (sym, vsym, base_ccy, px) in enumerate([
+            ("BTC/USDT", "BTC-USDT", "BTC", 92000.0),
+            ("ETH/USDT", "ETH-USDT", "ETH", 3200.0),
+            ("SOL/USDT", "SOL-USDT", "SOL", 195.0),
+        ]):
+            oid = market.identity.upsert_contracts(
+                "okx",
+                [{
+                    "venueId": "okx",
+                    "symbol": sym,
+                    "displaySymbol": sym,
+                    "venueSymbol": vsym,
+                    "name": sym,
+                    "base": base_ccy,
+                    "quote": "USDT",
+                    "marketType": "spot",
+                    "assetClass": "crypto",
+                    "active": True,
+                }],
+            )[0]
+            obars = _make_daily_bars(60, px, seed=80 + idx)
+            market.store.write(
+                SeriesKey(oid, "ohlcv", "last", "continuous", "1d"),
+                obars,
+                fetched=[(int(obars["time"][0]) - DAY_NS, int(obars["close_time"][-1]) + DAY_NS)],
+                none=[(0, int(obars["time"][0]) - DAY_NS)],
+                source="okx",
+            )
+        for idx, (code, name, px) in enumerate([
+            ("AAPL", "Apple Inc.", 232.0),
+            ("NVDA", "NVIDIA Corp.", 138.0),
+            ("MSFT", "Microsoft Corp.", 425.0),
+            ("TSLA", "Tesla Inc.", 355.0),
+            ("AMZN", "Amazon.com Inc.", 210.0),
+        ]):
+            uid = market.identity.upsert_listings("US", [{"code": code, "name": name, "currency": "USD", "active": True}], source="yahoo")[0]
+            ubars = _make_daily_bars(60, px, seed=450 + idx)
+            market.store.write(
+                SeriesKey(uid, "ohlcv", "last", "regular", "1d"),
+                ubars,
+                fetched=[(int(ubars["time"][0]) - DAY_NS, int(ubars["close_time"][-1]) + DAY_NS)],
+                none=[(0, int(ubars["time"][0]) - DAY_NS)],
+                source="yahoo",
+            )
+        for venue, family in (("okx", "contracts"), ("binance", "contracts"), ("CN", "listings"), ("US", "listings"), ("HK", "listings")):
+            market.identity.catalog_state(venue, family, "ready")
 
         market.merged.ensure_synced()
     finally:
         await market.close()
 
-    _write_dirty_indicators(data_dir / "indicators")
+    _write_dirty_indicators(data_dir / "module-files" / "chart" / "indicators")
     return ids
 
 
@@ -390,7 +440,7 @@ page.setDefaultTimeout(25000);
 const pageErrors = [];
 const consoleErrors = [];
 const react185 = [];
-const http404s = [];
+const httpErrors = [];
 page.on("pageerror", err => {
   const msg = String(err.message || err);
   pageErrors.push(msg.slice(0, 260));
@@ -405,9 +455,23 @@ page.on("console", msg => {
     if (/185|Maximum update depth/i.test(txt)) react185.push(txt.slice(0, 200));
   }
 });
-context.on("response", res => {
-  if (res.status() === 404) http404s.push(res.url());
+context.on("response", async res => {
+  if (res.status() >= 400) {
+    const url = res.url();
+    if (/favicon\.ico/i.test(url)) return;
+    const body = await res.text().catch(() => "");
+    httpErrors.push(`${res.status()} ${url} -> ${body.slice(0, 200)}`);
+  }
 });
+
+async function collectFrameDiagnostics() {
+  const out = [];
+  for (const frame of page.frames()) {
+    const items = await frame.evaluate(() => window.__talyxDiagnostics?.read?.() ?? []).catch(() => []);
+    for (const item of items) out.push({ frame: frame.url(), ...item });
+  }
+  return out;
+}
 
 async function getChartFrame() {
   for (const frame of page.frames()) {
@@ -498,17 +562,11 @@ try {
     const search = frame.locator("input[type='search'], .tx-search input").first();
     await search.waitFor({ timeout: 8000 });
     await search.fill(query);
-    for (let w = 0; w < 50; w++) {
-      const cnt = await frame.locator(".market-search-select, .chart-symbol-row, [role='option'], .tx-row").count().catch(() => 0);
-      if (cnt > 0) break;
-      await sleep(250);
-    }
-    const firstRow = frame.locator(".market-search-select, .chart-symbol-row, [role='option'], .tx-row").first();
-    if (await firstRow.isVisible().catch(() => false)) {
-      await firstRow.click();
-    } else {
-      await search.press("Enter");
-    }
+    const needle = query.includes(":") ? query.split(":").pop() : query;
+    const matchRe = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const matchingRow = frame.locator(".market-search-select, .chart-symbol-row, [role='option'], .tx-row", { hasText: matchRe }).first();
+    await matchingRow.waitFor({ state: "visible", timeout: 15000 });
+    await matchingRow.click();
     for (let w = 0; w < 15; w++) {
       if (!(await frame.locator(".tx-dialog-overlay[data-state='open']").isVisible().catch(() => false))) break;
       await page.keyboard.press("Escape");
@@ -526,8 +584,8 @@ try {
     await wlBtn.click();
   }
 
-  // 2. Switch to BTCUSDT 1m -> Enable Volume footprint + Footprint legend settings + Order-flow indicators + DOM ladder
-  await switchSymbol("BTCUSDT");
+  // 2. Switch to binance:BTCUSDT 1m -> Enable Volume footprint + Footprint legend settings + Order-flow indicators + DOM ladder
+  await switchSymbol("binance:BTCUSDT");
   const tf1m = frame.getByRole("button", { name: /^1m$|^1分$/i }).first();
   if (await tf1m.isVisible().catch(() => false)) {
     await tf1m.click();
@@ -552,16 +610,15 @@ try {
   if (await fpSetBtn.isVisible().catch(() => false)) {
     await fpSetBtn.click();
     await sleep(250);
-    const clusterSelect = frame.locator(".chart-fp-pop select").first();
-    if (await clusterSelect.isVisible().catch(() => false)) {
-      await clusterSelect.selectOption("delta");
-      await sleep(200);
-      await clusterSelect.selectOption("profile");
-      await sleep(200);
-      await clusterSelect.selectOption("bidAsk");
-      await sleep(200);
-      verified.push("FootprintLegendSettings");
-    }
+    const clusterSelect = frame.locator(".chart-fp-pop").getByLabel(/^Cells$|^格子$/i).first();
+    await clusterSelect.waitFor({ state: "visible", timeout: 10000 });
+    await clusterSelect.selectOption("delta");
+    await sleep(200);
+    await clusterSelect.selectOption("profile");
+    await sleep(200);
+    await clusterSelect.selectOption("bidAsk");
+    await sleep(200);
+    verified.push("FootprintLegendSettings");
     await dismissPopovers();
     await sleep(200);
   }
@@ -586,51 +643,51 @@ try {
   if (await addByExactTitle("Delta", /^Delta$/i)) verified.push("IndicatorDelta");
   if (await addByExactTitle("Liquidity heatmap", /^Liquidity heatmap$|^流动性热力图$/i)) verified.push("IndicatorHeatmap");
   const added100 = await addByExactTitle("Dirty 100 Params", /Dirty 100 Params/i);
+  if (!added100) throw new Error("Failed to find or add Dirty 100 Params indicator from library");
   const addedNa = await addByExactTitle("Dirty NA Default", /Dirty NA Default/i);
+  if (!addedNa) throw new Error("Failed to find or add Dirty NA Default indicator from library");
   // Check Dirty Broken is shown with error & disabled
   const inp = frame.locator(".chart-library input").first();
-  await inp.fill("Dirty Broken");
-  await sleep(250);
-  const brokenErr = await frame.locator(".chart-library-error").first().isVisible().catch(() => false);
-  if (brokenErr) verified.push("DirtyBrokenIndicatorError");
+  await inp.fill("dirty_broken");
+  await sleep(300);
+  const brokenErr = frame.locator(".chart-library-error").first();
+  await brokenErr.waitFor({ state: "visible", timeout: 10000 });
+  verified.push("DirtyBrokenIndicatorError");
   await page.keyboard.press("Escape");
   await dismissPopovers();
   await sleep(600);
 
-  // Open settings on Dirty 100 Params indicator if added (verify 100 inputs don't deadlock)
-  if (added100) {
-    const d100Row = frame.locator(".chart-legend-indicator", { hasText: /D100|Dirty 100/i }).first();
-    if (await d100Row.isVisible().catch(() => false)) {
-      await d100Row.hover();
-      const setBtn = d100Row.getByRole("button", { name: /Settings|设置/i }).first();
-      if (await setBtn.isVisible().catch(() => false)) {
-        await setBtn.click();
-        await sleep(450);
-        verified.push("Dirty100ParamsSettings");
-        await page.keyboard.press("Escape");
-        await sleep(200);
-      }
-      // Remove D100 so screenshot stays clean with Order-Flow indicators
-      await d100Row.hover();
-      const rmBtn = d100Row.getByRole("button", { name: /Remove|移除/i }).first();
-      if (await rmBtn.isVisible().catch(() => false)) {
-        await rmBtn.click();
-        await sleep(200);
-      }
-    }
+  // Open settings on Dirty 100 Params indicator and assert all 100 numeric inputs actually render.
+  const d100Row = frame.locator(".chart-legend-indicator", { hasText: /D100|Dirty 100/i }).first();
+  await d100Row.waitFor({ state: "visible", timeout: 15000 });
+  await d100Row.hover();
+  const setBtn = d100Row.getByRole("button", { name: /Settings|设置/i }).first();
+  await setBtn.waitFor({ state: "visible", timeout: 10000 });
+  await setBtn.click();
+  const d100Dialog = frame.locator("[role='dialog']").first();
+  await d100Dialog.waitFor({ state: "visible", timeout: 10000 });
+  const d100Inputs = await d100Dialog.locator("input[type='number']").count();
+  if (d100Inputs !== 100) {
+    throw new Error(`Dirty 100 Params settings rendered ${d100Inputs} numeric inputs, expected 100`);
   }
-  if (addedNa) {
-    verified.push("DirtyNaIndicator");
-    const dnaRow = frame.locator(".chart-legend-indicator", { hasText: /DNA|Dirty NA/i }).first();
-    if (await dnaRow.isVisible().catch(() => false)) {
-      await dnaRow.hover();
-      const rmBtn = dnaRow.getByRole("button", { name: /Remove|移除/i }).first();
-      if (await rmBtn.isVisible().catch(() => false)) {
-        await rmBtn.click();
-        await sleep(200);
-      }
-    }
-  }
+  verified.push("Dirty100ParamsSettings");
+  await page.keyboard.press("Escape");
+  await d100Dialog.waitFor({ state: "hidden", timeout: 10000 });
+  // Remove D100 so screenshot stays clean with Order-Flow indicators
+  await d100Row.hover();
+  const rmD100 = d100Row.getByRole("button", { name: /Remove|移除/i }).first();
+  await rmD100.waitFor({ state: "visible", timeout: 10000 });
+  await rmD100.click();
+  await sleep(200);
+
+  const dnaRow = frame.locator(".chart-legend-indicator", { hasText: /DNA|Dirty NA/i }).first();
+  await dnaRow.waitFor({ state: "visible", timeout: 15000 });
+  verified.push("DirtyNaIndicator");
+  await dnaRow.hover();
+  const rmDna = dnaRow.getByRole("button", { name: /Remove|移除/i }).first();
+  await rmDna.waitFor({ state: "visible", timeout: 10000 });
+  await rmDna.click();
+  await sleep(200);
 
   // Toggle DOM ladder in Right Rail
   const domBtn = frame.getByRole("button", { name: /DOM ladder|盘口梯/i }).first();
@@ -713,11 +770,24 @@ try {
   await dismissPopovers();
   await sleep(150);
 
-  // 5. Check CFD (EURUSD): Tick volume in legend (main or Volume indicator row)
-  await switchSymbol("EURUSD");
-  await sleep(450);
-  const legendText = await frame.locator(".chart-legend").first().innerText().catch(() => "");
-  if (/Tick volume|Tick 成交量/i.test(legendText)) verified.push("CfdTickVolume");
+  // 5. Check CFD (EUR/USD CFD): Tick volume in legend (main pane or Volume indicator pane)
+  await switchSymbol("EUR/USD CFD");
+  await page.mouse.move(4, 4);
+  const cfdDeadline = Date.now() + 10000;
+  let cfdTickOk = false;
+  let lastCfdLegend = "";
+  while (Date.now() < cfdDeadline) {
+    lastCfdLegend = (await frame.locator(".chart-legend").allInnerTexts().catch(() => [])).join("\n");
+    if (/Tick volume|Tick 成交量/i.test(lastCfdLegend)) {
+      cfdTickOk = true;
+      break;
+    }
+    await sleep(200);
+  }
+  if (!cfdTickOk) {
+    throw new Error(`CfdTickVolume not found on EURUSD legend: ${JSON.stringify(lastCfdLegend.slice(0, 240))}`);
+  }
+  verified.push("CfdTickVolume");
 
   // 6. Multi-pane layout + Active sub-chart lock toggle + 35s rapid chaos soak
   const layoutBtn = frame.locator(".chart-topbar").getByRole("button", { name: /Layout|布局/i }).first();
@@ -747,7 +817,7 @@ try {
   const chaosStart = Date.now();
   const chaosEnd = chaosStart + opts.seconds * 1000;
   let actionsCount = 0;
-  const symbols = ["BTCUSDT", "600519.SH", "00700.HK", "EURUSD"];
+  const symbols = ["binance:BTCUSDT", "600519.SH", "00700.HK", "EUR/USD CFD"];
   const canvasBox = await frame.locator(".chart-canvas").first().boundingBox().catch(() => null);
 
   while (Date.now() < chaosEnd) {
@@ -783,32 +853,49 @@ try {
 
   // 7. Verify Screener jump in bottom bar opens Market Screener without deadlock
   const screenerBtn = frame.getByRole("button", { name: /^Screener$|^筛选器$/i }).first();
-  if (await screenerBtn.isVisible().catch(() => false)) {
-    await screenerBtn.click();
-    await sleep(600);
-    verified.push("ScreenerRedirect");
+  await screenerBtn.waitFor({ state: "visible", timeout: 10000 });
+  await screenerBtn.click();
+  await sleep(600);
+  verified.push("ScreenerRedirect");
+
+  const requiredChecks = [
+    "FootprintCrypto", "FootprintLegendSettings",
+    "IndicatorCVD", "IndicatorDelta", "IndicatorHeatmap",
+    "DirtyBrokenIndicatorError", "Dirty100ParamsSettings", "DirtyNaIndicator",
+    "DomLadderToggle", "AlertFootprintCondition",
+    "HkFootprintHidden", "HkHeatmapHidden", "CnAtBidAtAsk",
+    "ChartSettingsEvents", "CfdTickVolume", "MultiPaneLayout",
+    "ActiveSubChartLock", "ScreenerRedirect",
+  ];
+  const missingChecks = requiredChecks.filter(name => !verified.includes(name));
+  if (missingChecks.length) {
+    throw new Error(`Missing required Chart verification checks: ${missingChecks.join(", ")}`);
   }
+  const frameDiagnostics = await collectFrameDiagnostics();
 
   console.log("@ " + JSON.stringify({
     ok: true,
     actionsCount,
     chaosMs,
     verified,
+    frameDiagnostics,
     pageErrors,
     react185,
-    http404s,
+    httpErrors: httpErrors.slice(0, 10),
     consoleErrorCount: consoleErrors.length,
-    consoleErrors: consoleErrors.slice(0, 5),
+    consoleErrors: consoleErrors.slice(0, 10),
   }));
 } catch (err) {
+  const frameDiagnostics = await collectFrameDiagnostics().catch(() => []);
   console.log("@ " + JSON.stringify({
     ok: false,
     error: String(err.stack || err),
+    frameDiagnostics,
     pageErrors,
     react185,
-    http404s,
+    httpErrors: httpErrors.slice(0, 10),
     consoleErrorCount: consoleErrors.length,
-    consoleErrors: consoleErrors.slice(0, 5),
+    consoleErrors: consoleErrors.slice(0, 10),
   }));
   process.exitCode = 1;
 } finally {
@@ -921,7 +1008,13 @@ def main() -> int:
                 lines = host_log.read_text(encoding="utf-8", errors="replace").splitlines()
                 print("HOST LOG (last 30):", "\n".join(lines[-30:]))
             return 1
-        if report.get("pageErrors") or report.get("react185") or report.get("consoleErrorCount"):
+        if (
+            report.get("frameDiagnostics")
+            or report.get("pageErrors")
+            or report.get("react185")
+            or report.get("consoleErrorCount")
+            or report.get("httpErrors")
+        ):
             print("CHAOS CHART FAILED (errors > 0):", report)
             return 1
 

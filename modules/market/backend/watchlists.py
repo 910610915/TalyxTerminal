@@ -313,8 +313,16 @@ class Watchlists:
 
     async def _sections_from_input(self, raw_sections: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out = []
-        for index, section in enumerate(raw_sections):
-            section_id = section.get("id") or f"s{index + 1}"
+        taken = {str(s["id"]) for s in raw_sections if s.get("id")}
+        next_idx = 1
+        for section in raw_sections:
+            section_id = section.get("id")
+            if not section_id:
+                while f"s{next_idx}" in taken:
+                    next_idx += 1
+                section_id = f"s{next_idx}"
+                taken.add(section_id)
+                next_idx += 1
             members = []
             if section.get("members") is not None:
                 for member in section["members"]:
@@ -331,7 +339,8 @@ class Watchlists:
             elif section.get("symbols") is not None:
                 for symbol in section["symbols"]:
                     members.append({"instrument": await self._resolve_symbol(symbol)})
-            out.append({"id": section_id, "name": section.get("name", ""), "members": members})
+            raw_name = section.get("name")
+            out.append({"id": section_id, "name": "" if raw_name is None else raw_name, "members": members})
         return out
 
     async def _quotes_of(self, instruments: list[dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
@@ -446,7 +455,8 @@ class Watchlists:
                         record = await self._resolve_symbol(item["symbol"])
                     else:
                         raise ContractError("invalid_input", t("Each addition needs an instrument or symbol"))
-                    section_name = item.get("section", sections[-1]["name"] if sections else "")
+                    raw_section = item.get("section")
+                    section_name = (sections[-1]["name"] if sections else "") if raw_section is None else raw_section
                     section = next((s for s in sections if s["name"] == section_name), None)
                     if section is None:
                         taken = {s["id"] for s in sections}

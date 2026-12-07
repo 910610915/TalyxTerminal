@@ -260,7 +260,7 @@ export interface Empty {
 
 }
 export interface WriteAlertInput {
-operation: (AlertCreate | AlertUpdate | AlertPause | AlertResume | AlertDelete)
+operation: (AlertCreate | AlertUpdate | AlertPause | AlertResume | AlertDelete | AlertClearLog)
 }
 export interface AlertCreate {
 op: "create"
@@ -359,6 +359,10 @@ revision: number
 export interface AlertDelete {
 op: "delete"
 alertId: string
+}
+export interface AlertClearLog {
+op: "clear_log"
+firingId?: (string | null)
 }
 export interface WriteChartInput {
 operation: (ChartCreate | ChartEdit | ChartRemove)

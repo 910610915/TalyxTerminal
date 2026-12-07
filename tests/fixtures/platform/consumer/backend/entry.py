@@ -29,8 +29,7 @@ class Bench(Model):
 async def start(ctx: Context) -> None:
     global CTX
     CTX = ctx
-    asyncio.create_task(_follow(ctx))
-    asyncio.create_task(_call_late(ctx))
+    STATE["tasks"] = [asyncio.create_task(_follow(ctx)), asyncio.create_task(_call_late(ctx))]
     STATE["readyAt"] = time.time()
 
 

@@ -198,37 +198,66 @@ def check_alert_outdated(pins: Pins, alert: dict, stored_pins: dict[str, str], t
     return res.get(alert.get("id", ""), False)
 
 
-def diagnose_source(alert: dict, watchings: list, tap_key_fn=None) -> tuple[str, dict | None]:
+def diagnose_source(
+    alert: dict,
+    watchings: list,
+    tap_key_fn=None,
+    failed_members: dict[str, str] | None = None,
+) -> tuple[str, dict | None]:
     """Inspect all running ``Watching`` feeds and indicator ``Tap``s for an active alert.
 
     Returns ``("pause", reason_dict)`` when the alert must pause (source failed or stream ended),
     or ``("source", source_dict | None)`` for non-terminal diagnostic banners while active.
     """
+    is_watchlist = (alert.get("target") or {}).get("kind") == "watchlist"
+    failed_map = dict(failed_members or {})
     if not watchings:
+        if failed_map:
+            first_msg = next(iter(failed_map.values()))
+            return "pause", {"code": "source_failed", "message": first_msg or t("That didn't go through")}
         return "source", None
 
-    # 1. Terminal feed failure or unexpected clean EOF pauses the alert.
+    # 1. Terminal feed failure or unexpected clean EOF pauses single-series alerts, or degrades watchlist alerts locally.
+    healthy_watchings: list = []
+    first_feed_error: str | None = None
     for watching in watchings:
         feed = watching.watch.feed
         status = feed.status
+        err_msg: str | None = None
         if status is not None and status["state"] == "failed":
             problem = status.get("problem") or {}
-            return "pause", {
-                "code": "source_failed",
-                "message": problem.get("message") or t("That didn't go through"),
-            }
-        if getattr(feed, "_ended", False) and not getattr(feed, "_closed", False):
-            return "pause", {
-                "code": "source_failed",
-                "message": t("Market data stream ended unexpectedly"),
-            }
+            err_msg = problem.get("message") or t("That didn't go through")
+        elif getattr(feed, "_ended", False) and not getattr(feed, "_closed", False):
+            err_msg = t("Market data stream ended unexpectedly")
+        if err_msg is not None:
+            if not is_watchlist:
+                return "pause", {"code": "source_failed", "message": err_msg}
+            first_feed_error = first_feed_error or err_msg
+            sym = watching.member.get("displaySymbol") or watching.member.get("instrumentId") or "?"
+            failed_map[sym] = err_msg
+        else:
+            healthy_watchings.append(watching)
+
+    if is_watchlist and not healthy_watchings:
+        return "pause", {
+            "code": "source_failed",
+            "message": first_feed_error or next(iter(failed_map.values()), t("That didn't go through")),
+        }
 
     # 2. Non-live feed states (ordered by severity).
     by_state: dict[str, dict] = {}
-    for watching in watchings:
+    for watching in healthy_watchings:
         status = watching.watch.feed.status
         if status is not None and status["state"] not in by_state:
             by_state[status["state"]] = status
+
+    if failed_map:
+        count = len(failed_map)
+        sample = ", ".join(list(failed_map)[:3])
+        return "source", {
+            "code": "partial_source_failed",
+            "message": t("{count} symbol(s) unavailable ({symbols})", count=count, symbols=sample),
+        }
 
     if "recovering" in by_state:
         problem = by_state["recovering"].get("problem") or {}
@@ -259,7 +288,7 @@ def diagnose_source(alert: dict, watchings: list, tap_key_fn=None) -> tuple[str,
 
     # 3. Indicator runtime readiness / transient worker restart / missing output checks (across EVERY operand).
     operands = list(_iter_indicator_operands(alert.get("conditions") or ()))
-    for watching in watchings:
+    for watching in healthy_watchings:
         for tap in watching.taps.values():
             if getattr(tap, "restarting", False):
                 return "source", {

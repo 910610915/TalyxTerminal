@@ -21,7 +21,7 @@ class Window:
 
     async def start(self) -> dict:
         welcome = await self.socket.recv()
-        asyncio.create_task(self._read())
+        self._reader = asyncio.create_task(self._read())
         return json.loads(welcome.partition(b"\n")[0])
 
     async def _read(self) -> None:

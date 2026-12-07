@@ -22,7 +22,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import queue
 import shutil
 import sys
 import threading
@@ -50,6 +49,7 @@ from modules.chart.backend.pine.feed import (  # noqa: E402
     TalyxFeed,
     TalyxFeedConfig,
     feed_file,
+    forming_file,
     row_line,
 )
 
@@ -102,8 +102,15 @@ install_inputs()  # at import too: the security children run the script's inputs
 
 _out = threading.Lock()
 _imports = threading.Lock()
+_owner_lock = threading.Lock()
+_active_owner: tuple[str, int] | None = None
+_forming_lock = threading.Lock()
+_forming_io_locks: dict[str, threading.Lock] = {}
+# key -> (path, row_or_none, dirty, monotonic_version)
+_forming_feeds: dict[str, tuple[Path, list | None, bool, int]] = {}
 _STOP = object()
 _DRAWING_MODULES = (lib.line, lib.label, lib.box, lib.table, lib.polyline, lib.linefill)
+MAX_BARS = 30_000
 
 
 _protocol = sys.stdout
@@ -153,6 +160,78 @@ def emit(message: dict, instance: Instance | None = None) -> None:
             return
         _protocol.write(line + "\n")
         _protocol.flush()
+
+
+def _clear_active_owner(instance: Instance) -> None:
+    global _active_owner
+    owner = (instance.instance_id, instance.generation)
+    with _owner_lock:
+        if _active_owner == owner:
+            _active_owner = None
+
+
+def _install_running_tracker() -> None:
+    """Report which instance thread actually holds ``runner_context._lock`` so the Host measures
+    true execution time per instance rather than time spent waiting in the lock queue."""
+    orig_acquire = runner_context.acquire
+
+    def tracked_acquire(ctx):
+        global _active_owner
+        orig_acquire(ctx)
+        if len(runner_context._stack) == 1:
+            thread = threading.current_thread()
+            if isinstance(thread, Instance) and not thread.stopped:
+                owner = (thread.instance_id, thread.generation)
+                changed = False
+                with _owner_lock:
+                    if _active_owner != owner:
+                        _active_owner = owner
+                        changed = True
+                if changed:
+                    emit({"id": thread.instance_id, "op": "running"}, thread)
+
+    runner_context.acquire = tracked_acquire
+
+
+def _unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _forming_io_lock(key: str) -> threading.Lock:
+    with _forming_lock:
+        return _forming_io_locks.setdefault(key, threading.Lock())
+
+
+def _flush_forming(keys: set[str]) -> None:
+    """Serialize dirty secondary forming writes/unlinks per key so threads never overwrite newer ticks."""
+    if not keys:
+        return
+    for key in sorted(keys):
+        with _forming_lock:
+            state = _forming_feeds.get(key)
+            if state is None or not state[2]:
+                continue
+            io_lock = _forming_io_locks.setdefault(key, threading.Lock())
+        with io_lock:
+            with _forming_lock:
+                state = _forming_feeds.get(key)
+                if state is None or not state[2]:
+                    continue
+                path, row, _dirty, ver = state
+                _forming_feeds[key] = (path, row, False, ver)
+            try:
+                if row is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    write_text_atomic(path, json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
+            except OSError:
+                with _forming_lock:
+                    cur = _forming_feeds.get(key)
+                    if cur is not None and cur[3] == ver:
+                        _forming_feeds[key] = (cur[0], cur[1], True, cur[3])
 
 
 def number(value):
@@ -238,6 +317,7 @@ class Series:
         keys = ("time", "closeTime", "open", "high", "low", "close", "volume")
         self.bars = [dict(zip(keys, values)) for values in zip(*(bars[key] for key in keys))]
         self.forming: dict | None = None
+        self.forming_seq: int | None = None
         self.instances: dict[str, Instance] = {}
 
 
@@ -249,9 +329,11 @@ class Instance(threading.Thread):
         view = params.pop(visible.VIEW, None)  # the chart's visible range, for a script that reads it
         self.instance_id, self.generation, self.series, self.path, self.root, self.params = \
             instance_id, generation, series, path, root, params  # generation: the Host's run of the id
-        self.queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._q_cond = threading.Condition()
+        self._q: deque = deque()
         self.history = list(series.bars)
         self.forming = series.forming  # the real-time bar the run starts with, if the market is open
+        self.forming_seq = series.forming_seq
         self.range = None if view is None else visible.Range(
             view, [bar["time"] for bar in [*self.history, *([self.forming] if self.forming else [])]])
         self.rows: list[dict] = []
@@ -339,7 +421,7 @@ class Instance(threading.Thread):
         if self.forming is not None:
             # TradingView's dataset ends with the real-time bar: its barstate.islast output (drawings)
             # is in the replace, its row follows as the update (marked initial so watchdog doesn't double-pop).
-            bar, self.forming = self.forming, None
+            bar, seq, self.forming, self.forming_seq = self.forming, self.forming_seq, None, None
             if self.range is not None:
                 self.range.bar(bar["time"])
             intrabars.closing(bar["time"], bar["closeTime"])
@@ -350,37 +432,50 @@ class Instance(threading.Thread):
                 self.read_row(lib._plot_data)
                 update = self.columns("update")
                 update["initial"] = True
+                if seq is not None:
+                    update["seq"] = seq
             emit(replace, self)  # written outside the engine lock: other instances keep stepping
             emit(update, self)
+            _clear_active_owner(self)
         else:
             with runner_context.inside(self.context):
                 replace = self.columns("replace")
             emit(replace, self)
-        # Drain any bars queued during warmup and coalesce consecutive forming ticks
-        # so the worker doesn't replay hundreds of stale ticks accumulated while warming up.
-        backlog: deque[tuple[dict, bool, int | None, int]] = deque()
+            _clear_active_owner(self)
         while True:
-            try:
-                queued_item = self.queue.get_nowait()
-            except queue.Empty:
-                break
-            if queued_item is _STOP:
+            item = self._pop()
+            if item is _STOP:
                 return
-            q_bar, q_closed, q_seq = queued_item
-            if not q_closed and backlog and not backlog[-1][1]:
-                _, _, _, prev_skipped = backlog[-1]
-                backlog[-1] = (q_bar, False, q_seq, prev_skipped + 1)
-            else:
-                backlog.append((q_bar, q_closed, q_seq, 0))
-        while True:
-            if backlog:
-                bar, closed, seq, skipped = backlog.popleft()
-            else:
-                item = self.queue.get()
-                if item is _STOP:
-                    return
-                bar, closed, seq = item
-                skipped = 0
+            if item[0] == "batch":
+                rows = item[1]
+                _flush_forming(self.needs)
+                held, until = False, 0.0
+                try:
+                    for bar in rows:
+                        if self.stopped:
+                            return
+                        if held and time.monotonic() > until:
+                            runner_context.release()
+                            held = False
+                            self.give_way()
+                        elif not held:
+                            runner_context.acquire(self.context)
+                            held, until = True, time.monotonic() + SLICE_SECONDS
+                        if self.range is not None:
+                            self.range.bar(bar["time"])
+                        intrabars.closing(bar["time"], bar["closeTime"])
+                        yield candle(bar, True)
+                finally:
+                    if held:
+                        runner_context.release()
+                with runner_context.inside(self.context):
+                    message = self.columns("append")
+                emit(message, self)
+                _clear_active_owner(self)
+                self.done += 1
+                continue
+            bar, closed, seq, skipped = item
+            _flush_forming(self.needs)
             if self.range is not None:
                 self.range.bar(bar["time"])
             intrabars.closing(bar["time"], bar["closeTime"])
@@ -395,7 +490,33 @@ class Instance(threading.Thread):
                 if skipped:
                     message["skipped"] = skipped
             emit(message, self)
-            self.done += 1 + skipped
+            _clear_active_owner(self)
+            self.done += 1
+
+    def push(self, bar: dict, closed: bool, seq: int | None) -> None:
+        """Enqueue a live bar or forming tick, coalescing consecutive pending forming ticks in O(1)."""
+        with self._q_cond:
+            if not closed and self._q and self._q[-1] is not _STOP and self._q[-1][0] != "batch" and not self._q[-1][1]:
+                _, _, prev_seq, prev_skipped = self._q[-1]
+                next_seq = seq if seq is not None else prev_seq
+                self._q[-1] = (bar, False, next_seq, prev_skipped + 1)
+            else:
+                self._q.append((bar, closed, seq, 0))
+                self.queued += 1
+            self._q_cond.notify()
+
+    def push_batch(self, bars: list[dict]) -> None:
+        """Enqueue a catch-up batch of closed bars as one step."""
+        with self._q_cond:
+            self._q.append(("batch", bars))
+            self.queued += 1
+            self._q_cond.notify()
+
+    def _pop(self):
+        with self._q_cond:
+            while not self._q:
+                self._q_cond.wait()
+            return self._q.popleft()
 
     def give_way(self) -> None:
         """Between history slices: real-time bars waiting elsewhere are handled first (the lock
@@ -460,6 +581,7 @@ class Instance(threading.Thread):
                   **({"series": error.series} if isinstance(error, MissingData) and error.series else {})}, self)
         finally:
             bars.close()  # here, not when the collector gets to it in another thread: a run that stopped holds no lock
+            _clear_active_owner(self)
             LIVE.discard(self)
 
     def prefetch(self, runner: ScriptRunner, syminfo: SymInfo) -> None:
@@ -471,10 +593,14 @@ class Instance(threading.Thread):
         pairs = [*known.same_symbol_other_tf, *known.cross_symbol]
         if len({(item.symbol, item.timeframe) for item in pairs}) > MAX_CONTEXTS:
             return  # the run stops at the limit in ``need``
+        emitted = False
         for item in pairs:
             if f"{item.symbol}@{item.timeframe}" not in READY:
                 emit({"id": self.instance_id, "op": "need", "symbol": item.symbol, "timeframe": item.timeframe,
                       **({"calc_bars_count": self.calc_bars_count} if self.calc_bars_count else {})}, self)
+                emitted = True
+        if emitted:
+            _clear_active_owner(self)
 
     def need(self, symbol: str, timeframe: str) -> None:
         """Another symbol's or timeframe's bars, when PyneCore resolves a context: Chart is asked
@@ -489,6 +615,7 @@ class Instance(threading.Thread):
             FAILED.pop(key, None)
         emit({"id": self.instance_id, "op": "need", "symbol": symbol, "timeframe": timeframe,
               **({"calc_bars_count": self.calc_bars_count} if self.calc_bars_count else {})}, self)
+        _clear_active_owner(self)
         deadline = time.monotonic() + NEED_SECONDS
         with unlocked(), _feeds:
             while key not in READY:
@@ -504,8 +631,11 @@ class Instance(threading.Thread):
     def stop(self):
         with _out:
             self.stopped = True
+        _clear_active_owner(self)
         LIVE.discard(self)
-        self.queue.put(_STOP)
+        with self._q_cond:
+            self._q.append(_STOP)
+            self._q_cond.notify_all()
         with _feeds:
             _feeds.notify_all()
 
@@ -565,6 +695,7 @@ def main() -> None:
     lib.alertcondition = alertcondition  # before any script imports it
     visible.install()
     intrabars.install()
+    _install_running_tracker()
     FEEDS = Path(sys.argv[1])
     shutil.rmtree(FEEDS, ignore_errors=True)  # an earlier process's feeds: this one is handed each again
     FEEDS.mkdir(parents=True, exist_ok=True)
@@ -607,41 +738,101 @@ def main() -> None:
             bar, closed, seq = message["bar"], message["closed"], message.get("seq")
             if closed:
                 target.bars.append(bar)
+                if len(target.bars) > MAX_BARS:
+                    del target.bars[:-MAX_BARS]
                 target.forming = None
+                target.forming_seq = None
             else:
                 target.forming = bar
+                target.forming_seq = seq
             for instance in target.instances.values():
-                instance.queued += 1
-                instance.queue.put((bar, closed, seq))
+                instance.push(bar, closed, seq)
+        elif op == "bars":
+            target = series[message["series"]]
+            rows = message["bars"]
+            if rows:
+                target.bars.extend(rows)
+                if len(target.bars) > MAX_BARS:
+                    del target.bars[:-MAX_BARS]
+                target.forming = None
+                target.forming_seq = None
+                for instance in target.instances.values():
+                    instance.push_batch(rows)
         elif op == "stop":
-            instance = instances.pop(message["id"])
-            instance.series.instances.pop(instance.instance_id)
-            instance.stop()
+            instance = instances.pop(message["id"], None)
+            if instance is not None:
+                instance.series.instances.pop(instance.instance_id, None)
+                instance.stop()
         elif op == "drop":
-            for instance in series.pop(message["series"]).instances.values():
-                instances.pop(instance.instance_id)
+            dropped = series.pop(message["series"], None)
+            for instance in dropped.instances.values() if dropped else ():
+                instances.pop(instance.instance_id, None)
                 instance.stop()
         elif op == "feed":
             # Another symbol's or timeframe's bars: the whole history ("replace": the Host's history
-            # file, then the bars after it) or one bar.
+            # file, then the bars after it) or one bar. Forming ticks stay in memory and flush lazily
+            # to a single companion file before an instance observes them, avoiding command-thread I/O.
             symbol, timeframe = message["symbol"], message["timeframe"]
-            path, key = feed_file(FEEDS, symbol, timeframe), f"{symbol}@{timeframe}"
+            path, fpath, key = feed_file(FEEDS, symbol, timeframe), forming_file(FEEDS, symbol, timeframe), f"{symbol}@{timeframe}"
             if message["kind"] == "replace":
                 lines = [["h", message["file"], message["count"]], *(row_line("c", bar) for bar in message["tail"])]
-                if message["forming"] is not None:
-                    lines.append(row_line("f", message["forming"]))
                 write_text_atomic(path, "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+                with _forming_io_lock(key):
+                    if message["forming"] is not None:
+                        frow = row_line("f", message["forming"])
+                        with _forming_lock:
+                            prev = _forming_feeds.get(key)
+                            ver = (prev[3] + 1) if prev is not None else 1
+                            _forming_feeds[key] = (fpath, frow, False, ver)
+                        try:
+                            write_text_atomic(fpath, json.dumps(frow, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
+                        except OSError:
+                            with _forming_lock:
+                                cur = _forming_feeds.get(key)
+                                if cur is not None and cur[3] == ver:
+                                    _forming_feeds[key] = (cur[0], cur[1], True, cur[3])
+                    else:
+                        with _forming_lock:
+                            _forming_feeds.pop(key, None)
+                        _unlink_quiet(fpath)
                 with _feeds:
                     ready.add(key)
                     _feeds.notify_all()
-            else:
+            elif message["closed"]:
+                bar = message["bar"]
                 with path.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(row_line("c" if message["closed"] else "f", message["bar"])) + "\n")
+                    stream.write(json.dumps(row_line("c", bar)) + "\n")
+                with _forming_io_lock(key):
+                    clear_file = False
+                    ver = 0
+                    with _forming_lock:
+                        cur = _forming_feeds.get(key)
+                        if cur is not None and cur[1] is not None and cur[1][1] <= bar["time"]:
+                            ver = cur[3] + 1
+                            _forming_feeds[key] = (fpath, None, False, ver)
+                            clear_file = True
+                    if clear_file:
+                        try:
+                            fpath.unlink(missing_ok=True)
+                        except OSError:
+                            with _forming_lock:
+                                cur = _forming_feeds.get(key)
+                                if cur is not None and cur[3] == ver:
+                                    _forming_feeds[key] = (cur[0], cur[1], True, cur[3])
+            else:
+                frow = row_line("f", message["bar"])
+                with _forming_lock:
+                    prev = _forming_feeds.get(key)
+                    ver = (prev[3] + 1) if prev is not None else 1
+                    _forming_feeds[key] = (fpath, frow, True, ver)
         elif op == "feed_drop":
             # The Host let the feed go (its file stays until a new history replaces it): a run that asks
             # for it again waits for that history.
+            key = f"{message['symbol']}@{message['timeframe']}"
             with _feeds:
-                ready.discard(f"{message['symbol']}@{message['timeframe']}")
+                ready.discard(key)
+            with _forming_lock:
+                _forming_feeds.pop(key, None)
         elif op == "feed_failed":
             # Chart cannot supply a feed: instances waiting for it fail with why, running ones too.
             key = f"{message['symbol']}@{message['timeframe']}"
@@ -649,17 +840,25 @@ def main() -> None:
                 ready.discard(key)
                 FAILED[key] = message["message"]
                 _feeds.notify_all()
+            with _forming_lock:
+                _forming_feeds.pop(key, None)
             for instance in [item for item in instances.values() if key in item.needs]:
                 emit({"id": instance.instance_id, "op": "error", "code": "missing_data", "message": message["message"],
                       "line": None}, instance)
                 instance.stop()
         elif op == "describe":
+            request_id = message["request"]
+            script_path = Path(message["path"])
             root = Path(message["root"]).resolve() if message["root"] else None
-            try:
-                emit({"reply": message["request"], "ok": describe(Path(message["path"]), root)})
-            except BaseException as error:  # the script cannot load; say why
-                emit({"reply": message["request"], "error": f"{type(error).__name__}: {error}"[:2000],
-                      "line": script_line(error, Path(message["path"]), root)})
+
+            def _run_describe(req=request_id, path=script_path, project_root=root):
+                try:
+                    emit({"reply": req, "ok": describe(path, project_root)})
+                except BaseException as error:  # the script cannot load; say why
+                    emit({"reply": req, "error": f"{type(error).__name__}: {error}"[:2000],
+                          "line": script_line(error, path, project_root)})
+
+            threading.Thread(target=_run_describe, daemon=True, name=f"describe-{request_id}").start()
 
 
 if __name__ == "__main__":

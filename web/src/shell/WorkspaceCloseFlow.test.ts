@@ -82,7 +82,7 @@ describe("Exiting TALYX", () => {
     await context?.close();
     await browser?.close();
     await server?.close();
-    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }, 60_000);
 
   it("lists what stops in each workspace as its module reported it, by the module's name; cancel and exit answer the desktop app", async () => {

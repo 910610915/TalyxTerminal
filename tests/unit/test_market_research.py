@@ -186,10 +186,12 @@ def test_closing_the_workspace_interrupts_and_resuming_requests_only_what_is_lef
             records = [await resolve(market, code) for code in STOCKS]
             value = request_2024(records)
 
+            close_tasks = []
+
             def progress(event):
                 if event["done"] == 10 and not closing.done():
                     closing.set_result(None)
-                    asyncio.ensure_future(market.jobs.workspace_closed("w"))
+                    close_tasks.append(asyncio.ensure_future(market.jobs.workspace_closed("w")))
 
             closing = asyncio.get_running_loop().create_future()
             first = await market.jobs.fetch(value, workspace_id="w", progress=progress)

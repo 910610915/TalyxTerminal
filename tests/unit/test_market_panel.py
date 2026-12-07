@@ -265,10 +265,12 @@ def test_deleting_a_source_keeps_instruments_and_a_cancelled_job_keeps_what_it_f
         try:
             records = [await resolve(market, code, market="US") for code in STOCKS]
 
+            close_tasks = []
+
             def progress(event):
                 if event["done"] == 8 and not closing.done():
                     closing.set_result(None)
-                    asyncio.ensure_future(market.jobs.workspace_closed("w"))
+                    close_tasks.append(asyncio.ensure_future(market.jobs.workspace_closed("w")))
 
             closing = asyncio.get_running_loop().create_future()
             first = await market.jobs.fetch(request_2024(records), workspace_id="w", progress=progress)

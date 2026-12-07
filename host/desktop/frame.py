@@ -7,6 +7,7 @@ snapping and the system's own drag.
 """
 
 import ctypes
+from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
 
@@ -30,6 +31,8 @@ user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctyp
 user32.SetWindowPos.restype = wintypes.BOOL
 user32.IsZoomed.argtypes = [wintypes.HWND]
 user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -41,6 +44,8 @@ user32.GetSystemMetricsForDpi.restype = ctypes.c_int
 
 GWLP_WNDPROC = -4
 WM_SIZE = 0x0005
+WM_ACTIVATE = 0x0006
+WM_SHOWWINDOW = 0x0018
 WM_GETMINMAXINFO = 0x0024
 WM_WINDOWPOSCHANGED = 0x0047
 WM_NCDESTROY = 0x0082
@@ -48,7 +53,7 @@ WM_NCCALCSIZE = 0x0083
 WM_NCLBUTTONDOWN = 0x00A1
 WM_EXITSIZEMOVE = 0x0232
 WM_DPICHANGED = 0x02E0
-SIZE_RESTORED, SIZE_MAXIMIZED = 0, 2
+SIZE_RESTORED, SIZE_MINIMIZED, SIZE_MAXIMIZED = 0, 1, 2
 HTCAPTION, HTTOP, HTTOPLEFT, HTTOPRIGHT = 2, 12, 13, 14
 SM_CYFRAME, SM_CXPADDEDBORDER = 33, 92
 SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x20, 0x2, 0x1, 0x4, 0x10
@@ -76,9 +81,10 @@ class MINMAXINFO(ctypes.Structure):
 class Frame:
     """One window's frame. Every call runs on the window's own thread (the caller marshals)."""
 
-    def __init__(self, hwnd: int, min_size: tuple[int, int]):
+    def __init__(self, hwnd: int, min_size: tuple[int, int], on_visibility: Callable[[bool], None] | None = None):
         self.hwnd = hwnd
         self._min_size = min_size
+        self._on_visibility = on_visibility
         self._dpi = user32.GetDpiForWindow(hwnd) or 96
         self._icons: dict[int, int] = {}
         self._restore_size: tuple[int, int, int] | None = None
@@ -209,6 +215,9 @@ class Frame:
             if wparam == SIZE_MAXIMIZED:
                 self._was_zoomed = True
                 self._pending_restore = False
+                self._notify_visibility(self.is_showing())
+            elif wparam == SIZE_MINIMIZED:
+                self._notify_visibility(False)
             elif wparam == SIZE_RESTORED and not self._restoring:
                 if self._was_zoomed:
                     self._was_zoomed = False
@@ -218,9 +227,21 @@ class Frame:
                         self._apply_restore_size(hwnd)
                 elif not self._pending_restore:
                     self._remember_normal_size()
+                self._notify_visibility(self.is_showing())
+        elif message == WM_SHOWWINDOW:
+            self._notify_visibility(bool(wparam) and not bool(user32.IsIconic(hwnd)))
+        elif message == WM_ACTIVATE and (wparam & 0xFFFF) != 0:
+            self._notify_visibility(self.is_showing())
         elif message == WM_EXITSIZEMOVE and not self._restoring:
             self._remember_normal_size()
         return result
+
+    def _notify_visibility(self, showing: bool) -> None:
+        if self._on_visibility is not None:
+            self._on_visibility(showing)
+
+    def is_showing(self) -> bool:
+        return bool(user32.IsWindowVisible(self.hwnd)) and not bool(user32.IsIconic(self.hwnd))
 
     def _press(self, hit):
         point = wintypes.POINT()

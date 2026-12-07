@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { ModuleContextProvider, TxRoot, TxToastProvider, failure, type Json, type ModuleContext } from "@talyx/sdk";
 import { post } from "./api";
-import { DEFAULT_FAVORITES, MAX_WORKSPACE_CHARTS, commit, createChart, closeChart, focusChart, newPanelUi, openChart, opensChart, openOverlay, setLayout, setUi, store, watchWorkspace, workspaceChartCount, type Layout } from "./store";
+import { DEFAULT_FAVORITES, MAX_WORKSPACE_CHARTS, commit, createChart, closeChart, focusChart, newPanelUi, openChart, opensChart, openOverlay, setLayout, settleCharts, setUi, store, watchWorkspace, workspaceChartCount, type Layout } from "./store";
 import { ChartPanel } from "./panel/ChartPanel";
 import { chartStyles } from "./styles";
 import { reportHealth } from "./health";
@@ -203,16 +203,29 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
       if (target.date) focusChart(targetChartId, { at: Date.parse(`${target.date}T12:00:00Z`), instrumentId: target.instrumentId });
       return true;
     },
+    prepareSave: async (): Promise<void> => {
+      const layout = store.getState().layouts[panelId];
+      if (layout) await settleCharts(layout.charts);
+    },
     captureState: (): Json => {
       const state = store.getState(), layout = state.layouts[panelId];
       if (!layout) return ctx.initialState;
+      const { lockedCharts, ...layoutRest } = layout;
+      const cleanLocked = lockedCharts
+        ? Object.fromEntries(Object.entries(lockedCharts).filter(([, locked]) => Boolean(locked)))
+        : null;
+      const cleanLayout: Layout = cleanLocked && Object.keys(cleanLocked).length
+        ? { ...layoutRest, lockedCharts: cleanLocked }
+        : layoutRest;
       // A chart still opening keeps the revision it was saved with (resolving copied-workspace adopted ids).
       const saved = isPanelState(ctx.initialState) ? ctx.initialState.revisions : {};
-      const revisions = Object.fromEntries(layout.charts.map(chartId => {
+      const revisions: Record<string, number> = {};
+      for (const chartId of cleanLayout.charts) {
         const originalId = adoptedOriginals.get(chartId) ?? chartId;
-        return [chartId, state.charts[chartId]?.chart?.revision ?? saved[chartId] ?? saved[originalId]];
-      }));
-      return { version: 1, layout, revisions } as unknown as Json;
+        const revision = state.charts[chartId]?.chart?.revision ?? saved[chartId] ?? saved[originalId];
+        if (typeof revision === "number" && Number.isFinite(revision)) revisions[chartId] = revision;
+      }
+      return { version: 1, layout: cleanLayout, revisions } as unknown as Json;
     },
     dispose: () => {
       disposed = true;

@@ -267,6 +267,12 @@
   cursor: pointer;
 }
 .talyx-update-mark:hover { background: var(--tx-ember-20); }
+.talyx-update-mark[data-problem="true"] {
+  border-color: var(--tx-ember-line);
+  background: var(--tx-ember-20);
+  color: var(--tx-state-fix);
+}
+.talyx-update-mark[data-problem="true"]:hover { background: var(--tx-ember-30); }
 .talyx-update-mark svg { width: var(--tx-icon-sm); height: var(--tx-icon-sm); }
 
 /* Module status items contributed via platform.status_item. */

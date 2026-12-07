@@ -63,7 +63,7 @@ class _Job:
 
     def terminate(self):
         self.terminated = True
-        asyncio.ensure_future(self.processes.cancel(self.lease))
+        self._cancel_task = asyncio.ensure_future(self.processes.cancel(self.lease))
 
     async def ended(self):
         return None

@@ -218,14 +218,35 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     private readonly font: string,
     private readonly behind: boolean,
     private readonly textColor: () => string = () => tokenValue("--tx-text"),
+    private readonly barIndexOffset: () => number = () => 0,
   ) {}
   attached(param: SeriesAttachedParameter<number>) { this.chart = param.chart; this.series = param.series as ISeriesApi<SeriesType, number>; this.requestUpdate = param.requestUpdate; }
   replace(set: PineDrawingSet) { this.set = set; this.requestUpdate(); }
 
+  private isLineTrimmed(line: PineLine): boolean {
+    if (line.xloc === "bar_time" || line.extend === "right" || line.extend === "both") return false;
+    const offset = this.barIndexOffset();
+    return line.x1 !== null && line.x2 !== null && (line.x1 - offset) < 0 && (line.x2 - offset) < 0;
+  }
+
+  private isBoxTrimmed(box: PineBox): boolean {
+    if (box.xloc === "bar_time" || box.extend === "right" || box.extend === "both") return false;
+    const offset = this.barIndexOffset();
+    return box.left !== null && box.right !== null && Math.max(box.left - offset, box.right - offset) < 0;
+  }
+
+  private isLabelTrimmed(label: PineLabel): boolean {
+    if (label.xloc === "bar_time") return false;
+    return label.x !== null && (label.x - this.barIndexOffset()) < 0;
+  }
+
   /** Prices the drawings reach, for the price scale of a pane that has nothing else. */
   priceRange(): { min: number; max: number } | null {
-    const prices = [...this.set.lines.flatMap(line => [line.y1, line.y2]), ...this.set.boxes.flatMap(box => [box.top, box.bottom]), ...this.set.labels.map(label => label.y)]
-      .filter((price): price is number => price !== null);
+    const prices = [
+      ...this.set.lines.filter(line => !this.isLineTrimmed(line)).flatMap(line => [line.y1, line.y2]),
+      ...this.set.boxes.filter(box => !this.isBoxTrimmed(box)).flatMap(box => [box.top, box.bottom]),
+      ...this.set.labels.filter(label => !this.isLabelTrimmed(label)).map(label => label.y),
+    ].filter((price): price is number => price !== null);
     return prices.length ? { min: Math.min(...prices), max: Math.max(...prices) } : null;
   }
 
@@ -237,11 +258,10 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     ];
   }
 
-  /** `bar_index` counts rows of the window, which are the logical positions; `bar_time` goes through the time map. */
-  private x(x: number | null, xloc: string): number | null {
+  /** `bar_index` counts rows from the indicator's start minus `barIndexOffset`; `bar_time` goes through the time map. */
+  private logicalX(x: number | null, xloc: string): number | null {
     if (x === null) return null;
-    const logical = xloc === "bar_time" ? this.timeMap().toLogical(x) : x;
-    return logical === null ? null : this.toX(logical);
+    return xloc === "bar_time" ? this.timeMap().toLogical(x) : x - this.barIndexOffset();
   }
   private y(price: number | null): number | null { return price === null ? null : this.toY(price); }
 
@@ -287,9 +307,11 @@ export class PineDrawings implements ISeriesPrimitive<number> {
   }
 
   private ends(line: PineLine, width: number, height: number): [number, number, number, number] | null {
-    const ox1 = this.x(line.x1, line.xloc), ox2 = this.x(line.x2, line.xloc);
+    const l1 = this.logicalX(line.x1, line.xloc), l2 = this.logicalX(line.x2, line.xloc);
     const oy1 = this.y(line.y1), oy2 = this.y(line.y2);
-    if (ox1 === null || ox2 === null || oy1 === null || oy2 === null) return null;
+    if (l1 === null || l2 === null || oy1 === null || oy2 === null) return null;
+    if (line.xloc !== "bar_time" && l1 < 0 && l2 < 0 && line.extend !== "right" && line.extend !== "both") return null;
+    const ox1 = this.toX(l1), ox2 = this.toX(l2);
     if (ox2 === ox1) {
       // Vertical line: extend vertically, never turn horizontal.
       if (line.extend === "both") return [ox1, 0, ox2, height];
@@ -341,8 +363,10 @@ export class PineDrawings implements ISeriesPrimitive<number> {
 
   /** Profiles are drawn as hundreds of boxes: one off the screen costs two coordinate reads and nothing else. */
   private box(context: CanvasRenderingContext2D, box: PineBox, width: number, height: number) {
-    let left = this.x(box.left, box.xloc), right = this.x(box.right, box.xloc);
-    if (left === null || right === null) return;
+    const l1 = this.logicalX(box.left, box.xloc), l2 = this.logicalX(box.right, box.xloc);
+    if (l1 === null || l2 === null) return;
+    if (box.xloc !== "bar_time" && Math.max(l1, l2) < 0 && box.extend !== "right" && box.extend !== "both") return;
+    let left = this.toX(l1), right = this.toX(l2);
     if (left > right) [left, right] = [right, left];
     if (box.extend === "left" || box.extend === "both") left = 0;
     if (box.extend === "right" || box.extend === "both") right = width;
@@ -366,8 +390,11 @@ export class PineDrawings implements ISeriesPrimitive<number> {
   }
 
   private polyline(context: CanvasRenderingContext2D, polyline: PinePolyline) {
-    const points = polyline.points.map(point => [this.x(polyline.xloc === "bar_time" ? point.time : point.index, polyline.xloc), this.y(point.price)]);
-    if (points.length < 2 || points.some(([x, y]) => x === null || y === null)) return;
+    const logicals = polyline.points.map(point => this.logicalX(polyline.xloc === "bar_time" ? point.time : point.index, polyline.xloc));
+    if (logicals.length < 2 || logicals.some(logical => logical === null)) return;
+    if (polyline.xloc !== "bar_time" && logicals.every(logical => logical! < 0)) return;
+    const points = polyline.points.map((point, idx) => [this.toX(logicals[idx]!), this.y(point.price)]);
+    if (points.some(([, y]) => y === null)) return;
     context.beginPath();
     points.forEach(([x, y], index) => index ? context.lineTo(x!, y!) : context.moveTo(x!, y!));
     if (polyline.closed) context.closePath();
@@ -377,11 +404,13 @@ export class PineDrawings implements ISeriesPrimitive<number> {
   }
 
   private label(context: CanvasRenderingContext2D, label: PineLabel) {
-    const x = this.x(label.x, label.xloc);
-    if (x === null) return;
+    const logical = this.logicalX(label.x, label.xloc);
+    if (logical === null) return;
+    if (label.xloc !== "bar_time" && logical < 0) return;
+    const x = this.toX(logical);
     const usesBar = label.yloc === "abovebar" || label.yloc === "belowbar";
     if (!usesBar && label.y === null) return;
-    const index = label.xloc === "bar_time" ? Math.round(this.timeMap().toLogical(label.x!) ?? -1) : label.x!;
+    const index = Math.round(logical);
     const price = label.yloc === "abovebar" ? this.barPrice(index, "high") : label.yloc === "belowbar" ? this.barPrice(index, "low") : label.y;
     const y = this.y(price);
     if (y === null) return;

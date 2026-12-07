@@ -90,12 +90,13 @@ class ChartApp:
         return self.workspaces.subscribe(workspace)
 
     async def read_alert_defaults(self, workspace: str) -> dict:
-        keys = ["alertPopup", "alertSound", "alertSoundId", "alertSoundDuration", "alertSoundVolume"]
+        keys = ["alertPopup", "alertSound", "alertMobile", "alertSoundId", "alertSoundDuration", "alertSoundVolume"]
         values = (await self.ctx.call("platform.settings.read", {"module": "chart", "keys": keys,
                                                                  "workspaceId": workspace}))["values"]
         self.defaults[workspace] = {
             "toast": values.get("alertPopup", {}).get("value", True),
             "sound": values.get("alertSound", {}).get("value", True),
+            "mobile": values.get("alertMobile", {}).get("value", False),
             "soundId": values.get("alertSoundId", {}).get("value", DEFAULT_SOUND_ID),
             "soundDuration": values.get("alertSoundDuration", {}).get("value", DEFAULT_DURATION),
             "soundVolume": values.get("alertSoundVolume", {}).get("value", DEFAULT_VOLUME),
@@ -109,13 +110,15 @@ class ChartApp:
                 self.workspaces.publish(each, {"type": "alert_defaults", "value": await self.read_alert_defaults(each)})
 
     def copy_workspace(self, source: str, copy: str) -> None:
-        """The copy gets its own charts (as they are now, with their saved revisions). Its panels still name the
+        """The copy gets its own saved charts (never unsaved orphans or dirty edits). Its panels still name the
         original charts; ``/charts/adopt`` tells them which copies are theirs. Watchlists and saved screens are
         copied by Market."""
         copies = {}
-        for chart_id in self.store.charts(source):
-            copies[chart_id] = copied = "chart-" + uuid.uuid4().hex[:12]
-            self.store.copy_chart(chart_id, copied, copy)
+        for chart_id in self.store.charts(source, saved_only=True):
+            copied = "chart-" + uuid.uuid4().hex[:12]
+            if not self.store.copy_chart(chart_id, copied, copy):
+                continue
+            copies[chart_id] = copied
             self.store.put_object("chart_copy", {"id": f"{copy}:{chart_id}", "chart": copied}, copy)
         for record in self.store.objects("chart_copy", source):
             named = record["id"].removeprefix(f"{source}:")
@@ -238,6 +241,11 @@ class ChartApp:
         self.flow(workspace, body.chartId).set_view(view)
         return {}
 
+    async def retry_indicator(self, workspace, body):
+        self.charts.entry(workspace, body.chartId)
+        await self.flow(workspace, body.chartId).retry_indicator(body.instanceId)
+        return {}
+
     async def start_replay(self, workspace, body):
         self.charts.entry(workspace, body.chartId)
         await self.flow(workspace, body.chartId).start_replay(body.at)
@@ -333,6 +341,9 @@ class ChartApp:
     async def alert_log(self, workspace, body):
         return self.alerts.log(workspace, body.alertId, body.before, body.limit)
 
+    async def clear_alert_log(self, workspace, body):
+        return self.alerts.clear_log(workspace, body.id)
+
     async def catalog_entries(self, workspace, body):
         return {"folder": str(self.catalog.user_dir.resolve()), "entries": await self.catalog.entries()}
 
@@ -352,12 +363,14 @@ class ChartApp:
         return {"/layers/history": self.layer_history, "/layers/stored": self.stored_layer, "/layers/file": self.file_layer,
                 "/charts/open": self.open_chart, "/charts/adopt": self.adopt, "/charts/create": self.create_chart, "/charts/commit": self.commit,
                 "/charts/undo": self.undo, "/charts/redo": self.redo, "/charts/save": self.save,
-                "/charts/backfill": self.backfill, "/charts/view": self.set_view, "/charts/export": self.export_chart,
+                "/charts/backfill": self.backfill, "/charts/view": self.set_view,
+                "/charts/retry-indicator": self.retry_indicator, "/charts/export": self.export_chart,
                 "/replay/start": self.start_replay, "/replay/step": self.step_replay, "/replay/stop": self.stop_replay,
                 "/indicators/catalog": self.catalog_entries, "/indicators/reload": self.reload_indicators,
                 "/alerts/create": self.create_alert, "/alerts/update": self.update_alert,
                 "/alerts/update-latest": self.update_alert_latest, "/alerts/check-health": self.check_alert_health,
                 "/alerts/state": self.set_alert_state, "/alerts/delete": self.delete_alert, "/alerts/log": self.alert_log,
+                "/alerts/log/clear": self.clear_alert_log,
                 "/sounds/list": self.list_sounds, "/sounds/upload": self.upload_sound,
                 "/sounds/delete": self.delete_sound, "/sounds/preview": self.preview_sound, "/sounds/stop": self.stop_sound,
                 "/templates/save": self.save_template, "/templates/delete": self.delete_template}
@@ -365,6 +378,9 @@ class ChartApp:
     def workspace_opened(self, workspace: str) -> None:
         """Alerts follow after merged instruments are replaced (alerts made meanwhile follow at once). Closing the
         workspace ends the opening; one that ends anyway after the close starts nothing."""
+        prev = self.opening.pop(workspace, None)
+        if prev is not None:
+            prev.cancel()
         self.alerts.open.add(workspace)
         self.watchlists.workspace_opened(workspace)
 
@@ -390,6 +406,9 @@ class ChartApp:
         opening = self.opening.pop(workspace, None)
         if opening is not None:
             opening.cancel()
+        for key in [k for k in self.flows if k[0] == workspace]:
+            for flow in list(self.flows.pop(key, [])):
+                flow.out.end()
         self.defaults.pop(workspace, None)
         self.alerts.workspace_closed(workspace)
         self.watchlists.workspace_closed(workspace)

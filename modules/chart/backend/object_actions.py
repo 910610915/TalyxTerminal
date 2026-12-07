@@ -124,6 +124,14 @@ async def spec_in(app, workspace: str, value: dict) -> dict:
     target = await target_in(app, workspace, value["target"])
     spec = {"target": target, "conditions": conditions_in(app, value["conditions"], target.get("chartId")),
             **{key: value[key] for key in ("frequency", "message", "name", "channels") if key in value}}
+    if "channels" not in spec:
+        defaults = app.defaults.get(workspace)
+        if defaults is not None:
+            spec["channels"] = {
+                "toast": defaults.get("toast", True),
+                "sound": defaults.get("sound", True),
+                "mobile": defaults.get("mobile", False),
+            }
     if value.get("expiresAt"):
         spec["expiresAt"] = ms_of(value["expiresAt"], "expiresAt")
     return validated(AlertSpec, spec)
@@ -176,8 +184,16 @@ async def write_alert(app, value: dict, call_ctx) -> dict:
                 previous = target_out(current["target"])
                 if value.get("chartId"):
                     target = {"chartId": value["chartId"]}
+                    spec[key] = await target_in(app, workspace, target)
                 elif value.get("watchlistId"):
                     target = {"watchlistId": value["watchlistId"], "timeframe": value.get("timeframe", previous.get("timeframe"))}
+                    spec[key] = await target_in(app, workspace, target)
+                elif current["target"]["kind"] == "series" and not value.get("symbol") and value.get("timeframe"):
+                    # Preserve existing priceBasis, sessionScope, adjustment, adjustmentAnchor, importId, and chartId.
+                    spec[key] = {
+                        **current["target"],
+                        "series": {**current["target"]["series"], "timeframe": value["timeframe"]},
+                    }
                 elif value.get("symbol") or "timeframe" in value:
                     if current["target"]["kind"] == "series":
                         previous["symbol"] = current["target"]["instrument"]["instrumentId"]
@@ -185,11 +201,11 @@ async def write_alert(app, value: dict, call_ctx) -> dict:
                     target.pop("chartId", None)
                     if value.get("symbol"):
                         target.pop("watchlistId", None)
+                    if not (target.get("timeframe") and (target.get("symbol") or target.get("watchlistId"))):
+                        raise ContractError("invalid_input", t("The alert target needs a symbol or watchlist and timeframe"))
+                    spec[key] = await target_in(app, workspace, target)
                 else:
                     raise ContractError("invalid_input", t("The alert target needs a chart, watchlist or symbol"))
-                if not target.get("chartId") and not (target.get("timeframe") and (target.get("symbol") or target.get("watchlistId"))):
-                    raise ContractError("invalid_input", t("The alert target needs a symbol or watchlist and timeframe"))
-                spec[key] = await target_in(app, workspace, target)
             elif key == "conditions":
                 spec[key] = conditions_in(app, value, (spec.get("target") or {}).get("chartId"))
             elif key == "channels":
@@ -201,6 +217,8 @@ async def write_alert(app, value: dict, call_ctx) -> dict:
     if op in ("pause", "resume"):
         state = "paused" if op == "pause" else "active"
         return {"alert": alert_out(app.alerts.set_state(workspace, operation["alertId"], operation["revision"], state))}
+    if op == "clear_log":
+        return app.alerts.clear_log(workspace, operation.get("firingId"))
     app.alerts.delete(workspace, operation["alertId"])
     return {"alert": None}
 

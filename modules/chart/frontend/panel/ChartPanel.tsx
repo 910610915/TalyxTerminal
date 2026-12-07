@@ -99,15 +99,40 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
     return ctx.view.onFlush(report);
   }, [document, layout.active, layout.charts]);
 
-  // TradingView's keys on the chart: typing opens symbol search; Ctrl+Z / Ctrl+Y; Alt+letter arms a drawing tool; Esc disarms.
+  const jumpToLatest = (chartId: string) => {
+    const target = bindings.get(chartId)?.view;
+    if (!target) return;
+    const sync = current.current.sync;
+    syncing.current = true;
+    try {
+      target.anchorToLatest();
+      if (sync.time || sync.dateRange) {
+        for (const [id, binding] of bindings) {
+          if (id !== chartId) binding.view?.anchorToLatest();
+        }
+      }
+    } finally {
+      syncing.current = false;
+    }
+  };
+
+  // TradingView's keys on the chart: typing opens symbol search; Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z; Alt+Shift+Right jumps to latest; Alt+letter arms a drawing tool; Esc disarms.
   const onKey = (event: KeyboardEvent) => {
     const target = event.target as HTMLElement;
     if (target.closest("input, textarea, [contenteditable], [role=dialog], [role=menu]")) return;
     const active = current.current.active;
-    const keys = `${event.altKey ? "alt+" : ""}${event.shiftKey ? "shift+" : ""}${event.key.toLowerCase()}`;
-    if ((event.ctrlKey || event.metaKey) && (event.key === "z" || event.key === "y")) {
+    const lowerKey = event.key.toLowerCase();
+    const keys = `${event.altKey ? "alt+" : ""}${event.shiftKey ? "shift+" : ""}${lowerKey}`;
+    if ((event.ctrlKey || event.metaKey) && (lowerKey === "z" || lowerKey === "y")) {
       event.preventDefault();
-      void chartAction(active, () => undo(ctx, active, event.key === "y" || event.shiftKey));
+      const redo = lowerKey === "y" || event.shiftKey;
+      const activeChart = chartEntry(active)?.chart;
+      if (activeChart && (redo ? activeChart.canRedo : activeChart.canUndo)) {
+        void chartAction(active, () => undo(ctx, active, redo));
+      }
+    } else if (event.altKey && event.shiftKey && event.key === "ArrowRight") {
+      event.preventDefault();
+      jumpToLatest(active);
     } else if (SHORTCUT_TOOLS[keys]) {
       event.preventDefault();
       setUi(panelId, { tool: SHORTCUT_TOOLS[keys] });
@@ -133,6 +158,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
                   showActiveBorder={layout.charts.length > 1 && chartId === layout.active}
                   onActivate={() => { if (current.current.active !== chartId) setLayout(panelId, value => ({ ...value, active: chartId })); }}
                   events={events(chartId)} bindings={bindings}
+                  onJumpToLatest={() => jumpToLatest(chartId)}
                   onIndicatorSettings={(id, indicatorId) => openOverlay(panelId, { kind: "indicatorSettings", chartId: id, indicatorId })} />
               </div>)}
             </div>

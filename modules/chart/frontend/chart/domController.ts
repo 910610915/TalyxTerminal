@@ -2,6 +2,7 @@
 import type { Json, ModuleContext, Subscription } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
 import type { ContractTypes as MarketTypes } from "../../../market/public/ts/types";
+import { onPageVisible, reconnectDelay } from "../api";
 import type { HeatmapSnapshot } from "../engine/heatmapPrimitive";
 import { t } from "../i18n";
 import { setDomBook, type InstrumentCapabilities } from "../store";
@@ -21,6 +22,10 @@ export class DomController {
   private obKey = "";
   private obSeq = 0;
   private obSub: Promise<Subscription | null> | null = null;
+  private obAttempt = 0;
+  private obReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private obStopVisible: (() => void) | null = null;
+  private obDisconnected = false;
   private lastBook: BookLevels | null = null;
   private domFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private domStatus: "connecting" | "live" | "error" = "connecting";
@@ -117,9 +122,39 @@ export class DomController {
     }
   }
 
+  private clearReconnect(): void {
+    if (this.obReconnectTimer) {
+      clearTimeout(this.obReconnectTimer);
+      this.obReconnectTimer = null;
+    }
+    this.obStopVisible?.();
+    this.obStopVisible = null;
+  }
+
+  private scheduleReconnect(instrument: Instrument, seq: number, key: string): void {
+    if (this.disposed || seq !== this.obSeq || this.obKey !== key) return;
+    this.obDisconnected = true;
+    this.clearReconnect();
+    const delay = reconnectDelay(this.obAttempt++);
+    this.obReconnectTimer = setTimeout(() => {
+      this.obReconnectTimer = null;
+      if (this.disposed || seq !== this.obSeq || this.obKey !== key) return;
+      void this.startOrderBook(instrument);
+    }, delay);
+    this.obStopVisible = onPageVisible(() => {
+      if (this.disposed || seq !== this.obSeq || this.obKey !== key || !this.obDisconnected) return;
+      this.obAttempt = 0;
+      this.clearReconnect();
+      void this.startOrderBook(instrument);
+    });
+  }
+
   stopOrderBook(): void {
     this.obSeq += 1;
     this.obKey = "";
+    this.obAttempt = 0;
+    this.obDisconnected = false;
+    this.clearReconnect();
     this.lastBook = null;
     if (this.obSub) {
       const sub = this.obSub;
@@ -138,13 +173,20 @@ export class DomController {
   private async startOrderBook(instrument: Instrument): Promise<void> {
     const seq = ++this.obSeq;
     const key = this.obKey;
+    this.obDisconnected = false;
+    this.clearReconnect();
     const obSeries = await orderBookSeries(instrument.instrumentId);
     if (this.disposed || seq !== this.obSeq || this.obKey !== key) return;
     const params = { instrument, series: obSeries, depth: 50 };
+    const permanent = (err: unknown) => {
+      const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+      return code === "unsupported" || code === "not_found" || code === "invalid_input";
+    };
     this.obSub = this.ctx.streams.subscribe("market.session", params as unknown as Json, raw => {
       if (this.disposed || seq !== this.obSeq || this.obKey !== key) return;
       const item = raw as unknown as MarketTypes["stream:session"]["item"];
       if (item.type === "update" && item.row) {
+        this.obAttempt = 0;
         const row = item.row as Record<string, unknown>;
         const bids = parseBookPairs(row.bids);
         const asks = parseBookPairs(row.asks);
@@ -159,6 +201,7 @@ export class DomController {
           if (snap) this.onLiveSnapshot(snap);
         }
       } else if (item.type === "replace" && item.page?.columns) {
+        this.obAttempt = 0;
         const { snapshots, lastBook } = extractOrderBookColumns(item.page.columns as Record<string, unknown[]>);
         if (snapshots.length) this.onLiveSnapshots(snapshots);
         if (lastBook) {
@@ -173,6 +216,7 @@ export class DomController {
           this.domError = item.problem?.message ?? t("Order book stream failed");
           if (this.domEnabled) this.publish(true);
         } else if (item.state === "live" || item.state === "delayed") {
+          this.obAttempt = 0;
           this.domStatus = "live";
           this.domError = null;
           if (this.domEnabled) this.publish();
@@ -185,11 +229,13 @@ export class DomController {
     }, {
       onEnd: error => {
         if (this.disposed || seq !== this.obSeq || this.obKey !== key) return;
+        this.obSub = null;
         if (error) {
           this.domStatus = "error";
           this.domError = error.message;
           if (this.domEnabled) this.publish(true);
         }
+        if (!permanent(error)) this.scheduleReconnect(instrument, seq, key);
       },
     }).then(sub => {
       if (this.disposed || seq !== this.obSeq || this.obKey !== key) {
@@ -199,9 +245,11 @@ export class DomController {
       return sub;
     }, err => {
       if (!this.disposed && seq === this.obSeq && this.obKey === key) {
+        this.obSub = null;
         this.domStatus = "error";
         this.domError = err instanceof Error ? err.message : String(err);
         if (this.domEnabled) this.publish(true);
+        if (!permanent(err)) this.scheduleReconnect(instrument, seq, key);
       }
       return null;
     });

@@ -616,7 +616,8 @@ def test_trades_backfill_streaming_poc_cn_recording_refusal_and_merged_store_reb
         market.merged.sync()
         merged_file = market.merged.daily_dir / "2025.parquet"
         assert merged_file.is_file()
-        before_tbl = pq.read_table(merged_file)
+        with merged_file.open("rb") as fh:
+            before_tbl = pq.read_table(fh)
         assert "turnover" in before_tbl.column_names
         assert before_tbl.num_rows == 1
 
@@ -624,6 +625,8 @@ def test_trades_backfill_streaming_poc_cn_recording_refusal_and_merged_store_reb
         merged_file.unlink()
         rebuilt = market.merged.rebuild()
         assert 2025 in rebuilt["years"]
-        after_tbl = pq.read_table(merged_file)
+        with merged_file.open("rb") as fh:
+            after_tbl = pq.read_table(fh)
         assert before_tbl.to_pydict() == after_tbl.to_pydict()
+        await market.close()
     asyncio.run(run())

@@ -10,16 +10,19 @@ the last one is ``{"end": null}`` or ``{"end": <error>}``.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 
 import orjson
-from fastapi import FastAPI, Request, WebSocket
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from talyx_sdk import ContractError, wire
 from talyx_sdk.i18n import t
 
 from .wire import ROUTES
+
+LOG = logging.getLogger(__name__)
 
 
 def _workspace(headers) -> str:
@@ -34,24 +37,45 @@ async def _serve(socket: WebSocket, open_items) -> None:
     await socket.accept()
 
     async def send() -> dict | None:
+        items: AsyncIterator[dict] | None = None
         try:
-            items: AsyncIterator[dict] = await open_items()
+            items = await open_items()
             async for item in items:
                 await socket.send_bytes(wire.encode(item))
         except ContractError as error:
             return error.to_dict()
+        except WebSocketDisconnect:
+            return None
+        except Exception as error:  # noqa: BLE001 -- log unexpected stream errors and notify the client
+            LOG.exception("Chart WebSocket stream failed unexpectedly")
+            return ContractError("handler_error", str(error) or t("That didn't go through")).to_dict()
+        finally:
+            if items is not None and hasattr(items, "aclose"):
+                await items.aclose()
         return None
 
     sending = asyncio.create_task(send())
     closed = asyncio.create_task(socket.receive())
-    done, _ = await asyncio.wait({sending, closed}, return_when=asyncio.FIRST_COMPLETED)
-    if sending in done:
-        closed.cancel()
-        await socket.send_bytes(orjson.dumps({"end": sending.result()}))
-        await socket.close()
-    else:
-        sending.cancel()
-        await asyncio.gather(sending, return_exceptions=True)
+    try:
+        done, pending = await asyncio.wait({sending, closed}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if sending in done and not sending.cancelled():
+            exc = sending.exception()
+            if exc is None:
+                try:
+                    await socket.send_bytes(orjson.dumps({"end": sending.result()}))
+                    await socket.close()
+                except (WebSocketDisconnect, RuntimeError, OSError):
+                    pass
+    except asyncio.CancelledError:
+        for task in (sending, closed):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(sending, closed, return_exceptions=True)
+        raise
 
 
 def router(app) -> FastAPI:

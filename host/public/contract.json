@@ -1159,6 +1159,26 @@
     }
    ]
   },
+  "workspace.rollback_save": {
+   "description": "Restore the prior workspace snapshot after a failed module save, or remove an unfinished first-save snapshot.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/RollbackSaveInput"
+   },
+   "output": {
+    "$ref": "#/$defs/RollbackSaveOutput"
+   },
+   "errors": [
+    "conflict",
+    "not_found"
+   ]
+  },
   "workspace.save": {
    "description": "Save the calling workspace's state (the window's layout and panels) under a name; a workspace has one saved\nstate, saved over with snapshotId and the revision read. Saved from no workspace, it is a new workspace's.",
    "effects": [
@@ -1341,6 +1361,16 @@
   }
  },
  "settings": {
+  "autoSaveWorkspaces": {
+   "title": "Auto-save workspaces",
+   "description": "Automatically save changes in named workspaces after a brief pause.",
+   "globalOnly": true,
+   "group": "General",
+   "schema": {
+    "type": "boolean"
+   },
+   "default": false
+  },
   "language": {
    "title": "Language",
    "description": "The language of TALYX's words. Windows reload to change it; unsaved work is kept.",
@@ -4054,6 +4084,82 @@
    "title": "RevertChange",
    "type": "object"
   },
+  "RollbackSaveInput": {
+   "additionalProperties": false,
+   "properties": {
+    "snapshotId": {
+     "title": "Snapshotid",
+     "type": "string"
+    },
+    "revision": {
+     "title": "Revision",
+     "type": "string"
+    }
+   },
+   "required": [
+    "snapshotId",
+    "revision"
+   ],
+   "title": "RollbackSaveInput",
+   "type": "object"
+  },
+  "RollbackSaveOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "snapshotId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Snapshotid"
+    },
+    "revision": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Revision"
+    },
+    "savedAt": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Savedat"
+    },
+    "name": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Name"
+    }
+   },
+   "required": [
+    "snapshotId",
+    "revision",
+    "savedAt",
+    "name"
+   ],
+   "title": "RollbackSaveOutput",
+   "type": "object"
+  },
   "RunId": {
    "additionalProperties": false,
    "properties": {
@@ -5326,6 +5432,18 @@
      ],
      "default": null,
      "title": "Revision"
+    },
+    "savedAt": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Savedat"
     }
    },
    "required": [

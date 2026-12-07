@@ -18,7 +18,9 @@ export interface PanelNavigation { workspaceId: string; panel: string; state: Js
 /** What the home window asks of a frame. */
 export type FrameRequest = { chartTarget?: string; workspaceAction?: "status" | "save"; name?: string; notificationNavigation?: PanelNavigation; stash?: boolean; flush?: boolean };
 export type Command = { kind: "open"; snapshotId: string | null; name: string; presentation: WorkspaceState | null }
-  | { kind: "select" | "new-window" | "close" | "ready" | "detach"; id: string }
+  | { kind: "select" | "new-window" | "close" | "detach"; id: string }
+  | { kind: "ready"; id: string }
+  | { kind: "failed"; id: string; reason?: string }
   | { kind: "chart-sheet"; id: string; chartTarget: string }
   | { kind: "delete-saved"; id: string; snapshotId: string; revision: string }
   | { kind: "dirty"; id: string; dirty: boolean }
@@ -58,11 +60,16 @@ function WorkspaceWindowsBody({ home }: { home: ReactNode }) {
   useEffect(() => controller.start(), [controller]);
   return <>
     <WorkspaceCloseFlow ref={closeFlow} onClosing={id => controller.removeFrame(id)} onClosed={() => controller.refresh().then(() => undefined)}
-      onError={reason => controller.fail(reason)} onWorkspaceAction={(id, action, name) => controller.request(id, { workspaceAction: action, ...(name ? { name } : {}) })} />
+      onError={reason => controller.fail(reason)}
+      onWorkspaceAction={(id, action, name, options) => controller.request(
+        id,
+        action === "flush" ? { flush: true } : { workspaceAction: action, ...(name ? { name } : {}) },
+        options,
+      )} />
     <div hidden={view.active !== null}><OpenWorkspacesContext.Provider value={view.opened}>{home}</OpenWorkspacesContext.Provider></div>
     {view.owned.map(id => {
       const url = new URL(location.href); url.searchParams.set("workspaceId", id); url.searchParams.set("workspaceFrame", "1"); url.hash = "";
-      return <iframe key={id} ref={frame => controller.frame(id, frame)}
+      return <iframe key={id} ref={frame => controller.frame(id, frame)} onError={() => controller.frameFailed(id)}
         data-workspace-id={id} title={t("Workspace {name}", { name: view.opened.find(item => item.workspaceId === id)?.name ?? t("Untitled") })}
         src={url.href} style={{ display: view.active === id ? "block" : "none", width: "100%", height: "100dvh", border: 0 }} />;
     })}
