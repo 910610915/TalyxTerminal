@@ -634,6 +634,8 @@ export interface TxContextMenuProps {
  * keyboard navigation and overlay theme as the ordinary action menu. */
 export function TxContextMenu({ open, onOpenChange, point, label, items }: TxContextMenuProps) {
   const container = usePortalTarget();
+  const anchorTarget = (container && container.getRootNode() === container.ownerDocument ? container : undefined)
+    ?? globalThis.document?.body;
   const anchor = useRef<HTMLSpanElement | null>(null);
   const content = useRef<HTMLDivElement>(null);
   const opener = useRef<HTMLElement | null>(null);
@@ -644,24 +646,16 @@ export function TxContextMenu({ open, onOpenChange, point, label, items }: TxCon
     if (active && !content.current?.contains(active)) opener.current = active as HTMLElement;
   }
   wasOpen.current = open;
-  useEffect(() => {
-    const element = anchor.current;
-    if (!element) return;
-    element.style.setProperty("--tx-context-x", `${point.x}px`);
-    element.style.setProperty("--tx-context-y", `${point.y}px`);
-  }, [open, point.x, point.y]);
+  const trigger = <DropdownMenuPrimitive.Trigger asChild>
+    <span ref={anchor} className="tx-context-menu-anchor" aria-hidden="true" tabIndex={-1}
+      style={{ "--tx-context-x": `${point.x}px`, "--tx-context-y": `${point.y}px` } as CSSProperties} />
+  </DropdownMenuPrimitive.Trigger>;
   return <DropdownMenuPrimitive.Root open={open} onOpenChange={onOpenChange} modal={false}>
     <MenuCatcher open={open} container={container} />
-    <DropdownMenuPrimitive.Trigger asChild>
-      <span ref={element => {
-        anchor.current = element;
-        element?.style.setProperty("--tx-context-x", `${point.x}px`);
-        element?.style.setProperty("--tx-context-y", `${point.y}px`);
-      }} className="tx-context-menu-anchor" aria-hidden="true" tabIndex={-1} />
-    </DropdownMenuPrimitive.Trigger>
+    {anchorTarget ? createPortal(trigger, anchorTarget) : trigger}
     <DropdownMenuPrimitive.Portal container={container}>
       <DropdownMenuPrimitive.Content ref={content} className="tx-root tx-menu tx-glass"
-        aria-label={label} align="start" sideOffset={0}
+        aria-label={label} aria-labelledby={undefined} align="start" sideOffset={0}
         onFocus={event => {
           if (event.target !== event.currentTarget) return;
           const first = menuRows(content.current)[0];
@@ -676,11 +670,18 @@ export function TxContextMenu({ open, onOpenChange, point, label, items }: TxCon
         }}>
         {items.map(item => <Fragment key={item.id}>
           {item.separated && <DropdownMenuPrimitive.Separator className="tx-menu-sep" />}
-          <DropdownMenuPrimitive.Item className="tx-menu-item" data-tone={item.tone} disabled={item.disabled}
+          {item.group && <DropdownMenuPrimitive.Label className="tx-menu-label">{item.group}</DropdownMenuPrimitive.Label>}
+          {item.checked !== undefined ? <DropdownMenuPrimitive.CheckboxItem
+            className="tx-menu-item" data-tone={item.tone} checked={item.checked} disabled={item.disabled}
             onSelect={item.onSelect}
-            onKeyDown={event => moveMenuFocus(event, menuRows(content.current).indexOf(event.currentTarget))}>
+            onKeyDown={event => moveMenuFocus(event, menuRows(content.current).indexOf(event.currentTarget))}
+          ><MenuItemContent item={item} /></DropdownMenuPrimitive.CheckboxItem> : <DropdownMenuPrimitive.Item
+            className="tx-menu-item" data-tone={item.tone} disabled={item.disabled}
+            onSelect={item.onSelect}
+            onKeyDown={event => moveMenuFocus(event, menuRows(content.current).indexOf(event.currentTarget))}
+          >
             <MenuItemContent item={item} />
-          </DropdownMenuPrimitive.Item>
+          </DropdownMenuPrimitive.Item>}
         </Fragment>)}
       </DropdownMenuPrimitive.Content>
     </DropdownMenuPrimitive.Portal>

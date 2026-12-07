@@ -251,7 +251,7 @@ def test_desktop_suspended_job_exit_code_guard_and_host_close_update_tasks(monke
             assert job_calls == [{"suspended": True, "allow_breakaway": True}]
         desktop.stdout_thread.join(timeout=5)
 
-    # 2. Desktop.run joins tray_thread even on webview exception and skips update installer when exit_code != 0
+    # 2. Desktop.run joins tray_thread even on webview exception and skips update installer when backend is still alive
     tray_events: list[str] = []
     installer_calls: list[tuple] = []
 
@@ -274,6 +274,7 @@ def test_desktop_suspended_job_exit_code_guard_and_host_close_update_tasks(monke
     monkeypatch.setattr(desktop2, "open_window", lambda _ws=None: None)
     desktop2.quitting = True
     desktop2.exit_code = 1
+    desktop2.backend = SimpleNamespace(stdin=None, poll=lambda: None, wait=lambda timeout=None: None)
     desktop2.pending_update = (tmp_path / "update.exe", "0.3.1")
     monkeypatch.setattr(desktop_app.webview, "start", lambda *_a, **_kw: None)
     assert desktop2.run() == 1

@@ -193,6 +193,7 @@ class FactorRuns:
         self.queue = RunQueue(devices=lambda: packages.devices(refresh=False)["nvidia"])
         self.tasks = {}
         self.result_tasks = {}  # (run id, sweep combination or None) -> the task building those Results
+        self._future_tasks = set()
         self.fields_cache = {}
         self.closed = False
         self.notifications = None  # set by the services: long runs are told when they end
@@ -710,7 +711,9 @@ class FactorRuns:
             loop = asyncio.get_running_loop()
 
             def later(future):
-                loop.create_task(self.apply_future(identity, future))
+                task = loop.create_task(self.apply_future(identity, future))
+                self._future_tasks.add(task)
+                task.add_done_callback(self._future_tasks.discard)
             answer = await self.engine.run_open(job, on_future=later if record["mode"] == "code" else None, publish=publish)
         finally:
             stop.set()

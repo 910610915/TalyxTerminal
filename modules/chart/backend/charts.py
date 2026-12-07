@@ -212,9 +212,12 @@ class Charts:
         except (CommandError, ValueError) as error:
             raise ContractError("invalid_input", str(error)) from error
         previous = entry.document
-        self.set(entry, document)
-        entry.undo = [*entry.undo, previous][-MAX_UNDO:]
-        entry.redo = []
+
+        def _update_history() -> None:
+            entry.undo = [*entry.undo, previous][-MAX_UNDO:]
+            entry.redo = []
+
+        self.set(entry, document, on_commit=_update_history)
         return self.state(entry)
 
     def step(self, workspace: str, chart_id: str, back: bool) -> dict:
@@ -223,17 +226,22 @@ class Charts:
         if not source:
             raise ContractError("invalid_input", "Nothing to " + ("undo" if back else "redo"))
         current = entry.document
-        self.set(entry, source[-1])
-        source.pop()
-        target.append(current)
+
+        def _update_history() -> None:
+            source.pop()
+            target.append(current)
+
+        self.set(entry, source[-1], on_commit=_update_history)
         return self.state(entry)
 
-    def set(self, entry: Entry, document: ChartDocument) -> None:
+    def set(self, entry: Entry, document: ChartDocument, *, on_commit: Callable[[], None] | None = None) -> None:
         """The chart's next revision: written first, so a write that fails leaves the chart (and its undo) as it was and
         the caller's base revision still current."""
         previous, revision = entry.document, entry.revision + 1
         self.store.put_chart(entry.id, entry.workspace, revision, document.model_dump(mode="json", by_alias=True))
         entry.document, entry.revision = document, revision
+        if on_commit is not None:
+            on_commit()
         self.published(entry)
         if previous.drawings != document.drawings:
             self.drawings_changed(entry.workspace, entry.id, document)
@@ -273,15 +281,21 @@ class Charts:
 
     def workspace_closed(self, workspace: str) -> None:
         """Back to the saved revision; never-saved charts go away. Undo history goes too."""
-        for chart_id in self.store.charts(workspace):
-            stored = self.store.chart(chart_id)
-            self.entries.pop(chart_id, None)
-            if stored["savedRevision"] is None:
-                self.store.delete_chart(chart_id)
-                self.drawings_changed(workspace, chart_id, None)
-            elif stored["savedRevision"] != stored["revision"]:
-                self.store.revert_chart(chart_id)
-                self.drawings_changed(workspace, chart_id, ChartDocument.model_validate(stored["savedDocument"]))
+        notifications: list[tuple[str, ChartDocument | None]] = []
+        with self.store.transaction():
+            for chart_id in self.store.charts(workspace):
+                stored = self.store.chart(chart_id)
+                self.entries.pop(chart_id, None)
+                if stored is None:
+                    continue
+                if stored["savedRevision"] is None:
+                    self.store.delete_chart(chart_id)
+                    notifications.append((chart_id, None))
+                elif stored["savedRevision"] != stored["revision"]:
+                    self.store.revert_chart(chart_id)
+                    notifications.append((chart_id, ChartDocument.model_validate(stored["savedDocument"])))
+        for chart_id, doc in notifications:
+            self.drawings_changed(workspace, chart_id, doc)
 
     def listen(self, chart_id: str, listener: Callable[[Entry, ChartDocument], None]) -> Callable[[], None]:
         self.listeners.setdefault(chart_id, []).append(listener)

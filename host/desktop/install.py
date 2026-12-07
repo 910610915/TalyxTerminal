@@ -11,6 +11,7 @@ launcher, or in a checkout the same command line.
 from __future__ import annotations
 
 import base64
+import json
 import os
 import subprocess
 import sys
@@ -58,16 +59,30 @@ def script(
             f"; $installPrefix = {quoted(prefix)}"
             f"; $deadline = [DateTime]::UtcNow.AddMilliseconds({WAIT_MS})"
             "; while ([DateTime]::UtcNow -lt $deadline) {"
-            " $alive = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {"
+            " $alive = @();"
+            " try {"
+            " $alive = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {"
             " $_.ProcessId -ne $PID -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)"
-            " }); if ($alive.Count -eq 0) { break }; Start-Sleep -Milliseconds 250 }"
+            " })"
+            " } catch {"
+            " $alive = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {"
+            " if ($_.Id -eq $PID) { return $false };"
+            " try { $p = $_.Path } catch { $p = $null };"
+            " $p -and $p.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)"
+            " })"
+            " };"
+            " if ($alive.Count -eq 0) { break }; Start-Sleep -Milliseconds 250 }"
         )
+    log_path = result.parent / "install.log"
+    installer_args = f'/SILENT /SUPPRESSMSGBOXES /NORESTART /LOG="{log_path}"'
+    version_json = json.dumps(version).replace("'", "''")
+    installer_json = json.dumps(installer.name).replace("'", "''")
     return "\n".join([
         "$ErrorActionPreference = 'Continue'",
         wait_line,
-        "$code = -1",
-        f"try {{ $code = (Start-Process -FilePath {quoted(str(installer))} -ArgumentList '/SILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait).ExitCode }} catch {{}}",
-        f"[IO.File]::WriteAllText({quoted(str(result))}, '{{\"version\": \"{version}\", \"installer\": \"{installer.name}\", \"code\": ' + $code + '}}')",
+        "$code = -1; $err = $null",
+        f"try {{ $proc = Start-Process -FilePath {quoted(str(installer))} -ArgumentList {quoted(installer_args)} -PassThru -Wait; if ($null -ne $proc -and $null -ne $proc.ExitCode) {{ $code = $proc.ExitCode }} }} catch {{ $err = if ($_.Exception -and $_.Exception.Message) {{ $_.Exception.Message }} else {{ \"$_\" }} }}",
+        f"$errPart = if ($err) {{ ', \"error\": ' + ($err | ConvertTo-Json -Compress) }} else {{ '' }}; [IO.File]::WriteAllText({quoted(str(result))}, '{{\"version\": {version_json}, \"installer\": {installer_json}, \"code\": ' + $code + $errPart + '}}')",
         f"Start-Process -FilePath {quoted(command[0])} -ArgumentList {quoted(subprocess.list2cmdline(command[1:]))} -WorkingDirectory {quoted(folder)}",
     ])
 

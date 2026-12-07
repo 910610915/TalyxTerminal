@@ -2,7 +2,7 @@ import { t } from "../i18n";
 /* Snapshot and export: the chart as an image (download or copy), the bars and every indicator output as a file. */
 import { TxButton, TxIcon, TxMenu, useTxToast, type ModuleContext } from "@talyx/sdk";
 import { post } from "../api";
-import { message } from "../store";
+import { message, useStore } from "../store";
 import type { ChartBinding } from "../chart/binding";
 
 function save(blob: Blob, filename: string): void {
@@ -22,7 +22,8 @@ export function SnapshotMenu({ ctx, chartId, binding, name }: { ctx: ModuleConte
     save(new Blob([Uint8Array.from(atob(file.data), char => char.charCodeAt(0))], { type: file.mediaType }), file.filename);
     toast({ title: t("Exported {rows} rows", { rows: file.rows.toLocaleString("en-US") }), detail: file.filename });
   }, fail);
-  const shown = binding()?.view;
+  const viewReady = useStore(state => Boolean(state.charts[chartId]?.viewReady));
+  const shown = viewReady || Boolean(binding()?.view);
   return <TxMenu label={t("Snapshot and export")} align="end" trigger={<TxButton variant="tool" size="sm" aria-label={t("Snapshot and export")}><TxIcon name="camera" /></TxButton>}
     items={[
       ...(shown ? [

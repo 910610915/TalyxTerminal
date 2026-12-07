@@ -9,18 +9,54 @@ from __future__ import annotations
 import importlib.abc
 import importlib.util
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
+# Pattern identifying test files that spin up real Host/module processes, HTTP servers, or browsers.
+_SLOW_TEST_PATTERN = re.compile(
+    r"\b(running\(|create_app\(|TestClient\(|uvicorn\.|subprocess\.Popen|playwright|chromium)\b"
+)
+_SLOW_FILE_CACHE: dict[Path, bool] = {}
+
+
+def _is_slow_test_file(path: Path) -> bool:
+    cached = _SLOW_FILE_CACHE.get(path)
+    if cached is not None:
+        return cached
+    parts = path.parts
+    if "native" in parts:
+        result = True
+    else:
+        try:
+            text = path.read_text(encoding="utf-8-sig", errors="ignore")
+        except OSError:
+            result = False
+        else:
+            result = bool(_SLOW_TEST_PATTERN.search(text))
+    _SLOW_FILE_CACHE[path] = result
+    return result
+
 
 def pytest_configure(config):
     # Anything that builds the app from defaults lands in a disposable root, never in data/store or user/.
     base = Path(config.option.basetemp) if config.option.basetemp else Path(tempfile.gettempdir()) / "talyx-tests"
     os.environ["TALYX_DATA_DIR"] = str(base.parent / f"{base.name}-default-root")
+    config.addinivalue_line(
+        "markers",
+        "slow: tests that start real Host/module processes, servers, or browsers (skipped by fast_check)",
+    )
     sys.meta_path.insert(0, _AfterImport(_GUARDS))
+
+
+def pytest_collection_modifyitems(config, items):
+    slow_mark = pytest.mark.slow
+    for item in items:
+        if item.get_closest_marker("slow") is None and _is_slow_test_file(Path(str(item.path))):
+            item.add_marker(slow_mark)
 
 
 class _AfterImport(importlib.abc.MetaPathFinder):

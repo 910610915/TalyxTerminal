@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 /* One chart of a layout: the engine's canvas with its legend over it. The binding does the drawing; React only places it. */
 import { useEffect, useRef, useState } from "react";
-import { surfacePolarity, TxButton, TxIcon, type ModuleContext } from "@talyx/sdk";
+import { surfacePolarity, TxButton, TxIcon, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import type { PaneRect } from "../engine/paneLayout";
 import type { EventBadgeHit } from "../engine/eventMarksPrimitive";
 import { openOverlay, retryChart, shownZone, useStore } from "../store";
@@ -11,6 +11,7 @@ import { Legend } from "./Legend";
 import { DrawingBar } from "./DrawingBar";
 import { ReplayBar, ReplayPicker } from "./Replay";
 import { PricePlus } from "./PricePlus";
+import { ChartGlyph } from "./icons";
 import { EventMarkCard } from "./EventMarks";
 
 export interface CellProps {
@@ -22,10 +23,11 @@ export interface CellProps {
   onActivate(): void;
   events: BindingEvents;
   bindings: Map<string, ChartBinding>;
+  onJumpToLatest?(): void;
   onIndicatorSettings(chartId: string, indicatorId: string): void;
 }
 
-export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onActivate, events, bindings, onIndicatorSettings }: CellProps) {
+export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onActivate, events, bindings, onJumpToLatest, onIndicatorSettings }: CellProps) {
   const canvas = useRef<HTMLDivElement>(null);
   const ui = useStore(state => state.ui[panelId]);
   const entry = useStore(state => state.charts[chartId]);
@@ -38,6 +40,7 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
   const timeframe = entry?.chart?.document.series.timeframe;
   const binding = useRef<ChartBinding | null>(null);
   const [paneRects, setPaneRects] = useState(new Map<string, PaneRect>());
+  const [awayFromLatest, setAwayFromLatest] = useState(false);
   const [loaded, setLoaded] = useState(() => entry?.feed.loaded ?? false);
   const [barCount, setBarCount] = useState(() => entry?.feed.bars.time.length ?? 0);
   const [stalled, setStalled] = useState(false);
@@ -78,7 +81,7 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
     });
   }, [entry]);
   useEffect(() => {
-    if (!ready) return;
+    if (!ready) { setAwayFromLatest(false); return; }
     const created = new ChartBinding(canvas.current!, ctx, chartId, ui, events, setPaneRects, {
       onHover: hit => {
         if (hit) {
@@ -92,9 +95,9 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
         cancelHoverClose();
         setPinnedEvent(prev => (hit && prev?.key === hit.key ? null : hit));
       },
-    }, active);
+    }, active, setAwayFromLatest);
     binding.current = created; bindings.set(chartId, created);
-    return () => { created.dispose(); bindings.delete(chartId); binding.current = null; };
+    return () => { created.dispose(); bindings.delete(chartId); binding.current = null; setAwayFromLatest(false); };
   }, [ready, chartId]);
   useEffect(() => { binding.current?.setUi(ui); }, [ui]);
   useEffect(() => { binding.current?.setActive(active); }, [active]);
@@ -156,6 +159,15 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
     {ui.replayPick === chartId && <ReplayPicker ctx={ctx} panelId={panelId} chartId={chartId} binding={() => binding.current} />}
     <ReplayBar ctx={ctx} panelId={panelId} chartId={chartId} />
     <PricePlus panelId={panelId} chartId={chartId} binding={() => binding.current} paneTop={mainRect?.top ?? 0} />
+    {awayFromLatest && barCount > 0 && !showRecovery && !loading && (
+      <div className="chart-jump-latest">
+        <TxTooltip label={t("Jump to latest (Alt+Shift+Right)")}>
+          <TxButton variant="tool" size="sm" className="tx-glass chart-jump-latest-btn" aria-label={t("Jump to latest")} onClick={onJumpToLatest}>
+            <ChartGlyph name="return-live" />
+          </TxButton>
+        </TxTooltip>
+      </div>
+    )}
     {shownEvent && mainRect && <EventMarkCard ctx={ctx} hit={shownEvent} pinned={Boolean(pinnedEvent)}
       paneWidth={canvas.current?.clientWidth ?? 600} paneTop={mainRect.top} paneHeight={mainRect.height}
       timeZone={shownZone(entry)}

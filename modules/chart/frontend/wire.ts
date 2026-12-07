@@ -137,7 +137,7 @@ export interface AlertSpec {
 }
 export interface Reason { code: string; message: string; detail?: string | null; line?: number | null }
 /** What a new alert's notification starts with; global (Settings › Chart). Delivery is the platform's. */
-export interface AlertDefaults { toast: boolean; sound: boolean; soundId?: string; soundDuration?: number; soundVolume?: number }
+export interface AlertDefaults { toast: boolean; sound: boolean; mobile?: boolean; soundId?: string; soundDuration?: number; soundVolume?: number }
 export interface Alert extends AlertSpec {
   id: string; revision: number; state: "active" | "paused" | "triggered" | "expired"; reason?: Reason | null; source?: Reason | null;
   outdated: boolean; createdAt: number; updatedAt?: number | null; lastFiredAt?: number | null; fireCount: number;
@@ -172,6 +172,7 @@ export interface Routes {
   /** The visible range for indicators that read it: first and last visible bar times, or the newest `bars` while the
       right edge is on the newest bar, plus empty bar slots visible to the right of the last bar. */
   "/charts/view": [{ chartId: string; left: number; right: number; rightMargin?: number } | { chartId: string; bars: number; rightMargin?: number }, Empty];
+  "/charts/retry-indicator": [{ chartId: string; instanceId?: string }, Empty];
   "/charts/export": [{ chartId: string; format: "csv" | "json" | "parquet" }, { filename: string; mediaType: string; data: string; rows: number }];
   "/replay/start": [{ chartId: string; at: number }, Empty];
   "/replay/step": [{ chartId: string; bars?: number }, Empty];
@@ -186,6 +187,7 @@ export interface Routes {
   "/alerts/state": [{ alertId: string; revision: number; state: "active" | "paused" }, Alert];
   "/alerts/delete": [{ alertId: string }, Empty];
   "/alerts/log": [{ alertId?: string; before?: number; limit?: number }, { events: Fired[]; next: number | null }];
+  "/alerts/log/clear": [{ id?: string | null }, { cleared: number }];
   "/sounds/list": [Empty, { sounds: SoundEntry[] }];
   "/sounds/upload": [{ name: string; data: string }, SoundEntry];
   "/sounds/delete": [{ soundId: string }, Empty];
@@ -208,7 +210,7 @@ export type ChartItem =
   | { type: "price_format"; priceFormat: PriceFormat }
   | { type: "update"; replay: boolean; bar: { time: number; closeTime: number; open: number; high: number; low: number; close: number; volume: number | null } }
   | { type: "status"; state: MarketState; problem: MarketProblem | null; since: number; delayMinutes?: number | null }
-  | { type: "indicator"; instanceId: string; op: "replace" | "append" | "update" | "splice"; replay: boolean; start?: number; meta?: PineMeta[]; time: number[]; values: Record<string, (number | null)[]>; colors: Record<string, unknown[]>; drawings?: PineDrawingSet & { t?: string }; drawingChanges?: PineDrawingChanges; behindChart?: boolean; noScale?: boolean }
+  | { type: "indicator"; instanceId: string; op: "replace" | "append" | "update" | "splice"; replay: boolean; start?: number; meta?: PineMeta[]; time: number[]; values: Record<string, (number | null)[]>; colors: Record<string, unknown[]>; drawings?: PineDrawingSet & { t?: string }; drawingChanges?: PineDrawingChanges; barIndexOffset?: number; behindChart?: boolean; noScale?: boolean }
   | { type: "indicator_error"; instanceId: string; code: string; message: string; line?: number }
   | { type: "comparison"; comparisonId: string; op: "replace" | "append" | "update"; time: number[]; value: (number | null)[]; priceFormat?: PriceFormat }
   | { type: "replay"; active: boolean; at: number | null; end: boolean };
@@ -223,6 +225,7 @@ export type WorkspaceItem =
   | { type: "alert"; value: Alert } | { type: "template"; value: Template }
   | { type: "alert_removed" | "template_removed"; id: string }
   | { type: "fired"; event: Fired }
+  | { type: "fired_cleared"; id: string | null }
   | { type: "catalog" };
 
 export type { Drawing, DrawingStyle, Point, TimeframeBand, TimeUnit };

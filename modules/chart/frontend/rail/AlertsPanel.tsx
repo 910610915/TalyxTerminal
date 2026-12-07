@@ -1,8 +1,8 @@
 import { t } from "../i18n";
 /* The alerts panel (TradingView): Alerts lists every alert of the workspace with its state, last modified time,
    health status, outdated update action, and on hover pause/resume, edit and delete; Log lists what fired. */
-import { useEffect, useState } from "react";
-import { intlLocale, TxButton, TxEmpty, TxIconButton, TxTabs, TxTag, type ModuleContext } from "@talyx/sdk";
+import { useEffect, useRef, useState } from "react";
+import { intlLocale, TxButton, TxDialog, TxEmpty, TxIconButton, TxTabs, TxTag, type ModuleContext } from "@talyx/sdk";
 import { post } from "../api";
 import { message, openOverlay, useStore } from "../store";
 import type { Alert, Fired } from "../wire";
@@ -24,12 +24,41 @@ function formatAlertTime(ms: number): string {
 
 export function AlertsPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const [tab, setTab] = useState<"alerts" | "log">("alerts");
+  const [logCount, setLogCount] = useState(0);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
   useEffect(() => {
     void post(ctx, "/alerts/check-health", {}).catch(() => undefined);
   }, [ctx]);
+  const clearAll = () => {
+    setClearing(true);
+    setClearError(null);
+    void post(ctx, "/alerts/log/clear", {})
+      .then(() => { setConfirmClear(false); })
+      .catch(failed => { setClearError(message(failed)); })
+      .finally(() => { setClearing(false); });
+  };
   return <div className="chart-rail-panel">
-    <div className="chart-rail-head"><TxTabs value={tab} onChange={setTab} label={t("Alerts")} options={[{ value: "alerts", label: t("Alerts") }, { value: "log", label: t.c("alerts", "Log") }]} /></div>
-    {tab === "alerts" ? <AlertList ctx={ctx} panelId={panelId} /> : <AlertLog ctx={ctx} />}
+    <div className="chart-rail-head">
+      <TxTabs value={tab} onChange={setTab} label={t("Alerts")} options={[{ value: "alerts", label: t("Alerts") }, { value: "log", label: t.c("alerts", "Log") }]} />
+      {tab === "log" && logCount > 0 && (
+        <span className="chart-rail-head-end">
+          <TxButton variant="quiet" size="sm" onClick={() => { setClearError(null); setConfirmClear(true); }}>{t("Clear")}</TxButton>
+        </span>
+      )}
+    </div>
+    {tab === "alerts" ? <AlertList ctx={ctx} panelId={panelId} /> : <AlertLog ctx={ctx} onCountChange={setLogCount} />}
+    {confirmClear && (
+      <TxDialog open onOpenChange={open => { if (!open && !clearing) setConfirmClear(false); }} title={t("Clear alert log")}
+        footer={<>
+          <span className="chart-alert-error chart-alert-footer-error" role={clearError ? "alert" : undefined}>{clearError}</span>
+          <TxButton size="sm" disabled={clearing} onClick={() => setConfirmClear(false)}>{t("Cancel")}</TxButton>
+          <TxButton size="sm" variant="primary" loading={clearing} onClick={clearAll}>{t("Clear")}</TxButton>
+        </>}>
+        <p className="chart-muted">{t("Remove all entries from the alert log? Active alerts will not be affected.")}</p>
+      </TxDialog>
+    )}
   </div>;
 }
 
@@ -97,14 +126,50 @@ function AlertList({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
 }
 
 /** The log the backend keeps, then what fires while the panel is open (the workspace stream). */
-function AlertLog({ ctx }: { ctx: ModuleContext }) {
+function AlertLog({ ctx, onCountChange }: { ctx: ModuleContext; onCountChange(count: number): void }) {
   const live = useStore(state => state.fired);
+  const clearedAll = useStore(state => state.firedClearedAll);
+  const clearedIds = useStore(state => state.clearedFiringIds);
   const [earlier, setEarlier] = useState<Fired[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => { post(ctx, "/alerts/log", { limit: 200 }).then(page => setEarlier(page.events), failed => setError(message(failed))); }, [ctx]);
-  if (error) return <p className="chart-alert-error chart-rail-note" role="alert">{error}</p>;
+  const requestGenRef = useRef(0);
+  const prevClearedAllRef = useRef(clearedAll);
+  useEffect(() => {
+    let cancelled = false;
+    const gen = ++requestGenRef.current;
+    setEarlier(null);
+    setError(null);
+    post(ctx, "/alerts/log", { limit: 200 }).then(
+      page => {
+        if (cancelled || gen !== requestGenRef.current) return;
+        setEarlier(page.events);
+      },
+      failed => {
+        if (cancelled || gen !== requestGenRef.current) return;
+        setError(message(failed));
+      },
+    );
+    return () => { cancelled = true; };
+  }, [ctx]);
+  useEffect(() => {
+    if (clearedAll === prevClearedAllRef.current) return;
+    prevClearedAllRef.current = clearedAll;
+    requestGenRef.current += 1;
+    setEarlier([]);
+    setError(null);
+  }, [clearedAll]);
   const seen = new Set(live.map(event => event.id));
-  const events = [...live, ...(earlier ?? []).filter(event => !seen.has(event.id))].sort((a, b) => b.at - a.at);
+  const events = [...live, ...(earlier ?? []).filter(event => !seen.has(event.id) && !clearedIds[event.id])].sort((a, b) => b.at - a.at);
+  useEffect(() => {
+    onCountChange(events.length);
+  }, [events.length, onCountChange]);
+  const removeOne = (id: string) => {
+    setError(null);
+    void post(ctx, "/alerts/log/clear", { id }).then(() => {
+      setEarlier(prev => prev ? prev.filter(item => item.id !== id) : prev);
+    }, failed => setError(message(failed)));
+  };
+  if (error) return <p className="chart-alert-error chart-rail-note" role="alert">{error}</p>;
   if (!earlier) return <p className="chart-muted chart-rail-note">{t("Loading…")}</p>;
   if (!events.length) return <TxEmpty title={t("Nothing fired yet")} />;
   return <div className="chart-rail-list" role="list">
@@ -114,6 +179,9 @@ function AlertLog({ ctx }: { ctx: ModuleContext }) {
         <span className="chart-muted">{event.message}</span>
       </div>
       <time className="chart-muted chart-alert-time" dateTime={new Date(event.at).toISOString()}>{formatAlertTime(event.at)}</time>
+      <span className="chart-alert-log-actions">
+        <TxIconButton size="sm" icon="trash" label={t("Remove")} onClick={() => removeOne(event.id)} />
+      </span>
     </div>)}
   </div>;
 }

@@ -8,7 +8,7 @@ import { TxButton, TxCheckbox, TxField, TxIconButton, TxInput, TxMenu, TxPopover
 import type { PaneRect } from "../engine/paneLayout";
 import { formatCompact, formatPrice, formatValue, shownFormat } from "../engine/precision";
 import { pineColor, scriptColor } from "../engine/pinePrimitives";
-import { commit, openSource, removeComparison, retryChart, useStore, type ChartEntry } from "../store";
+import { commit, openSource, removeComparison, retryChart, retryIndicator, useStore, type ChartEntry } from "../store";
 import { PRICE_PANE, type CatalogEntry, type Comparison, type FootprintSettings, type Indicator, type ProblemRemedy } from "../wire";
 import { comparisonColor } from "../engine/theme";
 import { timeframeLabel } from "./timeframes";
@@ -217,6 +217,9 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
             </>}
           </div>
         </TxPopover>}
+        <span className="chart-legend-refresh" data-always={Boolean(issue || stalled || status?.state === "failed" || status?.state === "recovering") || undefined}>
+          <TxIconButton size="sm" icon="refresh" label={t("Refresh chart")} onClick={() => retryChart(ctx, chartId)} />
+        </span>
         {/* Not live while it looks live (reconnecting, delayed): orange; a closed market or history only: grey. */}
         {!issue && shown && shown === quiet && <span className={status?.state === "market_closed" || status?.state === "history_only" ? "chart-muted" : "chart-data-stale"} title={hover}>{quiet}</span>}
       </span>
@@ -301,15 +304,26 @@ function IndicatorRow({ ctx, panelId, chartId, entry, indicator, index, precisio
   const displayName = indicator.name ?? (isCfd && indicator.definition.source === "builtin" && indicator.definition.id === "volume"
     ? t("Tick volume")
     : indicatorLabel(indicator.definition.source, definition?.shortTitle ?? indicator.definition.id));
+  const doc = entry.chart!.document;
+  const isSubpane = indicator.paneId !== PRICE_PANE;
+  const paneIdx = isSubpane ? doc.panes.findIndex(pane => pane.id === indicator.paneId) : -1;
+  const samePaneIndicators = isSubpane ? [] : doc.indicators.filter(item => item.paneId === PRICE_PANE);
+  const samePaneIdx = isSubpane ? -1 : samePaneIndicators.findIndex(item => item.id === indicator.id);
+  const canMoveUp = isSubpane ? paneIdx > 0 : samePaneIdx > 0;
+  const canMoveDown = isSubpane ? paneIdx >= 0 && paneIdx < doc.panes.length - 1 : samePaneIdx >= 0 && samePaneIdx < samePaneIndicators.length - 1;
+  const move = (direction: -1 | 1) => void commit(ctx, chartId, [
+    isSubpane ? { type: "pane.move", id: indicator.paneId, direction } : { type: "indicator.reorder", id: indicator.id, direction },
+  ]);
   const actions = <span className="chart-legend-actions">
     <TxIconButton size="sm" icon={indicator.visible ? "eye" : "eye-off"} label={indicator.visible ? t("Hide") : t("Show")} onClick={() => void commit(ctx, chartId, [{ type: "indicator.update", id: indicator.id, patch: { visible: !indicator.visible } }])} />
+    {!error && <TxIconButton size="sm" icon="refresh" label={t("Recalculate")} onClick={() => void retryIndicator(ctx, chartId, indicator.id)} />}
     <TxIconButton size="sm" icon="settings" label={t("Settings")} onClick={onSettings} />
     <TxIconButton size="sm" icon="code" label={t("Source code")} onClick={() => openSource(panelId, indicator.definition)} />
     <TxIconButton size="sm" icon="close" label={t("Remove")} onClick={() => void commit(ctx, chartId, [{ type: "indicator.delete", id: indicator.id }])} />
     <TxMenu label={t("More")} items={[
       { id: "duplicate", label: t("Duplicate"), icon: "copy", onSelect: () => void commit(ctx, chartId, [{ type: "indicator.duplicate", id: indicator.id }]) },
-      { id: "up", label: t("Move up"), icon: "arrow-up", onSelect: () => void commit(ctx, chartId, [{ type: "indicator.reorder", id: indicator.id, direction: -1 }]) },
-      { id: "down", label: t("Move down"), icon: "arrow-down", onSelect: () => void commit(ctx, chartId, [{ type: "indicator.reorder", id: indicator.id, direction: 1 }]) },
+      { id: "up", label: t("Move up"), icon: "arrow-up", disabled: !canMoveUp, onSelect: () => move(-1) },
+      { id: "down", label: t("Move down"), icon: "arrow-down", disabled: !canMoveDown, onSelect: () => move(1) },
     ]} trigger={<TxIconButton size="sm" icon="more" label={t("More")} />} />
   </span>;
   const calculating = indicator.visible && !error && !isHeatmap && (!data || (!data.received && data.meta.length === 0));
@@ -317,7 +331,10 @@ function IndicatorRow({ ctx, panelId, chartId, entry, indicator, index, precisio
   return <div className="chart-legend-row chart-legend-indicator chart-legend-fit" data-hidden={!indicator.visible}>
     <span className="chart-legend-head"><span className="chart-legend-name">{displayName}{showArguments && inputs ? ` ${inputs}` : ""}</span></span>
     {actions}
-    {error ? <span className="chart-legend-error" title={error.message}>{error.message}</span>
+    {error ? <span className="chart-legend-error-wrap">
+        <span className="chart-legend-error" title={error.message}>{error.message}</span>
+        <TxIconButton size="sm" icon="refresh" label={t("Recalculate")} onClick={() => void retryIndicator(ctx, chartId, indicator.id)} />
+      </span>
       : heatmapNote ? <span className="chart-muted chart-of-note">{heatmapNote}</span>
       : calculating ? <span className="chart-muted chart-of-note">{t("Calculating…")}</span>
       : <>

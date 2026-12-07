@@ -4,28 +4,53 @@ import { t } from "../i18n";
 import { useState } from "react";
 import { TxButton, TxPopover, TxSwitch, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import { ARRANGEMENTS, type Arrangement } from "../chart/layouts";
-import { MAX_WORKSPACE_CHARTS, closeChart, createChart, chartAction, setLayout, store, useStore, workspaceChartCount, type SyncOptions } from "../store";
+import { MAX_WORKSPACE_CHARTS, closeChart, createChart, chartAction, setLayout, setUi, store, useStore, workspaceChartCount, type SyncOptions } from "../store";
 import { ChartGlyph } from "../chart/icons";
 
 const SYNC: [keyof SyncOptions, string][] = [["symbol", t("Symbol")], ["interval", t("Interval")], ["crosshair", t("Crosshair")], ["time", t("Time")], ["dateRange", t("Date range")]];
 
-async function arrange(ctx: ModuleContext, panelId: string, next: Arrangement): Promise<void> {
-  const otherCharts = workspaceChartCount(panelId);
-  if (otherCharts + next.count > MAX_WORKSPACE_CHARTS) {
-    throw new Error(t("Workspace limit is 8 charts ({count} used in other panels)", { count: otherCharts }));
-  }
-  const layout = store.getState().layouts[panelId];
-  const kept = layout.charts.slice(0, next.count);
-  const added: string[] = [];
+const arrangingPanels = new Set<string>();
+
+export async function arrange(ctx: ModuleContext, panelId: string, next: Arrangement): Promise<void> {
+  if (arrangingPanels.has(panelId)) return;
+  arrangingPanels.add(panelId);
   try {
-    for (let index = kept.length; index < next.count; index += 1) added.push(await createChart(ctx, { copyOf: layout.active }));
-  } catch (error) {
-    for (const chartId of added) closeChart(chartId);
-    throw error;
+    const otherCharts = workspaceChartCount(panelId);
+    if (otherCharts + next.count > MAX_WORKSPACE_CHARTS) {
+      throw new Error(t("Workspace limit is 8 charts ({count} used in other panels)", { count: otherCharts }));
+    }
+    const layout = store.getState().layouts[panelId];
+    if (!layout) return;
+    const kept = layout.charts.slice(0, next.count);
+    const removed = layout.charts.slice(next.count);
+    const added: string[] = [];
+    try {
+      for (let index = kept.length; index < next.count; index += 1) added.push(await createChart(ctx, { copyOf: layout.active }));
+    } catch (error) {
+      for (const chartId of added) closeChart(chartId);
+      throw error;
+    }
+    const charts = [...kept, ...added];
+    const removedSet = new Set(removed);
+    setLayout(panelId, current => {
+      const { lockedCharts: previousLocked, ...rest } = current;
+      const lockedCharts = previousLocked
+        ? Object.fromEntries(Object.entries(previousLocked).filter(([id, locked]) => locked && !removedSet.has(id)))
+        : null;
+      return {
+        ...rest,
+        arrangement: next.id,
+        charts,
+        active: charts.includes(current.active) ? current.active : charts[0],
+        ...(lockedCharts && Object.keys(lockedCharts).length ? { lockedCharts } : {}),
+      };
+    });
+    const ui = store.getState().ui[panelId];
+    if (ui?.replayPick && removedSet.has(ui.replayPick)) setUi(panelId, { replayPick: null });
+    for (const chartId of removed) closeChart(chartId);
+  } finally {
+    arrangingPanels.delete(panelId);
   }
-  for (const chartId of layout.charts.slice(next.count)) closeChart(chartId);
-  const charts = [...kept, ...added];
-  setLayout(panelId, current => ({ ...current, arrangement: next.id, charts, active: charts.includes(current.active) ? current.active : charts[0] }));
 }
 
 function Picture({ item }: { item: Arrangement }) {

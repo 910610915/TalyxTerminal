@@ -92,6 +92,12 @@ export class PlatformRuntime {
       this.changes ??= await this.bridge.subscribe("platform.modules.changes", {}, async () => {
         try { await this.refresh(); }
         catch (error) { if ((error as { code?: string }).code !== "connection_lost") this.reportFault("platform", error); }
+      }, {
+        onReopen: () => {
+          void this.refresh().catch(error => {
+            if ((error as { code?: string }).code !== "connection_lost") this.reportFault("platform", error);
+          });
+        },
       });
     });
     return this.refreshTail;

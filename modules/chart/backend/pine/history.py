@@ -19,9 +19,14 @@ FIELDS = ("time", "closeTime", "open", "high", "low", "close", "volume")
 
 async def write(path: Path, columns: dict, count: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Snapshot every column up front so concurrent in-place trims on the event loop cannot misalign rows.
+    snapshot = {name: list(columns[name][:count]) for name in FIELDS}
+    actual = min((len(snapshot[name]) for name in FIELDS), default=0)
+    if actual != count:
+        raise ValueError(f"Expected {count} rows for history write, got {actual}")
     with path.open("wb") as stream:
         for name in FIELDS:
-            values = columns[name][:count]
+            values = snapshot[name]
             if name == "volume":
                 values = [math.nan if value is None else value for value in values]
             stream.write(array("d", values).tobytes())

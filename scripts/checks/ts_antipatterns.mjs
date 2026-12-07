@@ -35,6 +35,26 @@ function freshReturnReason(expr) {
   if (ts.isConditionalExpression(node)) {
     return freshReturnReason(node.whenTrue) || freshReturnReason(node.whenFalse);
   }
+  if (ts.isBinaryExpression(node)) {
+    const op = node.operatorToken.kind;
+    if (
+      op === ts.SyntaxKind.QuestionQuestionToken ||
+      op === ts.SyntaxKind.BarBarToken ||
+      op === ts.SyntaxKind.AmpersandAmpersandToken
+    ) {
+      return freshReturnReason(node.left) || freshReturnReason(node.right);
+    }
+  }
+  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
+    const receiver = node.expression.expression.text;
+    const method = node.expression.name.text;
+    if (receiver === "Object" && (method === "keys" || method === "values" || method === "entries")) {
+      return `Object.${method}()`;
+    }
+    if (receiver === "Array" && method === "from") {
+      return "Array.from()";
+    }
+  }
   return null;
 }
 

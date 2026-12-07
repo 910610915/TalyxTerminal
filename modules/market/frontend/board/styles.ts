@@ -117,6 +117,23 @@ export const boardStyles = `
 .mkb-qt td.mkb-w-rm-col { padding: 0 var(--tx-space-1) 0 0; text-align: right; }
 .mkb-w-row-rm { display: inline-flex; align-items: center; opacity: 0; transition: opacity 120ms ease; }
 .mkb-qt tr.row:hover .mkb-w-row-rm, .mkb-qt tr.row:focus-within .mkb-w-row-rm, .mkb-w-row-rm:focus-within { opacity: 1; }
+.mkb-w .mkb-qt tr.sec td { padding-top: var(--tx-space-1); padding-bottom: var(--tx-space-1); padding-right: var(--tx-space-1); }
+.mkb-qt-sec-row { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; }
+.mkb-qt-sec-main { display: inline-flex; align-items: center; min-width: 0; flex: 1 1 auto; }
+.mkb-qt-sec-main .chev { display: inline-flex; align-items: center; flex: none; vertical-align: 0; }
+.mkb-qt-sec-acts { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; flex: none; opacity: 0; transition: opacity 120ms ease; }
+.mkb-qt tr.sec:hover .mkb-qt-sec-acts, .mkb-qt tr.sec:focus-within .mkb-qt-sec-acts, .mkb-qt-sec-acts:focus-within { opacity: 1; }
+.mkb-w-sec-edit { display: inline-flex; align-items: center; gap: var(--tx-space-1); min-width: 0; }
+.mkb-w-sec-edit .tx-input { width: 168px; height: 22px; }
+.mkb-w-sec-pick.tx-select { max-width: 132px; height: var(--tx-button-sm); flex: 0 1 auto; }
+.mkb-w[data-narrow] .mkb-w-sec-pick.tx-select { max-width: 108px; }
+.mkb-w-suggest-tag { margin-left: var(--tx-space-1-half); color: var(--tx-text-3); font-size: var(--tx-size-2xs); white-space: nowrap; flex: none; }
+.mkb-qt tr.row[data-draggable] { cursor: grab; }
+.mkb-qt tr.row[data-draggable]:active { cursor: grabbing; }
+.mkb-qt tr.row[data-dragging] { opacity: 0.4; }
+.mkb-qt tr.row[data-drop="before"] td { box-shadow: inset 0 2px 0 var(--tx-ember); }
+.mkb-qt tr.row[data-drop="after"] td { box-shadow: inset 0 -2px 0 var(--tx-ember); }
+.mkb-qt tr.sec[data-drop="into"] td { background: var(--tx-ember-wash); color: var(--tx-text); box-shadow: inset 0 -2px 0 var(--tx-ember); }
 .mkb-w-confirm { margin: 0; font-size: var(--tx-size); line-height: 20px; color: var(--tx-text-2); }
 .mkb-f-skel { padding-top: var(--tx-space-2); padding-bottom: var(--tx-space-2); }
 .mkb-f-skel-chart { height: 150px; }

@@ -30,6 +30,8 @@ export interface IndicatorData {
   values: Record<string, (number | null)[]>;
   colors: Record<string, unknown[]>;
   drawings: PineDrawingSet | null;
+  /** Cumulative left-side bars trimmed from this indicator's window since its last replace (maps Pine bar_index to logical index). */
+  barIndexOffset?: number;
   /** The script's `indicator(behind_chart=…)` (true unless it says otherwise): on the price pane its plots, fills,
       bgcolor and drawings go under the bars. */
   behindChart: boolean;
@@ -290,12 +292,12 @@ export class IndicatorView {
       const { local, overlay } = splitDrawingsByOverlay(this.data.drawings, pane !== this.view.pricePane);
       if (local) {
         const target = this.attachTarget();
-        this.localDrawings = new PineDrawings(local, () => this.view.timeMap, this.view.font, this.behind(pane), () => this.view.colors.text);
+        this.localDrawings = new PineDrawings(local, () => this.view.timeMap, this.view.font, this.behind(pane), () => this.view.colors.text, () => this.data.barIndexOffset ?? 0);
         target.attachPrimitive(this.localDrawings);
         this.drawingPrimitives.push({ target, primitive: this.localDrawings });
       }
       if (overlay) {
-        this.overlayDrawings = new PineDrawings(overlay, () => this.view.timeMap, this.view.font, this.behind(this.view.pricePane), () => this.view.colors.text);
+        this.overlayDrawings = new PineDrawings(overlay, () => this.view.timeMap, this.view.font, this.behind(this.view.pricePane), () => this.view.colors.text, () => this.data.barIndexOffset ?? 0);
         this.view.main.attachPrimitive(this.overlayDrawings);
         this.drawingPrimitives.push({ target: this.view.main, primitive: this.overlayDrawings });
       }

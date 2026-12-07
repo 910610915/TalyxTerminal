@@ -95,27 +95,65 @@ function WhatsNew({ notes }: { notes: NonNullable<UpdateState["notes"]> }) {
   </TxDialog>;
 }
 
+function ProblemDialog({ problem, open, onOpenChange }: { problem: string; open: boolean; onOpenChange: (open: boolean) => void }) {
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const recheck = async () => {
+    setChecking(true); setError(null);
+    try { await platformRuntime().platform["updates.check"]({}); }
+    catch (failure) { setError(reason(failure)); }
+    finally { setChecking(false); }
+  };
+  return <TxDialog open={open} onOpenChange={onOpenChange} title={t("Update failed")}
+    footer={<>
+      <TxButton size="sm" variant="quiet" onClick={() => onOpenChange(false)}>{t("Close")}</TxButton>
+      <TxButton size="sm" variant="primary" disabled={checking} aria-busy={checking || undefined} onClick={() => void recheck()}>
+        {checking ? t("Checking…") : t("Check now")}
+      </TxButton>
+    </>}>
+    <p className="tx-error" role="alert">{problem}</p>
+    {error && <p className="tx-error" role="alert">{error}</p>}
+  </TxDialog>;
+}
+
+/** Pure view of the top-bar update notice (separated from `useUpdateState` for direct testing). */
+export function UpdateNoticeView({ state }: { state: UpdateState }) {
+  const [open, setOpen] = useState(false);
+  const download = state.latest && state.download?.version === state.latest.version ? state.download : null;
+  const failed = Boolean(
+    download?.state === "failed"
+    || (state.problem && download?.state !== "downloading" && download?.state !== "ready"),
+  );
+  // Surface an install failure left by install.json immediately (checkedAt === null) even when checkForUpdates is off;
+  // a failed background GitHub check alone (checkedAt != null, latest === null) stays in Settings → Version.
+  const showProblemOnly = !state.latest && Boolean(state.problem && state.checkedAt === null);
+  const tooltip = failed ? t("Last update failed. Click to see why.") : t("A new version of TALYX is out");
+  const label = download?.state === "downloading" ? t("Downloading {percent}%", { percent: Math.round(percent(download) ?? 0) })
+    : download?.state === "ready" ? t("Restart to update")
+      : failed ? t("Update failed")
+        : state.latest?.size ? t("Update {version} (about {size} MB)", { version: state.latest.version, size: megabytes(state.latest.size) })
+          : state.latest ? t("Update {version}", { version: state.latest.version })
+            : "";
+  return <>
+    {state.notes && <WhatsNew notes={state.notes} />}
+    {(state.latest || showProblemOnly) && <>
+      <TxTooltip label={tooltip}>
+        <button type="button" className="talyx-update-mark" data-problem={failed ? "true" : undefined} onClick={() => setOpen(true)}>
+          <TxIcon name={failed ? "alert" : "arrow-up-right"} />
+          {label}
+        </button>
+      </TxTooltip>
+      {state.latest
+        ? <ReleaseDialog state={state} open={open} onOpenChange={setOpen} />
+        : <ProblemDialog problem={state.problem!} open={open} onOpenChange={setOpen} />}
+    </>}
+  </>;
+}
+
 /** In the top bar, beside Settings: while a newer version is published, and this version's notes once. */
 export function UpdateNotice() {
   const state = useUpdateState();
-  const [open, setOpen] = useState(false);
-  if (!state) return null;
-  const download = state.latest && state.download?.version === state.latest.version ? state.download : null;
-  return <>
-    {state.notes && <WhatsNew notes={state.notes} />}
-    {state.latest && <>
-      <TxTooltip label={t("A new version of TALYX is out")}>
-        <button type="button" className="talyx-update-mark" onClick={() => setOpen(true)}>
-          <TxIcon name="arrow-up-right" />
-          {download?.state === "downloading" ? t("Downloading {percent}%", { percent: Math.round(percent(download) ?? 0) })
-            : download?.state === "ready" ? t("Restart to update")
-              : state.latest.size ? t("Update {version} (about {size} MB)", { version: state.latest.version, size: megabytes(state.latest.size) })
-                : t("Update {version}", { version: state.latest.version })}
-        </button>
-      </TxTooltip>
-      <ReleaseDialog state={state} open={open} onOpenChange={setOpen} />
-    </>}
-  </>;
+  return state ? <UpdateNoticeView state={state} /> : null;
 }
 
 /** Settings, General: this version, what the last check found, and checking now. */

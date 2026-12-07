@@ -1,10 +1,12 @@
-/* Live Watchlists page: workspace-isolated watchlists, User Rule 2 (hover quick-remove without confirm,
+/* Live Watchlists page: workspace-isolated watchlists, full section management (add/rename/delete without dropping
+   symbols, empty sections visible), targeted per-section add with duplicate notice, native HTML5 row drag-and-drop
+   reordering & cross-section moves (compatible with column sort), User Rule 2 (hover quick-remove without confirm,
    whole-list delete confirmation showing name & count, half-screen drawer below toolbar never covering + Add / Chg %,
    race-safe perfFill polling with empty-list reset, and deduplicated instrument labels). */
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ModuleContextProvider, TxButton, TxDialog, TxEmpty, TxIcon, TxIconButton, TxInput, TxMenu,
-  TxProgress, TxSegmented, type Json,
+  TxProgress, TxSegmented, TxSelect, type Json, type TxMenuItem,
 } from "@talyx/sdk";
 import { createClient, type ContractTypes, type Instrument } from "../../public/ts/types";
 import { t } from "../i18n";
@@ -16,25 +18,30 @@ import { Detail, openInstrumentInChart } from "./Detail";
 import { compact, dir, fmtPrice, num, pct, priceDp } from "./format";
 import type { Keys } from "./nav";
 import { useBoardPoll } from "./polling";
-import { nextSort, ordered, QuoteTable, type Column, type Group, type Sort } from "./QuoteTable";
+import { nextSort, ordered, QuoteTable, type Column, type Group, type RowDropTarget, type Sort } from "./QuoteTable";
 import { isAbortError } from "./screenerModel";
 import type { BoardInstrument, MarketCode, PerformanceFillState } from "./types";
 import {
-  buildRemoveWatchlistItemOp, formatDeleteWatchlistConfirm, shouldApplyPerfFillResponse,
-  watchlistColumnWidths,
+  addWatchlistSection, buildAddWatchlistItemOp, buildRemoveWatchlistItemOp, buildRenameWatchlistOp,
+  buildUpdateSectionsOp, deleteWatchlistSection, formatDeleteWatchlistConfirm, localizeWatchlistName,
+  moveInstrumentByDrop, renameWatchlistSection, resolveDefaultAddSectionId, shouldApplyPerfFillResponse,
+  shouldShowEmptyWatchlist, watchlistColumnWidths, watchlistSectionDisplayName,
 } from "./watchlistHelpers";
 
 type WatchlistsStreamItem = ContractTypes["stream:watchlists"]["item"];
 type WatchlistRecord = Extract<WatchlistsStreamItem, { type: "watchlist" }>["value"];
 type View = "Overview" | "Performance" | "Fundamentals";
+type BarMode =
+  | { kind: "idle" }
+  | { kind: "create-list"; draft: string }
+  | { kind: "rename-list"; draft: string }
+  | { kind: "add-section"; draft: string }
+  | { kind: "add-symbol"; draft: string; sectionId: string | null };
 
 const orDash = (v: number | null | undefined, dp: number) => (v == null || !Number.isFinite(v) ? "–" : num(v, dp));
 const rowKey = (r: BoardInstrument) => r.instrumentId || r.code;
-const localizeDefaultName = (name: string) =>
-  name === "Watchlist" ? t("Watchlist")
-    : name === "Crypto" ? t("Crypto")
-    : name === "Stocks" ? t("Stocks")
-    : name;
+const localizeDefaultName = localizeWatchlistName;
+const sectionDisplayName = watchlistSectionDisplayName;
 
 function venueToMarket(venue: string): MarketCode {
   if (venue === "CN") return "CN";
@@ -97,10 +104,8 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
   const [open, setOpen] = useState(!narrow);
   const [sort, setSort] = useState<Sort | null>(null);
   const [closedSections, setClosedSections] = useState<Set<string>>(() => new Set());
-  const [creating, setCreating] = useState(false);
-  const [draftName, setDraftName] = useState("");
-  const [addingSym, setAddingSym] = useState(false);
-  const [symDraft, setSymDraft] = useState("");
+  const [barMode, setBarMode] = useState<BarMode>({ kind: "idle" });
+  const [renamingSection, setRenamingSection] = useState<{ id: string; draft: string } | null>(null);
   const [suggestions, setSuggestions] = useState<{ instrument: Instrument; instrumentId: string; symbol: string; name: string; venueId: string }[]>([]);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -146,6 +151,9 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
     return () => { disposed = true; void opened.then(sub => sub?.close()); };
   }, [ctx]);
 
+  const addingSym = barMode.kind === "add-symbol";
+  const symDraft = addingSym ? barMode.draft : "";
+
   useEffect(() => {
     if (!addingSym) { setSuggestions([]); return; }
     const q = symDraft.trim();
@@ -177,6 +185,14 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
 
   const activeList = useMemo(() => lists.find(w => w.id === selectedId) ?? lists[0] ?? null, [lists, selectedId]);
   activeListRef.current = activeList;
+
+  // Reset transient editing state when switching to a different watchlist.
+  useEffect(() => {
+    setBarMode(prev => (prev.kind === "create-list" ? prev : { kind: "idle" }));
+    setRenamingSection(null);
+    setClosedSections(new Set());
+    setProblem(null);
+  }, [activeList?.id]);
 
   useEffect(() => {
     // Abort any in-flight perfFill poll and reset stale progress bar immediately on list/view switch.
@@ -329,10 +345,21 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
     Boolean(activeList && activeMemberCount > 0 && view === "Performance" && perfFill?.state === "running"),
   );
 
+  const sectionById = useMemo(
+    () => new Map((activeList?.sections ?? []).map(sec => [sec.id, sec])),
+    [activeList],
+  );
+
+  const existingIds = useMemo(
+    () => new Set((activeList?.sections ?? []).flatMap(sec => sec.members.map(m => m.instrument.instrumentId))),
+    [activeList],
+  );
+
   const groups: Group<BoardInstrument>[] = useMemo(() => {
     if (!activeList) return [];
     return activeList.sections.map(sec => ({
-      name: sec.name ? localizeDefaultName(sec.name) : t("Watchlist"),
+      id: sec.id,
+      name: sectionDisplayName(sec.name),
       rows: sec.members.map(m => {
         const inst = m.instrument;
         const mkt = venueToMarket(inst.venueId);
@@ -382,6 +409,7 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
   };
   const nameCol: Column<BoardInstrument> = {
     key: "name", label: t("Instrument"), w: widths.nameW,
+    sort: r => r.symbol,
     cell: r => <InstCell r={r} />,
   };
   const removeCol: Column<BoardInstrument> = {
@@ -399,9 +427,19 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
   const totalW = allCols.reduce((a, c) => a + c.w, 0) + 8;
   const fixed = totalW + 16 <= tableWidth;
 
-  const visibleRows = groups.flatMap(g => closedSections.has(g.name) ? [] : ordered(g.rows, allCols, sort));
+  const visibleRows = groups.flatMap(g => closedSections.has(g.id ?? g.name) ? [] : ordered(g.rows, allCols, sort));
   const current = allRows.find(r => rowKey(r) === selected) ?? visibleRows[0] ?? null;
   const activeKey = current ? rowKey(current) : null;
+
+  const effectiveAddSectionId = useMemo(() => {
+    if (!activeList || barMode.kind !== "add-symbol") return null;
+    if (barMode.sectionId && activeList.sections.some(s => s.id === barMode.sectionId)) {
+      return barMode.sectionId;
+    }
+    return activeList.sections[0]?.id ?? null;
+  }, [activeList, barMode]);
+
+  const targetAddSection = effectiveAddSectionId ? sectionById.get(effectiveAddSectionId) ?? null : null;
 
   const move = (step: number) => {
     if (!visibleRows.length) return;
@@ -413,6 +451,8 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
   keys.current = event => {
     if (event.key === "Escape") {
       if (confirmDeleteOpen) { setConfirmDeleteOpen(false); return true; }
+      if (renamingSection) { setRenamingSection(null); setProblem(null); return true; }
+      if (barMode.kind !== "idle") { setBarMode({ kind: "idle" }); setSuggestions([]); setProblem(null); return true; }
       if (open) { setOpen(false); return true; }
     }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") { move(event.key === "ArrowDown" ? 1 : -1); return true; }
@@ -421,15 +461,113 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
     return false;
   };
 
+  const openBar = (next: BarMode) => {
+    if (narrow) setOpen(false);
+    setRenamingSection(null);
+    setProblem(null);
+    setSuggestions([]);
+    setBarMode(next);
+  };
+
+  const openAddSymbol = (sectionId?: string | null) => {
+    if (!activeList) return;
+    const resolved = sectionId !== undefined ? sectionId : resolveDefaultAddSectionId(activeList.sections, activeKey);
+    openBar({ kind: "add-symbol", draft: "", sectionId: resolved });
+  };
+
   const createList = async () => {
-    const name = draftName.trim();
+    if (barMode.kind !== "create-list") return;
+    const name = barMode.draft.trim();
     if (!name) return;
     setProblem(null);
     try {
       const res = await createClient(ctx).write_watchlist({ operation: { op: "create", name, sections: [{ name: "" }] } });
       if (res.watchlist) onSelectList(res.watchlist.id);
-      setDraftName("");
-      setCreating(false);
+      setBarMode({ kind: "idle" });
+    } catch (err) {
+      setProblem(errorText(err));
+    }
+  };
+
+  const renameList = async () => {
+    if (barMode.kind !== "rename-list" || !activeList) return;
+    const name = barMode.draft.trim();
+    if (!name) return;
+    if (name === activeList.name) {
+      setBarMode({ kind: "idle" });
+      return;
+    }
+    setProblem(null);
+    try {
+      await createClient(ctx).write_watchlist({
+        operation: buildRenameWatchlistOp(activeList.id, activeList.revision, name),
+      });
+      setBarMode({ kind: "idle" });
+    } catch (err) {
+      setProblem(errorText(err));
+    }
+  };
+
+  const createSection = async () => {
+    if (barMode.kind !== "add-section" || !activeList) return;
+    const result = addWatchlistSection(activeList.sections, barMode.draft);
+    if (!result.ok) {
+      if (result.reason === "duplicate") {
+        setProblem(t("Section \"{name}\" already exists", { name: barMode.draft.trim() }));
+      }
+      return;
+    }
+    setProblem(null);
+    try {
+      await createClient(ctx).write_watchlist({
+        operation: buildUpdateSectionsOp(activeList.id, activeList.revision, result.sections),
+      });
+      setBarMode({ kind: "idle" });
+    } catch (err) {
+      setProblem(errorText(err));
+    }
+  };
+
+  const commitRenameSection = async () => {
+    if (!renamingSection || !activeList) return;
+    const result = renameWatchlistSection(activeList.sections, renamingSection.id, renamingSection.draft);
+    if (!result.ok) {
+      if (result.reason === "duplicate") {
+        setProblem(t("Section \"{name}\" already exists", { name: renamingSection.draft.trim() }));
+      }
+      return;
+    }
+    setProblem(null);
+    if (!result.changed) {
+      setRenamingSection(null);
+      return;
+    }
+    try {
+      await createClient(ctx).write_watchlist({
+        operation: buildUpdateSectionsOp(activeList.id, activeList.revision, result.sections),
+      });
+      setRenamingSection(null);
+    } catch (err) {
+      setProblem(errorText(err));
+    }
+  };
+
+  const removeSection = async (sectionId: string) => {
+    if (!activeList) return;
+    const result = deleteWatchlistSection(activeList.sections, sectionId);
+    if (!result.changed) return;
+    setProblem(null);
+    if (renamingSection?.id === sectionId) setRenamingSection(null);
+    try {
+      await createClient(ctx).write_watchlist({
+        operation: buildUpdateSectionsOp(activeList.id, activeList.revision, result.sections),
+      });
+      setClosedSections(prev => {
+        if (!prev.has(sectionId)) return prev;
+        const next = new Set(prev);
+        next.delete(sectionId);
+        return next;
+      });
     } catch (err) {
       setProblem(errorText(err));
     }
@@ -439,19 +577,53 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
     const sym = (target?.symbol ?? symDraft).trim();
     const inst = target?.instrument;
     if ((!sym && !inst) || !activeList) return;
+    const built = buildAddWatchlistItemOp(activeList, inst ? { instrument: inst } : { symbol: sym }, effectiveAddSectionId);
+    if (!built.ok) {
+      const label = inst?.displaySymbol || inst?.symbol || sym;
+      setProblem(
+        built.existingSection.name
+          ? t("{symbol} is already in {section}", { symbol: label, section: localizeDefaultName(built.existingSection.name) })
+          : t("{symbol} is already in this watchlist", { symbol: label }),
+      );
+      return;
+    }
+    setProblem(null);
+    try {
+      await createClient(ctx).write_watchlist({ operation: built.operation });
+      if (effectiveAddSectionId) {
+        setClosedSections(prev => {
+          if (!prev.has(effectiveAddSectionId)) return prev;
+          const next = new Set(prev);
+          next.delete(effectiveAddSectionId);
+          return next;
+        });
+      }
+      setSuggestions([]);
+      setBarMode({ kind: "idle" });
+    } catch (err) {
+      setProblem(errorText(err));
+    }
+  };
+
+  const handleRowDrop = async (drop: RowDropTarget) => {
+    if (!activeList) return;
+    const visibleOrderBySectionId = sort
+      ? Object.fromEntries(groups.map(g => [g.id ?? g.name, ordered(g.rows, allCols, sort).map(rowKey)]))
+      : undefined;
+    const result = moveInstrumentByDrop(activeList.sections, drop, visibleOrderBySectionId);
+    if (!result.changed) return;
     setProblem(null);
     try {
       await createClient(ctx).write_watchlist({
-        operation: {
-          op: "update",
-          watchlistId: activeList.id,
-          revision: activeList.revision,
-          add: [inst ? { instrument: inst } : { symbol: sym }],
-        },
+        operation: buildUpdateSectionsOp(activeList.id, activeList.revision, result.sections),
       });
-      setSymDraft("");
-      setSuggestions([]);
-      setAddingSym(false);
+      if (sort) setSort(null);
+      setClosedSections(prev => {
+        if (!prev.has(drop.targetGroupId)) return prev;
+        const next = new Set(prev);
+        next.delete(drop.targetGroupId);
+        return next;
+      });
     } catch (err) {
       setProblem(errorText(err));
     }
@@ -501,12 +673,56 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
     });
   };
 
-  const listItems = [
+  const listItems: TxMenuItem[] = [
     ...lists.map(w => ({ id: w.id, label: localizeDefaultName(w.name), checked: w.id === activeList?.id, onSelect: () => onSelectList(w.id) })),
-    { id: "__new__", label: t("New watchlist"), onSelect: () => setCreating(true) },
+    { id: "__new__", label: t("New watchlist"), icon: "plus", separated: true, onSelect: () => openBar({ kind: "create-list", draft: "" }) },
+    ...(activeList ? [
+      { id: "__rename__", label: t("Rename list…"), icon: "edit" as const, onSelect: () => openBar({ kind: "rename-list", draft: activeList.name }) },
+      { id: "__add_section__", label: t("Add section…"), icon: "layers" as const, onSelect: () => openBar({ kind: "add-section", draft: "" }) },
+    ] : []),
   ];
 
   const activeName = activeList ? localizeDefaultName(activeList.name) : t("Watchlists");
+  const showEmpty = activeList ? shouldShowEmptyWatchlist(activeList.sections) : false;
+
+  const renderGroupLabel = (group: Group<BoardInstrument>) => {
+    const secId = group.id ?? group.name;
+    if (!renamingSection || renamingSection.id !== secId) return group.name;
+    return (
+      <span className="mkb-w-sec-edit" onClick={e => e.stopPropagation()}>
+        <TxInput
+          autoFocus
+          aria-label={t("Section name")}
+          placeholder={t("Section name")}
+          value={renamingSection.draft}
+          onChange={e => setRenamingSection({ ...renamingSection, draft: e.target.value })}
+          onKeyDown={e => {
+            if (e.key === "Enter") { e.preventDefault(); void commitRenameSection(); }
+            if (e.key === "Escape") { e.preventDefault(); setRenamingSection(null); setProblem(null); }
+          }}
+        />
+        <TxIconButton size="sm" icon="check" label={t("Save")} disabled={!renamingSection.draft.trim()} onClick={() => void commitRenameSection()} />
+        <TxIconButton size="sm" icon="close" label={t("Cancel")} onClick={() => { setRenamingSection(null); setProblem(null); }} />
+      </span>
+    );
+  };
+
+  const renderGroupActions = (group: Group<BoardInstrument>) => {
+    const secId = group.id ?? group.name;
+    if (renamingSection?.id === secId) return null;
+    const rawSec = sectionById.get(secId);
+    const isNamed = Boolean(rawSec && rawSec.name.trim().length > 0);
+    const canDelete = isNamed || Boolean(activeList && activeList.sections.length > 1 && rawSec && rawSec.members.length === 0);
+    return <>
+      <TxIconButton size="sm" icon="plus" label={t("Add to section")} onClick={() => openAddSymbol(secId)} />
+      <TxIconButton size="sm" icon="edit" label={t("Rename section")} onClick={() => {
+        setBarMode({ kind: "idle" });
+        setProblem(null);
+        setRenamingSection({ id: secId, draft: rawSec?.name ?? "" });
+      }} />
+      {canDelete && <TxIconButton size="sm" icon="trash" label={t("Delete section")} onClick={() => void removeSection(secId)} />}
+    </>;
+  };
 
   return <div className="mkb-w" data-narrow={narrow ? "" : undefined}>
     <div className="mkb-w-main">
@@ -521,23 +737,56 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
         <TxSegmented value={view} onChange={next => { setView(next); setSort(null); }}
           options={[{ value: "Overview", label: t("Overview") }, { value: "Performance", label: t("Performance") }, { value: "Fundamentals", label: t("Fundamentals") }]} />
         <div className="mkb-end">
-          {creating ? <>
+          {barMode.kind === "create-list" ? <>
             <div className="mkb-w-add">
-              <TxInput value={draftName} onChange={e => setDraftName(e.target.value)} placeholder={t("List name")}
-                onKeyDown={e => { if (e.key === "Enter") void createList(); if (e.key === "Escape") setCreating(false); }} />
+              <TxInput autoFocus value={barMode.draft} onChange={e => setBarMode({ ...barMode, draft: e.target.value })} placeholder={t("List name")}
+                onKeyDown={e => { if (e.key === "Enter") void createList(); if (e.key === "Escape") { setBarMode({ kind: "idle" }); setProblem(null); } }} />
             </div>
-            <TxButton size="sm" variant="primary" onClick={() => void createList()}><span>{t("Create")}</span></TxButton>
-            <TxButton size="sm" variant="quiet" onClick={() => setCreating(false)}><span>{t("Cancel")}</span></TxButton>
-          </> : addingSym ? <>
+            <TxButton size="sm" variant="primary" disabled={!barMode.draft.trim()} onClick={() => void createList()}><span>{t("Create")}</span></TxButton>
+            <TxButton size="sm" variant="quiet" onClick={() => { setBarMode({ kind: "idle" }); setProblem(null); }}><span>{t("Cancel")}</span></TxButton>
+          </> : barMode.kind === "rename-list" ? <>
+            <div className="mkb-w-add">
+              <TxInput autoFocus value={barMode.draft} onChange={e => setBarMode({ ...barMode, draft: e.target.value })} placeholder={t("List name")}
+                onKeyDown={e => { if (e.key === "Enter") void renameList(); if (e.key === "Escape") { setBarMode({ kind: "idle" }); setProblem(null); } }} />
+            </div>
+            <TxButton size="sm" variant="primary" disabled={!barMode.draft.trim()} onClick={() => void renameList()}><span>{t("Save")}</span></TxButton>
+            <TxButton size="sm" variant="quiet" onClick={() => { setBarMode({ kind: "idle" }); setProblem(null); }}><span>{t("Cancel")}</span></TxButton>
+          </> : barMode.kind === "add-section" ? <>
+            <div className="mkb-w-add">
+              <TxInput autoFocus value={barMode.draft} onChange={e => setBarMode({ ...barMode, draft: e.target.value })} placeholder={t("Section name")}
+                onKeyDown={e => { if (e.key === "Enter") void createSection(); if (e.key === "Escape") { setBarMode({ kind: "idle" }); setProblem(null); } }} />
+            </div>
+            <TxButton size="sm" variant="primary" disabled={!barMode.draft.trim()} onClick={() => void createSection()}><span>{t("Add")}</span></TxButton>
+            <TxButton size="sm" variant="quiet" onClick={() => { setBarMode({ kind: "idle" }); setProblem(null); }}><span>{t("Cancel")}</span></TxButton>
+          </> : barMode.kind === "add-symbol" ? <>
+            {activeList && activeList.sections.length > 1 && (
+              <TxSelect
+                aria-label={t("Target section")}
+                className="mkb-w-sec-pick"
+                value={effectiveAddSectionId ?? ""}
+                onChange={e => setBarMode({ ...barMode, sectionId: e.target.value })}
+              >
+                {activeList.sections.map(sec => (
+                  <option key={sec.id} value={sec.id}>{sectionDisplayName(sec.name)}</option>
+                ))}
+              </TxSelect>
+            )}
             <div className="mkb-w-add" ref={addBoxRef}>
-              <TxInput value={symDraft} onChange={e => setSymDraft(e.target.value)} placeholder={t("Symbol (e.g. AAPL)")}
+              <TxInput
+                autoFocus
+                value={barMode.draft}
+                onChange={e => setBarMode({ ...barMode, draft: e.target.value })}
+                placeholder={targetAddSection?.name
+                  ? t("Add to {section}…", { section: localizeDefaultName(targetAddSection.name) })
+                  : t("Symbol (e.g. AAPL)")}
                 onKeyDown={e => {
                   if (e.key === "Enter") {
                     if (suggestions.length) void addSymbol({ instrument: suggestions[0].instrument });
                     else void addSymbol();
                   }
-                  if (e.key === "Escape") { setAddingSym(false); setSuggestions([]); }
-                }} />
+                  if (e.key === "Escape") { setBarMode({ kind: "idle" }); setSuggestions([]); setProblem(null); }
+                }}
+              />
               {suggestions.length > 0 && (
                 <div className="tx-menu tx-glass mkb-w-suggest" role="listbox" aria-label={t("Add instruments")}>
                   {suggestions.map(item => (
@@ -547,16 +796,18 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
                         <b>{item.symbol}</b>
                         <span className="mkb-num">{item.name}</span>
                       </span>
+                      {existingIds.has(item.instrumentId) && <span className="mkb-w-suggest-tag">{t("Added")}</span>}
                       <span className="w">{item.venueId}</span>
                     </div>
                   ))}
                 </div>
               )}
             </div>
-            <TxButton size="sm" variant="primary" onClick={() => void addSymbol()}><span>{t("Add")}</span></TxButton>
-            <TxButton size="sm" variant="quiet" onClick={() => { setAddingSym(false); setSuggestions([]); }}><span>{t("Cancel")}</span></TxButton>
+            <TxButton size="sm" variant="primary" disabled={!barMode.draft.trim()} onClick={() => void addSymbol()}><span>{t("Add")}</span></TxButton>
+            <TxButton size="sm" variant="quiet" onClick={() => { setBarMode({ kind: "idle" }); setSuggestions([]); setProblem(null); }}><span>{t("Cancel")}</span></TxButton>
           </> : <>
-            {activeList && <TxButton size="sm" onClick={() => { if (narrow) setOpen(false); setAddingSym(true); }}><TxIcon name="plus" /><span>{t("Add")}</span></TxButton>}
+            {activeList && <TxButton size="sm" onClick={() => openAddSymbol()}><TxIcon name="plus" /><span>{t("Add")}</span></TxButton>}
+            {activeList && <TxButton size="sm" variant="quiet" onClick={() => openBar({ kind: "add-section", draft: "" })}><span>{t("Add section")}</span></TxButton>}
             {activeList && <TxIconButton size="sm" icon="trash" label={t("Delete watchlist")} onClick={() => setConfirmDeleteOpen(true)} />}
             <TxIconButton size="sm" icon="sidebar" label={t("Detail")} aria-pressed={open} onClick={() => setOpen(v => !v)} />
           </>}
@@ -579,15 +830,26 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
           {!loaded ? (
             <TxEmpty title={t("Loading…")} />
           ) : !activeList ? (
-            <TxEmpty title={t("No watchlists yet")} action={<TxButton variant="primary" onClick={() => setCreating(true)}><TxIcon name="plus" /><span>{t("New watchlist")}</span></TxButton>} />
-          ) : allRows.length === 0 ? (
-            <TxEmpty title={t("Nothing in this list yet")} action={<TxButton variant="primary" onClick={() => setAddingSym(true)}><TxIcon name="plus" /><span>{t("Add instruments")}</span></TxButton>} />
+            <TxEmpty title={t("No watchlists yet")} action={<TxButton variant="primary" onClick={() => openBar({ kind: "create-list", draft: "" })}><TxIcon name="plus" /><span>{t("New watchlist")}</span></TxButton>} />
+          ) : showEmpty ? (
+            <TxEmpty title={t("Nothing in this list yet")} action={<TxButton variant="primary" onClick={() => openAddSymbol()}><TxIcon name="plus" /><span>{t("Add instruments")}</span></TxButton>} />
           ) : (
-            <QuoteTable columns={allCols} groups={groups} rowKey={rowKey} selected={activeKey} width={fixed ? totalW : null} off={halted}
+            <QuoteTable
+              columns={allCols}
+              groups={groups}
+              rowKey={rowKey}
+              selected={activeKey}
+              width={fixed ? totalW : null}
+              off={halted}
               onPick={r => { setSelected(rowKey(r)); setOpen(true); }}
-              sort={sort} onSort={k => setSort(nextSort(sort, k))}
+              sort={sort}
+              onSort={k => setSort(nextSort(sort, k))}
               closed={closedSections}
-              onToggle={section => setClosedSections(value => { const next = new Set(value); if (next.has(section)) next.delete(section); else next.add(section); return next; })} />
+              onToggle={section => setClosedSections(value => { const next = new Set(value); if (next.has(section)) next.delete(section); else next.add(section); return next; })}
+              renderGroupLabel={renderGroupLabel}
+              renderGroupActions={renderGroupActions}
+              onRowDrop={drop => void handleRowDrop(drop)}
+            />
           )}
         </div>
         {open && narrow && current && <div className="mkb-drawer-scrim" onClick={() => setOpen(false)} />}

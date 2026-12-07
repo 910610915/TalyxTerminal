@@ -519,11 +519,19 @@ class AlertDelete(Model):
     alertId: Annotated[str, Field(min_length=1)]
 
 
+class AlertClearLog(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["clear_log"]
+    firingId: Annotated[str | None, Field(min_length=1)] = None
+
+
 class WriteAlertInput(Model):
     model_config = ConfigDict(
         extra="forbid",
     )
-    operation: AlertCreate | AlertUpdate | AlertPause | AlertResume | AlertDelete
+    operation: AlertCreate | AlertUpdate | AlertPause | AlertResume | AlertDelete | AlertClearLog
 
 
 class RestartIndicatorsInput(Model):

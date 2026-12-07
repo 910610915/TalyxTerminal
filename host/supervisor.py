@@ -41,10 +41,20 @@ class ModuleEndpoint(Endpoint):
         self.name = f"module:{self.module}"
         self.writer = writer
         self.pid = pid  # The interpreter on this connection; a Windows venv launcher has a different PID.
+        self._drain_lock = asyncio.Lock()
 
     def deliver(self, envelope: dict, body: bytes = b"") -> None:
         if not self.writer.is_closing():
             self.writer.write(wire.frame(envelope, body))
+
+    async def flush(self, timeout: float = 1.0) -> None:
+        async with self._drain_lock:
+            if self.writer.is_closing():
+                return
+            try:
+                await asyncio.wait_for(self.writer.drain(), timeout)
+            except (ConnectionError, OSError, TimeoutError):
+                return
 
     def caller(self, envelope: dict) -> dict:
         if "from" in envelope:

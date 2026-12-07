@@ -110,7 +110,16 @@ def _apply(doc: dict, value: dict) -> None:
             doc["panes"].append({"id": copied["paneId"], "height": 1.0, "collapsed": False})
         doc["indicators"].append(copied)
     elif kind == "indicator.reorder":
-        _move(doc["indicators"], _find(doc["indicators"], value["id"], "indicator"), value["direction"])
+        index = _find(doc["indicators"], value["id"], "indicator")
+        pane_id = doc["indicators"][index]["paneId"]
+        same_pane = [i for i, item in enumerate(doc["indicators"]) if item["paneId"] == pane_id]
+        pos = same_pane.index(index)
+        target = pos + value["direction"]
+        if 0 <= target < len(same_pane):
+            other = same_pane[target]
+            doc["indicators"][index], doc["indicators"][other] = (
+                doc["indicators"][other], doc["indicators"][index]
+            )
     elif kind == "indicators.replace":
         doc["indicators"] = value["indicators"]
         doc["panes"] = value["panes"]
@@ -120,8 +129,6 @@ def _apply(doc: dict, value: dict) -> None:
         _patch(pane, {key: value.get(key) for key in ("height", "collapsed")})
     elif kind == "pane.move":
         _move(doc["panes"], _find(doc["panes"], value["id"], "pane"), value["direction"])
-        if doc["panes"][0]["id"] != PRICE_PANE:
-            raise CommandError("The price pane stays on top")
     elif kind == "comparison.add":
         if any(item["id"] == value["id"] for item in doc["comparisons"]):
             raise CommandError(f"Comparison {value['id']} exists")

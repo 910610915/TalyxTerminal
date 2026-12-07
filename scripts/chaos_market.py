@@ -114,9 +114,9 @@ async def _seed_trial_data(data_dir: Path) -> None:
             ("000852.SH", "中证1000", 6180.0),
         ]
         for idx, (code, name, px) in enumerate(cn_benchmarks):
-            iid = market.identity.upsert_listings("CN", [{"code": code, "name": name, "assetClass": "index", "currency": "CNY", "active": True}], source="seed")[0]
+            iid = market.identity.upsert_listings("CN", [{"code": code, "name": name, "assetClass": "index", "currency": "CNY", "active": True}], source="baostock")[0]
             cols = _make_bars(60, px, seed=50 + idx)
-            market.store.write(SeriesKey(iid, "ohlcv", "last", "regular", "1d"), cols, fetched=[(int(cols["time"][0]), int(cols["close_time"][-1]))], source="seed")
+            market.store.write(SeriesKey(iid, "ohlcv", "last", "regular", "1d"), cols, fetched=[(int(cols["time"][0]) - DAY_NS, int(cols["close_time"][-1]) + DAY_NS)], source="baostock")
 
         cn_stocks = [
             ("600519.SH", "贵州茅台", 1560.0, "酿酒行业"),
@@ -136,6 +136,7 @@ async def _seed_trial_data(data_dir: Path) -> None:
             ("AAPL", "Apple Inc.", 232.0),
             ("MSFT", "Microsoft Corp.", 428.0),
             ("NVDA", "NVIDIA Corp.", 138.0),
+            ("TSLA", "Tesla Inc.", 355.0),
             ("AMZN", "Amazon.com Inc.", 212.0),
             ("GOOGL", "Alphabet Inc.", 178.0),
         ]
@@ -146,20 +147,43 @@ async def _seed_trial_data(data_dir: Path) -> None:
             ("01810.HK", "Xiaomi Corp.", 28.6),
         ]
         for idx, (code, name, px, ind) in enumerate(cn_stocks):
-            iid = market.identity.upsert_listings("CN", [{"code": code, "name": name, "industry": ind, "currency": "CNY", "active": True}], source="seed")[0]
+            iid = market.identity.upsert_listings("CN", [{"code": code, "name": name, "industry": ind, "currency": "CNY", "active": True}], source="baostock")[0]
             cols = _make_bars(60, px, seed=100 + idx)
-            market.store.write(SeriesKey(iid, "ohlcv", "last", "regular", "1d"), cols, fetched=[(int(cols["time"][0]), int(cols["close_time"][-1]))], source="seed")
+            market.store.write(SeriesKey(iid, "ohlcv", "last", "regular", "1d"), cols, fetched=[(int(cols["time"][0]) - DAY_NS, int(cols["close_time"][-1]) + DAY_NS)], source="baostock")
             market.research.write_financials(iid, {"revision": 1, "rows": [{"metric": "roe", "periodEnd": int(cols["time"][-1]), "periodKind": "FY", "value": 0.18 + idx * 0.01, "knownAt": int(cols["time"][0]), "currency": "CNY"}]})
 
         for idx, (code, name, px) in enumerate(us_stocks):
-            iid = market.identity.upsert_listings("US", [{"code": code, "name": name, "currency": "USD", "active": True}], source="seed")[0]
+            iid = market.identity.upsert_listings("US", [{"code": code, "name": name, "currency": "USD", "active": True}], source="yahoo")[0]
             cols = _make_bars(60, px, seed=200 + idx)
-            market.store.write(SeriesKey(iid, "ohlcv", "last", "regular", "1d"), cols, fetched=[(int(cols["time"][0]), int(cols["close_time"][-1]))], source="seed")
+            market.store.write(SeriesKey(iid, "ohlcv", "last", "regular", "1d"), cols, fetched=[(int(cols["time"][0]) - DAY_NS, int(cols["close_time"][-1]) + DAY_NS)], source="yahoo")
 
         for idx, (code, name, px) in enumerate(hk_stocks):
-            iid = market.identity.upsert_listings("HK", [{"code": code, "name": name, "currency": "HKD", "active": True}], source="seed")[0]
+            iid = market.identity.upsert_listings("HK", [{"code": code, "name": name, "currency": "HKD", "active": True}], source="yahoo")[0]
             cols = _make_bars(60, px, seed=300 + idx)
-            market.store.write(SeriesKey(iid, "ohlcv", "last", "regular", "1d"), cols, fetched=[(int(cols["time"][0]), int(cols["close_time"][-1]))], source="seed")
+            market.store.write(SeriesKey(iid, "ohlcv", "last", "regular", "1d"), cols, fetched=[(int(cols["time"][0]) - DAY_NS, int(cols["close_time"][-1]) + DAY_NS)], source="yahoo")
+
+        for idx, (sym, vsym, base, px) in enumerate([
+            ("BTC/USDT", "BTC-USDT", "BTC", 96500.0),
+            ("ETH/USDT", "ETH-USDT", "ETH", 3450.0),
+            ("SOL/USDT", "SOL-USDT", "SOL", 215.0),
+        ]):
+            iid = market.identity.upsert_contracts(
+                "okx",
+                [{
+                    "venueId": "okx",
+                    "symbol": sym,
+                    "displaySymbol": sym,
+                    "venueSymbol": vsym,
+                    "name": sym,
+                    "base": base,
+                    "quote": "USDT",
+                    "marketType": "spot",
+                    "assetClass": "crypto",
+                    "active": True,
+                }],
+            )[0]
+            cols = _make_bars(40, px, seed=350 + idx)
+            market.store.write(SeriesKey(iid, "ohlcv", "last", "continuous", "1d"), cols, fetched=[(int(cols["time"][0]) - DAY_NS, int(cols["close_time"][-1]) + DAY_NS)], source="okx")
 
         for idx, (sym, base, px, mtype) in enumerate([
             ("BTCUSDT", "BTC", 96500.0, "spot"),
@@ -184,7 +208,10 @@ async def _seed_trial_data(data_dir: Path) -> None:
                 }],
             )[0]
             cols = _make_bars(40, px, seed=400 + idx)
-            market.store.write(SeriesKey(iid, "ohlcv", "last", "continuous", "1d"), cols, fetched=[(int(cols["time"][0]), int(cols["close_time"][-1]))], source="seed")
+            market.store.write(SeriesKey(iid, "ohlcv", "last", "continuous", "1d"), cols, fetched=[(int(cols["time"][0]) - DAY_NS, int(cols["close_time"][-1]) + DAY_NS)], source="binance")
+
+        for venue, family in (("okx", "contracts"), ("binance", "contracts"), ("CN", "listings"), ("US", "listings"), ("HK", "listings")):
+            market.identity.catalog_state(venue, family, "ready")
 
         market.merged.ensure_synced()
 
@@ -222,14 +249,29 @@ const consoleErrors = [];
 const httpErrors = [];
 page.on("pageerror", err => pageErrors.push(String(err.message || err).slice(0, 240)));
 page.on("console", msg => {
-  if (msg.type() === "error") consoleErrors.push(msg.text().slice(0, 240));
+  if (msg.type() !== "error") return;
+  const txt = msg.text();
+  const loc = msg.location()?.url || "";
+  if (/favicon\.ico/i.test(loc) || /favicon\.ico/i.test(txt)) return;
+  consoleErrors.push((loc ? `${txt} [${loc}]` : txt).slice(0, 260));
 });
 context.on("response", async res => {
   if (res.status() >= 400) {
+    const url = res.url();
+    if (/favicon\.ico/i.test(url)) return;
     const txt = await res.text().catch(() => "");
-    httpErrors.push(`${res.status()} ${res.url()} -> ${txt.slice(0, 200)}`);
+    httpErrors.push(`${res.status()} ${url} -> ${txt.slice(0, 200)}`);
   }
 });
+
+async function collectFrameDiagnostics() {
+  const out = [];
+  for (const frame of page.frames()) {
+    const items = await frame.evaluate(() => window.__talyxDiagnostics?.read?.() ?? []).catch(() => []);
+    for (const item of items) out.push({ frame: frame.url(), ...item });
+  }
+  return out;
+}
 
 async function getMarketRoot() {
   for (const frame of page.frames()) {
@@ -379,16 +421,46 @@ try {
     await page.screenshot({ path: opts.screenshot, fullPage: false });
   }
 
-  // Verify shared Detail opens cleanly on tile click without crashing
-  await frame.locator(".mkb-tile").first().click().catch(() => {});
-  await sleep(400);
-  if (await frame.locator(".mkb-focus").first().isVisible().catch(() => false)) {
-    verified.push("Detail");
-  }
+  // Verify shared Detail opens cleanly on tile click without crashing (hard requirement).
+  await frame.locator(".mkb-tile").first().click();
+  await frame.locator(".mkb-focus").first().waitFor({ state: "visible", timeout: 10000 });
+  verified.push("Detail");
 
-  console.log("@ " + JSON.stringify({ ok: true, switches, chaosMs, verified, benchCount, tileCount, pageErrors, consoleErrorCount: consoleErrors.length, consoleErrors: consoleErrors.slice(0, 5), httpErrors: httpErrors.slice(0, 5) }));
+  const requiredZones = [
+    "Markets/CN/Overview", "Markets/CN/Sectors", "Markets/CN/Dragon-Tiger",
+    "Markets/US", "Markets/HK", "Markets/Crypto", "Markets/Global",
+    "Watchlists", "Screener", "Events", "Data", "Detail",
+  ];
+  const missingZones = requiredZones.filter(z => !verified.includes(z));
+  if (missingZones.length) {
+    throw new Error(`Missing required Market verification zones: ${missingZones.join(", ")}`);
+  }
+  const frameDiagnostics = await collectFrameDiagnostics();
+
+  console.log("@ " + JSON.stringify({
+    ok: true,
+    switches,
+    chaosMs,
+    verified,
+    benchCount,
+    tileCount,
+    frameDiagnostics,
+    pageErrors,
+    consoleErrorCount: consoleErrors.length,
+    consoleErrors: consoleErrors.slice(0, 10),
+    httpErrors: httpErrors.slice(0, 10),
+  }));
 } catch (err) {
-  console.log("@ " + JSON.stringify({ ok: false, error: String(err.stack || err), pageErrors, consoleErrorCount: consoleErrors.length, consoleErrors: consoleErrors.slice(0, 5), httpErrors: httpErrors.slice(0, 5) }));
+  const frameDiagnostics = await collectFrameDiagnostics().catch(() => []);
+  console.log("@ " + JSON.stringify({
+    ok: false,
+    error: String(err.stack || err),
+    frameDiagnostics,
+    pageErrors,
+    consoleErrorCount: consoleErrors.length,
+    consoleErrors: consoleErrors.slice(0, 10),
+    httpErrors: httpErrors.slice(0, 10),
+  }));
   process.exitCode = 1;
 } finally {
   await browser.close();
@@ -497,13 +569,14 @@ def main() -> int:
         if not report or not report.get("ok"):
             print("CHAOS TEST FAILED:", report)
             return 1
-        if report.get("pageErrors"):
-            print("CHAOS TEST FAILED (pageErrors > 0):", report["pageErrors"])
+        if (
+            report.get("frameDiagnostics")
+            or report.get("pageErrors")
+            or report.get("consoleErrorCount")
+            or report.get("httpErrors")
+        ):
+            print("CHAOS TEST FAILED (diagnostics/errors > 0):", report)
             return 1
-        if report.get("httpErrors"):
-            print("HTTP /panel errors:", report["httpErrors"])
-        if report.get("consoleErrors"):
-            print("Console errors:", report["consoleErrors"])
 
         print(
             f"CHAOS MARKET PASS: {report['switches']} switches in {report['chaosMs'] / 1000.0:.1f}s, "

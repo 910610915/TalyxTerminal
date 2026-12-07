@@ -10,7 +10,7 @@ import { overlayTool } from "../drawings/registry";
 import { timeframeLabel, timeframeMs } from "../chart/timeframes";
 import { useInstrumentCapabilities } from "../chart/capabilities";
 import { isChartWatchlistEligible, watchlistAlertLabel, watchlistDisplayName } from "../rail/watchlists";
-import type { Alert, AlertSpec, Frequency, Operand, Scalar, SoundEntry } from "../wire";
+import { BRICK_TYPES, type Alert, type AlertSpec, type Condition, type Frequency, type Operand, type Scalar, type SoundEntry } from "../wire";
 import { ConditionFields, NumericDraftInput, OPS, indicatorSources, matchOperandSource, type Sources } from "./conditions";
 import { fileToWavBase64 } from "./audioEncode";
 
@@ -28,6 +28,47 @@ const BUILTIN_SOUND_LABELS: Record<string, () => string> = {
 };
 
 const DURATION_PRESETS = [0, 3, 5, 10, 15, 30];
+
+export const ALERT_TIMEFRAMES: readonly string[] = [
+  "1m", "3m", "5m", "15m", "30m", "45m",
+  "1h", "2h", "3h", "4h",
+  "1d", "1w", "1mo", "3mo", "6mo", "12mo",
+];
+
+/** Canonicalize Market timeframe strings (`1M` -> `1mo`) for AlertDialog selection parity. */
+export function normalizeAlertTimeframe(timeframe: string): string {
+  const trimmed = timeframe.trim();
+  if (/^[1-9]\d*M$/.test(trimmed)) return `${trimmed.slice(0, -1)}mo`;
+  return trimmed.toLowerCase();
+}
+
+function isFootprintOperand(operand: Operand | null | undefined): boolean {
+  return Boolean(
+    operand
+    && (operand.kind === "indicator" || operand.kind === "alertcondition")
+    && operand.definition.source === "builtin"
+    && operand.definition.id === "footprint",
+  );
+}
+
+function conditionUsesFootprint(condition: Condition): boolean {
+  return isFootprintOperand(condition.left) || isFootprintOperand(condition.right) || isFootprintOperand(condition.right2);
+}
+
+function stripDrawingOperands(conditions: readonly Condition[], last: number): Condition[] {
+  return conditions.map(cond => {
+    const leftDrawing = cond.left.kind === "drawing";
+    const rightDrawing = cond.right?.kind === "drawing";
+    const right2Drawing = cond.right2?.kind === "drawing";
+    if (!leftDrawing && !rightDrawing && !right2Drawing) return cond;
+    return {
+      ...cond,
+      left: leftDrawing ? { kind: "price", field: "close" } : cond.left,
+      right: rightDrawing ? { kind: "value", value: last } : cond.right,
+      right2: right2Drawing ? { kind: "value", value: last * 0.98 } : cond.right2,
+    };
+  });
+}
 
 /** Drawings an alert can watch: lines and channels. */
 export const ALERT_TOOLS: string[] = ["trendline", "ray", "extended_line", "hline", "horizontal_ray", "parallel_channel"];
@@ -67,12 +108,13 @@ function operandFallbackLabel(operand: Operand, priceSymbol: string): string {
 }
 
 /** Ensure any existing alert operands that are not on the active chart remain selectable in the dropdown. */
-function ensureExistingOperands(sources: Sources, existing: Alert | undefined, priceSymbol: string): Sources {
+function ensureExistingOperands(sources: Sources, existing: Alert | undefined, priceSymbol: string, isWatchlist: boolean): Sources {
   if (!existing) return sources;
   const merged = new Map(sources);
   for (const cond of existing.conditions) {
     for (const op of [cond.left, cond.right, cond.right2]) {
       if (!op || op.kind === "value") continue;
+      if (isWatchlist && op.kind === "drawing") continue;
       if (matchOperandSource(op, merged) === "value") {
         merged.set(`existing:${merged.size}`, { label: operandFallbackLabel(op, priceSymbol), operand: op });
       }
@@ -82,7 +124,7 @@ function ensureExistingOperands(sources: Sources, existing: Alert | undefined, p
 }
 
 /** The sources this alert can reference: from its own chart when matched, plus its own symbol & existing operands. */
-function useSources(ctx: ModuleContext, chartId: string, existing: Alert | undefined): Sources {
+function useSources(ctx: ModuleContext, chartId: string, existing: Alert | undefined, draftTf: string, isWatchlist: boolean): Sources {
   const targetChartId = existing?.target.kind === "series" && existing.target.chartId ? existing.target.chartId : chartId;
   const entry = useStore(state => state.charts[targetChartId] ?? state.charts[chartId]);
   const catalog = useStore(state => state.catalog);
@@ -94,22 +136,18 @@ function useSources(ctx: ModuleContext, chartId: string, existing: Alert | undef
   const priceSymbol = existing?.target.kind === "series"
     ? existing.target.instrument.displaySymbol
     : chart?.document.instrument.displaySymbol ?? t("Price");
-  const tf = existing?.target.kind === "series"
-    ? (existing.target.series.timeframe ?? "1d")
-    : existing?.target.kind === "watchlist"
-      ? existing.target.timeframe
-      : (chart?.document.series.timeframe ?? "1d");
 
   const sources: Sources = new Map([["price", { label: priceSymbol, operand: { kind: "price", field: "close" } }]]);
   const chartMatchesTarget = Boolean(
     chart && (!existing
+      || isWatchlist
       || existing.target.kind === "watchlist"
       || existing.target.instrument.instrumentId === chart.document.instrument.instrumentId),
   );
   if (chart && chartMatchesTarget) {
     for (const [k, v] of indicatorSources(entry, catalog, true)) sources.set(k, v);
   }
-  if (caps.trades && supportsFootprintAlertTimeframe(tf)) {
+  if (caps.trades && supportsFootprintAlertTimeframe(draftTf)) {
     const fp = chart?.document.display.footprint ?? {};
     const fpParams: Record<string, Scalar> = {
       priceStep: fp.step ?? 0,
@@ -126,7 +164,8 @@ function useSources(ctx: ModuleContext, chartId: string, existing: Alert | undef
       operand: { kind: "alertcondition", definition: fpDef, params: fpParams, condition: "stacked_sell" },
     });
   }
-  if (chart && chartMatchesTarget && (!existing || existing.target.kind === "series")) {
+  const isBrickChart = Boolean(chart && BRICK_TYPES.includes(chart.document.chartType));
+  if (chart && chartMatchesTarget && !isWatchlist && !isBrickChart) {
     const drawingChartId = chart.chartId;
     for (const drawing of chart.document.drawings[chart.drawingGroup] ?? []) {
       if (ALERT_TOOLS.includes(drawing.tool)) {
@@ -137,7 +176,7 @@ function useSources(ctx: ModuleContext, chartId: string, existing: Alert | undef
       }
     }
   }
-  return ensureExistingOperands(sources, existing, priceSymbol);
+  return ensureExistingOperands(sources, existing, priceSymbol, isWatchlist);
 }
 
 const wallOf = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
@@ -148,20 +187,21 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
   const alertsLoaded = useStore(state => state.health !== null || Object.keys(state.alerts).length > 0);
   const defaults = useStore(state => state.alertDefaults);
   const watchlists = useStore(state => state.watchlists);
-  const sources = useSources(ctx, chartId, existing);
   const feed = chartEntry(chartId)?.feed, last = feed?.bars.close[feed.bars.close.length - 1] ?? 0;
 
   const [spec, setSpec] = useState<AlertSpec | null>(() => {
     if (alertId) return existing ? specOf(existing) : null;
     if (!chart) return null;
+    const isBrick = BRICK_TYPES.includes(chart.document.chartType);
+    const useDrawing = Boolean(drawingId && !isBrick);
     return {
       target: { kind: "series", instrument: chart.document.instrument, series: chart.document.series, chartId },
-      conditions: [{ left: drawingId ? { kind: "drawing", chartId, drawingId } : { kind: "price", field: "close" }, op: "crossing", right: drawingId ? { kind: "price", field: "close" } : { kind: "value", value: price ?? last } }],
+      conditions: [{ left: useDrawing ? { kind: "drawing", chartId, drawingId: drawingId! } : { kind: "price", field: "close" }, op: "crossing", right: useDrawing ? { kind: "price", field: "close" } : { kind: "value", value: price ?? last } }],
       frequency: "once", expiresAt: null, message: "", name: null,
       channels: {
         toast: defaults?.toast ?? true,
         sound: defaults?.sound ?? true,
-        mobile: false,
+        mobile: defaults?.mobile ?? false,
         soundId: defaults?.soundId ?? "default",
         soundDuration: defaults?.soundDuration ?? 0,
         soundVolume: defaults?.soundVolume ?? 80,
@@ -178,6 +218,14 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const previewTimerRef = useRef<number | null>(null);
   const initializedRef = useRef<boolean>(spec !== null);
+  const initialRevisionRef = useRef<number | null>(existing?.revision ?? null);
+  const draftTfForSources = spec
+    ? (spec.target.kind === "series" ? (spec.target.series.timeframe ?? chart?.document.series.timeframe ?? "1d") : spec.target.timeframe)
+    : existing
+      ? (existing.target.kind === "series" ? (existing.target.series.timeframe ?? "1d") : existing.target.timeframe)
+      : (chart?.document.series.timeframe ?? "1d");
+  const draftIsWatchlist = spec ? spec.target.kind === "watchlist" : existing?.target.kind === "watchlist";
+  const sources = useSources(ctx, chartId, existing, draftTfForSources, Boolean(draftIsWatchlist));
   const clearPreviewTimer = () => {
     if (previewTimerRef.current !== null) {
       window.clearTimeout(previewTimerRef.current);
@@ -190,20 +238,23 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
     if (initializedRef.current) return;
     if (alertId && existing) {
       initializedRef.current = true;
+      initialRevisionRef.current = existing.revision;
       const next = specOf(existing);
       setSpec(next);
       setOpenEnded(!next.expiresAt);
       setExpiryDraft(next.expiresAt ? wallOf(next.expiresAt) : "");
     } else if (!alertId && chart) {
       initializedRef.current = true;
+      const isBrick = BRICK_TYPES.includes(chart.document.chartType);
+      const useDrawing = Boolean(drawingId && !isBrick);
       setSpec({
         target: { kind: "series", instrument: chart.document.instrument, series: chart.document.series, chartId },
-        conditions: [{ left: drawingId ? { kind: "drawing", chartId, drawingId } : { kind: "price", field: "close" }, op: "crossing", right: drawingId ? { kind: "price", field: "close" } : { kind: "value", value: price ?? last } }],
+        conditions: [{ left: useDrawing ? { kind: "drawing", chartId, drawingId: drawingId! } : { kind: "price", field: "close" }, op: "crossing", right: useDrawing ? { kind: "price", field: "close" } : { kind: "value", value: price ?? last } }],
         frequency: "once", expiresAt: null, message: "", name: null,
         channels: {
           toast: defaults?.toast ?? true,
           sound: defaults?.sound ?? true,
-          mobile: false,
+          mobile: defaults?.mobile ?? false,
           soundId: defaults?.soundId ?? "default",
           soundDuration: defaults?.soundDuration ?? 0,
           soundVolume: defaults?.soundVolume ?? 80,
@@ -249,7 +300,10 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
   const targetTfRaw = spec.target.kind === "series"
     ? (spec.target.series.timeframe ?? chart?.document.series.timeframe ?? "1d")
     : spec.target.timeframe;
-  const timeframe = timeframeLabel(targetTfRaw);
+  const targetTfNorm = normalizeAlertTimeframe(targetTfRaw);
+  const timeframeOptions = ALERT_TIMEFRAMES.includes(targetTfNorm)
+    ? ALERT_TIMEFRAMES
+    : [targetTfNorm, ...ALERT_TIMEFRAMES];
   const autoMessage = `${targetSymbol} ${shape.label}`;
   const isWatchlist = spec.target.kind === "watchlist";
   const seriesOptionLabel = existing?.target.kind === "series"
@@ -314,11 +368,17 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
       setError(t("Choose a valid expiration date and time"));
       return;
     }
+    if (!supportsFootprintAlertTimeframe(targetTfNorm) && spec.conditions.some(conditionUsesFootprint)) {
+      setBusy(false);
+      setError(t("Footprint alerts support intraday and daily timeframes only"));
+      return;
+    }
     // Watchlist alerts leave empty message empty so backend fills each firing symbol dynamically.
     const msg = spec.message.trim() ? spec.message : (isWatchlist ? "" : autoMessage);
     const channels = effectiveSoundId !== rawSoundId ? { ...spec.channels, soundId: effectiveSoundId } : spec.channels;
     const body: AlertSpec = { ...spec, channels, expiresAt, message: msg };
-    (existing ? post(ctx, "/alerts/update", { alertId: existing.id, revision: existing.revision, spec: body }) : post(ctx, "/alerts/create", { spec: body }))
+    const revision = initialRevisionRef.current ?? existing?.revision;
+    (existing ? post(ctx, "/alerts/update", { alertId: existing.id, revision: revision!, spec: body }) : post(ctx, "/alerts/create", { spec: body }))
       .then(close, failed => { setBusy(false); setError(message(failed)); });
   };
 
@@ -337,9 +397,19 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
         <TxSelect aria-label={t("Symbols")} value={watchlistId} onChange={event => {
           const val = event.target.value;
           if (val) {
-            setSpec({ ...spec, target: { kind: "watchlist", watchlistId: val, timeframe: targetTfRaw } });
+            setSpec({
+              ...spec,
+              target: { kind: "watchlist", watchlistId: val, timeframe: targetTfNorm },
+              conditions: stripDrawingOperands(spec.conditions, last),
+            });
           } else if (seriesTargetForRevert) {
-            setSpec({ ...spec, target: seriesTargetForRevert });
+            setSpec({
+              ...spec,
+              target: {
+                ...seriesTargetForRevert,
+                series: { ...seriesTargetForRevert.series, timeframe: targetTfNorm },
+              },
+            });
           }
         }}>
           {seriesTargetForRevert && <option value="">{seriesOptionLabel}</option>}
@@ -350,7 +420,22 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
         <ConditionFields condition={condition} sources={sources} last={last} onChange={next => setSpec({ ...spec, conditions: replacePrimaryCondition(spec.conditions, next) })} />
         {spec.conditions.length > 1 && <span className="chart-muted">{t("+{count} additional condition(s) preserved", { count: spec.conditions.length - 1 })}</span>}
       </TxField>
-      <TxField label={t("Interval")} layout="inline"><span className="chart-muted">{existing ? timeframe : t("Same as chart ({timeframe})", { timeframe })}</span></TxField>
+      <TxField label={t("Interval")} layout="inline">
+        <TxSelect aria-label={t("Interval")} value={targetTfNorm} onChange={event => {
+          const nextTf = event.target.value;
+          setError(null);
+          const nextTarget = spec.target.kind === "series"
+            ? { ...spec.target, series: { ...spec.target.series, timeframe: nextTf } }
+            : { ...spec.target, timeframe: nextTf };
+          const dropFootprint = !supportsFootprintAlertTimeframe(nextTf) && conditionUsesFootprint(spec.conditions[0]);
+          const nextConditions = dropFootprint
+            ? replacePrimaryCondition(spec.conditions, { left: { kind: "price", field: "close" }, op: "crossing", right: { kind: "value", value: last } })
+            : spec.conditions;
+          setSpec({ ...spec, target: nextTarget, conditions: nextConditions });
+        }}>
+          {timeframeOptions.map(tf => <option key={tf} value={tf}>{timeframeLabel(tf)}</option>)}
+        </TxSelect>
+      </TxField>
       <TxField label={t("Trigger")} layout="inline">
         <TxSelect aria-label={t("Trigger")} value={spec.frequency} onChange={event => setSpec({ ...spec, frequency: event.target.value as Frequency })}>
           {FREQUENCIES.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}

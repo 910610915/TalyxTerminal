@@ -206,8 +206,8 @@ class ChartDocument(Model):
     @model_validator(mode="after")
     def consistent(self):
         panes = [pane.id for pane in self.panes]
-        if not panes or panes[0] != PRICE_PANE or len(set(panes)) != len(panes):
-            raise ValueError("Panes start with the price pane and are unique")
+        if PRICE_PANE not in panes or len(set(panes)) != len(panes):
+            raise ValueError("Panes include the price pane and are unique")
         for kind, ids in (("indicator", [item.id for item in self.indicators]),
                           ("comparison", [item.id for item in self.comparisons]),
                           ("layer", [item.id for item in self.layers]),

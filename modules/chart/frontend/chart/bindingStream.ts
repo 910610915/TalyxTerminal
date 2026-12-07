@@ -58,12 +58,14 @@ export class BindingSeriesManager {
   private comparisons = new Map<string, { view: ComparisonView; key: string }>();
   private paneLayout = "";
   private paneSizes = "";
+  private paneIndicatorOrder = new Map<string, string[]>();
 
   constructor(private readonly chartId: string) {}
 
   disposeAll(): void {
     for (const { view } of this.indicators.values()) view.dispose();
     this.indicators.clear();
+    this.paneIndicatorOrder.clear();
     for (const { view } of this.comparisons.values()) view.dispose();
     this.comparisons.clear();
   }
@@ -98,6 +100,7 @@ export class BindingSeriesManager {
     if (all || layout !== this.paneLayout) {
       for (const { view: indicator } of this.indicators.values()) indicator.dispose();
       this.indicators.clear();
+      this.paneIndicatorOrder.clear();
       onResetResearch();
       view.layoutPanes(panes);
       this.paneLayout = layout;
@@ -113,6 +116,31 @@ export class BindingSeriesManager {
         feed.dropIndicator(id);
       }
     }
+    const nextOrderByPane = new Map<string, string[]>();
+    for (const indicator of document.indicators) {
+      const list = nextOrderByPane.get(indicator.paneId) ?? [];
+      list.push(indicator.id);
+      nextOrderByPane.set(indicator.paneId, list);
+    }
+    for (const [paneId, nextIds] of nextOrderByPane) {
+      const prevIds = this.paneIndicatorOrder.get(paneId);
+      if (prevIds) {
+        const nextSet = new Set(nextIds);
+        const prevSet = new Set(prevIds);
+        const prevCommon = prevIds.filter(id => nextSet.has(id));
+        const nextCommon = nextIds.filter(id => prevSet.has(id));
+        if (prevCommon.length === nextCommon.length && prevCommon.some((id, idx) => id !== nextCommon[idx])) {
+          for (const id of nextIds) {
+            const existing = this.indicators.get(id);
+            if (existing) {
+              existing.view.dispose();
+              this.indicators.delete(id);
+            }
+          }
+        }
+      }
+    }
+    this.paneIndicatorOrder = nextOrderByPane;
     for (const indicator of document.indicators) {
       const data = feed.indicators.get(indicator.id);
       if (!data) continue;
@@ -228,7 +256,7 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     const brickChanged = hasBars && host.barsBrick !== brickNow;
     host.view.setFormat(host.format());
     host.view.setBars(feed.bars, feed.boxSize);
-    if (seriesChanged || brickChanged) { host.view.resetView(); setAutoScale(host.chartId, true); }
+    if (seriesChanged || brickChanged) { host.view.resetView(false); setAutoScale(host.chartId, true); }
     if (hasBars) {
       host.barsSeries = host.document?.series.seriesId ?? "";
       host.barsBrick = brickNow;

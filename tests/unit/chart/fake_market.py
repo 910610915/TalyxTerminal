@@ -48,6 +48,8 @@ class Session:
         item = await self.queue.get()
         if item is None:
             raise StopAsyncIteration
+        if isinstance(item, BaseException):
+            raise item
         self.sequence += 1
         return item
 
@@ -134,7 +136,7 @@ class FakeMarket:
         self.unavailable: list[tuple[int, int, int]] = []
         self.reads: list[dict] = []
         self.redirects: dict[str, str] = {}
-        self.settings = {"alertPopup": True, "alertSound": True, "alertSoundId": "default",
+        self.settings = {"alertPopup": True, "alertSound": True, "alertMobile": False, "alertSoundId": "default",
                          "alertSoundDuration": 0, "alertSoundVolume": 80}  # Chart's, as the platform answers them
         self.watchlists: dict[str, dict[str, dict]] = {}
         self._wl_subs: dict[str, set[WatchlistStream]] = {}

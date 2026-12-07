@@ -1,9 +1,10 @@
 import { intlLocale } from "@talyx/sdk";
 import { t } from "./i18n";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { TxButton, TxContextMenu, TxDialog, TxField, TxIcon, TxInput, TxPopover, TxSearch, TxSkeleton, type TxMenuItem } from "@talyx/sdk";
+import { TxButton, TxContextMenu, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxPopover, TxSearch, TxSkeleton, type TxMenuItem } from "@talyx/sdk";
 import type { ShellModuleChoice } from "./shellChrome";
 import { ModuleIcon } from "./ModuleIcon";
+import { savedWhen as formatSavedWhen } from "./workspaceSummary";
 import "./ShellMenus.css";
 
 /* The shell's own overlays: the workspace menu, the "+" box, the module picker, the empty
@@ -19,6 +20,12 @@ export const below = (element: HTMLElement) => {
 
 export interface WorkspaceMenuActions {
   saveBusy: boolean;
+  autoSave: boolean;
+  onToggleAutoSave: () => void;
+  savedAt: string | null;
+  canDuplicate: boolean;
+  duplicateBusy: boolean;
+  onDuplicate: () => void;
   /** Work AI started here that is still going; "Stop AI work" shows only while there is some. */
   aiWork: number;
   onStopAiWork: () => void;
@@ -37,10 +44,15 @@ export function WorkspaceMenu({ name, point, onOpenChange, actions }: {
   onOpenChange: (open: boolean) => void;
   actions: WorkspaceMenuActions;
 }) {
+  const lastSavedGroup = actions.savedAt
+    ? t("Last saved {time}", { time: formatSavedWhen(actions.savedAt).label })
+    : undefined;
   const items: TxMenuItem[] = [
     { id: "add", label: t("Add module…"), icon: "plus", onSelect: actions.onAddModule },
-    { id: "save", label: t("Save"), icon: "download", shortcut: "Ctrl S", separated: true, disabled: actions.saveBusy, onSelect: actions.onSave },
+    { id: "save", label: t("Save"), icon: "download", shortcut: "Ctrl S", separated: true, group: lastSavedGroup, disabled: actions.saveBusy, onSelect: actions.onSave },
+    { id: "auto-save", label: t("Auto-save"), icon: "clock", checked: actions.autoSave, onSelect: actions.onToggleAutoSave },
     { id: "rename", label: t("Rename…"), icon: "edit", disabled: actions.saveBusy, onSelect: actions.onRename },
+    ...(actions.canDuplicate ? [{ id: "duplicate", label: t("Duplicate"), icon: "copy" as const, disabled: actions.saveBusy || actions.duplicateBusy, onSelect: actions.onDuplicate }] : []),
     { id: "folder", label: t("Folder…"), icon: "folder", onSelect: actions.onFolder },
     { id: "ai", label: t("Copy AI connection address"), icon: "copy", onSelect: actions.onCopyAiAddress },
     ...(actions.aiWork > 0 ? [{ id: "stop-ai", label: t("Stop AI work"), icon: "stop" as const, hint: String(actions.aiWork), onSelect: actions.onStopAiWork }] : []),
@@ -106,15 +118,17 @@ function savedWhen(value: string | null): string {
   return date.toLocaleDateString(intlLocale(), { month: "short", day: "numeric" });
 }
 
-export function WorkspaceLauncher({ saved, phase, error, onRetry, onNew, onOpen, onRename, onDelete, external }: {
+export function WorkspaceLauncher({ saved, phase, error, onRetry, onNew, onOpen, onDuplicate, onRename, onDelete, duplicateBusy, external }: {
   saved: ShellSavedWorkspace[];
   phase: "loading" | "ready" | "error";
   error: string | null;
   onRetry: () => void;
   onNew: () => void;
   onOpen: (item: ShellSavedWorkspace) => void;
+  onDuplicate: (item: ShellSavedWorkspace) => void;
   onRename: (item: ShellSavedWorkspace) => void;
   onDelete: (item: ShellSavedWorkspace) => void;
+  duplicateBusy?: boolean;
   /** Lets the command palette open this box. */
   external?: { open: boolean; onOpenChange: (open: boolean) => void };
 }) {
@@ -143,18 +157,24 @@ export function WorkspaceLauncher({ saved, phase, error, onRetry, onNew, onOpen,
           <TxButton size="sm" onClick={onRetry}>{t("Retry")}</TxButton>
         </div>}
         {saved.length > 0 && shown.length === 0 && <div className="talyx-launcher-state">{t("Nothing matches “{query}”.", { query: query.trim() })}</div>}
-        {shown.map(item => <TxButton key={item.id} variant="row" role="listitem" className="talyx-launcher-row"
-          title={item.name}
-          onClick={() => act(() => onOpen(item))}
-          onContextMenu={event => { event.preventDefault(); setMenu({ item, x: event.clientX, y: event.clientY }); }}>
-          <span className="talyx-launcher-name">{item.name}</span>
-          <span className="talyx-launcher-when">{item.open ? t("Open") : savedWhen(item.savedAt)}</span>
-        </TxButton>)}
+        {shown.map(item => <div key={item.id} role="listitem" className="talyx-launcher-item">
+          <TxButton variant="row" className="talyx-launcher-row"
+            title={item.name}
+            onClick={() => act(() => onOpen(item))}
+            onContextMenu={event => { event.preventDefault(); setMenu({ item, x: event.clientX, y: event.clientY }); }}>
+            <span className="talyx-launcher-name">{item.name}</span>
+            <span className="talyx-launcher-when">{item.open ? t("Open") : savedWhen(item.savedAt)}</span>
+          </TxButton>
+          <TxIconButton size="sm" icon="copy" className="talyx-launcher-dup" disabled={duplicateBusy}
+            label={t("Duplicate {name}", { name: item.name })}
+            onClick={() => act(() => onDuplicate(item))} />
+        </div>)}
       </div>
     </TxPopover>
     <TxContextMenu open={menu !== null} onOpenChange={value => { if (!value) setMenu(null); }} point={menu ?? { x: 0, y: 0 }}
       label={menu ? t("{name} actions", { name: menu.item.name }) : t("Workspace actions")} items={menu ? [
         { id: "open", label: menu.item.open ? t("Go to") : t("Open"), onSelect: () => act(() => onOpen(menu.item)) },
+        { id: "duplicate", label: t("Duplicate"), icon: "copy", disabled: duplicateBusy, onSelect: () => act(() => onDuplicate(menu.item)) },
         { id: "rename", label: t("Rename…"), icon: "edit", separated: true, onSelect: () => act(() => onRename(menu.item)) },
         { id: "delete", label: t("Delete…"), icon: "trash", tone: "danger", onSelect: () => act(() => onDelete(menu.item)) },
       ] : []} />
@@ -184,11 +204,12 @@ export function ShellConfirm({ open, title, children, confirm, busy, disabled, o
 }
 
 /** Naming a workspace: saving it the first time ("Save as") or renaming it. */
-export function ShellNameDialog({ open, mode, value, busy, onValue, onCancel, onCommit }: {
+export function ShellNameDialog({ open, mode, value, busy, error, onValue, onCancel, onCommit }: {
   open: boolean;
   mode: "save" | "rename";
   value: string;
   busy?: boolean;
+  error?: string | null;
   onValue: (value: string) => void;
   onCancel: () => void;
   onCommit: () => void;
@@ -198,7 +219,7 @@ export function ShellNameDialog({ open, mode, value, busy, onValue, onCancel, on
       <TxButton disabled={busy} onClick={onCancel}>{t("Cancel")}</TxButton>
       <TxButton variant="primary" loading={busy} disabled={!value.trim()} onClick={onCommit}>{mode === "save" ? t("Save") : t("Rename")}</TxButton>
     </>}>
-    <TxField label={t("Name")}>
+    <TxField label={t("Name")} error={error ?? undefined}>
       <TxInput aria-label={t("Workspace name")} autoFocus autoComplete="off" spellCheck={false} disabled={busy} value={value}
         onChange={event => onValue(event.target.value)} onFocus={event => event.currentTarget.select()}
         onKeyDown={event => { if (event.key === "Enter" && value.trim()) { event.preventDefault(); onCommit(); } }} />

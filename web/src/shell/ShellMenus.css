@@ -21,8 +21,14 @@
 .talyx-launcher-list > .tx-btn[data-variant="row"] { flex: none; min-height: calc(var(--tx-control) + var(--tx-space-half)); align-items: center; }
 .talyx-launcher-new { color: var(--tx-text); }
 .talyx-launcher-new svg { width: var(--tx-icon-sm); height: var(--tx-icon-sm); color: var(--tx-text-2); }
+.talyx-launcher-new + .talyx-launcher-item,
 .talyx-launcher-new + .tx-btn { margin-top: var(--tx-space-1); position: relative; }
+.talyx-launcher-new + .talyx-launcher-item::before,
 .talyx-launcher-new + .tx-btn::before { content: ""; position: absolute; top: calc(-1 * var(--tx-space-half) - var(--tx-hairline)); left: var(--tx-space-2); right: var(--tx-space-2); height: var(--tx-hairline); background: var(--tx-white-07); }
+.talyx-launcher-item { display: flex; align-items: center; gap: var(--tx-space-half); flex: none; min-width: 0; }
+.talyx-launcher-item > .talyx-launcher-row { flex: 1; min-width: 0; min-height: calc(var(--tx-control) + var(--tx-space-half)); align-items: center; }
+.talyx-launcher-dup { opacity: 0; transition: opacity var(--tx-fast) var(--tx-ease); }
+.talyx-launcher-item:is(:hover, :focus-within) .talyx-launcher-dup { opacity: 1; }
 .talyx-launcher-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--tx-text); }
 .talyx-launcher-when { flex: none; padding-left: var(--tx-space-3); color: var(--tx-text-3); font-size: var(--tx-size-xs); font-variant-numeric: tabular-nums; }
 .talyx-launcher-row:disabled .talyx-launcher-name { color: var(--tx-text-3); }

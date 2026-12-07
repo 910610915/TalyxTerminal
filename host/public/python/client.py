@@ -250,6 +250,10 @@ class PlatformClient:
         """Open a workspace: a new one, one by its workspaceId, or a saved one by snapshotId; the window shows it. Returns the result."""
         return await self.ctx.call("platform.workspace.open", input, workspace=workspace)
 
+    async def workspace_rollback_save(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Restore the prior workspace snapshot after a failed module save, or remove an unfinished first-save snapshot. Returns the result."""
+        return await self.ctx.call("platform.workspace.rollback_save", input, workspace=workspace)
+
     async def workspace_save(self, input: dict, *, workspace: str | None = None) -> Any:
         """Save the calling workspace's state (the window's layout and panels) under a name; a workspace has one saved Returns the result."""
         return await self.ctx.call("platform.workspace.save", input, workspace=workspace)

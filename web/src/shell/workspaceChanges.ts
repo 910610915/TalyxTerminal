@@ -17,6 +17,7 @@ export interface WorkspaceState {
   /** The saved record it was opened from or last saved to. */
   snapshotId: string | null;
   snapshotRevision: string | null;
+  lastSavedAt?: string | null;
   name: string;
   panels: ShellPanel[];
   activePanelId: string | null;
@@ -34,31 +35,84 @@ export function change(workspace: WorkspaceState, patch: Partial<WorkspaceState>
 }
 
 /** After a save that captured the workspace at `captured` changes: later changes stay unsaved. */
-export function savedAt(workspace: WorkspaceState, captured: number, receipt: { snapshotId: string; revision: string }): WorkspaceState {
-  return { ...workspace, snapshotId: receipt.snapshotId, snapshotRevision: receipt.revision, savedChanges: captured };
+export function savedAt(workspace: WorkspaceState, captured: number, receipt: { snapshotId: string; revision: string; savedAt?: string }): WorkspaceState {
+  return {
+    ...workspace,
+    snapshotId: receipt.snapshotId,
+    snapshotRevision: receipt.revision,
+    ...(receipt.savedAt !== undefined ? { lastSavedAt: receipt.savedAt } : {}),
+    savedChanges: captured,
+  };
 }
 
-type Receipt = { snapshotId: string; revision: string };
+type Receipt = { snapshotId: string; revision: string; savedAt?: string };
+type RestoredSnapshot = { snapshotId: string | null; revision: string | null; savedAt?: string | null };
 type Commit = (update: (latest: WorkspaceState) => WorkspaceState) => void;
 
-/** Save: the platform writes the saved state, then each module persists what the save captured. What the platform
-    wrote is this workspace's saved state from then on, even when a module then fails: Save again goes over it. The
-    workspace counts as saved only when both are done. */
-export async function saveWorkspace(commit: Commit, captured: number, write: () => Promise<Receipt>,
-  modulesSaved: (receipt: Receipt) => Promise<void>): Promise<Receipt> {
+/** Key identifying a rolled-back save receipt so late async `saved` events for it are ignored. */
+export function rolledBackKey(snapshotId: string, revision: string): string {
+  return `${snapshotId}:${revision}`;
+}
+
+/** Save: the platform writes the saved state, then each module persists what the save captured. When `rollback` is
+    provided and any module save fails, the platform restores the prior snapshot (or removes an unfinished first-save
+    snapshot) so disk layout and module state stay aligned while the workspace remains unsaved for retry. */
+export async function saveWorkspace(
+  commit: Commit,
+  captured: number,
+  write: () => Promise<Receipt>,
+  modulesSaved: (receipt: Receipt) => Promise<void>,
+  rollback?: (receipt: Receipt) => Promise<RestoredSnapshot>,
+  rolledBack?: Set<string>,
+): Promise<Receipt> {
   const receipt = await write();
+  rolledBack?.delete(rolledBackKey(receipt.snapshotId, receipt.revision));
   commit(latest => ({ ...latest, snapshotId: receipt.snapshotId, snapshotRevision: receipt.revision }));
-  await modulesSaved(receipt);
+  try {
+    await modulesSaved(receipt);
+  } catch (error) {
+    if (rollback) {
+      const restored = await rollback(receipt).catch(() => null);
+      if (restored !== null) {
+        rolledBack?.add(rolledBackKey(receipt.snapshotId, receipt.revision));
+        commit(latest => ({
+          ...latest,
+          snapshotId: restored.snapshotId,
+          snapshotRevision: restored.revision,
+          lastSavedAt: restored.savedAt ?? null,
+        }));
+      }
+    }
+    throw error;
+  }
   commit(latest => savedAt(latest, captured, receipt));
   return receipt;
 }
 
-/** A saved state written or renamed from any window. */
-export type SavedChange = { kind: "saved"; snapshotId: string; name: string; revision: string };
+/** A saved state written, renamed, or rolled back from any window. */
+export type SavedChange = {
+  kind: "saved";
+  snapshotId: string | null;
+  name?: string | null;
+  revision: string | null;
+  savedAt?: string | null;
+};
 
-export function followSaved(workspace: WorkspaceState, saved: SavedChange): WorkspaceState {
-  if (workspace.snapshotRevision === saved.revision && workspace.name === saved.name) return workspace;
-  return change(workspace, { snapshotId: saved.snapshotId, snapshotRevision: saved.revision, name: saved.name }, { derived: true });
+export function followSaved(
+  workspace: WorkspaceState,
+  saved: SavedChange,
+  rolledBack?: ReadonlySet<string>,
+): WorkspaceState {
+  if (saved.snapshotId !== null && saved.revision !== null && rolledBack?.has(rolledBackKey(saved.snapshotId, saved.revision))) {
+    return workspace;
+  }
+  if (workspace.snapshotId === saved.snapshotId && workspace.snapshotRevision === saved.revision) return workspace;
+  return change(workspace, {
+    snapshotId: saved.snapshotId,
+    snapshotRevision: saved.revision,
+    ...(saved.name != null ? { name: saved.name } : {}),
+    ...(saved.savedAt !== undefined ? { lastSavedAt: saved.savedAt } : {}),
+  }, { derived: true });
 }
 
 /** A panel that never mounted leaves; when nothing else changed meanwhile, so does the change that added it. */

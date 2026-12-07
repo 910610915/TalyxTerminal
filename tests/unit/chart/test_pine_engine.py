@@ -114,22 +114,26 @@ def test_interleaved_instances_equal_their_full_recompute(tmp_path, monkeypatch)
             live.append((key, name, params, collector))
         for _, _, _, collector in live:
             await collector.wait(1)
-        expected = 1
         for index in range(20):
             for key, rows, start in (("a", a_rows, 3000), ("b", b_rows, 2500)):
                 for tick in ticks(rows[start + index], 4, rng):
                     engine.bar(key, tick, False)
                 engine.bar(key, rows[start + index], True)
-            expected += 5
-        for _, _, _, collector in live:
-            await collector.wait(expected)
+        expected_closed = {"a": len(a_rows), "b": len(b_rows)}
+        for key, _, _, collector in live:
+            while len(collector.rows()[0]) < expected_closed[key]:
+                collector.event.clear()
+                await asyncio.wait_for(collector.event.wait(), 60)
         # A forming bar after the last closed one, then the reference: a fresh instance per key.
         forming = {"a": ticks(a_rows[-1], 1, rng)[0] | {"time": a_rows[-1]["time"] + 60_000},
                    "b": ticks(b_rows[-1], 1, rng)[0] | {"time": b_rows[-1]["time"] + 60_000}}
         for key in ("a", "b"):
             engine.bar(key, forming[key], False)
-        for _, _, _, collector in live:
-            await collector.wait(expected + 1)
+        for key, _, _, collector in live:
+            while not (collector.items and collector.items[-1]["op"] == "update"
+                       and collector.items[-1]["time"][0] == forming[key]["time"]):
+                collector.event.clear()
+                await asyncio.wait_for(collector.event.wait(), 60)
         reference = PineEngine(tmp_path / "logs2")
         reference.set_series("a", SYMINFO, columns(a_rows), forming["a"])
         reference.set_series("b", SYMINFO, columns(b_rows), forming["b"])

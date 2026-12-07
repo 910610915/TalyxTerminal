@@ -212,6 +212,7 @@ class WorkspaceChange(Model):
     snapshotId: str | None = None
     name: str | None = None
     revision: str | None = None
+    savedAt: str | None = None
 
 
 class Shown(Model):
@@ -305,6 +306,18 @@ class Saved(Model):
     revision: str
 
 
+class RollbackSaveInput(Model):
+    snapshotId: str
+    revision: str
+
+
+class RollbackSaveOutput(Model):
+    snapshotId: str | None
+    revision: str | None
+    savedAt: str | None
+    name: str | None
+
+
 class Copied(Saved):
     name: str
 
@@ -391,6 +404,13 @@ async def workspace_save(input: SaveInput, call) -> Saved:
     """Save the calling workspace's state (the window's layout and panels) under a name; a workspace has one saved
     state, saved over with snapshotId and the revision read. Saved from no workspace, it is a new workspace's."""
     return await s.HOST.workspaces.save(input.model_dump(exclude_unset=True), call.caller["workspaceId"])
+
+
+@module.action("workspace.rollback_save", effects=["write"], callers=["user"],
+               errors=["conflict", "not_found"])
+async def workspace_rollback_save(input: RollbackSaveInput, call) -> RollbackSaveOutput:
+    """Restore the prior workspace snapshot after a failed module save, or remove an unfinished first-save snapshot."""
+    return await s.HOST.workspaces.rollback_save(input.snapshotId, input.revision)
 
 
 @module.action("workspace.load", effects=["read"], examples=[{"snapshotId": "saved-research"}])
@@ -688,6 +708,8 @@ class SettingsChange(Model):
 
 
 # The platform's own settings: General in the settings window.
+module.setting("autoSaveWorkspaces", bool, False, title="Auto-save workspaces", global_only=True, group="General",
+               description="Automatically save changes in named workspaces after a brief pause.")
 module.setting("language", Literal["en", "zh-CN"], "en", title="Language", global_only=True, group="Appearance",
                options={"en": "English", "zh-CN": "简体中文"},
                description="The language of TALYX's words. Windows reload to change it; unsaved work is kept.")

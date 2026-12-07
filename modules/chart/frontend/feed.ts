@@ -20,6 +20,8 @@ type BarsItem = Extract<ChartItem, { type: "bars" }>;
 type IndicatorItem = Extract<ChartItem, { type: "indicator" }>;
 type ComparisonItem = Extract<ChartItem, { type: "comparison" }>;
 
+export const MAX_BARS = 30_000;
+
 export class ChartFeed {
   lastReceivedAt: number | null = null;
   bars: Bars = emptyBars();
@@ -74,6 +76,7 @@ export class ChartFeed {
       for (const data of this.indicators.values()) {
         for (const columns of [data.values, data.colors]) for (const id in columns) columns[id] = moved(columns[id], places);
         data.drawings = null;
+        data.barIndexOffset = 0;
       }
       for (const data of this.comparisons.values()) data.value = moved(data.value, places);
       this.forming = null;
@@ -98,8 +101,24 @@ export class ChartFeed {
         if (rows.time[index] < lastClosed) continue;
         putBar(this.bars, barAt(rows, index));
       }
+      let trimmed = false;
+      const drop = this.bars.time.length - MAX_BARS;
+      if (drop > 0) {
+        for (const col of [this.bars.time, this.bars.closeTime, this.bars.open, this.bars.high, this.bars.low, this.bars.close, this.bars.volume]) {
+          col.splice(0, drop);
+        }
+        for (const data of this.indicators.values()) {
+          for (const col of Object.values(data.values)) col.splice(0, drop);
+          for (const col of Object.values(data.colors)) col.splice(0, drop);
+          data.barIndexOffset = (data.barIndexOffset ?? 0) + drop;
+        }
+        for (const data of this.comparisons.values()) data.value.splice(0, drop);
+        this.hasMoreBefore = true;
+        this.limitReached = true;
+        trimmed = true;
+      }
       this.applyForming();
-      insertedBeforeForming = hadForming && this.hasForming;
+      insertedBeforeForming = trimmed || (hadForming && this.hasForming);
     }
     this.emit({ kind: "bars", replace: item.op === "replace" || insertedBeforeForming || !wasComplete && this.completeWindow });
   }
@@ -125,7 +144,7 @@ export class ChartFeed {
     this.hasForming = false;
     this.bars = emptyBars();
     this.hasMoreBefore = false; this.limitReached = false; this.loaded = false;
-    for (const data of this.indicators.values()) Object.assign(data, { meta: [], values: {}, colors: {}, drawings: null, received: false });
+    for (const data of this.indicators.values()) Object.assign(data, { meta: [], values: {}, colors: {}, drawings: null, barIndexOffset: 0, received: false });
     for (const data of this.comparisons.values()) data.value = [];
     this.emit({ kind: "bars", replace: true });
   }
@@ -147,6 +166,7 @@ export class ChartFeed {
       // Every replace names behindChart and noScale; rows without a replace before them have no meta, so they draw nothing.
       let values = item.values;
       let colors = item.colors;
+      let barIndexOffset = item.barIndexOffset ?? 0;
       const barCount = this.bars.time.length;
       if (
         barCount > 0
@@ -157,16 +177,20 @@ export class ChartFeed {
         const alignedColors: Record<string, unknown[]> = {};
         for (const id of Object.keys(item.values)) alignedValues[id] = new Array(barCount).fill(null);
         for (const id of Object.keys(item.colors)) alignedColors[id] = new Array(barCount).fill("na");
+        let shift: number | null = null;
         for (let row = 0; row < item.time.length; row++) {
           const index = this.rowOf(item.time[row]);
           if (index < 0) continue;
+          if (shift === null) shift = row - index;
           for (const [id, col] of Object.entries(item.values)) alignedValues[id][index] = col[row];
           for (const [id, col] of Object.entries(item.colors)) alignedColors[id][index] = col[row];
         }
+        if (shift !== null) barIndexOffset += shift;
         values = alignedValues;
         colors = alignedColors;
       }
       const next = { meta: item.meta ?? data?.meta ?? [], values, colors, drawings: item.drawings ?? null,
+        barIndexOffset,
         behindChart: item.behindChart ?? data?.behindChart ?? false, noScale: item.noScale ?? data?.noScale ?? false,
         received: true };
       // In place, so an indicator view built on this object sees the new rows when it rebuilds.
@@ -188,6 +212,9 @@ export class ChartFeed {
       for (const [id, colors] of Object.entries(item.colors)) (data.colors[id] ??= [])[index] = colors[row];
     }
     if (!applied && !item.meta && !item.drawings && !item.drawingChanges) return;
+    if (item.barIndexOffset !== undefined && item.barIndexOffset > (data.barIndexOffset ?? 0)) {
+      data.barIndexOffset = item.barIndexOffset;
+    }
     if (item.meta) data.meta = item.meta;
     if (item.drawings) data.drawings = item.drawings;
     if (item.drawingChanges && data.drawings) data.drawings = withDrawingChanges(data.drawings, item.drawingChanges);
@@ -219,6 +246,14 @@ export class ChartFeed {
   }
 
   dropIndicator(id: string): void { this.indicators.delete(id); }
+
+  /** Clear frozen indicator output when it enters a terminal error state and notify listeners to repaint. */
+  clearIndicator(id: string): void {
+    const data = this.indicators.get(id);
+    if (!data) return;
+    Object.assign(data, { meta: [], values: {}, colors: {}, drawings: null, barIndexOffset: 0, received: false });
+    this.emit({ kind: "indicator", id, rebuild: true, drawings: true, from: 0 });
+  }
 
   /** Rows line up one to one with the bars; binary search avoids O(N^2) on chunked 30k-bar replaces (-1 if stale/out-of-window). */
   private rowOf(time: number): number {

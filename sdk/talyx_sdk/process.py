@@ -453,6 +453,13 @@ class ModuleProcess:
         self.activities: dict[str, Activity] = {}
         self.extension_watchers: dict[str, list[Callable]] = {}
         self.codecs: dict[int, Codec] = {}
+        self._bg_tasks: set[asyncio.Task] = set()
+
+    def _spawn(self, coro: Any) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     def next_id(self) -> str:
         return f"m{next(self.ids)}"
@@ -538,19 +545,19 @@ class ModuleProcess:
                 error = ContractError.from_dict(envelope["err"]) if envelope.get("err") else None
                 subscription.queue.put_nowait(("end", error, None))
         elif kind == "stop_workspace":
-            asyncio.create_task(self._stop_workspace(envelope))
+            self._spawn(self._stop_workspace(envelope))
         elif kind == "stop_activities":
-            asyncio.create_task(self._stop_activities(envelope))
+            self._spawn(self._stop_activities(envelope))
         elif kind == "copy_workspace":
-            asyncio.create_task(self._copy_workspace(envelope))
+            self._spawn(self._copy_workspace(envelope))
         elif kind in ("list_changes", "revert_changes"):
-            asyncio.create_task(self._changes(envelope))
+            self._spawn(self._changes(envelope))
         elif kind == "delete_workspace":
-            asyncio.create_task(self._delete_workspace(envelope))
+            self._spawn(self._delete_workspace(envelope))
         elif kind == "extensions_changed":
             payload = wire.decode(body)
             for callback in list(self.extension_watchers.get(envelope["point"], [])):
-                asyncio.create_task(self._run_extension_watcher(callback, payload))
+                self._spawn(self._run_extension_watcher(callback, payload))
         elif kind == "network_policy":
             from . import network
             try:

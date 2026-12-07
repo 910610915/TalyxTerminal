@@ -28,6 +28,7 @@ class Watchlists:
         self.market = market
         self._cache: dict[str, dict[str, dict[str, Any]]] = {}
         self._tasks: dict[str, tuple[Any, asyncio.Task]] = {}
+        self._closing_tasks: set[asyncio.Task] = set()
         self.changed: list[Callable[[str, str], None]] = []
 
     def all(self, workspace: str) -> list[dict[str, Any]]:
@@ -92,39 +93,53 @@ class Watchlists:
             return
 
         async def run() -> None:
-            sub = None
+            delays = (0.5, 1.0, 2.0, 4.0, 8.0, 10.0)
+            attempt = 0
             try:
-                sub = await self.market.ctx.subscribe("market.watchlists", {}, workspace=workspace)
-                self._tasks[workspace] = (sub, asyncio.current_task())
-                async for item in sub:
-                    kind = item.get("type")
-                    if kind == "snapshot":
-                        prev_ids = set(self._cache.get(workspace, {}))
-                        next_map = {wl["id"]: wl for wl in item.get("watchlists", [])}
-                        self._cache[workspace] = next_map
-                        for wl_id in prev_ids | set(next_map):
-                            self._notify(workspace, wl_id)
-                    elif kind == "watchlist":
-                        wl = item["value"]
-                        self._cache.setdefault(workspace, {})[wl["id"]] = wl
-                        self._notify(workspace, wl["id"])
-                    elif kind == "watchlist_removed":
-                        wl_id = item["id"]
-                        self._cache.setdefault(workspace, {}).pop(wl_id, None)
-                        self._notify(workspace, wl_id)
-            except asyncio.CancelledError:
-                raise
-            except ContractError as exc:
-                if (exc.code, exc.message) != ("unavailable", "TALYX is closing"):
-                    LOG.warning("Market watchlists stream for %s stopped: %s", workspace, exc.message)
-            except Exception:  # noqa: BLE001 - background subscription must not crash Chart
-                LOG.exception("Market watchlists stream for %s failed", workspace)
-            finally:
-                if sub is not None:
+                while True:
+                    sub = None
                     try:
-                        await sub.close()
-                    except (ContractError, OSError, RuntimeError) as exc:
-                        LOG.debug("Closing watchlists stream for %s: %s", workspace, exc)
+                        sub = await self.market.ctx.subscribe("market.watchlists", {}, workspace=workspace)
+                        self._tasks[workspace] = (sub, asyncio.current_task())
+                        async for item in sub:
+                            attempt = 0
+                            kind = item.get("type")
+                            if kind == "snapshot":
+                                prev_ids = set(self._cache.get(workspace, {}))
+                                next_map = {wl["id"]: wl for wl in item.get("watchlists", [])}
+                                self._cache[workspace] = next_map
+                                for wl_id in prev_ids | set(next_map):
+                                    self._notify(workspace, wl_id)
+                            elif kind == "watchlist":
+                                wl = item["value"]
+                                self._cache.setdefault(workspace, {})[wl["id"]] = wl
+                                self._notify(workspace, wl["id"])
+                            elif kind == "watchlist_removed":
+                                wl_id = item["id"]
+                                self._cache.setdefault(workspace, {}).pop(wl_id, None)
+                                self._notify(workspace, wl_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except ContractError as exc:
+                        if (exc.code, exc.message) == ("unavailable", "TALYX is closing"):
+                            break
+                        LOG.warning("Market watchlists stream for %s stopped: %s", workspace, exc.message)
+                    except Exception:  # noqa: BLE001 - background subscription must not crash Chart
+                        LOG.exception("Market watchlists stream for %s failed", workspace)
+                    finally:
+                        if sub is not None:
+                            try:
+                                await sub.close()
+                            except (ContractError, OSError, RuntimeError) as exc:
+                                LOG.debug("Closing watchlists stream for %s: %s", workspace, exc)
+                    current = self._tasks.get(workspace)
+                    if current is None or current[1] is not asyncio.current_task():
+                        break
+                    self._tasks[workspace] = (None, asyncio.current_task())
+                    delay = delays[min(attempt, len(delays) - 1)]
+                    attempt += 1
+                    await asyncio.sleep(delay)
+            finally:
                 current = self._tasks.get(workspace)
                 if current is not None and current[1] is asyncio.current_task():
                     self._tasks.pop(workspace, None)
@@ -139,7 +154,9 @@ class Watchlists:
             sub, task = entry
             task.cancel()
             if sub is not None:
-                asyncio.ensure_future(sub.close())
+                closing = asyncio.ensure_future(sub.close())
+                self._closing_tasks.add(closing)
+                closing.add_done_callback(self._closing_tasks.discard)
 
     async def close(self) -> None:
         entries = list(self._tasks.values())
@@ -149,5 +166,7 @@ class Watchlists:
             task.cancel()
             if sub is not None:
                 await sub.close()
-        if entries:
-            await asyncio.gather(*(task for _, task in entries), return_exceptions=True)
+        pending = [task for _, task in entries] + list(self._closing_tasks)
+        self._closing_tasks.clear()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)

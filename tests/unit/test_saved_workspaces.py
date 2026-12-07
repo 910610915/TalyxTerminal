@@ -138,11 +138,11 @@ def test_the_window_holding_a_workspace_hears_its_saved_state_written_renamed_an
         assert (await opened)["kind"] == "opened"
         first = await store.save({"name": "Desk", "workspace": {"n": 1}}, workspace)
         assert await anext(changes) == {"kind": "saved", "workspaceId": workspace, "snapshotId": first["snapshotId"],
-                                        "name": "Desk", "revision": first["revision"]}
+                                        "name": "Desk", "revision": first["revision"], "savedAt": first["savedAt"]}
         renamed = await store.save({"name": "Desk 2", "workspace": {"n": 1}, "snapshotId": first["snapshotId"],
                                     "expectedRevision": first["revision"]}, None)
         assert await anext(changes) == {"kind": "saved", "workspaceId": workspace, "snapshotId": first["snapshotId"],
-                                        "name": "Desk 2", "revision": renamed["revision"]}
+                                        "name": "Desk 2", "revision": renamed["revision"], "savedAt": renamed["savedAt"]}
         await store.delete(first["snapshotId"], renamed["revision"], AsyncMock())
         assert await anext(changes) == {"kind": "closed", "workspaceId": workspace}
         assert store.list_open() == []

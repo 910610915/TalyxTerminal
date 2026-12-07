@@ -224,7 +224,7 @@
    ]
   },
   "write_alert": {
-   "description": "Create and manage alerts. They watch while the workspace is open, on realtime bars only. op=create {target,\nconditions, frequency, expiresAt, message, name, channels}: target {chartId} (that chart's series), {symbol,\ntimeframe} or {watchlistId, timeframe}; up to 5 conditions that must all hold: {left, op, right} with operands\nprice, indicator, drawing (a chart's drawing; not on watchlists), value; channel ops take a\nchannel drawing or right and right2; moving ops take left, amount and bars; triggered takes an alertcondition.\nfrequency once (default), once_per_bar, once_per_bar_close, once_per_minute. op=update at its revision merges:\nthe fields given replace, null clears an optional one, the rest stay; op=pause, op=resume (also retries a failed\none) at its revision; op=delete.",
+   "description": "Create and manage alerts. They watch while the workspace is open, on realtime bars only. op=create {target,\nconditions, frequency, expiresAt, message, name, channels}: target {chartId} (that chart's series), {symbol,\ntimeframe} or {watchlistId, timeframe}; up to 5 conditions that must all hold: {left, op, right} with operands\nprice, indicator, drawing (a chart's drawing; not on watchlists), value; channel ops take a\nchannel drawing or right and right2; moving ops take left, amount and bars; triggered takes an alertcondition.\nfrequency once (default), once_per_bar, once_per_bar_close, once_per_minute. op=update at its revision merges:\nthe fields given replace, null clears an optional one, the rest stay; op=pause, op=resume (also retries a failed\none) at its revision; op=delete; op=clear_log clears the workspace alert log (or one firingId).",
    "effects": [
     "write",
     "delete"
@@ -260,6 +260,11 @@
        "delete"
       ],
       "target": "operation.alertId"
+     },
+     "clear_log": {
+      "effects": [
+       "delete"
+      ]
      }
     }
    },
@@ -532,6 +537,16 @@
    },
    "default": true
   },
+  "alertMobile": {
+   "title": "Push via channels",
+   "description": "Whether a new alert pushes to configured notification channels; each alert can change it.",
+   "globalOnly": false,
+   "group": "New alerts",
+   "schema": {
+    "type": "boolean"
+   },
+   "default": false
+  },
   "alertSoundId": {
    "title": "Alert sound",
    "description": "Default sound played when an alert fires; each alert can pick a built-in or custom sound.",
@@ -663,6 +678,34 @@
     }
    },
    "title": "AlertChannels",
+   "type": "object"
+  },
+  "AlertClearLog": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "clear_log",
+     "title": "Op",
+     "type": "string"
+    },
+    "firingId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Firingid"
+    }
+   },
+   "required": [
+    "op"
+   ],
+   "title": "AlertClearLog",
    "type": "object"
   },
   "AlertCondition": {
@@ -3297,6 +3340,9 @@
       },
       {
        "$ref": "#/$defs/AlertDelete"
+      },
+      {
+       "$ref": "#/$defs/AlertClearLog"
       }
      ],
      "title": "Operation"

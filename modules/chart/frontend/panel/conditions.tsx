@@ -151,10 +151,11 @@ function OperandPick({ label, sources, value, onChange, allowValue }: { label: s
 export function ConditionFields({ condition, sources, last, onChange }: { condition: Condition; sources: Sources; last: number; onChange(condition: Condition): void }) {
   const shape = OPS.find(item => item.op === condition.op)!;
   const firing = condition.left.kind === "alertcondition";
+  const isDrawingLeft = condition.left.kind === "drawing";
   const set = (change: Partial<Condition>) => onChange({ ...condition, ...change });
   const setLeft = (left: Operand) => {
     if (left.kind === "alertcondition") onChange({ left, op: "triggered", right: null, right2: null, amount: null, bars: null });
-    else if (firing) onChange({ left, op: "crossing", right: { kind: "value", value: last }, right2: null, amount: null, bars: null });
+    else if (firing || (left.kind === "drawing" && shape.amount)) onChange({ left, op: "crossing", right: { kind: "value", value: last }, right2: null, amount: null, bars: null });
     else set({ left });
   };
   const setOp = (op: ConditionOp) => {
@@ -166,7 +167,7 @@ export function ConditionFields({ condition, sources, last, onChange }: { condit
   return <div className="chart-condition">
     <OperandPick label={t("Source")} sources={sources} value={condition.left} onChange={setLeft} allowValue={false} />
     <TxSelect aria-label={t("Operator")} value={condition.op} onChange={event => setOp(event.target.value as ConditionOp)}>
-      {OPS.filter(item => (item.op === "triggered") === firing).map(item => <option key={item.op} value={item.op}>{item.label}</option>)}
+      {OPS.filter(item => (item.op === "triggered") === firing && !(isDrawingLeft && item.amount)).map(item => <option key={item.op} value={item.op}>{item.label}</option>)}
     </TxSelect>
     {shape.right >= 1 && <OperandPick label={shape.right === 2 ? t("Upper bound") : t("Against")} sources={sources} value={condition.right ?? null} onChange={right => set({ right })} allowValue />}
     {shape.right === 2 && <OperandPick label={t("Lower bound")} sources={sources} value={condition.right2 ?? null} onChange={right2 => set({ right2 })} allowValue />}

@@ -3,6 +3,7 @@
 import contextlib
 import ctypes
 import json
+import logging
 import os
 import queue
 import socket
@@ -31,6 +32,7 @@ from .frame import ICON, Frame
 from .instance import DesktopActivation
 
 ROOT = Path(__file__).resolve().parents[2]
+log = logging.getLogger("talyx.desktop")
 ADAPTER = Path(__file__).with_name("adapter.js").read_text(encoding="utf8")
 # Below this the top bar and a workspace of a few panels no longer fit.
 MIN_SIZE = (960, 600)
@@ -180,10 +182,56 @@ class WindowState:
         self.frame = None
         self.listening = False
         self.js_lock = threading.Lock()
+        self._maximized_lock = threading.Lock()
+        self._pending_maximized: bool | None = None
+        self._maximized_dispatching = False
 
     def js(self, script):
         with self.js_lock:
             return self.window.evaluate_js(script)
+
+    def notify_maximized(self, value: bool) -> None:
+        """Dispatch the window's maximized state to WebView2 off the UI/event thread so a suspended renderer never
+        blocks restoring visibility."""
+        if not self.ready:
+            return
+        with self._maximized_lock:
+            self._pending_maximized = bool(value)
+            if self._maximized_dispatching:
+                return
+            self._maximized_dispatching = True
+
+        def deliver() -> None:
+            released = False
+            try:
+                while True:
+                    with self._maximized_lock:
+                        current = self._pending_maximized
+                        self._pending_maximized = None
+                        if current is None or not self.ready:
+                            self._maximized_dispatching = False
+                            released = True
+                            return
+                    script = (
+                        "window.dispatchEvent(new CustomEvent('talyx-desktop-window',{detail:{maximized:"
+                        + json.dumps(current)
+                        + "}}))"
+                    )
+                    try:
+                        self.js(script)
+                    except Exception:
+                        log.warning("Failed to dispatch desktop window maximized state", exc_info=True)
+                        with self._maximized_lock:
+                            self._pending_maximized = None
+                            self._maximized_dispatching = False
+                            released = True
+                        return
+            finally:
+                if not released:
+                    with self._maximized_lock:
+                        self._maximized_dispatching = False
+
+        threading.Thread(target=deliver, name="desktop-window-state", daemon=True).start()
 
 
 class Desktop:
@@ -226,7 +274,11 @@ class Desktop:
                     if time.monotonic() >= deadline:
                         raise TimeoutError("The existing backend did not finish starting") from None
                     time.sleep(0.1)
-            self.bridge = Bridge(f"ws://127.0.0.1:{self.backend_port}/ws/bridge", self.data_root)
+            self.bridge = Bridge(
+                f"ws://127.0.0.1:{self.backend_port}/ws/bridge",
+                self.data_root,
+                on_reconnect=self._on_bridge_reconnect,
+            )
             return
         # --desktop: the Host applies the desktop's General settings and stops when its standard input closes.
         args = ["-B", "-X", "utf8", "-m", "host", "--desktop", "--data-dir", str(self.data_root),
@@ -278,7 +330,28 @@ class Desktop:
         self.stdout_thread.start()
         if launches.get(timeout=600) is None:
             raise RuntimeError(f"Backend exited before launch handoff: {self.backend.wait()}")
-        self.bridge = Bridge(f"ws://127.0.0.1:{self.backend_port}/ws/bridge", self.data_root)
+        self.bridge = Bridge(
+            f"ws://127.0.0.1:{self.backend_port}/ws/bridge",
+            self.data_root,
+            on_reconnect=self._on_bridge_reconnect,
+        )
+
+    def _on_bridge_reconnect(self) -> None:
+        """Re-sync desktop language/theme and open windows' state after /ws/bridge reconnects."""
+        if self.quitting:
+            return
+        with contextlib.suppress(OSError, RuntimeError, KeyError):
+            self.read_language()
+        for state in self.windows.copy():
+            if not state.ready or state.frame is None:
+                continue
+            try:
+                from System import Func, Object
+
+                maximized = bool(state.window.native.Invoke(Func[Object](state.frame.maximized)))
+            except (ImportError, OSError, RuntimeError):
+                continue
+            state.notify_maximized(maximized)
 
     def read_language(self):
         """The tray's words and initial window theme polarity, read once before creating the window and tray."""
@@ -306,12 +379,12 @@ class Desktop:
                     " f=>f.dataset.workspaceId)]"
                 )
                 if workspace_id in identities:
+                    self.bring_to_front(state)
                     state.js(
                         "window.dispatchEvent(new CustomEvent('talyx-desktop-workspace',{detail:"
                         + json.dumps(workspace_id)
                         + "}))"
                     )
-                    self.bring_to_front(state)
                     return state
         parsed = urlsplit(self.ui_url)
         query = parse_qs(parsed.query)
@@ -341,12 +414,18 @@ class Desktop:
             from System.Drawing import Size
 
             def activated(sender, event):
+                if state.frame is not None:
+                    self._apply_page_shown(state, state.frame.is_showing())
                 self._activated(state)
 
             form = state.window.native
             form.MinimumSize = Size(0, 0)
             form.Activated += activated
-            state.frame = Frame(form.Handle.ToInt64(), MIN_SIZE)
+            state.frame = Frame(
+                form.Handle.ToInt64(),
+                MIN_SIZE,
+                on_visibility=lambda showing: self._apply_page_shown(state, showing),
+            )
 
         def loaded():
             if not state.initialized:
@@ -374,59 +453,70 @@ class Desktop:
                 self.hide(state)
                 return False
 
-        def maximized_changed(value):
-            if state.ready:
-                state.js(
-                    "window.dispatchEvent(new CustomEvent('talyx-desktop-window',{detail:{maximized:"
-                    + json.dumps(value)
-                    + "}}))"
-                )
+        def on_maximized():
+            self.page_shown(state, True)
+            state.notify_maximized(True)
+
+        def on_restored():
+            self.page_shown(state, True)
+            state.notify_maximized(False)
 
         def closed():
+            state.ready = False
             self.windows.remove(state)
+
+        def on_minimized():
+            self.page_shown(state, False)
 
         state.window.events.before_show += before_show
         state.window.events.before_load += before_load
         state.window.events.loaded += loaded
         state.window.events.closing += closing
         state.window.events.closed += closed
-        state.window.events.maximized += lambda: maximized_changed(True)
-        state.window.events.restored += lambda: maximized_changed(False)
-        state.window.events.maximized += lambda: self.page_shown(state, True)
-        state.window.events.restored += lambda: self.page_shown(state, True)
-        state.window.events.minimized += lambda: self.page_shown(state, False)
+        state.window.events.maximized += on_maximized
+        state.window.events.restored += on_restored
+        state.window.events.minimized += on_minimized
         return state
 
-    def page_shown(self, state, shown):
+    def _apply_page_shown(self, state, shown: bool, *, force: bool = False) -> None:
+        """Apply WebView2 visibility on the window's UI thread.
+
+        When called from pywebview's unordered event threads (force=False), reconcile against the authoritative
+        Win32 window state so a late ``minimized`` event can never hide an already-restored window.
+        """
+        if not force and not self.hiding and state.frame is not None:
+            shown = state.frame.is_showing()
+        control = state.window.native.browser.webview
+        if control.Visible != shown:
+            control.Visible = shown
+        if shown:
+            control.Focus()  # back in front, the page has the keyboard (and Home's stone moves) at once
+
+    def page_shown(self, state, shown: bool, *, force: bool = False):
         """Minimised or in the tray, WebView2 still reports the page visible and keeps rendering it; hiding the control
         hides the page (visibilityState), so its animations and timers rest until the window is back."""
         from System import Action
 
-        def apply():
-            control = state.window.native.browser.webview
-            control.Visible = shown
-            if shown:
-                control.Focus()  # back in front, the page has the keyboard (and Home's stone moves) at once
-
         if state.frame is not None:  # the control exists once the page has first loaded
-            state.window.native.Invoke(Action(apply))
+            state.window.native.Invoke(Action(lambda: self._apply_page_shown(state, shown, force=force)))
 
     def hide(self, state):
         self.hiding = True
         try:
-            self.page_shown(state, False)
+            self.page_shown(state, False, force=True)
             state.window.hide()
         finally:
             self.hiding = False
 
     def bring_to_front(self, state):
         """Shows a window in front; a minimized one comes back as it was (a maximized one stays maximized)."""
-        from System import Action
-
+        self.page_shown(state, True)
         state.window.show()
         if state.frame is not None:  # None until the window's page first loads (it may start in the tray)
+            from System import Action
+
             state.window.native.Invoke(Action(state.frame.bring_to_front))
-        self.page_shown(state, True)
+            self.page_shown(state, True, force=True)
 
     def open_interface(self, icon=None, item=None):
         self.start_in_tray = False
@@ -506,6 +596,7 @@ class Desktop:
                         self.backend.stdin.close()
                 code = self.backend.wait(timeout=90)
                 if code != 0:
+                    log.warning("Backend exited with non-zero code %s during desktop quit", code)
                     raise RuntimeError(f"Backend exit code: {code}")
         except Exception:
             self.exit_code = 1
@@ -585,7 +676,19 @@ class Desktop:
             if self.running_mutex:
                 ctypes.windll.kernel32.CloseHandle(self.running_mutex)
                 self.running_mutex = None
-        if self.quitting and self.exit_code == 0 and self.pending_update is not None:
-            installer, version = self.pending_update
-            install.start(installer, version, update_folder(self.data_root))
+        if self.quitting and self.pending_update is not None:
+            if self.backend is None or self.backend.poll() is not None:
+                if self.exit_code != 0:
+                    log.warning(
+                        "Proceeding with pending update %s despite non-zero desktop exit code %s",
+                        self.pending_update[1],
+                        self.exit_code,
+                    )
+                installer, version = self.pending_update
+                install.start(installer, version, update_folder(self.data_root))
+            else:
+                log.error(
+                    "Skipping pending update %s because backend process is still running",
+                    self.pending_update[1],
+                )
         return self.exit_code

@@ -9,7 +9,7 @@ import { shownFormat } from "../engine/precision";
 import type { FutureBars } from "../engine/timeMap";
 import { DrawingController } from "../drawings/controller";
 import { positionUnits } from "../drawings/positionMetrics";
-import { chartAction, chartEntry, commit, selectDrawing, setAtStart, setAutoScale, setExchangeZone, setHover, setPricePointer, store, type PanelUi } from "../store";
+import { chartAction, chartEntry, commit, selectDrawing, setAtStart, setAutoScale, setExchangeZone, setHover, setPricePointer, setViewReady, store, type PanelUi } from "../store";
 import type { ChartDocument, ChartState } from "../wire";
 import { isDailyOrLonger, timeframeLabel } from "./timeframes";
 import type { FeedEvent } from "../feed";
@@ -61,6 +61,7 @@ export class ChartBinding {
   private readonly stops: (() => void)[] = [];
   private orderFlow: OrderFlowController | null = null;
   private activePane = true;
+  private awayFromLatest = false;
   private pointerInside = false;
   private pointerCrosshairActive = false;
   /** Stream items only mark what changed; the engine is touched once per frame, never inside the stream's callback. */
@@ -89,6 +90,7 @@ export class ChartBinding {
     private readonly panePositions: (rects: Map<string, PaneRect>) => void,
     private readonly eventCallbacks?: EventMarkCallbacks,
     active = true,
+    private readonly onAwayFromLatest?: (away: boolean) => void,
   ) {
     this.activePane = active;
     this.series = new BindingSeriesManager(chartId);
@@ -198,14 +200,27 @@ export class ChartBinding {
 
   // ── building ──────────────────────────────────────────────────────────
 
+  private updateAwayFromLatest(): void {
+    const away = Boolean(this.view?.isAwayFromLatest());
+    if (away !== this.awayFromLatest) {
+      this.awayFromLatest = away;
+      this.onAwayFromLatest?.(away);
+    }
+  }
+
   private teardown(): void {
     this.pointerCrosshairActive = false;
+    if (this.awayFromLatest) {
+      this.awayFromLatest = false;
+      this.onAwayFromLatest?.(false);
+    }
     this.research.clearRendered();
     this.orderFlow?.dispose(); this.orderFlow = null;
     this.eventMarks.detach(this.view);
     this.series.disposeAll();
     this.controller?.dispose(); this.controller = null;
     this.view?.dispose(); this.view = null;
+    setViewReady(this.chartId, false);
   }
 
   private zone(document: ChartDocument): { zone: string; dateOnly: boolean } {
@@ -232,6 +247,7 @@ export class ChartBinding {
       nonNegativePrice: isNonNegativeAsset(document.instrument.assetClass),
     }, feed.bars);
     this.view = view;
+    setViewReady(this.chartId, true);
     view.pointValue = positionUnits(document.instrument).pointValue;
     this.applyScale(document);
     this.applyDisplay(document);
@@ -248,11 +264,12 @@ export class ChartBinding {
     this.controller.arm(this.ui.tool);
     this.showAlerts();
     this.syncIndicators(true);
-    if (resetAfterBuild) { view.resetView(); setAutoScale(this.chartId, true); }
+    if (resetAfterBuild) { view.resetView(false); setAutoScale(this.chartId, true); }
     this.showFocus();
     this.tick();
     setAutoScale(this.chartId, true);
     this.viewSync.resend(view);
+    this.updateAwayFromLatest();
   }
 
   private wireViewEvents(view: ChartView): void {
@@ -278,6 +295,7 @@ export class ChartBinding {
     view.onVisibleRange((range, interactive) => {
       if (range && range.from < 30) this.backfill();
       setAtStart(this.chartId, range !== null && range.from < 1);
+      this.updateAwayFromLatest();
       this.viewSync.send(this.view);
       this.orderFlow?.onVisibleRangeChanged();
       if (interactive && range && this.events.visibleRange) {
@@ -313,8 +331,13 @@ export class ChartBinding {
     const scale = document.display.scale ?? {};
     const view = this.view!;
     view.setScale({ mode: scale.mode ?? "regular", invert: scale.invert === true, side: scale.side ?? "right" });
-    // The legend starts after a left price scale; its width is known once the engine has drawn it.
-    view.schedule(() => this.element.parentElement!.style.setProperty("--chart-scale-left", view.side === "left" ? `${view.axisWidth()}px` : "0px"));
+    // The legend starts after a left price scale, and the jump-to-latest button clears a right price scale.
+    view.schedule(() => {
+      const parent = this.element.parentElement;
+      if (!parent) return;
+      parent.style.setProperty("--chart-scale-left", view.side === "left" ? `${view.axisWidth()}px` : "0px");
+      parent.style.setProperty("--chart-scale-right", view.side === "right" ? `${view.axisWidth()}px` : "0px");
+    });
   }
 
   // ── document & calendar ───────────────────────────────────────────────

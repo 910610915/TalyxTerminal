@@ -48,7 +48,7 @@ def test_chart_commands_imports_copies_and_global_templates(tmp_path, monkeypatc
         one = await entry.read_chart(models.ReadChartInput(view="one", chartId=chart_id), call)
         assert one["display"] == {"precision": 5, "timeZone": "UTC", "scale": {"mode": "log"}}
         assert one["panes"][-1]["id"] == "p1" and one["panes"][-1]["height"] == 4
-        assert one["indicators"][0]["styles"]["rsi"]["color"] == "#abcdef"
+        assert next(item for item in one["indicators"] if item["id"] == "osc")["styles"]["rsi"]["color"] == "#abcdef"
         assert all(item["locked"] for item in one["drawings"])
         assert one["drawings"][-1]["settings"] == {"extendRight": True}
         call.call_id = "copy"
@@ -100,7 +100,7 @@ def test_chart_commands_imports_copies_and_global_templates(tmp_path, monkeypatc
         assert len(app.templates()) == 2
         state = await entry.read_chart(models.ReadChartInput(view="workspace"), call)
         assert state == {"health": app.health(),
-                         "alertDefaults": {"toast": True, "sound": True, "soundId": "default", "soundDuration": 0, "soundVolume": 80}}
+                         "alertDefaults": {"toast": True, "sound": True, "mobile": False, "soundId": "default", "soundDuration": 0, "soundVolume": 80}}
         await app.close()
     asyncio.run(main())
 

@@ -293,6 +293,19 @@ class NativeInstance:
         elif self.feed.ready.is_set():
             self._emit_replace()
 
+    def restart(self) -> None:
+        """Clear error state and recompute or reopen the native indicator stream."""
+        self.error = None
+        if self._lower_tf_task is not None and not self._lower_tf_task.done():
+            self._lower_tf_task.cancel()
+        self._lower_tf_key = None
+        if self._fp_session is not None:
+            self._fp_session.close()
+            self._fp_session = FootprintAlertSession(self.feed, self.raw, self.params, self._broadcast)
+            self._fp_session.start()
+        elif self.feed.ready.is_set():
+            self._emit_replace()
+
     def replace(self) -> dict:
         out = self.output
         assert out is not None
@@ -330,6 +343,13 @@ class NativeInstance:
                     self.output["values"].setdefault(k, []).extend(v)
                 for k, v in message["colors"].items():
                     self.output["colors"].setdefault(k, []).extend(v)
+                drop = len(self.output["time"]) - MAX_INFERRED_DELTAS
+                if drop > 0:
+                    del self.output["time"][:drop]
+                    for col in self.output["values"].values():
+                        del col[:drop]
+                    for col in self.output["colors"].values():
+                        del col[:drop]
         for listener in list(self.listeners):
             listener(message)
 

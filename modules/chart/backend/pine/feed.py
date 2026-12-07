@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import threading
 from dataclasses import dataclass
@@ -33,20 +34,26 @@ from modules.chart.backend.pine import history
 def split_symbol(symbol: str) -> tuple[str, str]:
     """Split a canonical Pine tickerid into ``(prefix, ticker)``.
 
-    MT5 venues carry a two-part prefix (``MT5:<server>:<symbol>``), while crypto derivatives
-    carry a settlement suffix after a second colon (``OKX:BTC/USDT:USDT``).
+    Broker gateways carry a two-part venue prefix (``<gateway>:<server>:<symbol>``),
+    while crypto derivatives carry a settlement suffix after a pair containing ``/``
+    (``EXCHANGE:BASE/QUOTE:SETTLE``).
     """
     if ":" not in symbol:
         return "", symbol
-    if symbol.upper().startswith("MT5:") and symbol.count(":") >= 2:
+    if symbol.count(":") >= 2:
         parts = symbol.split(":", 2)
-        return f"{parts[0]}:{parts[1]}", parts[2]
+        if "/" not in parts[1]:
+            return f"{parts[0]}:{parts[1]}", parts[2]
     prefix, _, ticker = symbol.partition(":")
     return prefix, ticker
 
 
 def feed_file(directory: str | Path, symbol: str, timeframe: str) -> Path:
     return Path(directory) / (re.sub(r"[^A-Za-z0-9]+", "_", f"{symbol}@{timeframe}") + ".jsonl")
+
+
+def forming_file(directory: str | Path, symbol: str, timeframe: str) -> Path:
+    return Path(directory) / (re.sub(r"[^A-Za-z0-9]+", "_", f"{symbol}@{timeframe}") + ".forming.json")
 
 
 def row_line(kind: str, bar: dict) -> list:
@@ -75,6 +82,7 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
         self.history: tuple[str, int] | None = None  # the history file the first rows of ``closed`` come from
         self.forming: list | None = None
         self.offset = 0
+        self._file_id: tuple[int, int] | None = None
         self.connected = False
         self.warmup_start: int | None = None  # older rows were never part of this child's run
         self.sent = 0  # closed rows before this index were handed to the child already
@@ -83,10 +91,19 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
 
     def read(self) -> None:
         path = feed_file(self.config.directory, self.symbol, self.timeframe)
+        prev_sent_time: int | None = None
         with open_shared_read(path, "rb") as stream:
+            stat = os.fstat(stream.fileno())
+            file_id = (stat.st_dev, stat.st_ino) if stat.st_ino else None
             stream.seek(0, 2)
-            if stream.tell() < self.offset:
+            replaced = stream.tell() < self.offset or (
+                file_id is not None and self._file_id is not None and file_id != self._file_id
+            )
+            if replaced:
+                if 0 < self.sent <= len(self.closed):
+                    prev_sent_time = self.closed[self.sent - 1][1]
                 self.closed, self.forming, self.offset, self.sent = [], None, 0, 0
+            self._file_id = file_id
             stream.seek(self.offset)
             chunk = stream.read()
         end = chunk.rfind(b"\n") + 1  # a line still being written waits for the next read
@@ -104,6 +121,27 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
                     self.forming = None
             else:
                 self.forming = row
+        if prev_sent_time is not None:
+            while self.sent < len(self.closed) and self.closed[self.sent][1] <= prev_sent_time:
+                self.sent += 1
+        fpath = forming_file(self.config.directory, self.symbol, self.timeframe)
+        try:
+            with open_shared_read(fpath, "rb") as stream:
+                raw = stream.read().strip()
+        except FileNotFoundError:
+            raw = b""
+        if raw:
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                row = None
+            if isinstance(row, list) and len(row) >= 8 and row[0] == "f":
+                if not self.closed or row[1] > self.closed[-1][1]:
+                    self.forming = row
+                else:
+                    self.forming = None
+        elif self.forming is not None and self.closed and self.forming[1] <= self.closed[-1][1]:
+            self.forming = None
 
     @staticmethod
     def candle(row: list, closed: bool) -> OHLCV:

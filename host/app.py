@@ -42,7 +42,7 @@ from .platform import services
 from .records import CallLog, Runs, Tasks
 from .secrets import Secrets
 from .settings import GLOBAL, Settings
-from .supervisor import ModuleProcess, Supervisor
+from .supervisor import ModuleEndpoint, ModuleProcess, Supervisor
 from .updates import Updates, installed_dependencies, update_folder
 from .workspaces import Workspaces, panel_modules
 
@@ -232,6 +232,7 @@ class Host:
         for version in upgrade.bring_up_to_date_now(data / "platform", PLATFORM_FORMAT, steps):
             log.info("Platform data brought up to format %s", version)
         self.instance = secrets.token_hex(8)
+        self.boot_id = uuid4().hex
         self.catalog = Catalog(config.official_root, config.user_dir / INSTALLED_MODULES,
                                data / "platform" / "modules.json", data / "platform" / "environments")
         self.catalog_version = 0
@@ -1083,6 +1084,12 @@ class Host:
             self.workspaces.closing.discard(workspace_id)
             raise
         await self.workspaces.closed(workspace_id)
+        subscribers = {
+            sub.origin for sub in self.router.subscriptions.values()
+            if sub.capability == "platform.workspace.changes" and isinstance(sub.origin, ModuleEndpoint)
+        }
+        if subscribers:
+            await asyncio.gather(*(endpoint.flush() for endpoint in subscribers), return_exceptions=True)
 
     async def copy_workspace(self, workspace_id: str, name: str | None) -> dict:
         """Copy a saved workspace, open or not: its settings, its folder and what each module keeps for it go to a new

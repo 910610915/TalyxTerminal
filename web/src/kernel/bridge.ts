@@ -7,10 +7,11 @@ import { ContractError, failure, type Caller, type ErrorValue, type Json, type S
 import type { FrontendKernel, Remote } from "./registry";
 
 interface Pending { resolve(value: Json): void; reject(error: ContractError): void; timer: ReturnType<typeof setTimeout>; removeAbort?(): void }
-/** One stream the window reads. ``id`` changes when it is opened again after its provider restarted. */
+/** One stream the window reads. ``id`` changes when it is opened again after its provider restarted or bridge reconnected. */
 interface Live {
   id: string; capability: string; params: Json; module?: string; cursor?: Json;
-  callback: (item: Json) => void | Promise<void>; onEnd?: (error?: ErrorValue) => void; onReopen?: () => void; tail: Promise<void>; closed: boolean;
+  callback: (item: Json) => void | Promise<void>; onEnd?: (error?: ErrorValue) => void; onReopen?: () => void;
+  tail: Promise<void>; closed: boolean; opened: boolean; reopening: boolean;
 }
 type Envelope = Record<string, unknown> & { t: string };
 
@@ -26,15 +27,19 @@ export class BridgeClient implements Remote {
   private ws: WebSocket | null = null;
   private ready!: Promise<void>;
   private readyResolve?: () => void;
+  private readyReject?: (error: ContractError) => void;
   private pending = new Map<string, Pending>();
   private subscriptions = new Map<string, Live>();
+  private suspended = new Set<Live>();
+  private reconnectListeners = new Set<() => void>();
   private ids = 0;
   private session: string | null = null;
+  private bootId: string | null = null;
   private stopped = false;
   private reconnect?: ReturnType<typeof setTimeout>;
-  /** One session per page: when the connection comes back (the Host restarted, or the socket dropped and the
-   *  Host forgot this session's calls and streams) the page starts again. The shell sets this to stash unsaved
-   *  work first; by default the page just reloads. */
+  private reconnectAttempts = 0;
+  /** Runs when the Host genuinely restarted (a different ``bootId`` on reconnect). A transient disconnect to the
+   *  same Host process (same ``bootId``, e.g. OS sleep/resume) resumes sessions and streams smoothly without reload. */
   onHostRestart: () => void = () => location.reload();
   private welcomed = false;
   windowActions: WindowActions = {};
@@ -42,9 +47,28 @@ export class BridgeClient implements Remote {
     kernel.remote = this;
     this.resetReady();
   }
+  onReconnect(listener: () => void): () => void {
+    this.reconnectListeners.add(listener);
+    return () => { this.reconnectListeners.delete(listener); };
+  }
   private resetReady(): void {
-    this.ready = new Promise(resolve => { this.readyResolve = resolve; });
+    this.ready = new Promise((resolve, reject) => {
+      this.readyResolve = resolve;
+      this.readyReject = reject;
+    });
     void this.ready.catch(() => undefined);
+  }
+  private resolveReady(): void {
+    const resolve = this.readyResolve;
+    this.readyResolve = undefined;
+    this.readyReject = undefined;
+    resolve?.();
+  }
+  private rejectReady(error: ContractError): void {
+    const reject = this.readyReject;
+    this.readyResolve = undefined;
+    this.readyReject = undefined;
+    reject?.(error);
   }
   open(): void {
     if (this.ws && this.ws.readyState <= WebSocket.OPEN) return;
@@ -64,9 +88,23 @@ export class BridgeClient implements Remote {
       if (this.ws !== ws) return;
       this.ws = null; this.session = null;
       for (const [id, pending] of this.pending) { pending.reject(failure("connection_lost", undefined, undefined, "unknown", "may_have_occurred")); this.retire(id); }
-      for (const [id, live] of this.subscriptions) { live.closed = true; live.onEnd?.(failure("connection_lost").value); this.subscriptions.delete(id); }
-      this.resetReady();
-      if (!this.stopped) this.reconnect = setTimeout(() => this.open(), 500);
+      for (const [id, live] of this.subscriptions) {
+        this.subscriptions.delete(id);
+        if (!live.closed && live.opened && !this.stopped) {
+          if (!live.reopening) this.suspended.add(live);
+        } else if (!live.closed && this.stopped) {
+          live.closed = true;
+          live.onEnd?.(failure("connection_lost").value);
+        }
+      }
+      if (this.stopped) {
+        this.rejectReady(failure("connection_lost"));
+      } else {
+        if (!this.readyResolve) this.resetReady();
+        const delay = Math.min(500 * 2 ** this.reconnectAttempts, 5000);
+        this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 4);
+        this.reconnect = setTimeout(() => this.open(), delay);
+      }
     };
   }
   private send(envelope: Envelope, body?: Json): void {
@@ -107,11 +145,12 @@ export class BridgeClient implements Remote {
    *  until the provider is ready): a panel keeps receiving without doing anything. Any other end reaches ``onEnd``. */
   async subscribe(capability: string, params: Json, callback: Live["callback"], options: { module?: string; cursor?: Json; onEnd?: Live["onEnd"]; onReopen?: () => void } = {}): Promise<Subscription> {
     const live: Live = { id: "", capability, params, module: options.module, cursor: options.cursor,
-      callback, onEnd: options.onEnd, onReopen: options.onReopen, tail: Promise.resolve(), closed: false };
+      callback, onEnd: options.onEnd, onReopen: options.onReopen, tail: Promise.resolve(), closed: false, opened: false, reopening: false };
     await this.openStream(live);
     return { get id() { return live.id; }, close: async () => {
       if (live.closed) return; live.closed = true;
       this.subscriptions.delete(live.id);
+      this.suspended.delete(live);
       try { this.send({ t: "unsub", sub: live.id }); } catch { /* the connection is gone already */ }
     } };
   }
@@ -121,26 +160,89 @@ export class BridgeClient implements Remote {
     try {
       await this.request({ t: "sub", sub: id, cap: live.capability, ...(live.module ? { module: live.module } : {}),
         ...(live.cursor !== undefined ? { cursor: live.cursor } : {}) }, live.params);
+      if (live.closed) {
+        this.subscriptions.delete(id);
+        try { this.send({ t: "unsub", sub: id }); } catch { /* the connection is gone already */ }
+        return;
+      }
+      live.opened = true;
     } catch (error) { this.subscriptions.delete(id); throw error; }
   }
   private async reopen(live: Live): Promise<void> {
-    try { await this.openStream(live); live.onReopen?.(); }
-    catch (error) {
+    if (live.closed || live.reopening || this.stopped) return;
+    if (!this.session) {
+      this.suspended.add(live);
+      return;
+    }
+    live.reopening = true;
+    this.suspended.delete(live);
+    let retryNow = false;
+    try {
+      await this.openStream(live);
+      if (!live.closed) live.onReopen?.();
+    } catch (error) {
       if (live.closed) return;
+      if (!this.stopped && error instanceof ContractError && error.code === "connection_lost") {
+        if (this.session) retryNow = true;
+        else this.suspended.add(live);
+        return;
+      }
       live.closed = true;
       live.onEnd?.(error instanceof ContractError ? error.value : failure("unavailable", String(error)).value);
+    } finally {
+      live.reopening = false;
     }
+    if (retryNow) void this.reopen(live);
   }
   getSessionId(): string | null { return this.session; }
   private async handle(envelope: Envelope, body: string | undefined): Promise<void> {
     const value = body === undefined ? null : JSON.parse(body) as Json;
     switch (envelope.t) {
       case "welcome": {
-        if (this.welcomed) { this.onHostRestart(); return; }
+        this.reconnectAttempts = 0;
+        const nextBootId = typeof envelope.bootId === "string" && envelope.bootId
+          ? envelope.bootId
+          : typeof envelope.host === "string" && envelope.host
+            ? envelope.host
+            : null;
+        if (this.welcomed) {
+          if (this.bootId === null || nextBootId !== this.bootId) {
+            const endErr = failure("connection_lost");
+            for (const [id, live] of this.subscriptions) {
+              this.subscriptions.delete(id);
+              if (!live.closed) { live.closed = true; live.onEnd?.(endErr.value); }
+            }
+            for (const live of this.suspended) {
+              if (!live.closed) { live.closed = true; live.onEnd?.(endErr.value); }
+            }
+            this.suspended.clear();
+            this.rejectReady(endErr);
+            try {
+              const outcome: unknown = this.onHostRestart();
+              if (outcome && typeof (outcome as PromiseLike<unknown>).then === "function") {
+                void Promise.resolve(outcome).catch(err => {
+                  console.error("Host restart handler failed", err);
+                });
+              }
+            } catch (err) {
+              console.error("Host restart handler failed", err);
+            }
+            return;
+          }
+          this.session = String(envelope.session);
+          this.kernel.bindSession(this.session);
+          this.resolveReady();
+          const toReopen = [...this.suspended];
+          this.suspended.clear();
+          for (const live of toReopen) void this.reopen(live);
+          for (const listener of [...this.reconnectListeners]) listener();
+          return;
+        }
         this.welcomed = true;
+        this.bootId = nextBootId;
         this.session = String(envelope.session);
         this.kernel.bindSession(this.session);
-        this.readyResolve?.();
+        this.resolveReady();
         return;
       }
       case "result": case "error": {
@@ -195,7 +297,11 @@ export class BridgeClient implements Remote {
   close(): void {
     this.stopped = true;
     if (this.reconnect) clearTimeout(this.reconnect);
-    const ws = this.ws; this.ws = null; ws?.close();
+    const ws = this.ws; this.ws = null; this.session = null; ws?.close();
+    this.rejectReady(failure("connection_lost"));
     for (const [id, pending] of this.pending) { pending.reject(failure("connection_lost", undefined, undefined, "unknown")); this.retire(id); }
+    for (const [id, live] of this.subscriptions) { live.closed = true; live.onEnd?.(failure("connection_lost").value); this.subscriptions.delete(id); }
+    for (const live of this.suspended) { live.closed = true; live.onEnd?.(failure("connection_lost").value); }
+    this.suspended.clear();
   }
 }

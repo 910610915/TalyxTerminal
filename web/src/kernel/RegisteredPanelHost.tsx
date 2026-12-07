@@ -1,8 +1,9 @@
 import { translator } from "@talyx/sdk";
 import { t } from "../i18n";
-import { Component, useEffect, useRef, useState, type ReactNode } from "react";
+import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { TxButton, TxEmpty, TxStatus, type Json } from "@talyx/sdk";
 import type { JsonValue } from "@talyx/sdk-ui";
+import { reportFrontendError } from "../applicationErrorDiagnostics";
 import { boundedModuleState } from "../runtime/moduleState";
 import { platformRuntime } from "./runtime";
 
@@ -18,6 +19,12 @@ class PanelHostBoundary extends Component<
   state: { message: string | null } = { message: null };
   static getDerivedStateFromError(error: unknown): { message: string } {
     return { message: error instanceof Error ? error.message : String(error) };
+  }
+  componentDidCatch(error: unknown, info: ErrorInfo): void {
+    reportFrontendError("panel", error, {
+      owner: this.props.owner,
+      componentStack: info.componentStack ?? "",
+    });
   }
   render(): ReactNode {
     if (this.state.message !== null) {
@@ -84,7 +91,10 @@ export function RegisteredPanelHost(props: RegisteredPanelHostProps) {
         if (!root.current || !type) throw new Error("Module is unavailable");
         current = kernel.mountPanel(
           type, props.id, root.current, envelope?.state ?? null,
-          message => { try { capture(); } finally { setError(message); } },
+          message => {
+            reportFrontendError("panel", message, { owner: props.owner, panelId: props.id, panelType: type });
+            try { capture(); } finally { setError(message); }
+          },
           () => { capture(); current = null; mounted.current = null; },
           {
             onTitleChange: value => { setTitle(value); callbacks.current.onTitleChange?.(value); },
@@ -95,6 +105,7 @@ export function RegisteredPanelHost(props: RegisteredPanelHostProps) {
         current.setPresentation(callbacks.current.active, callbacks.current.visible);
         setError(null);
       } catch (reason) {
+        reportFrontendError("panel", reason, { owner: props.owner, panelId: props.id, panelType: type });
         setError(reason instanceof Error ? reason.message : String(reason));
       }
     });

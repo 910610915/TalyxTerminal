@@ -1,0 +1,16 @@
+{
+  "recordedDir": "tests/fixtures/market/recorded",
+  "restrictedSources": ["okx", "sharadar", "tushare"],
+  "knownStems": {
+    "okx": ["files", "btc-usdt-swap-2024-11-04"],
+    "sharadar": ["aapl-2018"],
+    "tushare": ["permission"]
+  },
+  "legacyExemptFiles": [
+    "tests/unit/test_market_backbone.py",
+    "tests/unit/test_market_cn.py",
+    "tests/unit/test_market_live.py",
+    "tests/unit/test_market_panel.py",
+    "tests/unit/test_market_terms.py"
+  ]
+}

@@ -19,6 +19,7 @@ import threading
 from pathlib import Path
 
 VIEW = "@visibleRange"  # the params key; never a script input's id
+MAX_BARS = 30_000
 NAMES = re.compile(r"\b(?:left|right)_visible_bar_time\b")
 _local = threading.local()
 _uses: dict[str, bool] = {}
@@ -35,6 +36,8 @@ class Range:
     def bar(self, time: int) -> None:
         if not self.times or time > self.times[-1]:
             self.times.append(time)
+            if len(self.times) > MAX_BARS:
+                del self.times[:-MAX_BARS]
 
     def left(self) -> int:
         if "bars" not in self.view:
