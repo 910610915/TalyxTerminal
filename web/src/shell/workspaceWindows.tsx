@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import { createContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { TxToastProvider, useTxToast, type Json } from "@talyx/sdk";
 import type { Platform } from "@talyx/sdk";
 import type { WorkspaceState } from "./workspaceChanges";
@@ -67,11 +67,20 @@ function WorkspaceWindowsBody({ home }: { home: ReactNode }) {
         options,
       )} />
     <div hidden={view.active !== null}><OpenWorkspacesContext.Provider value={view.opened}>{home}</OpenWorkspacesContext.Provider></div>
-    {view.owned.map(id => {
-      const url = new URL(location.href); url.searchParams.set("workspaceId", id); url.searchParams.set("workspaceFrame", "1"); url.hash = "";
-      return <iframe key={id} ref={frame => controller.frame(id, frame)} onError={() => controller.frameFailed(id)}
-        data-workspace-id={id} title={t("Workspace {name}", { name: view.opened.find(item => item.workspaceId === id)?.name ?? t("Untitled") })}
-        src={url.href} style={{ display: view.active === id ? "block" : "none", width: "100%", height: "100dvh", border: 0 }} />;
-    })}
+    {view.owned.map(id => <WorkspaceIframe key={id} id={id} active={view.active === id}
+      name={view.opened.find(item => item.workspaceId === id)?.name ?? t("Untitled")} controller={controller} />)}
   </>;
+}
+
+function WorkspaceIframe({ id, active, name, controller }: {
+  id: string; active: boolean; name: string; controller: WorkspaceWindowController;
+}) {
+  const attach = useCallback((frame: HTMLIFrameElement | null) => controller.frame(id, frame), [controller, id]);
+  const url = new URL(location.href);
+  url.searchParams.set("workspaceId", id);
+  url.searchParams.set("workspaceFrame", "1");
+  url.hash = "";
+  return <iframe ref={attach} onError={() => controller.frameFailed(id)}
+    data-workspace-id={id} title={t("Workspace {name}", { name })}
+    src={url.href} style={{ display: active ? "block" : "none", width: "100%", height: "100dvh", border: 0 }} />;
 }

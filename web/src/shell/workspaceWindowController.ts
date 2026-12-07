@@ -324,7 +324,10 @@ export class WorkspaceWindowController {
   }
   /** Asks a workspace's frame, here or in the tab that holds it. */
   async request(id: string, request: FrameRequest, options?: { claimIfUnowned?: boolean }): Promise<boolean> {
-    if (this.releases.has(id)) return this.reveal(id, request);
+    if (this.releases.has(id)) {
+      if (request.chartTarget || request.notificationNavigation) this.select(id);
+      return this.reveal(id, request);
+    }
     const claimIfUnowned = options?.claimIfUnowned ?? true;
     if (!claimIfUnowned) {
       if (await this.lockedElsewhere(id)) return this.broadcastRequest(id, request);
