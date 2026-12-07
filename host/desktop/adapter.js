@@ -18,6 +18,8 @@
     },
     minimizeWindow: () => api.minimize_window(),
     capturePanel: (workspace, panel) => api.capture_panel(workspace, panel),
+    saveWorkspacePreview: workspace => api.save_workspace_preview(workspace),
+    getWorkspacePreview: workspace => api.get_workspace_preview(workspace),
     toggleMaximizeWindow: () => api.toggle_maximize_window(),
     closeWindow: () => api.close_window(),
     isWindowMaximized: () => api.window_maximized(),

@@ -3,6 +3,7 @@ import { intlLocale, language, TxIcon, useTxToast } from "@talyx/sdk";
 import { ExperienceShellStyles } from "./ExperienceShellStyles";
 import { HomeRankings } from "./HomeRankings";
 import { HomeStone } from "./HomeStone";
+import { LauncherArtwork } from "./LauncherArtwork";
 import { ModuleIcon } from "./ModuleIcon";
 import { ShellHomeBar, type HomeBarTarget } from "./ShellTopBar";
 import { useShellAlerts, type ShellAttention } from "./shellChrome";
@@ -38,10 +39,28 @@ function homeEntries(modules: ReturnType<typeof moduleTiles>) {
   return entries.sort((a, b) => rank(a.id) - rank(b.id));
 }
 
-/** The saved layout drawn the way a workspace looks: 1px lines between panels, a tab with each panel's module. */
-function Miniature({ tiles }: { tiles: LayoutTile[] | null }) {
+function Miniature({ workspaceId, tiles }: { workspaceId: string; tiles: LayoutTile[] | null }) {
+  const [image, setImage] = useState<string | null>(null);
+  useEffect(() => {
+    let generation = 0;
+    const load = () => {
+      const current = ++generation;
+      void window.talyxDesktop?.getWorkspacePreview?.(workspaceId).then(value => {
+        if (generation === current) setImage(value);
+      }).catch(() => {});
+    };
+    const updated = (event: Event) => { if ((event as CustomEvent).detail === workspaceId) load(); };
+    load();
+    window.addEventListener("talyx-desktop-ready", load);
+    window.addEventListener("talyx:workspace-preview", updated);
+    return () => {
+      generation++;
+      window.removeEventListener("talyx-desktop-ready", load);
+      window.removeEventListener("talyx:workspace-preview", updated);
+    };
+  }, [workspaceId]);
   return <span className="talyx-home-mini" aria-hidden="true">
-    {tiles?.map((tile, index) => {
+    {image ? <img alt="" draggable={false} src={image} onError={() => setImage(null)} /> : tiles?.map((tile, index) => {
       const left = tile.x > 0 ? 1 : 0, top = tile.y > 0 ? 1 : 0;
       return <span className="talyx-home-mini-panel" key={index} style={{
         left: `calc(${tile.x * 100}% + ${left}px)`, top: `calc(${tile.y * 100}% + ${top}px)`,
@@ -142,7 +161,7 @@ function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunit
         </button>
         {recent
           ? <button type="button" className="talyx-home-body" aria-label={t("Open {name}", { name: recent.name })} onClick={onOpenRecent}>
-            <Miniature tiles={tiles} />
+            <Miniature key={recent.workspaceId} workspaceId={recent.workspaceId} tiles={tiles} />
             <span>
               <span className="talyx-home-foot"><span className="talyx-home-name">{recent.name}</span><span className="talyx-home-saved" title={saved?.full}>{saved?.label ?? t("Active")}</span></span>
               <span className="talyx-home-modules">{tiles ? moduleLine(tiles) : ""}</span>
@@ -158,6 +177,7 @@ function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunit
       <nav className="talyx-home-launchers" aria-label={t("Modules")}>
         {homeEntries(modules).map(({ id, owner, name }) =>
           <button type="button" key={id} className="talyx-home-card talyx-home-launcher" onClick={() => onModule(id)}>
+            <LauncherArtwork module={id} />
             <ModuleIcon module={owner} /><span>{name}</span><TxIcon name="arrow-up-right" />
           </button>)}
       </nav>

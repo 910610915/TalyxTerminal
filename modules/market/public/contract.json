@@ -5034,6 +5034,101 @@
    "title": "ImportSpec",
    "type": "object"
   },
+  "IncreaseDetail": {
+   "additionalProperties": false,
+   "properties": {
+    "holder": {
+     "title": "Holder",
+     "type": "string"
+    },
+    "shares": {
+     "title": "Shares",
+     "type": "number"
+    },
+    "averagePrice": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Averageprice"
+    },
+    "amountBasis": {
+     "anyOf": [
+      {
+       "enum": [
+        "reported",
+        "average"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Amountbasis"
+    },
+    "latestPrice": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Latestprice"
+    },
+    "quoteAt": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Quoteat"
+    },
+    "noticeDate": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Noticedate"
+    },
+    "relationship": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Relationship"
+    }
+   },
+   "required": [
+    "holder",
+    "shares"
+   ],
+   "title": "IncreaseDetail",
+   "type": "object"
+  },
   "Index": {
    "additionalProperties": false,
    "properties": {
@@ -5632,6 +5727,11 @@
   "IntelligenceQuery": {
    "additionalProperties": false,
    "properties": {
+    "marketFunds": {
+     "default": false,
+     "title": "Marketfunds",
+     "type": "boolean"
+    },
     "symbol": {
      "anyOf": [
       {
@@ -5706,6 +5806,17 @@
   "IntelligenceRow": {
    "additionalProperties": false,
    "properties": {
+    "increase": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/IncreaseDetail"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
     "provider": {
      "anyOf": [
       {

@@ -29,6 +29,7 @@ class IntelligenceArchive(Model):
 
 
 class IntelligenceQuery(Model):
+    marketFunds: bool = False
     symbol: Annotated[str, Field(pattern=r"^[0-9]{6}\.(SZ|SH|BJ)$")] | None = None
     asOf: Moment | None = None
 

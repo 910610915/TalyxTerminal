@@ -15,8 +15,12 @@ from talyx_sdk import ContractError
 
 CN = timezone(timedelta(hours=8))
 BOARD = ("sectors", "hot", "trends", "headlines", "buyers")
+INCREASE_FEEDS = ("holder_purchases", "insider_purchases")
+FUND_BOARD = ("buyers", "financing", "buybacks", "increases", *INCREASE_FEEDS)
 STOCK = ("news", "filings", "intraday", "daily")
-SOURCES = {"sectors": "东方财富", "buyers": "东方财富", "hot": "同花顺热榜",
+SOURCES = {"holder_purchases": "东方财富 · 重要股东", "insider_purchases": "东方财富 · 董监高及相关人员",
+           "financing": "东方财富 · 融资融券明细", "buybacks": "巨潮资讯", "increases": "巨潮资讯",
+           "sectors": "东方财富", "buyers": "东方财富", "hot": "同花顺热榜",
            "trends": "百度热搜 · 财经相关", "headlines": "新浪财经滚动", "news": "新浪财经个股关联", "filings": "巨潮资讯",
            "intraday": "东方财富", "daily": "东方财富"}
 STOCK_RE = re.compile(r"^\d{6}\.(SZ|SH|BJ)$")
@@ -106,7 +110,7 @@ class Intelligence:
                          for _,s,f,key,known,raw in batch[:500]]}
 
     def history(self, scope, feed, cutoff):
-        if feed in BOARD:
+        if feed in BOARD or feed in FUND_BOARD:
             observed, rows, _ = self.cached(scope,feed,cutoff)
             return observed, rows
         with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
@@ -124,7 +128,7 @@ class Intelligence:
             values = [v for v in values if v["title"][:10] == values[0]["title"][:10]]
         return max((v["availableAt"] for v in values),default=None), values
 
-    async def read(self, symbol=None, as_of=None):
+    async def read(self, symbol=None, as_of=None, *, market_funds=False):
         scope = symbol.upper() if symbol else "market"
         if symbol and not STOCK_RE.fullmatch(scope):
             raise ContractError("invalid_input","请使用带交易所后缀的 A 股代码，如 000425.SZ")
@@ -134,7 +138,9 @@ class Intelligence:
             if not when.tzinfo:
                 raise ContractError("invalid_input","历史查询必须指定带时区的时刻")
             cutoff = int(when.timestamp()*1000)
-        feeds = STOCK if symbol else BOARD
+        feeds = STOCK if symbol else FUND_BOARD if market_funds else BOARD
+        if symbol and market_funds:
+            feeds = (*STOCK, *INCREASE_FEEDS)
         async def section(feed):
             issue = None
             if cutoff is not None:
@@ -162,6 +168,8 @@ class Intelligence:
                     now = int(time.time()*1000)
                     stamp,rows,checked = await asyncio.to_thread(self.cached,scope,feed,now)
                     ttl = 300_000 if feed in {"news","filings","daily","headlines","hot"} else 60_000
+                    if feed in {"financing", "buybacks", "increases"}:
+                        ttl = 900_000
                     retry_at, last_issue = self.retry.get(key,(0,None))
                     if now < retry_at:
                         issue = last_issue
@@ -181,10 +189,131 @@ class Intelligence:
             return {"kind":feed,"source":(rows[0].get("provider") if rows else None) or SOURCES[feed],"asAt":stamp,"note":issue,"rows":rows}
         return {"symbol":symbol,"asOf":as_of,"sections":list(await asyncio.gather(*(section(f) for f in feeds)))}
 
+    async def purchases(self, scope, feed):
+        from .sources.tencent import QUOTES_URL, parse_tencent_quotes
+
+        insider = feed == "insider_purchases"
+        date_field = "CHANGE_DATE" if insider else "END_DATE"
+        condition = '(CHANGE_SHARES>0)' if insider else '(DIRECTION="增持")'
+        if scope != "market":
+            condition += f'(SECURITY_CODE="{scope[:6]}")'
+        else:
+            today = datetime.now(CN).date()
+            start = today - timedelta(days=29)
+            condition += f"({date_field}>='{start}')({date_field}<='{today}')"
+        sort = [date_field, "GGEID"] if insider else [date_field, "SECURITY_CODE", "HOLDER_NAME", "NOTICE_DATE"]
+        params = {"reportName":"RPT_EXECUTIVE_HOLD_DETAILS" if insider else "RPT_SHARE_HOLDER_INCREASE",
+                  "columns":"ALL", "filter":condition, "sortColumns":",".join(sort),
+                  "sortTypes":",".join(["-1"]*len(sort)), "pageSize":500 if scope=="market" else 100}
+        records = []
+        page = 1
+        while True:
+            response = await self.egress.json(SOURCES[feed], "https://datacenter-web.eastmoney.com/api/data/v1/get",
+                                              params={**params,"pageNumber":page}, timeout=9)
+            if not response.get("success"):
+                if page == 1 and response.get("code") == 9201:
+                    return []
+                raise ValueError("share purchase list unavailable")
+            packet = response["result"]
+            records.extend(packet["data"])
+            if scope != "market" or page >= int(packet["pages"]):
+                break
+            page += 1
+        rows = []
+        seen = set()
+        for record in records:
+            key = json.dumps(record, sort_keys=True)
+            if key in seen:
+                continue
+            seen.add(key)
+            number = record["SECURITY_CODE"]
+            if not re.fullmatch(r"[0-9]{6}", number):
+                continue
+            symbol = code_of(number)
+            if not A_SHARE.fullmatch(symbol[-2:].lower()+number) or scope not in {"market",symbol}:
+                continue
+            holder = record.get("PERSON_NAME" if insider else "HOLDER_NAME")
+            shares = num(record.get("CHANGE_SHARES" if insider else "CHANGE_NUM"))
+            if not holder or not shares or shares <= 0:
+                continue
+            if not insider:
+                shares *= 10000  # shareholder report uses ten thousand shares
+            average = num(record.get("AVERAGE_PRICE" if insider else "TRADE_AVERAGE_PRICE"))
+            amount = num(record.get("CHANGE_AMOUNT")) if insider else None
+            basis = "reported" if amount is not None else None
+            if amount is None and average and average > 0:
+                amount, basis = shares * average, "average"
+            date = record.get(date_field)
+            notice = record.get("NOTICE_DATE")
+            relation = " · ".join(str(record[k]) for k in ("DSE_PERSON_NAME","POSITION_NAME","PERSON_DSE_RELATION") if record.get(k))
+            rows.append(item(record["SECURITY_NAME" if insider else "SECURITY_NAME_ABBR"], symbol=symbol,
+                             at=clock(date[:10]) if date else None, amount=amount,
+                             increase={"holder":holder, "shares":shares, "averagePrice":average, "amountBasis":basis,
+                                       "noticeDate":notice[:10] if notice else None, "relationship":relation or None}))
+        tickers = {r["symbol"][-2:].lower()+r["symbol"][:6] for r in rows}
+        if tickers:
+            ordered = sorted(tickers)
+            quotes = {}
+            for i in range(0,len(ordered),60):
+                try:
+                    raw = await self.egress.bytes("tencent", QUOTES_URL+",".join(ordered[i:i+60]), timeout=6)
+                    quotes.update(parse_tencent_quotes(raw.decode("gb18030", errors="replace")))
+                except (ValueError, OSError, ContractError, TimeoutError):
+                    continue
+            for row in rows:
+                quote = quotes.get(row["symbol"][-2:].lower()+row["symbol"][:6])
+                if quote and quote.get("asOfNs"):
+                    row["increase"].update(latestPrice=quote["price"], quoteAt=quote["asOfNs"] // 1_000_000)
+                    row["percent"] = quote["changePct"]
+        return rows
+
     async def fetch(self, scope, feed, until=None):
         async def get(url, **kw):
             return await self.egress.json(SOURCES[feed],url,timeout=9,**kw)
         number = scope.split(".")[0]
+        if feed in INCREASE_FEEDS:
+            return await self.purchases(scope, feed)
+        if feed == "financing":
+            result = await get("https://datacenter-web.eastmoney.com/api/data/v1/get", params={
+                "reportName": "RPTA_WEB_RZRQ_GGMX", "columns": "DATE,SECUCODE,SECNAME,RZJME",
+                "pageNumber": 1, "pageSize": 100, "sortColumns": "DATE,RZJME", "sortTypes": "-1,-1"})
+            if not result.get("success") or not result.get("result"):
+                raise ValueError("financing data unavailable")
+            records = result["result"]["data"]
+            day = max(r["DATE"][:10] for r in records)
+            rows = []
+            for record in records:
+                code = str(record["SECUCODE"]).upper()
+                amount = num(record["RZJME"])
+                if record["DATE"][:10] != day or not STOCK_RE.fullmatch(code):
+                    continue
+                if A_SHARE.fullmatch(code[-2:].lower()+code[:6]) and amount is not None and amount > 0:
+                    rows.append(item(record["SECNAME"], symbol=code, amount=amount, at=clock(day)))
+            return sorted(rows, key=lambda row: row["amount"], reverse=True)[:20]
+        if feed in {"buybacks", "increases"}:
+            term = "回购" if feed == "buybacks" else "增持"
+            base = "https://www.cninfo.com.cn"
+            result = await get(base+"/new/hisAnnouncement/query", method="POST", headers={"Referer": base+"/"},
+                               data={"column":"szse", "tabName":"fulltext", "pageNum":"1", "pageSize":"50",
+                                     "searchkey":term, "isHLtitle":"false", "sortName":"time", "sortType":"desc"})
+            records = result["announcements"]
+            if records is None and result.get("totalAnnouncement") != 0:
+                raise ValueError("disclosure list unavailable")
+            seen, rows = set(), []
+            for a in records or []:
+                title = html.unescape(re.sub("<[^>]*>", "", a["announcementTitle"]))
+                number, path = a["secCode"], a.get("adjunctUrl") or ""
+                if not re.fullmatch(r"[0-9]{6}", number) or not path.startswith("finalpage/") or term not in title:
+                    continue
+                symbol = code_of(number)
+                if not A_SHARE.fullmatch(symbol[-2:].lower()+number) or path in seen:
+                    continue
+                if re.search("法律意见|核查意见|贷款承诺|前十名|登记日|股权激励|限制性股票|员工持股计划|债券|可转债", title):
+                    continue
+                seen.add(path)
+                rows.append(item(title, detail=a["secName"], at=int(a["announcementTime"]), symbol=symbol,
+                                 url="https://static.cninfo.com.cn/"+path))
+            return rows
         if feed == "buyers":
             try:
                 ranks = await get(SINA_FLOW+"ssl_bkzj_ssggzj", params={

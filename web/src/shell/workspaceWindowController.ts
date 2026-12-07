@@ -19,6 +19,8 @@ export class WorkspaceWindowController {
   private frameRemoval = new Map<string, () => void>();
   private releases = new Map<string, () => void>();
   private readyFrames = new Set<string>();
+  private previewTimer?: ReturnType<typeof setTimeout>;
+  private previews = new Map<string, Promise<void>>();
   private dirtyIds = new Set<string>();
   private waiting = new Map<string, () => void>();
   private tail = Promise.resolve();
@@ -51,6 +53,7 @@ export class WorkspaceWindowController {
     return records;
   }
   private select(id: string | null): void {
+    if (this.view.active !== id) this.schedulePreview(id);
     if (id && !isHomeModule(id)) {
       this.visited = [...this.visited.filter(item => item !== id), id];
       try { localStorage.setItem("talyx:last-user-workspace", id); } catch { /* storage unavailable */ }
@@ -61,6 +64,24 @@ export class WorkspaceWindowController {
     if (id) url.searchParams.set("workspaceId", id); else url.searchParams.delete("workspaceId");
     history.replaceState(null, "", url);
     if (!id) window.dispatchEvent(new Event("talyx:workspace-manager"));
+  }
+  private schedulePreview(id: string | null): void {
+    clearTimeout(this.previewTimer);
+    if (id && !isHomeModule(id) && this.readyFrames.has(id))
+      this.previewTimer = setTimeout(() => { void this.savePreview(id); }, 2500);
+  }
+
+  private savePreview(id: string): Promise<void> {
+    const desktop = window.talyxDesktop;
+    if (this.view.active !== id || isHomeModule(id) || !desktop?.saveWorkspacePreview) return Promise.resolve();
+    const pending = this.previews.get(id);
+    if (pending) return pending;
+    const work = desktop.saveWorkspacePreview(id).then(saved => {
+      if (saved) window.dispatchEvent(new CustomEvent("talyx:workspace-preview", { detail: id }));
+    }).catch(() => { /* Keep the previous preview when the surface is unavailable. */ })
+      .finally(() => this.previews.delete(id));
+    this.previews.set(id, work);
+    return work;
   }
   /** Shows a workspace here, unless another window holds it: then that window comes to the front. */
   private async claim(id: string): Promise<void> {
@@ -117,6 +138,7 @@ export class WorkspaceWindowController {
     else if (command.kind === "chart-sheet") await this.request(command.id, { chartTarget: command.chartTarget });
     else if (command.kind === "ready") {
       this.readyFrames.add(command.id); this.waiting.get(command.id)?.(); this.waiting.delete(command.id);
+      if (this.view.active === command.id) this.schedulePreview(command.id);
       this.post(this.frames.get(command.id)!.contentWindow, { displayed: this.view.active === command.id, dirtyIds: [...this.dirtyIds] });
     } else if (command.kind === "dirty") {
       const had = this.dirtyIds.has(command.id);
@@ -134,8 +156,13 @@ export class WorkspaceWindowController {
       await this.removeFrame(command.id);
       return this.view.opened;
     } else if (command.kind === "close") await this.ui.close(command.id);
-    else if (command.kind === "home") this.select(null);
-    else if (command.kind === "new-window") {
+    else if (command.kind === "home") {
+      const id = this.view.active;
+      if (id && this.readyFrames.has(id)) {
+        await Promise.race([this.savePreview(id), new Promise(resolve => setTimeout(resolve, 1500))]);
+      }
+      this.select(null);
+    } else if (command.kind === "new-window") {
       if (this.readyFrames.has(command.id)) {
         await this.reveal(command.id, { flush: true }).catch(() => undefined);
       }
@@ -293,6 +320,7 @@ export class WorkspaceWindowController {
     return () => {
       stopped = true;
       this.disposed = true;
+      clearTimeout(this.previewTimer);
       window.removeEventListener("message", receive);
       window.removeEventListener("talyx-desktop-ready", desktopReady); releaseDesktop?.();
       this.navigation.onmessage = null;

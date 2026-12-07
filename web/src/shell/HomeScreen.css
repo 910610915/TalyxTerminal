@@ -73,8 +73,52 @@
 .talyx-home-launchers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: minmax(var(--tx-space-6), 1fr); gap: var(--tx-space-2); min-height: 0; overflow-y: auto; }
 #talyx-layout-manager-candidate .talyx-home-card.talyx-home-launcher { flex-direction: row; align-items: center; gap: var(--tx-space-2); padding: var(--tx-space-3); }
 .talyx-home-launcher span { font-weight: var(--tx-weight-medium); }
-.talyx-home-launcher svg { flex: none; width: var(--tx-icon-sm); height: var(--tx-icon-sm); color: var(--tx-text-2); }
-.talyx-home-launcher svg:last-child { margin-left: auto; color: var(--tx-text-3); }
+.talyx-home-launcher > svg { flex: none; width: var(--tx-icon-sm); height: var(--tx-icon-sm); color: var(--tx-text-2); }
+.talyx-home-launcher > svg:last-child { margin-left: auto; color: var(--tx-text-3); }
+.talyx-launcher-art { position: absolute; inset: 0; pointer-events: none; overflow: hidden; mask-image: linear-gradient(105deg, transparent 21%, #000 65%); }
+.talyx-launcher-art ~ * { position: relative; }
+.talyx-launcher-scene {
+  position: absolute; right: -6%; top: 51%; width: 81%; height: auto;
+  color: var(--tx-text-2); opacity: .68;
+  transform: translateY(-50%) perspective(520px) rotateX(35deg) rotateZ(-19deg);
+  transition: transform var(--talyx-home-drift) var(--tx-ease), opacity var(--talyx-home-brighten) var(--tx-ease);
+}
+.talyx-launcher-scene.scene-chart { opacity: .42; transform: translateY(-50%) perspective(520px) rotateX(18deg) rotateZ(-6deg); }
+.talyx-launcher-crosshair { opacity: 0; transition: transform var(--talyx-home-drift) var(--tx-ease), opacity var(--talyx-home-brighten) var(--tx-ease); }
+.talyx-launcher-scene.talyx-launcher-vignette {
+  opacity: .5; transform: translateY(-50%) perspective(520px) rotateX(24deg) rotateZ(-12deg);
+}
+.talyx-curve-tail { stroke-dasharray: 1 1; stroke-dashoffset: .48; }
+.talyx-terminal-input { clip-path: inset(0 100% 0 0) fill-box; }
+.talyx-typing-dots circle { opacity: .48; }
+@media (prefers-reduced-motion: no-preference) {
+  .talyx-home-launcher:is(:hover, :focus-visible) .talyx-launcher-vignette {
+    opacity: .73; transform: translate(-4px, -52%) perspective(520px) rotateX(18deg) rotateZ(-9deg);
+  }
+  .talyx-news-front, .talyx-chat-reply { transition: transform var(--talyx-home-drift) var(--tx-ease); }
+  .talyx-home-launcher:is(:hover, :focus-visible) .talyx-news-front { transform: translate(-6px, 5px); }
+  .talyx-home-launcher:is(:hover, :focus-visible) .talyx-chat-reply { transform: translate(1px, -5px); }
+  .talyx-curve-tail { transition: stroke-dashoffset var(--talyx-home-drift) var(--tx-ease); }
+  .talyx-home-launcher:is(:hover, :focus-visible) .talyx-curve-tail { stroke-dashoffset: 0; }
+  .talyx-home-launcher:is(:hover, :focus-visible) .talyx-typing-dots circle { animation: talyx-typing-dot .76s var(--tx-ease) var(--typing-delay, 0s) 1; }
+  .talyx-typing-dots circle:nth-child(2) { --typing-delay: .14s; }
+  .talyx-typing-dots circle:nth-child(3) { --typing-delay: .28s; }
+  .talyx-home-launcher:is(:hover, :focus-visible) .talyx-terminal-input { clip-path: inset(0 0 0 0) fill-box; transition: clip-path .8s steps(5, end); }
+  .talyx-home-launcher:is(:hover, :focus-visible) .talyx-terminal-caret { transform: translateX(29px); transition: transform .8s steps(5, end); }
+  .talyx-home-launcher:is(:hover, :focus-visible) .scene-market { opacity: .93; transform: translate(-5px, -54%) perspective(520px) rotateX(29deg) rotateZ(-16deg); }
+  .talyx-home-launcher:is(:hover, :focus-visible) .scene-chart { opacity: .63; transform: translate(-4px, -52%) perspective(520px) rotateX(13deg) rotateZ(-4deg); }
+  .talyx-home-launcher:is(:hover, :focus-visible) .talyx-launcher-crosshair { opacity: .95; transform: translateX(26px); }
+  .talyx-home-launcher:is(:hover, :focus-visible) .scene-market rect:is(:nth-child(4), :nth-child(7), :nth-child(8)) {
+    animation: talyx-market-tick 1s var(--tx-ease) 1;
+  }
+  .talyx-home-launcher:is(:hover, :focus-visible) .scene-market rect:nth-child(4) { animation-delay: .12s; }
+  .talyx-home-launcher:is(:hover, :focus-visible) .scene-market rect:nth-child(8) { animation-delay: .24s; }
+}
+@keyframes talyx-market-tick { 45% { fill-opacity: .48; } }
+@keyframes talyx-typing-dot { 45% { opacity: 1; transform: translateY(-2px); } }
+@media (prefers-reduced-motion: reduce) {
+  .talyx-launcher-scene, .talyx-launcher-crosshair { transition: none; }
+}
 #talyx-layout-manager-candidate .talyx-home-launcher:hover { border-color: var(--tx-white-16); }
 .talyx-home-cards { flex: none; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr); gap: var(--tx-space-5); height: var(--talyx-home-cards-height); }
 #talyx-layout-manager-candidate .talyx-home-card {
@@ -118,6 +162,7 @@
   box-shadow: 0 0 0 var(--tx-hairline) var(--tx-line-2), 0 18px 40px -18px var(--tx-black-50);
   transition: transform var(--tx-slow) var(--tx-ease), box-shadow var(--tx-slow) var(--tx-ease);
 }
+.talyx-home-mini img { display: block; width: 100%; height: 100%; object-fit: contain; background: var(--tx-panel); }
 .talyx-home-mini-panel { position: absolute; display: flex; flex-direction: column; background: var(--tx-panel); transition: background var(--tx-slow) var(--tx-ease); }
 .talyx-home-mini-tab { flex: none; display: flex; align-items: stretch; height: var(--talyx-home-mini-tab); padding: 0 var(--tx-space-2); border-bottom: var(--tx-hairline) solid var(--tx-line); overflow: hidden; }
 .talyx-home-mini-tab > span { display: flex; align-items: center; gap: var(--tx-space-1-quarter); font-size: var(--tx-size-2xs); color: var(--tx-text-3); white-space: nowrap; }

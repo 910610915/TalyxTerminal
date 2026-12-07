@@ -5,7 +5,7 @@ import hashlib
 import io
 import json
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from uuid import uuid4
 
@@ -109,17 +109,30 @@ def _render_surface_for_capture(state):
 
 
 def panel_png(state, workspace, panel):
+    return _capture(state, workspace, panel, preview=False)
+
+
+def workspace_thumbnail(state, workspace):
+    return _capture(state, workspace, None, preview=True)
+
+
+def _capture(state, workspace, panel, *, preview):
     from Microsoft.Web.WebView2.Core import CoreWebView2CapturePreviewImageFormat
     from System import Action
     from System.IO import MemoryStream
 
-    target = json.dumps([workspace, panel])
-    script = """(([workspace, panel]) => {
+    target = json.dumps([workspace, panel, preview])
+    script = """(([workspace, panel, preview]) => {
       const frame = [...document.querySelectorAll('iframe[data-workspace-id]')]
         .find(f => f.dataset.workspaceId === workspace);
       const doc = frame ? frame.contentDocument : document;
       if (!doc || (!frame && new URL(location.href).searchParams.get('workspaceId') !== workspace)) return null;
-      const element = [...doc.querySelectorAll('[data-talyx-panel]')].find(e => e.dataset.talyxPanel === panel);
+      if (preview && (!frame || document.hidden || !doc.querySelector('[data-talyx-panel]'))) return null;
+      const hasDialog = root => [...root.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open]')]
+        .some(dialog => dialog.checkVisibility());
+      if (preview && (hasDialog(document) || hasDialog(doc))) return null;
+      const element = preview ? doc.querySelector('[data-workspace-surface="dockview"]') :
+        [...doc.querySelectorAll('[data-talyx-panel]')].find(e => e.dataset.talyxPanel === panel);
       if (!element || !element.checkVisibility() || (frame && !frame.checkVisibility())) return null;
       const rect = element.getBoundingClientRect(), parent = frame?.getBoundingClientRect();
       const x = (parent?.x ?? 0) + rect.x, y = (parent?.y ?? 0) + rect.y;
@@ -127,7 +140,7 @@ def panel_png(state, workspace, panel):
           x + rect.width > innerWidth + 0.5 || y + rect.height > innerHeight + 0.5) return null;
       return [innerWidth, innerHeight, x, y, x + rect.width, y + rect.height];
     })(""" + target + ")"
-    with _render_surface_for_capture(state):
+    with nullcontext() if preview else _render_surface_for_capture(state):
         rect = state.js(script)
         if not rect:
             raise PanelNotCapturable("Open the panel in the workspace window to capture it")
@@ -136,7 +149,8 @@ def panel_png(state, workspace, panel):
 
         def start():
             core = state.window.native.browser.webview.CoreWebView2
-            tasks.append(core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, stream))
+            fmt = CoreWebView2CapturePreviewImageFormat.Jpeg if preview else CoreWebView2CapturePreviewImageFormat.Png
+            tasks.append(core.CapturePreviewAsync(fmt, stream))
 
         try:
             state.window.native.Invoke(Action(start))
@@ -154,7 +168,11 @@ def panel_png(state, workspace, panel):
                        min(source.width, round(right * sx)), min(source.height, round(bottom * sy)))
                 image = source.crop(box)
                 result = io.BytesIO()
-                image.save(result, format="PNG")
+                if preview:
+                    image.thumbnail((840, 560), Image.Resampling.LANCZOS)
+                    image.convert("RGB").save(result, format="JPEG", quality=84)
+                else:
+                    image.save(result, format="PNG")
                 return result.getvalue()
         finally:
             stream.Dispose()

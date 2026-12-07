@@ -1241,6 +1241,7 @@ buyImbalance: boolean
 sellImbalance: boolean
 }
 export interface IntelligenceQuery {
+marketFunds?: boolean
 symbol?: (string | null)
 asOf?: (string | null)
 }
@@ -1257,6 +1258,7 @@ note: (string | null)
 rows: IntelligenceRow[]
 }
 export interface IntelligenceRow {
+increase?: (IncreaseDetail | null)
 provider?: (string | null)
 title: string
 symbol?: (string | null)
@@ -1270,6 +1272,16 @@ score?: (number | null)
 percent?: (number | null)
 up?: (number | null)
 down?: (number | null)
+}
+export interface IncreaseDetail {
+holder: string
+shares: number
+averagePrice?: (number | null)
+amountBasis?: (("reported" | "average") | null)
+latestPrice?: (number | null)
+quoteAt?: (number | null)
+noticeDate?: (string | null)
+relationship?: (string | null)
 }
 export interface IntelligenceArchive {
 /**

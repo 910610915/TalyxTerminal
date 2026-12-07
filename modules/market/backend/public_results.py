@@ -10,7 +10,19 @@ from vocabulary.python.types import TableFile, TablePage
 from . import models as m
 
 
+class IncreaseDetail(Model):
+    holder: str
+    shares: float
+    averagePrice: float | None = None
+    amountBasis: Literal["reported", "average"] | None = None
+    latestPrice: float | None = None
+    quoteAt: int | None = None
+    noticeDate: str | None = None
+    relationship: str | None = None
+
+
 class IntelligenceRow(Model):
+    increase: IncreaseDetail | None = None
     provider: str | None = None
     title: str
     symbol: str | None = None

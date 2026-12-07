@@ -14,6 +14,8 @@ export interface TalyxDesktop {
   onExitRequested(callback: (request: DesktopExitRequest) => void): () => void;
   minimizeWindow(): Promise<void>;
   capturePanel(workspace: string, panel: string): Promise<{ path: string; bytes: number; sha256: string }>;
+  saveWorkspacePreview(workspace: string): Promise<boolean>;
+  getWorkspacePreview(workspace: string): Promise<string | null>;
   toggleMaximizeWindow(): Promise<void>;
   /** The same as the system close: the window goes to the tray. */
   closeWindow(): Promise<void>;

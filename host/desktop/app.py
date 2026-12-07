@@ -1,7 +1,9 @@
 """WebView2 windows, a Windows tray loop and the owned backend process."""
 
+import base64
 import contextlib
 import ctypes
+import hashlib
 import json
 import os
 import queue
@@ -104,6 +106,36 @@ class WindowAPI:
         self._trusted()
         pixels = panel_png(self._state, workspace, panel)
         return save_png(self._desktop.data_root / "platform" / "captures", pixels)
+
+    def _preview_file(self, workspace):
+        key = hashlib.sha256(workspace.encode("utf8")).hexdigest()
+        return self._desktop.data_root / "platform" / "workspace-previews" / (key + ".jpg")
+
+    def save_workspace_preview(self, workspace):
+        from .capture import PanelNotCapturable, workspace_thumbnail
+
+        self._trusted()
+        try:
+            image = workspace_thumbnail(self._state, workspace)
+        except PanelNotCapturable:
+            return False
+        path = self._preview_file(workspace)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix("." + uuid4().hex + ".tmp")
+        try:
+            temp.write_bytes(image)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+        return True
+
+    def get_workspace_preview(self, workspace):
+        self._trusted()
+        try:
+            image = self._preview_file(workspace).read_bytes()
+        except FileNotFoundError:
+            return None
+        return "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
 
     def toggle_maximize_window(self):
         self._trusted()
