@@ -183,10 +183,11 @@ export class BindingEventsManager {
       if (wantEarn) {
         tasks.push((async () => {
           const initial = await this.fetchPaged(client, instId, end, ["earnings"], 1, start, isStale);
+          if (isStale()) return [];
           if (initial.length > 0 || document.instrument.assetClass !== "equity") return initial;
           if (warmedEarningsInstruments.has(instId)) return initial;
           warmedEarningsInstruments.add(instId);
-          try { await client.read_data({ symbols: [instId], data: "earnings_dates", limit: 100 }); } catch { return initial; }
+          try { await client.read_research({ symbols: [instId], data: "earnings_dates", limit: 100 }); } catch { return initial; }
           if (isStale()) return [];
           return this.fetchPaged(client, instId, end, ["earnings"], 1, start, isStale);
         })());
