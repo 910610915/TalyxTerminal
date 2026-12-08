@@ -53,6 +53,7 @@ def start(path, *, stdin=subprocess.PIPE):
                             text=True, encoding='utf-8')
 
 
+@pytest.mark.slow
 def test_lines_load_once_preserve_arbitrary_json_and_original_error(tmp_path):
     path, _ = worker_config(tmp_path)
     frames = [request('first', [None, {'unicode': '模型', 'array': [True, 1, 1.5]}]), request('second', 'error'), request('third', None)]
@@ -72,6 +73,7 @@ def test_lines_load_once_preserve_arbitrary_json_and_original_error(tmp_path):
     assert stderr.count('loader ordinary print') == 1 and stderr.count('predictor ordinary print') == 3
 
 
+@pytest.mark.slow
 def test_changed_artifact_fails_before_loading(tmp_path):
     path, config = worker_config(tmp_path)
     Path(config['model']['artifacts'][0]['path']).write_text('changed', encoding='utf-8')
@@ -83,6 +85,7 @@ def test_changed_artifact_fails_before_loading(tmp_path):
     assert 'loader ordinary print' not in stderr
 
 
+@pytest.mark.slow
 def test_unclassified_user_exception_ends_the_worker_with_its_original_traceback(tmp_path):
     path, config = worker_config(tmp_path)
     source = Path(config['model']['source']) / 'user_model.py'

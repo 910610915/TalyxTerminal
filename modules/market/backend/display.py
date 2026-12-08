@@ -12,8 +12,9 @@ from .sources.crypto import VENUES
 EXCHANGES = {  # listings by MIC
     "XNAS": "NASDAQ", "XNYS": "NYSE", "XASE": "AMEX", "ARCX": "NYSE Arca", "BATS": "Cboe", "IEXG": "IEX",
     "OTCM": "OTC", "XSHG": "SSE", "XSHE": "SZSE", "XBSE": "BSE", "BJSE": "BSE", "XHKG": "HKEX",
+    "XTAI": "TWSE", "ROCO": "TPEx",
 }
-MARKETS = {"COIN": "Crypto", "FX": "Forex", "US": "US", "CN": "China", "HK": "HKEX"}
+MARKETS = {"COIN": "Crypto", "FX": "Forex", "US": "US", "CN": "China", "HK": "HKEX", "TW": "Taiwan"}
 VENUE_NAMES = {
     "binance": "Binance",
     "bitfinex": "Bitfinex",
@@ -49,6 +50,7 @@ SOURCE_NAMES = {
     "tardis": "Tardis.dev",
     "baostock": "Baostock",
     "tushare": "Tushare Pro",
+    "fugle": "Fugle",
     "alpaca": "Alpaca",
     "databento": "Databento",
     "sharadar": "Sharadar",

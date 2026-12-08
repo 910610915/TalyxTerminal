@@ -6,6 +6,7 @@ import type { ErrorValue, ModuleContext, Subscription } from "@talyx/sdk";
 import { onPageVisible, post, reconnectDelay, subscribeChart, subscribeWorkspace } from "./api";
 import { ChartFeed } from "./feed";
 import type { Magnet } from "./drawings/controller";
+import { clampMagnetRange, DEFAULT_STRONG_RANGE, DEFAULT_WEAK_RANGE, MAX_MAGNET_RANGE } from "./drawings/magnet";
 import type { OverlayType } from "./drawings/registry";
 import { PRICE_PANE } from "./wire";
 import type { Alert, AlertDefaults, CatalogEntry, ChartItem, ChartState, Command, Fired, Health, IndicatorRef, MarketProblem, MarketState, Template, Watchlist, WorkspaceItem } from "./wire";
@@ -27,6 +28,10 @@ export interface DomBookSnapshot {
 }
 
 export type HeatmapNoteState = "loading" | "ready" | "no_data" | "daily" | "unsupported" | null;
+
+/** Why newer data is being loaded in the background: Market's older bars for a history backfill ("history"), or a
+    series the user switched to whose document the backend has not answered yet ("series"). */
+export type DataLoadingReason = "history" | "series";
 
 export interface ChartEntry {
   chart: ChartState | null;
@@ -55,6 +60,8 @@ export interface ChartEntry {
   footprintDegraded: "zoom" | "no_trades" | null;
   /** Whether historical tick trades for the visible footprint range are currently being fetched. */
   footprintLoading?: boolean;
+  /** Background data load hint ("history" or "series"), or null: shows a quiet pill while keeping the chart usable. */
+  dataLoading?: DataLoadingReason | null;
   /** Quiet status note for the Liquidity Heatmap legend row. */
   heatmapState: HeatmapNoteState;
   /** Live order-book state for the independent right-hand DOM Ladder panel. */
@@ -67,12 +74,72 @@ export interface ChartEntry {
 export type Focus = ({ at: number } | { from: number; to: number | null }) & { seriesId?: string; instrumentId?: string };
 
 export interface SyncOptions { symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean }
-/** Starred timeframes sit on the top bar; starred chart types head the chart type menu (TradingView). */
-export interface Favorites { timeframes: string[]; chartTypes: string[]; indicators: string[] }
-export interface Layout { arrangement: string; charts: string[]; active: string; sync: SyncOptions; favorites: Favorites; lockedCharts?: Record<string, boolean> }
+/** Starred timeframes sit on the top bar; starred chart types head the chart type menu; starred drawing tools float. */
+export interface Favorites { timeframes: string[]; chartTypes: string[]; indicators: string[]; drawingTools: string[] }
+/** The floating favorite-tools toolbar's position in its chart area (top-left, pixels) and whether it is hidden. */
+export interface FavoriteToolsUi { x: number; y: number; hidden: boolean }
+export const DEFAULT_FAVORITE_TOOLS: FavoriteToolsUi = { x: 8, y: 84, hidden: false };
+/** Default OHLC snap radii in pixels for weak and strong magnets (Chart settings › Magnet). */
+export { DEFAULT_WEAK_RANGE, DEFAULT_STRONG_RANGE };
+export const MAGNET_RANGE_MAX = MAX_MAGNET_RANGE;
 
-export const DEFAULT_FAVORITES: Favorites = { timeframes: ["1m", "5m", "15m", "1h", "4h", "1d", "1w"], chartTypes: ["candles", "line", "area"], indicators: [] };
+export interface Layout {
+  arrangement: string;
+  charts: string[];
+  active: string;
+  sync: SyncOptions;
+  favorites: Favorites;
+  lockedCharts?: Record<string, boolean>;
+  magnet?: Magnet;
+  weakRange?: number;
+  strongRange?: number;
+  favoriteTools?: FavoriteToolsUi;
+}
+
+export const DEFAULT_FAVORITES: Favorites = {
+  timeframes: ["1m", "5m", "15m", "1h", "4h", "1d", "1w"],
+  chartTypes: ["candles", "line", "area"],
+  indicators: [],
+  drawingTools: ["trendline", "hline", "rect", "brush"],
+};
 export const MAX_WORKSPACE_CHARTS = 8;
+
+export function magnetOf(value: unknown): Magnet {
+  return value === "weak" || value === "strong" ? value : "off";
+}
+
+export function magnetRangeOf(value: unknown, fallback: number): number {
+  if (typeof value !== "number") return fallback;
+  return clampMagnetRange(value) ?? fallback;
+}
+
+/** Normalize weak/strong magnet ranges: both within 0..500 px and strong >= weak (never shrinking weak). */
+export function magnetRanges(weak: unknown, strong: unknown): { weakRange: number; strongRange: number } {
+  const first = magnetRangeOf(weak, DEFAULT_WEAK_RANGE);
+  const second = magnetRangeOf(strong, DEFAULT_STRONG_RANGE);
+  return { weakRange: first, strongRange: Math.max(first, second) };
+}
+
+/** Normalize a layout (including pre-PR saved workspaces) so favorites, magnet, ranges, and favoriteTools are always valid. */
+export function withLayoutDefaults(layout: Layout): Layout {
+  const rawFavorites = layout.favorites ?? DEFAULT_FAVORITES;
+  const favorites: Favorites = {
+    timeframes: Array.isArray(rawFavorites.timeframes) ? rawFavorites.timeframes : [...DEFAULT_FAVORITES.timeframes],
+    chartTypes: Array.isArray(rawFavorites.chartTypes) ? rawFavorites.chartTypes : [...DEFAULT_FAVORITES.chartTypes],
+    indicators: Array.isArray(rawFavorites.indicators) ? rawFavorites.indicators : [...DEFAULT_FAVORITES.indicators],
+    drawingTools: Array.isArray(rawFavorites.drawingTools) ? rawFavorites.drawingTools : [...DEFAULT_FAVORITES.drawingTools],
+  };
+  const place = layout.favoriteTools;
+  return {
+    ...layout,
+    favorites,
+    magnet: magnetOf(layout.magnet),
+    ...magnetRanges(layout.weakRange, layout.strongRange),
+    favoriteTools: place && Number.isFinite(place.x) && Number.isFinite(place.y) && place.x >= 0 && place.y >= 0
+      ? { x: place.x, y: place.y, hidden: place.hidden === true }
+      : { ...DEFAULT_FAVORITE_TOOLS },
+  };
+}
 
 /** Total charts open across all mounted Chart panels in this workspace (optionally excluding one panel). */
 export function workspaceChartCount(excludePanelId?: string): number {
@@ -86,6 +153,8 @@ export function workspaceChartCount(excludePanelId?: string): number {
 export interface PanelUi {
   tool: OverlayType | null;
   magnet: Magnet;
+  weakRange: number;
+  strongRange: number;
   keepDrawing: boolean;
   drawingsLocked: boolean;
   drawingsHidden: boolean;
@@ -101,6 +170,8 @@ export interface PanelUi {
   replayPick: string | null;
   /** Whether the live DOM ladder overlay is shown inside the active chart's price axis. */
   dom: boolean;
+  /** The floating favorite-tools toolbar position and visibility. */
+  favoriteTools: FavoriteToolsUi;
 }
 
 /** The one overlay a panel has open (a dialog or a large popover); menus keep their own open state. */
@@ -141,8 +212,25 @@ export interface State {
 export const store = createStore<State>(() => ({ charts: {}, overlays: {}, layouts: {}, ui: {}, alerts: {}, watchlists: {}, templates: {}, fired: [], firedClearedAll: 0, clearedFiringIds: {}, alertDefaults: null, catalog: null, indicatorsFolder: null, health: null, workspaceError: null, unsaved: {}, capabilities: {} }));
 export const useStore = <T,>(select: (state: State) => T): T => useZustand(store, select);
 
-export function newPanelUi(): PanelUi {
-  return { tool: null, magnet: "off", keepDrawing: false, drawingsLocked: false, drawingsHidden: false, rightPanel: null, rightWidth: 300, bottomPanel: null, bottomHeight: 300, script: null, replayPick: null, dom: false };
+export function newPanelUi(layout?: Layout): PanelUi {
+  const kept = layout ? withLayoutDefaults(layout) : null;
+  return {
+    tool: null,
+    magnet: kept?.magnet ?? "off",
+    weakRange: kept?.weakRange ?? DEFAULT_WEAK_RANGE,
+    strongRange: kept?.strongRange ?? DEFAULT_STRONG_RANGE,
+    keepDrawing: false,
+    drawingsLocked: false,
+    drawingsHidden: false,
+    rightPanel: null,
+    rightWidth: 300,
+    bottomPanel: null,
+    bottomHeight: 300,
+    script: null,
+    replayPick: null,
+    dom: false,
+    favoriteTools: { ...(kept?.favoriteTools ?? DEFAULT_FAVORITE_TOOLS) },
+  };
 }
 
 const setChart = (chartId: string, change: (entry: ChartEntry) => Partial<ChartEntry>) =>
@@ -174,6 +262,7 @@ function takeChart(chartId: string, chart: ChartState): void {
       footprintDegraded: null,
       footprintLoading: false,
       heatmapState: null,
+      dataLoading: null,
       ...(instrumentChanged ? { domBook: null, exchangeZone: null } : {}),
     }));
     entry.feed.reset(chart.revision);
@@ -301,7 +390,7 @@ export function openChart(ctx: ModuleContext, chartId: string): void {
   }
   lastSyncErrors.delete(chartId);
   const feed = new ChartFeed();
-  store.setState(state => ({ charts: { ...state.charts, [chartId]: { chart: null, status: null, indicatorErrors: {}, replay: null, error: null, feed, hover: null, selectedDrawing: null, focus: null, exchangeZone: null, atStart: false, autoScale: true, pricePointer: null, footprintDegraded: null, footprintLoading: false, heatmapState: null, domBook: null } } }));
+  store.setState(state => ({ charts: { ...state.charts, [chartId]: { chart: null, status: null, indicatorErrors: {}, replay: null, error: null, feed, hover: null, selectedDrawing: null, focus: null, exchangeZone: null, atStart: false, autoScale: true, pricePointer: null, footprintDegraded: null, footprintLoading: false, dataLoading: null, heatmapState: null, domBook: null } } }));
   const opened = Promise.resolve().then(async () => {
     try {
       const chart = await post(ctx, "/charts/open", { chartId });
@@ -417,6 +506,17 @@ function receive(chartId: string, item: ChartItem): void {
   }
 }
 
+/** Whether these commands make the chart load a different series (including changing the adjustment anchor). */
+function loadsAnotherSeries(commands: Command[]): boolean {
+  return commands.some(command => command.type === "selection.set"
+    && (command.instrumentId !== undefined
+      || command.timeframe !== undefined
+      || command.priceBasis !== undefined
+      || command.adjustment !== undefined
+      || command.importId !== undefined
+      || command.adjustmentAnchor !== undefined));
+}
+
 /** One group of commands on the chart's current revision; changes of one chart go one after another. A refused change
     is shown on the chart and resolves false. `field` names a value the user is typing: a change of that field still
     waiting its turn takes the newer value instead of queueing one change per keystroke. */
@@ -431,6 +531,8 @@ export function commit(ctx: ModuleContext, chartId: string, commands: Command[],
       if (slot !== null) waitingCommits.delete(slot);
       const current = chartEntry(chartId)?.chart;
       if (!current) return false;
+      const otherSeries = loadsAnotherSeries(change.commands);
+      if (otherSeries) setDataLoading(chartId, "series");
       try {
         const next = await post(ctx, "/charts/commit", { chartId, baseRevision: current.revision, commands: change.commands });
         lastSyncErrors.delete(chartId);
@@ -440,6 +542,8 @@ export function commit(ctx: ModuleContext, chartId: string, commands: Command[],
         lastSyncErrors.set(chartId, error instanceof Error ? error : new Error(message(error)));
         reportChartError(chartId, message(error), () => { void commit(ctx, chartId, change.commands, field); });
         return false;
+      } finally {
+        if (otherSeries) clearDataLoading(chartId, "series");
       }
     } finally {
       if (commitQueues.get(chartId) === done) commitQueues.delete(chartId);
@@ -518,6 +622,23 @@ export function setFootprintLoading(chartId: string, footprintLoading: boolean):
   if (Boolean(chartEntry(chartId)?.footprintLoading) !== footprintLoading) setChart(chartId, () => ({ footprintLoading }));
 }
 
+export function setDataLoading(chartId: string, dataLoading: DataLoadingReason | null): void {
+  if ((chartEntry(chartId)?.dataLoading ?? null) !== dataLoading) setChart(chartId, () => ({ dataLoading }));
+}
+
+export function clearDataLoading(chartId: string, reason: DataLoadingReason): void {
+  if (chartEntry(chartId)?.dataLoading === reason) setChart(chartId, () => ({ dataLoading: null }));
+}
+
+/** Update an alert in the store immediately from `/alerts/update` so rapid consecutive drags never hit stale revisions. */
+export function upsertAlert(alert: Alert): void {
+  store.setState(state => {
+    const existing = state.alerts[alert.id];
+    if (existing && existing.revision > alert.revision) return {};
+    return { alerts: { ...state.alerts, [alert.id]: alert } };
+  });
+}
+
 export function setHeatmapState(chartId: string, heatmapState: HeatmapNoteState): void {
   if (chartEntry(chartId)?.heatmapState !== heatmapState) setChart(chartId, () => ({ heatmapState }));
 }
@@ -565,9 +686,22 @@ export function setLayout(panelId: string, change: (layout: Layout) => Layout): 
   store.setState(state => ({ layouts: { ...state.layouts, [panelId]: change(state.layouts[panelId]) } }));
 }
 
+/** Whether two layouts differ only in which chart is active (a derived change that leaves the workspace saved). */
+export function onlyActiveChanged(before: Layout, next: Layout): boolean {
+  return before.arrangement === next.arrangement
+    && before.charts === next.charts
+    && before.sync === next.sync
+    && before.favorites === next.favorites
+    && before.lockedCharts === next.lockedCharts
+    && before.magnet === next.magnet
+    && before.weakRange === next.weakRange
+    && before.strongRange === next.strongRange
+    && before.favoriteTools === next.favoriteTools;
+}
+
 export function toggleFavorite(panelId: string, key: keyof Favorites, id: string): void {
   setLayout(panelId, layout => {
-    const list = layout.favorites[key];
+    const list = layout.favorites[key] ?? DEFAULT_FAVORITES[key];
     return { ...layout, favorites: { ...layout.favorites, [key]: list.includes(id) ? list.filter(item => item !== id) : [...list, id] } };
   });
 }
@@ -576,8 +710,27 @@ export function openOverlay(panelId: string, overlay: Overlay | null): void {
   store.setState(state => ({ overlays: { ...state.overlays, [panelId]: overlay } }));
 }
 
+const KEPT_IN_LAYOUT = ["magnet", "weakRange", "strongRange", "favoriteTools"] as const;
+
+function samePlace(before: FavoriteToolsUi | undefined, next: FavoriteToolsUi): boolean {
+  return before !== undefined && before.x === next.x && before.y === next.y && before.hidden === next.hidden;
+}
+
 export function setUi(panelId: string, change: Partial<PanelUi>): void {
-  store.setState(state => ({ ui: { ...state.ui, [panelId]: { ...state.ui[panelId], ...change } } }));
+  store.setState(state => {
+    const next = { ...state.ui[panelId], ...change };
+    const ui = { ui: { ...state.ui, [panelId]: next } };
+    const layout = state.layouts[panelId];
+    if (!layout || !KEPT_IN_LAYOUT.some(key => key in change)) return ui;
+    const kept = {
+      magnet: magnetOf(next.magnet),
+      ...magnetRanges(next.weakRange, next.strongRange),
+      favoriteTools: next.favoriteTools ?? { ...DEFAULT_FAVORITE_TOOLS },
+    };
+    if (layout.magnet === kept.magnet && layout.weakRange === kept.weakRange && layout.strongRange === kept.strongRange
+      && samePlace(layout.favoriteTools, kept.favoriteTools)) return ui;
+    return { ...ui, layouts: { ...state.layouts, [panelId]: { ...layout, ...kept } } };
+  });
 }
 
 /** TradingView's Source code: the indicator's code in the editor tab of the bottom panel. */

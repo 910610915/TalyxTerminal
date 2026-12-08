@@ -43,12 +43,12 @@ export interface Series {
 export interface Group { id: string; label: string }
 export interface Task { id: string; title: string; done: number; total: number; rows?: number; bytes?: number; state: "running" | "waiting" | "failed" | "interrupted" | "done" | "cancelled"; text: string; detail: string }
 
-const MARKETS: Record<string, string> = { US: t("US stocks"), CN: t("China A shares"), HK: t("Hong Kong") };
+const MARKETS: Record<string, string> = { US: t("US stocks"), CN: t("China A shares"), HK: t("Hong Kong"), TW: t("Taiwan") };
 const VENUES: Record<string, string> = {
   binance: "Binance", bitfinex: "Bitfinex", bitget: "Bitget", bybit: "Bybit", coinbase: "Coinbase", cryptocom: "Crypto.com",
   deribit: "Deribit", gate: "Gate", htx: "HTX", hyperliquid: "Hyperliquid", kraken: "Kraken", kucoin: "KuCoin", mexc: "MEXC", okx: "OKX",
 };
-const ORDER = ["us", "cn", "hk", ...Object.keys(VENUES), "imported"];
+const ORDER = ["us", "cn", "hk", "tw", ...Object.keys(VENUES), "imported"];
 
 export function groupOf(venue: string, importId: string | null): Group {
   if (importId) return { id: "imported", label: t("Imported") };

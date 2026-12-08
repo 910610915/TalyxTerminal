@@ -50,8 +50,8 @@ import {
 } from "../chart/bindingStream";
 import {
   computeEventQueryWindow,
-  extractActiveAlertPrices,
 } from "../chart/bindingOverlays";
+import { linesFromAlerts } from "./alertLines";
 import type { Alert } from "../wire";
 
 function makeLevel(price: number, buyVolume: number, sellVolume: number): FootprintLevelData {
@@ -400,6 +400,9 @@ describe("ChartBinding extracted pure helpers", () => {
 
     expect(buildViewSyncPayload({ from: 10, to: 19, following: true, rightMargin: 3 }, [0])).toEqual({ bars: 10, rightMargin: 3 });
     expect(buildViewSyncPayload({ from: 1, to: 2, following: false, rightMargin: 0 }, [100, 200, 300])).toEqual({ left: 200, right: 300 });
+    expect(buildViewSyncPayload({ from: 1, to: 2, following: false, rightMargin: 0 }, [])).toBeNull();
+    expect(buildViewSyncPayload({ from: 2, to: 1, following: false, rightMargin: 0 }, [100, 200, 300])).toBeNull();
+    expect(buildViewSyncPayload({ from: 5, to: 4, following: true, rightMargin: 0 }, [0])).toBeNull();
   });
 
   it("coalesces feed stream events, computes event query windows, and extracts active alert prices", () => {
@@ -438,23 +441,23 @@ describe("ChartBinding extracted pure helpers", () => {
         state: "active",
         target: { kind: "series", instrument: { instrumentId: "inst-1" } },
         conditions: [
-          { left: { kind: "price" }, right: { kind: "value", value: 100 }, right2: { kind: "value", value: 110 } },
-          { left: { kind: "price" }, right: { kind: "value", value: 100 } },
+          { left: { kind: "price", field: "close" }, right: { kind: "value", value: 100 }, right2: { kind: "value", value: 110 } },
+          { left: { kind: "price", field: "close" }, right: { kind: "value", value: 100 } },
         ],
       } as unknown as Alert,
       a2: {
         id: "a2",
         state: "paused",
         target: { kind: "series", instrument: { instrumentId: "inst-1" } },
-        conditions: [{ left: { kind: "price" }, right: { kind: "value", value: 999 } }],
+        conditions: [{ left: { kind: "price", field: "close" }, right: { kind: "value", value: 999 } }],
       } as unknown as Alert,
       a3: {
         id: "a3",
         state: "active",
         target: { kind: "series", instrument: { instrumentId: "inst-2" } },
-        conditions: [{ left: { kind: "price" }, right: { kind: "value", value: 500 } }],
+        conditions: [{ left: { kind: "price", field: "close" }, right: { kind: "value", value: 500 } }],
       } as unknown as Alert,
     };
-    expect(extractActiveAlertPrices(alerts, "inst-1")).toEqual([100, 110]);
+    expect(linesFromAlerts(Object.values(alerts), "inst-1").map(line => line.price)).toEqual([100, 110]);
   });
 });

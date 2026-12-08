@@ -78,3 +78,21 @@ def test_market_identity_delegates_to_vocabulary_without_decimal_or_time_loss():
     assert MarketInstrument(**{key: value for key, value in wire.items() if key not in {"instrumentId", "identityVersion"}}).instrumentId == instrument.instrumentId
     series = ohlcv_series(instrument, "1m")
     assert series.seriesId == series_id(series.to_dict())
+
+
+def test_contract_generator_preserves_existing_line_endings(tmp_path: Path) -> None:
+    from scripts.contracts.generate import _write_preserving_eol
+
+    crlf_file = tmp_path / "contract.json"
+    crlf_file.write_bytes(b'{\r\n "a": 1\r\n}\r\n')
+    _write_preserving_eol(crlf_file, '{\n "a": 2\n}\n')
+    assert crlf_file.read_bytes() == b'{\r\n "a": 2\r\n}\r\n'
+
+    lf_file = tmp_path / "client.py"
+    lf_file.write_bytes(b"line1\nline2\n")
+    _write_preserving_eol(lf_file, "line1\nline3\n")
+    assert lf_file.read_bytes() == b"line1\nline3\n"
+
+    new_file = tmp_path / "sub" / "fresh.json"
+    _write_preserving_eol(new_file, '{\n "fresh": true\n}\n')
+    assert new_file.read_bytes() == b'{\n "fresh": true\n}\n'

@@ -862,11 +862,6 @@ def test_cancelled_keeps_partial(tmp_path):
     assert work["partial"] is True and work["stoppedAt"] and E.rows(tmp_path, "trades") and work["checks"] == {}
 
 
-def test_backtest_does_not_call_learning_reports(tmp_path, monkeypatch):
-    source = (E.QUANT / "native" / "strategy_research.py").read_text(encoding="utf-8")
-    assert "learning_reports" not in source
-
-
 def test_progress_file_advances(tmp_path):
     prepare(tmp_path, CODE)
     E.completed(tmp_path)

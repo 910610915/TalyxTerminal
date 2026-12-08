@@ -4,7 +4,6 @@ it removes the folder."""
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 from talyx_sdk import ContractError
@@ -28,8 +27,7 @@ async def shout(input: Shout, call: Call) -> Shout:
 def test_the_template_is_a_v5_module_with_one_action_and_a_panel(tmp_path):
     files = templates.files("signals", "Signals")
     manifest = json.loads(files["talyx.module.json"])
-    for guide in (files["AGENTS.md"], (Path(templates.__file__).parents[1] / "GUIDE.md").read_text(encoding="utf-8")):
-        assert guide.index("Use in TALYX") < guide.index("Reload")
+    assert files["AGENTS.md"].index("Use in TALYX") < files["AGENTS.md"].index("Reload")
     assert manifest["manifestVersion"] == 5 and manifest["id"] == "signals"
     assert manifest["entries"] == {"backend": "backend.entry", "frontend": "frontend/module.js"}
     assert manifest["panels"]["main"]["launcher"] is True
@@ -40,6 +38,7 @@ def test_the_template_is_a_v5_module_with_one_action_and_a_panel(tmp_path):
         templates.module_id("123")
 
 
+@pytest.mark.slow
 def test_a_module_written_from_the_template_is_used_reloaded_and_uninstalled(tmp_path):
     async def scenario():
         async with running(tmp_path, test_modules=("echo",)) as platform:
@@ -74,6 +73,7 @@ def test_a_module_written_from_the_template_is_used_reloaded_and_uninstalled(tmp
     run(scenario())
 
 
+@pytest.mark.slow
 def test_a_folder_in_the_modules_folder_installs_only_under_its_own_id(tmp_path):
     async def scenario():
         async with running(tmp_path, test_modules=("echo",)) as platform:

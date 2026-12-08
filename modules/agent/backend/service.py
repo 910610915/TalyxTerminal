@@ -7,6 +7,7 @@ import base64
 import contextvars
 import hashlib
 import json
+import logging
 import mimetypes
 import posixpath
 import re
@@ -53,6 +54,7 @@ from .workspace_copy import copy_workspace_db, copy_workspace_files
 CLIENT = "TALYX Agent"
 # How often a running long task of a tool call is read again.
 TASK_POLL_SECONDS = 1.0
+LOG = logging.getLogger(__name__)
 
 
 
@@ -618,8 +620,11 @@ class AgentService:
                     "message": error.message, "details": error.details})
                 self.changes.card(turn)
                 if error.code == "budget_exceeded" and self.usage.claim_limit_notification():
-                    await self.ctx.call("platform.notifications.toast", {"title": t("Agent spending limit reached"),
-                        "message": t("Priced model requests have reached this month's spending limit.")}, workspace=turn["workspaceId"])
+                    try:
+                        await self.ctx.call("platform.notifications.toast", {"title": t("Agent spending limit reached"),
+                            "message": t("Priced model requests have reached this month's spending limit.")}, workspace=turn["workspaceId"])
+                    except ContractError as exc:
+                        LOG.warning("Spending limit toast notification failed: %s", exc)
             except PROVIDER_ERRORS as error:
                 failure = provider_error(error)
                 self.store.state(turn["id"], "failed", error=failure)
@@ -644,9 +649,12 @@ class AgentService:
         policy = self.store.defaults(turn["workspaceId"])["chatNotification"]
         if policy == "never" or policy == "background" and self.focused_views:
             return
-        await self.ctx.call("platform.notifications.toast", {"title":owner["title"],"message":t("Chat finished"),
-            "navigation":{"workspaceId":turn["workspaceId"],"panel":"agent.chat","state":{"conversationId":owner["id"]}}},
-            workspace=turn["workspaceId"])
+        try:
+            await self.ctx.call("platform.notifications.toast", {"title":owner["title"],"message":t("Chat finished"),
+                "navigation":{"workspaceId":turn["workspaceId"],"panel":"agent.chat","state":{"conversationId":owner["id"]}}},
+                workspace=turn["workspaceId"])
+        except ContractError as exc:
+            LOG.warning("Chat finished toast notification failed: %s", exc)
 
     async def decide(self, approval_id, workspace, version, decision, reason=""):
         current = self.store.approval(approval_id, workspace)

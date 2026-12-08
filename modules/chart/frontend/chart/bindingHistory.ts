@@ -5,7 +5,7 @@ import { createClient as marketClient } from "../../../market/public/ts/types";
 import type { ChartView } from "../engine/ChartView";
 import type { FutureBars } from "../engine/timeMap";
 import { post } from "../api";
-import { chartAction, chartEntry, focusChart, message, reportChartError, type Focus } from "../store";
+import { chartAction, chartEntry, clearDataLoading, focusChart, message, reportChartError, setDataLoading, type Focus } from "../store";
 import type { ChartDocument } from "../wire";
 import { timeframeMs } from "./timeframes";
 
@@ -40,7 +40,9 @@ export interface HistoryHost {
   readonly disposed: boolean;
   backfilling: boolean;
   showFocus(): void;
+  settleKeepCenter?(): void;
   fetchOlder(range: { to: number } | { bars: number }): void;
+  onNotice?(title: string, detail: string): void;
 }
 
 /** Brings the focus time to the middle of the view, the visible width kept; older than the window, Market's bars
@@ -56,12 +58,12 @@ export function showChartFocus(host: HistoryHost): void {
     }
     if ("at" in focus) {
       const earliest = new Date(feed.bars.time[0]).toISOString().slice(0, 10);
-      void host.ctx.actions.call("platform.notifications.toast", {
-        title: t("Go to date"),
-        message: feed.limitReached
+      host.onNotice?.(
+        t("Go to date"),
+        feed.limitReached
           ? t("Loaded window limit reached; earliest bar shown is {date}", { date: earliest })
           : t("No earlier history available; earliest bar shown is {date}", { date: earliest }),
-      }).catch(() => undefined);
+      );
     }
   }
   focusChart(host.chartId, null);
@@ -75,17 +77,19 @@ export function backfillChartHistory(host: HistoryHost): void {
   const entry = chartEntry(host.chartId);
   if (!entry?.chart) return;
   const feed = entry.feed;
-  if (!feed.loaded || !feed.current || !feed.hasMoreBefore || feed.limitReached) return;
+  if (!feed.loaded || !feed.current || feed.partial || !feed.hasMoreBefore || feed.limitReached) return;
   host.fetchOlder({ bars: BACKFILL_BARS });
 }
 
 export function fetchOlderHistory(host: HistoryHost, range: { to: number } | { bars: number }): void {
   if (host.backfilling) return;
   const feed = chartEntry(host.chartId).feed;
-  if (!feed.loaded || !feed.current) return;
+  if (!feed.loaded || !feed.current || feed.partial) return;
   host.backfilling = true;
   const seriesId = host.document?.series.seriesId;
-  post(host.ctx, "/charts/backfill", { chartId: host.chartId, ...range }).then(result => {
+  setDataLoading(host.chartId, "history");
+  const body = "to" in range ? { to: Math.round(range.to) } : { bars: Math.round(range.bars) };
+  post(host.ctx, "/charts/backfill", { chartId: host.chartId, ...body }).then(result => {
     if (host.disposed || feed !== chartEntry(host.chartId)?.feed || seriesId !== host.document?.series.seriesId) return;
     if (!result.loaded) {
       feed.hasMoreBefore = !result.reachedStart;
@@ -96,14 +100,24 @@ export function fetchOlderHistory(host: HistoryHost, range: { to: number } | { b
           if (result.reachedStart || result.limitReached) host.showFocus();
           else focusChart(host.chartId, null);
         }
+        host.settleKeepCenter?.();
       }
     }
   }).catch(error => {
     const current = chartEntry(host.chartId)?.feed;
     if (!host.disposed && current === feed && current.loaded && seriesId === host.document?.series.seriesId) {
       reportChartError(host.chartId, message(error), () => host.fetchOlder(range));
+      if ("to" in range) host.settleKeepCenter?.();
     }
-  }).finally(() => { host.backfilling = false; });
+  }).finally(() => {
+    host.backfilling = false;
+    // Clear even if this binding unmounted/remounted while the request was in flight, as long as the chart still owns
+    // the same feed and series so a stale request never wipes a newer series' loading pill.
+    const current = chartEntry(host.chartId);
+    if (current?.feed === feed && (seriesId === undefined || current.chart?.document.series.seriesId === seriesId)) {
+      clearDataLoading(host.chartId, "history");
+    }
+  });
 }
 
 export interface CalendarLoadResult {
@@ -153,11 +167,18 @@ export type ViewSyncPayload =
 export function buildViewSyncPayload(
   shown: { from: number; to: number; following: boolean; rightMargin: number },
   times: readonly number[],
-): ViewSyncPayload {
+): ViewSyncPayload | null {
   const margin = shown.rightMargin > 0 ? { rightMargin: shown.rightMargin } : {};
-  return shown.following
-    ? { bars: shown.to - shown.from + 1, ...margin }
-    : { left: times[shown.from], right: times[shown.to], ...margin };
+  if (shown.following) {
+    const bars = shown.to - shown.from + 1;
+    return Number.isFinite(bars) && bars >= 1 ? { bars, ...margin } : null;
+  }
+  const left = times[shown.from];
+  const right = times[shown.to];
+  if (typeof left !== "number" || typeof right !== "number" || !Number.isFinite(left) || !Number.isFinite(right) || left > right) {
+    return null;
+  }
+  return { left, right, ...margin };
 }
 
 /** The visible range for the indicators that read it (Pine's chart.left/right_visible_bar_time): the first and last visible bar
@@ -175,9 +196,12 @@ export class ChartViewSync {
   ) {}
 
   send(view: ChartView | null): void {
-    const shown = view?.visibleBars(), times = chartEntry(this.chartId)?.feed.bars.time;
-    if (!shown || !times) return;
-    this.next = buildViewSyncPayload(shown, times);
+    const shown = view?.visibleBars();
+    const times = view?.barTimes?.() ?? chartEntry(this.chartId)?.feed.bars.time;
+    if (!shown || !times || times.length === 0) return;
+    const payload = buildViewSyncPayload(shown, times);
+    if (!payload) return;
+    this.next = payload;
     this.postNext();
   }
 

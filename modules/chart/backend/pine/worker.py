@@ -52,31 +52,9 @@ from modules.chart.backend.pine.feed import (  # noqa: E402
     forming_file,
     row_line,
 )
+from modules.chart.backend.pine.symbols import color_param  # noqa: E402
 
 intrabars.quiet_empty_periods()  # at import, not in main(): the security children import this module too
-
-
-def color_param(value) -> str:
-    """A colour param as PyneCore's ``Color(text)`` reads it, ``#RRGGBBAA``, from what an AI or a setting may write:
-    hex with 3, 4, 6 or 8 digits (``Color`` reads #F00 as a number, nearly black), a Pine colour (``red``,
-    ``color.red``) or CSS ``rgb(...)``/``rgba(...)``."""
-    text = value.strip() if isinstance(value, str) else ""
-    named = getattr(lib.color, text.removeprefix("color."), None) if text.isidentifier() or text.startswith("color.") else None
-    if isinstance(named, Color):
-        return f"#{named.r:02X}{named.g:02X}{named.b:02X}{named.a:02X}"
-    if text.lower().startswith(("rgb(", "rgba(")) and text.endswith(")"):
-        parts = [part.strip() for part in text[text.index("(") + 1:-1].split(",")]
-        if len(parts) in (3, 4):
-            red, green, blue = (round(float(part)) for part in parts[:3])
-            alpha = round(float(parts[3]) * 255) if len(parts) == 4 else 255
-            if all(0 <= channel <= 255 for channel in (red, green, blue, alpha)):
-                return f"#{red:02X}{green:02X}{blue:02X}{alpha:02X}"
-    digits = text.removeprefix("#")
-    if len(digits) not in (3, 4, 6, 8) or any(digit not in "0123456789abcdefABCDEF" for digit in digits):
-        raise ValueError(f"{value!r} is not a colour")
-    if len(digits) <= 4:
-        digits = "".join(digit * 2 for digit in digits)
-    return "#" + digits.upper().ljust(8, "F")
 
 
 def install_inputs() -> None:

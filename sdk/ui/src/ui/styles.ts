@@ -25,7 +25,7 @@ const baseCss = `
   font-weight: var(--tx-weight);
   line-height: var(--tx-leading);
   letter-spacing: var(--tx-tracking);
-  -webkit-font-smoothing: antialiased;
+  -webkit-font-smoothing: auto;
 }
 [data-tx-density] { font-size: var(--tx-size); line-height: var(--tx-leading); }
 .tx-root,.tx-root *,.tx-root *::before,.tx-root *::after { box-sizing: border-box; }
@@ -177,6 +177,50 @@ const baseCss = `
   background-repeat: no-repeat;
 }
 .tx-select option, .tx-select optgroup { color: var(--tx-text); background: var(--tx-raised); }
+/* A bounded number on a rail (TxSlider): the rail is 4px, the thumb a round 14px ringed in ember that grows under the
+   pointer. The input itself is control height so the whole row can be grabbed. The fill width comes from
+   --tx-slider-fill, set by TxSlider from value. */
+.tx-slider { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; width: 100%; }
+.tx-slider-input {
+  appearance: none; -webkit-appearance: none; flex: 1 1 auto; min-width: 0; width: 100%;
+  height: var(--tx-control); margin: 0; padding: 0; background: transparent; cursor: pointer;
+}
+.tx-slider-input::-webkit-slider-runnable-track {
+  height: 4px; border-radius: var(--tx-radius-pill);
+  background: linear-gradient(90deg, var(--tx-ember) 0%, var(--tx-ember) var(--tx-slider-fill, 0%), var(--tx-line-2) var(--tx-slider-fill, 0%), var(--tx-line-2) 100%);
+}
+.tx-slider-input::-webkit-slider-thumb {
+  appearance: none; -webkit-appearance: none; box-sizing: border-box; width: 14px; height: 14px; margin-top: -5px;
+  border-radius: 50%; background: var(--tx-raised); border: var(--tx-stroke) solid var(--tx-ember);
+  box-shadow: 0 1px 3px var(--tx-black-35);
+  transition: transform var(--tx-fast) var(--tx-ease), background var(--tx-fast) var(--tx-ease);
+}
+.tx-slider-input:not(:disabled):hover::-webkit-slider-thumb,
+.tx-slider-input:not(:disabled)[data-force~="hover"]::-webkit-slider-thumb { transform: scale(1.1); }
+.tx-slider-input:not(:disabled):active::-webkit-slider-thumb,
+.tx-slider-input:not(:disabled)[data-force~="active"]::-webkit-slider-thumb { transform: scale(1.1); background: var(--tx-ember); }
+.tx-slider-input:focus-visible,
+.tx-slider-input[data-force~="focus"] { outline: var(--tx-space-half) solid var(--tx-ember); outline-offset: 2px; border-radius: var(--tx-radius-pill); }
+/* Firefox draws the rail and the filled part separately. */
+.tx-slider-input::-moz-range-track { height: 4px; border-radius: var(--tx-radius-pill); background: var(--tx-line-2); }
+.tx-slider-input::-moz-range-progress { height: 4px; border-radius: var(--tx-radius-pill); background: var(--tx-ember); }
+.tx-slider-input::-moz-range-thumb {
+  box-sizing: border-box; width: 14px; height: 14px; border-radius: 50%; background: var(--tx-raised);
+  border: var(--tx-stroke) solid var(--tx-ember); box-shadow: 0 1px 3px var(--tx-black-35);
+  transition: transform var(--tx-fast) var(--tx-ease), background var(--tx-fast) var(--tx-ease);
+}
+.tx-slider-input:not(:disabled):hover::-moz-range-thumb,
+.tx-slider-input:not(:disabled)[data-force~="hover"]::-moz-range-thumb { transform: scale(1.1); }
+.tx-slider-input:not(:disabled):active::-moz-range-thumb,
+.tx-slider-input:not(:disabled)[data-force~="active"]::-moz-range-thumb { transform: scale(1.1); background: var(--tx-ember); }
+.tx-slider-value { flex: none; min-width: calc(var(--tx-control) + var(--tx-space-2)); text-align: right; font-size: var(--tx-size-sm); color: var(--tx-text-2); }
+/* Off, the rail and thumb lose their fill colour so the control reads as unavailable. */
+.tx-slider[data-disabled] { opacity: .45; }
+.tx-slider[data-disabled] .tx-slider-input { cursor: default; pointer-events: none; }
+.tx-slider[data-disabled] .tx-slider-input::-webkit-slider-runnable-track { background: var(--tx-line-2); }
+.tx-slider[data-disabled] .tx-slider-input::-webkit-slider-thumb { background: var(--tx-text-4); border-color: var(--tx-line-3); }
+.tx-slider[data-disabled] .tx-slider-input::-moz-range-progress { background: var(--tx-line-2); }
+.tx-slider[data-disabled] .tx-slider-input::-moz-range-thumb { background: var(--tx-text-4); border-color: var(--tx-line-3); }
 .tx-hint { font-size: var(--tx-size-xs); color: var(--tx-text-3); }
 .tx-error { font-size: var(--tx-size-xs); color: var(--tx-ember-text); }
 .tx-affix { position: relative; display: flex; align-items: center; min-width: 0; }
@@ -295,7 +339,7 @@ const baseCss = `
 .tx-dialog[data-size="compact"],.tx-popover[data-size="compact"] { --tx-overlay-width: var(--tx-dialog-compact-width); }
 .tx-dialog[data-size="standard"],.tx-popover[data-size="standard"] { --tx-overlay-width: var(--tx-dialog-standard-width); }
 .tx-dialog[data-size="wide"],.tx-popover[data-size="wide"] { --tx-overlay-width: var(--tx-dialog-wide-width); }
-.tx-popover[data-size] { width: min(var(--tx-overlay-width), calc(100vw - var(--tx-space-6) * 2)); max-width: var(--radix-popover-content-available-width); max-height: min(var(--tx-dialog-max-height), var(--radix-popover-content-available-height), calc(100dvh - var(--tx-space-6) * 2)); }
+.tx-popover[data-size] { width: min(var(--tx-overlay-width), calc((100vw / var(--tx-ui-scale, 1)) - var(--tx-space-6) * 2)); max-width: var(--radix-popover-content-available-width); max-height: min(var(--tx-dialog-max-height), var(--radix-popover-content-available-height), calc((100dvh / var(--tx-ui-scale, 1)) - var(--tx-space-6) * 2)); }
 .tx-color-palette { display: grid; grid-template-columns: repeat(8, 1fr); gap: var(--tx-space-1); }
 .tx-color-choice { padding: 0; height: var(--tx-button-sm); min-width: 0; border-radius: var(--tx-radius-xs); }
 .tx-color-choice .tx-color-swatch { width: 16px; height: 16px; }
@@ -370,14 +414,19 @@ const baseCss = `
 .tx-dialog-overlay { position: fixed; inset: 0; z-index: 50; background: var(--tx-scrim); }
 .tx-dialog {
   position: fixed; left: 50%; top: 50%; transform: translate(-50%,-50%); z-index: 51;
-  width: min(var(--tx-overlay-width, var(--tx-dialog-width)), calc(100vw - var(--tx-space-6) * 2)); max-height: min(var(--tx-dialog-max-height), calc(100dvh - var(--tx-space-6) * 2)); border-radius: var(--tx-radius-lg); overflow: hidden;
+  width: min(var(--tx-overlay-width, var(--tx-dialog-width)), calc((100vw / var(--tx-ui-scale, 1)) - var(--tx-space-6) * 2)); max-height: min(var(--tx-dialog-max-height), calc((100dvh / var(--tx-ui-scale, 1)) - var(--tx-space-6) * 2)); border-radius: var(--tx-radius-lg); overflow: hidden;
   display: flex; flex-direction: column;
 }
 .tx-dialog-head { flex: none; padding: var(--tx-space-4) var(--tx-space-4-half) var(--tx-space-1-half); font-size: var(--tx-size-lg); font-weight: var(--tx-weight-strong); letter-spacing: var(--tx-tracking-tight); }
+/* A draggable dialog (TxDialog draggable): the title row is its handle. While it moves, the whole surface shows the
+   closed hand and neither a title nor anything under the pointer is selected. */
+.tx-dialog[data-draggable] .tx-dialog-head { cursor: grab; touch-action: none; }
+.tx-dialog[data-draggable][data-dragging] .tx-dialog-head { cursor: grabbing; }
+.tx-dialog[data-draggable][data-dragging], .tx-dialog[data-draggable][data-dragging] * { cursor: grabbing; user-select: none; }
 .tx-dialog-body { min-width: 0; min-height: 0; overflow: auto; padding: var(--tx-space-1) var(--tx-space-4-half) var(--tx-space-4); color: var(--tx-text-2); font-size: var(--tx-size); line-height: var(--tx-leading-note); }
 .tx-dialog-foot { flex: none; display: flex; justify-content: flex-end; align-items: center; gap: var(--tx-space-2); padding: var(--tx-space-3) var(--tx-space-4-half) var(--tx-space-4); }
 .tx-dialog-foot:empty { display: none; }
-.tx-dialog.tx-search-dialog { height: min(var(--tx-search-dialog-height), calc(100dvh - var(--tx-space-6) * 2)); }
+.tx-dialog.tx-search-dialog { height: min(var(--tx-search-dialog-height), calc((100dvh / var(--tx-ui-scale, 1)) - var(--tx-space-6) * 2)); }
 .tx-search-dialog > .tx-dialog-body { display: flex; flex: 1; min-height: 0; overflow: hidden; }
 .tx-search-dialog > .tx-dialog-body > * { flex: 1; min-width: 0; min-height: 0; }
 .tx-dialog .tx-trace,.tx-popover .tx-trace,.tx-sheet .tx-trace { background: var(--tx-black-25); }
@@ -387,7 +436,7 @@ const baseCss = `
 .tx-sheet-overlay { position: fixed; inset: var(--tx-topbar-height) 0 0; z-index: 50; background: var(--tx-scrim); }
 .tx-sheet {
   position: fixed; top: var(--tx-sheet-top); right: var(--tx-space-2); bottom: var(--tx-space-2); z-index: 51;
-  width: var(--tx-sheet-width); max-width: calc(100vw - var(--tx-space-4) * 2); border-radius: var(--tx-radius-lg);
+  width: var(--tx-sheet-width); max-width: calc((100vw / var(--tx-ui-scale, 1)) - var(--tx-space-4) * 2); border-radius: var(--tx-radius-lg);
   display: flex; flex-direction: column; overflow: hidden;
 }
 .tx-sheet-head { display: flex; align-items: center; gap: var(--tx-space-2); height: 48px; padding: 0 var(--tx-space-2-half) 0 var(--tx-space-4); flex: none; border-bottom: var(--tx-hairline) solid var(--tx-glass-edge); }

@@ -45,7 +45,7 @@ export default defineConfig({
     // Pure logic tests (no DOM) — matches the old repo's vitest.config.ts; the
     // indicator value-mapping and chart logic never touch KLineCharts here.
     environment: "node",
-    include: ["src/**/*.test.{ts,tsx}", "../modules/*/frontend/**/*.test.{ts,tsx}", "../modules/*/public/ts/**/*.test.{ts,tsx}"],
+    include: ["src/**/*.test.{ts,tsx}", "../sdk/ui/src/**/*.test.{ts,tsx}", "../modules/*/frontend/**/*.test.{ts,tsx}", "../modules/*/public/ts/**/*.test.{ts,tsx}"],
     exclude: ["node_modules/**"],
   },
 });

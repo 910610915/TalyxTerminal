@@ -68,6 +68,7 @@ print(json.dumps({"public": public, "offered": sorted(F.OPERATORS)}))
 '''
 
 
+@pytest.mark.slow
 def test_every_qlib_operator_is_offered(tmp_path):
     """Qlib's own operators, one by one, are in the formula language (Mask and PFeature are Qlib's internals, not offered); run in the research environment."""
     import json

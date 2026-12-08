@@ -1,8 +1,9 @@
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { chromium } from "playwright";
-import { describe, expect, it } from "vitest";
-import { change, followSaved, savedAt, saveWorkspace, undoFailedOpen, unsaved, type WorkspaceState } from "./workspaceChanges";
+import { describe, expect, it, vi } from "vitest";
+import { WorkspaceContextRuntime } from "../runtime/workspaceContext";
+import { change, followSaved, rolledBackKey, savedAt, saveWorkspace, undoFailedOpen, unsaved, type WorkspaceState } from "./workspaceChanges";
 
 const panel = (id: string) => ({ id, kind: "module:chart", title: id, state: { linkageVersion: 1, panelType: "chart.chart", stateVersion: 1, state: null } });
 const opened = (): WorkspaceState => ({
@@ -66,6 +67,127 @@ describe("the window keeps the saved state the platform wrote", () => {
     const renamed = followSaved(opened(), { kind: "saved", snapshotId: "ws-1", name: "Renamed", revision: "r9" });
     expect([renamed.name, renamed.snapshotRevision, unsaved(renamed)]).toEqual(["Renamed", "r9", false]);
     expect(followSaved(renamed, { kind: "saved", snapshotId: "ws-1", name: "Renamed", revision: "r9" })).toBe(renamed);
+  });
+
+  it("rolls back snapshot metadata on module onSaved failure while keeping workspace unsaved", async () => {
+    let state = change({ ...opened(), lastSavedAt: "2026-01-01T00:00:00Z" }, { name: "Desk Draft" });
+    const commit = (update: (latest: WorkspaceState) => WorkspaceState) => { state = update(state); };
+    const rollback = vi.fn(async () => ({ snapshotId: "ws-1", revision: "r1", savedAt: "2026-01-01T00:00:00Z" }));
+
+    await expect(saveWorkspace(
+      commit,
+      state.changes,
+      async () => ({ snapshotId: "ws-1", revision: "r2", savedAt: "2026-01-02T00:00:00Z" }),
+      async () => { throw new Error("module persistence failed"); },
+      rollback,
+    )).rejects.toThrow("module persistence failed");
+
+    expect(rollback).toHaveBeenCalledWith({ snapshotId: "ws-1", revision: "r2", savedAt: "2026-01-02T00:00:00Z" });
+    expect(state.snapshotRevision).toBe("r1");
+    expect(state.lastSavedAt).toBe("2026-01-01T00:00:00Z");
+    expect(unsaved(state)).toBe(true);
+    expect(followSaved(state, { kind: "saved", snapshotId: "ws-1", name: "Desk", revision: "r1" }).name).toBe("Desk Draft");
+
+    let fresh: WorkspaceState = { ...opened(), snapshotId: null, snapshotRevision: null, lastSavedAt: null, changes: 1, savedChanges: 0 };
+    await expect(saveWorkspace(
+      update => { fresh = update(fresh); },
+      fresh.changes,
+      async () => ({ snapshotId: "snap-new", revision: "r1", savedAt: "2026-01-02T00:00:00Z" }),
+      async () => { throw new Error("first save failed"); },
+      async () => ({ snapshotId: null, revision: null, savedAt: null }),
+    )).rejects.toThrow("first save failed");
+    expect(fresh.snapshotId).toBeNull();
+    expect(fresh.snapshotRevision).toBeNull();
+    expect(unsaved(fresh)).toBe(true);
+  });
+
+  it("ignores late async saved event for a rolled-back first save so retry never sends deleted snapshotId", async () => {
+    let state: WorkspaceState = {
+      workspaceId: "ws-new",
+      snapshotId: null,
+      snapshotRevision: null,
+      lastSavedAt: null,
+      name: "Scratch",
+      panels: [],
+      activePanelId: null,
+      dockLayout: null,
+      changes: 1,
+      savedChanges: 0,
+    };
+    const rolledBack = new Set<string>();
+    const commit = (update: (latest: WorkspaceState) => WorkspaceState) => { state = update(state); };
+
+    await expect(saveWorkspace(
+      commit,
+      state.changes,
+      async () => ({ snapshotId: "snap-del", revision: "rev-1", savedAt: "2026-01-01T00:00:00Z" }),
+      async () => { throw new Error("module save failed"); },
+      async () => ({ snapshotId: null, revision: null, savedAt: null }),
+      rolledBack,
+    )).rejects.toThrow("module save failed");
+
+    expect(state.snapshotId).toBeNull();
+    expect(state.snapshotRevision).toBeNull();
+    expect(rolledBack.has(rolledBackKey("snap-del", "rev-1"))).toBe(true);
+
+    state = followSaved(state, { kind: "saved", snapshotId: "snap-del", name: "Scratch", revision: "rev-1", savedAt: "2026-01-01T00:00:00Z" }, rolledBack);
+    expect(state.snapshotId).toBeNull();
+    expect(state.snapshotRevision).toBeNull();
+
+    state = followSaved(state, { kind: "saved", snapshotId: null, name: "Scratch", revision: null, savedAt: null }, rolledBack);
+    expect(state.snapshotId).toBeNull();
+    expect(state.snapshotRevision).toBeNull();
+  });
+
+  it("handles panel.state === null without throwing TypeError and runs all modules even when one fails", async () => {
+    const ctx = new WorkspaceContextRuntime();
+    const savedBy: string[] = [];
+    ctx.onSaved("alpha", async payload => {
+      savedBy.push(`alpha:${JSON.stringify(payload.panels)}`);
+    });
+    ctx.onSaved("beta", async () => {
+      throw new Error("disk full");
+    });
+    ctx.onSaved("gamma", async () => {
+      savedBy.push("gamma:ok");
+    });
+
+    let state: WorkspaceState = {
+      workspaceId: "ws-1",
+      snapshotId: "snap-1",
+      snapshotRevision: "r1",
+      name: "Research",
+      panels: [{ id: "p1", kind: "module:alpha", title: "Alpha", state: null }],
+      activePanelId: "p1",
+      dockLayout: null,
+      changes: 1,
+      savedChanges: 0,
+    };
+    const commit = (update: (latest: WorkspaceState) => WorkspaceState) => { state = update(state); };
+
+    await expect(
+      saveWorkspace(
+        commit,
+        state.changes,
+        async () => ({ snapshotId: "snap-1", revision: "r2" }),
+        receipt =>
+          ctx.saved(
+            {
+              workspaceId: state.workspaceId,
+              snapshotId: receipt.snapshotId,
+              panels: [
+                { kind: "module:alpha", state: null },
+                { kind: "module:beta", state: { state: { dirty: true } } },
+              ],
+            },
+            owner => owner.toUpperCase(),
+          ),
+      ),
+    ).rejects.toThrow("BETA: disk full");
+
+    expect(savedBy).toEqual(["alpha:[null]", "gamma:ok"]);
+    expect(state.snapshotRevision).toBe("r2");
+    expect(unsaved(state)).toBe(true);
   });
 });
 

@@ -4,6 +4,7 @@ import { TxIcon, TxMenu, TxTooltip, TxTooltipProvider, type TxMenuItem } from "@
 import { PlatformControls, ShellStatusStrip } from "./PlatformControls";
 import { UpdateNotice } from "./UpdateNotice";
 import { useDesktop, useWindowMaximized, type ShellAttention, type ShellWorkspaceTab } from "./shellChrome";
+import { pressBelongsToBar } from "./titleBarPress";
 import type { TalyxDesktop } from "../../../host/desktop/preload";
 import logoMark from "./assets/talyx-logo-round.png";
 import "./WorkspaceShell.css";
@@ -166,6 +167,9 @@ function useTitleBar(desktop: TalyxDesktop | undefined) {
   const last = useRef({ time: 0, x: 0, y: 0 });
   const onPointerDown = (event: PointerEvent<HTMLElement>) => {
     if (!desktop || event.button !== 0 || !(event.target instanceof Element)) return;
+    // A dialog opened from this bar portals its content to the body, but React still bubbles its pointer events here:
+    // pressing or dragging that dialog must not drag the native window (which restores a maximized window).
+    if (!pressBelongsToBar(event.currentTarget, event.target)) return;
     if (event.target.closest("button, a, input, [role='group'], [role='menu'], .talyx-platform-controls, .talyx-window-edge")) return;
     const now = { time: event.timeStamp, x: event.clientX, y: event.clientY };
     const double = now.time - last.current.time < 500 && Math.abs(now.x - last.current.x) < 6 && Math.abs(now.y - last.current.y) < 6;

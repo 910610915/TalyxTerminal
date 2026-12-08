@@ -213,10 +213,23 @@ export class FrontendKernel {
       return reported ? reported.some(item => item.key === target.objectId)
         : (panel.ctx.initialState as { objectId?: unknown } | null)?.objectId === target.objectId;
     };
-    const existing = [...this.panels.values()].find(panel => panel.type === type && shows(panel));
-    if (existing) { this.shell?.activate(existing.ref); return existing.ref; }
+    const existing = [...this.panels.values()].find(panel => panel.type === type && !panel.scope.disposed && shows(panel));
+    if (existing) {
+      if (typeof existing.instance.acceptTarget !== "function") {
+        this.shell?.activate(existing.ref);
+        return existing.ref;
+      }
+      const accepted = await existing.instance.acceptTarget(target.objectId);
+      if (accepted === true) {
+        this.shell?.activate(existing.ref);
+        return existing.ref;
+      }
+      if (accepted && typeof accepted === "object" && "panelId" in accepted) {
+        return accepted;
+      }
+    }
     const candidates = [...this.panels.values()]
-      .filter(panel => panel.type === type && !panel.scope.disposed && typeof panel.instance.acceptTarget === "function")
+      .filter(panel => panel !== existing && panel.type === type && !panel.scope.disposed && typeof panel.instance.acceptTarget === "function")
       .sort((a, b) => b.focusedAt - a.focusedAt);
     for (const candidate of candidates) {
       const accepted = await candidate.instance.acceptTarget!(target.objectId);

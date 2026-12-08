@@ -35,8 +35,8 @@ module.setting("alertPopup", bool, True, title="Show popup", group="New alerts",
                description="Whether a new alert starts with a desktop popup; each alert can change it.")
 module.setting("alertSound", bool, True, title="Play sound", group="New alerts",
                description="Whether a new alert starts with a sound; each alert can change it.")
-module.setting("alertMobile", bool, False, title="Push via channels", group="New alerts",
-               description="Whether a new alert pushes to configured notification channels; each alert can change it.")
+module.setting("alertMobile", bool, True, title="Push via channels", group="New alerts",
+               description="Whether a new alert pushes to notification channels when at least one channel is enabled; each alert can change it.")
 module.setting("alertSoundId", Literal["default", "chime", "bell", "pulse", "ping"], "default",
                title="Alert sound", group="New alerts",
                description="Default sound played when an alert fires; each alert can pick a built-in or custom sound.",
@@ -47,6 +47,10 @@ module.setting("alertSoundDuration", Annotated[int, Field(ge=0, le=60)], 0,
 module.setting("alertSoundVolume", Annotated[int, Field(ge=0, le=100)], 80,
                title="Sound volume (%)", group="New alerts",
                description="Alert sound volume from 0 to 100 without changing the system volume.")
+module.setting("wheelZoomSensitivity", Annotated[float, Field(ge=0.1, le=3.0)], 1.0,
+               title="Wheel zoom sensitivity", group="Chart",
+               description="How fast the mouse wheel zooms the chart: 1 is the standard speed, lower is slower. "
+                           "Values are kept between 0.1 and 3.0.")
 
 module.implement("developer.document_source", "indicator-docs", actions={"read": authoring.read, "write": authoring.write})
 module.implement("developer.development_support", "indicators", actions={"invoke": authoring.invoke})

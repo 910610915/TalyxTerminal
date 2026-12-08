@@ -54,7 +54,8 @@ def main() -> None:
         instance.acquire({"port": args.port, "uiUrl": ui_url, "desktopToken": desktop_token})
     try:
         run(Host(HostConfig(data_dir=data, user_dir=user, port=args.port, ui_url=ui_url,
-                             desktop=args.desktop, desktop_token=desktop_token, web_dist=web_dist)),
+                             desktop=args.desktop, desktop_token=desktop_token, web_dist=web_dist,
+                             register_toast_aumid=True)),
             args.port, stop_on_stdin_close=args.desktop)
     finally:
         if instance is not None:

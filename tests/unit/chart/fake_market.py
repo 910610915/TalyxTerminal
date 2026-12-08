@@ -136,8 +136,9 @@ class FakeMarket:
         self.unavailable: list[tuple[int, int, int]] = []
         self.reads: list[dict] = []
         self.redirects: dict[str, str] = {}
-        self.settings = {"alertPopup": True, "alertSound": True, "alertMobile": False, "alertSoundId": "default",
+        self.settings = {"alertPopup": True, "alertSound": True, "alertMobile": True, "alertSoundId": "default",
                          "alertSoundDuration": 0, "alertSoundVolume": 80}  # Chart's, as the platform answers them
+        self.notification_channels: list[dict] = []
         self.watchlists: dict[str, dict[str, dict]] = {}
         self._wl_subs: dict[str, set[WatchlistStream]] = {}
 
@@ -186,6 +187,8 @@ class FakeMarket:
             return {"watchlist": None, "migrated": 0, "skipped": 0}
         if name == "market.write_screen":
             return {"screen": None, "migrated": 0, "skipped": 0}
+        if name == "platform.notifications.channels":
+            return list(self.notification_channels)
         handler = {"market.instruments.get": self.get, "market.instruments.terms": self.terms,
                    "market.read_series": self.read,
                    "market.calendar.sessions": self.calendar_sessions, "market.calendar.bar_times": self.bar_times,

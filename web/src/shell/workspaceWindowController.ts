@@ -277,10 +277,13 @@ export class WorkspaceWindowController {
   }
   /** Asks a workspace's frame, here or in the tab that holds it. */
   async request(id: string, request: FrameRequest, options?: { claimIfUnowned?: boolean }): Promise<boolean> {
-    if (this.releases.has(id)) return this.reveal(id, request);
+    if (this.releases.has(id)) {
+      if (request.notificationNavigation) this.select(id);
+      return this.reveal(id, request);
+    }
+    if (await this.lockedElsewhere(id)) return this.broadcastRequest(id, request);
     const claimIfUnowned = options?.claimIfUnowned ?? true;
     if (!claimIfUnowned) {
-      if (await this.lockedElsewhere(id)) return this.broadcastRequest(id, request);
       if (request.workspaceAction === "status") return this.knownUnsaved(id);
       if (request.flush) return false;
     }
@@ -288,7 +291,8 @@ export class WorkspaceWindowController {
     if (this.releases.has(id)) return this.reveal(id, request);
     return this.broadcastRequest(id, request);
   }
-  private async navigate(target: PanelNavigation): Promise<void> {
+  async navigate(target: PanelNavigation): Promise<void> {
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
     await platformRuntime().platform["workspace.open"]({ workspaceId: target.workspaceId });
     await this.refresh();
     await this.request(target.workspaceId, { notificationNavigation: target });

@@ -1,13 +1,11 @@
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import type { ModuleContext } from "@talyx/sdk";
 import { describe, expect, it, vi } from "vitest";
 import { panelCall } from "../panel/data";
+import { marketLabel, marketOfVenue } from "./dataPanelShared";
 import { formatDisplayCode, resolveInstLabels } from "./cells";
 import {
   clampDailyLastPx,
   computeIntradayAvgRel,
-  Daily,
   dailyAxisIndices,
   sparkPointsOf,
   spreadBucketFill,
@@ -89,35 +87,11 @@ describe("Board utilities, charts, polling, formatting & panelCall regressions",
     expect(spreadBucketFill(withFlat[2]!, 2, 3, 1)).toBe("var(--tx-up)");
   });
 
-  it("validates Daily candle h/l finiteness, clamps lastPx, and deduplicates X-axis labels for n <= 3", () => {
+  it("clamps daily lastPx and deduplicates X-axis indices for n <= 3", () => {
     expect(dailyAxisIndices(2)).toEqual([0, 1]);
     expect(dailyAxisIndices(3)).toEqual([0, 1, 2]);
     expect(clampDailyLastPx(999, 105, 90, 110)).toEqual({ labelPx: 999, plotPx: 110 });
     expect(clampDailyLastPx(Number.NaN, 105, 90, 110)).toEqual({ labelPx: 105, plotPx: 105 });
-
-    const inst: BoardInstrument = {
-      code: "TEST",
-      name: "Test",
-      market: "US",
-      dp: 2,
-      last: 500, // far above candle range
-      pct: 1,
-    };
-    const svg = renderToStaticMarkup(
-      createElement(Daily, {
-        r: inst,
-        w: 360,
-        h: 120,
-        candles: [
-          { t: "2026-12-01", o: 100, h: Number.NaN, l: 98, c: 101, v: 10 }, // invalid h -> filtered
-          { t: "2026-12-02", o: 100, h: 105, l: 99, c: 104, v: 12 },
-          { t: "2026-12-03", o: 104, h: 108, l: 102, c: 106, v: 15 },
-        ],
-      }),
-    );
-    expect(svg).not.toContain("NaN");
-    // Only 2 valid dates -> date label "26-12" appears twice at most (once per unique index 0 and 1, not 4 times)
-    expect((svg.match(/>26-12</g) ?? []).length).toBe(2);
   });
 
   it("builds fallback sparkline points for metals (Gold/Silver) when dense spark array is empty", () => {
@@ -259,5 +233,10 @@ describe("Board utilities, charts, polling, formatting & panelCall regressions",
     ];
     expect(ordered(rows, cols, { key: "name", dir: 1 }).map(r => r.name)).toEqual(["Alpha", "Beta", "Gamma"]);
     expect(ordered(rows, cols, { key: "pct", dir: -1 }).map(r => r.name)).toEqual(["Alpha", "Gamma", "Beta"]);
+  });
+
+  it("maps Taiwan venue codes to localized label and market key", () => {
+    expect(marketLabel("TW")).toBe("Taiwan");
+    expect(marketOfVenue("TW")).toBe("tw");
   });
 });

@@ -95,11 +95,11 @@ class PlatformClient:
         return await self.ctx.call("platform.network.test_proxy", input, workspace=workspace)
 
     async def notifications_channels(self, input: dict, *, workspace: str | None = None) -> Any:
-        """The user's push channels (Telegram, Feishu, Discord); credentials are never returned. Returns the result."""
+        """The user's notification channels (Telegram, Feishu, Discord, DingTalk, Custom Webhook); credentials are never returned. Returns the result."""
         return await self.ctx.call("platform.notifications.channels", input, workspace=workspace)
 
     async def notifications_configure(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Add, change or delete a push channel (the user only). Returns the result."""
+        """Add, change or delete a notification channel (the user only). Returns the result."""
         return await self.ctx.call("platform.notifications.configure", input, workspace=workspace)
 
     async def notifications_read_delivery(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -115,7 +115,7 @@ class PlatformClient:
         return await self.ctx.call("platform.notifications.test", input, workspace=workspace)
 
     async def notifications_toast(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Show a Windows toast (unavailable where Windows cannot show one). Returns the result."""
+        """Show a Windows toast and, when enabled, an in-app notification banner. Returns the result."""
         return await self.ctx.call("platform.notifications.toast", input, workspace=workspace)
 
     async def panels_activate(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -274,6 +274,9 @@ class PlatformClient:
 
     async def subscribe_notifications_activated(self, params: dict, *, workspace: str | None = None, cursor=None):
         return await self.ctx.subscribe("platform.notifications.activated", params, workspace=workspace, cursor=cursor)
+
+    async def subscribe_notifications_banners(self, params: dict, *, workspace: str | None = None, cursor=None):
+        return await self.ctx.subscribe("platform.notifications.banners", params, workspace=workspace, cursor=cursor)
 
     async def subscribe_settings_changes(self, params: dict, *, workspace: str | None = None, cursor=None):
         return await self.ctx.subscribe("platform.settings.changes", params, workspace=workspace, cursor=cursor)

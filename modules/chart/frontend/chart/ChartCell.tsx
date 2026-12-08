@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 /* One chart of a layout: the engine's canvas with its legend over it. The binding does the drawing; React only places it. */
 import { useEffect, useRef, useState } from "react";
-import { surfacePolarity, TxButton, TxIcon, TxTooltip, type ModuleContext } from "@talyx/sdk";
+import { surfacePolarity, TxButton, TxIcon, TxTooltip, useTxToast, type ModuleContext } from "@talyx/sdk";
 import type { PaneRect } from "../engine/paneLayout";
 import type { EventBadgeHit } from "../engine/eventMarksPrimitive";
 import { openOverlay, retryChart, shownZone, useStore } from "../store";
@@ -11,6 +11,7 @@ import { Legend } from "./Legend";
 import { DrawingBar } from "./DrawingBar";
 import { ReplayBar, ReplayPicker } from "./Replay";
 import { PricePlus } from "./PricePlus";
+import { AlertLineActions } from "./AlertLineActions";
 import { ChartGlyph } from "./icons";
 import { EventMarkCard } from "./EventMarks";
 
@@ -23,14 +24,17 @@ export interface CellProps {
   onActivate(): void;
   events: BindingEvents;
   bindings: Map<string, ChartBinding>;
+  initialWheelZoom?: number;
   onJumpToLatest?(): void;
   onIndicatorSettings(chartId: string, indicatorId: string): void;
 }
 
-export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onActivate, events, bindings, onJumpToLatest, onIndicatorSettings }: CellProps) {
+export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onActivate, events, bindings, initialWheelZoom, onJumpToLatest, onIndicatorSettings }: CellProps) {
+  const toast = useTxToast();
   const canvas = useRef<HTMLDivElement>(null);
   const ui = useStore(state => state.ui[panelId]);
   const entry = useStore(state => state.charts[chartId]);
+  const dataLoading = useStore(state => state.charts[chartId]?.dataLoading ?? null);
   const locked = useStore(state => Boolean(state.layouts[panelId]?.lockedCharts?.[chartId]));
   const multiPane = useStore(state => (state.layouts[panelId]?.charts.length ?? 1) > 1);
   const overlayOpen = useStore(state => state.overlays[panelId] !== null && state.overlays[panelId] !== undefined);
@@ -95,7 +99,7 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
         cancelHoverClose();
         setPinnedEvent(prev => (hit && prev?.key === hit.key ? null : hit));
       },
-    }, active, setAwayFromLatest);
+    }, active, setAwayFromLatest, (title, detail) => toast({ id: "chart-goto-date", title, detail, tone: "info" }), initialWheelZoom);
     binding.current = created; bindings.set(chartId, created);
     return () => { created.dispose(); bindings.delete(chartId); binding.current = null; setAwayFromLatest(false); };
   }, [ready, chartId]);
@@ -119,6 +123,8 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
   const emptyLoaded = loaded && barCount === 0 && statusState !== null && statusState !== "connecting" && statusState !== "recovering";
   const showRecovery = (failed && barCount === 0) || emptyLoaded;
   const loading = !showRecovery && (!loaded || (barCount === 0 && (statusState === null || statusState === "connecting" || statusState === "recovering")));
+  // Background backfill or series-switch load shows a quiet, click-through pill while keeping the chart usable.
+  const dataLoadingHint = dataLoading !== null && !loading && !showRecovery;
   const sourceLabel = entry?.chart?.document.instrument.venueName ?? entry?.chart?.document.instrument.venueId ?? "";
   const recoveryMessage = entry?.error
     ?? entry?.status?.problem?.message
@@ -132,6 +138,7 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
   return <div className="chart-cell" data-active={visualActive} data-locked={locked || undefined} data-tx-surface={surface} onMouseDownCapture={onActivate}>
     <div ref={canvas} className="chart-canvas" />
     {loading && <div className="chart-loading" role="status" aria-live="polite">{t("Loading chart…")}</div>}
+    {dataLoadingHint && <div className="chart-data-loading" role="status" aria-live="polite">{t("Loading data…")}</div>}
     {showRecovery && <div className="chart-recovery" role="alert">
       <div className="chart-start-card">
         <TxIcon name="alert" className="chart-start-icon" />
@@ -159,6 +166,7 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
     {ui.replayPick === chartId && <ReplayPicker ctx={ctx} panelId={panelId} chartId={chartId} binding={() => binding.current} />}
     <ReplayBar ctx={ctx} panelId={panelId} chartId={chartId} />
     <PricePlus panelId={panelId} chartId={chartId} binding={() => binding.current} paneTop={mainRect?.top ?? 0} />
+    <AlertLineActions panelId={panelId} chartId={chartId} binding={() => binding.current} pane={mainRect} viewReady={Boolean(entry?.viewReady)} />
     {awayFromLatest && barCount > 0 && !showRecovery && !loading && (
       <div className="chart-jump-latest">
         <TxTooltip label={t("Jump to latest (Alt+Shift+Right)")}>

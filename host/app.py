@@ -17,6 +17,7 @@ import sys
 import sysconfig
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -102,6 +103,7 @@ class HostConfig:
     desktop_token: str | None = field(default=None, repr=False)
     desktop: bool = False                         # run for the desktop app: apply the machine's General settings
     web_dist: Path | None = None                  # compiled frontend directory served directly in non-dev mode
+    register_toast_aumid: bool = False            # register HKCU AppUserModelId for real launches only (never tests/trials)
 
 
 class PlatformEndpoint(Endpoint):
@@ -250,8 +252,9 @@ class Host:
         self.runs = Runs(lambda: f"http://127.0.0.1:{self.config.port}/api/runs/call", self.calls)
         self.secrets = Secrets(data, config.secrets_store)
         self.notifications = NotificationService(data / "platform" / "notifications", ChannelSecrets(self.secrets))
-        self.toasts = Toasts()
+        self.toasts = Toasts(register_aumid=config.register_toast_aumid)
         self.click_listeners: set[asyncio.Queue] = set()
+        self.banner_listeners: set[asyncio.Queue] = set()
         self.supervisor = Supervisor(self.router, config.platform_root, self.check_workspace, self.process_changed,
                                      self.module_frame, on_connected=self.on_module_connected)
         # Shared by every module: request-limit domains and cooldowns of remote APIs several modules call.
@@ -1191,17 +1194,61 @@ class Host:
         self._navigation(module_id, caller, value.get("navigation"))
         return await self.notifications.send(module_id, value)
 
+    def module_display_name(self, module_id: str) -> str:
+        if module_id == "platform":
+            return "TALYX"
+        item = self.catalog.modules.get(module_id)
+        return item.manifest["name"] if item is not None else module_id
+
+    def should_show_in_app_banner(self, workspace_id: str | None, module_id: str) -> bool:
+        scope = workspace_id if (workspace_id and workspace_id != GLOBAL and self.workspaces.knows(workspace_id)) else GLOBAL
+        master = self.settings.read("platform", scope, ["inAppNotifications"])["values"]["inAppNotifications"]["value"]
+        if not master:
+            return False
+        global_modules = self.settings.read("platform", GLOBAL, ["inAppModules"])["values"]["inAppModules"]["value"]
+        effective = dict(global_modules) if isinstance(global_modules, dict) else {}
+        if scope != GLOBAL:
+            ws_entry = self.settings.read("platform", scope, ["inAppModules"])["values"]["inAppModules"]
+            if ws_entry["source"] == "workspace" and isinstance(ws_entry["value"], dict):
+                effective.update(ws_entry["value"])
+        return bool(effective.get(module_id, True))
+
     async def toast(self, caller: dict, value: dict) -> None:
         module_id = self.calling_module(caller)
         navigation = value.get("navigation")
         self._navigation(module_id, caller, navigation)
+        workspace_id = caller.get("workspaceId") or (navigation["workspaceId"] if navigation else None)
+        banner_delivered = False
+        if self.banner_listeners and self.should_show_in_app_banner(workspace_id, module_id):
+            banner = {
+                "id": secrets.token_hex(8),
+                "module": module_id,
+                "moduleName": self.module_display_name(module_id),
+                "workspaceId": workspace_id,
+                "title": value["title"],
+                "message": value["message"],
+                "createdAt": datetime.now(UTC).isoformat(),
+                "navigation": navigation,
+            }
+            for queue in list(self.banner_listeners):
+                queue.put_nowait(banner)
+            banner_delivered = True
         activate = None
         if navigation is not None:
             loop, event = asyncio.get_running_loop(), {"id": secrets.token_hex(8), "navigation": navigation}
 
             def activate():
-                loop.call_soon_threadsafe(lambda: [queue.put_nowait(event) for queue in self.click_listeners])
-        await self.toasts.show(value["title"], value["message"], activate=activate, silent=bool(value.get("silent", False)))
+                if loop.is_closed():
+                    return
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(lambda: [queue.put_nowait(event) for queue in list(self.click_listeners)])
+        try:
+            await self.toasts.show(value["title"], value["message"], activate=activate, silent=bool(value.get("silent", False)))
+        except ContractError as exc:
+            if banner_delivered:
+                log.warning("Windows toast unavailable (%s); delivered via in-app banner", exc.message)
+                return
+            raise
 
     async def toast_clicks(self):
         queue: asyncio.Queue = asyncio.Queue()
@@ -1211,5 +1258,14 @@ class Host:
                 yield await queue.get()
         finally:
             self.click_listeners.discard(queue)
+
+    async def banner_events(self):
+        queue: asyncio.Queue = asyncio.Queue()
+        self.banner_listeners.add(queue)
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            self.banner_listeners.discard(queue)
 
 __all__ = ["GLOBAL", "Host", "HostConfig"]

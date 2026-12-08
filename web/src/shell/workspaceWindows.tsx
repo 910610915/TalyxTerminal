@@ -4,6 +4,7 @@ import { TxToastProvider, useTxToast, type Json } from "@talyx/sdk";
 import type { Platform } from "@talyx/sdk";
 import type { WorkspaceState } from "./workspaceChanges";
 import { WorkspaceCloseFlow, type WorkspaceCloseHandle } from "./WorkspaceCloseFlow";
+import { InAppNotificationBanner } from "./InAppNotificationBanner";
 import { WorkspaceWindowController } from "./workspaceWindowController";
 type OpenRecord = Platform.OpenRecord;
 
@@ -63,12 +64,13 @@ function WorkspaceWindowsBody({ home }: { home: ReactNode }) {
         action === "flush" ? { flush: true } : { workspaceAction: action, ...(name ? { name } : {}) },
         options,
       )} />
+    <InAppNotificationBanner onNavigate={target => void controller.navigate(target).catch(reason => controller.fail(reason))} />
     <div hidden={view.active !== null}>{home}</div>
     {view.owned.map(id => {
       const url = new URL(location.href); url.searchParams.set("workspaceId", id); url.searchParams.set("workspaceFrame", "1"); url.hash = "";
       return <iframe key={id} ref={frame => controller.frame(id, frame)} onError={() => controller.frameFailed(id)}
         data-workspace-id={id} title={t("Workspace {name}", { name: view.opened.find(item => item.workspaceId === id)?.name ?? t("Untitled") })}
-        src={url.href} style={{ display: view.active === id ? "block" : "none", width: "100%", height: "100dvh", border: 0 }} />;
+        src={url.href} style={{ display: view.active === id ? "block" : "none", width: "100%", height: "calc(100dvh / var(--tx-ui-scale, 1))", border: 0 }} />;
     })}
   </>;
 }

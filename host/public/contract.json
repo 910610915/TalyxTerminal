@@ -435,7 +435,7 @@
    }
   },
   "notifications.channels": {
-   "description": "The user's push channels (Telegram, Feishu, Discord); credentials are never returned.",
+   "description": "The user's notification channels (Telegram, Feishu, Discord, DingTalk, Custom Webhook); credentials are never returned.",
    "effects": [
     "read"
    ],
@@ -454,7 +454,7 @@
    ]
   },
   "notifications.configure": {
-   "description": "Add, change or delete a push channel (the user only).",
+   "description": "Add, change or delete a notification channel (the user only).",
    "effects": [
     "write"
    ],
@@ -543,7 +543,7 @@
    ]
   },
   "notifications.toast": {
-   "description": "Show a Windows toast (unavailable where Windows cannot show one).",
+   "description": "Show a Windows toast and, when enabled, an in-app notification banner.",
    "effects": [
     "write"
    ],
@@ -1281,6 +1281,17 @@
     "$ref": "#/$defs/Activated"
    }
   },
+  "notifications.banners": {
+   "description": "In-app notification banners broadcast for enabled workspaces and modules.",
+   "cursor": false,
+   "trigger": false,
+   "params": {
+    "$ref": "#/$defs/Empty"
+   },
+   "item": {
+    "$ref": "#/$defs/InAppBanner"
+   }
+  },
   "settings.changes": {
    "description": "Settings that changed (a global change is reported once with workspaceId \"global\").",
    "cursor": false,
@@ -1455,6 +1466,18 @@
    },
    "default": null
   },
+  "layoutScale": {
+   "title": "Layout scale",
+   "description": "Scale the whole window's layout from 80% to 150%. 100% is the standard size.",
+   "globalOnly": true,
+   "group": "Appearance",
+   "schema": {
+    "type": "integer",
+    "maximum": 150,
+    "minimum": 80
+   },
+   "default": 100
+  },
   "checkForUpdates": {
    "title": "Tell me when a new version is out",
    "description": "The desktop app asks GitHub for the latest release when it starts and once a day. Nothing about you is sent.",
@@ -1570,6 +1593,29 @@
     "maxLength": 255
    },
    "default": ""
+  },
+  "inAppNotifications": {
+   "title": "In-app notification banner",
+   "description": "Show module alerts and notifications as floating banners in the top-right corner of TALYX.",
+   "globalOnly": false,
+   "group": "Notifications",
+   "schema": {
+    "type": "boolean"
+   },
+   "default": false
+  },
+  "inAppModules": {
+   "title": "Per-module in-app banners",
+   "description": "Choose which modules can show in-app notification banners.",
+   "globalOnly": false,
+   "group": "Notifications",
+   "schema": {
+    "type": "object",
+    "additionalProperties": {
+     "type": "boolean"
+    }
+   },
+   "default": {}
   }
  },
  "$defs": {
@@ -2214,7 +2260,9 @@
      "enum": [
       "telegram",
       "feishu",
-      "discord"
+      "discord",
+      "dingtalk",
+      "webhook"
      ],
      "title": "Kind",
      "type": "string"
@@ -2235,6 +2283,14 @@
      "description": "Whether its credentials are stored (they are never read back).",
      "title": "Configured",
      "type": "boolean"
+    },
+    "configuredCredentials": {
+     "description": "Names of stored credential fields for this channel (never their values).",
+     "items": {
+      "type": "string"
+     },
+     "title": "Configuredcredentials",
+     "type": "array"
     },
     "settings": {
      "additionalProperties": {
@@ -2320,6 +2376,22 @@
      ],
      "default": null,
      "title": "Secret"
+    },
+    "headers": {
+     "anyOf": [
+      {
+       "additionalProperties": {
+        "type": "string"
+       },
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Custom webhook only: optional HTTP request headers stored in Windows Credential Manager.",
+     "title": "Headers"
     }
    },
    "title": "ChannelCredentials",
@@ -2459,7 +2531,9 @@
      "enum": [
       "telegram",
       "feishu",
-      "discord"
+      "discord",
+      "dingtalk",
+      "webhook"
      ],
      "title": "Kind",
      "type": "string"
@@ -2486,7 +2560,27 @@
       }
      ],
      "default": null,
-     "description": "Left out to keep the stored ones."
+     "description": "Left out to keep stored credentials; when editing the same kind, supplied fields merge onto stored ones."
+    },
+    "clearCredentials": {
+     "anyOf": [
+      {
+       "items": {
+        "enum": [
+         "secret",
+         "headers"
+        ],
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional credential fields to remove when editing (secret or headers).",
+     "title": "Clearcredentials"
     }
    },
    "required": [
@@ -2517,6 +2611,34 @@
      "default": null,
      "description": "Telegram only: the chat the bot writes to.",
      "title": "Chatid"
+    },
+    "keyword": {
+     "anyOf": [
+      {
+       "maxLength": 200,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "DingTalk only: optional security keyword included in sent messages.",
+     "title": "Keyword"
+    },
+    "template": {
+     "anyOf": [
+      {
+       "maxLength": 16384,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Custom webhook only: optional JSON object template using {{title}}, {{body}}, {{text}}, {{producer}}, {{timestamp}}.",
+     "title": "Template"
     }
    },
    "title": "ChannelSettings",
@@ -2936,6 +3058,68 @@
     "descriptor"
    ],
    "title": "Implementation",
+   "type": "object"
+  },
+  "InAppBanner": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "module": {
+     "title": "Module",
+     "type": "string"
+    },
+    "moduleName": {
+     "title": "Modulename",
+     "type": "string"
+    },
+    "workspaceId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspaceid"
+    },
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    },
+    "createdAt": {
+     "title": "Createdat",
+     "type": "string"
+    },
+    "navigation": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Navigation"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "id",
+    "module",
+    "moduleName",
+    "title",
+    "message",
+    "createdAt"
+   ],
+   "title": "InAppBanner",
    "type": "object"
   },
   "InstallInput": {

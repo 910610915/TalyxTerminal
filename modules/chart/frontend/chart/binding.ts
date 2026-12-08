@@ -1,21 +1,26 @@
 /* One chart on screen: its feed and document drive a ChartView, its indicator views and its drawing layers.
    React mounts it; everything that changes every frame stays out of React. */
 import { watchTheme, type ModuleContext } from "@talyx/sdk";
-import { ChartView } from "../engine/ChartView";
+import { t } from "../i18n";
+import { ChartView, DEFAULT_WHEEL_ZOOM } from "../engine/ChartView";
+import { linesFromAlerts, withPrice } from "../engine/alertLines";
 import { BRICK_CHART_TYPES } from "../engine/mainSeries";
 import type { PaneRect } from "../engine/paneLayout";
 import { chartColorsWith, watchUpColor } from "../engine/theme";
 import { shownFormat } from "../engine/precision";
 import type { FutureBars } from "../engine/timeMap";
 import { DrawingController } from "../drawings/controller";
+import { drawingDefaults } from "../drawings/defaults";
 import { positionUnits } from "../drawings/positionMetrics";
-import { chartAction, chartEntry, commit, selectDrawing, setAtStart, setAutoScale, setExchangeZone, setHover, setPricePointer, setViewReady, store, type PanelUi } from "../store";
+import { post } from "../api";
+import { chartAction, chartEntry, commit, message, selectDrawing, setAtStart, setAutoScale, setExchangeZone, setHover, setPricePointer, setViewReady, store, upsertAlert, type PanelUi } from "../store";
 import type { ChartDocument, ChartState } from "../wire";
 import { isDailyOrLonger, timeframeLabel } from "./timeframes";
+import { keepsCenterOnTimeframe, visibleCenterTime } from "./timeframeCenter";
 import type { FeedEvent } from "../feed";
 import { OrderFlowController } from "./orderFlowController";
 import { ChartViewSync, backfillChartHistory, fetchOlderHistory, focusMatchesChart, isNonNegativeAsset, loadCalendarFuture, showChartFocus } from "./bindingHistory";
-import { BindingEventsManager, BindingResearchManager, extractActiveAlertPrices, type EventMarkCallbacks } from "./bindingOverlays";
+import { BindingEventsManager, BindingResearchManager, type EventMarkCallbacks } from "./bindingOverlays";
 import { BindingSeriesManager, createPendingFeedBatch, flushFeedBatch, recordFeedEvent, type FeedFlushHost } from "./bindingStream";
 
 export { focusMatchesChart, isNonNegativeAsset };
@@ -27,6 +32,24 @@ export interface VisibleTimeRange {
   centerTime: number;
 }
 
+export interface CrosshairSync {
+  time: number;
+  price: number | null;
+  priceKey: string;
+}
+
+/** Identity key for comparable price scales across synced charts (same instrument, price basis, adjustment, import). */
+export function crosshairPriceKey(document: Pick<ChartDocument, "instrument" | "series">): string {
+  const { series } = document;
+  return [
+    document.instrument.instrumentId,
+    series.priceBasis ?? "last",
+    series.adjustment ?? "raw",
+    series.adjustmentAnchor ?? "",
+    series.importId ?? "",
+  ].join("|");
+}
+
 export interface BindingEvents {
   openDrawing(id: string, tab?: "text"): void;
   drawingMenu(id: string, x: number, y: number): void;
@@ -35,8 +58,8 @@ export interface BindingEvents {
   /** Right click on the main price scale. */
   scaleMenu(x: number, y: number): void;
   toolDone(): void;
-  /** The crosshair moved on this chart (time, or null when it left). */
-  crosshair(time: number | null): void;
+  /** The crosshair moved on this chart (time + comparable price info, or null when it left). */
+  crosshair(sync: CrosshairSync | null): void;
   /** The visible time window moved on this chart (for multi-chart Time / Date range sync). */
   visibleRange?(range: VisibleTimeRange): void;
 }
@@ -56,7 +79,14 @@ export class ChartBinding {
   private backfilling = false;
   /** The series and chart-type projection mode the engine's bars belong to. */
   private barsSeries = "";
+  private barsTimeframe = "";
+  private barsInstrument = "";
   private barsBrick = false;
+  /** Visible center time captured when switching timeframes with `keepCenterOnTimeframe` enabled. */
+  private keepCenterAt: number | null = null;
+  private wheelZoom: number;
+  private readonly alertLayoutListeners = new Set<() => void>();
+  private stopViewAlertLayout: (() => void) | null = null;
   private disposed = false;
   private readonly stops: (() => void)[] = [];
   private orderFlow: OrderFlowController | null = null;
@@ -64,6 +94,7 @@ export class ChartBinding {
   private awayFromLatest = false;
   private pointerInside = false;
   private pointerCrosshairActive = false;
+  private syncedCrosshair = false;
   /** Stream items only mark what changed; the engine is touched once per frame, never inside the stream's callback. */
   private pending = createPendingFeedBatch();
   private flushQueued = 0;
@@ -91,8 +122,11 @@ export class ChartBinding {
     private readonly eventCallbacks?: EventMarkCallbacks,
     active = true,
     private readonly onAwayFromLatest?: (away: boolean) => void,
+    private readonly onNotice?: (title: string, detail: string) => void,
+    initialWheelZoom = DEFAULT_WHEEL_ZOOM,
   ) {
     this.activePane = active;
+    this.wheelZoom = initialWheelZoom;
     this.series = new BindingSeriesManager(chartId);
     this.research = new BindingResearchManager(ctx, chartId, () => this.disposed, () => this.document);
     this.eventMarks = new BindingEventsManager(ctx, chartId, eventCallbacks, () => this.disposed, () => this.document, () => this.future);
@@ -160,10 +194,35 @@ export class ChartBinding {
     this.ui = ui;
     this.controller?.arm(ui.tool);
     this.controller?.setOptions(this.drawingOptions());
-    this.view?.setMagnet(ui.magnet === "strong");
+    this.view?.setAlertEditing(ui.tool === null);
     if (this.document) this.orderFlow?.sync(this.document, ui.dom && this.activePane);
     this.showDrawings();
   }
+
+  /** Chart settings › Wheel zoom sensitivity (0.1 to 3.0; default 1.0). */
+  setWheelZoom(value: number): void {
+    this.wheelZoom = value;
+    this.view?.setWheelZoom(value);
+  }
+
+  /** Subscribe to view paint/layout updates for alert line action buttons (zero idle rAF). */
+  onAlertLayout(listener: () => void): () => void {
+    this.alertLayoutListeners.add(listener);
+    if (this.alertLayoutListeners.size === 1 && this.view && !this.stopViewAlertLayout) {
+      this.stopViewAlertLayout = this.view.onAlertLayout(this.notifyAlertLayout);
+    }
+    return () => {
+      this.alertLayoutListeners.delete(listener);
+      if (this.alertLayoutListeners.size === 0) {
+        this.stopViewAlertLayout?.();
+        this.stopViewAlertLayout = null;
+      }
+    };
+  }
+
+  private readonly notifyAlertLayout = () => {
+    for (const listener of this.alertLayoutListeners) listener();
+  };
 
   setActive(active: boolean): void {
     if (this.activePane === active) return;
@@ -209,7 +268,11 @@ export class ChartBinding {
   }
 
   private teardown(): void {
-    this.pointerCrosshairActive = false;
+    this.syncedCrosshair = false;
+    if (this.pointerCrosshairActive) {
+      this.pointerCrosshairActive = false;
+      this.events.crosshair(null);
+    }
     if (this.awayFromLatest) {
       this.awayFromLatest = false;
       this.onAwayFromLatest?.(false);
@@ -218,6 +281,8 @@ export class ChartBinding {
     this.orderFlow?.dispose(); this.orderFlow = null;
     this.eventMarks.detach(this.view);
     this.series.disposeAll();
+    this.stopViewAlertLayout?.();
+    this.stopViewAlertLayout = null;
     this.controller?.dispose(); this.controller = null;
     this.view?.dispose(); this.view = null;
     setViewReady(this.chartId, false);
@@ -235,18 +300,46 @@ export class ChartBinding {
     return this.view !== null && this.document !== null && JSON.stringify(this.view.scale.config) !== JSON.stringify(this.zone(this.document));
   }
 
-  /** The engine is built once bars and the exchange's zone are known, and again when the zone changes. */
+  /** The engine is built once bars and the exchange's zone are known, and again when the zone or date mode changes. */
   private build(resetAfterBuild = false): void {
     const document = this.document!, feed = chartEntry(this.chartId).feed;
+    const hasBars = feed.bars.time.length > 0;
+    const readyWindow = hasBars && !feed.partial;
+    const brickNow = BRICK_CHART_TYPES.has(document.chartType);
+    const brickChanged = readyWindow && this.barsSeries !== "" && this.barsBrick !== brickNow;
+    const seriesChanged = readyWindow && this.barsSeries !== "" && this.barsSeries !== document.series.seriesId;
+    const keepCenter = readyWindow && !brickChanged && keepsCenterOnTimeframe(document, {
+      instrumentId: this.barsInstrument,
+      timeframe: this.barsTimeframe,
+    });
+    const pendingCenter = readyWindow && !seriesChanged && !brickChanged ? this.keepCenterAt : null;
+    const center = keepCenter ? (this.keepCenterAt ?? visibleCenterTime(this.view)) : pendingCenter;
+    const awaitingBackfill = center !== null && readyWindow && center < feed.bars.time[0] && feed.hasMoreBefore && !feed.limitReached;
     this.teardown();
-    if (!this.barsSeries) this.barsSeries = document.series.seriesId;
-    this.barsBrick = BRICK_CHART_TYPES.has(document.chartType);
+    if (readyWindow) {
+      this.barsSeries = document.series.seriesId;
+      this.barsTimeframe = document.series.timeframe ?? "";
+      this.barsInstrument = document.series.instrumentId;
+      this.barsBrick = brickNow;
+      this.keepCenterAt = awaitingBackfill ? center : null;
+      this.backfilling = false;
+    } else if (!this.barsSeries && !hasBars) {
+      this.barsSeries = document.series.seriesId;
+      this.barsBrick = brickNow;
+    }
     const view = new ChartView(this.element, {
       zone: this.zone(document), type: document.chartType, format: this.format(), colors: chartColorsWith(document.display.appearance),
-      magnet: this.ui.magnet === "strong", box: feed.boxSize, future: this.future ?? undefined, panePositions: this.panePositions,
+      // Keep LWC crosshair in Normal mode so DrawingController + DrawingLayer enforce exact configured magnet ranges.
+      magnet: false, box: feed.boxSize, future: this.future ?? undefined, panePositions: this.panePositions,
       nonNegativePrice: isNonNegativeAsset(document.instrument.assetClass),
+      onAlertMoved: (alertId, price) => this.moveAlert(alertId, price),
+      alertEditing: this.ui.tool === null,
     }, feed.bars);
+    view.setWheelZoom(this.wheelZoom);
     this.view = view;
+    if (this.alertLayoutListeners.size > 0) {
+      this.stopViewAlertLayout = view.onAlertLayout(this.notifyAlertLayout);
+    }
     setViewReady(this.chartId, true);
     view.pointValue = positionUnits(document.instrument).pointValue;
     this.applyScale(document);
@@ -264,35 +357,65 @@ export class ChartBinding {
     this.controller.arm(this.ui.tool);
     this.showAlerts();
     this.syncIndicators(true);
-    if (resetAfterBuild) { view.resetView(false); setAutoScale(this.chartId, true); }
+    const centered = center !== null && readyWindow && !awaitingBackfill && view.centerOn(Math.max(center, feed.bars.time[0]), false);
+    if (centered) {
+      setAutoScale(this.chartId, true);
+    } else if ((resetAfterBuild || seriesChanged || brickChanged) && !awaitingBackfill) {
+      view.resetView(false);
+      setAutoScale(this.chartId, true);
+    }
+    if (awaitingBackfill && center !== null) this.fetchOlder({ to: center });
     this.showFocus();
     this.tick();
     setAutoScale(this.chartId, true);
     this.viewSync.resend(view);
     this.updateAwayFromLatest();
+    this.notifyAlertLayout();
+  }
+
+  /** Project another synced chart's crosshair onto this chart: same price scale projects exact price, others vertical line only. */
+  syncCrosshair(sync: CrosshairSync | null): void {
+    if (!this.view) return;
+    if (!sync) {
+      if (!this.syncedCrosshair) return;
+      this.syncedCrosshair = false;
+      this.view.showCrosshairAt(null);
+      return;
+    }
+    this.syncedCrosshair = true;
+    const matchedPrice = this.document && crosshairPriceKey(this.document) === sync.priceKey ? sync.price : null;
+    this.view.showCrosshairAt(sync.time, { price: matchedPrice, hideHorzWithoutPrice: true });
   }
 
   private wireViewEvents(view: ChartView): void {
     view.onReadout(index => setHover(this.chartId, index));
     view.onCrosshair(at => {
+      const price = at && at.paneIndex === view.pricePane ? view.priceAt(at.y) : null;
       if (this.pointerInside) {
-        const price = at && at.paneIndex === view.pricePane ? view.priceAt(at.y) : null;
         setPricePointer(this.chartId, at && price !== null ? { y: at.y, price } : null);
       }
       if (this.eventCallbacks) {
         const badge = at && this.pointerInside && at.paneIndex === view.pricePane ? this.eventMarks.badgeAt(at.x, at.y) : null;
-        this.element.style.cursor = badge ? "pointer" : "";
+        if (!view.alertLineOwnsCursor()) this.element.style.cursor = badge ? "pointer" : "";
         this.eventCallbacks.onHover(badge);
       }
       if (at?.fromPointer) {
+        this.syncedCrosshair = false;
         this.pointerCrosshairActive = true;
-        this.events.crosshair(at.time);
+        this.events.crosshair(at.time !== null && this.document
+          ? {
+              time: at.time,
+              price: price !== null && Number.isFinite(price) ? price : null,
+              priceKey: crosshairPriceKey(this.document),
+            }
+          : null);
       } else if (at === null && this.pointerCrosshairActive) {
         this.pointerCrosshairActive = false;
         this.events.crosshair(null);
       }
     });
     view.onVisibleRange((range, interactive) => {
+      if (interactive) this.keepCenterAt = null;
       if (range && range.from < 30) this.backfill();
       setAtStart(this.chartId, range !== null && range.from < 1);
       this.updateAwayFromLatest();
@@ -312,7 +435,21 @@ export class ChartBinding {
   private showAlerts(): void {
     const instrumentId = this.document?.instrument.instrumentId;
     if (!this.view || !instrumentId) return;
-    this.view.setAlertLines(extractActiveAlertPrices(store.getState().alerts, instrumentId));
+    this.view.setAlertLines(linesFromAlerts(Object.values(store.getState().alerts), instrumentId));
+  }
+
+  /** Submit a dragged alert price line to the backend, updating the store immediately on success to avoid stale revisions. */
+  private moveAlert(alertId: string, price: number): void {
+    const alert = store.getState().alerts[alertId];
+    const update = alert ? withPrice(alert, price) : null;
+    if (!update) { this.showAlerts(); return; }
+    void post(this.ctx, "/alerts/update", update).then(
+      updated => { upsertAlert(updated); },
+      error => {
+        this.showAlerts();
+        this.onNotice?.(t("Alert"), message(error));
+      },
+    );
   }
 
   private format() { return shownFormat(chartEntry(this.chartId).feed.priceFormat, this.document?.display.precision); }
@@ -325,7 +462,15 @@ export class ChartBinding {
     this.view!.setWatermark(document.display.appearance?.watermark ? `${document.instrument.displaySymbol}, ${timeframeLabel(document.series.timeframe!)}` : null);
   }
 
-  private drawingOptions() { return { magnet: this.ui.magnet, keepDrawing: this.ui.keepDrawing }; }
+  private drawingOptions() {
+    return {
+      magnet: this.ui.magnet,
+      weakRange: this.ui.weakRange,
+      strongRange: this.ui.strongRange,
+      keepDrawing: this.ui.keepDrawing,
+      defaults: () => drawingDefaults(this.document?.display),
+    };
+  }
 
   private applyScale(document: ChartDocument): void {
     const scale = document.display.scale ?? {};
@@ -347,7 +492,13 @@ export class ChartBinding {
     this.document = document;
     this.research.load(document, () => this.view);
     const seriesChanged = !previous || previous.series.seriesId !== document.series.seriesId;
-    if (seriesChanged) void chartAction(this.chartId, () => this.loadCalendar(document));
+    if (seriesChanged) {
+      this.keepCenterAt = keepsCenterOnTimeframe(document, {
+        instrumentId: this.barsInstrument,
+        timeframe: this.barsTimeframe,
+      }) ? (visibleCenterTime(this.view) ?? this.keepCenterAt) : null;
+      void chartAction(this.chartId, () => this.loadCalendar(document));
+    }
     if (!this.view) { if (chartEntry(this.chartId).feed.loaded && this.futureFor === document.series.seriesId) this.build(); return; }
     if (this.scaleStale()) { this.build(); return; }
     // A new main series drops what indicators hung on it (markers, price lines, bar colours): they are built again.
@@ -421,8 +572,14 @@ export class ChartBinding {
       get futureFor() { return self.futureFor; },
       get calendarAnchoredAt() { return self.calendarAnchoredAt; },
       get barsSeries() { return self.barsSeries; }, set barsSeries(v) { self.barsSeries = v; },
+      get barsTimeframe() { return self.barsTimeframe; }, set barsTimeframe(v) { self.barsTimeframe = v; },
+      get barsInstrument() { return self.barsInstrument; }, set barsInstrument(v) { self.barsInstrument = v; },
       get barsBrick() { return self.barsBrick; }, set barsBrick(v) { self.barsBrick = v; },
       get backfilling() { return self.backfilling; }, set backfilling(v) { self.backfilling = v; },
+      get keepCenterAt() { return self.keepCenterAt; },
+      setKeepCenter: (time: number | null) => { self.keepCenterAt = time; },
+      clearKeepCenter: () => { self.keepCenterAt = null; },
+      fetchOlder: (range: { to: number } | { bars: number }) => self.fetchOlder(range),
       documentChanged: chart => this.documentChanged(chart),
       scaleStale: () => this.scaleStale(),
       build: reset => this.build(reset),
@@ -459,8 +616,20 @@ export class ChartBinding {
       get backfilling() { return self.backfilling; },
       set backfilling(v: boolean) { self.backfilling = v; },
       showFocus: () => this.showFocus(),
+      settleKeepCenter: () => this.settleKeepCenter(),
       fetchOlder: (range: { to: number } | { bars: number }) => this.fetchOlder(range),
+      onNotice: (title: string, detail: string) => this.onNotice?.(title, detail),
     };
+  }
+
+  private settleKeepCenter(): void {
+    const target = this.keepCenterAt;
+    if (target === null) return;
+    this.keepCenterAt = null;
+    const feed = chartEntry(this.chartId)?.feed;
+    if (!this.view || !feed || !feed.bars.time.length) return;
+    this.view.centerOn(Math.max(target, feed.bars.time[0]), false);
+    setAutoScale(this.chartId, true);
   }
 
   private showFocus(): void { showChartFocus(this.historyHost()); }

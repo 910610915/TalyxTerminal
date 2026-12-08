@@ -78,7 +78,7 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
   };
   const inputs = definition?.inputs ?? [];
   const plots = meta.filter(item => item.kind === "plot" || item.kind === "hline" || item.kind === "fill" || item.kind === "bgcolor" || item.kind === "candle" || item.kind === "bar");
-  return <TxDialog open dim={false} onOpenChange={open => { if (!open) cancel(); }} title={indicator.name ?? definition?.title ?? indicator.definition.id}
+  return <TxDialog open dim={false} onOpenChange={open => { if (!open) cancel(); }} title={indicator.name ?? definition?.title ?? indicator.definition.id} draggable
     footer={<>
       <TxMenu label={t("Defaults")} items={[{ id: "reset", label: t("Reset settings"), onSelect: () => patch({ params: defaultParams(inputs), styles: {} }) }]}
         trigger={<TxButton size="sm">{t("Defaults")}</TxButton>} />

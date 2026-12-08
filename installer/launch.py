@@ -75,7 +75,9 @@ def main(data, *, on_ready=None):
 
     if sys.argv[1:] == ["--uninstall"]:
         from host.desktop.settings import LoginStartup
+        from host.notifications.aumid import unregister_aumid
         LoginStartup(data).configure(False)
+        unregister_aumid()
         return
     if HostInstance.running(data):
         desktop(on_ready=on_ready)

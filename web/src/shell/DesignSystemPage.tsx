@@ -7,7 +7,7 @@ import {
   TxAlert, TxButton, TxCheckbox, TxColorInput, TxCompare, TxDetails, TxDialog, TxDisclosure, TxEmpty, TxField,
   TxFieldLayout, TxIcon, TxIconButton, TxInput, TxKeyNumbers, TxMenu, TxObjectTitle, TxPanel,
   TxPopover, TxProgress, TxRoot, TxRow, TxRunButton, TxRunPicker, TxRunStrip, TxSearch, TxSegmented, TxSelect, TxSheet,
-  TxSkeleton, TxSpacer, TxStateWord, TxStatus, TxSwitch, TxTable, TxTabs, TxTag, TxTd, TxTextarea, TxTh, TxToastProvider,
+  TxSkeleton, TxSlider, TxSpacer, TxStateWord, TxStatus, TxSwitch, TxTable, TxTabs, TxTag, TxTd, TxTextarea, TxTh, TxToastProvider,
   TxToolbar, TxToolbarDivider, TxTooltip, TxTooltipProvider, TxChecks, TxSettingsGroup, txDelta, txIconNames, tokenValue, useTxToast,
   type IconName, type TxDensity, type TxMenuItem, type TxOverlaySize,
 } from "@talyx/sdk";
@@ -166,6 +166,8 @@ function Buttons() {
 function Inputs() {
   const [colour, setColour] = useState("#4F98EF");
   const [search, setSearch] = useState("BTC");
+  const [opacity, setOpacity] = useState(65);
+  const [sensitivity, setSensitivity] = useState(1.0);
   const columns = ["Normal", "Hover", "Focus", "Error", "Disabled", "Read-only"];
   const row = (make: (extra: Record<string, unknown>) => ReactNode) => [
     make({}), make({ "data-force": "hover" }), make({ "data-force": "focus" }), make({ "aria-invalid": true }), make({ disabled: true }), make({ readOnly: true }),
@@ -177,6 +179,15 @@ function Inputs() {
       ["Number, unit", row(extra => <TxInput aria-label="Holding" numeric suffix="days" defaultValue="5" {...extra} />)],
       ["Large number", row(extra => <TxInput aria-label="Capital" numeric suffix="USDT" defaultValue="12,480,000.00" {...extra} />)],
       ["Select", row(extra => <TxSelect aria-label="Source" defaultValue="backup" {...extra}><option value="primary">Primary feed</option><option value="backup">Backup feed, fifteen minutes late</option></TxSelect>)],
+    ]} />
+    <Matrix columns={["Normal", "Hover", "Pressed", "Focus", "Disabled"]} rows={[
+      ["Slider", [
+        <TxSlider key="a" aria-label="Scale normal" min={80} max={150} value={115} suffix="%" onValueChange={none} />,
+        <TxSlider key="b" aria-label="Scale hover" min={80} max={150} value={115} suffix="%" data-force="hover" onValueChange={none} />,
+        <TxSlider key="c" aria-label="Scale active" min={80} max={150} value={115} suffix="%" data-force="active" onValueChange={none} />,
+        <TxSlider key="d" aria-label="Scale focus" min={80} max={150} value={115} suffix="%" data-force="focus" onValueChange={none} />,
+        <TxSlider key="e" aria-label="Scale disabled" min={80} max={150} value={115} suffix="%" disabled onValueChange={none} />,
+      ]],
     ]} />
     <div className="ds-fieldgrid">
       <Block title="Stacked fields">
@@ -196,6 +207,8 @@ function Inputs() {
           <TxField label="Borrow"><TxInput numeric suffix="% a year" defaultValue="0.3" /></TxField>
           <TxField label="Leave out names listed under 60 days, and those halted"><TxSwitch hideLabel label="Leave out" checked onCheckedChange={none} /></TxField>
           <TxField label="Line colour"><TxColorInput aria-label="Line colour" value={colour} onValueChange={setColour} /></TxField>
+          <TxField label="Fill opacity"><TxSlider min={0} max={100} step={1} suffix="%" value={opacity} onValueChange={setOpacity} /></TxField>
+          <TxField label="Wheel sensitivity"><TxSlider min={0.1} max={3.0} step={0.1} suffix="×" value={sensitivity} onValueChange={setSensitivity} /></TxField>
         </TxFieldLayout></div>
         <div className="ds-search-row"><TxSearch value={search} onValueChange={setSearch} placeholder="Code or name" aria-label="Search series" /></div>
       </Block>

@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from modules.quant.backend.object_routes import Services
 from modules.quant.backend.work_records import WorkRecords
 from tests.unit.test_quant_object_runs import DATA, FakeContext
@@ -173,6 +175,7 @@ def test_allocation_held_out_once(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_cost_multiple_axis(tmp_path, monkeypatch):
     """A sweep over the cost multiple (and a second setting) sends one run for each cell, each recording its values, and picks none of them."""
     async def scenario():

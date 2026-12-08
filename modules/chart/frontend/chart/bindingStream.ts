@@ -10,6 +10,7 @@ import type { Drawing } from "../drawings/types";
 import { chartEntry, setAutoScale, type PanelUi } from "../store";
 import type { ChartDocument, ChartState } from "../wire";
 import { isDrawingVisibleOnTimeframe } from "./timeframes";
+import { keepsCenterOnTimeframe, visibleCenterTime } from "./timeframeCenter";
 import type { FeedEvent } from "../feed";
 
 export interface PendingFeedBatch {
@@ -209,8 +210,14 @@ export interface FeedFlushHost {
   readonly futureFor: string;
   readonly calendarAnchoredAt: number | null;
   barsSeries: string;
+  barsTimeframe: string;
+  barsInstrument: string;
   barsBrick: boolean;
   backfilling: boolean;
+  readonly keepCenterAt: number | null;
+  setKeepCenter?(time: number | null): void;
+  clearKeepCenter(): void;
+  fetchOlder?(range: { to: number } | { bars: number }): void;
   readonly series: BindingSeriesManager;
   documentChanged(chart: ChartState): void;
   scaleStale(): boolean;
@@ -229,39 +236,80 @@ export interface FeedFlushHost {
 /** Apply one coalesced frame of document + feed events to ChartView, indicators, comparisons, overlays, and order flow. */
 export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, document: ChartState | null): void {
   const { replace, bars, format, indicators, comparisons } = pending;
+  const viewBefore = host.view;
   if (document) host.documentChanged(document);
   const feed = chartEntry(host.chartId).feed;
   if (!host.view) {
     if (replace && host.document && host.futureFor === host.document.series.seriesId) host.build();
     return;
   }
+  if (replace && host.view !== viewBefore) {
+    // documentChanged already rebuilt the view directly on the replaced feed.bars (including centerOn/resetView/indicators).
+    host.backfilling = false;
+    if (feed.bars.time.length > 0) host.onBarsReplaced();
+    return;
+  }
   if (replace && host.scaleStale()) {
     const hasBars = feed.bars.time.length > 0;
-    const seriesChanged = hasBars && host.barsSeries !== (host.document?.series.seriesId ?? "");
-    if (hasBars) {
-      host.barsSeries = host.document?.series.seriesId ?? "";
-      host.barsBrick = host.document ? BRICK_CHART_TYPES.has(host.document.chartType) : false;
-    }
-    // Run resetView BEFORE showFocus inside build() so scaleStale() never discards a pending focus range.
+    const readyWindow = hasBars && !feed.partial;
+    const seriesChanged = readyWindow && host.barsSeries !== (host.document?.series.seriesId ?? "");
+    // Call build() BEFORE updating barsSeries/barsTimeframe/barsInstrument so build() can still evaluate
+    // keepsCenterOnTimeframe() across intraday <-> daily scale rebuilds (1h <-> 1d), and never consume
+    // keepCenterAt on a temporary partial/filling page.
     host.build(seriesChanged);
-    if (hasBars) host.onBarsReplaced();
+    if (readyWindow) {
+      host.barsSeries = host.document?.series.seriesId ?? "";
+      host.barsTimeframe = host.document?.series.timeframe ?? "";
+      host.barsInstrument = host.document?.series.instrumentId ?? "";
+      host.barsBrick = host.document ? BRICK_CHART_TYPES.has(host.document.chartType) : false;
+      const awaitingBackfill = host.keepCenterAt !== null
+        && host.keepCenterAt < feed.bars.time[0]
+        && feed.hasMoreBefore
+        && !feed.limitReached;
+      if (!awaitingBackfill) host.clearKeepCenter();
+      host.onBarsReplaced();
+    }
     return;
   }
   if (replace) {
     // A new window: every series is set again in this one pass (Lightweight Charts keeps per-series caches keyed by
     // bar index; a series left with the old indexes is read at positions it no longer has).
     const hasBars = feed.bars.time.length > 0;
-    const seriesChanged = hasBars && host.barsSeries !== (host.document?.series.seriesId ?? "");
+    const readyWindow = hasBars && !feed.partial;
+    const seriesChanged = readyWindow && host.barsSeries !== (host.document?.series.seriesId ?? "");
     const brickNow = host.document ? BRICK_CHART_TYPES.has(host.document.chartType) : false;
-    const brickChanged = hasBars && host.barsBrick !== brickNow;
+    const brickChanged = readyWindow && host.barsBrick !== brickNow;
+    const keepCenter = seriesChanged && !brickChanged && keepsCenterOnTimeframe(host.document, {
+      instrumentId: host.barsInstrument,
+      timeframe: host.barsTimeframe,
+    });
+    const pendingCenter = readyWindow && !seriesChanged && !brickChanged ? host.keepCenterAt : null;
+    const center = keepCenter ? (host.keepCenterAt ?? visibleCenterTime(host.view)) : pendingCenter;
     host.view.setFormat(host.format());
     host.view.setBars(feed.bars, feed.boxSize);
-    if (seriesChanged || brickChanged) { host.view.resetView(false); setAutoScale(host.chartId, true); }
-    if (hasBars) {
+    let centered = false;
+    let awaitingBackfill = false;
+    if (center !== null && readyWindow) {
+      const earliest = feed.bars.time[0];
+      if (center < earliest && feed.hasMoreBefore && !feed.limitReached && host.fetchOlder) {
+        host.setKeepCenter?.(center);
+        awaitingBackfill = true;
+      } else {
+        centered = host.view.centerOn(Math.max(center, earliest), false);
+        host.clearKeepCenter();
+      }
+    }
+    if ((seriesChanged || brickChanged) && !centered && !awaitingBackfill) { host.view.resetView(false); setAutoScale(host.chartId, true); }
+    else if (centered) { setAutoScale(host.chartId, true); }
+    if (readyWindow) {
       host.barsSeries = host.document?.series.seriesId ?? "";
+      host.barsTimeframe = host.document?.series.timeframe ?? "";
+      host.barsInstrument = host.document?.series.instrumentId ?? "";
       host.barsBrick = brickNow;
+      if (!awaitingBackfill) host.clearKeepCenter();
     }
     host.backfilling = false;
+    if (awaitingBackfill && center !== null) host.fetchOlder?.({ to: center });
     if (host.document && host.document.instrument.calendarId !== "24_7" && host.calendarAnchoredAt === null && feed.bars.time.length) {
       host.reloadCalendarAnchored(host.document, feed.bars.time[feed.bars.time.length - 1]);
     }

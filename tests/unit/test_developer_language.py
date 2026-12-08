@@ -158,6 +158,7 @@ def test_the_environment_is_the_interpreter_and_changes_when_packages_do(tmp_pat
     assert packages_stamp({"interpreter": str(tmp_path / "gone" / "bin" / "python"), "environment": None}) == ""
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_the_server_is_initialized_once_and_the_editor_is_served_from_it(tmp_path, fake):
     server = make_server(tmp_path, fake)
@@ -202,6 +203,7 @@ async def test_the_server_is_initialized_once_and_the_editor_is_served_from_it(t
     assert window.socket.closed and window.socket.closed[0] == 4002
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_requests_of_a_window_are_numbered_apart_and_a_cancel_reaches_the_server(tmp_path, fake):
     server = make_server(tmp_path, fake)
@@ -223,6 +225,7 @@ async def test_requests_of_a_window_are_numbered_apart_and_a_cancel_reaches_the_
     await server.stop()
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_multiple_windows_share_the_same_language_server_without_kicking_each_other(tmp_path, fake):
     server = make_server(tmp_path, fake)
@@ -243,6 +246,7 @@ async def test_multiple_windows_share_the_same_language_server_without_kicking_e
     await server.stop()
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_the_process_ends_a_moment_after_the_last_window_leaves(tmp_path, fake):
     server = make_server(tmp_path, fake, idle=0.3)
@@ -267,6 +271,7 @@ async def test_the_process_ends_a_moment_after_the_last_window_leaves(tmp_path, 
         await server.start()
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_folders_and_settings_added_while_running_reach_the_server(tmp_path, fake):
     server = make_server(tmp_path, fake)
@@ -329,6 +334,7 @@ def service(tmp_path, fake):
                            documents=documents, supports=supports, log=log)
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_documents_of_one_environment_share_a_server_and_each_folder_keeps_its_own_paths(tmp_path, service):
     interpreter = str(tmp_path / "research" / "Scripts" / "python.exe")
@@ -361,6 +367,7 @@ async def test_a_document_without_a_ready_python_gets_no_server(tmp_path, servic
     assert not service.service.servers
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_installing_packages_replaces_the_server_so_editors_reconnect_to_one_that_sees_them(tmp_path, service):
     interpreter = tmp_path / "research" / "Scripts" / "python.exe"
@@ -385,6 +392,7 @@ async def test_installing_packages_replaces_the_server_so_editors_reconnect_to_o
     await service.service.close()
 
 
+@pytest.mark.slow
 def test_the_editor_reaches_the_server_through_the_routes(tmp_path, service):
     interpreter = str(tmp_path / "research" / "Scripts" / "python.exe")
     document = service.documents.add("a.py")
@@ -435,6 +443,7 @@ def test_the_launcher_names_the_installed_server_and_keeps_inherited_python_sett
     assert error.value.code == "unavailable"
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_the_real_server_marks_a_wrong_name_and_completes_a_module_from_the_declared_folder(tmp_path):
     """basedpyright itself: the support's folder holds a type stub that the editor completes from."""
@@ -479,6 +488,7 @@ def test_a_type_stub_is_python_to_the_editor():
     assert LANGUAGES[".pyi"] == LANGUAGES[".py"] == "python"
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_the_servers_temporary_files_stay_in_its_directory_and_go_with_it(tmp_path, fake):
     server = make_server(tmp_path, fake)

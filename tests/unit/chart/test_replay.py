@@ -3,11 +3,15 @@ replay's own indicator instances step to what a whole computation gives; live ba
 stream until the replay stops, then the live state comes back."""
 import asyncio
 
+import pytest
+
 from modules.chart.backend.app import ChartApp
 from modules.chart.backend.wire import ChartCreate, ChartTarget, ReplayStart, ReplayStep
 from tests.unit.chart.fake_market import BTC, FakeMarket
 from tests.unit.chart.test_chart_flow import Reader, commit
 from tests.unit.chart.test_pine_engine import bars
+
+pytestmark = pytest.mark.slow
 
 
 def test_replay_steps_bars_and_its_own_indicators_and_stopping_brings_the_live_chart_back(tmp_path):

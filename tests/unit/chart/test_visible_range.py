@@ -25,6 +25,8 @@ from tests.unit.chart.test_pine_engine import (
     run,
 )
 
+pytestmark = pytest.mark.slow
+
 VISIBLE = """
     \"\"\"@pyne\"\"\"
     from pynecore.lib import chart, last_bar_index, last_bar_time, plot, script, time

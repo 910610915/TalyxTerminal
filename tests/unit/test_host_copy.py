@@ -12,6 +12,8 @@ from host.app import Host, HostConfig
 from host.secrets import MemorySecrets
 from tests.platform.harness import prepare
 
+pytestmark = pytest.mark.slow
+
 USER = {"origin": "user", "module": None, "workspaceId": None}
 
 

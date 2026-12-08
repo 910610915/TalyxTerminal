@@ -16,16 +16,20 @@ import "./PlatformUi.css";
 type Recorded = Platform.CallRecord;
 type PlatformTypes = Platform.ContractTypes;
 
-/** Opens settings from the module-facing `kernel.shell.settings(section)` call. */
-function useSettingsRequest(onRequest: (section: string | null) => void) {
+/** Opens or closes settings from platform events (`talyx:settings` / `talyx:settings-close`). */
+function useSettingsRequest(onOpen: (section: string | null) => void, onClose: () => void) {
   useEffect(() => {
     const show = (event: Event) => {
       const detail = (event as CustomEvent<unknown>).detail;
-      onRequest(typeof detail === "string" ? detail : null);
+      onOpen(typeof detail === "string" ? detail : null);
     };
     window.addEventListener("talyx:settings", show);
-    return () => window.removeEventListener("talyx:settings", show);
-  }, [onRequest]);
+    window.addEventListener("talyx:settings-close", onClose);
+    return () => {
+      window.removeEventListener("talyx:settings", show);
+      window.removeEventListener("talyx:settings-close", onClose);
+    };
+  }, [onOpen, onClose]);
 }
 
 function useKernelChange() {
@@ -118,7 +122,7 @@ function GeneralSection({ attention, workspaceId }: { attention: Attention[]; wo
     text: t("TALYX can't use this proxy script. Use a system proxy or TUN instead."), error: true}, ...attention] : attention;
   return <TxSettingsPage>
     {workspaceId === "global" && <AttentionGroup items={items} />}
-    <DeclaredSettings moduleId="platform" workspaceId={workspaceId} />
+    <DeclaredSettings moduleId="platform" workspaceId={workspaceId} excludeGroups={["Notifications"]} />
     {workspaceId === "global" && <VersionGroup />}
   </TxSettingsPage>;
 }
@@ -229,7 +233,8 @@ function navigation(sections: Section[], names: Map<string, string>, scope: Scop
   const titles = new Map<string, string>();
   const platform = platformItems();
   const groups: NavGroup[] = [{ key: "platform", label: t("Platform"), items: scope === "global"
-    ? [platform.general, platform.notifications, platform.external_ai] : [platform.general] }];
+    ? [platform.general, platform.notifications, platform.external_ai]
+    : [platform.general, platform.notifications] }];
   const owned = new Map<string, Section[]>();
   for (const moduleId of [...names.keys()].sort((a, b) => names.get(a)!.localeCompare(names.get(b)!))) {
     if (moduleId !== "platform" && declaredSettings(moduleId).length) owned.set(moduleId, []);
@@ -302,7 +307,8 @@ function SettingsDialog({ open, onOpenChange, selection, onSelectionChange }: {
     ?? visibleSections.find(item => item.moduleId === selected || slug(item.moduleId) === selected || slug(names.get(item.moduleId) ?? "") === selected);
   const ctx = current ? kernel.modules.get(current.moduleId)?.ctx : undefined;
   const activeKey = current?.key ?? (settingsOf ? `settings:${settingsOf}`
-    : scope === "global" && selected in platformItems() ? selected : "general");
+    : scope === "global" && selected in platformItems() ? selected
+    : selected === "notifications" ? "notifications" : "general");
   const heading = titles.get(activeKey)!;
   const layer = scope === "global" ? "global" : workspace?.id;
 
@@ -320,7 +326,7 @@ function SettingsDialog({ open, onOpenChange, selection, onSelectionChange }: {
     : current ? ctx && <ModuleView key={layer} id={current.view} props={current.workspace ? {scope} : {} as Json} context={ctx} />
     : settingsOf ? <TxSettingsPage><DeclaredSettings key={layer} moduleId={settingsOf} workspaceId={layer} /></TxSettingsPage>
     : activeKey === "external_ai" ? <ExternalAiSection />
-    : activeKey === "notifications" ? <NotificationsSection />
+    : activeKey === "notifications" ? <NotificationsSection key={layer} workspaceId={layer} />
     : <GeneralSection key={layer} attention={attention} workspaceId={layer} />;
 
   return <TxDialog open={open} onOpenChange={onOpenChange} title={t("Settings")} size="wide" className="talyx-settings" footer={<></>}>
@@ -395,7 +401,9 @@ export function ShellStatusStrip() {
 export function PlatformControls() {
   const [open, setOpen] = useState(false);
   const [selection, setSelection] = useState<string | null>(null);
-  useSettingsRequest(section => { setSelection(section); setOpen(true); });
+  const openSettings = useCallback((section: string | null) => { setSelection(section); setOpen(true); }, []);
+  const closeSettings = useCallback(() => setOpen(false), []);
+  useSettingsRequest(openSettings, closeSettings);
   // The provider lives inside the component so a caller cannot mount the
   // controls without notification support.
   return <TxToastProvider>

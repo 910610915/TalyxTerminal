@@ -5,9 +5,11 @@
 import { installUiStyles } from "@talyx/sdk";
 import { initUpColor } from "./upColor";
 import { initTheme } from "./theme";
+import { initLayoutScale } from "./layoutScale";
 
 export function installDesignSystem(): void {
   installUiStyles(document);
   initTheme();
   initUpColor();
+  initLayoutScale();
 }

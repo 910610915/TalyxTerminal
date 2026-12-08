@@ -26,3 +26,21 @@ it("moves the indicator legend as its divider moves without a feed or pointer up
   }
   expect(observed.size).toBe(0);
 });
+
+it("re-notifies when pane keys swap even with identical DOM elements", () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  try {
+    const mkEl = (top: number) => ({ getBoundingClientRect: () => ({ top, height: 100 }) } as HTMLElement);
+    const parent = mkEl(0), r0 = mkEl(0), r1 = mkEl(100);
+    const changed = vi.fn();
+    const pl = new PaneLayout(parent, changed);
+    pl.set(new Map([["price", r0], ["p1", r1]]));
+    pl.set(new Map([["price", r0], ["p1", r1]]));
+    expect(changed).toHaveBeenCalledTimes(1);
+    pl.set(new Map([["p1", r1], ["price", r0]]));
+    expect(changed).toHaveBeenCalledTimes(2);
+    pl.dispose();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

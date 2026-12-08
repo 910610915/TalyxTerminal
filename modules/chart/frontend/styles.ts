@@ -16,6 +16,12 @@ export const chartStyles = `
 .chart-start-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--tx-space-1-half); padding-top: var(--tx-space-1); }
 .chart-start-hint { margin: 0; font-size: var(--tx-size-xs); line-height: 1.45; }
 .chart-cell > .chart-loading { position: absolute; inset: 0; z-index: 4; background: var(--tx-panel); pointer-events: none; }
+/* Background data load (history backfill or series switch): quiet, delayed, click-through pill while chart stays usable. */
+.chart-cell > .chart-data-loading { position: absolute; top: var(--tx-space-2); left: 50%; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: var(--tx-space-1-half); max-width: calc(100% - var(--tx-space-4) * 2); padding: var(--tx-space-half) var(--tx-space-2); border-radius: var(--tx-radius-pill); background: var(--tx-chart-legend); border: var(--tx-hairline) solid var(--tx-line-2); color: var(--tx-text-2); font-size: var(--tx-size-xs); line-height: 1.2; pointer-events: none; animation: chart-data-loading-in 140ms ease 120ms both; }
+@keyframes chart-data-loading-in { from { opacity: 0; } to { opacity: 1; } }
+.chart-cell > .chart-data-loading::before { content: ""; flex: none; width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--tx-line-3); border-top-color: var(--tx-ember); animation: chart-data-spin 800ms linear infinite; }
+@keyframes chart-data-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .chart-cell > .chart-data-loading::before { animation: none; border-top-color: var(--tx-ember); } }
 .chart-cell > .chart-recovery { position: absolute; inset: 0; z-index: 5; display: flex; align-items: center; justify-content: center; padding: var(--tx-space-4); background: var(--tx-panel); pointer-events: auto; }
 
 /* A narrow chart scrolls its bars sideways (wheel, touchpad, or edge chevrons) instead of cutting them off. */
@@ -35,7 +41,7 @@ export const chartStyles = `
 
 .chart-body { flex: 1 1 auto; display: flex; min-height: 0; min-width: 0; overflow: hidden; }
 .chart-body > .tx-split { flex: 1 1 auto; min-width: 0; min-height: 0; overflow: hidden; }
-.chart-main { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
+.chart-main { position: relative; flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
 .chart-main-row { flex: 1 1 auto; display: flex; min-width: 0; min-height: 0; overflow: hidden; }
 
 .chart-bottom { flex: none; display: flex; flex-direction: column; min-height: 0; position: relative; border-top: var(--tx-hairline) solid var(--tx-line); }
@@ -88,15 +94,16 @@ export const chartStyles = `
 .chart-watch-big { font-size: var(--tx-size-num); font-weight: var(--tx-weight-strong); color: var(--tx-text); }
 .chart-watch-details-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--tx-space-2); font-size: var(--tx-size-sm); color: var(--tx-text-2); }
 .chart-alert-item { display: flex; flex-direction: column; gap: 3px; padding: var(--tx-space-1-half) var(--tx-space-2); border-bottom: var(--tx-hairline) solid var(--tx-line); }
-.chart-alert-log-item { display: flex; align-items: center; gap: var(--tx-space-2); padding: var(--tx-space-1-half) var(--tx-space-2); border-bottom: var(--tx-hairline) solid var(--tx-line); }
+.chart-alert-log-item { display: flex; flex-direction: column; gap: 2px; padding: var(--tx-space-1-half) var(--tx-space-2); border-bottom: var(--tx-hairline) solid var(--tx-line); }
+.chart-alert-log-name { color: var(--tx-text-2); font-size: var(--tx-size-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chart-alert-log-detail { color: var(--tx-text-3); font-size: var(--tx-size-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chart-alert-head { display: flex; align-items: center; gap: var(--tx-space-1-half); min-width: 0; min-height: 22px; }
 .chart-alert-sub { display: flex; align-items: baseline; justify-content: space-between; gap: var(--tx-space-2); min-width: 0; }
 .chart-alert-msg { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chart-alert-text { flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.chart-alert-text > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chart-alert-meta { flex: none; font-size: var(--tx-size-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .chart-alert-source { color: var(--tx-state-watch, var(--tx-text-2)); font-size: var(--tx-size-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chart-alert-reason { font-size: var(--tx-size-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chart-alert-delivery-fail { font-size: var(--tx-size-xs); }
 .chart-alert-outdated-row { display: flex; align-items: center; justify-content: space-between; gap: var(--tx-space-1-half); margin-top: 2px; padding-top: 3px; border-top: var(--tx-hairline) solid var(--tx-line); }
 .chart-alert-outdated-label { font-size: var(--tx-size-xs); color: var(--tx-state-watch, var(--tx-ember-text)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chart-alert-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--tx-text); }
@@ -125,6 +132,20 @@ export const chartStyles = `
 .chart-dt-menu-title, .chart-layouts-title { padding: var(--tx-space-1) var(--tx-space-2); font-size: var(--tx-size-xs); color: var(--tx-text-3); }
 .chart-dt-menu .tx-btn { display: flex; align-items: center; gap: var(--tx-space-2); }
 .chart-dt-menu kbd { margin-left: auto; }
+.chart-dt-row { display: flex; align-items: center; }
+.chart-dt-row > .tx-btn { flex: 1 1 auto; }
+.chart-dt-row > .tx-icon-btn { visibility: hidden; }
+.chart-dt-row:hover > .tx-icon-btn, .chart-dt-row > .tx-icon-btn[data-tone="active"] { visibility: visible; }
+
+/* Floating favorite-tools palette: moved by handle, reordered by dragging a tool sideways. */
+.chart-favtools { position: absolute; z-index: 3; display: flex; align-items: center; gap: 2px; padding: 2px; border-radius: var(--tx-radius-menu); user-select: none; }
+.chart-favtools[data-dragging] { cursor: grabbing; }
+.chart-ft-handle { flex: none; display: flex; align-items: center; justify-content: center; width: 10px; height: 22px; overflow: hidden; cursor: grab; color: var(--tx-text-3); font-size: var(--tx-size-xs); line-height: 1; touch-action: none; }
+.chart-ft-handle:active { cursor: grabbing; }
+.chart-ft-tools { display: flex; align-items: center; gap: 1px; }
+.chart-ft-slot { display: flex; touch-action: none; }
+.chart-ft-slot[data-dragging] { opacity: .55; border-radius: var(--tx-radius-xs); box-shadow: inset 0 0 0 var(--tx-hairline) var(--tx-ember); }
+.chart-ft-close { margin-left: 1px; }
 
 .chart-starlist { display: flex; flex-direction: column; min-width: 220px; max-height: 70vh; overflow: auto; padding: var(--tx-space-1) 0; }
 .chart-starlist-group + .chart-starlist-group { border-top: var(--tx-hairline) solid var(--tx-line); margin-top: var(--tx-space-1); padding-top: var(--tx-space-1); }
@@ -163,9 +184,6 @@ export const chartStyles = `
 .chart-sound-duration-row > .tx-select { flex: 1 1 auto; min-width: 0; width: auto; }
 .chart-sound-duration-row > .tx-affix { flex: none; width: 84px; }
 .chart-sound-duration-row > .tx-affix .tx-input { padding-right: 24px; }
-.chart-sound-volume-row { display: flex; align-items: center; gap: var(--tx-space-2); flex-wrap: nowrap; min-width: 0; }
-.chart-sound-volume-row > .tx-input { flex: 1 1 auto; width: auto; min-width: 0; height: 22px; padding: 0; background: transparent; border: 0; }
-.chart-sound-volume-row > .chart-muted { flex: none; width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
 .chart-basis-group { display: inline-flex; align-items: center; gap: 2px; }
 .chart-basis-tag { display: inline-flex; align-items: center; padding: 0 5px; border-radius: var(--tx-radius-xs); background: var(--tx-raised); border: var(--tx-hairline) solid var(--tx-line); font-size: var(--tx-size-xs); color: var(--tx-text-2); }
 .chart-settings { display: flex; gap: var(--tx-space-3); min-height: 300px; }
@@ -180,15 +198,18 @@ export const chartStyles = `
 @keyframes chart-alert-delay { from { visibility: hidden; } to { visibility: visible; } }
 .chart-alert-error { color: var(--tx-state-fix); font-size: var(--tx-size-sm); }
 .chart-alert-footer-error { flex: 1 1 auto; min-width: 0; }
+.chart-alert-delete[data-variant="quiet"] { color: var(--tx-state-fix); }
 .chart-rail-panel > .chart-rail-note { flex: none; margin: 0; }
 .chart-muted { color: var(--tx-text-3); font-size: var(--tx-size-sm); }
 
-.chart-grid { flex: 1 1 auto; display: grid; min-width: 0; gap: var(--tx-hairline); min-height: 0; background: var(--tx-line); }
+.chart-grid { position: relative; flex: 1 1 auto; display: grid; min-width: 0; gap: var(--tx-hairline); min-height: 0; background: var(--tx-line); }
 .chart-grid-cell { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: var(--tx-panel); }
 .chart-cell { position: absolute; inset: 0; }
 .chart-price-plus { position: absolute; z-index: 3; transform: translate(35%, -50%); border-radius: var(--tx-radius-xs); background: var(--tx-raised); box-shadow: 0 0 0 var(--tx-hairline) var(--tx-line-2); }
 .chart-price-plus[data-side="left"] { transform: translate(-35%, -50%); }
 .chart-price-plus > .tx-icon-btn { width: 18px; height: 18px; border-radius: var(--tx-radius-xs); }
+.chart-alert-actions-layer { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
+.chart-alert-actions-layer > .chart-alert-line-action { position: absolute; visibility: hidden; pointer-events: none; width: 18px; height: 18px; padding: 0; transform: translateY(-50%); border-radius: var(--tx-radius-xs); color: var(--tx-text-2); }
 .chart-replay-pick { position: absolute; inset: 0; z-index: 4; cursor: crosshair; }
 .chart-replay-line { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--tx-series-1); pointer-events: none; }
 .chart-replay-shade { position: absolute; top: 0; bottom: 0; right: 0; background: var(--tx-black-25); pointer-events: none; }

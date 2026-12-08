@@ -80,6 +80,7 @@ def test_failed_recollection_preserves_the_published_light_report(tmp_path, monk
     assert not (folder / "results.json").exists()
 
 
+@pytest.mark.slow
 def test_every_order_is_in_the_rebalances_turnover_and_counts():
     per_day = ORDERS // len(DAYS)
     stamps = [int(day.timestamp() * 1000) + 15 * 3_600_000 for day in DAYS]  # each day's orders at 15:00 UTC

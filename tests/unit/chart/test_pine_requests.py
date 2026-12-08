@@ -5,8 +5,12 @@ import asyncio
 import os
 import textwrap
 
+import pytest
+
 from modules.chart.backend.pine.engine import START_SECONDS, PineEngine
 from tests.unit.chart.test_pine_engine import SYMINFO, Collector, bars, columns, project, run, same
+
+pytestmark = pytest.mark.slow
 
 OWN = f"{SYMINFO['prefix']}:{SYMINFO['ticker']}"
 INPUTS = """

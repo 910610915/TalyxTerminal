@@ -16,6 +16,7 @@ import { composeWorkspace, renameSavedWorkspace, rollbackSaved, writeSaved } fro
 import { useWorkspaceAutoSave } from "./workspaceAutoSave";
 import { detail, useWorkspaceFrameState } from "./workspaceFrameState";
 import { useFramePanels, useFrameRequests } from "./workspaceFramePanels";
+import { BANNER_WINDOW_ACTIVE_EVENT } from "./InAppNotificationBanner";
 import { workspaceFrameId, workspaceWindowChannel, workspaceWindowCommand, type OpenWorkspace } from "./workspaceWindows";
 
 const WorkspaceCommandHeader = lazy(() => import("./WorkspaceCommandHeader"));
@@ -83,6 +84,22 @@ export function WorkspaceFrame() {
     void workspaceWindowCommand({ kind: "list" }).then(setOpenWorkspaces).catch(reason => say(detail(reason), true));
     return () => window.removeEventListener("message", receive);
   }, [kernel, say]);
+
+  // Propagate iframe focus/pointer activity to the outer shell so multi-window banner ownership tracks active workspaces.
+  useEffect(() => {
+    if (window.parent === window) return;
+    const notify = () => {
+      try {
+        window.parent.dispatchEvent(new Event(BANNER_WINDOW_ACTIVE_EVENT));
+      } catch { /* parent unreachable */ }
+    };
+    window.addEventListener("focus", notify);
+    window.addEventListener("pointerdown", notify, true);
+    return () => {
+      window.removeEventListener("focus", notify);
+      window.removeEventListener("pointerdown", notify, true);
+    };
+  }, []);
 
   const save = useCallback(async (nameOverride?: string, options?: { silent?: boolean }): Promise<void> => {
     if (savingRef.current) throw failure("conflict", t("The workspace is already saving"));

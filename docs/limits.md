@@ -39,6 +39,7 @@ Stock price coverage also varies by source.
 
 - **Hong Kong hourly bars** go back about 60 days. Yahoo's 60-minute bars do not line up with HKEX sessions, so hourly bars are built from 15-minute bars, which Yahoo keeps for about 60 days.
 - **Databento US equities and usage-based billing.** XNAS.ITCH covers Nasdaq trades and EQUS.MINI aggregates its participating exchanges and ATSs from March 28, 2023. EQUS.SUMMARY provides daily bars with extended-hours volume. Hourly bars follow trading sessions. On usage-based (pay-as-you-go) Databento accounts without historical subscription coverage, viewing, panning and zooming charts never trigger paid historical requests; uncovered segments stay empty until explicitly downloaded from Market → Get data after reviewing the estimated cost.
+- **Taiwan stocks (Fugle).** Fugle provides TWSE (`.TW`), TPEx (`.TWO`) and Taiwan index bars/quotes with a free Fugle API key (60 requests/min); Yahoo serves as the keyless fallback. Full Taiwan market board, screener and lot/limit-rule support are planned separately.
 - **Intraday stock data** carries the source's publication delay.
 
 ## MT5 broker CFDs

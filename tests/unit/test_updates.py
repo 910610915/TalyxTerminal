@@ -343,3 +343,52 @@ def test_a_server_that_sends_the_whole_file_again_starts_it_over(tmp_path):
     assert asyncio.run(downloaded(found))[-1]["state"] == "failed"
     assert asyncio.run(retried(found))[-1]["state"] == "ready" and asked[1] == f"bytes={KEPT}-"
     assert (tmp_path / f"TALYX-Setup-{newer()}.exe").read_bytes() == SETUP
+
+
+def test_update_check_selects_full_installer_on_dep_fingerprint_change(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from host import updates as host_updates
+
+    setup_bytes = b"MZ" + b"x" * 1024
+    update_bytes = b"MZ" + b"y" * 512
+    old_deps, new_deps = "a" * 64, "b" * 64
+    payload = json.dumps({
+        "tag_name": "v0.4.0",
+        "html_url": "https://example.invalid/releases/tag/v0.4.0",
+        "body": "Release with changed dependency fingerprint.",
+        "published_at": "2026-12-03T00:00:00Z",
+        "assets": [
+            {"name": host_updates.INSTALLER, "browser_download_url": "https://example.invalid/TALYX-Setup-x64.exe",
+             "size": len(setup_bytes), "digest": "sha256:" + hashlib.sha256(setup_bytes).hexdigest()},
+            {"name": f"TALYX-Update-x64-{new_deps[:16]}.exe", "browser_download_url": "https://example.invalid/update.exe",
+             "size": len(update_bytes), "digest": "sha256:" + hashlib.sha256(update_bytes).hexdigest()},
+        ],
+    }).encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(host_updates, "FEED", f"http://127.0.0.1:{server.server_address[1]}/releases")
+        monkeypatch.setattr(host_updates, "current_version", lambda: "0.2.282")
+        service = host_updates.Updates(lambda: True, tmp_path / "data", dependencies=old_deps)
+        result = asyncio.run(service.check())
+        assert result["problem"] is None and result["latest"]["version"] == "0.4.0"
+        assert result["latest"]["installer"] is True and result["latest"]["size"] == len(setup_bytes)
+        assert service.asset["url"].endswith(host_updates.INSTALLER) and not service.asset.get("update")
+    finally:
+        server.shutdown()
+        server.server_close()

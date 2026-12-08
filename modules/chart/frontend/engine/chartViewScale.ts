@@ -38,6 +38,25 @@ export interface ChartViewOptions {
   snapshot?: boolean;
   /** Clamp regular-mode Y-axis bottom margins so assets whose prices cannot be negative never show negative ticks. */
   nonNegativePrice?: boolean;
+  /** Called when the user finishes dragging a single-value alert price line on the chart. */
+  onAlertMoved?(alertId: string, price: number): void;
+  /** Whether alert price lines may be dragged (off while a drawing tool is armed). */
+  alertEditing?: boolean;
+}
+
+/** Wheel zoom sensitivity bounds (Settings → Chart). 1.0 is the standard speed. */
+export const MIN_WHEEL_ZOOM = 0.1;
+export const MAX_WHEEL_ZOOM = 3;
+export const DEFAULT_WHEEL_ZOOM = 1;
+
+export function clampWheelZoom(value: unknown): number {
+  const numeric = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(numeric)) return DEFAULT_WHEEL_ZOOM;
+  return Math.max(MIN_WHEEL_ZOOM, Math.min(MAX_WHEEL_ZOOM, numeric));
+}
+
+export function wheelZoomFactor(deltaY: number, deltaMode: number, sensitivity = DEFAULT_WHEEL_ZOOM): number {
+  return Math.exp(-deltaY * (deltaMode === 1 ? 0.05 : 0.0015) * clampWheelZoom(sensitivity));
 }
 
 /** Future whitespace kept ahead of the newest bar so the crosshair and ticks reach into the future. */
@@ -79,6 +98,12 @@ export interface WheelZoomInput {
   deltaX: number;
   deltaY: number;
   deltaMode: number;
+  /** Chart setting `wheelZoomSensitivity` (0.1..3.0, default 1.0). */
+  sensitivity?: number;
+  /** Logical bar under the pointer; when provided with `anchorRatio`, zoom stays anchored under the pointer. */
+  anchor?: number | null;
+  /** Pointer horizontal position as a fraction of plot width (`0` at left edge, `1` at right edge). */
+  anchorRatio?: number;
 }
 
 /** Decide whether leaving Footprint should restore normal candlestick barSpacing, including on narrow/860px viewports. */
@@ -111,7 +136,7 @@ export function clampNonNegativeScaleMargins(
 /** Compute the next logical range and target barSpacing for a wheel event, aligned with Lightweight Charts'
     `barSpacing = width / (to - from + 1)` and `fixLeftEdge` (`from >= 0`) so zooming is strictly monotonic. */
 export function computeWheelRange({
-  range, spacing, width, appliedBars, deltaX, deltaY, deltaMode,
+  range, spacing, width, appliedBars, deltaX, deltaY, deltaMode, sensitivity = DEFAULT_WHEEL_ZOOM, anchor, anchorRatio,
 }: WheelZoomInput): WheelRangeState {
   const safeWidth = Math.max(1, width);
   const safeSpacing = Math.max(MIN_BAR_SPACING, spacing);
@@ -124,7 +149,7 @@ export function computeWheelRange({
   }
   if (deltaY === 0) return { from: range.from, to: range.to, spacing: safeSpacing };
 
-  const factor = Math.exp(-deltaY * (deltaMode === 1 ? 0.05 : 0.0015));
+  const factor = wheelZoomFactor(deltaY, deltaMode, sensitivity);
   // Zooming out stops once every bar and the right margin fit (TradingView); then the left edge is the first bar.
   const fit = safeWidth / Math.max(1, appliedBars + RIGHT_MARGIN);
   const minSpacing = Math.max(MIN_BAR_SPACING, Math.min(safeSpacing, fit));
@@ -143,6 +168,13 @@ export function computeWheelRange({
     return { from: range.from, to: range.to, spacing: safeSpacing };
   }
   const span = Math.max(0, safeWidth / targetSpacing - 1);
+  if (anchor !== undefined && anchor !== null && Number.isFinite(anchor) && anchorRatio !== undefined && Number.isFinite(anchorRatio)) {
+    // Exact Lightweight Charts coordinate formula: x=0 -> from - 0.5, x=width -> to + 0.5, visibleBars = span + 1.
+    // Clamp from >= 0 so zooming near the left edge never fights fixLeftEdge.
+    const ratio = Math.max(0, Math.min(1, anchorRatio));
+    const from = Math.max(0, anchor + 0.5 - ratio * (span + 1));
+    return { from, to: from + span, spacing: targetSpacing };
+  }
   const to = Math.max(range.to, span);
   return { from: to - span, to, spacing: targetSpacing };
 }
@@ -322,6 +354,8 @@ export class ChartScaleController {
   desiredMainMargins(): { top: number; bottom: number } {
     return this.host.getChartType() === "footprint" ? { ...FOOTPRINT_SCALE_MARGINS } : { ...MAIN_SCALE_MARGINS };
   }
+
+  isNonNegativePrice(): boolean { return this.nonNegativePrice; }
 
   setNonNegativePrice(flag: boolean): void {
     if (this.nonNegativePrice === flag) return;

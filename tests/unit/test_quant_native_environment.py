@@ -2,6 +2,8 @@
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from modules.quant.backend.native_environment import project_lock
 from modules.quant.backend.project_paths import local_path
 
@@ -48,6 +50,7 @@ def proxied(monkeypatch):
     monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
 
 
+@pytest.mark.slow
 def test_adding_packages_resolves_through_the_system_proxy(tmp_path, monkeypatch):
     import shutil
     import sys

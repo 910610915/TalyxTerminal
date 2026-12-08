@@ -17,6 +17,8 @@ class PanelNotCapturable(Exception):
 
 
 CAPTURE_TIMEOUT_MS = 10_000
+CAPTURE_BOUNDARY_TOLERANCE = 1.5
+CAPTURE_MOVE_TOLERANCE = 0.5
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
@@ -108,13 +110,38 @@ def _render_surface_for_capture(state):
         state.window.native.Invoke(Action(restore))
 
 
+def rects_close(before: list[float], after: list[float] | None, *, tolerance: float = CAPTURE_MOVE_TOLERANCE) -> bool:
+    """Whether two measured panel rects match within subpixel tolerance (guards against mid-capture movement)."""
+    if not after or len(after) != len(before):
+        return False
+    return all(abs(a - b) <= tolerance for a, b in zip(before, after, strict=True))
+
+
+def crop_box(source_size: tuple[int, int], rect: list[float]) -> tuple[int, int, int, int]:
+    """Map CSS viewport coordinates ``[vw, vh, left, top, right, bottom]`` to bitmap pixel crop bounds."""
+    source_width, source_height = source_size
+    width, height, left, top, right, bottom = rect
+    if width <= 0 or height <= 0 or source_width <= 0 or source_height <= 0:
+        raise PanelNotCapturable("The window changed size during capture")
+    sx, sy = source_width / width, source_height / height
+    if abs(sx - sy) / max(sx, sy) > 0.03:
+        raise PanelNotCapturable("The window changed size during capture")
+    x0 = max(0, min(source_width, round(left * sx)))
+    y0 = max(0, min(source_height, round(top * sy)))
+    x1 = max(0, min(source_width, round(right * sx)))
+    y1 = max(0, min(source_height, round(bottom * sy)))
+    if x1 <= x0 or y1 <= y0:
+        raise PanelNotCapturable("Open the panel in the workspace window to capture it")
+    return (x0, y0, x1, y1)
+
+
 def panel_png(state, workspace, panel):
     from Microsoft.Web.WebView2.Core import CoreWebView2CapturePreviewImageFormat
     from System import Action
     from System.IO import MemoryStream
 
-    target = json.dumps([workspace, panel])
-    script = """(([workspace, panel]) => {
+    target = json.dumps([workspace, panel, CAPTURE_BOUNDARY_TOLERANCE])
+    script = """(([workspace, panel, tol]) => {
       const frame = [...document.querySelectorAll('iframe[data-workspace-id]')]
         .find(f => f.dataset.workspaceId === workspace);
       const doc = frame ? frame.contentDocument : document;
@@ -123,9 +150,11 @@ def panel_png(state, workspace, panel):
       if (!element || !element.checkVisibility() || (frame && !frame.checkVisibility())) return null;
       const rect = element.getBoundingClientRect(), parent = frame?.getBoundingClientRect();
       const x = (parent?.x ?? 0) + rect.x, y = (parent?.y ?? 0) + rect.y;
-      if (rect.width <= 0 || rect.height <= 0 || x < -0.5 || y < -0.5 ||
-          x + rect.width > innerWidth + 0.5 || y + rect.height > innerHeight + 0.5) return null;
-      return [innerWidth, innerHeight, x, y, x + rect.width, y + rect.height];
+      const vw = Math.max(innerWidth, document.documentElement.clientWidth, visualViewport?.width ?? 0);
+      const vh = Math.max(innerHeight, document.documentElement.clientHeight, visualViewport?.height ?? 0);
+      if (rect.width <= 0 || rect.height <= 0 || x < -tol || y < -tol ||
+          x + rect.width > vw + tol || y + rect.height > vh + tol) return null;
+      return [vw, vh, Math.max(0, x), Math.max(0, y), Math.min(vw, x + rect.width), Math.min(vh, y + rect.height)];
     })(""" + target + ")"
     with _render_surface_for_capture(state):
         rect = state.js(script)
@@ -143,15 +172,10 @@ def panel_png(state, workspace, panel):
             if not tasks[0].Wait(CAPTURE_TIMEOUT_MS):
                 raise PanelNotCapturable("Timed out capturing the panel; try again")
             tasks[0].GetAwaiter().GetResult()
-            if state.js(script) != rect:
+            if not rects_close(rect, state.js(script)):
                 raise PanelNotCapturable("The panel moved while the window was being captured")
             with Image.open(io.BytesIO(bytes(stream.ToArray()))) as source:
-                width, height, left, top, right, bottom = rect
-                sx, sy = source.width / width, source.height / height
-                if abs(sx - sy) > 0.03:
-                    raise PanelNotCapturable("The window changed size during capture")
-                box = (max(0, round(left * sx)), max(0, round(top * sy)),
-                       min(source.width, round(right * sx)), min(source.height, round(bottom * sy)))
+                box = crop_box((source.width, source.height), rect)
                 image = source.crop(box)
                 result = io.BytesIO()
                 image.save(result, format="PNG")

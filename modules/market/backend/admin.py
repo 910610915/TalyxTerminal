@@ -31,6 +31,7 @@ from vocabulary.identity import timeframe_nanoseconds
 
 from . import bars
 from .common import DAY_NS, MarketError, now_ns
+from .identity import ADJUSTMENT_MARKETS
 from .network import localize_problem
 from .routing import JOBS, PRIORITY, depth_start, in_worker, period_start
 from .sources.base import MeteredSource, Target
@@ -38,7 +39,13 @@ from .store import Spans
 
 PAGE = 40
 TEST_SECONDS = 10.0
-SAMPLES = {"US": ("AAPL", "XNYS"), "HK": ("00700.HK", "XHKG"), "CN": ("600519.SH", "XSHG"), "FX": ("EURUSD=X", "24_7")}
+SAMPLES = {
+    "US": ("AAPL", "XNYS"),
+    "HK": ("00700.HK", "XHKG"),
+    "CN": ("600519.SH", "XSHG"),
+    "TW": ("2330.TW", "XTAI"),
+    "FX": ("EURUSD=X", "24_7"),
+}
 MARKET_KINDS = ("bars", "actions", "classification", "shares", "financials", "members", "listings")
 
 
@@ -60,7 +67,8 @@ def sample_target(source_entry, sample: str | None = None, identity=None) -> Tar
                 asset_class = asset_classes[0] if asset_classes else ("fx" if market == "FX" else "equity")
                 return Target({"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": market,
                                "symbol": code, "displaySymbol": code, "assetClass": asset_class, "marketType": "spot",
-                               "calendarId": calendar, "adjustmentEligible": asset_class == "equity"}, [])
+                               "calendarId": calendar,
+                               "adjustmentEligible": asset_class == "equity" and market in ADJUSTMENT_MARKETS}, [])
         for venue in scope.get("venues", []):
             listed = identity.search(sample or "BTC", venues=[venue], limit=1) if identity is not None else []
             if listed:
@@ -166,7 +174,7 @@ class SourceAdmin:
                 "enabled": self.registry.enabled(source_id), "openTarget": f"source:{source_id}"}
 
     def selection(self, market: str | None = None) -> list[dict]:
-        markets = [market] if market else ["US", "CN", "HK"]
+        markets = [market] if market else ["US", "CN", "HK", "TW"]
         out = []
         for name in markets:
             probe = {"identityVersion": 2, "venueId": name, "assetClass": "equity", "marketType": "spot"}

@@ -2,13 +2,14 @@ import { t } from "../i18n";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { TxButton, TxEmpty, TxFailure, watchTheme, type ModuleContext } from "@talyx/sdk";
 import { createClient, type ContractTypes, type ResearchLayer } from "../../public/ts/types";
-import { ChartView } from "../engine/ChartView";
+import { ChartView, DEFAULT_WHEEL_ZOOM } from "../engine/ChartView";
 import { checkLayerSize, drawResearch, layerPanes } from "../engine/researchLayer";
 import { chartColors, watchUpColor } from "../engine/theme";
 import { upperBound } from "../engine/timeMap";
 import { post } from "../api";
 import { message } from "../store";
 import { isDailyOrLonger } from "./timeframes";
+import { watchWheelZoom } from "./wheelZoomSetting";
 
 export type LayerProps = ContractTypes["view:layer_chart"];
 
@@ -33,6 +34,11 @@ export function LayerChart({ ctx, layer, focusTime }: LayerProps & { ctx: Module
   focused.current = focusTime;
   useEffect(() => {
     let disposed = false, release: (() => void) | undefined;
+    let wheelZoom = DEFAULT_WHEEL_ZOOM;
+    const stopWheelZoom = watchWheelZoom(ctx, value => {
+      wheelZoom = value;
+      active.current?.view.setWheelZoom(value);
+    });
     setReady(false); setError(""); setEmpty(false);
     async function render() {
       const data: ResearchLayer = "path" in layer ? await post(ctx, "/layers/file", layer) : layer;
@@ -44,6 +50,7 @@ export function LayerChart({ ctx, layer, focusTime }: LayerProps & { ctx: Module
       if (!bars.time.length) { setEmpty(true); return; }
       const view = new ChartView(canvas.current!, { zone: { zone, dateOnly: isDailyOrLonger(timeframe) }, type: "candles",
         format: priceFormat, colors: chartColors(), magnet: false, box: null, snapshot: true }, bars);
+      view.setWheelZoom(wheelZoom);
       const panes = layerPanes([{ id: "price", height: 3, collapsed: false }], [data]);
       view.layoutPanes(panes);
       view.fitSnapshot();
@@ -57,7 +64,7 @@ export function LayerChart({ ctx, layer, focusTime }: LayerProps & { ctx: Module
       setReady(true);
     }
     void render().catch(cause => { if (!disposed) setError(message(cause)); });
-    return () => { disposed = true; release?.(); };
+    return () => { disposed = true; stopWheelZoom(); release?.(); };
   }, [ctx, "path" in layer ? layer.sha256 : layer]);
   useEffect(() => { if (active.current) focus(active.current.view, active.current.times, focusTime); }, [focusTime]);
   async function open() {

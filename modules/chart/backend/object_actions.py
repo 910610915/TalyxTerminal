@@ -125,13 +125,7 @@ async def spec_in(app, workspace: str, value: dict) -> dict:
     spec = {"target": target, "conditions": conditions_in(app, value["conditions"], target.get("chartId")),
             **{key: value[key] for key in ("frequency", "message", "name", "channels") if key in value}}
     if "channels" not in spec:
-        defaults = app.defaults.get(workspace)
-        if defaults is not None:
-            spec["channels"] = {
-                "toast": defaults.get("toast", True),
-                "sound": defaults.get("sound", True),
-                "mobile": defaults.get("mobile", False),
-            }
+        spec["channels"] = await app.effective_alert_channels(workspace)
     if value.get("expiresAt"):
         spec["expiresAt"] = ms_of(value["expiresAt"], "expiresAt")
     return validated(AlertSpec, spec)

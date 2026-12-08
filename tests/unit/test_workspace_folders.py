@@ -13,6 +13,8 @@ from host.app import Host, HostConfig
 from host.secrets import MemorySecrets
 from host.workspaces import Workspaces
 
+pytestmark = pytest.mark.slow
+
 
 def host(tmp_path: Path) -> Host:
     (tmp_path / "official").mkdir(exist_ok=True)

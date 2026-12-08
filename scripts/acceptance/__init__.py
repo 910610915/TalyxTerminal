@@ -1,1 +1,1 @@
-"""Real-app acceptance verification harness and pilot probes."""
+"""Real-app acceptance verification harness and generic declaration-driven probes."""

@@ -9,6 +9,8 @@ from modules.chart.backend.app import ChartApp
 from tests.unit.chart.fake_market import FakeMarket
 from tests.unit.chart.test_chart_flow import Reader
 
+pytestmark = pytest.mark.slow
+
 
 def test_a_failed_write_shows_until_the_next_one_succeeds_and_restart_starts_the_processes(tmp_path):
     async def main():

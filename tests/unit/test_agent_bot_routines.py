@@ -1,6 +1,8 @@
 import asyncio
+import json
 from datetime import UTC, datetime
 
+import pytest
 from langchain_core.messages import AIMessage
 from talyx_sdk import ContractError
 
@@ -787,5 +789,151 @@ def test_deleting_a_routine_takes_its_queued_wakes_with_it(tmp_path):
             await settled(service, conversation)
             assert service.store.db.execute("SELECT turn_id FROM bot_wakes WHERE id=?", (queued,)).fetchone()[0] is None
             assert service.store.db.execute("SELECT turn_id FROM bot_wakes WHERE id=?", (other,)).fetchone()[0]
+
+    asyncio.run(scenario())
+
+
+def test_bot_manage_idempotency_validation_sections_mentions_and_deletion(tmp_path):
+    from modules.agent.backend.bots.tools import bot_tools
+    from modules.agent.backend.tools import TOOL_CALL
+
+    async def scenario():
+        async with agent(tmp_path, [AIMessage(content="ok")]) as (service, _):
+            bots = service.bots
+            bots.sources = {
+                "demo.alert": {
+                    "name": "alert", "description": "Demo trigger",
+                    "params": {"type": "object", "properties": {"symbol": {"type": "string"}}, "required": ["symbol"]},
+                }
+            }
+            chat_id = service.store.create(WORKSPACE, model="model")["id"]
+            chat_turn = service.store.new_turn(chat_id, WORKSPACE, "Manage bots")
+            tools = {t.name: t for t in bot_tools(service, chat_turn)}
+            manage, delete = tools["bot_manage"], tools["bot_delete"]
+
+            # TOOL_CALL idempotency on save_routine & move_to_bot
+            tok = TOOL_CALL.set("call-chat-sched")
+            try:
+                sched = json.loads(await manage.ainvoke({"operation": "save_routine", "value": {
+                    "name": "Daily ping", "instruction": "Check", "when": "09:00 UTC",
+                    "zone": "UTC", "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0",
+                }}))
+                replay = json.loads(await manage.ainvoke({"operation": "save_routine", "value": {
+                    "name": "Ignored", "instruction": "Ignored", "when": "09:00 UTC",
+                    "zone": "UTC", "rrule": "FREQ=DAILY;BYHOUR=9",
+                }}))
+                assert replay["id"] == sched["id"]
+            finally:
+                TOOL_CALL.reset(tok)
+
+            tok = TOOL_CALL.set("call-move-bot")
+            try:
+                moved = json.loads(await manage.ainvoke({"operation": "move_to_bot", "value": {"name": "Desk", "intro": "Macro", "duty": "Watch macro"}}))
+                moved_again = json.loads(await manage.ainvoke({"operation": "move_to_bot", "value": {"name": "Desk", "intro": "Macro", "duty": "Watch macro"}}))
+                assert moved_again["id"] == moved["id"]
+            finally:
+                TOOL_CALL.reset(tok)
+            assert bots.routine(WORKSPACE, sched["id"])["botId"] == moved["id"] and bots.schedules(WORKSPACE) == []
+
+            # set_duty / set_resources + undo/redo via bots.restore
+            for call_id, op, val in (
+                ("call-set-duty", "set_duty", {"id": moved["id"], "duty": "Track yields"}),
+                ("call-set-res", "set_resources", {"id": moved["id"], "skills": ["risk-check"], "knowledge": ["/workspace"]}),
+            ):
+                tok = TOOL_CALL.set(call_id)
+                try:
+                    assert await manage.ainvoke({"operation": op, "value": val}) == "Saved"
+                finally:
+                    TOOL_CALL.reset(tok)
+
+            with pytest.raises(ContractError) as exc:
+                await delete.ainvoke({"id": moved["id"], "kind": "unknown"})
+            assert exc.value.code == "invalid_input"
+
+            other_id = bots.make_bot(WORKSPACE, {"name": "Desk Lead", "model": "model", "duty": "Lead"})["id"]
+            outsider_id = bots.make_bot(WORKSPACE, {"name": "Outsider", "model": "model", "duty": "Other"})["id"]
+            group_id = bots.make_group(WORKSPACE, [moved["id"], other_id])["id"]
+
+            # Longest-name @mention matches "Desk Lead" ahead of "Desk"
+            _, text, mentions, _, targets = bots.recipients(WORKSPACE, {"id": group_id, "text": "@Desk Lead please check"})
+            assert text == f"[[ref:{other_id}]] please check" and mentions == [other_id] and targets == [other_id]
+
+            # Owner self-delete blocked & outsider post_to_group permission_denied
+            outsider_turn = service.store.new_turn(bots.line(WORKSPACE, bots.entry(WORKSPACE, outsider_id), outsider_id), WORKSPACE, "Try")
+            outsider_tools = {t.name: t for t in bot_tools(service, outsider_turn)}
+            with pytest.raises(ContractError) as self_del:
+                await outsider_tools["bot_delete"].ainvoke({"id": outsider_id, "kind": "bot"})
+            assert self_del.value.code == "invalid_input"
+            tok = TOOL_CALL.set("call-outsider-post")
+            try:
+                with pytest.raises(ContractError) as perm:
+                    await outsider_tools["bot_manage"].ainvoke({"operation": "post_to_group", "value": {"groupId": group_id, "text": "Hi"}})
+                assert perm.value.code == "permission_denied"
+            finally:
+                TOOL_CALL.reset(tok)
+
+            # Undo/redo recorded bot_edits + missing restore raises not_found
+            by_field = {row["field"]: row["id"] for row in service.store.db.execute(
+                "SELECT id, field FROM bot_edits WHERE workspace=? AND bot=?", (WORKSPACE, moved["id"]),
+            ).fetchall()}
+            bots.restore(WORKSPACE, by_field["duty"], "undo")
+            assert bots.entry(WORKSPACE, moved["id"], "bot")["duty"] == "Watch macro"
+            bots.restore(WORKSPACE, by_field["duty"], "redo")
+            assert bots.entry(WORKSPACE, moved["id"], "bot")["duty"] == "Track yields"
+            bots.restore(WORKSPACE, by_field["resources"], "undo")
+            assert bots.entry(WORKSPACE, moved["id"], "bot")["skills"] == []
+            with pytest.raises(ContractError) as missing:
+                bots.restore(WORKSPACE, "missing-call", "undo")
+            assert missing.value.code == "not_found"
+
+            # bots.checked validation + writable/ro knowledge experienceFolder + sections + delete_entry former speaker
+            for bad in (
+                {"notAField": 1}, {"pinned": "yes"}, {"skills": ["Bad_Slug"]},
+                {"knowledge": ["/workspace/../secret"]}, {"experienceMode": "invalid"},
+                {"experienceFolder": "/workspace/"}, {"section": "Missing"},
+            ):
+                with pytest.raises(ContractError):
+                    bots.checked(WORKSPACE, moved["id"], bad)
+            rw_dir, ro_dir = tmp_path / "rw_exp", tmp_path / "ro_exp"
+            rw_dir.mkdir(); ro_dir.mkdir()
+            service.files.bind(WORKSPACE, str(rw_dir), True)
+            service.files.bind(WORKSPACE, str(ro_dir), False)
+            folders = service.files.folders(WORKSPACE)
+            rw_id = next(f["id"] for f in folders if f["path"] == str(rw_dir.resolve()))
+            ro_id = next(f["id"] for f in folders if f["path"] == str(ro_dir.resolve()))
+            with pytest.raises(ContractError):
+                bots.checked(WORKSPACE, moved["id"], {"experienceFolder": f"/knowledge/{ro_id}"})
+            assert bots.checked(WORKSPACE, moved["id"], {"experienceFolder": f"/knowledge/{rw_id}/"})["experienceFolder"] == f"/knowledge/{rw_id}"
+
+            bots.section(WORKSPACE, None, "Macro")
+            with pytest.raises(ContractError) as dup:
+                bots.section(WORKSPACE, None, "Macro")
+            assert dup.value.code == "conflict"
+            await bots.patch(WORKSPACE, moved["id"], {"section": "Macro"})
+            bots.section(WORKSPACE, "Macro", "Rates")
+            assert bots.entry(WORKSPACE, moved["id"])["section"] == "Rates"
+            bots.section(WORKSPACE, "Rates", None)
+            assert bots.entry(WORKSPACE, moved["id"])["section"] is None
+
+            # Public context excludes current request; paused bot test_routine raises conflict
+            conv_id = bots.line(WORKSPACE, bots.entry(WORKSPACE, moved["id"]), group_id)
+            conv = service.store.conversation(conv_id, WORKSPACE)
+            with service.store.transaction():
+                bots.message(WORKSPACE, group_id, other_id, "Earlier observation")
+                bots.message(WORKSPACE, group_id, None, "Current request")
+            obs = bots.public_context(conv, service.store.new_turn(conv_id, WORKSPACE, "Current request"))
+            assert obs is not None and "Earlier observation" in obs.content and "Current request" not in obs.content
+
+            await bots.patch(WORKSPACE, moved["id"], {"paused": True})
+            with pytest.raises(ContractError) as paused:
+                bots.test_routine(WORKSPACE, sched["id"])
+            assert paused.value.code == "conflict"
+
+            with service.store.transaction():
+                bots.message(WORKSPACE, group_id, moved["id"], "Signing off")
+            await bots.delete_entry(WORKSPACE, moved["id"])
+            assert bots.entry(WORKSPACE, group_id, "group")["members"] == [other_id]
+            speakers = [r[0] for r in service.store.db.execute("SELECT speaker FROM bot_messages WHERE line=?", (group_id,))]
+            assert "former:Desk" in speakers
 
     asyncio.run(scenario())

@@ -5,6 +5,7 @@ import asyncio
 import json
 import ntpath
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,9 +15,18 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage
 from talyx_sdk import ContractError
 
+from modules.agent.backend import entry as agent_entry
+from modules.agent.backend.bots.api import dispatch as bot_dispatch
 from modules.agent.backend.files import Folder
 from modules.agent.backend.permissions import proposal, rememberable
+from modules.agent.backend.providers.xai import ResponseUsage
+from modules.agent.backend.research import research_tools
+from modules.agent.backend.search import SearchService, WebReader
+from modules.agent.backend.search.web import public_target
 from modules.agent.backend.service import AgentService
+from modules.agent.backend.tools import TOOL_CALL
+from modules.agent.backend.usage import Price, UsageLedger
+from tests.unit.platform.test_proxy_policy import LocalHttpProxy, LocalHttpTarget
 
 WORKSPACE = "w1"
 CATALOG = [
@@ -239,6 +249,7 @@ def test_skill_file_tools_report_the_loader_check_and_register_a_valid_skill(tmp
             assert [skill["name"] for skill in catalog["items"]] == ["good"]
     asyncio.run(scenario())
 
+@pytest.mark.slow
 @pytest.mark.parametrize("scope", ["workspace", "global"])
 def test_run_python_runs_the_mounted_skill_script_with_its_sibling_and_workspace_cwd(tmp_path, scope):
     async def scenario():
@@ -287,6 +298,7 @@ def test_run_python_rejects_skill_code_and_paths_leaving_the_mount(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_a_calculation_script_is_a_workspace_file_of_the_turn_and_undo_removes_it(tmp_path):
     async def scenario():
         script = 'from pathlib import Path\nPath("btc-volatility/result.csv").write_text("vol\\n0.5\\n")\nprint("0.5")\n'
@@ -731,6 +743,7 @@ def test_changes_made_while_a_turn_starts_are_kept_after_it_ends(tmp_path, monke
             assert (after["permission"], after["planMode"], after["title"]) == ("read_only", True, "Renamed")
     asyncio.run(scenario())
 
+@pytest.mark.slow
 def test_files_a_python_script_creates_changes_and_deletes_are_the_turns_changes_and_undo_and_redo(tmp_path, monkeypatch):
     async def scenario():
         folder = tmp_path / "workspace"
@@ -850,6 +863,7 @@ def test_each_request_has_the_guide_and_only_a_named_action_has_output_fields(tm
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_reading_stdin_uses_the_original_user_input(tmp_path):
     source = 'Check rows.\ntime,symbol,note\n2023-09-13,A,"line one\nline two"\n2023-11-09,B,x\n2023-11-09,C,y\n'
     async def scenario():
@@ -877,4 +891,454 @@ def test_reading_stdin_uses_the_original_user_input(tmp_path):
             assert len(tool_results) == 2
             for item in tool_results:
                 assert json.loads(item.content)["stdout"].strip() == source.strip()
+    asyncio.run(scenario())
+
+
+def test_stop_mid_approval_rolls_back_checkpoint_and_next_turn_succeeds(tmp_path):
+    """Stopping during approval cleans engine.sqlite so the next message never 400s."""
+    async def scenario():
+        replies = [call("chart.delete_watchlist", {"watchlistId": "wl-1"}, "call-stop-1"), AIMessage(content="Clean second reply")]
+        async with agent(tmp_path, replies) as (service, platform):
+            cid = service.store.create(WORKSPACE, model="model")["id"]
+            service.update_conversation(cid, WORKSPACE, {"permission": "auto"})
+            first = await service.send(cid, WORKSPACE, "Delete watchlist")
+            await settled(service, cid)
+            assert service.store.turn(first["id"])["state"] == "waiting_approval"
+
+            await service.stop(cid, WORKSPACE)
+            await settled(service, cid)
+            assert service.store.turn(first["id"])["state"] == "cancelled"
+            assert not any(c["type"] == "approval" and c["state"] == "waiting" for c in service.store.read(cid, WORKSPACE)["cards"])
+
+            second = await service.send(cid, WORKSPACE, "Follow up question")
+            await settled(service, cid)
+            done = service.store.turn(second["id"])
+            assert done["state"] == "completed", done.get("error")
+            assert platform.calls == []
+            assert [c["text"] for c in service.store.read(cid, WORKSPACE)["cards"] if c["type"] == "answer" and c["role"] == "assistant"] == ["Clean second reply"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.slow
+def test_run_python_failure_reports_may_have_occurred(tmp_path):
+    """Side-effectful failures in run_python report effects='may_have_occurred'."""
+    async def scenario():
+        async with agent(tmp_path, [AIMessage(content="OK")]) as (service, _):
+            cid = service.store.create(WORKSPACE, model="model")["id"]
+            turn = service.store.new_turn(cid, WORKSPACE, "run script")
+            _, fs_middleware = await service.files.mount(turn)
+            py_tool = next(t for t in research_tools(service, turn, fs_middleware) if t.name == "run_python")
+            token = TOOL_CALL.set("call-py-1")
+            try:
+                with pytest.raises(ContractError) as exc:
+                    await py_tool.ainvoke({"code": "from pathlib import Path; Path('side_effect.txt').write_text('written'); raise SystemExit(2)"})
+            finally:
+                TOOL_CALL.reset(token)
+            assert exc.value.execution == "failed" and exc.value.effects == "may_have_occurred"
+
+    asyncio.run(scenario())
+
+
+def test_search_failure_reports_may_have_occurred(tmp_path, monkeypatch):
+    """Network read errors during search report effects='may_have_occurred'."""
+    import httpx
+
+    async def scenario():
+        ledger = UsageLedger(tmp_path / "usage.sqlite")
+        async def secret(_ref):
+            return "test-key"
+        search = SearchService(tmp_path / "search.json", secret, ledger)
+        search.configure(provider="tavily", secret_ref="search.key")
+        async def boom(self, *_args, **_kwargs):
+            raise httpx.ReadError("network reset after request sent")
+        monkeypatch.setattr(httpx.AsyncClient, "post", boom)
+        with pytest.raises(ContractError) as search_exc:
+            await search.search("market news")
+        assert search_exc.value.effects == "may_have_occurred"
+
+    asyncio.run(scenario())
+
+
+def test_web_reader_blocks_rfc2544_and_enforces_public_only_session(monkeypatch):
+    """WebReader rejects 198.18.0.0/15, loopback, private, link-local and passes public_only=True."""
+    import socket
+
+    import modules.agent.backend.search.web as web
+
+    async def scenario():
+        loop, resolved = asyncio.get_running_loop(), ["198.18.0.10"]
+        async def fake_getaddrinfo(host, port, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in resolved]
+        monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+        for bad_ip in ("198.18.0.10", "198.19.255.1", "127.0.0.1", "10.0.0.5", "169.254.169.254"):
+            resolved[:] = [bad_ip]
+            with pytest.raises(ContractError):
+                await public_target("https://example.org/data")
+
+        seen_kwargs = []
+        class _FailSession:
+            def __init__(self, **kwargs):
+                seen_kwargs.append(kwargs)
+            async def __aenter__(self):
+                raise OSError("network blocked")
+            async def __aexit__(self, *args):
+                return False
+
+        resolved[:] = ["93.184.216.34"]
+        monkeypatch.setattr(web, "system_client_session", lambda **kwargs: _FailSession(**kwargs))
+        with pytest.raises(ContractError) as err:
+            await WebReader().read("https://example.org/data")
+        assert seen_kwargs and seen_kwargs[0].get("public_only") is True and err.value.effects == "may_have_occurred"
+
+    asyncio.run(scenario())
+
+
+def test_skill_writes_require_approval_case_insensitive_bots_ro_and_workspace_delete(tmp_path):
+    """All skill writes (including Windows case/traversal variants) require approval; bots get RO global skills; workspace delete cleans experience state."""
+    for p in ("/skills/global/demo/SKILL.md", "/skills/user/demo/SKILL.md", "/workspace/skills/local/SKILL.md",
+              "/workspace/Skills/risk.md", "/SKILLS/risk.md", r"workspace\Skills\risk.md", "/workspace/notes/../Skills/risk.md"):
+        assert AgentService._is_skill_target(p) is True
+    assert AgentService._is_skill_target("/workspace/skills_backup/risk.md") is False
+
+    async def scenario():
+        async with agent(tmp_path, [AIMessage(content="OK")]) as (service, _):
+            cid = service.store.create(WORKSPACE, model="model")["id"]
+            service.update_conversation(cid, WORKSPACE, {"permission": "full"})
+            turn = service.store.new_turn(cid, WORKSPACE, "write skill")
+            for path in ("/skills/global/demo/SKILL.md", "/skills/user/demo/SKILL.md", "/workspace/skills/local/SKILL.md", "/workspace/Skills/evil.md"):
+                assert service.decision(turn, "write_file", ["write"], target=path) == "ask"
+
+            global_dir = service.skills.user_root
+            (global_dir / "demo").mkdir(parents=True, exist_ok=True)
+            (global_dir / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: x\n---\n", encoding="utf-8")
+            bot_id = service.bots.make_bot(WORKSPACE, {"name": "SkillBot", "model": "model", "skills": ["demo"]})["id"]
+            bot_conv = service.bots.line(WORKSPACE, service.bots.entry(WORKSPACE, bot_id), bot_id)
+            _, fs_middleware = await service.files.mount(service.store.new_turn(bot_conv, WORKSPACE, "try edit"))
+            assert [r for r in fs_middleware._permissions if any("/skills/global/" in p for p in r.paths) and "write" in r.operations and r.mode == "allow"] == []
+
+            await service.bots.patch(WORKSPACE, bot_id, {"experienceMode": "auto", "experienceFolder": "/workspace"})
+            await service.bots.experience.record_lesson(WORKSPACE, service.bots.entry(WORKSPACE, bot_id, "bot"), text="Keep state tidy", when="Always", task_id="t1", run_id="r1")
+            state_dir = service.bots.experience._state_dir(tmp_path / "workspace" / "experience")
+            assert state_dir.is_dir()
+            await service.delete_workspace(WORKSPACE, preview=False)
+            assert not state_dir.exists()
+
+    asyncio.run(scenario())
+
+
+def test_changes_scan_permission_error_and_user_edited_undo_redo(tmp_path, monkeypatch):
+    """PermissionError never misclassifies; user-edited files save to File History + Recycle Bin."""
+    async def scenario():
+        async with agent(tmp_path, [AIMessage(content="OK")]) as (service, platform):
+            ws_folder = Path(await platform.workspace_folder(WORKSPACE))
+            locked_file, existing_file = ws_folder / "locked.txt", ws_folder / "existing.txt"
+            locked_file.write_text("original-locked", encoding="utf-8")
+            existing_file.write_text("before-ai", encoding="utf-8")
+
+            real_read_bytes = Path.read_bytes
+            monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(PermissionError("locked")) if self == locked_file else real_read_bytes(self))
+            before = await service.changes.scan(WORKSPACE, ws_folder)
+            assert "locked.txt" in before.unreadable
+            monkeypatch.setattr(Path, "read_bytes", real_read_bytes)
+            after = await service.changes.scan(WORKSPACE, ws_folder)
+            cid = service.store.create(WORKSPACE, model="model")["id"]
+            service.changes.record_run(service.store.new_turn(cid, WORKSPACE, "run"), "call-run-1", ws_folder, before, after)
+            assert all(r["path"] != str(locked_file) for r in service.store.db.execute("SELECT path FROM file_changes").fetchall())
+
+            untouched_created = ws_folder / "ai_only.txt"
+            nested_dir = ws_folder / "sub" / "nested"
+            nested_dir.mkdir(parents=True, exist_ok=True)
+            edited_created = nested_dir / "ai_then_user.txt"
+            before2 = await service.changes.scan(WORKSPACE, ws_folder)
+            untouched_created.write_text("ai-created-only", encoding="utf-8")
+            edited_created.write_text("ai-initial", encoding="utf-8")
+            existing_file.write_text("ai-edited", encoding="utf-8")
+            after2 = await service.changes.scan(WORKSPACE, ws_folder)
+            turn2 = service.store.new_turn(cid, WORKSPACE, "run2")
+            service.changes.record_run(turn2, "call-run-2", ws_folder, before2, after2)
+
+            edited_created.write_text("user-added-work", encoding="utf-8")
+            existing_file.write_text("user-further-edit", encoding="utf-8")
+
+            dev_calls, recycled = [], []
+            open_projects = [{"projectId": "proj-1", "rootUri": ws_folder.as_uri()}]
+
+            async def fake_call(name, value, *, workspace=None):
+                if name == "platform.modules.list":
+                    return [{"id": "developer", "state": "ready"}]
+                if name == "platform.ai.call":
+                    dev_calls.append(value)
+                    if value["action"] == "developer.projects.list":
+                        return {"result": {"projects": list(open_projects), "nextCursor": None}, "callId": "c0"}
+                    if value["action"] == "developer.projects.open":
+                        return {"result": {"projectId": "proj-ws", "rootUri": ws_folder.as_uri()}, "callId": "c1"}
+                    if value["action"] == "developer.projects.file_history":
+                        return {"result": {"revisions": []}, "callId": "c2"}
+                    return {"result": {"ok": True}, "callId": "c3"}
+                return await platform.call(name, value, workspace=workspace)
+
+            monkeypatch.setattr(service.ctx, "call", fake_call)
+            monkeypatch.setattr(service.changes, "recycler", lambda path: (recycled.append(Path(path)), Path(path).unlink())[0])
+
+            await service.changes.revert(WORKSPACE, cid, turn2["id"], "undo")
+            assert not untouched_created.exists() and untouched_created not in recycled
+            assert not edited_created.exists() and edited_created in recycled
+            assert existing_file.read_text(encoding="utf-8") == "before-ai"
+            history_calls = [c for c in dev_calls if c["action"] == "developer.projects.file_history"]
+            assert len(history_calls) == 2 and {c["input"]["path"] for c in history_calls} == {"sub/nested/ai_then_user.txt", "existing.txt"}
+            assert not any(c["action"] == "developer.projects.open" for c in dev_calls) and all(c.get("conversation") is None for c in dev_calls)
+
+            await service.changes.revert(WORKSPACE, cid, turn2["id"], "redo")
+            assert untouched_created.read_text(encoding="utf-8") == "ai-created-only"
+            assert edited_created.read_text(encoding="utf-8") == "user-added-work"
+            assert existing_file.read_text(encoding="utf-8") == "user-further-edit"
+
+            open_projects.clear(); dev_calls.clear()
+            await service.changes._preserve_in_file_history(turn2, edited_created)
+            open_calls = [c for c in dev_calls if c["action"] == "developer.projects.open"]
+            assert len(open_calls) == 1 and Path(open_calls[0]["input"]["directory"]).resolve() == ws_folder.resolve() and open_calls[0].get("conversation") is None
+            hist2 = [c for c in dev_calls if c["action"] == "developer.projects.file_history"]
+            assert len(hist2) == 1 and hist2[0]["input"]["path"] == "sub/nested/ai_then_user.txt"
+
+    asyncio.run(scenario())
+
+
+def test_budget_raise_or_disable_clears_paused_month_and_unlocks_bots(tmp_path):
+    """Raising or disabling global monthly limit clears paused_month on paused groups."""
+    from datetime import UTC, datetime
+
+    cur_month = datetime.now(UTC).strftime("%Y-%m")
+    ledger = UsageLedger(tmp_path / "usage.sqlite")
+    ledger.configure(timezone_name="UTC", monthly_limit="1.00", currency="USD")
+    ledger.configure_group("bot-1", WORKSPACE, monthly_limit="5.00", currency="USD")
+    ledger.db.execute("UPDATE group_budgets SET paused_month=? WHERE id='bot-1'", (cur_month,))
+    ledger.db.commit()
+    assert ledger.group_status("bot-1")["paused"] is True
+
+    ledger.configure(timezone_name="UTC", monthly_limit="50.00", currency="USD")
+    assert ledger.group_status("bot-1")["paused"] is False
+
+    ledger.db.execute("UPDATE group_budgets SET paused_month=? WHERE id='bot-1'", (cur_month,))
+    ledger.db.commit()
+    ledger.configure(timezone_name="UTC", monthly_limit=None, currency="USD")
+    assert ledger.group_status("bot-1")["paused"] is False
+
+
+def test_bot_deleted_model_sets_unavailable_and_error_card_has_turn_id(tmp_path):
+    """Deleted model shows unavailable (not paused); Bot error cards include turnId."""
+    async def scenario():
+        async with agent(tmp_path, [AIMessage(content="OK")]) as (service, _):
+            bots = service.bots
+            bot_id = bots.make_bot(WORKSPACE, {"name": "Analyst", "model": "model"})["id"]
+            service.catalogue.delete_model("model")
+            projected = next(b for b in (await bot_dispatch(bots, WORKSPACE, "list", {}))["bots"] if b["id"] == bot_id)
+            assert projected["state"] == "unavailable" and projected["unavailableReason"] and bots.entry(WORKSPACE, bot_id)["paused"] is False
+
+            conv_id = bots.line(WORKSPACE, bots.entry(WORKSPACE, bot_id), bot_id)
+            turn = service.store.new_turn(conv_id, WORKSPACE, "Check status")
+            service.store.state(turn["id"], "failed", error={"code": "provider_error", "message": "upstream 500"})
+            service.store.card(conv_id, turn["id"], {"id": f"error_{turn['id']}", "type": "error", "code": "provider_error", "message": "upstream 500"})
+            with service.store.transaction():
+                bots.db.execute(
+                    "INSERT INTO bot_wakes(id,workspace,bot,line,conversation,queued,cause,instruction,turn_id,result,notice) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    ("wake-err-1", WORKSPACE, bot_id, bot_id, conv_id, 100.0, json.dumps({"kind": "you"}), "Check status", turn["id"], "failed", None),
+                )
+            thread_res = await bot_dispatch(bots, WORKSPACE, "read", {"id": bot_id})
+            err_cards = [c for b in thread_res["blocks"] if b.get("snapshot") for c in b["snapshot"]["cards"] if c["type"] == "error"]
+            assert err_cards and err_cards[0]["turnId"] == turn["id"]
+
+    asyncio.run(scenario())
+
+
+def test_activity_end_with_summary_emits_agent_result_card(tmp_path):
+    """Completing a tracked background activity with summary emits a structured Result Card."""
+    async def scenario():
+        async with agent(tmp_path, [AIMessage(content="OK")]) as (service, _):
+            cid = service.store.create(WORKSPACE, model="model")["id"]
+            turn = service.store.new_turn(cid, WORKSPACE, "Run backtest")
+            item = {"module": "quant", "id": "act-1", "callId": "call-bt-1", "title": "Backtest",
+                    "openTarget": {"module": "quant", "panelType": "backtest", "objectId": "run-42"}}
+            with service.store.transaction():
+                service.store.db.execute("INSERT OR REPLACE INTO turn_activities VALUES (?,?,?,?,?)", ("quant", "act-1", turn["id"], "call-bt-1", json.dumps(item)))
+            row = service.store.db.execute("SELECT * FROM turn_activities WHERE module='quant' AND activity='act-1'").fetchone()
+            summary = {"title": "MA Crossover Backtest", "subtitle": "AAPL · 2020-2025",
+                       "keyNumbers": [{"label": "Sharpe", "value": "1.82", "unit": "", "direction": "up"}],
+                       "openTarget": {"module": "quant", "panelType": "backtest", "objectId": "run-42"}}
+            service.activities.end(row, "completed", target=item["openTarget"], summary=summary)
+            summary_cards = [c for c in service.store.read(cid, WORKSPACE)["cards"] if c["type"] == "summary"]
+            assert len(summary_cards) == 1 and summary_cards[0]["title"] == "MA Crossover Backtest" and summary_cards[0]["openTarget"]["objectId"] == "run-42"
+
+    asyncio.run(scenario())
+
+
+def test_search_offload_discover_ssrf_xai_non_json_cache_price_and_currency(tmp_path, monkeypatch):
+    async def scenario():
+        monkeypatch.setattr(agent_entry, "service", SimpleNamespace(root=tmp_path))
+        out = await agent_entry._bounded_search_result({"url": "https://example.com/big", "title": "Big report", "text": "A" * 40000, "summary": "S" * 3000})
+        assert out["truncated"] is True and Path(out["file"]["path"]).exists() and len(json.dumps(out).encode("utf-8")) <= 18_000
+
+        async with agent(tmp_path / "discover", [AIMessage(content="OK")]) as (service, _):
+            with pytest.raises(ContractError) as exc:
+                await service.providers.discover("ollama", base_url="http://10.20.30.40:11434", allow_unconfigured_remote=False)
+            assert exc.value.code == "permission_denied"
+
+    asyncio.run(scenario())
+
+    usage = ResponseUsage()
+    usage.parser(SimpleNamespace(status_code=502, headers={"content-type": "text/html"}))(b"<html><body>502 Bad Gateway</body></html>", final=True)
+    assert usage.responses == {}
+
+    price = Price(input=Decimal("3"), output=Decimal("15"), version="v1", cache_write=Decimal("3.75"))
+    cost, unpriced = price.estimate({"input_tokens": 2_000_000, "output_tokens": 0, "input_token_details": {"ephemeral_5m_input_tokens": 1_000_000, "ephemeral_1h_input_tokens": 1_000_000}}, {})
+    assert not unpriced and cost == Decimal("7.50")
+
+    with pytest.raises(ContractError):
+        UsageLedger(tmp_path / "currency.sqlite").configure(timezone_name="UTC", monthly_limit=None, currency="NOT_A_CODE")
+
+
+def test_reviews_effect_branches_schema_default_fallback():
+    """Reviews.operation resolves omitted effectBranches fields from inputSchema defaults (including $defs/$ref)."""
+    from modules.agent.backend.reviews import Reviews, schema_default
+
+    catalog = {
+        "market.screen": {
+            "effects": ["read"], "target": None,
+            "effectBranches": {"path": "mode", "branches": {"formula": {"effects": ["read"]}, "script": {"effects": ["read", "code"]}}},
+            "inputSchema": {"type": "object", "properties": {"mode": {"type": "string", "default": "formula"}}},
+        },
+        "market.fetch": {
+            "effects": ["read"], "target": None,
+            "effectBranches": {"path": "billing", "branches": {"free": {"effects": ["read", "external"]}, "paid": {"effects": ["read", "external", "spend"]}}},
+            "inputSchema": {"$defs": {"BillingMode": {"type": "string", "default": "free"}}, "type": "object", "properties": {"billing": {"$ref": "#/$defs/BillingMode"}}},
+        },
+        "nested.op": {
+            "effects": ["read"], "target": None,
+            "effectBranches": {"path": "operation.op", "branches": {"list": {"effects": ["read"]}, "delete": {"effects": ["delete"], "target": "operation.id"}}},
+            "inputSchema": {"$defs": {"OpBody": {"type": "object", "properties": {"op": {"type": "string", "default": "list"}, "id": {"type": "string"}}}},
+                            "type": "object", "properties": {"operation": {"$ref": "#/$defs/OpBody"}}},
+        },
+    }
+    reviews = Reviews(SimpleNamespace(), {}, catalog)
+    assert reviews.operation("talyx_call_action", {"name": "market.screen", "input": {}})[2] == ["read"]
+    assert reviews.operation("talyx_call_action", {"name": "market.screen", "input": {"mode": "script"}})[2] == ["read", "code"]
+    assert reviews.operation("talyx_call_action", {"name": "market.fetch", "input": {}})[2] == ["read", "external"]
+    assert reviews.operation("talyx_call_action", {"name": "nested.op", "input": {"operation": {}}})[2] == ["read"]
+    with pytest.raises(ContractError) as bad_branch:
+        reviews.operation("talyx_call_action", {"name": "market.screen", "input": {"mode": "unknown"}})
+    assert bad_branch.value.code == "invalid_input"
+
+    # Recursive $defs cycles and strict anyOf/oneOf branch agreement
+    assert schema_default({"$defs": {"Node": {"anyOf": [{"$ref": "#/$defs/Node"}, {"type": "object", "properties": {"op": {"type": "string", "default": "read"}}}]}}, "$ref": "#/$defs/Node"}, "op") is None
+    partial_a = {"anyOf": [{"type": "object", "properties": {"op": {"type": "string", "default": "read"}}}, {"type": "object", "properties": {"op": {"type": "string"}}}]}
+    assert schema_default(partial_a, "op") is None and schema_default({"anyOf": list(reversed(partial_a["anyOf"]))}, "op") is None
+    assert schema_default({"oneOf": [{"type": "object", "properties": {"operation": {"type": "object", "properties": {"op": {"default": "read"}}}}}, {"type": "object", "properties": {"operation": {"type": "object", "properties": {"op": {"default": "delete"}}}}}]}, "operation.op") is None
+    assert schema_default({"oneOf": [{"type": "object", "properties": {"operation": {"type": "object", "properties": {"op": {"default": "read"}}}}}, {"type": "object", "properties": {"operation": {"type": "object", "properties": {"op": {"default": "read"}}}}}]}, "operation.op") == "read"
+    assert schema_default({"anyOf": [{"type": "object", "properties": {"op": {"const": "read", "default": "read"}}}, {"type": "object", "properties": {"op": {"const": "delete"}}, "required": ["op"]}]}, "op") == "read"
+
+
+def test_web_reader_proxy_remote_dns_and_proxy_error_mapping(monkeypatch):
+    """WebReader skips local getaddrinfo when a proxy is active (remote DNS) and maps proxy failures accurately."""
+    import talyx_sdk.network as sdk_network
+
+    async def scenario():
+        target, proxy_auth = LocalHttpTarget(), LocalHttpProxy(required_auth=("u", "p"))
+        target_port, auth_port = await target.start(), await proxy_auth.start()
+        seen_targets: list[str] = []
+
+        async def _remote_dns_proxy_handle(reader, writer):
+            first = await reader.readline()
+            if not first:
+                writer.close(); return
+            while await reader.readline() not in (b"\r\n", b"\n", b""):
+                pass
+            seen_targets.append(first.decode("latin1").split()[1])
+            body = b"<html><head><title>Proxy Page</title></head><body><main><p>Remote DNS succeeded through proxy without local getaddrinfo resolution.</p></main></body></html>"
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n" + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii") + body)
+            await writer.drain(); writer.close()
+
+        open_server = await asyncio.start_server(_remote_dns_proxy_handle, "127.0.0.1", 0)
+        open_port = open_server.sockets[0].getsockname()[1]
+        try:
+            sdk_network.set_global_proxy_policy({"mode": "custom", "protocol": "http", "host": "127.0.0.1", "port": open_port})
+            async def fake_getaddrinfo(*_a, **_kw):
+                return [(2, 1, 6, "", ("198.18.0.1", 80))]
+            monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+
+            reader = WebReader()
+            page = await reader.read("http://example.invalid/report")
+            assert page["title"] == "Proxy Page" and "Remote DNS succeeded" in page["text"] and seen_targets == ["http://example.invalid/report"]
+
+            with pytest.raises(ContractError) as loopback_err:
+                await reader.read(f"http://127.0.0.1:{target_port}/secret")
+            assert loopback_err.value.code == "invalid_input"
+
+            sdk_network.set_global_proxy_policy({"mode": "custom", "protocol": "http", "host": "127.0.0.1", "port": auth_port, "username": "u", "password": "wrong"})
+            with pytest.raises(ContractError) as proxy_err:
+                await reader.read("http://example.invalid/report")
+            assert proxy_err.value.code == "network_proxy_error"
+
+            sdk_network.set_global_proxy_policy_error("Invalid proxy config")
+            with pytest.raises(ContractError) as cfg_err:
+                await reader.read("http://example.invalid/report")
+            assert cfg_err.value.code == "network_proxy_unsupported"
+        finally:
+            sdk_network.set_global_proxy_policy({"mode": "system"})
+            open_server.close(); await open_server.wait_closed(); await proxy_auth.stop(); await target.stop()
+
+    asyncio.run(scenario())
+
+
+def test_exa_unwraps_exception_group_for_proxy_and_retry(tmp_path, monkeypatch):
+    """_exa unwraps anyio TaskGroup BaseExceptionGroup for httpx.ProxyError and retryable httpx.HTTPError."""
+    import httpx
+    import talyx_sdk.network as sdk_network
+
+    import modules.agent.backend.search.service as search_mod
+    from modules.agent.backend.usage import UsageContext
+
+    async def scenario():
+        sdk_network.set_global_proxy_policy({"mode": "direct"})
+        ledger = UsageLedger(tmp_path / "usage.sqlite")
+        svc = search_mod.SearchService(tmp_path / "search.json", lambda _ref: None, ledger)
+        try:
+            @asynccontextmanager
+            async def proxy_fail_client(*_a, **_kw):
+                raise ExceptionGroup("TaskGroup failed", [httpx.ProxyError("407 Proxy Authentication Required")])
+                yield  # pragma: no cover
+
+            monkeypatch.setattr(search_mod, "streamable_http_client", proxy_fail_client)
+            with pytest.raises(ContractError) as proxy_exc:
+                await svc.search("btc flow")
+            assert proxy_exc.value.code == "network_proxy_error"
+
+            attempts = {"n": 0}
+            class _FakeSession:
+                def __init__(self, *_a, **_kw):
+                    pass
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *_a):
+                    return False
+                async def initialize(self):
+                    return None
+                async def list_tools(self):
+                    return SimpleNamespace(tools=[SimpleNamespace(name="web_search_exa", inputSchema={"properties": {}})])
+                async def call_tool(self, _name, _args):
+                    return SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text="See https://example.org/ok for details.")])
+
+            @asynccontextmanager
+            async def flaky_client(*_a, **_kw):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise ExceptionGroup("TaskGroup failed", [httpx.ConnectError("transient drop")])
+                yield (None, None, None)
+
+            monkeypatch.setattr(search_mod, "streamable_http_client", flaky_client)
+            monkeypatch.setattr(search_mod, "ClientSession", _FakeSession)
+            res = await svc.search("btc flow", usage_context=UsageContext(unattended=True))
+            assert attempts["n"] == 2 and res["provider"] == "exa" and res["sources"][0]["url"] == "https://example.org/ok"
+        finally:
+            ledger.close(); sdk_network.set_global_proxy_policy({"mode": "system"})
+
     asyncio.run(scenario())

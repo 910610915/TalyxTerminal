@@ -1,7 +1,7 @@
 """CLI entry point for TALYX real-app acceptance probes.
 
 Usage:
-    python -B -m scripts.acceptance [--pilots ui_indicator,stale_race,save_preserve] [--runs 1]
+    python -B -m scripts.acceptance [--pilots declared_panels,contract_probes,catalog_sweep] [--runs 1]
 """
 
 from __future__ import annotations

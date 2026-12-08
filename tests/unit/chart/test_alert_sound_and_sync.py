@@ -6,6 +6,7 @@ import array
 import asyncio
 import base64
 import math
+import sys
 import threading
 import time
 
@@ -26,7 +27,6 @@ from modules.chart.backend.alert_sound import (
 from modules.chart.backend.alerting import Notifier
 from modules.chart.backend.orderflow_alerts import FootprintAlertSession
 from modules.chart.backend.pine.engine import PineEngine
-from modules.chart.backend.pine.feed import TalyxFeed, TalyxFeedConfig
 from modules.chart.backend.wire import (
     AlertCreate,
     AlertState,
@@ -37,6 +37,11 @@ from modules.chart.backend.wire import (
 from tests.unit.chart.fake_market import BTC, FakeMarket, series_of
 from tests.unit.chart.test_alerts import flat, make, series_alert, settle
 from tests.unit.chart.test_pine_engine import SYMINFO, Collector, bars, columns, project
+
+
+def _purge_pyne_import_hook() -> None:
+    """Remove pynecore's PyneImportHook from sys.meta_path so Cython modules like zmq remain importable."""
+    sys.meta_path[:] = [f for f in sys.meta_path if type(f).__name__ != "PyneImportHook"]
 
 
 def _sine_wav(duration_s: float = 0.25, rate: int = 16_000, freq: float = 440.0, amp: float = 0.5) -> bytes:
@@ -95,46 +100,48 @@ def test_sound_library_builtins_and_custom_upload_delete(tmp_path):
     assert lib.resolve(uploaded["id"], fallback_default=True).name == "default.wav"
 
 
-def test_sound_player_preempts_and_closes_within_budget(tmp_path):
+def test_sound_player_preempts_and_closes_nonblocking(tmp_path):
     lib = SoundLibrary(tmp_path / "sounds")
     started = threading.Event()
     aborted = threading.Event()
+    finished = threading.Event()
     played: list[int] = []
 
     def fake_driver(_pcm: PcmWave, frames: bytes, stop_event: threading.Event) -> None:
         played.append(len(frames))
         started.set()
-        if stop_event.wait(timeout=2.0):
+        if stop_event.wait(timeout=5.0):
             aborted.set()
+        finished.set()
 
     player = SoundPlayer(lib, driver=fake_driver)
-    t0 = time.monotonic()
     player.play("default", volume=0.7, duration=5.0)
-    assert time.monotonic() - t0 < 0.1  # non-blocking start < 100ms
-    assert started.wait(timeout=1.0)
+    assert not finished.is_set()
+    assert started.wait(timeout=2.0)
 
-    # Close must abort immediately and join well under 300ms.
-    t_close = time.monotonic()
-    player.close(timeout=0.25)
-    assert time.monotonic() - t_close < 0.3
+    player.close(timeout=2.0)
     assert aborted.is_set()
+    assert finished.is_set()
     assert len(played) == 1
 
 
 def test_notifier_delivers_silent_toast_nonblocking_sound_and_isolates_errors(tmp_path):
     async def scenario():
-        calls: list[tuple[str, dict]] = []
-        mobile_at: list[float] = []
+        calls: list[tuple[str, dict, str | None]] = []
+        mobile_delivered = False
         sound_started = threading.Event()
         sound_aborted = threading.Event()
+        sound_finished = threading.Event()
 
         class _Ctx:
-            async def call(self, name, value):
-                calls.append((name, value))
+            async def call(self, name, value, *, workspace=None):
+                nonlocal mobile_delivered
+                calls.append((name, value, workspace))
                 if name == "platform.notifications.channels":
                     return [{"id": "ch1", "enabled": True, "configured": True}]
                 if name == "platform.notifications.send":
-                    mobile_at.append(time.monotonic())
+                    mobile_delivered = True
+                    assert not sound_finished.is_set()
                     return {}
                 return {}
 
@@ -142,23 +149,35 @@ def test_notifier_delivers_silent_toast_nonblocking_sound_and_isolates_errors(tm
             sound_started.set()
             if stop_event.wait(timeout=5.0):
                 sound_aborted.set()
+            sound_finished.set()
 
         lib = SoundLibrary(tmp_path / "sounds")
         player = SoundPlayer(lib, driver=slow_driver)
         notifier = Notifier(_Ctx(), sound_player=player)
+        nav = {"workspaceId": "w1", "panel": "chart.main", "state": {"objectId": "chart:c1"}}
 
-        t0 = time.monotonic()
         result = await notifier.deliver(
             {"toast": True, "sound": True, "mobile": True, "soundId": "bell", "soundVolume": 50, "soundDuration": 5},
             "BTC Alert",
             "Crossed 100",
             "n-1",
+            workspace="w1",
+            navigation=nav,
         )
-        # Mobile delivery must NOT wait for 5s sound playback.
         assert result == {"toast": "sent", "sound": "sent", "mobile": "sent"}
-        assert mobile_at and mobile_at[0] - t0 < 0.5
-        assert ("platform.notifications.toast", {"title": "BTC Alert", "message": "Crossed 100", "silent": True}) in calls
-        assert sound_started.wait(timeout=1.0)
+        assert mobile_delivered is True
+        assert not sound_finished.is_set()
+        assert (
+            "platform.notifications.toast",
+            {"title": "BTC Alert", "message": "Crossed 100", "silent": True, "navigation": nav},
+            "w1",
+        ) in calls
+        assert (
+            "platform.notifications.send",
+            {"notificationId": "n-1", "channelIds": ["ch1"], "title": "BTC Alert", "body": "Crossed 100", "navigation": nav},
+            "w1",
+        ) in calls
+        assert sound_started.wait(timeout=2.0)
         notifier.close()
         assert sound_aborted.is_set()
 
@@ -237,6 +256,7 @@ def test_legacy_v030_alert_loads_with_updated_at_fallback_and_system_events_pres
 # ── Item 9: TradingView version sync, immutable pinning, health diagnostics & alert fixes ──
 
 
+@pytest.mark.slow
 def test_immutable_pinning_native_builtin_and_update_to_latest_validation(tmp_path):
     async def scenario():
         folder = tmp_path / "indicators"
@@ -331,6 +351,7 @@ def test_immutable_pinning_native_builtin_and_update_to_latest_validation(tmp_pa
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_worker_restarted_does_not_pause_alert_and_health_reports_feed_states(tmp_path):
     async def scenario():
         market = FakeMarket()
@@ -533,13 +554,17 @@ def test_feeds_failed_fill_zero_bar_filling_eof_and_retry(tmp_path):
 
 
 def test_calc_bars_count_limits_secondary_start_and_mt5_rpartition_parsing(tmp_path):
-    # MT5:<server>:<symbol> parsing matches feeds.py syminfo format.
-    tf = TalyxFeed(config=TalyxFeedConfig(directory=str(tmp_path)))
-    tf.symbol = "MT5:MetaQuotes-Demo:EURUSD"
-    tf.timeframe = "15"
-    info = tf.update_symbol_info()
-    assert info.prefix == "MT5:MetaQuotes-Demo"
-    assert info.ticker == "EURUSD"
+    try:
+        from modules.chart.backend.pine.feed import TalyxFeed, TalyxFeedConfig
+
+        tf = TalyxFeed(config=TalyxFeedConfig(directory=str(tmp_path)))
+        tf.symbol = "MT5:MetaQuotes-Demo:EURUSD"
+        tf.timeframe = "15"
+        info = tf.update_symbol_info()
+        assert info.prefix == "MT5:MetaQuotes-Demo"
+        assert info.ticker == "EURUSD"
+    finally:
+        _purge_pyne_import_hook()
 
     # calc_bars_count propagates into PineEngine.need() to bound secondary start time.
     async def scenario():
@@ -567,6 +592,7 @@ def test_calc_bars_count_limits_secondary_start_and_mt5_rpartition_parsing(tmp_p
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_warmup_initial_forming_bar_watchdog_pending_and_coalescing(tmp_path):
     async def scenario():
         engine = PineEngine(tmp_path / "logs")
@@ -628,7 +654,7 @@ def test_sound_upload_route_validation(tmp_path):
 
 
 def test_split_symbol_handles_mt5_and_crypto_derivatives():
-    from modules.chart.backend.pine.feed import split_symbol
+    from modules.chart.backend.pine.symbols import split_symbol
 
     assert split_symbol("MT5:MetaQuotes-Demo:EURUSD") == ("MT5:MetaQuotes-Demo", "EURUSD")
     assert split_symbol("mt5:ICMarkets-Live:BTCUSD.m") == ("mt5:ICMarkets-Live", "BTCUSD.m")
@@ -687,17 +713,19 @@ def test_diagnose_source_checks_second_operand_on_shared_indicator_tap():
     assert "Signal" in info["message"]
 
 
-def test_truncated_wav_alignment_and_fast_60s_loop_render():
-    """P1 regression: truncated odd-byte WAV does not raise ValueError; 60s loop render stays fast (<100ms)."""
-    import time
-
-    from modules.chart.backend.alert_sound import decode_wav_bytes, render_pcm
-
+def test_truncated_wav_alignment_and_60s_loop_render():
+    """Truncated odd-byte WAV does not raise ValueError and 60s loop render produces exact length."""
     wav = _sine_wav(0.25)
-    # Truncate 1 byte off the PCM payload -> odd byte count for 16-bit mono.
     pcm = decode_wav_bytes(wav[:-1])
     assert len(pcm.frames) % 2 == 0 and len(pcm.frames) > 0
+    rendered = render_pcm(pcm, volume=0.5, duration=60.0)
+    assert len(rendered) == 60 * pcm.sample_rate * 2
 
+
+@pytest.mark.timing
+def test_60s_loop_render_stays_under_100ms():
+    wav = _sine_wav(0.25)
+    pcm = decode_wav_bytes(wav)
     t0 = time.perf_counter()
     rendered = render_pcm(pcm, volume=0.5, duration=60.0)
     elapsed_ms = (time.perf_counter() - t0) * 1000

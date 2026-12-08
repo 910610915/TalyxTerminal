@@ -121,9 +121,9 @@ async def test_queue_wait_is_separate_from_network_timeout_and_cancellation_remo
     try:
         first = await rest_queue.acquire(p)
         rest_queue.owner().finished(first)
-        started = time.monotonic()
-        await rest_queue.acquire(p)
-        assert time.monotonic() - started >= .08
+        assert rest_queue.owner().domains[p.scope].delay(p, BULK, time.time()) > .01
+        second = await rest_queue.acquire(p)
+        assert second.sent - first.sent >= .08
         stop = Event()
         token = rest_queue.STOP_REQUEST.set(stop)
         try:

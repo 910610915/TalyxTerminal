@@ -16,6 +16,7 @@
         void api.listen_exit(false);
       };
     },
+    setZoom: factor => api.set_zoom(factor),
     minimizeWindow: () => api.minimize_window(),
     capturePanel: (workspace, panel) => api.capture_panel(workspace, panel),
     toggleMaximizeWindow: () => api.toggle_maximize_window(),

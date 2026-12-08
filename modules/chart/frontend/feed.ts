@@ -28,6 +28,8 @@ export class ChartFeed {
   priceFormat: PriceFormat = { precision: 2, minMove: 0.01 };
   hasMoreBefore = false;
   limitReached = false;
+  /** True while the latest replace is a temporary filling page before Market's full initial window arrives. */
+  partial = false;
   /** The box of a brick type's bars (Point & figure draws its marks on it); null on other types. */
   boxSize: number | null = null;
   /** Bars arrived for this window yet (a chart shows nothing before its first replace). */
@@ -85,6 +87,7 @@ export class ChartFeed {
       this.priceFormat = item.priceFormat!;
       this.hasMoreBefore = item.hasMoreBefore === true;
       this.limitReached = item.limitReached === true;
+      this.partial = item.partial === true;
       this.boxSize = item.boxSize ?? null;
       this.loaded = true;
       this.windowRows = item.windowRows ?? rows.time.length;
@@ -143,7 +146,7 @@ export class ChartFeed {
     this.forming = null;
     this.hasForming = false;
     this.bars = emptyBars();
-    this.hasMoreBefore = false; this.limitReached = false; this.loaded = false;
+    this.hasMoreBefore = false; this.limitReached = false; this.partial = false; this.loaded = false;
     for (const data of this.indicators.values()) Object.assign(data, { meta: [], values: {}, colors: {}, drawings: null, barIndexOffset: 0, received: false });
     for (const data of this.comparisons.values()) data.value = [];
     this.emit({ kind: "bars", replace: true });

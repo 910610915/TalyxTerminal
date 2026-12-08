@@ -140,6 +140,7 @@ class RecordingProxy:
         await self.server.wait_closed()
 
 
+@pytest.mark.slow
 def test_every_official_source_goes_through_the_system_proxy(tmp_path, system_proxy, monkeypatch):
     if not hasattr(__import__("urllib.request").request, "getproxies_registry"):
         pytest.skip("urllib reads the registry on Windows only")

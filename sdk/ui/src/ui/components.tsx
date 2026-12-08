@@ -5,11 +5,11 @@ import { translator } from "../i18n";
    apply immediately, undo replaces confirmation where possible, errors surface
    where they happen. */
 import {
-  Component, cloneElement, createContext, forwardRef, Fragment, isValidElement, useContext, useEffect, useId,
+  Component, cloneElement, createContext, forwardRef, Fragment, isValidElement, useCallback, useContext, useEffect, useId,
   useMemo, useRef, useState,
-  type ButtonHTMLAttributes, type HTMLAttributes, type InputHTMLAttributes, type ReactElement, type ReactNode,
-  type SelectHTMLAttributes, type TableHTMLAttributes, type TdHTMLAttributes, type ThHTMLAttributes,
-  type KeyboardEvent, type TextareaHTMLAttributes, type CSSProperties,
+  type ButtonHTMLAttributes, type FocusEventHandler, type HTMLAttributes, type InputHTMLAttributes, type KeyboardEvent,
+  type KeyboardEventHandler, type PointerEventHandler, type ReactElement, type ReactNode, type Ref, type SelectHTMLAttributes,
+  type TableHTMLAttributes, type TdHTMLAttributes, type ThHTMLAttributes, type TextareaHTMLAttributes, type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
 import * as CheckboxPrimitive from "@radix-ui/react-checkbox";
@@ -107,6 +107,132 @@ export const TxSelect = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLS
   { className, children, ...rest }, ref,
 ) {
   return <select ref={ref} className={join("tx-select", className)} {...rest}>{children}</select>;
+});
+
+/** Number of decimal places implied by a slider step (handles both decimal and scientific notation). */
+export function stepDecimals(step: number): number {
+  if (!Number.isFinite(step) || step <= 0 || Number.isInteger(step)) return 0;
+  const text = step.toString().toLowerCase();
+  const expIndex = text.indexOf("e-");
+  if (expIndex !== -1) {
+    const mantissa = text.slice(0, expIndex);
+    const dot = mantissa.indexOf(".");
+    const frac = dot === -1 ? 0 : mantissa.length - dot - 1;
+    return frac + Number.parseInt(text.slice(expIndex + 2), 10);
+  }
+  const dot = text.indexOf(".");
+  return dot === -1 ? 0 : text.length - dot - 1;
+}
+
+/** Formats a slider value to the fixed decimal precision of `step`, eliminating float noise and width jitter. */
+export function formatSliderValue(value: number, step = 1): string {
+  if (!Number.isFinite(value)) return "";
+  const decimals = Math.min(8, stepDecimals(step));
+  if (decimals === 0) {
+    const rounded = Math.round(value);
+    return String(rounded === 0 ? 0 : rounded);
+  }
+  const factor = 10 ** decimals;
+  const scaled = value * factor;
+  const rounded = Number.isFinite(scaled) ? Math.round(scaled) / factor : value;
+  const normalized = rounded === 0 ? 0 : rounded;
+  return normalized.toFixed(decimals);
+}
+
+export interface TxSliderProps {
+  value: number;
+  min: number;
+  max: number;
+  /** One arrow-key press, or one step of pointer travel; 1 when omitted. */
+  step?: number;
+  onValueChange(value: number): void;
+  /** Fires once when a pointer drag, keyboard adjustment, or focus session ends after the value changed. */
+  onValueCommit?(value: number): void;
+  disabled?: boolean;
+  "aria-label"?: string;
+  "aria-describedby"?: string;
+  "aria-invalid"?: boolean;
+  /** Shown after the number and read out with it, such as `%`. */
+  suffix?: string;
+  onPointerDown?: PointerEventHandler<HTMLInputElement>;
+  onPointerUp?: PointerEventHandler<HTMLInputElement>;
+  onPointerCancel?: PointerEventHandler<HTMLInputElement>;
+  onKeyUp?: KeyboardEventHandler<HTMLInputElement>;
+  onBlur?: FocusEventHandler<HTMLInputElement>;
+  className?: string;
+  id?: string;
+  /** Pins a visual state for design-system specimens only (`hover | active | focus`). */
+  "data-force"?: string;
+}
+
+/** A bounded number on a rail, its value at the end. Uses a native range input so arrow keys, Home/End and assistive
+    technology slider semantics work natively. `onValueChange` reports every live step; `onValueCommit` fires once when
+    the interaction settles after a change. */
+export const TxSlider = forwardRef<HTMLInputElement, TxSliderProps>(function TxSlider(
+  { value, min, max, step = 1, onValueChange, onValueCommit, disabled, "aria-label": label,
+    "aria-describedby": describedBy, "aria-invalid": invalid, suffix,
+    onPointerDown, onPointerUp, onPointerCancel, onKeyUp, onBlur, className, id, "data-force": force }, ref,
+) {
+  const dirtyRef = useRef(false);
+  const lastValueRef = useRef(value);
+  const commitCallbackRef = useRef(onValueCommit);
+  commitCallbackRef.current = onValueCommit;
+  const endPointerRef = useRef<(() => void) | null>(null);
+  if (!dirtyRef.current) lastValueRef.current = value;
+  const detachPointer = useCallback(() => {
+    endPointerRef.current?.();
+    endPointerRef.current = null;
+  }, []);
+  const commit = useCallback(() => {
+    detachPointer();
+    if (!dirtyRef.current) return;
+    dirtyRef.current = false;
+    commitCallbackRef.current?.(lastValueRef.current);
+  }, [detachPointer]);
+  useEffect(() => {
+    if (disabled) {
+      dirtyRef.current = false;
+      detachPointer();
+    }
+  }, [disabled, detachPointer]);
+  useEffect(() => detachPointer, [detachPointer]);
+  const span = max - min;
+  const fill = span > 0 ? Math.max(0, Math.min(100, ((value - min) / span) * 100)) : 0;
+  const text = `${formatSliderValue(value, step)}${suffix ?? ""}`;
+  return <span className={join("tx-slider", className)} data-disabled={disabled ? "" : undefined}
+    style={{ "--tx-slider-fill": `${fill}%` } as CSSProperties}>
+    <input ref={ref} id={id} className="tx-slider-input" type="range" min={min} max={max} step={step} value={value}
+      aria-label={label} aria-describedby={describedBy} aria-invalid={invalid} aria-valuetext={text} disabled={disabled}
+      data-force={force}
+      onPointerDown={event => {
+        if (!disabled) {
+          detachPointer();
+          const view = event.currentTarget.ownerDocument.defaultView;
+          if (view) {
+            const finish = () => commit();
+            view.addEventListener("pointerup", finish);
+            view.addEventListener("pointercancel", finish);
+            endPointerRef.current = () => {
+              view.removeEventListener("pointerup", finish);
+              view.removeEventListener("pointercancel", finish);
+            };
+          }
+        }
+        onPointerDown?.(event);
+      }}
+      onPointerUp={event => { commit(); onPointerUp?.(event); }}
+      onPointerCancel={event => { commit(); onPointerCancel?.(event); }}
+      onKeyUp={event => { commit(); onKeyUp?.(event); }}
+      onBlur={event => { commit(); onBlur?.(event); }}
+      onChange={event => {
+        const next = Number(event.target.value);
+        dirtyRef.current = true;
+        lastValueRef.current = next;
+        onValueChange(next);
+      }} />
+    {/* The input reads its value out itself; this is the visible copy. */}
+    <output className="tx-num tx-slider-value" aria-hidden="true">{text}</output>
+  </span>;
 });
 
 export interface TxColorInputProps {
@@ -692,10 +818,174 @@ export function TxTooltipProvider({ children }: { children: ReactNode }) {
   return <TooltipPrimitive.Provider delayDuration={350}>{children}</TooltipPrimitive.Provider>;
 }
 
+/* ── Draggable dialogs ─────────────────────────────────────────── */
+
+export interface DialogOffset { x: number; y: number }
+export interface DialogSize { width: number; height: number }
+export interface DialogViewport { width: number; height: number }
+
+/** How much of a dragged dialog stays inside the viewport when it is pushed against an edge. */
+export const DIALOG_DRAG_MARGIN = 8;
+
+/** How far one axis may move: the dialog is centred there, so every edge must keep `margin` px inside the window.
+    A dialog that cannot fit the margin on both sides has no room to move and stays centred. */
+function dragAxis(value: number, size: number, viewport: number, margin: number): number {
+  const centring = (viewport - size) / 2;
+  const min = margin - centring;
+  const max = viewport - margin - size - centring;
+  return max < min ? 0 : Math.min(max, Math.max(min, value));
+}
+
+/** The offset a dragged dialog may hold, from the pointer movement since it opened: every edge keeps `margin` px
+    inside the viewport, and an axis where the dialog is bigger than the window keeps it centred. */
+export function clampDialogDrag(offset: DialogOffset, size: DialogSize, viewport: DialogViewport, margin = DIALOG_DRAG_MARGIN): DialogOffset {
+  return {
+    x: dragAxis(offset.x, size.width, viewport.width, margin),
+    y: dragAxis(offset.y, size.height, viewport.height, margin),
+  };
+}
+
+/** The inline transform of a dragged dialog: the stylesheet's centred transform with the offset added to it. The drag
+    lives in the transform rather than in left/top so the stylesheet (and the caller's style prop) stay in charge of
+    where the dialog is before the pointer moves it. */
+export function dialogDragTransform(offset: DialogOffset): string {
+  const px = (value: number) => `${value < 0 ? "-" : "+"} ${Math.abs(value)}px`;
+  return `translate(calc(-50% ${px(offset.x)}), calc(-50% ${px(offset.y)}))`;
+}
+
+const NO_DRAG: DialogOffset = { x: 0, y: 0 };
+/** A press that starts on a control of the title row keeps that control's own behaviour. */
+const DRAG_EXCLUDED = "button,input,select,textarea,a[href],[role='button'],[contenteditable]:not([contenteditable='false'])";
+
+function dragOnControl(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest(DRAG_EXCLUDED) !== null;
+}
+
+/** CSS root zoom scale in browser dev preview (1 in native WebView2 where ZoomFactor scales the viewport). */
+function documentZoomScale(): number {
+  if (typeof document === "undefined") return 1;
+  const root = document.documentElement;
+  if (!root.hasAttribute("data-ui-scale")) return 1;
+  const parsed = Number.parseFloat(root.style.getPropertyValue("--tx-ui-scale"));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
+/** The title row of a draggable dialog carries the pointer handlers and a drag-handle marker (CSS gives it the grab
+    cursor; tests and styles can tell it apart from a title that cannot be moved). */
+export interface TxDialogHeadProps extends HTMLAttributes<HTMLDivElement> {
+  "data-drag-handle"?: "";
+}
+
+/** State and header handlers of a dialog that its title row moves. A press on the row captures the pointer, so the
+    dialog follows it after the pointer leaves the row and stops wherever the button is released. The offset is
+    re-clamped on both window resize and dialog size changes (e.g. switching tabs to taller content). */
+function useDialogDrag(enabled: boolean, open: boolean) {
+  const head = useRef<HTMLDivElement | null>(null);
+  const [headNode, setHeadNode] = useState<HTMLDivElement | null>(null);
+  const headRef = useCallback((node: HTMLDivElement | null) => {
+    head.current = node;
+    setHeadNode(node);
+  }, []);
+  const [offset, setOffset] = useState<DialogOffset>(NO_DRAG);
+  const [dragging, setDragging] = useState(false);
+  const held = useRef<{ pointerId: number; x: number; y: number; origin: DialogOffset } | null>(null);
+  // Pointer handlers run outside React's render, so the offset they start from is read through a ref.
+  const latest = useRef(offset);
+  latest.current = offset;
+  // A closed or non-draggable dialog forgets where it was, so opening/re-enabling is centred again.
+  useEffect(() => {
+    if (open && enabled) return;
+    held.current = null;
+    setDragging(false);
+    setOffset(NO_DRAG);
+  }, [open, enabled]);
+  const dialogOf = (element: Element | null) => element?.closest<HTMLElement>(".tx-dialog") ?? null;
+  const dialogSize = (element: Element | null, zoom: number): DialogSize | null => {
+    const dialog = dialogOf(element);
+    if (!dialog) return null;
+    const rect = dialog.getBoundingClientRect();
+    return { width: rect.width / zoom, height: rect.height / zoom };
+  };
+  const viewport = (zoom: number): DialogViewport => ({ width: window.innerWidth / zoom, height: window.innerHeight / zoom });
+  // Keep every edge inside the viewport when the window resizes, zoom changes, or the dialog changes size (e.g. tab switch).
+  useEffect(() => {
+    if (!enabled || !open || !headNode) return;
+    const dialog = dialogOf(headNode);
+    const reclamp = () => setOffset(value => {
+      const zoom = documentZoomScale();
+      const size = dialogSize(head.current, zoom);
+      if (!size) return value;
+      const next = clampDialogDrag(value, size, viewport(zoom));
+      return next.x === value.x && next.y === value.y ? value : next;
+    });
+    window.addEventListener("resize", reclamp);
+    let observer: ResizeObserver | null = null;
+    if (dialog && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(reclamp);
+      observer.observe(dialog);
+    }
+    let rootObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
+      rootObserver = new MutationObserver(reclamp);
+      rootObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["style", "data-ui-scale"] });
+    }
+    return () => {
+      window.removeEventListener("resize", reclamp);
+      observer?.disconnect();
+      rootObserver?.disconnect();
+    };
+  }, [enabled, open, headNode]);
+  const release = (pointerId: number) => {
+    if (held.current?.pointerId !== pointerId) return;
+    held.current = null;
+    setDragging(false);
+  };
+  const headProps: TxDialogHeadProps = !enabled ? {} : {
+    "data-drag-handle": "",
+    onPointerDown(event) {
+      if (event.button !== 0 || dragOnControl(event.target)) return;
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+      held.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, origin: latest.current };
+      setDragging(true);
+      // The press moves the dialog, not a text selection in the title.
+      event.preventDefault();
+    },
+    onPointerMove(event) {
+      const drag = held.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      const zoom = documentZoomScale();
+      const size = dialogSize(event.currentTarget, zoom);
+      if (!size) return;
+      setOffset(clampDialogDrag(
+        {
+          x: drag.origin.x + (event.clientX - drag.x) / zoom,
+          y: drag.origin.y + (event.clientY - drag.y) / zoom,
+        },
+        size,
+        viewport(zoom),
+      ));
+    },
+    onPointerUp(event) { release(event.pointerId); },
+    onPointerCancel(event) { release(event.pointerId); },
+    onLostPointerCapture(event) { release(event.pointerId); },
+  };
+  return {
+    dragging,
+    headProps,
+    headRef,
+    style: enabled && (offset.x !== 0 || offset.y !== 0) ? { transform: dialogDragTransform(offset) } : undefined,
+  };
+}
+
 /** The same surface is used in Radix overlays and the design specimen. */
-export function TxDialogSurface({ title, children, footer }: { title: ReactNode; children?: ReactNode; footer?: ReactNode }) {
+export function TxDialogSurface({ title, children, footer, headProps, headRef }: {
+  title: ReactNode; children?: ReactNode; footer?: ReactNode;
+  /** Attributes of the title row: a draggable dialog puts its pointer handlers and the drag-handle marker here. */
+  headProps?: HTMLAttributes<HTMLDivElement>;
+  headRef?: Ref<HTMLDivElement>;
+}) {
   return <>
-    <div className="tx-dialog-head">{title}</div>
+    <div ref={headRef} className="tx-dialog-head" {...headProps}>{title}</div>
     <div className="tx-dialog-body">{children}</div>
     <div className="tx-dialog-foot">{footer}</div>
   </>;
@@ -712,7 +1002,7 @@ export function TxSheetSurface({ title, actions, close, tabs, footer, children }
   </>;
 }
 
-export function TxDialog({ open, onOpenChange, title, children, footer, label, className, style, size = "compact", preview = false, dim = true }: {
+export function TxDialog({ open, onOpenChange, title, children, footer, label, className, style, size = "compact", preview = false, dim = true, draggable = false }: {
   open: boolean;
   /** false: the page behind stays as it is (settings dialogs whose changes preview on the chart behind). */
   dim?: boolean;
@@ -727,21 +1017,31 @@ export function TxDialog({ open, onOpenChange, title, children, footer, label, c
   /** Layout properties; use size for shared dialog dimensions. */
   style?: CSSProperties;
   preview?: boolean;
+  /** Move the dialog by its title row: it follows the pointer, stays inside the window and reopens centred. Opt-in;
+      floating settings dialogs whose changes preview on the canvas behind use it. */
+  draggable?: boolean;
 }) {
   const {container, ready} = useModalContainer(open && !preview);
   const focus = useDialogFocus();
-  if (preview) return open ? <div className={join("tx-root tx-dialog tx-glass", className)} style={style} data-size={size} data-preview="" aria-label={title}>
-    <TxDialogSurface title={title} footer={footer}>{children}</TxDialogSurface>
+  const drag = useDialogDrag(draggable, open);
+  const frameStyle = drag.style ? { ...style, ...drag.style } : style;
+  const dragging = draggable && drag.dragging;
+  if (preview) return open ? <div className={join("tx-root tx-dialog tx-glass", className)} style={frameStyle} data-size={size} data-preview=""
+    data-draggable={draggable ? "" : undefined} data-dragging={dragging ? "" : undefined} aria-label={title}>
+    <TxDialogSurface title={title} footer={footer} headProps={drag.headProps} headRef={drag.headRef}>{children}</TxDialogSurface>
   </div> : null;
   return <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
     {ready && <DialogPrimitive.Portal container={container}>
       {dim && <DialogPrimitive.Overlay className="tx-dialog-overlay" />}
       {/* Menus and popovers opened in the dialog go into the dialog's layer: outside it, the open dialog hides them
           from assistive technology and role queries. */}
-      <DialogPrimitive.Content {...focus} className={join("tx-root tx-dialog tx-glass", className)} style={style} data-size={size} aria-label={title || label} aria-describedby={undefined}>
+      <DialogPrimitive.Content {...focus} className={join("tx-root tx-dialog tx-glass", className)} style={frameStyle} data-size={size}
+        data-draggable={draggable ? "" : undefined} data-dragging={dragging ? "" : undefined}
+        aria-label={title || label} aria-describedby={undefined}>
         <TxOverlayProvider container={container ?? null}>
           <TxDialogSurface title={<DialogPrimitive.Title>{title}</DialogPrimitive.Title>}
             footer={footer ?? <DialogPrimitive.Close asChild><TxButton variant="primary" size="sm">{t("Close")}</TxButton></DialogPrimitive.Close>}
+            headProps={drag.headProps} headRef={drag.headRef}
           >{children}</TxDialogSurface>
         </TxOverlayProvider>
       </DialogPrimitive.Content>

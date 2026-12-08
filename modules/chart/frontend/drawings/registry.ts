@@ -7,6 +7,7 @@ export const OVERLAY_GROUPS = [
   "annotation",
   "patterns",
   "measurement_position",
+  "volume",
 ] as const;
 
 export type OverlayGroup = (typeof OVERLAY_GROUPS)[number];
@@ -19,7 +20,7 @@ export type OverlayPointSemantics =
 export type OverlayInteraction = "step" | "continuous" | "multi_click";
 
 export interface OverlayReadoutContract {
-  kind: "regression" | "fib" | "gann" | "range" | "anchored_vwap" | "position";
+  kind: "regression" | "fib" | "gann" | "range" | "anchored_vwap" | "position" | "volume_profile";
 }
 
 export interface OverlayLevelContract {
@@ -91,6 +92,7 @@ export const OVERLAY_TOOL_REGISTRY = [
   levelProjection({ id: "gann_fan", group: "fib_gann", label: t("Gann Fan"), points: exact(2), textMode: "generated", readout: { kind: "gann" }, levels: levels([0.125, 0.25, 0.5, 1, 2, 4, 8]) }),
 
   geometry({ id: "brush", group: "geometry", label: t("Brush"), points: stream(2), textMode: "none", interaction: "continuous" }),
+  geometry({ id: "line_brush", group: "geometry", label: t("Line brush"), points: exact(2), textMode: "none", interaction: "step" }),
   geometry({ id: "highlighter", group: "geometry", label: t("Highlighter"), points: stream(2), textMode: "none", interaction: "continuous" }),
   geometry({ id: "rect", group: "geometry", label: t("Rectangle"), points: exact(2), textMode: "optional" }),
   geometry({ id: "rotated_rect", group: "geometry", label: t("Rotated Rectangle"), points: exact(3), textMode: "none" }),
@@ -123,9 +125,17 @@ export const OVERLAY_TOOL_REGISTRY = [
   measurementPosition({ id: "forecast", group: "measurement_position", label: t("Forecast"), points: exact(3), textMode: "generated", readout: { kind: "range" } }),
   measurementPosition({ id: "long_position", group: "measurement_position", label: t("Long Position"), points: exact(3), textMode: "generated", readout: { kind: "position" } }),
   measurementPosition({ id: "short_position", group: "measurement_position", label: t("Short Position"), points: exact(3), textMode: "generated", readout: { kind: "position" } }),
+
+  measurementPosition({ id: "volume_profile", group: "volume", label: t("Volume Profile"), points: exact(2), textMode: "none", readout: { kind: "volume_profile" } }),
 ] as const satisfies readonly OverlayToolDefinition[];
 
 export type OverlayType = (typeof OVERLAY_TOOL_REGISTRY)[number]["id"];
+/** Tools that read OHLCV over their span belong to the price pane (mirrors backend `PRICE_PANE_TOOLS`). */
+export const PRICE_PANE_TOOLS: ReadonlySet<OverlayType> = new Set<OverlayType>([
+  "regression_trend",
+  "anchored_vwap",
+  "volume_profile",
+]);
 type OverlayTool = (typeof OVERLAY_TOOL_REGISTRY)[number];
 
 const TOOL_BY_ID = Object.fromEntries(

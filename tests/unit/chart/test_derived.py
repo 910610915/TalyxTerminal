@@ -5,6 +5,8 @@ it later; only the forming bar may repaint (open interest's live observation).""
 import asyncio
 import random
 
+import pytest
+
 from modules.chart.backend import derived
 from modules.chart.backend.derived import PointsFeed, derived_of
 from modules.chart.backend.feeds import Hub
@@ -169,6 +171,7 @@ async def points_session(fake, capability):
     raise AssertionError(f"Chart never subscribed to {capability}")
 
 
+@pytest.mark.slow
 def test_the_open_interest_and_funding_builtins_closed_live_equal_a_recompute(tmp_path, monkeypatch):
     """The built-ins on a 1-minute chart, stepped live (points published inside their bar,
     open interest observed every 30 s), against a fresh run over the same chart bars and points."""
@@ -256,6 +259,7 @@ def test_the_open_interest_and_funding_builtins_closed_live_equal_a_recompute(tm
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_mark_and_index_read_price_basis_bars_and_a_venue_without_them_fails_the_indicator(tmp_path):
     async def main():
         fake = FakeMarket(instruments=(SWAP,))
@@ -285,6 +289,7 @@ def test_mark_and_index_read_price_basis_bars_and_a_venue_without_them_fails_the
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_mark_and_index_on_a_spot_pair_are_refused(tmp_path):
     async def main():
         fake = FakeMarket()  # BTC/USDT is spot

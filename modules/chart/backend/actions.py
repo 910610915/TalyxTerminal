@@ -529,7 +529,8 @@ async def write_template(app, op, call_ctx) -> dict:
             raise ContractError("not_found", t("Give the id of a drawing on this chart"))
     if op.op == "save":
         if kind == "chart":
-            content = {key: document.display[key] for key in ("appearance", "precision", "scales", "statusLine", "alertLine", "footprint", "events")
+            content = {key: document.display[key] for key in ("appearance", "precision", "scales", "statusLine", "alertLine", "footprint", "events",
+                                                            "keepCenterOnTimeframe")
                        if key in document.display}
         elif kind == "drawing":
             content = {"tool": drawing.tool, "settings": drawing.settings, "style": drawing.style.model_dump(mode="json")}

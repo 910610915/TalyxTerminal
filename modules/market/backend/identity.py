@@ -26,6 +26,9 @@ from . import codes as codes_module
 from .common import DAY_NS, MarketError, now_ns
 from .display import presented, typed_codes
 
+# Yahoo covers US, HK and CN, Baostock and Tushare CN. Fugle serves Taiwan's bars and quotes without corporate
+# actions yet, so Taiwan series stay raw and adjustment requests are refused rather than returning raw prices.
+ADJUSTMENT_MARKETS = frozenset({"US", "HK", "CN"})
 FAR = 2**62
 SCHEMA = """
 create table if not exists instruments(
@@ -369,7 +372,7 @@ class IdentityStore:
             "expiry": None, "strike": None,
             "optionSide": None, "underlyingSymbol": None, "retiredAt": None,
             "calendarId": row.get("calendarId") or (previous or {}).get("calendarId") or calendar,
-            "adjustmentEligible": asset in ("equity", "fund"),
+            "adjustmentEligible": asset in ("equity", "fund") and market in ADJUSTMENT_MARKETS,
             "name": row.get("name") or (previous or {}).get("name"),
             "currency": row.get("currency") or codes_module.MARKET_CURRENCIES.get(market),
             "securityType": row.get("securityType"), "mic": row.get("mic"),
@@ -904,12 +907,22 @@ class IdentityStore:
             variants = {upper}
             crypto = upper.replace("-", "/")
             variants.add(crypto)
+            allowed_markets = {m.upper() for m in markets} if markets else None
+            tw_allowed = (
+                not venues
+                and (allowed_markets is None or "TW" in allowed_markets)
+                and (not asset_classes or bool(set(asset_classes) & {"equity", "fund", "index"}))
+            )
             try:
                 typed = codes_module.parse_typed(text)
             except MarketError:
                 typed = (None, upper)
-            if typed[0] is not None:
+            if typed[0] is not None and (allowed_markets is None or typed[0].upper() in allowed_markets):
                 variants.add(typed[1].upper())  # 600519 → 600519.SH, 700.HK → 00700.HK
+            # Expand bare codes to .TW/.TWO only when TW is allowed (never on US/CN/HK/crypto-scoped searches).
+            if tw_allowed and "." not in upper and re.fullmatch(r"[A-Z0-9]{4,8}", upper):
+                if typed[0] in (None, "TW") or (typed[0] == "CN" and upper.isdigit()):
+                    variants.update(code.upper() for code in codes_module.market_codes("TW", upper))
             variants |= typed_codes(text)  # what the chart shows: BTCUSDT, BTCUSDT.P, BTCUSDTZ2026
             market_placeholders = ",".join("?" for _ in markets) if markets else ""
             market_params = tuple(m.lower() for m in markets) if markets else ()
@@ -1042,7 +1055,7 @@ class IdentityStore:
 
 _PRODUCTS = {"spot": 0, "swap": 1, "future": 2, "option": 3}
 _QUOTES = {"USDT": 0, "USD": 1, "USDC": 2}
-_PRIMARY_MARKETS = {"US": 0, "HK": 1, "CN": 2, "FX": 3, "COIN": 4}
+_PRIMARY_MARKETS = {"US": 0, "HK": 1, "CN": 2, "TW": 3, "FX": 4, "COIN": 5}
 _SECONDARY_SEC_TYPES = frozenset({"preferred", "warrant", "right", "unit"})
 
 

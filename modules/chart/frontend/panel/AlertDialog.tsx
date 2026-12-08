@@ -3,7 +3,7 @@ import { t } from "../i18n";
    chart, or a drawing; against a value or another source), Trigger, Expiration, Message and Notifications. A watchlist
    can stand in for the symbol: one alert watches every member. Delivery is the platform's notifications + local sound. */
 import { useEffect, useRef, useState } from "react";
-import { TxButton, TxCheckbox, TxDialog, TxField, TxIconButton, TxInput, TxSelect, TxTextarea, type ModuleContext } from "@talyx/sdk";
+import { Platform, TxButton, TxCheckbox, TxDialog, TxField, TxIconButton, TxInput, TxSelect, TxSlider, TxTextarea, type ModuleContext } from "@talyx/sdk";
 import { post } from "../api";
 import { chartEntry, message, openOverlay, useStore } from "../store";
 import { overlayTool } from "../drawings/registry";
@@ -93,6 +93,22 @@ export function parseExpiryInput(value: string): number | null {
   if (!value.trim()) return null;
   const ms = new Date(value).getTime();
   return Number.isFinite(ms) ? ms : null;
+}
+
+/** Whether at least one external notification channel is both configured and enabled. */
+export function hasActiveNotificationChannel(
+  channels: readonly Pick<Platform.Channel, "enabled" | "configured">[],
+): boolean {
+  return channels.some(item => item.enabled === true && item.configured === true);
+}
+
+/** Effective default for "Push via channels" on a new alert: Chart's alertMobile setting AND at least one active channel. */
+export function resolveNewAlertMobileDefault(
+  settings: { values?: { alertMobile?: { value?: unknown } } },
+  channels: readonly Pick<Platform.Channel, "enabled" | "configured">[],
+): boolean {
+  const alertMobile = settings.values?.alertMobile?.value !== false;
+  return alertMobile && hasActiveNotificationChannel(channels);
 }
 
 function soundDisplayName(sound: SoundEntry): string {
@@ -214,11 +230,15 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
   const [uploading, setUploading] = useState(false);
   const [playingPreview, setPlayingPreview] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const previewTimerRef = useRef<number | null>(null);
   const initializedRef = useRef<boolean>(spec !== null);
   const initialRevisionRef = useRef<number | null>(existing?.revision ?? null);
+  const mobileTouchedRef = useRef(false);
+  const resolvedMobileRef = useRef<boolean | null>(null);
   const draftTfForSources = spec
     ? (spec.target.kind === "series" ? (spec.target.series.timeframe ?? chart?.document.series.timeframe ?? "1d") : spec.target.timeframe)
     : existing
@@ -254,7 +274,7 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
         channels: {
           toast: defaults?.toast ?? true,
           sound: defaults?.sound ?? true,
-          mobile: defaults?.mobile ?? false,
+          mobile: resolvedMobileRef.current ?? defaults?.mobile ?? false,
           soundId: defaults?.soundId ?? "default",
           soundDuration: defaults?.soundDuration ?? 0,
           soundVolume: defaults?.soundVolume ?? 80,
@@ -262,6 +282,29 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
       });
     }
   }, [alertId, existing, chart, chartId, drawingId, price, last, defaults]);
+
+  useEffect(() => {
+    if (alertId) return;
+    let cancelled = false;
+    const workspaceId = ctx.workspace.identity.get()?.workspaceId ?? "global";
+    const platform = Platform.createClient(ctx);
+    void Promise.all([
+      platform["notifications.channels"]({}),
+      platform["settings.read"]({ module: "chart", workspaceId, keys: ["alertMobile"] }),
+    ]).then(([channels, settings]) => {
+      const nextMobile = resolveNewAlertMobileDefault(settings, channels);
+      resolvedMobileRef.current = nextMobile;
+      if (cancelled || mobileTouchedRef.current) return;
+      setSpec(cur => cur && cur.channels.mobile !== nextMobile
+        ? { ...cur, channels: { ...cur.channels, mobile: nextMobile } }
+        : cur);
+    }, () => undefined);
+    return () => { cancelled = true; };
+  }, [ctx, alertId]);
+
+  useEffect(() => {
+    setConfirmDelete(false);
+  }, [spec, openEnded, expiryDraft]);
 
   useEffect(() => {
     post(ctx, "/sounds/list", {}).then(res => setSounds(res.sounds), () => undefined);
@@ -382,6 +425,14 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
       .then(close, failed => { setBusy(false); setError(message(failed)); });
   };
 
+  // Deleting takes a second click on the button (the first asks for confirmation), matching TradingView's chart alert flow.
+  const remove = () => {
+    if (!existing) return;
+    if (!confirmDelete) { setConfirmDelete(true); return; }
+    setDeleting(true); setError(null);
+    post(ctx, "/alerts/delete", { alertId: existing.id }).then(close, failed => { setDeleting(false); setError(message(failed)); });
+  };
+
   const eligibleWatchlists = Object.values(watchlists).filter(isChartWatchlistEligible);
   const watchlistId = spec.target.kind === "watchlist" ? spec.target.watchlistId : "";
   const seriesTargetForRevert = existing?.target.kind === "series"
@@ -390,8 +441,9 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
 
   return <TxDialog open onOpenChange={open => { if (!open) close(); }}
     title={existing ? t("Edit alert on {symbol}", { symbol: targetSymbol }) : t("Create alert on {symbol}", { symbol: targetSymbol })}
-    footer={<><span className="chart-alert-error chart-alert-footer-error" role={error ? "alert" : undefined}>{error}</span><TxButton size="sm" onClick={close}>{t("Cancel")}</TxButton>
-      <TxButton size="sm" variant="primary" loading={busy} onClick={save}>{existing ? t("Save") : t("Create")}</TxButton></>}>
+    footer={<>{existing && <TxButton size="sm" variant="quiet" className="chart-alert-delete" disabled={busy} loading={deleting} onClick={remove}>{confirmDelete ? t("Delete alert?") : t("Delete")}</TxButton>}
+      <span className="chart-alert-error chart-alert-footer-error" role={error ? "alert" : undefined}>{error}</span><TxButton size="sm" onClick={close}>{t("Cancel")}</TxButton>
+      <TxButton size="sm" variant="primary" loading={busy} disabled={deleting} onClick={save}>{existing ? t("Save") : t("Create")}</TxButton></>}>
     <div className="chart-form chart-settings-form chart-alert-form">
       {(eligibleWatchlists.length > 0 || isWatchlist) && <TxField label={t("Symbols")} layout="inline">
         <TxSelect aria-label={t("Symbols")} value={watchlistId} onChange={event => {
@@ -462,11 +514,14 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
       <TxField label={t("Alert name")} layout="inline"><TxInput value={spec.name ?? ""} placeholder={autoMessage} onChange={event => setSpec({ ...spec, name: event.target.value || null })} /></TxField>
       <TxField label={t("Message")} layout="inline"><TxTextarea rows={3} value={spec.message} placeholder={isWatchlist ? t("Auto per firing symbol") : autoMessage} onChange={event => setSpec({ ...spec, message: event.target.value })} /></TxField>
       <TxField label={t("Notifications")} layout="inline"
-        hint={t("Sends via configured notification channels (Telegram / Feishu / Discord) in Settings → Notifications.")}>
+        hint={t("Sends via configured notification channels in Settings → Notifications.")}>
         <div className="chart-style-row">
           <TxCheckbox label={t("Show popup")} checked={spec.channels.toast} onCheckedChange={toast => setSpec({ ...spec, channels: { ...spec.channels, toast } })} />
           <TxCheckbox label={t("Play sound")} checked={spec.channels.sound} onCheckedChange={sound => setSpec({ ...spec, channels: { ...spec.channels, sound } })} />
-          <TxCheckbox label={t("Push via channels")} checked={spec.channels.mobile} onCheckedChange={mobile => setSpec({ ...spec, channels: { ...spec.channels, mobile } })} />
+          <TxCheckbox label={t("Push via channels")} checked={spec.channels.mobile} onCheckedChange={mobile => {
+            mobileTouchedRef.current = true;
+            setSpec({ ...spec, channels: { ...spec.channels, mobile } });
+          }} />
         </div>
       </TxField>
       {spec.channels.sound && <>
@@ -507,11 +562,8 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
           </div>
         </TxField>
         <TxField label={t("Sound volume")} layout="inline">
-          <div className="chart-sound-volume-row">
-            <TxInput type="range" min={0} max={100} step={1} aria-label={t("Sound volume")} value={effectiveVolume}
-              onChange={event => setSpec({ ...spec, channels: { ...spec.channels, soundVolume: Number(event.target.value) } })} />
-            <span className="chart-muted">{effectiveVolume}%</span>
-          </div>
+          <TxSlider min={0} max={100} step={1} suffix="%" value={effectiveVolume}
+            onValueChange={soundVolume => setSpec({ ...spec, channels: { ...spec.channels, soundVolume } })} />
         </TxField>
       </>}
     </div>

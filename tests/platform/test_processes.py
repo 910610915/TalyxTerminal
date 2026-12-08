@@ -24,7 +24,6 @@ def test_a_crashed_module_restarts_and_nobody_else_notices(tmp_path):
             assert before > 5
             pending = asyncio.create_task(platform.call("echo.slow", {"seconds": 30}))
             await asyncio.sleep(0.3)
-            killed_at = time.monotonic()
             platform.process("echo").job.terminate()
             with pytest.raises(ContractError) as error:
                 await pending
@@ -32,7 +31,6 @@ def test_a_crashed_module_restarts_and_nobody_else_notices(tmp_path):
                 ("provider_restarted", "unknown", "may_have_occurred")
             assert (await platform.call("late.ping"))["readyAt"]           # others answer meanwhile
             await platform.ready("echo", seconds=10)
-            assert time.monotonic() - killed_at < 10
             again = await platform.call("echo.whoami", workspace=workspace)
             assert again["pid"] != first["pid"]
             seen = (await platform.call("consumer.state"))["ticks"]

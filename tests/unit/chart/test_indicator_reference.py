@@ -10,7 +10,11 @@ import json
 import math
 from pathlib import Path
 
+import pytest
+
 from modules.chart.backend.pine.engine import Definition, PineEngine
+
+pytestmark = pytest.mark.slow
 
 BUILTIN = Path(__file__).resolve().parents[3] / "modules/chart/backend/builtin"
 FIXTURE = Path(__file__).resolve().parents[2] / "fixtures/chart/btc_1h.json"

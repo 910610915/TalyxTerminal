@@ -14,6 +14,8 @@ from talyx_sdk import wire
 
 from tests.unit.quant_library_fakes import DAY, close_of
 
+pytestmark = pytest.mark.slow
+
 N = 650
 DAYS = 80
 SYMBOLS = [f"S{number:04d}" for number in range(N)]

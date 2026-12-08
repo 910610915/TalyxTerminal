@@ -11,7 +11,11 @@ import textwrap
 import time
 from pathlib import Path
 
+import pytest
+
 from modules.chart.backend.pine.engine import Definition, PineEngine
+
+pytestmark = pytest.mark.slow
 
 BUILTIN = Path(__file__).resolve().parents[3] / "modules/chart/backend/builtin"
 SYMINFO = {"prefix": "TEST", "description": "X", "ticker": "XUSDT", "currency": "USDT", "basecurrency": "X",
@@ -689,6 +693,7 @@ def test_the_pool_spreads_instances_and_a_crashed_process_restarts_alone(tmp_pat
     run(main())
 
 
+@pytest.mark.timing
 def test_a_new_window_delays_live_rows_elsewhere_by_a_slice(tmp_path, monkeypatch):
     """History holds the engine lock in slices and gives way to waiting real-time bars: another
     instance's live rows wait about a slice, not the whole history."""

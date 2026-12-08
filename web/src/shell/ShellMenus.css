@@ -9,7 +9,7 @@
   flex-direction: column;
   gap: var(--tx-space-1);
   width: var(--talyx-launcher-width);
-  max-width: min(calc(100vw - var(--tx-space-6)), var(--radix-popover-content-available-width));
+  max-width: min(calc((100vw / var(--tx-ui-scale, 1)) - var(--tx-space-6)), var(--radix-popover-content-available-width));
   max-height: min(var(--talyx-launcher-height), var(--radix-popover-content-available-height));
   padding: var(--tx-space-1-quarter);
   overflow: hidden;
@@ -102,9 +102,9 @@
 .tx-dialog.talyx-palette {
   --talyx-palette-width: 560px;
   --talyx-palette-list: 380px;
-  top: 16vh;
+  top: calc(16vh / var(--tx-ui-scale, 1));
   transform: translate(-50%, 0);
-  width: min(var(--talyx-palette-width), calc(100vw - var(--tx-space-6) * 2));
+  width: min(var(--talyx-palette-width), calc((100vw / var(--tx-ui-scale, 1)) - var(--tx-space-6) * 2));
 }
 .tx-dialog.talyx-palette .tx-dialog-head { display: none; }
 .tx-dialog.talyx-palette .tx-dialog-body { display: flex; flex-direction: column; gap: var(--tx-space-1); padding: var(--tx-space-1-quarter); }

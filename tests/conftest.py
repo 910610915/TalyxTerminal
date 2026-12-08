@@ -9,35 +9,26 @@ from __future__ import annotations
 import importlib.abc
 import importlib.util
 import os
-import re
 import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
-# Pattern identifying test files that spin up real Host/module processes, HTTP servers, or browsers.
-_SLOW_TEST_PATTERN = re.compile(
-    r"\b(running\(|create_app\(|TestClient\(|uvicorn\.|subprocess\.Popen|playwright|chromium)\b"
-)
-_SLOW_FILE_CACHE: dict[Path, bool] = {}
+_TESTS_DIR = Path(__file__).resolve().parent
+_SLOW_SUBDIRS = frozenset({"platform", "native"})
 
 
-def _is_slow_test_file(path: Path) -> bool:
-    cached = _SLOW_FILE_CACHE.get(path)
+def _is_slow_dir(folder: Path, cache: dict[Path, bool]) -> bool:
+    cached = cache.get(folder)
     if cached is not None:
         return cached
-    parts = path.parts
-    if "native" in parts:
-        result = True
-    else:
-        try:
-            text = path.read_text(encoding="utf-8-sig", errors="ignore")
-        except OSError:
-            result = False
-        else:
-            result = bool(_SLOW_TEST_PATTERN.search(text))
-    _SLOW_FILE_CACHE[path] = result
+    try:
+        rel = folder.resolve().relative_to(_TESTS_DIR)
+        result = bool(rel.parts) and rel.parts[0] in _SLOW_SUBDIRS
+    except ValueError:
+        result = False
+    cache[folder] = result
     return result
 
 
@@ -54,8 +45,9 @@ def pytest_configure(config):
 
 def pytest_collection_modifyitems(config, items):
     slow_mark = pytest.mark.slow
+    dir_cache: dict[Path, bool] = {}
     for item in items:
-        if item.get_closest_marker("slow") is None and _is_slow_test_file(Path(str(item.path))):
+        if item.get_closest_marker("slow") is None and _is_slow_dir(Path(str(item.path)).parent, dir_cache):
             item.add_marker(slow_mark)
 
 

@@ -89,7 +89,7 @@ async def settle(world):
         await asyncio.sleep(0)
 
 
-async def scenario(world, rng, tmp_path):
+async def scenario(world, rng, tmp_path, steps=STEPS):
     from modules.quant.backend.library_loop import DELAY
     store = world.store
     store.commit_versions([factor_spec("Breadth", "f1", 59, holding=2)])
@@ -98,7 +98,7 @@ async def scenario(world, rng, tmp_path):
     pinned, factors, made = "m1", ["f1"], 1
     world.library.acquire(pinned, "qobject:s1", "ws", kind="strategy", name="Blend top 20", how="research, pinned v1")
     done = []
-    for _step in range(STEPS):
+    for _step in range(steps):
         today = world.clock["now"] // DAY
         choice = rng.choice(["punctual", "punctual", "punctual", "tick", "late", "gap", "fail", "restart", "cancel", "retry", "new", "switch", "stop", "resume",
                              "auto_off", "auto_on", "archive", "blocked_publish", "publish_model"])
@@ -199,6 +199,16 @@ async def scenario(world, rng, tmp_path):
     return done
 
 
+def test_the_ledger_holds_under_random_days_smoke(tmp_path):
+    """Fast deterministic 10-step check of every ledger invariant; full 12-seed x 48-step fuzz runs in slow tier."""
+    world = build(tmp_path, seed=0, start_day=60)
+    done = asyncio.run(scenario(world, np.random.default_rng(0), tmp_path, steps=10))
+    assert done.count("punctual") + done.count("tick") + done.count("restart") >= 2
+    made = world.store.frame("g1")
+    assert len(made) > 59 * len(NAMES) or world.store.version("g1")["state"] != "updating", "the independent factor kept producing"
+
+
+@pytest.mark.slow
 @pytest.mark.parametrize("seed", range(12))
 def test_the_ledger_holds_under_random_days(tmp_path, seed):
     world = build(tmp_path, seed=seed, start_day=60)

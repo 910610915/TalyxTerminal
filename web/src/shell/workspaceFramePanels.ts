@@ -2,6 +2,7 @@ import { t } from "./i18n";
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { failure, type Json, type PanelRef } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
+import type { FrontendKernel } from "../kernel/registry";
 import { change, undoFailedOpen, unsaved, type ShellPanel, type WorkspaceState } from "./workspaceChanges";
 import { freshPanel } from "./workspacePersistence";
 import { reloading } from "./workspaceFrameState";
@@ -91,6 +92,34 @@ export function useFramePanels(ref: MutableRefObject<WorkspaceState | null>, com
   return { addModule, removePanel, requestPanelClose, activatePanel, panelConfirm, setPanelConfirm };
 }
 
+/** Extract a reusable `openTarget` when notification state holds only a non-empty `objectId` for a `module.panel` target. */
+export function extractOpenTarget(target: Pick<PanelNavigation, "panel" | "state">): { module: string; panelType: string; objectId: string } | null {
+  const parts = target.panel.split(".");
+  if (parts.length !== 2 || !/^[^\s.]+$/.test(parts[0]) || !/^[^\s.]+$/.test(parts[1])) return null;
+  const state = target.state;
+  if (!state || typeof state !== "object" || Array.isArray(state)) return null;
+  const keys = Object.keys(state);
+  if (keys.length !== 1 || keys[0] !== "objectId") return null;
+  const objectId = (state as Record<string, unknown>).objectId;
+  if (typeof objectId !== "string" || !objectId.trim()) return null;
+  return { module: parts[0], panelType: parts[1], objectId };
+}
+
+/** Route a notification click to an existing target panel when possible, otherwise open the declared panel state. */
+export async function navigateNotificationPanel(
+  kernel: Pick<FrontendKernel, "openTarget" | "openPanel" | "shell">,
+  target: PanelNavigation,
+  workspaceId: string,
+): Promise<void> {
+  if (target.workspaceId !== workspaceId) throw new Error(t("This notification belongs to another workspace."));
+  const openTarget = extractOpenTarget(target);
+  const ref = openTarget
+    ? await kernel.openTarget(openTarget)
+    : await kernel.openPanel("platform", { type: target.panel, state: target.state });
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
+  kernel.shell!.activate(ref);
+}
+
 /** What the home window asks of this frame: whether it has unsaved changes, to save before closing, to go to a
     notification's panel, or to keep its unsaved changes in the tab before the page reloads for a restarted Host. */
 export function useFrameRequests(workspaceId: string, ref: MutableRefObject<WorkspaceState | null>, ready: boolean,
@@ -104,9 +133,7 @@ export function useFrameRequests(workspaceId: string, ref: MutableRefObject<Work
         return false;
       }
       if (request.notificationNavigation) {
-        const target: PanelNavigation = request.notificationNavigation;
-        if (target.workspaceId !== workspaceId) throw new Error(t("This notification belongs to another workspace."));
-        kernel.shell!.activate(await kernel.openPanel("platform", { type: target.panel, state: target.state }));
+        await navigateNotificationPanel(kernel, request.notificationNavigation, workspaceId);
         return false;
       }
       if (request.workspaceAction === "save") {

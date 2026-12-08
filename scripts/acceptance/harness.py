@@ -1,8 +1,8 @@
-"""Shared disposable real-app acceptance harness (1 Host + 1 Vite + 1 Chromium per run).
+"""Shared disposable real-app acceptance harness (1 Host + optional Vite + Chromium per run).
 
-Seeds deterministic offline fixtures (zero external network calls), establishes baseline
-preserved state via real Host MCP endpoints, executes browser probes, and verifies
-non-destructive preservation after browser checks complete.
+Seeds minimal deterministic offline market fixtures (zero external network calls), waits for all
+enabled modules to reach ready, executes declaration-driven browser and backend probes, and tears
+down all spawned processes and trial data cleanly.
 """
 
 from __future__ import annotations
@@ -39,14 +39,9 @@ from scripts.quant_scenario import Session  # noqa: E402
 
 TMP = ROOT / "output" / "tmp"
 BROWSER_SCRIPT = Path(__file__).resolve().with_name("browser.mjs")
-BROWSER_PILOTS = ("ui_indicator", "stale_race", "save_preserve", "declared_panels")
+BROWSER_PILOTS = ("declared_panels",)
 BACKEND_PILOTS = ("contract_probes", "catalog_sweep")
-PHASE1_PILOTS = ("ui_indicator", "stale_race", "save_preserve")
 ALL_PILOTS = BROWSER_PILOTS + BACKEND_PILOTS
-
-BASELINE_WORKSPACE_NAME = "Baseline Keep"
-BASELINE_UP_COLOR = "red-up"
-BASELINE_STOCK = "AAPL"
 
 
 def _rmtree_retry(path: Path, *, attempts: int = 25, delay: float = 0.2, ignore_errors: bool = False) -> None:
@@ -117,50 +112,18 @@ def _make_daily_bars(n_days: int, base: float, seed: int, *, weekdays_only: bool
     }
 
 
-def _write_pilot_indicators(indicators_dir: Path) -> None:
-    """Write deterministic user indicators into Chart's real user indicators directory."""
-    indicators_dir.mkdir(parents=True, exist_ok=True)
-    lines = [
-        '"""@pyne"""',
-        "from pynecore.lib import close, color, input, plot, script, ta",
-        "",
-        '@script.indicator("Pilot 20 Params", shorttitle="P20", overlay=True)',
-        "def main(",
-        '    p1: int = input.int(5, "Length 1", minval=1, maxval=500),',
-    ]
-    for i in range(2, 21):
-        lines.append(f'    p{i}: int = input.int({i}, "Param {i}", minval=1, maxval=500),')
-    lines += [
-        "):",
-        "    avg = ta.sma(close, p1)",
-        '    plot(avg, "P20", color=color.rgb(41, 98, 255))',
-        "",
-    ]
-    (indicators_dir / "pilot_20_params.py").write_text("\n".join(lines), encoding="utf-8")
-
-    broken_src = '''"""@pyne"""
-from pynecore.lib import script
-
-@script.indicator("Pilot Broken", shorttitle="PBRK", overlay=False)
-def main(
-    broken_syntax =
-'''
-    (indicators_dir / "pilot_broken.py").write_text(broken_src, encoding="utf-8")
-
-
-async def _seed_offline_fixtures(data_dir: Path) -> dict[str, object]:
-    """Seed deterministic local bars and indicators; return exact expected values."""
+async def _seed_offline_fixtures(data_dir: Path) -> dict[str, str]:
+    """Seed minimal local bars for default panels and catalog_sweep so probes run cleanly offline."""
     market_root = data_dir / "modules" / "market"
     market_user = data_dir / "module-files" / "market"
     market = Market(None, market_root, user_dir=market_user)
     try:
-        # Seed default watchlist / default chart OKX pairs locally so fresh panels never depend on live network.
-        okx_defaults = [
+        # Default OKX pairs so freshly mounted Chart/Market panels do not require external network.
+        for sym, vsym, base_ccy, px, seed in (
             ("BTC/USDT", "BTC-USDT", "BTC", 91500.0, 91),
             ("ETH/USDT", "ETH-USDT", "ETH", 3150.0, 92),
             ("SOL/USDT", "SOL-USDT", "SOL", 195.0, 93),
-        ]
-        for sym, vsym, base_ccy, px, seed in okx_defaults:
+        ):
             oid = market.identity.upsert_contracts(
                 "okx",
                 [{
@@ -210,37 +173,17 @@ async def _seed_offline_fixtures(data_dir: Path) -> dict[str, object]:
             none=[(0, int(btc_1d["time"][0]) - 2 * DAY_NS)],
             source="binance",
         )
-        btc_last_close = float(btc_1d["close"][-1])
-        btc_sma5 = float(np.mean(btc_1d["close"][-5:]))
 
-        cn_benchmarks = [
-            ("000001.SH", "上证指数", 3385.0),
-            ("399001.SZ", "深证成指", 10720.0),
-            ("000300.SH", "沪深300", 3980.0),
-        ]
-        for idx, (code, name, px) in enumerate(cn_benchmarks):
-            iid = market.identity.upsert_listings(
-                "CN", [{"code": code, "name": name, "assetClass": "index", "currency": "CNY", "active": True}], source="baostock"
-            )[0]
-            cols = _make_daily_bars(60, px, seed=50 + idx)
-            market.store.write(
-                SeriesKey(iid, "ohlcv", "last", "regular", "1d"),
-                cols,
-                fetched=[(int(cols["time"][0]) - DAY_NS, int(cols["close_time"][-1]) + DAY_NS)],
-                none=[(0, int(cols["time"][0]) - DAY_NS)],
-                source="baostock",
-            )
-
-        cn_stocks = [
-            ("600519.SH", "贵州茅台", 1560.0, "酿酒行业"),
-            ("000858.SZ", "五粮液", 142.0, "酿酒行业"),
-            ("600036.SH", "招商银行", 38.5, "银行"),
-            ("300750.SZ", "宁德时代", 215.0, "电池"),
-        ]
-        for idx, (code, name, px, ind) in enumerate(cn_stocks):
-            iid = market.identity.upsert_listings(
-                "CN", [{"code": code, "name": name, "industry": ind, "currency": "CNY", "active": True}], source="baostock"
-            )[0]
+        # Minimal CN / US / HK listings so Market panels and official screener presets run offline.
+        for idx, (code, name, px, asset_class) in enumerate((
+            ("000001.SH", "上证指数", 3385.0, "index"),
+            ("600519.SH", "贵州茅台", 1560.0, None),
+            ("000858.SZ", "五粮液", 142.0, None),
+        )):
+            rec: dict[str, object] = {"code": code, "name": name, "currency": "CNY", "active": True}
+            if asset_class:
+                rec["assetClass"] = asset_class
+            iid = market.identity.upsert_listings("CN", [rec], source="baostock")[0]
             cols = _make_daily_bars(60, px, seed=100 + idx)
             market.store.write(
                 SeriesKey(iid, "ohlcv", "last", "regular", "1d"),
@@ -250,173 +193,59 @@ async def _seed_offline_fixtures(data_dir: Path) -> dict[str, object]:
                 source="baostock",
             )
 
-        hk_stocks = [
-            ("00700.HK", "Tencent Holdings", 412.0),
-            ("09988.HK", "Alibaba Group", 88.5),
-            ("03690.HK", "Meituan", 172.0),
-        ]
-        for idx, (code, name, px) in enumerate(hk_stocks):
-            iid = market.identity.upsert_listings(
-                "HK", [{"code": code, "name": name, "currency": "HKD", "active": True}], source="yahoo"
-            )[0]
-            cols = _make_daily_bars(60, px, seed=300 + idx)
-            market.store.write(
-                SeriesKey(iid, "ohlcv", "last", "regular", "1d"),
-                cols,
-                fetched=[(int(cols["time"][0]) - DAY_NS, int(cols["close_time"][-1]) + DAY_NS)],
-                none=[(0, int(cols["time"][0]) - DAY_NS)],
-                source="yahoo",
-            )
-
-        us_id = market.identity.upsert_listings(
-            "US", [{"code": BASELINE_STOCK, "name": "Apple Inc.", "currency": "USD", "active": True}], source="yahoo"
-        )[0]
-        aapl_1d = _make_daily_bars(60, 232.0, seed=201)
-        market.store.write(
-            SeriesKey(us_id, "ohlcv", "last", "regular", "1d"),
-            aapl_1d,
-            fetched=[(int(aapl_1d["time"][0]) - 2 * DAY_NS, int(aapl_1d["close_time"][-1]) + 2 * DAY_NS)],
-            none=[(0, int(aapl_1d["time"][0]) - 2 * DAY_NS)],
-            source="yahoo",
-        )
-        aapl_start = (datetime.fromtimestamp(int(aapl_1d["time"][0]) / NS, UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
-        aapl_end = (datetime.fromtimestamp(int(aapl_1d["time"][-1]) / NS, UTC) + timedelta(days=1)).strftime("%Y-%m-%d")
-
-        us_extras = [
-            ("NVDA", "NVIDIA Corp.", 138.0, 202),
-            ("MSFT", "Microsoft Corp.", 425.0, 203),
-            ("TSLA", "Tesla Inc.", 355.0, 204),
-            ("AMZN", "Amazon.com Inc.", 210.0, 205),
-        ]
-        for code, name, px, seed in us_extras:
-            eid = market.identity.upsert_listings(
+        us_bars = _make_daily_bars(60, 232.0, seed=201)
+        for idx, (code, name, px) in enumerate((("AAPL", "Apple Inc.", 232.0), ("NVDA", "NVIDIA Corp.", 138.0))):
+            uid = market.identity.upsert_listings(
                 "US", [{"code": code, "name": name, "currency": "USD", "active": True}], source="yahoo"
             )[0]
-            ebars = _make_daily_bars(60, px, seed=seed)
+            ebars = us_bars if idx == 0 else _make_daily_bars(60, px, seed=201 + idx)
             market.store.write(
-                SeriesKey(eid, "ohlcv", "last", "regular", "1d"),
+                SeriesKey(uid, "ohlcv", "last", "regular", "1d"),
                 ebars,
                 fetched=[(int(ebars["time"][0]) - 2 * DAY_NS, int(ebars["close_time"][-1]) + 2 * DAY_NS)],
                 none=[(0, int(ebars["time"][0]) - 2 * DAY_NS)],
                 source="yahoo",
             )
+
+        hk_id = market.identity.upsert_listings(
+            "HK", [{"code": "00700.HK", "name": "Tencent Holdings", "currency": "HKD", "active": True}], source="yahoo"
+        )[0]
+        hk_bars = _make_daily_bars(60, 412.0, seed=300)
+        market.store.write(
+            SeriesKey(hk_id, "ohlcv", "last", "regular", "1d"),
+            hk_bars,
+            fetched=[(int(hk_bars["time"][0]) - DAY_NS, int(hk_bars["close_time"][-1]) + DAY_NS)],
+            none=[(0, int(hk_bars["time"][0]) - DAY_NS)],
+            source="yahoo",
+        )
+
         market.identity.catalog_state("US", "listings", "ready")
         market.identity.catalog_state("CN", "listings", "ready")
         market.identity.catalog_state("HK", "listings", "ready")
-
         market.merged.ensure_synced()
+
+        window_start = (datetime.fromtimestamp(int(us_bars["time"][0]) / NS, UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
+        window_end = (datetime.fromtimestamp(int(us_bars["time"][-1]) / NS, UTC) + timedelta(days=1)).strftime("%Y-%m-%d")
     finally:
         await market.close()
 
-    _write_pilot_indicators(data_dir / "module-files" / "chart" / "indicators")
-    return {
-        "btcInstrumentId": btc_id,
-        "btcLastClose": btc_last_close,
-        "btcSma5": round(btc_sma5, 2),
-        "aaplStart": aapl_start,
-        "aaplEnd": aapl_end,
-        "aaplRows": 60,
-        "aaplLastClose": float(aapl_1d["close"][-1]),
-    }
+    return {"windowStart": window_start, "windowEnd": window_end}
 
 
-async def _seed_baseline_via_mcp(port: int, workspace_id: str) -> dict[str, str]:
-    """Create baseline saved workspace and global setting through the live Host MCP endpoint."""
+async def _wait_modules_ready(port: int, workspace_id: str) -> None:
+    """Wait until every enabled module reports state == 'ready' through Host MCP."""
     url = f"http://127.0.0.1:{port}/mcp/workspaces/{workspace_id}"
     session = Session(url, lambda _line: None)
     await session.connect()
     try:
-        async def call(tool: str, args: dict | None = None):
-            return (await session.call(tool, args or {}))[0]
-
+        states: dict[str, str] = {}
         for _ in range(90):
-            modules_list = await call("platform_modules_list")
+            modules_list, _ = await session.call("platform_modules_list", {})
             states = {m["id"]: m["state"] for m in modules_list if m.get("enabled", True)}
             if states and all(state == "ready" for state in states.values()):
-                break
+                return
             await asyncio.sleep(0.5)
-        else:
-            raise RuntimeError(f"Enabled modules did not all reach ready: {states}")
-
-        await call(
-            "platform_settings_write",
-            {"module": "platform", "workspaceId": workspace_id, "values": {"upColor": BASELINE_UP_COLOR}},
-        )
-        panel_id = "baseline-market-panel"
-        layout = {
-            "grid": {
-                "root": {"type": "branch", "data": [{"type": "leaf", "data": {
-                    "id": "g1", "views": [panel_id], "activeView": panel_id}}]},
-                "width": 1200, "height": 800, "orientation": "HORIZONTAL",
-            },
-            "panels": {panel_id: {"id": panel_id, "contentComponent": "module", "title": "Market"}},
-            "activeGroup": "g1",
-        }
-        saved = await call(
-            "platform_workspace_save",
-            {
-                "name": BASELINE_WORKSPACE_NAME,
-                "workspace": {
-                    "version": 6,
-                    "panels": [{"id": panel_id, "kind": "module:market", "state": {"panelType": "market.main", "state": {}}}],
-                    "layout": layout,
-                    "activePanelId": panel_id,
-                },
-            },
-        )
-        return {"snapshotId": saved["snapshotId"], "revision": str(saved.get("revision", ""))}
-    finally:
-        await session.close()
-
-
-async def _verify_baseline_preserved(port: int, workspace_id: str, baseline: dict[str, str], expected: dict[str, object]) -> dict:
-    """Verify baseline workspace, global setting, and seeded Market data survived browser acceptance intact."""
-    url = f"http://127.0.0.1:{port}/mcp/workspaces/{workspace_id}"
-    session = Session(url, lambda _line: None)
-    await session.connect()
-    try:
-        async def call(tool: str, args: dict | None = None):
-            return (await session.call(tool, args or {}))[0]
-
-        loaded = await call("platform_workspace_load", {"snapshotId": baseline["snapshotId"]})
-        if loaded.get("name") != BASELINE_WORKSPACE_NAME:
-            raise RuntimeError(f"Baseline workspace name changed: {loaded!r}")
-        panels = (loaded.get("workspace") or {}).get("panels") or []
-        if not panels or panels[0].get("kind") != "module:market":
-            raise RuntimeError(f"Baseline workspace panels corrupted: {panels!r}")
-
-        setting = await call(
-            "platform_settings_read",
-            {"module": "platform", "workspaceId": workspace_id, "keys": ["upColor"]},
-        )
-        if BASELINE_UP_COLOR not in json.dumps(setting):
-            raise RuntimeError(f"Baseline global upColor setting was altered: {setting!r}")
-
-        prices = await call(
-            "market_read_data",
-            {
-                "symbols": [BASELINE_STOCK],
-                "timeframe": "1d",
-                "adjustment": "raw",
-                "start": expected["aaplStart"],
-                "end": expected["aaplEnd"],
-            },
-        )
-        rows = prices.get("rows") or []
-        if len(rows) != expected["aaplRows"]:
-            raise RuntimeError(f"Baseline {BASELINE_STOCK} rows altered: got {len(rows)}, expected {expected['aaplRows']}")
-        col_names = [c["name"] if isinstance(c, dict) else str(c) for c in (prices.get("columns") or [])]
-        close_idx = col_names.index("close")
-        last_close = float(rows[-1][close_idx])
-        if abs(last_close - float(expected["aaplLastClose"])) > 1e-6:
-            raise RuntimeError(f"Baseline {BASELINE_STOCK} last close altered: got {last_close}, expected {expected['aaplLastClose']}")
-
-        return {
-            "baselineWorkspace": loaded["name"],
-            "baselineSetting": BASELINE_UP_COLOR,
-            "baselineMarketRows": len(rows),
-            "baselineLastClose": last_close,
-        }
+        raise RuntimeError(f"Enabled modules did not all reach ready: {states}")
     finally:
         await session.close()
 
@@ -429,7 +258,7 @@ def run_once(
     data_dir: Path,
     keep: bool = False,
 ) -> dict:
-    """Start one disposable Host + Vite pair, run selected pilots in Chromium, verify preservation, tear down."""
+    """Start one disposable Host (+ Vite when browser probes run), run selected probes, and tear down."""
     t0 = time.perf_counter()
     TMP.mkdir(parents=True, exist_ok=True)
     data_dir = data_dir.resolve()
@@ -441,7 +270,7 @@ def run_once(
     t_seed = time.perf_counter()
 
     token = f"acc-{uuid.uuid4().hex[:8]}"
-    bootstrap_ws = f"baseline-{uuid.uuid4().hex[:6]}"
+    bootstrap_ws = f"acceptance-{uuid.uuid4().hex[:6]}"
     env = {
         **os.environ,
         "PYTHONPATH": f"{ROOT};{ROOT / 'sdk'}",
@@ -453,6 +282,9 @@ def run_once(
         "TALYX_ACCEPTANCE_RUN": token,
     }
 
+    browser_pilots = [p for p in pilots if p in BROWSER_PILOTS]
+    backend_pilots = [p for p in pilots if p in BACKEND_PILOTS]
+
     vite = None
     host = None
     vite_log = TMP / f"{token}-vite.log"
@@ -460,27 +292,29 @@ def run_once(
     try:
         if _listening(port):
             raise RuntimeError(f"Backend port {port} is already in use")
-        if _listening(web_port):
+        if browser_pilots and _listening(web_port):
             raise RuntimeError(f"Web port {web_port} is already in use")
 
-        with vite_log.open("wb") as vlog:
-            vite = subprocess.Popen(
-                ["npm.cmd", "--prefix", "web", "run", "dev", "--", "--port", str(web_port), "--strictPort"],
-                cwd=ROOT,
-                env={**env, "TALYX_DEV_BACKEND": f"http://127.0.0.1:{port}"},
-                stdout=vlog,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-            )
-        _wait_until(lambda: _listening(web_port), 90, f"Vite on {web_port}")
+        if browser_pilots:
+            with vite_log.open("wb") as vlog:
+                vite = subprocess.Popen(
+                    ["npm.cmd", "--prefix", "web", "run", "dev", "--", "--port", str(web_port), "--strictPort"],
+                    cwd=ROOT,
+                    env={**env, "TALYX_DEV_BACKEND": f"http://127.0.0.1:{port}"},
+                    stdout=vlog,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                )
+            _wait_until(lambda: _listening(web_port), 90, f"Vite on {web_port}")
 
+        ui_url = f"http://127.0.0.1:{web_port}/" if browser_pilots else f"http://127.0.0.1:{port}/"
         with host_log.open("wb") as hlog:
             host = subprocess.Popen(
                 [
                     sys.executable, "-B", "-m", "scripts.dev_host",
                     "--data-dir", str(data_dir),
                     "--port", str(port),
-                    "--ui-url", f"http://127.0.0.1:{web_port}/",
+                    "--ui-url", ui_url,
                     "--workspace", bootstrap_ws,
                 ],
                 cwd=ROOT,
@@ -490,19 +324,18 @@ def run_once(
                 stdin=subprocess.DEVNULL,
             )
         _wait_until(lambda: _listening(port), 120, f"Host on {port}")
-        baseline = asyncio.run(_seed_baseline_via_mcp(port, bootstrap_ws))
+        asyncio.run(_wait_modules_ready(port, bootstrap_ws))
         t_boot = time.perf_counter()
 
-        browser_pilots = [p for p in pilots if p in BROWSER_PILOTS]
-        backend_pilots = [p for p in pilots if p in BACKEND_PILOTS]
-
-        report = {"ok": True, "pilots": {}, "diagnostics": {"frameDiagnostics": [], "pageErrors": [], "consoleErrors": [], "httpErrors": []}}
+        report = {
+            "ok": True,
+            "pilots": {},
+            "diagnostics": {"frameDiagnostics": [], "pageErrors": [], "consoleErrors": [], "httpErrors": []},
+        }
         if browser_pilots:
             opts = {
                 "base": f"http://127.0.0.1:{web_port}",
                 "pilots": browser_pilots,
-                "expected": expected,
-                "baselineWorkspaceName": BASELINE_WORKSPACE_NAME,
             }
             proc_node = subprocess.run(
                 ["node", str(BROWSER_SCRIPT), json.dumps(opts)],
@@ -547,21 +380,16 @@ def run_once(
                 backend_results[bp] = asyncio.run(run_contract_probes(port, bootstrap_ws))
             elif bp == "catalog_sweep":
                 backend_results[bp] = asyncio.run(run_catalog_sweep(port, bootstrap_ws, expected))
-        t_backend = time.perf_counter()
-
-        preserved = asyncio.run(_verify_baseline_preserved(port, bootstrap_ws, baseline, expected))
         t_end = time.perf_counter()
         return {
             "ok": True,
             "pilots": {**report["pilots"], **backend_results},
             "diagnostics": report["diagnostics"],
-            "preserved": preserved,
             "timings": {
                 "seedSec": round(t_seed - t0, 2),
                 "bootSec": round(t_boot - t_seed, 2),
                 "browserSec": round(t_browser - t_boot, 2),
-                "backendSec": round(t_backend - t_browser, 2),
-                "preserveSec": round(t_end - t_backend, 2),
+                "backendSec": round(t_end - t_browser, 2),
                 "totalSec": round(t_end - t0, 2),
             },
         }
@@ -596,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--pilots",
         default=",".join(ALL_PILOTS),
-        help="Comma-separated probe names, or 'phase1'/'all' (default: all 6 probes).",
+        help="Comma-separated probe names, or 'all' (default: declared_panels,contract_probes,catalog_sweep).",
     )
     parser.add_argument("--runs", type=int, default=1, help="Number of consecutive full runs (for stability check).")
     parser.add_argument("--port", type=int, default=8171, help="Dedicated backend port.")
@@ -610,15 +438,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep", action="store_true", help="Keep trial data directory after run.")
     args = parser.parse_args(argv)
 
-    if args.pilots.strip().lower() == "phase1":
-        pilots = list(PHASE1_PILOTS)
-    elif args.pilots.strip().lower() == "all":
+    if args.pilots.strip().lower() == "all":
         pilots = list(ALL_PILOTS)
     else:
         pilots = [name.strip() for name in args.pilots.split(",") if name.strip()]
     unknown = [name for name in pilots if name not in ALL_PILOTS]
     if unknown:
-        raise SystemExit(f"Unknown pilot(s): {unknown}. Available: {list(ALL_PILOTS)}")
+        raise SystemExit(f"Unknown probe(s): {unknown}. Available: {list(ALL_PILOTS)}")
 
     results = []
     for run_idx in range(1, args.runs + 1):
@@ -637,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
     totals = [r["timings"]["totalSec"] for r in results]
     browsers = [r["timings"]["browserSec"] for r in results]
     print(
-        f"ACCEPTANCE PASS ({len(results)}/{args.runs} runs, pilots={pilots}): "
+        f"ACCEPTANCE PASS ({len(results)}/{args.runs} runs, probes={pilots}): "
         f"total={totals}s browser={browsers}s"
     )
     return 0

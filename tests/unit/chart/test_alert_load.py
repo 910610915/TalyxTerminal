@@ -23,6 +23,7 @@ def coin(index):
     return {**record, "instrumentId": instrument_id(record)}
 
 
+@pytest.mark.slow
 @pytest.mark.timing
 def test_500_alerts_keep_the_event_loop_lag_under_20_ms(tmp_path):
     async def main():

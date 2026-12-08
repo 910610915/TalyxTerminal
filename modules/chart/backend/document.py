@@ -22,7 +22,8 @@ TOOLS = {
     "flat_top_bottom": (3, "exact", "none"), "pitchfork": (3, "exact", "none"), "schiff_pitchfork": (3, "exact", "none"),
     "fib": (2, "exact", "generated"), "fib_extension": (3, "exact", "generated"), "fib_channel": (3, "exact", "generated"),
     "fib_time": (2, "exact", "generated"), "gann_box": (2, "exact", "generated"), "gann_fan": (2, "exact", "generated"),
-    "brush": (2, "minimum", "none"), "highlighter": (2, "minimum", "none"), "rect": (2, "exact", "optional"),
+    "brush": (2, "minimum", "none"), "line_brush": (2, "exact", "none"), "highlighter": (2, "minimum", "none"),
+    "rect": (2, "exact", "optional"),
     "rotated_rect": (3, "exact", "none"), "ellipse": (2, "exact", "none"), "triangle": (3, "exact", "none"),
     "arc": (3, "exact", "none"), "polyline": (2, "minimum", "none"), "text": (1, "exact", "required"),
     "anchored_text": (2, "exact", "required"), "note": (1, "exact", "required"), "callout": (2, "exact", "required"),
@@ -33,10 +34,10 @@ TOOLS = {
     "measure": (2, "exact", "generated"), "date_range": (2, "exact", "generated"), "price_range": (2, "exact", "generated"),
     "date_price_range": (2, "exact", "generated"), "anchored_vwap": (1, "exact", "generated"),
     "forecast": (3, "exact", "generated"), "long_position": (3, "exact", "generated"),
-    "short_position": (3, "exact", "generated"),
+    "short_position": (3, "exact", "generated"), "volume_profile": (2, "exact", "none"),
 }
 # Tools that read OHLCV over their span belong to the price pane.
-PRICE_PANE_TOOLS = {"regression_trend", "anchored_vwap"}
+PRICE_PANE_TOOLS = {"regression_trend", "anchored_vwap", "volume_profile"}
 PRICE_PANE = "price"
 BRICK_TYPES = ("renko", "kagi", "point_figure", "line_break", "range")
 MAX_UNDO = 100

@@ -53,6 +53,7 @@ class _ScriptedWorkerClient(_WorkerClient):
         return proc
 
 
+@pytest.mark.slow
 def test_worker_client_cancels_without_frame_desync(tmp_path: Path):
     """Cancelling an in-flight call must never misalign subsequent reply frames."""
     script = _write_fake_worker(tmp_path, """
@@ -92,6 +93,7 @@ for line in sys.stdin:
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_worker_client_timeout_resets_hung_worker(tmp_path: Path):
     """A hung call must time out and restart the worker so subsequent calls succeed."""
     script = _write_fake_worker(tmp_path, """
@@ -123,6 +125,7 @@ for line in sys.stdin:
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_worker_client_drains_large_stderr_without_pipe_deadlock(tmp_path: Path):
     """Writing > 64KB to stderr must not deadlock on Windows 4KB pipe buffers."""
     script = _write_fake_worker(tmp_path, """

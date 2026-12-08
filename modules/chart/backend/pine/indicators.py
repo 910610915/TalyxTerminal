@@ -31,8 +31,8 @@ from ..orderflow import (
 )
 from . import visible
 from .engine import Definition, Instance, PineEngine, series_unavailable
-from .feed import split_symbol
 from .history import FIELDS as PINE_FIELDS
+from .symbols import split_symbol
 
 BUILTIN = Path(__file__).parents[1] / "builtin"
 INTRABARS = 200_000  # bars a request.security feed holds at most: TradingView's lower-timeframe limit

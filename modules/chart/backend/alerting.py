@@ -523,12 +523,23 @@ class Notifier:
         self.ctx = ctx
         self.sound_player = sound_player
 
-    async def deliver(self, channels: dict, title: str, body: str, notification_id: str) -> dict[str, str]:
+    async def deliver(
+        self,
+        channels: dict,
+        title: str,
+        body: str,
+        notification_id: str,
+        workspace: str | None = None,
+        navigation: dict | None = None,
+    ) -> dict[str, str]:
         delivered = {}
-        for channel, send in (("toast", lambda: self.ctx.call("platform.notifications.toast",
-                                                               {"title": title, "message": body, "silent": True})),
+        toast_payload: dict = {"title": title, "message": body, "silent": True}
+        if navigation is not None:
+            toast_payload["navigation"] = navigation
+        call_kwargs = {"workspace": workspace} if workspace is not None else {}
+        for channel, send in (("toast", lambda: self.ctx.call("platform.notifications.toast", toast_payload, **call_kwargs)),
                               ("sound", lambda: self.sound(channels)),
-                              ("mobile", lambda: self.mobile(title, body, notification_id))):
+                              ("mobile", lambda: self.mobile(title, body, notification_id, workspace=workspace, navigation=navigation))):
             if channels.get(channel):
                 try:
                     await send()
@@ -556,13 +567,36 @@ class Notifier:
         if self.sound_player is not None:
             self.sound_player.close()
 
-    async def mobile(self, title: str, body: str, notification_id: str) -> None:
+    async def mobile(
+        self,
+        title: str,
+        body: str,
+        notification_id: str,
+        *,
+        workspace: str | None = None,
+        navigation: dict | None = None,
+    ) -> None:
         channels = [item["id"] for item in await self.ctx.call("platform.notifications.channels", {})
                     if item["enabled"] and item["configured"]]
         if not channels:
-            raise RuntimeError("No mobile notification channel is set up")
-        await self.ctx.call("platform.notifications.send", {"notificationId": notification_id,
-                                                            "channelIds": channels, "title": title, "body": body})
+            raise RuntimeError("No enabled notification channel is configured")
+        payload: dict = {
+            "notificationId": notification_id,
+            "channelIds": channels,
+            "title": title,
+            "body": body,
+        }
+        if navigation is not None:
+            payload["navigation"] = navigation
+        call_kwargs = {"workspace": workspace} if workspace is not None else {}
+        await self.ctx.call("platform.notifications.send", payload, **call_kwargs)
+
+    async def read_delivery(self, notification_id: str) -> dict:
+        return await self.ctx.call("platform.notifications.read_delivery", {"notificationId": notification_id})
+
+
+MOBILE_DELIVERY_POLL_DELAYS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 12.0)
+TERMINAL_DELIVERY_STATUSES = frozenset({"sent", "failed", "unknown", "cancelled"})
 
 
 HEALTH_CHECK_INTERVAL_S = 30.0
@@ -588,6 +622,7 @@ class Alerts:
         self.starting: dict[str, asyncio.Task] = {}
         self.expiry: dict[str, asyncio.TimerHandle] = {}
         self.sending: set[asyncio.Task] = set()
+        self.tracking: set[asyncio.Task] = set()
         self._bg_tasks: set[asyncio.Task] = set()
         self._health_task: asyncio.Task | None = None
         self._pending_meta: dict[str, tuple[dict, dict]] = {}
@@ -747,8 +782,31 @@ class Alerts:
             self.store.delete_object("alert_pins", alert_id)
         self.publish(workspace, {"type": "alert_removed", "id": alert_id})
 
+    @staticmethod
+    def _alert_timeframe(alert: dict) -> str | None:
+        target = alert["target"]
+        return target["series"].get("timeframe") if target["kind"] == "series" else target.get("timeframe")
+
+    def _enrich_fired(self, workspace: str, event: dict) -> dict:
+        if "alertName" in event and "timeframe" in event:
+            return event
+        self.load(workspace)
+        entry = self.records.get(event["alertId"])
+        if entry is None or entry[0] != workspace:
+            return {
+                **event,
+                "alertName": event.get("alertName"),
+                "timeframe": event.get("timeframe"),
+            }
+        alert = entry[1]
+        return {
+            **event,
+            "alertName": event["alertName"] if "alertName" in event else (alert.get("name") or None),
+            "timeframe": event["timeframe"] if "timeframe" in event else self._alert_timeframe(alert),
+        }
+
     def log(self, workspace: str, alert_id: str | None, before: int | None, limit: int) -> dict:
-        events = self.store.fired(workspace, alert_id, before, limit)
+        events = [self._enrich_fired(workspace, event) for event in self.store.fired(workspace, alert_id, before, limit)]
         return {"events": events, "next": events[-1]["at"] if len(events) == limit else None}
 
     def clear_log(self, workspace: str, firing_id: str | None = None) -> dict:
@@ -1238,7 +1296,9 @@ class Alerts:
         message = alert["message"] or default_message(alert, symbol)
         if alert["target"]["kind"] == "watchlist" and alert["message"]:
             message = f"{symbol}: {message}"
-        event = {"id": "fi-" + uuid.uuid4().hex[:12], "alertId": alert["id"], "at": fired_at, "barTime": bar_time,
+        event = {"id": "fi-" + uuid.uuid4().hex[:12], "alertId": alert["id"],
+                 "alertName": alert.get("name") or None, "timeframe": self._alert_timeframe(alert),
+                 "at": fired_at, "barTime": bar_time,
                  "instrumentId": member["instrumentId"], "symbol": symbol, "message": message, "value": value,
                  "delivered": {}}
         once = alert["frequency"] == "once"
@@ -1258,6 +1318,40 @@ class Alerts:
         self.sending.add(task)
         task.add_done_callback(self.sending.discard)
 
+    def _chart_instrument_id(self, workspace: str, chart_id: str) -> str | None:
+        entry = self.charts.entries.get(chart_id)
+        if entry is not None:
+            return entry.document.instrument.get("instrumentId") if entry.workspace == workspace else None
+        stored = self.store.chart(chart_id)
+        if stored is not None and stored["workspace"] == workspace:
+            return stored["document"]["instrument"].get("instrumentId")
+        return None
+
+    def _navigation_for(self, workspace: str, alert: dict, event: dict) -> dict | None:
+        target = alert.get("target")
+        if not target:
+            return None
+        instrument_id = event["instrumentId"]
+        object_id: str | None = None
+        if target["kind"] == "series":
+            chart_id = target.get("chartId")
+            if chart_id and self._chart_instrument_id(workspace, chart_id) == instrument_id:
+                object_id = f"chart:{chart_id}"
+            else:
+                series = target["series"]
+                object_id = f"instrument:{instrument_id}/{series['timeframe']}"
+                price_basis = series.get("priceBasis")
+                if price_basis and price_basis != "last":
+                    object_id += f";basis={price_basis}"
+                import_id = series.get("importId")
+                if import_id:
+                    object_id += f";import={import_id}"
+        elif target["kind"] == "watchlist":
+            object_id = f"instrument:{instrument_id}/{target['timeframe']}"
+        if object_id is None:
+            return None
+        return {"workspaceId": workspace, "panel": "chart.main", "state": {"objectId": object_id}}
+
     async def notify(self, workspace: str, alert: dict, event: dict) -> None:
         title = alert["name"] or t("Alert on {symbol}", symbol=event["symbol"])
         channels = dict(alert["channels"])
@@ -1266,9 +1360,41 @@ class Alerts:
             for key in ("soundId", "soundDuration", "soundVolume"):
                 if channels.get(key) is None and defaults.get(key) is not None:
                     channels[key] = defaults[key]
-        event["delivered"] = await self.notifier.deliver(channels, title, event["message"], event["id"])
+        navigation = self._navigation_for(workspace, alert, event)
+        event["delivered"] = await self.notifier.deliver(
+            channels, title, event["message"], event["id"], workspace, navigation,
+        )
         if self.store.update_fired(event) > 0:
             self.publish(workspace, {"type": "fired", "event": event})
+        if event["delivered"].get("mobile") == "sent" and getattr(self.notifier, "read_delivery", None) is not None:
+            task = asyncio.create_task(self._track_mobile_delivery(workspace, dict(event)))
+            self.tracking.add(task)
+            task.add_done_callback(self.tracking.discard)
+
+    async def _track_mobile_delivery(self, workspace: str, event: dict) -> None:
+        reader = getattr(self.notifier, "read_delivery", None)
+        if reader is None:
+            return
+        for delay in MOBILE_DELIVERY_POLL_DELAYS:
+            await asyncio.sleep(delay)
+            try:
+                result = await reader(event["id"])
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+            deliveries = result.get("deliveries") if isinstance(result, dict) else None
+            if not isinstance(deliveries, list) or not deliveries:
+                return
+            statuses = [item.get("status") for item in deliveries if isinstance(item, dict)]
+            if not statuses:
+                return
+            if all(status in TERMINAL_DELIVERY_STATUSES for status in statuses):
+                if any(status == "failed" for status in statuses):
+                    updated = {**event, "delivered": {**event["delivered"], "mobile": "failed"}}
+                    if self.store.update_fired(updated) > 0:
+                        self.publish(workspace, {"type": "fired", "event": updated})
+                return
 
     async def close(self) -> None:
         if self._health_task is not None and not self._health_task.done():
@@ -1280,5 +1406,9 @@ class Alerts:
             close_notifier()
         for alert_id in list(self.running) + list(self.starting):
             self.stop(alert_id)
+        if self.tracking:
+            for task in list(self.tracking):
+                task.cancel()
+            await asyncio.gather(*list(self.tracking), return_exceptions=True)
         if self.sending:
             await asyncio.gather(*list(self.sending), return_exceptions=True)
