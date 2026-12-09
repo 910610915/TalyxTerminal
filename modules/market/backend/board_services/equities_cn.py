@@ -9,6 +9,7 @@ from talyx_sdk.i18n import t
 
 from ..common import MarketError, iso_of_ns, now_ns
 from ..routing import in_worker
+from . import tencent_boards
 from .common import _opt_float, shanghai_trade_dates
 from .parsers import (
     parse_eastmoney_boards,
@@ -102,10 +103,26 @@ class CnEquitiesService:
         self, *, ttl_seconds: float = 30.0, wait: bool = False, force: bool = False, timeout: float | None = 8.0
     ) -> bool:
         b = self.board
-        if not b._source_enabled("eastmoney") or not (b._can_refresh(b.cn_industry_url) or b._can_refresh(b.cn_concept_url)):
+        can_tc = b._source_enabled("tencent") and b._can_refresh(tencent_boards.BOARD_URL)
+        can_em = b._source_enabled("eastmoney") and (b._can_refresh(b.cn_industry_url) or b._can_refresh(b.cn_concept_url))
+        if not can_tc and not can_em:
             return False
 
         async def _fetch() -> None:
+            if can_tc:
+                try:
+                    industries = tencent_boards.board_rows(await tencent_boards.rank_rows(
+                        b.market.egress, tencent_boards.BOARD_URL, {"board_type": "hy2"}), "industry")
+                    concepts = tencent_boards.board_rows(await tencent_boards.rank_rows(
+                        b.market.egress, tencent_boards.BOARD_URL, {"board_type": "gn"}), "concept")
+                    if not industries or not concepts:
+                        raise MarketError("source_unavailable", t("No data"), source_id="tencent")
+                    b._cn_industries, b._cn_concepts = industries, concepts
+                    return
+                except (MarketError, OSError, ValueError, RuntimeError) as exc:
+                    if not can_em:
+                        raise
+                    logger.debug("Tencent industry/concept rankings unavailable: %s", exc)
             got_any = False
             if b._can_refresh(b.cn_industry_url):
                 ind_payload = await b.market.egress.json(
@@ -322,7 +339,14 @@ class CnEquitiesService:
         clean = matched["code"].upper() if matched else raw.upper()
         sector_name = matched["name"] if matched else raw
         key = f"cn_sector:{clean}"
-        if clean.startswith("BK") and b._source_enabled("eastmoney") and b._can_refresh(b.cn_stock_clist_url):
+        if clean.startswith("PT") and clean[2:].isdigit() and b._source_enabled("tencent") and b._can_refresh(tencent_boards.MEMBERS_URL):
+            async def _fetch_tencent() -> None:
+                items = await tencent_boards.rank_rows(b.market.egress, tencent_boards.MEMBERS_URL, {"board_code": clean.lower()})
+                industry = sector_name if board_kind in ("industry", "industries") else ""
+                b._cn_sector_constituents[clean] = await in_worker(tencent_boards.member_rows, items, b.market.identity, industry)
+
+            await b._run_refresh(key, 20.0, _fetch_tencent, wait=True, force=force, timeout=timeout)
+        elif clean.startswith("BK") and b._source_enabled("eastmoney") and b._can_refresh(b.cn_stock_clist_url):
             async def _fetch() -> None:
                 payload = await b.market.egress.json(
                     "eastmoney",

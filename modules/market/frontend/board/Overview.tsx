@@ -171,7 +171,7 @@ export function Overview({ start, keys, go, sourceFailed = false, refreshNonce =
   const errorsMap = data?.errors ?? {};
   const leftErr = loadErr || errorsMap.cn_margin || (benchmarks.length === 0 ? Object.values(errorsMap)[0] || null : null);
   const mapErr = errorsMap.cn_csi300 || null;
-  const listsErr = errorsMap.cn_pools || errorsMap.cn_boards || null;
+  const listsErr = errorsMap.cn_pools;
 
   const pickInst = (item: Partial<BoardInstrument> & { name: string; code?: string }) => {
     setPicked({
@@ -245,7 +245,7 @@ export function Overview({ start, keys, go, sourceFailed = false, refreshNonce =
     else go({ area: "screener" });
   };
 
-  return <div className="mkb-o3">
+  return <div className="mkb-o3 mkb-cn-overview">
     <section>
       {leftErr && <div className="mkb-err-bar">
         <span title={leftErr}>{leftErr}</span>
@@ -286,7 +286,7 @@ export function Overview({ start, keys, go, sourceFailed = false, refreshNonce =
       <MapView groups={mapGroups} cap={4} loading={loading} picked={picked?.code ?? picked?.name ?? null}
         onPick={(stock, ind) => pickInst({ name: stock.name, code: stock.code, instrumentId: stock.instrumentId, pct: stock.pct, industry: ind })} />
     </section>
-    <section>
+    <section className="mkb-cn-lists">
       {listsErr && <div className="mkb-err-bar">
         <span title={listsErr}>{listsErr}</span>
         <TxButton size="sm" variant="quiet" onClick={() => load(true)}><span>{t("Retry")}</span></TxButton>
@@ -295,12 +295,16 @@ export function Overview({ start, keys, go, sourceFailed = false, refreshNonce =
         onOpenDynamic={openDynamic} loading={loading}
         picked={picked?.code ?? picked?.name ?? null}
         onPick={row => pickInst({ name: row.name, code: row.code, instrumentId: row.instrumentId, pct: row.pct, industry: row.industry })}
-        menuOpen={start.listsMenu} dim={sourceFailed}
-        before={sourceFailed && <div className="mkb-fail">
+        menuOpen={start.listsMenu} dim={Boolean(listsErr)}
+        before={sourceFailed && listsErr && <div className="mkb-fail">
           <span className="mkb-fixing mkb-fail-text">{t("One or more sources failed. Check Sources.")}</span>
           <TxButton size="sm" onClick={() => go({ area: "data", data: "sources" })}>{t("Sources")}</TxButton>
         </div>} />
       <div className="mkb-rule" />
+      {errorsMap.cn_boards && <div className="mkb-err-bar">
+        <span title={errorsMap.cn_boards}>{errorsMap.cn_boards}</span>
+        <TxButton size="sm" variant="quiet" onClick={() => load(true)}><span>{t("Retry")}</span></TxButton>
+      </div>}
       <div className="mkb-h">
         <TxSegmented size="sm" value={kind} onChange={next => { userPickedKind.current = true; setKind(next); }} options={[{ value: "concepts", label: t("Concepts") }, { value: "industries", label: t("Industries") }]} />
         <div className="mkb-end"><TxButton variant="quiet" size="sm" onClick={() => go({ market: "a-shares", page: "sectors" })}>{t("All")}</TxButton></div>

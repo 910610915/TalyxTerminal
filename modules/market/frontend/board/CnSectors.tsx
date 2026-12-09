@@ -84,8 +84,8 @@ export function CnSectors({ keys, go }: { keys: Keys; go: Go }) {
   const sectorColumns: Column<BoardSectorRow>[] = [
     { key: "name", label: t("Sector"), w: 168, cell: r => r.name },
     { key: "pct", label: t("Chg %"), w: 84, numeric: true, cell: r => pct(r.pct), cls: r => dir(r.pct), sort: r => r.pct },
-    { key: "turnover", label: t("Turnover"), w: 96, numeric: true, cell: r => compact(r.turnover), cls: "q", sort: r => r.turnover },
-    { key: "breadth", label: t("Up / all"), w: 100, numeric: true, cell: r => `${r.up} / ${r.total}`, cls: "q", sort: r => r.total > 0 ? r.up / r.total : 0 },
+    { key: "turnover", label: t("Turnover"), w: 96, numeric: true, cell: r => compact(r.turnover), cls: "q", sort: r => r.turnover ?? 0 },
+    { key: "breadth", label: t("Up / all"), w: 100, numeric: true, cell: r => `${r.up ?? "—"} / ${r.total ?? "—"}`, cls: "q", sort: r => r.total && r.up != null ? r.up / r.total : 0 },
     { key: "leader", label: t("Leader"), w: 104, cell: r => r.leader?.name || "—", cls: "txt", thCls: "txt" },
     { key: "leaderPct", label: "", w: 84, numeric: true, cell: r => r.leader?.pct != null ? pct(r.leader.pct) : "", cls: r => dir(r.leader?.pct) },
   ];
@@ -154,7 +154,7 @@ export function CnSectors({ keys, go }: { keys: Keys; go: Go }) {
         <div className="mkb-pg-bar">
           <h3>{sector.name}</h3>
           <span className={`mkb-num ${dir(sector.pct)}`}>{pct(sector.pct)}</span>
-          <span className="note"><span className="mkb-num">{sector.up} / {sector.total}</span> · {compact(sector.turnover)}</span>
+          <span className="note"><span className="mkb-num">{sector.up ?? "—"} / {sector.total ?? "—"}</span> · {compact(sector.turnover)}</span>
           <div className="mkb-end">
             {sector.leader && <TxButton size="sm" variant="quiet" onClick={() => openLeader(sector)}><span>{sector.leader.name}</span></TxButton>}
             <TxButton size="sm" variant="quiet" onClick={() => go({ area: "screener" })}><span>{t("Open in Screener")}</span></TxButton>

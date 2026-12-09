@@ -581,4 +581,12 @@ export const boardStyles = `
   .mkb-dp-get > section + section { border-left: 0; border-top: var(--tx-hairline) solid var(--tx-line); padding-bottom: var(--tx-space-4); }
   .mkb-dp-list { max-height: 260px; }
 }
+
+/* One scroll surface for both the pool and sector tables in a docked A-share overview. */
+.mkb-o3 > section.mkb-cn-lists { overflow: auto; contain: size; }
+.mkb-cn-lists > * { flex: none; }
+.mkb-o3 > section.mkb-cn-lists .mkb-sectors { max-height: none; overflow: visible; }
+@container mkb (max-width: 1149px) {
+  .mkb-cn-overview { grid-template-rows: minmax(240px, auto) minmax(360px, 1fr); }
+}
 `;

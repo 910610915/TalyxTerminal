@@ -139,10 +139,10 @@ export interface BoardSectorRow {
   kind: string;
   last: number | null;
   pct: number;
-  turnover: number;
-  up: number;
-  down: number;
-  total: number;
+  turnover: number | null;
+  up: number | null;
+  down: number | null;
+  total: number | null;
   leader: { name: string; code?: string; pct?: number | null } | null;
 }
 
