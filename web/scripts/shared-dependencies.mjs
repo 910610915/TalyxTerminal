@@ -1,4 +1,5 @@
 import { build } from "esbuild";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -94,8 +95,23 @@ export function sharedDependencies() {
       const url = imports[name];
       return `export * from ${JSON.stringify(url)};${name === "react" || name === "react-dom" ? `export {default} from ${JSON.stringify(url)};` : ""}`;
     },
-    transformIndexHtml: { order: "pre", handler() {
-      return [{ tag: "script", attrs: { type: "importmap" }, children: JSON.stringify({ imports }), injectTo: "head-prepend" }];
+    transformIndexHtml: { order: "pre", async handler() {
+      let pageImports = imports;
+      if (!serving) {
+        const bundles = await assets();
+        const urls = new Map();
+        pageImports = {};
+        for (const [name, path] of Object.entries(imports)) {
+          if (!urls.has(path)) {
+            const digest = createHash("sha256").update(bundles.get(path.slice(1))).digest("hex");
+            urls.set(path, `${path}?v=${digest}`);
+          }
+          pageImports[name] = urls.get(path);
+          // Shared bundles also import React by absolute URL. Both forms must resolve to the same module.
+          pageImports[path] = urls.get(path);
+        }
+      }
+      return [{ tag: "script", attrs: { type: "importmap" }, children: JSON.stringify({ imports: pageImports }), injectTo: "head-prepend" }];
     } },
     async configureServer(server) {
       await assets();
