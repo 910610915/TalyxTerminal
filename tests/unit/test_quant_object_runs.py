@@ -610,8 +610,10 @@ def test_stopping_a_backtest_answers_at_once_and_keeps_the_part_it_writes(tmp_pa
             runs.processes[identity] = "lease"
             return "lease"
 
+        allow_finish = asyncio.Event()
+
         async def finish(identity, process, directory, research):
-            while not (directory / "output" / "stop.request").exists() or not writes:
+            while not (directory / "output" / "stop.request").exists() or not writes or not allow_finish.is_set():
                 await asyncio.sleep(.01)
             runs.update(identity, exitCode=0)
         monkeypatch.setattr(runs, "launch", launch)
@@ -621,9 +623,10 @@ def test_stopping_a_backtest_answers_at_once_and_keeps_the_part_it_writes(tmp_pa
         async with asyncio.timeout(10):
             while runs.read(identity)["stage"] != "backtest" or identity not in runs.processes:
                 await asyncio.sleep(.01)
-        began = time.monotonic()
-        answer = await runs.cancel(identity)
-        assert answer["state"] == "cancel_requested" and time.monotonic() - began < .2
+        answer = await asyncio.wait_for(runs.cancel(identity), timeout=2.0)
+        assert answer["state"] == "cancel_requested" and ended == []
+        assert (runs.directory(identity) / "output" / "stop.request").exists()
+        allow_finish.set()
         done = await settled(runs, identity)
         assert done["state"] == "cancelled"
         assert (done["message"] == "Stopped by the user" and ended == []) if writes else ended == [{"lease": "lease"}]

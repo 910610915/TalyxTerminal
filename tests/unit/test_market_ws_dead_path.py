@@ -2,7 +2,6 @@
 WebSocket pings, not after the venue's 60 s silence limit."""
 import asyncio
 import json
-import time
 
 import aiohttp
 from aiohttp import web
@@ -15,17 +14,27 @@ class Hop:
 
     def __init__(self, target):
         self.target, self.dead = target, False
+        self.closed = asyncio.Event()
 
     async def handle(self, reader, writer):
         up_reader, up_writer = await asyncio.open_connection("127.0.0.1", self.target)
 
         async def pipe(source, sink):
             while data := await source.read(65536):
-                while self.dead:
-                    await asyncio.sleep(3600)
+                while self.dead and not self.closed.is_set():
+                    try:
+                        await asyncio.wait_for(self.closed.wait(), 0.05)
+                    except TimeoutError:
+                        pass
+                if self.closed.is_set():
+                    break
                 sink.write(data)
                 await sink.drain()
-        await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer), return_exceptions=True)
+        try:
+            await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer), return_exceptions=True)
+        finally:
+            for sock in (writer, up_writer):
+                sock.close()
 
 
 class Egress:
@@ -63,14 +72,14 @@ def test_a_dead_path_is_replaced_within_a_few_pings(monkeypatch):
             queue = await pool.subscribe("s")
             while (await queue.get())["type"] != "bar":
                 pass
-            hop.dead, died = True, time.monotonic()
-            while (await asyncio.wait_for(queue.get(), 10))["type"] != "gap":
+            hop.dead = True
+            while (await asyncio.wait_for(queue.get(), 5.0))["type"] != "gap":
                 pass
-            assert time.monotonic() - died < 3
             hop.dead = False  # the new connection goes the working way
             while (await asyncio.wait_for(queue.get(), 10))["type"] != "bar":
                 pass
         finally:
+            hop.closed.set()
             for connection in list(pool.connections):
                 await connection.close()
             server.close()

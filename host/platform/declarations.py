@@ -724,6 +724,9 @@ module.setting("themeBackground", Annotated[str, Field(pattern=r"^#(?:[0-9a-fA-F
 module.setting("themeAccent", Annotated[str, Field(pattern=r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")] | None, None,
                title="Custom accent", group="Appearance",
                description="Override the focus and primary action accent color.")
+module.setting("layoutScale", Annotated[int, Field(ge=80, le=150)], 100, title="Layout scale", global_only=True,
+               group="Appearance",
+               description="Scale the whole window's layout from 80% to 150%. 100% is the standard size.")
 module.setting("checkForUpdates", bool, True, title="Tell me when a new version is out", global_only=True, group="Updates",
                description="The desktop app asks GitHub for the latest release when it starts and once a day. Nothing "
                "about you is sent.")
@@ -747,6 +750,10 @@ module.setting("proxyPort", Annotated[int, Field(ge=1, le=65535)], 7890, title="
                description="Local proxy listening port, such as 7890.")
 module.setting("proxyUsername", Annotated[str, Field(max_length=255)], "", title="Username", global_only=True, group="Network",
                description="Optional proxy authentication username.")
+module.setting("inAppNotifications", bool, False, title="In-app notification banner", global_only=False, group="Notifications",
+               description="Show module alerts and notifications as floating banners in the top-right corner of TALYX.")
+module.setting("inAppModules", dict[str, bool], {}, title="Per-module in-app banners", global_only=False, group="Notifications",
+               description="Choose which modules can show in-app notification banners.")
 
 
 @module.action("settings.read", effects=["read"], examples=[{"module": "platform", "workspaceId": "global", "keys": ["upColor"]}])
@@ -853,18 +860,25 @@ async def settings_changes(params: Empty, call) -> AsyncIterator[SettingsChange]
 
 # ── notifications ────────────────────────────────────────────────────────────
 
-ChannelKind = Literal["telegram", "feishu", "discord"]
+ChannelKind = Literal["telegram", "feishu", "discord", "dingtalk", "webhook"]
+ClearableCredential = Literal["secret", "headers"]
 
 
 class ChannelSettings(Model):
     chatId: Annotated[str, Field(min_length=1)] | None = None
     """Telegram only: the chat the bot writes to."""
+    keyword: Annotated[str, Field(max_length=200)] | None = None
+    """DingTalk only: optional security keyword included in sent messages."""
+    template: Annotated[str, Field(max_length=16_384)] | None = None
+    """Custom webhook only: optional JSON object template using {{title}}, {{body}}, {{text}}, {{producer}}, {{timestamp}}."""
 
 
 class ChannelCredentials(Model):
     token: Annotated[str, Field(min_length=1)] | None = None
     webhook: Annotated[str, Field(min_length=1)] | None = None
     secret: Annotated[str, Field(min_length=1)] | None = None
+    headers: dict[str, str] | None = None
+    """Custom webhook only: optional HTTP request headers stored in Windows Credential Manager."""
 
 
 class LastDelivery(Model):
@@ -883,6 +897,8 @@ class Channel(Model):
     revision: int
     configured: bool
     """Whether its credentials are stored (they are never read back)."""
+    configuredCredentials: list[str] = Field(default_factory=list)
+    """Names of stored credential fields for this channel (never their values)."""
     settings: dict[str, str]
     credentialMask: str | None
     lastDelivery: LastDelivery | None
@@ -898,7 +914,9 @@ class ChannelSave(Model):
     enabled: bool
     settings: ChannelSettings
     credentials: ChannelCredentials | None = None
-    """Left out to keep the stored ones."""
+    """Left out to keep stored credentials; when editing the same kind, supplied fields merge onto stored ones."""
+    clearCredentials: list[ClearableCredential] | None = None
+    """Optional credential fields to remove when editing (secret or headers)."""
 
 
 class ChannelDelete(Model):
@@ -961,15 +979,26 @@ class Activated(Model):
     navigation: Navigation
 
 
+class InAppBanner(Model):
+    id: str
+    module: str
+    moduleName: str
+    workspaceId: str | None = None
+    title: str
+    message: str
+    createdAt: str
+    navigation: Navigation | None = None
+
+
 @module.action("notifications.channels", effects=["read"], examples=[{}])
 async def notifications_channels(input: Empty, call) -> list[Channel]:
-    """The user's push channels (Telegram, Feishu, Discord); credentials are never returned."""
+    """The user's notification channels (Telegram, Feishu, Discord, DingTalk, Custom Webhook); credentials are never returned."""
     return await s.HOST.notifications.channels()
 
 
 @module.action("notifications.configure", effects=["write"], callers=["user"])
 async def notifications_configure(input: ChannelSave | ChannelDelete, call) -> list[Channel]:
-    """Add, change or delete a push channel (the user only)."""
+    """Add, change or delete a notification channel (the user only)."""
     return await s.HOST.notifications.configure(channel_args(input))
 
 
@@ -983,6 +1012,8 @@ def channel_args(input: ChannelSave | ChannelDelete) -> dict:
             args.pop("credentials")
         else:
             args["credentials"] = input.credentials.model_dump(exclude_none=True)
+        if input.clearCredentials is None:
+            args.pop("clearCredentials")
     return args
 
 
@@ -1006,7 +1037,7 @@ async def notifications_read_delivery(input: NotificationId, call) -> Delivery:
 
 @module.action("notifications.toast", effects=["write"], examples=[{"title": "Daily report", "message": "Your report is ready."}])  # i18n: ignore (AI contract)
 async def notifications_toast(input: Toast, call) -> Empty:
-    """Show a Windows toast (unavailable where Windows cannot show one)."""
+    """Show a Windows toast and, when enabled, an in-app notification banner."""
     await s.HOST.toast(call.caller, input.model_dump(exclude_none=True))
     return {}
 
@@ -1016,6 +1047,13 @@ async def notifications_activated(params: Empty, call) -> AsyncIterator[Activate
     """The user clicked a toast that leads somewhere."""
     async for event in s.HOST.toast_clicks():
         yield event
+
+
+@module.stream("notifications.banners")
+async def notifications_banners(params: Empty, call) -> AsyncIterator[InAppBanner]:
+    """In-app notification banners broadcast for enabled workspaces and modules."""
+    async for banner in s.HOST.banner_events():
+        yield banner
 
 
 # ── tasks ────────────────────────────────────────────────────────────────────

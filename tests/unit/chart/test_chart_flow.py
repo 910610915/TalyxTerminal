@@ -41,6 +41,7 @@ def commit(chart_id, revision, *commands):
     return ChartCommit(chartId=chart_id, baseRevision=revision, commands=COMMANDS.validate_python(list(commands)))
 
 
+@pytest.mark.slow
 def test_a_chart_flows_from_market_through_indicators(tmp_path):
     async def main():
         market = FakeMarket()
@@ -124,6 +125,7 @@ def test_a_chart_flows_from_market_through_indicators(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_bars_do_not_wait_for_the_price_increment(tmp_path):
     """Market's terms may need a source request: the bars go out with the data's format, and a
     different increment arriving later goes out as its own price_format item."""
@@ -149,6 +151,7 @@ def test_bars_do_not_wait_for_the_price_increment(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_a_cold_window_shows_markets_newest_page_then_its_whole_window(tmp_path):
     """Market's newest page (fill.state filling) goes out at once; the one replace with the whole
     window that follows goes out as a replace, with no reading of older bars by Chart."""
@@ -170,6 +173,7 @@ def test_a_cold_window_shows_markets_newest_page_then_its_whole_window(tmp_path)
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_every_indicator_has_a_row_for_every_bar_after_a_fill_and_appends(tmp_path):
     """Market fills the window while bars close: every indicator restarts on the whole window and
     then follows the appends; its closed rows match the bars one for one, and a reader that joins
@@ -239,6 +243,7 @@ def rows_follow_bars(items) -> None:
             assert set(item["time"]) <= known, f"{item['type']} {item['op']} at {item['time']} before its bar"
 
 
+@pytest.mark.slow
 def test_the_forming_bar_of_a_replace_goes_out_before_rows_computed_from_it(tmp_path):
     """Market's replace carries the forming bar: it goes out as an update right after the
     bars, before any indicator row for its time (the frontend has no bar for it otherwise)."""
@@ -259,6 +264,7 @@ def test_the_forming_bar_of_a_replace_goes_out_before_rows_computed_from_it(tmp_
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_a_market_replace_that_only_adds_bars_goes_out_as_append(tmp_path):
     """Market merges a catch-up of more than 500 rows into a replace: when it repeats our last
     bars unchanged, the chart gets the new bars as an append, not the whole window again."""
@@ -333,6 +339,7 @@ def test_a_commit_whose_write_fails_leaves_the_chart_and_its_undo_as_they_were(t
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_routes_validate_bodies_and_responses(tmp_path):
     """The private routes as the frontend calls them: bodies and responses go through ``wire.ROUTES``."""
     from contextlib import asynccontextmanager
@@ -429,6 +436,7 @@ def test_routes_validate_bodies_and_responses(tmp_path):
         assert switched["document"]["series"]["timeframe"] == "4h"
 
 
+@pytest.mark.slow
 def test_after_a_document_only_its_series_items_follow_through_fast_switches(tmp_path, monkeypatch):
     """15m → 30m → 15m faster than the 30m feed opens: the switch to 30m finishes after the second 15m document is out,
     and its bars, forming bar, rows and a result its unbound indicator sends late must not follow that document."""
@@ -554,6 +562,7 @@ async def drawn(collector) -> None:
     raise AssertionError(collector.items)
 
 
+@pytest.mark.slow
 def test_a_whole_window_that_only_adds_to_the_newest_page_is_whole(tmp_path, monkeypatch):
     """Market's fill found nothing older (or failed): its whole window is the newest page and the bar
     closed since. The intrabar feed is whole then, and the volume profile reading it draws."""
@@ -620,6 +629,7 @@ def test_a_feed_whose_opening_is_cancelled_is_not_kept(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_live_intrabars_while_market_fills_their_window_wait_for_it(tmp_path):
     """A tick on the intrabar feed before Market's whole window (its first page says filling) is
     in that window when it comes; the volume profile then draws."""
@@ -756,6 +766,7 @@ def test_a_replace_on_a_scrolled_back_feed_keeps_refill_tasks_created_while_reac
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_box_charts_without_a_box_size_open_on_atr_14_boxes(tmp_path):
     """Renko, Kagi, P&F and Range open with TradingView's default box: ATR(14) at the window's last
     bar (Pine's ta.atr) in whole ticks; Kagi reverses by that much. Range ticks, when set, are used."""
@@ -792,6 +803,7 @@ def test_box_charts_without_a_box_size_open_on_atr_14_boxes(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_a_chart_type_that_fails_to_open_lets_the_next_switch_and_the_close_through(tmp_path, monkeypatch):
     """A failed switch lets go of the old feed: switching on and closing the chart do not let go of it again."""
     from talyx_sdk import ContractError
@@ -828,6 +840,7 @@ def test_a_chart_type_that_fails_to_open_lets_the_next_switch_and_the_close_thro
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_primary_ticks_keep_flowing_while_a_comparison_subscribes(tmp_path):
     async def main():
         market = FakeMarket()
@@ -863,6 +876,7 @@ def test_primary_ticks_keep_flowing_while_a_comparison_subscribes(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_user_indicator_with_many_inputs_and_na_defaults_describes_and_commits(tmp_path):
     """A user indicator with >64 inputs and NA/inf/None defaults describes without crashing the worker and commits."""
     from contextlib import asynccontextmanager
@@ -930,6 +944,7 @@ def test_user_indicator_with_many_inputs_and_na_defaults_describes_and_commits(t
         assert any(item["id"] == "ind-many" for item in added.json()["document"]["indicators"])
 
 
+@pytest.mark.slow
 def test_failed_feed_before_first_replace_does_not_deadlock_switches(tmp_path):
     """A chart with indicators switching to a feed that fails or ends before its first replace must not deadlock
     ChartFlow.lock; switching again loads the next series and its indicators cleanly."""
@@ -974,6 +989,7 @@ def test_failed_feed_before_first_replace_does_not_deadlock_switches(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_fast_roundtrip_switch_emits_replace_before_update_and_replays_indicators(tmp_path):
     """Coalesced 15m -> 30m -> 15m must never leak a live update before bars replace for the new revision,
     and must re-emit the full window and indicator snapshot."""

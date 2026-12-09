@@ -7,6 +7,8 @@ export interface DesktopExitRequest {
 }
 
 export interface TalyxDesktop {
+  /** Page zoom of this window (1 = 100%), as the browser's own zoom: crisp text and canvas, layouts sized to the window. */
+  setZoom(factor: number): Promise<void>;
   /** Loads the same UI with ?workspaceId=<encoded id>. */
   openWorkspaceWindow(workspaceId: string): Promise<void>;
   onWorkspaceRequested(callback: (workspaceId: string) => void): () => void;

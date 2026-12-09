@@ -69,12 +69,35 @@ def test_funding_the_source_has_no_rates_for_is_a_data_note_of_the_run():
     assert funding_gaps(None) == [] and funding_gaps({"costs": {"incomplete": []}}) == []
 
 
-def test_an_order_still_on_its_way_to_the_venue_counts_as_open():
-    # an entry sent on one bar reaches the venue on the next; the next bar's on_bar saw no open order and no position and sent a second
-    # entry, which the venue refused for margin once the first had filled (43 of the 109 refusals of the BTC preset).
-    source = (Path(q.__file__).parent / "strategy_base.py").read_text(encoding="utf-8")
-    body = source[source.index("        def open_orders(self):"):source.index("        def __init_subclass__")]
-    assert "orders_inflight(strategy_id=self.strategy_id)" in body
+def test_an_order_still_on_its_way_to_the_venue_counts_as_open(monkeypatch):
+    # An entry sent on one bar reaches the venue on the next; open_orders must include orders_inflight and exclude liquidation orders.
+    import sys
+    import types
+
+    from modules.quant.strategy_base import build_strategy_class
+
+    if "nautilus_trader" not in sys.modules:
+        nt_pkg = types.ModuleType("nautilus_trader")
+        nt_model = types.ModuleType("nautilus_trader.model")
+        nt_model.StrategyId = lambda s: s
+        nt_trading = types.ModuleType("nautilus_trader.trading")
+        nt_trading.Strategy = type("Strategy", (), {})
+        nt_trading.StrategyConfig = lambda **kw: SimpleNamespace(**kw)
+        monkeypatch.setitem(sys.modules, "nautilus_trader", nt_pkg)
+        monkeypatch.setitem(sys.modules, "nautilus_trader.model", nt_model)
+        monkeypatch.setitem(sys.modules, "nautilus_trader.trading", nt_trading)
+
+    StrategyCls = build_strategy_class(q)
+    strat = object.__new__(StrategyCls)
+    strat.strategy_id = "S-1"
+    inflight_entry = SimpleNamespace(id="o1", tags=["entry"])
+    inflight_liq = SimpleNamespace(id="o2", tags=["exit:liquidation"])
+    open_entry = SimpleNamespace(id="o3", tags=[])
+    strat.cache = SimpleNamespace(
+        orders_inflight=lambda strategy_id=None: [inflight_entry, inflight_liq],
+        orders_open=lambda strategy_id=None: [open_entry],
+    )
+    assert [o.id for o in strat.open_orders()] == ["o1", "o3"]
 
 
 def test_a_stop_the_venue_refuses_because_the_price_is_already_through_it_closes_at_market():

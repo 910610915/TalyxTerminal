@@ -1,4 +1,4 @@
-/* Event marks, research layers, and active alert line extraction for ChartBinding. */
+/* Event marks and research layers for ChartBinding. */
 import { language, type ModuleContext } from "@talyx/sdk";
 import { createClient as marketClient } from "../../../market/public/ts/types";
 import type { ChartView } from "../engine/ChartView";
@@ -15,7 +15,7 @@ import {
 } from "../engine/eventMarksPrimitive";
 import { post } from "../api";
 import { chartEntry, focusChart, message, reportChartError } from "../store";
-import type { Alert, ChartDocument } from "../wire";
+import type { ChartDocument } from "../wire";
 import { isDailyOrLonger } from "./timeframes";
 
 const warmedEarningsInstruments = new Set<string>();
@@ -23,16 +23,6 @@ const warmedEarningsInstruments = new Set<string>();
 export interface EventMarkCallbacks {
   onHover(hit: EventBadgeHit | null): void;
   onClick(hit: EventBadgeHit | null): void;
-}
-
-/** Active alerts on this chart's symbol that compare the price with a value: their values as lines. */
-export function extractActiveAlertPrices(alerts: Record<string, Alert>, instrumentId: string): number[] {
-  const prices = Object.values(alerts)
-    .filter(alert => alert.state === "active" && alert.target.kind === "series" && alert.target.instrument.instrumentId === instrumentId)
-    .flatMap(alert => alert.conditions.flatMap(condition => [condition.right, condition.right2]
-      .filter(operand => condition.left.kind === "price" && operand?.kind === "value")
-      .map(operand => (operand as { value: number }).value)));
-  return [...new Set(prices)];
 }
 
 export interface EventQueryWindow {

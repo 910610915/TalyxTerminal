@@ -7,9 +7,13 @@ import asyncio
 import json
 import sys
 
+import pytest
+
 from host.app import Host, HostConfig
 from host.secrets import MemorySecrets
 from tests.platform.harness import prepare
+
+pytestmark = pytest.mark.slow
 
 
 class Finished:

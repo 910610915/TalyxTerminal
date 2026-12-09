@@ -515,15 +515,25 @@ export function DataSourcesTab({
           <div className="mkb-f-sec">
             <h3>{t("Gives")}</h3>
             <div className="mkb-dp-gives-grid">
-              {s.coverage.map((c, idx) => {
-                const tfs = c.periods && c.periods.length ? ` · ${c.periods.map(p => p.timeframe).join("/")}` : "";
-                const bases = c.priceBases && c.priceBases.length > 1
-                  ? ` (${c.priceBases.map(b => basisLabel(b) || b).join(", ")})` : "";
-                return <Fragment key={idx}>
-                  <span>{coverageScopeLabel(c)} · {datasetKindLabel(c.kind, null)}{tfs}{bases}</span>
-                  <span>{liveModeLabel(c.live)}</span>
-                </Fragment>;
-              })}
+              {(() => {
+                const seen = new Set<string>();
+                const rows: { left: string; right: string }[] = [];
+                for (const c of s.coverage) {
+                  const tfs = c.periods && c.periods.length ? ` · ${c.periods.map(p => p.timeframe).join("/")}` : "";
+                  const bases = c.priceBases && c.priceBases.length > 1
+                    ? ` (${c.priceBases.map(b => basisLabel(b) || b).join(", ")})` : "";
+                  const left = `${coverageScopeLabel(c)} · ${datasetKindLabel(c.kind, null)}${tfs}${bases}`;
+                  const right = liveModeLabel(c.live);
+                  const key = `${left}\0${right}`;
+                  if (seen.has(key)) continue;
+                  seen.add(key);
+                  rows.push({ left, right });
+                }
+                return rows.map((row, idx) => <Fragment key={idx}>
+                  <span>{row.left}</span>
+                  <span>{row.right}</span>
+                </Fragment>);
+              })()}
             </div>
           </div>
           <div className="mkb-f-sec">

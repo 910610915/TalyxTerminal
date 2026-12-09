@@ -143,7 +143,7 @@ export interface Alert extends AlertSpec {
   outdated: boolean; createdAt: number; updatedAt?: number | null; lastFiredAt?: number | null; fireCount: number;
 }
 export interface SoundEntry { id: string; name: string; builtin: boolean; duration: number }
-export interface Fired { id: string; alertId: string; at: number; barTime: number; instrumentId: string; symbol: string; message: string; value?: number | null; delivered: Record<string, "sent" | "failed"> }
+export interface Fired { id: string; alertId: string; alertName?: string | null; timeframe?: string | null; at: number; barTime: number; instrumentId: string; symbol: string; message: string; value?: number | null; delivered: Record<string, "sent" | "failed"> }
 export interface Section { id: string; name: string; members: { instrument: Instrument }[] }
 export interface Watchlist { id: string; name: string; revision: number; sections: Section[] }
 export interface Template { id: string; kind: "indicators" | "chart" | "drawing"; name: string; content: Record<string, unknown> }
@@ -206,7 +206,7 @@ export interface MarketProblem { program?: string | null; code: string; message:
 
 export type ChartItem =
   | { type: "document"; revision: number; document: ChartDocument; drawingGroup: string; canUndo: boolean; canRedo: boolean }
-  | ({ type: "bars"; op: "replace" | "append" | "splice"; replay: boolean; start?: number; priceFormat?: PriceFormat; hasMoreBefore?: boolean; limitReached?: boolean; windowRows?: number; boxSize?: number | null } & BarColumnsItem)
+  | ({ type: "bars"; op: "replace" | "append" | "splice"; replay: boolean; start?: number; priceFormat?: PriceFormat; hasMoreBefore?: boolean; limitReached?: boolean; partial?: boolean; windowRows?: number; boxSize?: number | null } & BarColumnsItem)
   | { type: "price_format"; priceFormat: PriceFormat }
   | { type: "update"; replay: boolean; bar: { time: number; closeTime: number; open: number; high: number; low: number; close: number; volume: number | null } }
   | { type: "status"; state: MarketState; problem: MarketProblem | null; since: number; delayMinutes?: number | null }

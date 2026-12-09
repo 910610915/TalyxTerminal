@@ -3,9 +3,9 @@ import { t } from "./i18n";
    A panel's saved state is its layout and the revision of each chart; the charts themselves live in the backend. */
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { ModuleContextProvider, TxRoot, TxToastProvider, failure, type Json, type ModuleContext } from "@talyx/sdk";
+import { ModuleContextProvider, TxRoot, TxToastProvider, failure, type Json, type ModuleContext, type PanelRef } from "@talyx/sdk";
 import { post } from "./api";
-import { DEFAULT_FAVORITES, MAX_WORKSPACE_CHARTS, commit, createChart, closeChart, focusChart, newPanelUi, openChart, opensChart, openOverlay, setLayout, settleCharts, setUi, store, watchWorkspace, workspaceChartCount, type Layout } from "./store";
+import { DEFAULT_FAVORITES, MAX_WORKSPACE_CHARTS, commit, createChart, closeChart, focusChart, newPanelUi, onlyActiveChanged, openChart, opensChart, openOverlay, setLayout, settleCharts, setUi, store, watchWorkspace, withLayoutDefaults, workspaceChartCount, type Layout } from "./store";
 import { ChartPanel } from "./panel/ChartPanel";
 import { chartStyles } from "./styles";
 import { reportHealth } from "./health";
@@ -21,6 +21,66 @@ const adoptedOriginals = new Map<string, string>();
 export function resolveTargetChartId(layout: Layout): string | null {
   if (!layout.lockedCharts?.[layout.active]) return layout.active;
   return layout.charts.find(id => !layout.lockedCharts?.[id]) ?? null;
+}
+
+/** Handle an incoming `openTarget` for a mounted Chart panel: focus a chart pane, open an alert, or route an instrument jump. */
+export function acceptChartTarget(ctx: ModuleContext, panelId: string, objectId: string): boolean | Promise<PanelRef> {
+  if (objectId.startsWith("watchlist:") || objectId.startsWith("screen:")) {
+    return ctx.platform.panels.openTarget({ module: "market", panelType: "main", objectId });
+  }
+  const layout = store.getState().layouts[panelId];
+  if (!layout) return false;
+  const chartMatch = /^chart:(.+)$/.exec(objectId);
+  if (chartMatch) {
+    const chartId = chartMatch[1];
+    if (!layout.charts.includes(chartId)) return false;
+    if (layout.active !== chartId) setLayout(panelId, current => ({ ...current, active: chartId }));
+    return true;
+  }
+  const object = /^(alert):(.+)$/.exec(objectId);
+  if (object) {
+    setUi(panelId, { rightPanel: "alerts" });
+    openOverlay(panelId, { kind: "alert", chartId: layout.active, alertId: object[2] });
+    return true;
+  }
+  const target = parseTarget(objectId);
+  if (!target) return false;
+  const matchesTarget = (chartId: string) => {
+    const doc = store.getState().charts[chartId]?.chart?.document;
+    return Boolean(
+      doc
+      && doc.instrument.instrumentId === target.instrumentId
+      && (!target.timeframe || doc.series.timeframe === target.timeframe)
+      && (!target.priceBasis || doc.series.priceBasis === target.priceBasis)
+      && (doc.series.importId ?? undefined) === target.importId,
+    );
+  };
+  const existingChartId = matchesTarget(layout.active)
+    ? layout.active
+    : layout.charts.find(id => id !== layout.active && matchesTarget(id)) ?? null;
+  if (existingChartId) {
+    if (existingChartId !== layout.active) {
+      setLayout(panelId, current => ({ ...current, active: existingChartId }));
+    }
+    if (target.date) focusChart(existingChartId, { at: Date.parse(`${target.date}T12:00:00Z`), instrumentId: target.instrumentId });
+    return true;
+  }
+  const targetChartId = resolveTargetChartId(layout);
+  if (!targetChartId) return false;
+  if (targetChartId !== layout.active) {
+    setLayout(panelId, current => ({ ...current, active: targetChartId }));
+  }
+  const selection = {
+    type: "selection.set" as const,
+    instrumentId: target.instrumentId,
+    ...(target.timeframe ? { timeframe: target.timeframe } : {}),
+    ...(target.priceBasis ? { priceBasis: target.priceBasis } : {}),
+    importId: target.importId ?? null,
+  };
+  const targets = layout.sync.symbol ? layout.charts.filter(id => !layout.lockedCharts?.[id]) : [targetChartId];
+  for (const chartId of targets) void commit(ctx, chartId, [selection], "selection.symbol");
+  if (target.date) focusChart(targetChartId, { at: Date.parse(`${target.date}T12:00:00Z`), instrumentId: target.instrumentId });
+  return true;
 }
 
 /** Market's open target: `instrument:<id>[/<timeframe>][@YYYY-MM-DD][;basis=last|mark|index][;import=<set>]` (date may appear before or after semicolon params). */
@@ -75,12 +135,12 @@ export async function initialLayout(ctx: ModuleContext): Promise<Layout> {
             .map(([id, locked]) => [charts[id] ?? id, locked]),
         )
       : undefined;
-    const layout = {
+    const layout = withLayoutDefaults({
       ...input.layout,
       charts: input.layout.charts.map(chartId => charts[chartId]),
       active: charts[input.layout.active] ?? input.layout.active,
       ...(lockedCharts ? { lockedCharts } : {}),
-    };
+    });
     for (const chartId of layout.charts) openChart(ctx, chartId);
     return layout;
   }
@@ -91,7 +151,7 @@ export async function initialLayout(ctx: ModuleContext): Promise<Layout> {
       throw failure("invalid_input", t("Workspace limit is 8 charts. Close a chart in another panel first."));
     }
     openChart(ctx, chartId);
-    return { arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES };
+    return withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES });
   }
   if (workspaceChartCount() >= MAX_WORKSPACE_CHARTS) {
     throw failure("invalid_input", t("Workspace limit is 8 charts. Close a chart in another panel first."));
@@ -100,7 +160,28 @@ export async function initialLayout(ctx: ModuleContext): Promise<Layout> {
   const chartId = await createChart(ctx, target ? { instrumentId: target.instrumentId, timeframe: target.timeframe, priceBasis: target.priceBasis, importId: target.importId } : {});
   // Noon UTC falls inside that day's bar on every exchange calendar.
   if (target?.date) focusChart(chartId, { at: Date.parse(`${target.date}T12:00:00Z`), instrumentId: target.instrumentId });
-  return { arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES };
+  return withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES });
+}
+
+/** Serialize one mounted panel's state for workspace Save (preserving clean lockedCharts and finite chart revisions). */
+export function panelStateOf(panelId: string, initialState: Json): Json {
+  const state = store.getState(), layout = state.layouts[panelId];
+  if (!layout) return initialState;
+  const { lockedCharts, ...layoutRest } = layout;
+  const cleanLocked = lockedCharts
+    ? Object.fromEntries(Object.entries(lockedCharts).filter(([, locked]) => Boolean(locked)))
+    : null;
+  const cleanLayout: Layout = cleanLocked && Object.keys(cleanLocked).length
+    ? { ...layoutRest, lockedCharts: cleanLocked }
+    : layoutRest;
+  const saved = isPanelState(initialState) ? initialState.revisions : {};
+  const revisions: Record<string, number> = {};
+  for (const chartId of cleanLayout.charts) {
+    const originalId = adoptedOriginals.get(chartId) ?? chartId;
+    const revision = state.charts[chartId]?.chart?.revision ?? saved[chartId] ?? saved[originalId];
+    if (typeof revision === "number" && Number.isFinite(revision)) revisions[chartId] = revision;
+  }
+  return { version: 1, layout: cleanLayout, revisions } as unknown as Json;
 }
 
 function mountPanel(element: HTMLElement, ctx: ModuleContext) {
@@ -136,21 +217,21 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
   stops.push(watchWorkspace(ctx, (chartId, saved) => {
     if (!saved && store.getState().layouts[panelId]?.charts.includes(chartId)) ctx.panel?.stateChanged();
   }));
-  const show = (layout: Layout) => {
+  const show = (rawLayout: Layout) => {
     if (disposed) return;
-    const ui = newPanelUi();
+    const layout = withLayoutDefaults(rawLayout);
+    const ui = newPanelUi(layout);
     const object = objectTarget(ctx.initialState);
     if (object?.[1] === "alert") {
       ui.rightPanel = "alerts";
       openOverlay(panelId, { kind: "alert", chartId: layout.active, alertId: object[2] });
     }
     store.setState(state => ({ layouts: { ...state.layouts, [panelId]: layout }, ui: { ...state.ui, [panelId]: ui } }));
-    // A new arrangement or chart is the user's change; which chart is active only moves where they look.
+    // A new arrangement, chart, sync, favorites, lock or kept-UI change is the user's; switching active only moves focus.
     stops.push(store.subscribe((state, previous) => {
       const next = state.layouts[panelId], before = previous.layouts[panelId];
       if (!next || next === before) return;
-      const onlyActive = before && next.arrangement === before.arrangement && next.charts === before.charts && next.sync === before.sync && next.favorites === before.favorites && next.lockedCharts === before.lockedCharts;
-      ctx.panel?.stateChanged(onlyActive ? { derived: true } : undefined);
+      ctx.panel?.stateChanged(before && onlyActiveChanged(before, next) ? { derived: true } : undefined);
     }));
     render(<ChartPanel ctx={ctx} panelId={panelId} />);
   };
@@ -167,66 +248,17 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
           throw failure("invalid_input", t("Workspace limit is 8 charts. Close a chart in another panel first."));
         }
         const chartId = await createChart(ctx, { instrumentId: instrument.instrumentId });
-        show({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES });
+        show(withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES }));
       }} />);
   });
 
   return {
-    acceptTarget: (objectId: string) => {
-      if (objectId.startsWith("watchlist:") || objectId.startsWith("screen:")) {
-        return ctx.platform.panels.openTarget({ module: "market", panelType: "main", objectId });
-      }
-      const layout = store.getState().layouts[panelId];
-      if (!layout) return false;
-      const object = /^(alert):(.+)$/.exec(objectId);
-      if (object) {
-        setUi(panelId, { rightPanel: "alerts" });
-        openOverlay(panelId, { kind: "alert", chartId: layout.active, alertId: object[2] });
-        return true;
-      }
-      const target = parseTarget(objectId);
-      if (!target) return false;
-      const targetChartId = resolveTargetChartId(layout);
-      if (!targetChartId) return false;
-      if (targetChartId !== layout.active) {
-        setLayout(panelId, current => ({ ...current, active: targetChartId }));
-      }
-      const selection = {
-        type: "selection.set" as const,
-        instrumentId: target.instrumentId,
-        ...(target.timeframe ? { timeframe: target.timeframe } : {}),
-        ...(target.priceBasis ? { priceBasis: target.priceBasis } : {}),
-        importId: target.importId ?? null,
-      };
-      const targets = layout.sync.symbol ? layout.charts.filter(id => !layout.lockedCharts?.[id]) : [targetChartId];
-      for (const chartId of targets) void commit(ctx, chartId, [selection], "selection.symbol");
-      if (target.date) focusChart(targetChartId, { at: Date.parse(`${target.date}T12:00:00Z`), instrumentId: target.instrumentId });
-      return true;
-    },
+    acceptTarget: (objectId: string) => acceptChartTarget(ctx, panelId, objectId),
     prepareSave: async (): Promise<void> => {
       const layout = store.getState().layouts[panelId];
       if (layout) await settleCharts(layout.charts);
     },
-    captureState: (): Json => {
-      const state = store.getState(), layout = state.layouts[panelId];
-      if (!layout) return ctx.initialState;
-      const { lockedCharts, ...layoutRest } = layout;
-      const cleanLocked = lockedCharts
-        ? Object.fromEntries(Object.entries(lockedCharts).filter(([, locked]) => Boolean(locked)))
-        : null;
-      const cleanLayout: Layout = cleanLocked && Object.keys(cleanLocked).length
-        ? { ...layoutRest, lockedCharts: cleanLocked }
-        : layoutRest;
-      // A chart still opening keeps the revision it was saved with (resolving copied-workspace adopted ids).
-      const saved = isPanelState(ctx.initialState) ? ctx.initialState.revisions : {};
-      const revisions: Record<string, number> = {};
-      for (const chartId of cleanLayout.charts) {
-        const originalId = adoptedOriginals.get(chartId) ?? chartId;
-        const revision = state.charts[chartId]?.chart?.revision ?? saved[chartId] ?? saved[originalId];
-        if (typeof revision === "number" && Number.isFinite(revision)) revisions[chartId] = revision;
-      }
-      return { version: 1, layout: cleanLayout, revisions } as unknown as Json;
-    },
+    captureState: (): Json => panelStateOf(panelId, ctx.initialState),
     dispose: () => {
       disposed = true;
       for (const stop of stops) stop();

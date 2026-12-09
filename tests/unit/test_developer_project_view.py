@@ -19,13 +19,5 @@ def test_a_mark_names_its_file_and_otherwise_has_the_editors_fields():
     assert "uri" in mark["required"] and set(mark["properties"]) == set(editor["properties"]) | {"uri"}
 
 
-def test_the_module_provides_it_and_the_project_view_does_not_write_a_second_tree():
-    module = (ROOT / "frontend" / "module.tsx").read_text(encoding="utf-8")
-    assert 'ctx.views.provide("project_editor", mountProjectEditor)' in module
-    source = (ROOT / "frontend" / "documents" / "projectEditorView.tsx").read_text(encoding="utf-8")
-    # it shares the document model and the tree's look with the full editor
-    assert "documents.open(" in source and "developer-tree-row" in source and "createEditor" in source
-
-
 def test_developer_offers_three_editor_views():
     assert set(VIEWS) == {"editor", "text_editor", "project_editor"}

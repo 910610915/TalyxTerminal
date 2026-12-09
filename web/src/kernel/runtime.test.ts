@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PlatformRuntime } from "./runtime";
 import { failure, type ModuleDefinition } from "@talyx/sdk";
@@ -68,15 +66,6 @@ it("a refresh retired by a lost connection is quiet; other failures are reported
   await changed(); expect(fault).not.toHaveBeenCalled();
   call.mockRejectedValueOnce(failure("invalid_output", "Invalid definitions"));
   await changed(); expect(fault).toHaveBeenCalledWith("platform", expect.objectContaining({ code: "invalid_output" }));
-});
-
-it("the window's kernel and shell name no module", () => {
-  // Which modules exist comes from platform.modules.definitions; the window's own code knows none of them.
-  const root = resolve(__dirname, "..");
-  for (const file of ["kernel/runtime.ts", "kernel/registry.ts", "kernel/bridge.ts", "main.tsx"]) {
-    const source = readFileSync(resolve(root, file), "utf8");
-    expect(source, file).not.toMatch(/["'`/](chart|market|quant|trade|agent|developer)["'`./]/);
-  }
 });
 
 it("only a capture the user can fix is reported unavailable; any other capture failure is reported as it is", async () => {

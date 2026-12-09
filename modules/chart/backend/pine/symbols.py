@@ -1,0 +1,86 @@
+"""Pure stdlib helpers shared by host-side Chart modules and the Pine worker subprocess.
+
+Kept separate from ``feed.py`` and ``worker.py`` so host-side modules (such as ``indicators.py``
+and ``orderflow.py``) never pull in ``pynecore`` or install ``PyneImportHook`` into the Host
+process.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+# Standard TradingView Pine ``color.*`` named constants (exact match to ``pynecore.lib.color``).
+PINE_NAMED_COLORS: dict[str, str] = {
+    "aqua": "#00BCD4FF",
+    "black": "#363A45FF",
+    "blue": "#2962FFFF",
+    "fuchsia": "#E040FBFF",
+    "gray": "#787B86FF",
+    "green": "#4CAF50FF",
+    "lime": "#00E676FF",
+    "maroon": "#880E4FFF",
+    "navy": "#311B92FF",
+    "olive": "#808000FF",
+    "orange": "#FF9800FF",
+    "purple": "#9C27B0FF",
+    "red": "#F23645FF",
+    "silver": "#B2B5BEFF",
+    "teal": "#089981FF",
+    "white": "#FFFFFFFF",
+    "yellow": "#FDD835FF",
+}
+
+
+def color_param(value) -> str:
+    """A colour param as PyneCore's ``Color(text)`` reads it, ``#RRGGBBAA``, from what an AI or a setting may write:
+    hex with 3, 4, 6 or 8 digits (``Color`` reads #F00 as a number, nearly black), a Pine colour (``red``,
+    ``color.red``) or CSS ``rgb(...)``/``rgba(...)``."""
+    text = value.strip() if isinstance(value, str) else ""
+    if text.isidentifier() or text.startswith("color."):
+        named = PINE_NAMED_COLORS.get(text.removeprefix("color."))
+        if named is not None:
+            return named
+    if text.lower().startswith(("rgb(", "rgba(")) and text.endswith(")"):
+        parts = [part.strip() for part in text[text.index("(") + 1:-1].split(",")]
+        if len(parts) in (3, 4):
+            red, green, blue = (round(float(part)) for part in parts[:3])
+            alpha = round(float(parts[3]) * 255) if len(parts) == 4 else 255
+            if all(0 <= channel <= 255 for channel in (red, green, blue, alpha)):
+                return f"#{red:02X}{green:02X}{blue:02X}{alpha:02X}"
+    digits = text.removeprefix("#")
+    if len(digits) not in (3, 4, 6, 8) or any(digit not in "0123456789abcdefABCDEF" for digit in digits):
+        raise ValueError(f"{value!r} is not a colour")
+    if len(digits) <= 4:
+        digits = "".join(digit * 2 for digit in digits)
+    return "#" + digits.upper().ljust(8, "F")
+
+
+def split_symbol(symbol: str) -> tuple[str, str]:
+    """Split a canonical Pine tickerid into ``(prefix, ticker)``.
+
+    Broker gateways carry a two-part venue prefix (``<gateway>:<server>:<symbol>``),
+    while crypto derivatives carry a settlement suffix after a pair containing ``/``
+    (``EXCHANGE:BASE/QUOTE:SETTLE``).
+    """
+    if ":" not in symbol:
+        return "", symbol
+    if symbol.count(":") >= 2:
+        parts = symbol.split(":", 2)
+        if "/" not in parts[1]:
+            return f"{parts[0]}:{parts[1]}", parts[2]
+    prefix, _, ticker = symbol.partition(":")
+    return prefix, ticker
+
+
+def feed_file(directory: str | Path, symbol: str, timeframe: str) -> Path:
+    return Path(directory) / (re.sub(r"[^A-Za-z0-9]+", "_", f"{symbol}@{timeframe}") + ".jsonl")
+
+
+def forming_file(directory: str | Path, symbol: str, timeframe: str) -> Path:
+    return Path(directory) / (re.sub(r"[^A-Za-z0-9]+", "_", f"{symbol}@{timeframe}") + ".forming.json")
+
+
+def row_line(kind: str, bar: dict) -> list:
+    volume = bar["volume"]
+    return [kind, bar["time"], bar["closeTime"], bar["open"], bar["high"], bar["low"], bar["close"],
+            None if volume is None else volume]

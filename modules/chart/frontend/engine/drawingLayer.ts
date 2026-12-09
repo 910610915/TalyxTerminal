@@ -1,25 +1,47 @@
 /* One pane's drawings as one series primitive: it paints every drawing of the pane, puts the
    focused drawing's anchors on both axes, and answers hit tests. `updateAllViews` runs several times per data update, so it
    only marks the geometry stale; geometry is built the first time a frame, an axis or a hit test needs it, off-screen
-   drawings dropped (spike pitfall 2). */
+   drawings dropped (spike pitfall 2). Expensive bar-dependent runtime data (e.g. Volume Profile, Regression, AVWAP) is
+   memoized per drawing and bars identity so pan/zoom/hover never recomputes it; heavy multi-bar drawings carry compact
+   bounding-box hit regions so mousemove never scans hundreds of histogram rectangles. */
 import type {
   IChartApiBase, IPrimitivePaneRenderer, IPrimitivePaneView, ISeriesApi, ISeriesPrimitive, ISeriesPrimitiveAxisView,
   Logical, PrimitiveHoveredItem, SeriesAttachedParameter, SeriesType,
 } from "lightweight-charts";
 import type { CanvasRenderingTarget2D } from "fancy-canvas";
 import { buildOverlayGeometry, buildOverlayRuntimeData, type OverlayGeometryFigure, type OverlayPixelPoint, type OverlayRuntimeData } from "../drawings/geometry";
-import { overlayControlHandles, hitTestOverlayInteractionSurface, type OverlayControlHandle, type OverlayInteractionHit } from "../drawings/interactionGeometry";
+import {
+  anchorHandlesAtY,
+  hitTestOverlayInteractionSurface,
+  overlayControlHandles,
+  overlayHandleCursor,
+  positionEdgeSegments,
+  type OverlayControlHandle,
+  type OverlayHitRegion,
+  type OverlayInteractionHit,
+} from "../drawings/interactionGeometry";
+import { overlayInteraction, type OverlayType } from "../drawings/registry";
+import { POSITION_TOOLS } from "../drawings/defaults";
 import { createAnchoredVwapAccumulator, regressionValueAt } from "../drawings/statisticalOverlays";
-import type { Drawing, GeometryBar, Point } from "../drawings/types";
+import { volumeProfilePocPrice } from "../drawings/volumeProfile";
+import type { Drawing, GeometryBar, OverlaySettings, Point } from "../drawings/types";
 import { logicalToX, type TimeMap } from "./timeMap";
 import { withAlpha, type ChartColors } from "./theme";
 import { contrastInk, tokenValue } from "@talyx/sdk";
 
-export interface DrawingFocus { selected: string | null; hovered: string | null; hoveredHandle: string | null; dragging: boolean }
+/** What the pointer is doing with one pane's drawings. `dragCursor` holds the active drag cursor even if the pointer
+    leaves the shape (a position edge keeps its resize direction; whole-drawing drag keeps grabbing). */
+export interface DrawingFocus {
+  selected: string | null;
+  hovered: string | null;
+  hoveredHandle: string | null;
+  dragging: boolean;
+  dragCursor: string | null;
+}
 
 export interface DrawingLayerContext {
   timeMap(): TimeMap;
-  /** Bars as objects, built only when a drawing reads them (regression, anchored VWAP, ranges). */
+  /** Bars as objects, built only when a drawing reads them (regression, anchored VWAP, volume profile, ranges). */
   geometryBars(): readonly GeometryBar[];
   formatTime(time: number): string;
   formatPrice(price: number): string;
@@ -28,9 +50,32 @@ export interface DrawingLayerContext {
   pointValue: number | null;
 }
 
-interface Surface { drawing: Drawing; pixels: OverlayPixelPoint[]; figures: OverlayGeometryFigure[]; handles: OverlayControlHandle[] }
+interface Surface {
+  drawing: Drawing;
+  pixels: OverlayPixelPoint[];
+  figures: OverlayGeometryFigure[];
+  handles: OverlayControlHandle[];
+  hitRegions?: readonly OverlayHitRegion[];
+}
 
-const READS_BARS = new Set(["regression_trend", "anchored_vwap", "info_line", "measure", "date_range", "date_price_range", "trendline", "ray", "extended_line", "arrow"]);
+interface CachedRuntime {
+  tool: Drawing["tool"];
+  pointsRef: Drawing["points"];
+  settingsRef: Drawing["settings"];
+  text: Drawing["text"];
+  pointValue: number | null;
+  barsRef: readonly GeometryBar[] | null;
+  barsLength: number;
+  barsLastTime: number;
+  barsLastHigh: number;
+  barsLastLow: number;
+  barsLastClose: number;
+  barsLastVolume: number | null;
+  signature: string | null;
+  base: OverlayRuntimeData;
+}
+
+const READS_BARS = new Set(["regression_trend", "anchored_vwap", "volume_profile", "info_line", "measure", "date_range", "date_price_range", "trendline", "ray", "extended_line", "arrow"]);
 /** TradingView's default Fibonacci level colours, as the nearest colours of the user palette. */
 const LEVEL_COLORS: Record<string, string> = {
   "0": "--tx-user-palette-3", "0.236": "--tx-user-palette-5", "0.382": "--tx-user-palette-6", "0.5": "--tx-user-palette-8", "0.618": "--tx-user-palette-9",
@@ -40,6 +85,38 @@ const LEVEL_COLORS: Record<string, string> = {
 const LEVEL_TOOLS = new Set(["fib", "fib_extension", "fib_channel", "gann_box", "gann_fan", "fib_time"]);
 export const HIT_TOLERANCE = 5;
 
+function volumeProfileHitRegions(figures: readonly OverlayGeometryFigure[], pixels: readonly OverlayPixelPoint[]): OverlayHitRegion[] | undefined {
+  if (pixels.length < 2) return undefined;
+  let binMinX = Infinity, binMinY = Infinity, binMaxX = -Infinity, binMaxY = -Infinity;
+  let hasBins = false;
+  const regions: OverlayHitRegion[] = [];
+  for (const figure of figures) {
+    if (figure.type === "rect" && figure.key?.startsWith("bin:")) {
+      const { x, y, width, height } = figure.attrs as { x: number; y: number; width: number; height: number };
+      binMinX = Math.min(binMinX, x, x + width);
+      binMaxX = Math.max(binMaxX, x, x + width);
+      binMinY = Math.min(binMinY, y, y + height);
+      binMaxY = Math.max(binMaxY, y, y + height);
+      hasBins = true;
+    } else if (figure.type === "line" && figure.key === "poc") {
+      const coords = figure.attrs.coordinates as OverlayPixelPoint[] | undefined;
+      if (coords && coords.length >= 2) {
+        regions.push({
+          minX: Math.min(coords[0].x, coords[1].x),
+          maxX: Math.max(coords[0].x, coords[1].x),
+          minY: Math.min(coords[0].y, coords[1].y),
+          maxY: Math.max(coords[0].y, coords[1].y),
+          figureKey: "poc",
+        });
+      }
+    }
+  }
+  if (hasBins) {
+    regions.unshift({ minX: binMinX, minY: binMinY, maxX: binMaxX, maxY: binMaxY, figureKey: "volume_profile" });
+  }
+  return regions.length ? regions : undefined;
+}
+
 export class DrawingLayer implements ISeriesPrimitive<number> {
   private chart!: IChartApiBase<number>;
   series!: ISeriesApi<SeriesType, number>;
@@ -47,14 +124,18 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   private drawings: Drawing[] = [];
   private preview: Drawing | null = null;
   private surfaces: Surface[] = [];
+  /** The magnet's preview point under the pointer before a tool's first click; painted, never hit-tested. */
+  private anchor: OverlayPixelPoint | null = null;
   private stale = true;
   private priceViews: AxisLabel[] = [];
   private timeViews: AxisLabel[] = [];
-  readonly focus: DrawingFocus = { selected: null, hovered: null, hoveredHandle: null, dragging: false };
+  /** Per-drawing memoization of bar-dependent runtime computations (Volume Profile, Regression, AVWAP). */
+  private readonly runtimeCache = new Map<string, CachedRuntime>();
+  readonly focus: DrawingFocus = { selected: null, hovered: null, hoveredHandle: null, dragging: false, dragCursor: null };
   private readonly view: IPrimitivePaneView;
 
   constructor(private readonly context: DrawingLayerContext) {
-    this.view = { zOrder: () => "top", renderer: () => { this.ensure(); return new DrawingRenderer(this.surfaces, this.focus, context.colors); } };
+    this.view = { zOrder: () => "top", renderer: () => { this.ensure(); return new DrawingRenderer(this.surfaces, this.focus, context.colors, this.anchor); } };
   }
 
   attached(param: SeriesAttachedParameter<number>) { this.chart = param.chart; this.series = param.series as ISeriesApi<SeriesType, number>; this.request = param.requestUpdate; }
@@ -69,6 +150,14 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
     this.drawings = drawings; this.preview = preview; this.redraw();
   }
   setPreview(preview: Drawing | null): void { this.preview = preview; this.redraw(); }
+  /** The magnet's preview point in pane pixels, or null to clear it. A repaint only: the geometry stays as it is. */
+  setAnchor(pixel: OverlayPixelPoint | null): void {
+    const next = pixel === null ? null : { x: Math.round(pixel.x), y: Math.round(pixel.y) };
+    const same = next === null ? this.anchor === null : this.anchor !== null && this.anchor.x === next.x && this.anchor.y === next.y;
+    if (same) return;
+    this.anchor = next;
+    this.request();
+  }
   get previewDrawing(): Drawing | null { return this.preview; }
   drawing(id: string): Drawing | undefined { return this.preview?.id === id ? this.preview : this.drawings.find(item => item.id === id); }
   redraw(): void { this.stale = true; this.request(); }
@@ -101,27 +190,52 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   }
   priceToY(price: number): number | null { return this.series.priceToCoordinate(price); }
 
+  /** A volume profile's point of control, from the pane's own bars and the drawing's time range; null without volume in it.
+      The drawing controller writes this back into the profile's two anchor prices when it is done placing or dragging. */
+  volumeProfilePoc(tool: OverlayType, points: readonly Point[], settings?: OverlaySettings): number | null {
+    if (tool !== "volume_profile") return null;
+    return volumeProfilePocPrice(points.map(point => ({ timestamp: point.time, value: point.price })), this.context.geometryBars(), settings);
+  }
+
   /** Topmost drawing under the pointer; the selected drawing's handles win. */
   hit(x: number, y: number): { drawing: Drawing; hit: OverlayInteractionHit } | null {
     this.ensure();
     const point = { x, y };
     const selected = this.surfaces.find(surface => surface.drawing.id === this.focus.selected);
     if (selected) {
-      const hit = hitTestOverlayInteractionSurface({ type: selected.drawing.tool, figures: selected.figures, handles: selected.handles, tolerance: 8 }, point);
+      const hit = hitTestOverlayInteractionSurface({
+        type: selected.drawing.tool,
+        figures: selected.figures,
+        handles: selected.handles,
+        tolerance: 8,
+        hitRegions: selected.hitRegions,
+      }, point);
       if (hit) return { drawing: selected.drawing, hit };
     }
     for (let index = this.surfaces.length - 1; index >= 0; index--) {
       const surface = this.surfaces[index];
-      const hit = hitTestOverlayInteractionSurface({ type: surface.drawing.tool, figures: surface.figures, handles: surface.drawing.id === this.focus.hovered ? surface.handles : [], tolerance: HIT_TOLERANCE }, point);
+      const hit = hitTestOverlayInteractionSurface({
+        type: surface.drawing.tool,
+        figures: surface.figures,
+        handles: surface.drawing.id === this.focus.hovered ? surface.handles : [],
+        tolerance: HIT_TOLERANCE,
+        hitRegions: surface.hitRegions,
+      }, point);
       if (hit) return { drawing: surface.drawing, hit };
     }
     return null;
   }
 
   hitTest(x: number, y: number): PrimitiveHoveredItem | null {
+    // A drag holds the grabbed edge's own cursor under the pointer, even once the pointer leaves the drawing.
+    if (this.focus.dragging && this.focus.dragCursor) {
+      return { externalId: this.focus.selected ?? "", zOrder: "top", cursorStyle: this.focus.dragCursor };
+    }
     const found = this.hit(x, y);
     if (!found) return null;
-    return { externalId: found.drawing.id, zOrder: "top", cursorStyle: found.hit.kind === "handle" ? "pointer" : this.focus.dragging ? "grabbing" : "move" };
+    const cursorStyle = found.hit.kind === "handle" ? overlayHandleCursor(found.hit.handle)
+      : this.focus.dragging ? "grabbing" : "move";
+    return { externalId: found.drawing.id, zOrder: "top", cursorStyle };
   }
 
   private ensure(): void {
@@ -129,8 +243,10 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
     this.stale = false;
     const width = this.width, height = this.height, bounds = { width, height };
     const shown = this.preview ? [...this.drawings.filter(item => item.id !== this.preview!.id), this.preview] : this.drawings;
+    const activeIds = new Set<string>();
     this.surfaces = [];
     for (const drawing of shown) {
+      activeIds.add(drawing.id);
       if (!drawing.visible) continue;
       const pixels = drawing.points.map(point => this.toPixel(point));
       if (pixels.some(pixel => pixel === null)) continue;
@@ -138,16 +254,83 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
       const runtime = this.runtime(drawing);
       const figures = buildOverlayGeometry(drawing.tool, placed, bounds, runtime);
       if (!onScreen(figures, placed, width, height)) continue;
-      this.surfaces.push({ drawing, pixels: placed, figures, handles: overlayControlHandles(drawing.tool, placed) });
+      // A volume profile's two anchors ride its point-of-control line while idle; dragging keeps them under the pointer.
+      const pocY = drawing.tool === "volume_profile" && !this.focus.dragging ? runtime.projectedVolumeProfile?.poc ?? null : null;
+      const handles = anchorHandlesAtY(overlayControlHandles(drawing.tool, placed), pocY);
+      const hitRegions = drawing.tool === "volume_profile" ? volumeProfileHitRegions(figures, placed) : undefined;
+      this.surfaces.push({ drawing, pixels: placed, figures, handles, hitRegions });
+    }
+    for (const id of this.runtimeCache.keys()) {
+      if (!activeIds.has(id)) this.runtimeCache.delete(id);
     }
     this.axisViews();
   }
 
-  private runtime(drawing: Drawing): OverlayRuntimeData {
+  private baseRuntime(drawing: Drawing, bars: readonly GeometryBar[], readsBars: boolean): OverlayRuntimeData {
+    const pointValue = this.context.pointValue;
+    const lastBar = readsBars && bars.length > 0 ? bars[bars.length - 1] : null;
+    const barsLength = readsBars ? bars.length : 0;
+    const barsLastTime = lastBar ? lastBar.time : Number.NaN;
+    const barsLastHigh = lastBar ? lastBar.high : Number.NaN;
+    const barsLastLow = lastBar ? lastBar.low : Number.NaN;
+    const barsLastClose = lastBar ? lastBar.close : Number.NaN;
+    const barsLastVolume = lastBar ? lastBar.volume : null;
+    const cached = this.runtimeCache.get(drawing.id);
+    const sameBars = !readsBars || (
+      cached !== undefined
+      && cached.barsRef === bars
+      && cached.barsLength === barsLength
+      && Object.is(cached.barsLastTime, barsLastTime)
+      && Object.is(cached.barsLastHigh, barsLastHigh)
+      && Object.is(cached.barsLastLow, barsLastLow)
+      && Object.is(cached.barsLastClose, barsLastClose)
+      && Object.is(cached.barsLastVolume, barsLastVolume)
+    );
+    if (
+      cached
+      && sameBars
+      && cached.tool === drawing.tool
+      && cached.pointsRef === drawing.points
+      && cached.settingsRef === drawing.settings
+      && cached.text === drawing.text
+      && cached.pointValue === pointValue
+    ) {
+      return cached.base;
+    }
+    const signature = JSON.stringify([drawing.tool, drawing.points, drawing.text ?? null, drawing.settings, pointValue]);
+    if (cached && sameBars && (cached.signature ??= JSON.stringify([cached.tool, cached.pointsRef, cached.text ?? null, cached.settingsRef, cached.pointValue])) === signature) {
+      cached.pointsRef = drawing.points;
+      cached.settingsRef = drawing.settings;
+      cached.text = drawing.text;
+      cached.pointValue = pointValue;
+      return cached.base;
+    }
     const points = drawing.points.map(point => ({ timestamp: point.time, value: point.price }));
-    const bars = READS_BARS.has(drawing.tool) ? this.context.geometryBars() : [];
-    let runtime = buildOverlayRuntimeData(drawing.tool, points, bars, drawing.text ?? undefined, drawing.settings, this.context.pointValue);
-    runtime = { ...runtime, selected: drawing.id === this.focus.selected };
+    const base = buildOverlayRuntimeData(drawing.tool, points, bars, drawing.text ?? undefined, drawing.settings, pointValue);
+    this.runtimeCache.set(drawing.id, {
+      tool: drawing.tool,
+      pointsRef: drawing.points,
+      settingsRef: drawing.settings,
+      text: drawing.text,
+      pointValue,
+      barsRef: readsBars ? bars : null,
+      barsLength,
+      barsLastTime,
+      barsLastHigh,
+      barsLastLow,
+      barsLastClose,
+      barsLastVolume,
+      signature,
+      base,
+    });
+    return base;
+  }
+
+  private runtime(drawing: Drawing): OverlayRuntimeData {
+    const readsBars = READS_BARS.has(drawing.tool);
+    const bars = readsBars ? this.context.geometryBars() : [];
+    const base = this.baseRuntime(drawing, bars, readsBars);
+    const runtime: OverlayRuntimeData = { ...base, selected: drawing.id === this.focus.selected, style: drawing.style };
     const scale = this.chart.timeScale();
     if (runtime.levelValues) {
       runtime.projectedLevels = runtime.levelValues.map(value => {
@@ -156,12 +339,24 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
       });
     }
     if (drawing.tool === "anchored_vwap") {
+      const points = drawing.points.map(point => ({ timestamp: point.time, value: point.price }));
       const curve = createAnchoredVwapAccumulator(points, bars).points.flatMap(point => {
         if (point.value === null) return [];
         const x = scale.logicalToCoordinate(point.dataIndex as Logical), y = this.series.priceToCoordinate(point.value);
         return x === null || y === null ? [] : [{ x, y }];
       });
       runtime.projectedCurve = curve;
+    }
+    if (runtime.volumeProfile) {
+      const profile = runtime.volumeProfile;
+      // Preserve null from priceToCoordinate (e.g. non-positive prices on log scale) so geometry skips unprojectable bins.
+      const y = (price: number) => this.series.priceToCoordinate(price);
+      runtime.projectedVolumeProfile = {
+        bins: profile.bins.map(bin => ({ top: y(bin.high), bottom: y(bin.low) })),
+        poc: y(profile.pocPrice),
+        valueAreaTop: y(profile.valueAreaHigh),
+        valueAreaBottom: y(profile.valueAreaLow),
+      };
     }
     const result = runtime.regression;
     if (result) {
@@ -189,13 +384,18 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
       const horizontal = drawing.tool === "hline" || drawing.tool === "horizontal_ray";
       if (!focused && !(horizontal && drawing.settings.showPriceLabels !== false)) continue;
       const back = focused ? this.context.colors.accent : drawing.style.color ?? this.context.colors.series[0];
-      for (const point of drawing.points) {
+      // A continuous stroke holds hundreds of samples: like its two anchors, only its ends are labelled on the axes.
+      const labelled = overlayInteraction(drawing.tool) === "continuous" && drawing.points.length > 2
+        ? [0, drawing.points.length - 1]
+        : drawing.points.map((_, index) => index);
+      for (const index of labelled) {
+        const point = drawing.points[index];
         const y = this.series.priceToCoordinate(point.price);
         if (y === null || placedY.some(prev => Math.abs(prev - y) < 18)) continue;
         placedY.push(y);
         this.priceViews.push(new AxisLabel(y, this.context.formatPrice(point.price), back));
       }
-      if (focused && !horizontal) for (let index = 0; index < drawing.points.length; index++) {
+      if (focused && !horizontal) for (const index of labelled) {
         this.timeViews.push(new AxisLabel(surface.pixels[index].x, this.context.formatTime(drawing.points[index].time), back));
       }
     }
@@ -239,18 +439,36 @@ class AxisLabel implements ISeriesPrimitiveAxisView {
 const DASHES = { dashed: [6, 4], dotted: [1.5, 3] } as const;
 
 class DrawingRenderer implements IPrimitivePaneRenderer {
-  constructor(private readonly surfaces: Surface[], private readonly focus: DrawingFocus, private readonly colors: ChartColors) {}
+  constructor(
+    private readonly surfaces: Surface[],
+    private readonly focus: DrawingFocus,
+    private readonly colors: ChartColors,
+    private readonly anchor: OverlayPixelPoint | null = null,
+  ) {}
 
   draw(target: CanvasRenderingTarget2D) {
     target.useMediaCoordinateSpace(({ context }) => {
       context.save();
       context.lineCap = "round"; context.lineJoin = "round";
       for (const surface of this.surfaces) this.paint(context, surface);
+      if (this.anchor) this.paintAnchor(context, this.anchor);
       context.restore();
     });
   }
 
-  private paint(context: CanvasRenderingContext2D, { drawing, figures, handles }: Surface) {
+  /** The magnet's snapped point: a small accent ring with a one-pixel dot, pixel-aligned so it stays crisp at any zoom. */
+  private paintAnchor(context: CanvasRenderingContext2D, at: OverlayPixelPoint) {
+    const x = Math.round(at.x), y = Math.round(at.y);
+    context.save();
+    context.setLineDash([]);
+    context.beginPath(); context.arc(x + 0.5, y + 0.5, 4, 0, Math.PI * 2);
+    context.lineWidth = 1.5; context.strokeStyle = this.colors.accent; context.stroke();
+    context.fillStyle = this.colors.accent; context.fillRect(x, y, 1, 1);
+    context.restore();
+  }
+
+  private paint(context: CanvasRenderingContext2D, surface: Surface) {
+    const { drawing, figures, handles } = surface;
     const style = drawing.style;
     const color = style.color ?? this.colors.series[0];
     const width = style.lineWidth ?? (drawing.tool === "fib" || drawing.tool === "fib_extension" ? 1 : 2);
@@ -260,6 +478,7 @@ class DrawingRenderer implements IPrimitivePaneRenderer {
       const styles = figure.styles ?? {};
       const level = levelled && figure.key ? /^(?:level|background):(.+)$/.exec(figure.key)?.[1] : undefined;
       const stroke = (styles.color as string | undefined) ?? (level !== undefined && LEVEL_COLORS[level] ? tokenValue(LEVEL_COLORS[level]) : color);
+      const figureOpacity = typeof styles.opacity === "number" ? styles.opacity : undefined;
       context.strokeStyle = stroke;
       context.lineWidth = (styles.size as number | undefined) ?? width;
       const dashed = styles.style === "dashed" ? (styles.dashedValue as number[] | undefined) ?? DASHES.dashed : style.lineStyle && style.lineStyle !== "solid" ? DASHES[style.lineStyle] : [];
@@ -277,7 +496,7 @@ class DrawingRenderer implements IPrimitivePaneRenderer {
           context.beginPath();
           points.forEach((point, index) => index ? context.lineTo(point.x, point.y) : context.moveTo(point.x, point.y));
           context.closePath();
-          context.fillStyle = (styles.color as string | undefined) ?? withAlpha(fill, drawing.tool === "highlighter" ? 0.35 : opacity);
+          context.fillStyle = (styles.color as string | undefined) ?? withAlpha(fill, figureOpacity ?? (drawing.tool === "highlighter" ? 0.35 : opacity));
           context.fill();
           if (drawing.tool !== "brush" && drawing.tool !== "highlighter") context.stroke();
           else if (drawing.tool === "brush") { context.fillStyle = color; context.fill(); }
@@ -286,8 +505,8 @@ class DrawingRenderer implements IPrimitivePaneRenderer {
         case "rect": {
           const { x, y, width: w, height: h } = figure.attrs as { x: number; y: number; width: number; height: number };
           const backColor = level !== undefined ? (LEVEL_COLORS[level] ? tokenValue(LEVEL_COLORS[level]) : fill) : (styles.color as string | undefined) ?? fill;
-          if (styles.style !== "stroke") { context.fillStyle = withAlpha(backColor, level !== undefined ? 0.12 : opacity); context.fillRect(x, y, w, h); }
-          if (level === undefined) context.strokeRect(x, y, w, h);
+          if (styles.style !== "stroke") { context.fillStyle = withAlpha(backColor, figureOpacity ?? (level !== undefined ? 0.12 : opacity)); context.fillRect(x, y, w, h); }
+          if (level === undefined && styles.stroke !== false) context.strokeRect(x, y, w, h);
           break;
         }
         case "circle": {
@@ -311,11 +530,27 @@ class DrawingRenderer implements IPrimitivePaneRenderer {
     context.setLineDash([]);
     const focused = drawing.id === this.focus.selected || drawing.id === this.focus.hovered;
     if (!focused) return;
+    if (POSITION_TOOLS.has(drawing.tool)) { this.paintPositionEdges(context, surface); return; }
     for (const handle of handles) {
       const hot = drawing.id === this.focus.hovered && this.focus.hoveredHandle === handle.id;
       context.beginPath(); context.arc(handle.point.x, handle.point.y, hot ? 6 : 5, 0, Math.PI * 2);
       context.fillStyle = hot ? this.colors.accent : this.colors.handleFill; context.fill();
       context.lineWidth = 1.5; context.strokeStyle = this.colors.accent; context.stroke();
+    }
+  }
+
+  /** A position tool outlines its five draggable edges (target, stop, entry, left, right), highlighting the hovered edge. */
+  private paintPositionEdges(context: CanvasRenderingContext2D, { drawing, pixels }: Surface) {
+    const lines = positionEdgeSegments(pixels);
+    if (!lines) return;
+    const hot = drawing.id === this.focus.hovered ? this.focus.hoveredHandle : null;
+    context.setLineDash([]);
+    for (const edge of ["top", "bottom", "entry", "left", "right"] as const) {
+      const [start, end] = lines[edge], hovered = hot === `derived:edge:${edge}`;
+      context.beginPath(); context.moveTo(start.x, start.y); context.lineTo(end.x, end.y);
+      context.lineWidth = hovered ? 2 : 1;
+      context.strokeStyle = hovered ? this.colors.accent : withAlpha(this.colors.accent, 0.45);
+      context.stroke();
     }
   }
 }

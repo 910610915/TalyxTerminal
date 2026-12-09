@@ -151,6 +151,7 @@ async def test_a_429_without_retry_after_pauses_for_the_fixed_cooldown(clock):
     assert await async_client(AsyncSession(Reply(200))).fetch(SPOT) == {"serverTime": 1}
 
 
+@pytest.mark.slow
 def test_cooling_survives_another_process_and_is_announced_once(tmp_path, clock, monkeypatch):
     announced = []
     monkeypatch.setattr(rest_fuse, "on_cooldown", announced.append)

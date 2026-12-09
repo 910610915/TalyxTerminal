@@ -417,6 +417,48 @@
         }
       },
       {
+        "id": "fugle",
+        "descriptor": {
+          "name": "Fugle",
+          "sourceIds": [
+            "fugle"
+          ],
+          "kinds": [
+            "bars",
+            "quotes",
+            "listings"
+          ],
+          "assetClasses": [
+            "equity",
+            "fund",
+            "index"
+          ],
+          "credentials": "required",
+          "paid": false,
+          "supports": [
+            "catalog",
+            "history"
+          ],
+          "attribution": "Market data by Fugle (Fugle market data API)",
+          "settings": [
+            {
+              "name": "requestsPerMinute",
+              "label": "Requests per minute",
+              "type": "integer",
+              "secret": false,
+              "required": false
+            },
+            {
+              "name": "apiKey",
+              "label": "Fugle API key",
+              "type": "string",
+              "secret": true,
+              "required": true
+            }
+          ]
+        }
+      },
+      {
         "id": "hkex",
         "descriptor": {
           "name": "HKEX list of securities",

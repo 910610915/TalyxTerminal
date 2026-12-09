@@ -144,6 +144,17 @@ def outputs(only: set[str] | None = None, directories: list[Path] = ()) -> dict[
     return result
 
 
+def _write_preserving_eol(path: Path, content: str) -> None:
+    """Write ``content`` preserving the file's existing line endings.
+
+    Git stores tracked files as LF in the index, while Windows checkouts may materialize them as CRLF
+    (``core.autocrlf``); rewriting a CRLF checkout as LF turns a one-line change into a whole-file diff.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    newline = "\r\n" if path.exists() and b"\r\n" in path.read_bytes() else "\n"
+    path.write_text(content.replace("\r\n", "\n"), encoding="utf-8", newline=newline)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--check", action="store_true", help="fail when a generated file differs")
@@ -158,8 +169,7 @@ def main() -> int:
         if args.check:
             stale.append(str(path))
         else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8", newline="\n")
+            _write_preserving_eol(path, content)
             print("wrote", path)
     if stale:
         print("Generated files differ from the declarations (run scripts/contracts/generate.py):\n  "

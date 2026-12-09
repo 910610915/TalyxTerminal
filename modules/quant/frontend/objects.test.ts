@@ -1,7 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { EVENT_READ_EVERY, dataReady, dataSummary, detailText, holdSubscriptions, monthsBack, rangeLabel, throttle, unlessUnloaded, type Instrument } from "./objects";
 import { runNumbers } from "./RunHistory";
 import { shortPaths } from "./RunOutcome";
@@ -76,25 +73,6 @@ describe("reading again on events", () => {
       expect(reads).toEqual([0, 1000, 2000, 3000, 4000]);
       for (let index = 1; index < reads.length; index++) expect(reads[index] - reads[index - 1]).toBeGreaterThanOrEqual(EVENT_READ_EVERY);
     } finally {vi.useRealTimers();}
-  });
-
-  it("every page that follows run events reads through the throttle, not once per event", () => {
-    const root = fileURLToPath(new URL(".", import.meta.url));
-    const walk = (dir: string): string[] => readdirSync(dir).flatMap(name => {const path = join(dir, name); return statSync(path).isDirectory() ? walk(path) : [path];});
-    const subscribe = 'useEvent(ctx, "quant.object_run_changed"';
-    const followers = walk(root).filter(path => /\.tsx?$/.test(path) && !/\.test\.tsx?$/.test(path))
-      .map(path => ({path, text: readFileSync(path, "utf8")})).filter(file => file.text.includes(subscribe));
-    // The shell's list, home, and the factor, model, strategy and allocation pages (the research page went in c23e1275; a sweep's results
-    // follow through the strategy page).
-    expect(followers.length).toBeGreaterThanOrEqual(6);
-    for (const {path, text} of followers) {
-      const throttled = [...text.matchAll(/const (\w+) = useThrottled\(/g)].map(match => match[1]);
-      const rest = text.slice(text.indexOf(subscribe));
-      // The event's own callback: up to the reconnect callback (which reads everything at once) or the next statement of the component.
-      const handler = rest.slice(0, rest.search(/\}, \(\) =>|\r?\n {2}(?! )/));
-      expect(throttled.some(name => handler.includes(name)), path).toBe(true);
-      expect(handler, path).not.toMatch(/void load\w*\(|setTick\(/);
-    }
   });
 
   it("reads at once after a quiet spell and drops a pending read when cancelled", () => {

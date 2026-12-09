@@ -32,7 +32,7 @@ from .orderflow_alerts import (
     timeframe_ms,
 )
 from .pine.engine import Definition
-from .pine.worker import color_param
+from .pine.symbols import color_param
 
 LOG = logging.getLogger(__name__)
 _SELF_PATH = Path(__file__).resolve()

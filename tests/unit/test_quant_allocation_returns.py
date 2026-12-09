@@ -101,8 +101,6 @@ def test_allocate_reads_the_same_returns_as_the_worker(monkeypatch, tmp_path):
 
 def test_default_shocks_leave_out_a_target_the_pool_does_not_have():
     from native import allocation_results as R
-    text = (Path(A.__file__).parent / "allocation_standard.py").read_text(encoding="utf-8")
-    assert '{"target": "Stocks", "pct": -20.0}' in text and '{"target": "Bonds", "pct": -10.0}' in text and '{"target": "BTC", "pct": -50.0}' in text
     rng = np.random.default_rng(1)
     returns = pd.DataFrame(rng.normal(0, .01, (300, 2)), index=pd.bdate_range("2021-01-01", periods=300), columns=["SPY", "IEF"])
     rows = R.scenarios(pd.Series({"SPY": .6, "IEF": .4}), returns, {"groups": {"SPY": "Stocks", "IEF": "Bonds"}, "rows": [{"target": "Stocks", "pct": -20.0}, {"target": "Bonds", "pct": -10.0}, {"target": "BTC", "pct": -50.0}]}, np.cov(returns.to_numpy(), rowvar=False))

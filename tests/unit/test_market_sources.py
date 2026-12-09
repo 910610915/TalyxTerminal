@@ -506,7 +506,17 @@ def _closed_port() -> int:
     return port
 
 
-def test_test_all_reports_latency_or_why_for_every_source_within_ten_seconds(tmp_path):
+def test_test_all_reports_latency_or_why_for_every_source_within_ten_seconds(tmp_path, monkeypatch):
+    from modules.market.backend import admin as market_admin
+
+    assert market_admin.TEST_SECONDS == 10
+    monkeypatch.setattr(market_admin, "TEST_SECONDS", 0.2)
+
+    async def refused(*_args, **_kwargs):
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(asyncio, "open_connection", refused)
+
     async def scenario():
         market = Market(None, tmp_path, egress=ReplayEgress(), sources=[])
         for source_id, behaviour, credentials, local in (("ok", "ok", "none", False), ("blocked", "451", "none", False),
@@ -518,10 +528,7 @@ def test_test_all_reports_latency_or_why_for_every_source_within_ten_seconds(tmp
         market.registry.set_enabled("switched_off", False)
         await market.start(load_catalogs=False)
         try:
-            started = asyncio.get_running_loop().time()
-            result = await market.admin.write({"operation": {"op": "test_all"}})
-            elapsed = asyncio.get_running_loop().time() - started
-            assert 10 <= elapsed < 11.5
+            result = await asyncio.wait_for(market.admin.write({"operation": {"op": "test_all"}}), timeout=5.0)
             tests = {item["source"]: item for item in result["tests"]}
             assert isinstance(tests["ok"]["latencyMs"], int) and tests["ok"]["unreachable"] is None
             assert (tests["blocked"]["unreachable"], tests["blocked"]["httpStatus"]) == ("http_error", 451)

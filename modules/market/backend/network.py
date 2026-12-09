@@ -15,6 +15,7 @@ import base64
 import contextlib
 import contextvars
 import json
+import re
 import socket
 import ssl
 import threading
@@ -135,6 +136,7 @@ _SOURCE_NAMES: dict[str, str] = {
     "alpaca": mark("Alpaca"),
     "databento": mark("Databento"),
     "tushare": mark("Tushare Pro"),
+    "fugle": mark("Fugle"),
     "hkex": mark("HKEX"),
     "hkexnews": mark("HKEX"),
     "sec": "SEC EDGAR",
@@ -225,15 +227,15 @@ def _msg_matches(msg: str, key: str) -> bool:
     """Check whether ``msg`` was formatted from ``key`` in English or any cached locale."""
     if not msg:
         return False
-    prefix = key.split("{", 1)[0].strip()
-    if prefix and prefix in msg:
+    en_parts = [p.strip() for p in re.split(r"\{[^}]+\}", key) if p.strip()]
+    if en_parts and all(part in msg for part in en_parts):
         return True
     for lang in ("zh-CN",):
         loc = _messages_for_lang(lang).get(key)
         if not loc:
             continue
-        loc_parts = [p.strip() for p in loc.split("{") if "}" not in p and p.strip()]
-        if loc_parts and any(part in msg for part in loc_parts):
+        loc_parts = [p.strip() for p in re.split(r"\{[^}]+\}", loc) if p.strip()]
+        if loc_parts and all(part in msg for part in loc_parts):
             return True
     return False
 
@@ -252,7 +254,9 @@ def localize_problem(problem: dict[str, Any], *, ui_language: str | None = None)
             details["rawCode"] = "mt5_not_running"
     elif _msg_matches(msg, "Proxy authentication failed for {Source}. Check your proxy credentials in Settings → Network."):
         details["reason"] = "proxy_auth_failed"
-    elif _msg_matches(msg, "Proxy connection failed for {Source}. Check your local proxy in Settings → Network."):
+    elif _msg_matches(msg, "Proxy connection failed for {Source}. Check your local proxy in Settings → Network.") or _msg_matches(
+        msg, "Proxy connection failed for {Source} ({proxy}). Check your local proxy in Settings → Network."
+    ):
         details["reason"] = "proxy_unreachable"
     elif _msg_matches(msg, "Invalid proxy configuration for {Source}. Check Settings → Network."):
         details["kind"] = "config_error"

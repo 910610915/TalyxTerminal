@@ -17,6 +17,7 @@ def run(coro):
     return asyncio.run(coro)
 
 
+@pytest.mark.slow
 def test_manual_stop_keeps_finished_windows_and_resumes(tmp_path, monkeypatch):
     async def scenario():
         world = model_world(tmp_path, monkeypatch, windows=40)
@@ -35,6 +36,7 @@ def test_manual_stop_keeps_finished_windows_and_resumes(tmp_path, monkeypatch):
     run(scenario())
 
 
+@pytest.mark.slow
 def test_resume_alone_keeps_finished_windows_and_runs_by_itself(tmp_path, monkeypatch):
     async def scenario():
         world = model_world(tmp_path, monkeypatch, windows=40)
@@ -50,6 +52,7 @@ def test_resume_alone_keeps_finished_windows_and_runs_by_itself(tmp_path, monkey
     run(scenario())
 
 
+@pytest.mark.slow
 def test_resume_with_an_override_changes_only_the_windows_from_there(tmp_path, monkeypatch):
     async def scenario():
         world = model_world(tmp_path, monkeypatch, windows=40)
@@ -94,6 +97,7 @@ def test_run_next_moves_a_queued_run_to_the_front(tmp_path, monkeypatch):
     run(scenario())
 
 
+@pytest.mark.slow
 def test_progress_is_written_at_most_once_a_second(tmp_path, monkeypatch):
     async def scenario():
         world = model_world(tmp_path, monkeypatch, windows=8)
@@ -109,6 +113,7 @@ def test_progress_is_written_at_most_once_a_second(tmp_path, monkeypatch):
     run(scenario())
 
 
+@pytest.mark.slow
 def test_a_run_stopped_by_closing_resumes_from_its_finished_windows(tmp_path, monkeypatch):
     async def scenario():
         world = model_world(tmp_path, monkeypatch, windows=40)
@@ -319,6 +324,7 @@ def always_true_accounts(world, ids):
             assert {item["k"] for item in record.get("windows") or []} <= finished
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("seed", range(6))
 def test_the_accounts_hold_under_a_random_mix_of_actions(tmp_path, monkeypatch, seed):
     async def scenario():
@@ -376,6 +382,7 @@ def test_the_accounts_hold_under_a_random_mix_of_actions(tmp_path, monkeypatch, 
     run(scenario())
 
 
+@pytest.mark.slow
 def test_a_run_left_running_by_a_killed_process_is_resumed_too(tmp_path, monkeypatch):
     async def scenario():
         world = model_world(tmp_path, monkeypatch, windows=40)

@@ -58,6 +58,7 @@ async def raises(code, awaitable):
     return error.value
 
 
+@pytest.mark.slow
 def test_a_chart_created_with_a_lower_pane_indicator_gets_its_pane(tmp_path):
     async def main():
         _market, app = opened(tmp_path)
@@ -69,6 +70,7 @@ def test_a_chart_created_with_a_lower_pane_indicator_gets_its_pane(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_ai_reads_and_changes_a_chart_at_its_revision(tmp_path):
     async def main():
         _market, app = opened(tmp_path)
@@ -119,6 +121,7 @@ def test_ai_reads_and_changes_a_chart_at_its_revision(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_read_data_gives_the_values_the_chart_shows_in_bounded_pages(tmp_path):
     async def main():
         market, app = opened(tmp_path)
@@ -158,6 +161,7 @@ def test_read_data_gives_the_values_the_chart_shows_in_bounded_pages(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_a_cold_read_gives_the_charts_values_once_market_has_filled_the_window(tmp_path):
     """Market fills a series it has not stored in the background (10,000 bars can take over a minute). Bars alone go out
     once the asked rows are in; indicators wait for the whole window, so their values are those the chart shows (on the
@@ -183,6 +187,7 @@ def test_a_cold_read_gives_the_charts_values_once_market_has_filled_the_window(t
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_alerts_through_their_actions(tmp_path):
     async def main():
         market, app = opened(tmp_path)
@@ -251,6 +256,7 @@ class Developer(QuotedMarket):
         return await super().call(name, value, workspace=workspace)
 
 
+@pytest.mark.slow
 def test_ai_writes_an_indicator_and_gets_its_check(tmp_path):
     async def main():
         _market, app = opened(tmp_path)
@@ -279,6 +285,7 @@ def test_ai_writes_an_indicator_and_gets_its_check(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_yearly_chart_reads_prices_and_surviving_indicators_after_definition_deletion(tmp_path):
     async def main():
         market, app = opened(tmp_path)

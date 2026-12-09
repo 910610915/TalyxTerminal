@@ -3,8 +3,12 @@ independent computation, and stepped live equal to a fresh run."""
 import asyncio
 import math
 
+import pytest
+
 from modules.chart.backend.pine.engine import PineEngine
 from tests.unit.chart.test_pine_engine import SYMINFO, Collector, bars, builtin, columns, run
+
+pytestmark = pytest.mark.slow
 
 DAY = 86_400_000
 

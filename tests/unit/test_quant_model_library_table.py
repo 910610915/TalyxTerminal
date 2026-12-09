@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 
 import pandas as pd
+import pytest
 
 from modules.quant.backend import model_prep as P
 from tests.unit.quant_library_fakes import (
@@ -51,6 +52,7 @@ def test_the_exported_table_is_what_reading_row_by_row_gave(tmp_path):
     assert len(got) == 28 * len(NAMES), "the first field alone, the names of the data, the period asked for"
 
 
+@pytest.mark.timing
 def test_a_big_version_is_exported_in_a_second_or_two(tmp_path):
     world = build(tmp_path)
     spec = factor_spec("Big", "v2", 60)

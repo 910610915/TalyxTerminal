@@ -94,3 +94,105 @@ def test_a_price_step_that_is_not_a_power_of_ten_fills_on_its_multiples(tmp_path
     orders = buy_on_first_bar(tmp_path, [stock('STEP', 0, 5, ohlc=('85.0067', '85.4832', '82.2431', '82.8625'), step='0.0500', precision=4)])
     assert list(orders['status']) == ['FILLED'], orders[['instrument_id', 'status']].to_string()
     assert float(orders['avg_px'].iloc[0]) / 0.05 == pytest.approx(round(float(orders['avg_px'].iloc[0]) / 0.05)), orders['avg_px'].to_string()
+
+
+def test_ashare_consecutive_one_price_limit_up_cannot_buy_until_board_opens(tmp_path):
+    """A-share consecutive one-price limit-up (open == high == low == close == upper)
+    blocks buys on every locked day and fills on the board-opening day."""
+    root = Path(__file__).resolve().parents[2]
+    code = r'''
+import json, sys
+from pathlib import Path
+from native.stock_execution import instrument_info
+from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
+from nautilus_trader.common import LoggerConfig
+from nautilus_trader.execution import FixedFeeModel
+from nautilus_trader.model import (
+    AccountType, Bar, BarType, BookType, Currency, Equity, InstrumentId,
+    Money, OmsType, OrderSide, Price, Quantity, StrategyId, Symbol, Venue,
+)
+from nautilus_trader.trading import Strategy, StrategyConfig
+
+IID = InstrumentId.from_str("600001_SH.SSE")
+BT = BarType.from_str(f"{IID}-1-DAY-LAST-EXTERNAL")
+BASE_MS = 1_704_153_600_000  # 2024-01-02
+
+days = [
+    ("2024-01-02", "10.00", "11.00", "9.00", ["11.00", "11.00", "11.00", "11.00"]),
+    ("2024-01-03", "11.00", "12.10", "9.90", ["12.10", "12.10", "12.10", "12.10"]),
+    ("2024-01-04", "12.10", "13.31", "10.89", ["13.31", "13.31", "13.31", "13.31"]),
+    ("2024-01-05", "13.31", "14.64", "11.98", ["13.80", "14.20", "13.50", "14.00"]),
+    ("2024-01-08", "14.00", "15.40", "12.60", ["14.10", "14.50", "13.90", "14.30"]),
+]
+sessions = []
+bars = []
+for idx, (date_str, _prev, upper, lower, ohlc) in enumerate(days):
+    open_ms = BASE_MS + idx * 86_400_000
+    close_ms = open_ms + 3_600_000
+    sessions.append({
+        "sessionDate": date_str, "openAt": open_ms, "closeAt": close_ms,
+        "rawLower": lower, "rawUpper": upper, "lower": lower, "upper": upper,
+        "rawPriceIncrement": "0.01", "priceIncrement": "0.01",
+        "priceMap": {"scale": "1", "offset": "0", "maxError": "0"},
+        "rawVolume": "100000", "adjustedVolume": "100000",
+        "rawOHLC": ohlc, "adjustedOHLC": ohlc,
+    })
+    ts_ns = close_ms * 1_000_000
+    bars.append(Bar(BT, Price.from_str(ohlc[0]), Price.from_str(ohlc[1]), Price.from_str(ohlc[2]), Price.from_str(ohlc[3]), Quantity.from_str("100000"), ts_ns, ts_ns))
+
+item = {
+    "id": str(IID), "type": "equity", "symbol": "600001_SH", "currency": "CNY", "pricePrecision": 2,
+    "stockCommission": {"rate": "0.0003", "perShare": "0", "minimum": "5", "maximumRate": None},
+    "stock": {
+        "orderSize": {"minimum": 100, "increment": 100, "oddLotSellAll": True},
+        "settlement": {"sellAfterTradingDays": 1},
+        "sessions": sessions,
+        "taxes": [{"effectiveFrom": "2023-08-28", "effectiveUntil": None, "buyRate": "0", "sellRate": "0.0005"}],
+    },
+}
+info = instrument_info(item, allow_short=False)
+instrument = Equity(IID, Symbol("600001_SH"), Currency.from_str("CNY"), 2, Price.from_str("0.01"), 0, 0, lot_size=Quantity.from_str("1"), info=info)
+
+class LimitUpBuyer(Strategy):
+    def __init__(self):
+        super().__init__(StrategyConfig(strategy_id=StrategyId("LIMITUP-001")))
+        self.day = 0
+        self.fills = []
+
+    def on_start(self):
+        self.subscribe_bars(BT)
+
+    def on_bar(self, bar):
+        if not self.fills:
+            order = self.order_factory.market(IID, OrderSide.BUY, Quantity.from_str("100"))
+            self.submit_order(order)
+        self.day += 1
+
+    def on_order_filled(self, event):
+        self.fills.append({"day": self.day, "price": str(event.last_px), "qty": str(event.last_qty)})
+
+engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True), bypass_logging=True))
+engine.add_venue(Venue("SSE"), OmsType.NETTING, AccountType.CASH, [Money.from_str("100000 CNY")],
+                 base_currency=Currency.from_str("CNY"), fee_model=FixedFeeModel(Money.from_str("0 CNY")),
+                 book_type=BookType.L1_MBP, bar_execution=True)
+engine.add_instrument(instrument)
+strat = LimitUpBuyer()
+engine.add_strategy(strat)
+engine.add_data(bars)
+engine.run()
+engine.dispose()
+print(json.dumps({"fills": strat.fills}))
+'''
+    script = tmp_path / "scenario.py"
+    script.write_text(code, encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{root};{root / 'sdk'};{root / 'modules' / 'quant'}"
+    completed = subprocess.run(
+        [str(interpreter()), "-B", str(script), str(tmp_path)],
+        capture_output=True, text=True, timeout=120, env=env,
+    )
+    assert completed.returncode == 0, f"STDOUT:\n{completed.stdout[-2000:]}\nSTDERR:\n{completed.stderr[-3000:]}"
+    res = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert len(res["fills"]) == 1
+    assert res["fills"][0]["day"] >= 3
+    assert float(res["fills"][0]["price"]) > 13.31

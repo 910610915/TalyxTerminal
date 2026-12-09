@@ -267,6 +267,10 @@ item: ModulesChanged
 params: Empty
 item: Activated
 }
+"stream:notifications.banners": {
+params: Empty
+item: InAppBanner
+}
 "stream:settings.changes": {
 params: Empty
 item: SettingsChange
@@ -604,7 +608,7 @@ message: string
 }
 export interface Channel {
 id: string
-kind: ("telegram" | "feishu" | "discord")
+kind: ("telegram" | "feishu" | "discord" | "dingtalk" | "webhook")
 name: string
 enabled: boolean
 revision: number
@@ -612,6 +616,10 @@ revision: number
  * Whether its credentials are stored (they are never read back).
  */
 configured: boolean
+/**
+ * Names of stored credential fields for this channel (never their values).
+ */
+configuredCredentials?: string[]
 settings: {
 [k: string]: string
 }
@@ -632,25 +640,43 @@ operation: "save"
  */
 channelId: (string | null)
 expectedRevision: (number | null)
-kind: ("telegram" | "feishu" | "discord")
+kind: ("telegram" | "feishu" | "discord" | "dingtalk" | "webhook")
 name: string
 enabled: boolean
 settings: ChannelSettings
 /**
- * Left out to keep the stored ones.
+ * Left out to keep stored credentials; when editing the same kind, supplied fields merge onto stored ones.
  */
 credentials?: (ChannelCredentials | null)
+/**
+ * Optional credential fields to remove when editing (secret or headers).
+ */
+clearCredentials?: (("secret" | "headers")[] | null)
 }
 export interface ChannelSettings {
 /**
  * Telegram only: the chat the bot writes to.
  */
 chatId?: (string | null)
+/**
+ * DingTalk only: optional security keyword included in sent messages.
+ */
+keyword?: (string | null)
+/**
+ * Custom webhook only: optional JSON object template using {{title}}, {{body}}, {{text}}, {{producer}}, {{timestamp}}.
+ */
+template?: (string | null)
 }
 export interface ChannelCredentials {
 token?: (string | null)
 webhook?: (string | null)
 secret?: (string | null)
+/**
+ * Custom webhook only: optional HTTP request headers stored in Windows Credential Manager.
+ */
+headers?: ({
+[k: string]: string
+} | null)
 }
 export interface ChannelDelete {
 operation: "delete"
@@ -1092,6 +1118,16 @@ version: number
 export interface Activated {
 id: string
 navigation: Navigation
+}
+export interface InAppBanner {
+id: string
+module: string
+moduleName: string
+workspaceId?: (string | null)
+title: string
+message: string
+createdAt: string
+navigation?: (Navigation | null)
 }
 export interface SettingsChange {
 module: string

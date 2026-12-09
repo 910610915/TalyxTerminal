@@ -58,7 +58,7 @@ Each module opens as a panel. Drag a panel's tab to dock it beside another, spli
 The gear in the top bar opens **Settings**. **Scope** switches between **Global** and **This workspace**: a workspace follows the global value until you change it there, and **Reset to global** undoes that. Settings tied to the machine or shared data (language, start-up, data sources and keys, notification channels) are global only.
 
 - **General**: **Language** (English or 简体中文; the window reloads and keeps unsaved work), **Up color** (**Green up** or **Red up**, for prices, P&L, buy and sell everywhere), **Start TALYX when you sign in**, **Keep the computer awake while work is running**, version and updates.
-- **Notifications**: **Phone channels** for Telegram, Feishu or Discord, with **Send test**. Chart alerts and Agent can send to them.
+- **Notifications**: **Notification channels** (global) for Telegram, Feishu, DingTalk, Discord, or **Custom webhook**, with **Send test**. Custom webhooks support an optional JSON object template (`{{title}}`, `{{body}}`, `{{text}}`, `{{producer}}`, `{{timestamp}}`), custom request headers, and HMAC-SHA256 signing headers (`X-TALYX-Timestamp` and `X-TALYX-Signature`). **In-app notifications** controls the floating top-right notification banner globally or per workspace, including per-module toggles. Chart alerts, Quant, and Agent can notify through them.
 - **External AI**: the calls made by AI apps outside TALYX.
 - Below these, each module's own pages, such as **Market data › Sources** or **Chart › General**.
 
@@ -143,7 +143,7 @@ Chart types include candles, bars, lines, areas, baseline, Heikin Ashi, and Renk
 
 **Watchlists**: several per workspace, with sections, up to 200 instruments each.
 
-**Alerts.** **Alert**, or the **+** by the price scale (**Add alert at this price**). The target is one series or a whole watchlist. Add 1–5 conditions comparing price, indicator outputs, drawings, constants or a script's `alertcondition` (crossing, greater or less than, entering or leaving a channel, moving by an amount or percent within N bars), how often it fires (**Only once**, **Once per bar**, **Once per bar close**, **Once per minute**), an expiration and a message, and **Show popup**, **Play sound** or **Send to phone**. Defaults are in **Settings › Chart › General**.
+**Alerts.** **Alert**, or the **+** by the price scale (**Add alert at this price**). The target is one series or a whole watchlist. Add 1–5 conditions comparing price, indicator outputs, drawings, constants or a script's `alertcondition` (crossing, greater or less than, entering or leaving a channel, moving by an amount or percent within N bars), how often it fires (**Only once**, **Once per bar**, **Once per bar close**, **Once per minute**), an expiration and a message, and **Show popup**, **Play sound** or **Push via channels**. Defaults are in **Settings › Chart › General**.
 
 Alerts take effect immediately, independent of saving. They are watched only while their workspace is open (also in the tray) and only on live bars; time when TALYX was closed is not checked afterwards. An alert keeps the indicator code from when it was created (**Uses an older version** after you change it). History is kept for 90 days.
 
@@ -276,7 +276,7 @@ There is no TALYX account. The installed application keeps everything in `%LOCAL
 
 **Keys** for data sources, AI providers, search and notification channels are kept in Windows Credential Manager, not in files; TALYX only shows whether one is set.
 
-**What leaves your computer**: requests to the data sources you enable (through your Windows proxy settings); the update check to GitHub, if on; your messages and what Agent reads to answer them, to the model provider you chose, and searches to the search service; phone notifications; the contact e-mail sent to the SEC.
+**What leaves your computer**: requests to the data sources you enable (through your Windows proxy settings); the update check to GitHub, if on; your messages and what Agent reads to answer them, to the model provider you chose, and searches to the search service; outbound notification channel deliveries; the contact e-mail sent to the SEC.
 
 **Upgrades** convert your data to the new format and keep it. An older version does not open data written by a newer one; it says so and leaves the data untouched. Uninstalling keeps `Data`; to remove everything, delete that folder and TALYX's entries in Credential Manager.
 

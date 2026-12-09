@@ -2,7 +2,7 @@
 import { t } from "../i18n";
 import {
   createTextWatermark, LineStyle,
-  type IChartApiBase, type IPriceLine, type ISeriesApi, type ISeriesPrimitive, type ITextWatermarkPluginApi, type SeriesType,
+  type IChartApiBase, type IPriceLine, type IPrimitivePaneRenderer, type IPrimitivePaneView, type ISeriesApi, type ISeriesPrimitive, type ITextWatermarkPluginApi, type SeriesType,
 } from "lightweight-charts";
 import { tokenValue } from "@talyx/sdk";
 import type { Bars } from "./bars";
@@ -14,10 +14,21 @@ import { DrawingLayer } from "./drawingLayer";
 import { countdownText } from "./countdown";
 import { PriceLabels, lastValueLabel, type PriceLabel, type SeriesLabels } from "./priceLabels";
 import { MEASURED_SCALE, type ScaleSide } from "./chartViewScale";
+import type { AlertLine } from "./alertLines";
 import type { GeometryBar } from "../drawings/types";
 
 export interface AlertLook { color?: string; width?: number; style?: "solid" | "dashed" | "dotted" }
 const ALERT_STYLES = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted } as const;
+
+/** Zero-draw series primitive that notifies DOM overlays only when Lightweight Charts paints the main pane. */
+class PaintHookPrimitive implements ISeriesPrimitive<number> {
+  private readonly view: IPrimitivePaneView;
+  constructor(notify: () => void) {
+    const renderer: IPrimitivePaneRenderer = { draw: () => { notify(); } };
+    this.view = { zOrder: () => "bottom", renderer: () => renderer };
+  }
+  paneViews(): readonly IPrimitivePaneView[] { return [this.view]; }
+}
 
 export interface OverlayManagerHost {
   chart: IChartApiBase<number>;
@@ -40,22 +51,50 @@ export class ChartOverlayManager {
   private mainLabels: SeriesLabels;
   private drawingLayers: { layer: DrawingLayer; host: ISeriesApi<SeriesType, number> | null }[] = [];
   private readonly mainPrimitives = new Set<ISeriesPrimitive<number>>();
-  private geometry: { count: number; close: number; bars: GeometryBar[] } | null = null;
+  private readonly paintListeners = new Set<() => void>();
+  private readonly paintHook: PaintHookPrimitive;
+  private geometry: {
+    count: number;
+    firstTime: number | undefined;
+    lastTime: number | undefined;
+    high: number | undefined;
+    low: number | undefined;
+    close: number | undefined;
+    volume: number | null | undefined;
+    bars: GeometryBar[];
+  } | null = null;
   private closeTime: number | null = null;
   private watermark: ITextWatermarkPluginApi<number> | null = null;
   private watermarkText: string | null = null;
   private lastPrice = { label: true, line: true };
   private alertLook: AlertLook = {};
-  private alertPrices: number[] = [];
+  /** The alert lines drawn: one per active price level, with the alert each belongs to. */
+  private alertData: AlertLine[] = [];
   private alertLines: IPriceLine[] = [];
 
   constructor(private readonly host: OverlayManagerHost, colors: ChartColors) {
+    this.paintHook = new PaintHookPrimitive(() => this.notifyPaint());
     this.labels = new PriceLabels(colors.fontSize, colors.font, {
       visibleFrom: () => this.host.chart.timeScale().getVisibleLogicalRange()?.from ?? null,
       side: () => this.host.getSide(),
       measure: series => (series.options().priceScaleId === MEASURED_SCALE ? this.host.getMain() : series),
     });
     this.mainLabels = this.labels.attach(this.host.getMain(), this.mainLabelsOf, true);
+  }
+
+  /** Subscribe to main-pane paint/layout events (pan, zoom, price-scale drag, bar update, alert change, resize). */
+  onPaint(listener: () => void): () => void {
+    const first = this.paintListeners.size === 0;
+    this.paintListeners.add(listener);
+    if (first) this.attachMainPrimitive(this.paintHook);
+    return () => {
+      if (!this.paintListeners.delete(listener)) return;
+      if (this.paintListeners.size === 0) this.detachMainPrimitive(this.paintHook);
+    };
+  }
+
+  notifyPaint(): void {
+    for (const listener of this.paintListeners) listener();
   }
 
   isLastPriceLineVisible(): boolean { return this.lastPrice.line; }
@@ -79,10 +118,11 @@ export class ChartOverlayManager {
   afterReplaceMain(): void {
     // Price lines went with the old series.
     this.alertLines = [];
-    this.setAlertLines(this.alertPrices);
+    this.setAlertLines(this.alertData);
     this.attachDrawingLayers();
     const main = this.host.getMain();
     for (const primitive of this.mainPrimitives) main.attachPrimitive(primitive);
+    this.notifyPaint();
   }
 
   /** Attach a canvas primitive (footprint, heatmap, event marks) to the main series so it survives type/style rebuilds. */
@@ -136,12 +176,23 @@ export class ChartOverlayManager {
 
   /** Bars as objects for drawings that read them; rebuilt only when the bars changed. */
   private geometryBars(): GeometryBar[] {
-    const bars = this.host.getBars(), count = bars.time.length, close = bars.close[count - 1];
-    if (this.geometry && this.geometry.count === count && this.geometry.close === close) return this.geometry.bars;
+    const bars = this.host.getBars(), count = bars.time.length;
+    const firstTime = bars.time[0], lastTime = bars.time[count - 1];
+    const high = bars.high[count - 1], low = bars.low[count - 1], close = bars.close[count - 1], volume = bars.volume[count - 1];
+    if (
+      this.geometry
+      && this.geometry.count === count
+      && this.geometry.firstTime === firstTime
+      && this.geometry.lastTime === lastTime
+      && this.geometry.high === high
+      && this.geometry.low === low
+      && this.geometry.close === close
+      && this.geometry.volume === volume
+    ) return this.geometry.bars;
     const list = bars.time.map((time, index) => ({
       time, open: bars.open[index], high: bars.high[index], low: bars.low[index], close: bars.close[index], volume: bars.volume[index],
     }));
-    this.geometry = { count, close, bars: list };
+    this.geometry = { count, firstTime, lastTime, high, low, close, volume, bars: list };
     return list;
   }
 
@@ -168,26 +219,59 @@ export class ChartOverlayManager {
   }
 
   /** The prices active alerts on this symbol watch (TradingView draws each as a dashed line with its label on the scale). */
-  setAlertLines(prices: number[]): void {
-    this.alertPrices = prices;
+  setAlertLines(lines: AlertLine[]): void {
+    this.alertData = lines;
     const main = this.host.getMain();
     for (const line of this.alertLines) main.removePriceLine(line);
     const { color, width, style } = this.alertLook;
-    this.alertLines = prices.map(price => main.createPriceLine({
-      price,
+    this.alertLines = lines.map(line => main.createPriceLine({
+      price: line.price,
       color: color ?? this.host.getColors().accent,
       lineWidth: (width ?? 1) as 1,
       lineStyle: ALERT_STYLES[style ?? "dashed"],
       axisLabelVisible: false,
       title: t("Alert"),
     }));
+    this.mainLabels.update();
+    this.notifyPaint();
   }
+
+  /** Where each alert line is in the price pane (its y), for the settings button beside its price label. Each line has
+      its own key: one alert can have a line at each of its values. */
+  alertLinePositions(): { key: string; alertId: string; y: number | null }[] {
+    return this.alertData.map(line => ({ key: line.key, alertId: line.alertId, y: this.host.getMain().priceToCoordinate(line.price) }));
+  }
+
+  /** The draggable alert line within `grab` pixels of a y in the price pane. */
+  alertLineNear(y: number, grab: number): AlertLine | null {
+    let found: AlertLine | null = null, nearest = grab;
+    for (const line of this.alertData) {
+      if (!line.draggable) continue;
+      const at = this.host.getMain().priceToCoordinate(line.price);
+      if (at === null) continue;
+      const distance = Math.abs(at - y);
+      if (distance <= nearest) { nearest = distance; found = line; }
+    }
+    return found;
+  }
+
+  /** A line being dragged: the line and its price line move, the label with them; nothing reaches the document yet. */
+  previewAlertPrice(key: string, price: number): void {
+    const index = this.alertData.findIndex(line => line.key === key);
+    if (index < 0) return;
+    this.alertData = this.alertData.map((line, at) => at === index ? { ...line, price } : line);
+    this.alertLines[index]?.applyOptions({ price });
+    this.mainLabels.update();
+    this.notifyPaint();
+  }
+
+  hasAlertLine(key: string): boolean { return this.alertData.some(line => line.key === key); }
 
   /** Chart settings › Alerts: the alert lines' colour, width and style. */
   setAlertLook(look: AlertLook): void {
     if (JSON.stringify(look) === JSON.stringify(this.alertLook)) return;
     this.alertLook = look;
-    this.setAlertLines(this.alertPrices);
+    this.setAlertLines(this.alertData);
   }
 
   /** Chart settings › Scales and lines: the main series' last price label on the scale and its line across the chart. */
@@ -208,7 +292,7 @@ export class ChartOverlayManager {
       last[0].under = { text: countdownText(closeTime - Date.now()) };
     }
     const alert = this.alertLook.color ?? colors.accent;
-    return [...last, ...this.alertPrices.map(price => ({ price, color: alert }))];
+    return [...last, ...this.alertData.map(line => ({ price: line.price, color: alert }))];
   };
 
   /** The symbol and interval drawn faintly in the middle of the price pane (Canvas › Watermark), or none. */

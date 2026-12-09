@@ -1,4 +1,4 @@
-"""Phase 2 dynamic acceptance probes driven by module contracts and runtime catalogs.
+"""Generic declaration-driven acceptance probes driven by module contracts and runtime catalogs.
 
 Strictly separates:
 - ``run_contract_probes``: 100% generic platform-level check (zero hardcoded module names).
@@ -294,7 +294,7 @@ async def run_catalog_sweep(port: int, workspace_id: str, expected: dict[str, An
                     "data": {
                         "symbols": ["binance:BTCUSDT"],
                         "timeframe": "1d",
-                        "start": expected["aaplStart"],
+                        "start": expected["windowStart"],
                     },
                 },
             )
@@ -339,7 +339,7 @@ async def run_catalog_sweep(port: int, workspace_id: str, expected: dict[str, An
                 {
                     "mode": mode,
                     "presetId": preset_id,
-                    "asOf": expected["aaplEnd"],
+                    "asOf": expected["windowEnd"],
                     "fill": "none",
                 },
             )

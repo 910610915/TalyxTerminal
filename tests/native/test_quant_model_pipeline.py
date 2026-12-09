@@ -895,7 +895,7 @@ def test_every_figure_reads_out_like_the_draft(s_bars):
     figures = figures_of(output)
     expected = {
         "model.windows.each": {"names": ["Validation", "Test"], "format": "%{y:+.4f}"},
-        "model.windows.valid-test": {"names": ["Validation Rank IC", "Test Rank IC"], "format": "%{y:+.4f}"},
+        "model.windows.valid-test": {"names": ["Validation rank IC", "Test rank IC"], "format": "%{y:+.4f}"},
         "model.windows.importance": {"names": ["Share", "Rank among these"], "format": None},
         "model.returns.ls-cumulative": {"names": ["Long–short", "Long–average", "L–S net"], "format": "%{y:+.1%}"},
         "model.returns.group-mean": {"names": [], "format": "bps"},
@@ -920,9 +920,6 @@ def test_every_figure_reads_out_like_the_draft(s_bars):
         assert all(name in text for name in rule["names"]), (key, text[:400])
         assert rule["format"] is None or rule["format"] in text or rule["format"] == "bps", (key, rule["format"], text[:400])
         assert all(trace.get("hovertemplate") for trace in figures[key]["data"]), key
-    # a day's values are drawn when the Values tab asks for that day, not with the run: the name, then its prediction (+2 places) and what came later (+%)
-    source = (QUANT / "native" / "model_run.py").read_text(encoding="utf-8")
-    assert '"%{text}<br>Prediction %{customdata[0]:+.2f}<br>Realised %{customdata[1]:+.1%}<extra></extra>"' in source.split("def values_figure", 1)[1]
 
 
 def test_three_new_figures_exist(s_bars):
@@ -1072,6 +1069,7 @@ def test_a_warm_process_gives_the_same_values_and_builds_the_inputs_once(bars):
         assert before["ok"] and after["ok"] and before["rows"], before
         assert before["rows"] == after["rows"] and before["date"] == after["date"] and before["window"] == after["window"], "the same numbers, warm or not"
         assert before["stats"] == after["stats"] and before["figure"] == after["figure"] and before["basis"] == after["basis"]
+        assert before["figure"]["data"][0]["hovertemplate"] == "%{text}<br>Prediction %{customdata[0]:+.2f}<br>Realised %{customdata[1]:+.1%}<extra></extra>"
         assert before["rows"][0]["contributions"], "contributions come with the day"
     lines = [json.loads(line) for line in (warm / "progress.jsonl").read_text(encoding="utf-8").splitlines()]
     built = [line for line in lines if line["stage"] == "inputs" and line["state"] == "running"]

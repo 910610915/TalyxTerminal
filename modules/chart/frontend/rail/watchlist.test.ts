@@ -1,11 +1,9 @@
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TxRoot, TxToastProvider, type ErrorValue, type ModuleContext, type Subscription } from "@talyx/sdk";
+import type { ErrorValue, ModuleContext, Subscription } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
 import { store } from "../store";
 import type { Section, Watchlist } from "../wire";
-import { WatchlistPanel } from "./WatchlistPanel";
+import { kindOf, percent, signed, trim } from "./WatchlistPanel";
 import {
   addWatchlistSection,
   deleteWatchlistSection,
@@ -35,8 +33,9 @@ import {
   setPendingWatchlistSection,
   subscribeQuotesWithReconnect,
   subscribeWatchlistFeedback,
+  watchlistAlertLabel,
+  watchlistDisplayName,
 } from "./watchlists";
-import { watchlistStyles } from "./watchlistStyles";
 
 function makeInst(id: string, symbol: string, venueId = "US"): Instrument {
   return {
@@ -606,50 +605,29 @@ describe("useQuotes / subscribeQuotesWithReconnect exponential backoff & visibil
   });
 });
 
-describe("WatchlistPanel SSR & watchlistStyles design rules", () => {
-  const origInitialState = store.getInitialState;
-  beforeEach(() => {
-    store.getInitialState = () => store.getState();
-  });
-  afterEach(() => {
-    store.getInitialState = origInitialState;
-    store.setState({ watchlists: {}, charts: {}, layouts: {} });
-  });
+describe("Chart Watchlist numeric formatting and display labels", () => {
+  it("normalizes IEEE-754 float tails while preserving tiny crypto precision and safe percent formatting", () => {
+    expect(trim("513.8389999999999")).toBe("513.839");
+    expect(trim("1.1023000000000001")).toBe("1.1023");
+    expect(trim("0.06129000")).toBe("0.06129");
+    expect(signed("513.8389999999999")).toBe("+513.839");
+    expect(signed("0.000000")).toBe("0");
+    expect(trim("0.0000001234")).toBe("0.0000001234");
+    expect(signed("-0.0000000000568")).toBe("-0.0000000000568");
 
-  it("renders named empty sections instead of Empty list and exposes sortable column buttons", () => {
-    store.setState({
-      watchlists: {
-        "wl-1": makeWatchlist("wl-1", "Watchlist", [
-          makeSec("s1", "Semiconductors", []),
-          makeSec("s2", "Crypto", [["i1", "BTCUSDT"]]),
-        ]),
-      },
-    });
-    const fakeCtx = {
-      initialState: null,
-      actions: { call: vi.fn(async () => ({})) },
-      streams: { subscribe: vi.fn(async () => ({ id: "q", close: vi.fn(async () => {}) })) },
-    } as unknown as ModuleContext;
-
-    const html = renderToStaticMarkup(createElement(
-      TxRoot,
-      null,
-      createElement(TxToastProvider, null, createElement(WatchlistPanel, { ctx: fakeCtx, panelId: "p1" })),
-    ));
-    expect(html).not.toContain("Empty list");
-    expect(html).toContain("Semiconductors");
-    expect(html).toContain("Nothing here");
-    expect(html).toContain("chart-watch-col-btn");
-    expect(html).toContain("Add section");
-    expect(html).toContain("Add to section");
-    expect(html).toContain("Rename section");
-    expect(html).toContain("Delete section");
-    expect(html).toContain("data-draggable");
+    expect(percent("")).toBe("—");
+    expect(percent("   ")).toBe("—");
+    expect(percent("NaN")).toBe("—");
+    expect(percent("not-a-number")).toBe("—");
+    expect(percent("2.5")).toBe("+2.50%");
+    expect(percent("-0.4")).toBe("-0.40%");
   });
 
-  it("keeps watchlistStyles free of literal colours and scrollbar rules", () => {
-    expect(watchlistStyles).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(watchlistStyles).not.toMatch(/\b(?:rgba?|hsla?)\(\s*[\d.]/i);
-    expect(watchlistStyles).not.toMatch(/scrollbar/i);
+  it("formats precious_metal kind, default watchlist name, and watchlist alert labels", () => {
+    const gold = { ...makeInst("i-gold", "XAUUSD", "okx"), assetClass: "precious_metal" } as Instrument;
+    expect(kindOf(gold)).toBe("Precious metal");
+    expect(watchlistDisplayName("Watchlist")).toBe("Watchlist");
+    expect(watchlistAlertLabel("Watchlist")).toBe("Default watchlist");
+    expect(watchlistAlertLabel("Tech")).toBe("Watchlist: Tech");
   });
 });

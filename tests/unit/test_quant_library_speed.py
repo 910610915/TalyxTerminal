@@ -6,9 +6,12 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 from fastapi import APIRouter
 
 from tests.unit.quant_library_fakes import DAY, build, close_of, factor_spec
+
+pytestmark = pytest.mark.timing
 
 NAMES, DAYS = 500, 2000
 STALL = 0.15  # the longest the loop may go without running another task

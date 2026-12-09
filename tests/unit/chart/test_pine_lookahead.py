@@ -10,8 +10,12 @@ import asyncio
 import math
 import random
 
+import pytest
+
 from modules.chart.backend.pine.engine import PineEngine
 from tests.unit.chart.test_pine_engine import SYMINFO, Collector, columns, project, run
+
+pytestmark = pytest.mark.slow
 
 HOUR, DAY = 3_600_000, 86_400_000
 START = 19676 * DAY  # a UTC midnight

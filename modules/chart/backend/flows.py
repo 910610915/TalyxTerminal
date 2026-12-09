@@ -51,6 +51,8 @@ def bars_item(feed, op: str, start: int, end: int | None = None, replay: bool = 
     if op == "replace":
         item.update(priceFormat=feed.price_format, hasMoreBefore=feed.has_more_before,
                     limitReached=feed.limit_reached)
+        if not feed.raw.whole.is_set():
+            item["partial"] = True
         if feed.projected and feed.spec is not None:
             item["boxSize"] = feed.spec.box_size
     return item

@@ -1219,5 +1219,11 @@
   "•••••••••••••••• (set)": "••••••••••••••••（已设置）",
   "Binance subscription failed": "Binance 订阅失败",
   "MetaTrader 5 lost connection to the broker server": "MetaTrader 5 与券商服务器断开连接",
-  "OKX subscription failed": "OKX 订阅失败"
+  "OKX subscription failed": "OKX 订阅失败",
+  "Fugle": "Fugle",
+  "Fugle API key": "Fugle API 密钥",
+  "Fugle needs an API key in its settings": "请在设置中填写 Fugle 的 API 密钥",
+  "Fugle gives daily and 1/3/5/10/15/30 minute bars (asked {kind} {timeframe})": "Fugle 仅提供日线和 1/3/5/10/15/30 分钟 K 线（请求的是 {kind} {timeframe}）",
+  "Fugle's {timeframe} bar at {times} is off the {calendar} bar times": "Fugle 的 {timeframe} K 线（{times}）不在 {calendar} 的 K 线时间网格上",
+  "Taiwan": "台股"
 }

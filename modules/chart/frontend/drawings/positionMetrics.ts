@@ -21,6 +21,8 @@ export function positionUnits(instrument?:PositionInstrument): PositionUnits {
 export interface PositionMetrics {
   entry:number; target:number; stop:number; reward:number; risk:number; rewardRisk:number|null;
   riskAmount:number|null; quantity:number|null; profit:number|null; loss:number|null;
+  /** Entry notional value: entry × quantity × pointValue × lotSize, in the quote currency. */
+  cost:number|null;
   targetBalance:number|null; stopBalance:number|null;
 }
 export function positionMetrics(type:"long_position"|"short_position",points:readonly OverlayPoint[],settings?:OverlaySettings,pointValue?:number|null):PositionMetrics {
@@ -38,5 +40,7 @@ export function positionMetrics(type:"long_position"|"short_position",points:rea
   }
   const profit=quantity===null||pointValue==null?null:reward*quantity*pointValue*lot;
   const loss=quantity===null||pointValue==null?null:risk*quantity*pointValue*lot;
-  return {entry,target,stop,reward,risk,rewardRisk:risk>0?reward/risk:null,riskAmount,quantity,profit,loss,targetBalance:account!==undefined&&profit!==null?account+profit:null,stopBalance:account!==undefined&&loss!==null?account-loss:null};
+  // Notional value opened by the position, using the same sized quantity as profit/loss.
+  const cost=quantity===null||pointValue==null?null:entry*quantity*pointValue*lot;
+  return {entry,target,stop,reward,risk,rewardRisk:risk>0?reward/risk:null,riskAmount,quantity,profit,loss,cost,targetBalance:account!==undefined&&profit!==null?account+profit:null,stopBalance:account!==undefined&&loss!==null?account-loss:null};
 }

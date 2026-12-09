@@ -175,6 +175,7 @@ export function marketLabel(venue: string): string {
   if (venue === "CN") return t("A-shares");
   if (venue === "US") return t("US");
   if (venue === "HK") return t("HK");
+  if (venue === "TW") return t("Taiwan");
   if (venue === "FX") return t("FX and metals");
   if (venue === "COIN" || venue.toLowerCase() === "coin") return t.c("market", "Crypto");
   const low = venue.toLowerCase();
@@ -272,6 +273,7 @@ export function marketOfVenue(venueId: string): string {
   if (venueId === "CN") return "cn";
   if (venueId === "US") return "us";
   if (venueId === "HK") return "hk";
+  if (venueId === "TW") return "tw";
   if (venueId === "FX" || venueId.startsWith("mt5:")) return "fx";
   return "crypto";
 }

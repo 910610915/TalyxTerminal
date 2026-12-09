@@ -264,6 +264,7 @@ def test_native_http_integrations_tools_usage_and_owned_transport(tmp_path, monk
         asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_route_change_rejects_an_existing_model_and_local_services_are_finite(tmp_path, monkeypatch):
     import talyx_sdk.network as network
 

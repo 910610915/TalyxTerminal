@@ -1,18 +1,18 @@
 /* Home (output/home-mockups/v8 A): the time at the top left, two glass cards along the bottom, the stone moving behind
    them. Values are --tx-* tokens; Home's own sizes are the local --talyx-home-* below. */
 #talyx-layout-manager-candidate .talyx-home {
-  --talyx-home-pad-top: clamp(26px, 4.4vh, 52px);
-  --talyx-home-pad-side: clamp(40px, 4.4vw, 80px);
-  --talyx-home-pad-bottom: clamp(30px, 5vh, 64px);
-  --talyx-home-clock-width: min(500px, 40vw);
-  --talyx-home-hm: clamp(64px, 10.5vh, 92px);
+  --talyx-home-pad-top: clamp(14px, calc(4.4vh / var(--tx-ui-scale, 1)), 52px);
+  --talyx-home-pad-side: clamp(24px, calc(4.4vw / var(--tx-ui-scale, 1)), 80px);
+  --talyx-home-pad-bottom: clamp(16px, calc(5vh / var(--tx-ui-scale, 1)), 64px);
+  --talyx-home-clock-width: min(500px, max(360px, calc(40vw / var(--tx-ui-scale, 1))));
+  --talyx-home-hm: clamp(48px, calc(10.5vh / var(--tx-ui-scale, 1)), 92px);
   --talyx-home-sec: 20px;
   --talyx-home-date: 15px;
-  --talyx-home-city-time: clamp(18px, 2.8vh, 22px);
-  --talyx-home-zones-gap: clamp(12px, 2.2vh, 20px);
-  --talyx-home-zones-top: clamp(16px, 2.8vh, 26px);
-  --talyx-home-zones-pad: clamp(14px, 2.4vh, 20px);
-  --talyx-home-cards-height: clamp(270px, 45vh, 470px);
+  --talyx-home-city-time: clamp(18px, calc(2.8vh / var(--tx-ui-scale, 1)), 22px);
+  --talyx-home-zones-gap: clamp(8px, calc(2.2vh / var(--tx-ui-scale, 1)), 20px);
+  --talyx-home-zones-top: clamp(10px, calc(2.8vh / var(--tx-ui-scale, 1)), 26px);
+  --talyx-home-zones-pad: clamp(10px, calc(2.4vh / var(--tx-ui-scale, 1)), 20px);
+  --talyx-home-cards-height: clamp(180px, calc(45vh / var(--tx-ui-scale, 1)), 470px);
   --talyx-home-card-radius: 18px;
   --talyx-home-head-height: 46px;
   --talyx-home-name: 20px;
@@ -38,10 +38,12 @@
   flex-direction: column;
   justify-content: space-between;
   gap: var(--tx-space-4);
-  height: 100dvh;
+  /* The dev preview's CSS layout zoom leaves viewport units unscaled; the window itself has no such gap. */
+  height: calc(100dvh / var(--tx-ui-scale, 1));
   box-sizing: border-box;
   padding: calc(var(--tx-topbar-height) + var(--talyx-home-pad-top)) var(--talyx-home-pad-side) var(--talyx-home-pad-bottom);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   font-family: var(--tx-font);
   color: var(--tx-text);
 }
@@ -120,7 +122,7 @@
   .talyx-launcher-scene, .talyx-launcher-crosshair { transition: none; }
 }
 #talyx-layout-manager-candidate .talyx-home-launcher:hover { border-color: var(--tx-white-16); }
-.talyx-home-cards { flex: none; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr); gap: var(--tx-space-5); height: var(--talyx-home-cards-height); }
+.talyx-home-cards { flex: 0 1 auto; min-height: 180px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--tx-space-5); height: var(--talyx-home-cards-height); }
 #talyx-layout-manager-candidate .talyx-home-card {
   position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
   border-radius: var(--talyx-home-card-radius);
@@ -226,7 +228,7 @@
     --talyx-home-pad-top: var(--tx-space-5);
     --talyx-home-pad-bottom: var(--tx-space-5);
     --talyx-home-clock-width: 100%;
-    --talyx-home-hm: clamp(44px, 11vw, 68px);
+    --talyx-home-hm: clamp(44px, calc(11vw / var(--tx-ui-scale, 1)), 68px);
     --talyx-home-cards-height: auto;
     justify-content: flex-start;
     gap: var(--tx-space-6);
@@ -242,7 +244,6 @@
 /* The clock and the two market lists share the space above the launcher cards. */
 .talyx-home-top { display: grid; grid-template-columns: var(--talyx-home-clock-width) minmax(0, 1fr); gap: var(--tx-space-5); flex: 1 0 auto; min-height: 222px; }
 .talyx-home-clock { align-self: start; }
-.talyx-home-cards { flex-shrink: 0; }
 .talyx-home-rankings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr); gap: var(--tx-space-2); min-width: 0; min-height: 0; }
 #talyx-layout-manager-candidate .talyx-home-card.talyx-home-rank { container-type: inline-size; padding: 0 var(--tx-space-3) var(--tx-space-2); }
 .talyx-rank-head, .talyx-rank-row { display: flex; align-items: center; gap: var(--tx-space-3); font-variant-numeric: tabular-nums; }

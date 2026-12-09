@@ -1,10 +1,13 @@
-import { t } from "../i18n";
+﻿import { t } from "../i18n";
 /* A Chart panel is one TradingView layout: one top bar, the drawing toolbar on the left, the charts edge to edge, the
    right rail, the bottom bar; separators are 1px lines. The one overlay a panel has open is rendered here. */
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { ModuleContext } from "@talyx/sdk";
 import { chartEntry, openOverlay, setLayout, setUi, store, undo, useStore, chartAction } from "../store";
 import { ChartCell } from "../chart/ChartCell";
+import { FavoriteTools } from "../chart/FavoriteTools";
+import { watchWheelZoom } from "../chart/wheelZoomSetting";
+import { DEFAULT_WHEEL_ZOOM } from "../engine/ChartView";
 import type { ChartBinding, BindingEvents } from "../chart/binding";
 import { arrangement } from "../chart/layouts";
 import { useInstrumentCapabilities } from "../chart/capabilities";
@@ -24,6 +27,7 @@ const SHORTCUT_TOOLS = Object.fromEntries(Object.entries(TOOL_SHORTCUTS).map(([t
 export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const layout = useStore(state => state.layouts[panelId]);
   const bindings = useRef(new Map<string, ChartBinding>()).current;
+  const wheelZoomRef = useRef(DEFAULT_WHEEL_ZOOM);
   const syncing = useRef(false);
   const current = useRef(layout);
   current.current = layout;
@@ -36,11 +40,11 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
     chartMenu: (x, y, price) => setMenu({ chartId, x, y, price }),
     scaleMenu: (x, y) => setMenu({ chartId, x, y, scale: true }),
     toolDone: () => { if (!store.getState().ui[panelId].keepDrawing) setUi(panelId, { tool: null }); },
-    crosshair: time => {
+    crosshair: sync => {
       if (syncing.current || !current.current.sync.crosshair) return;
       syncing.current = true;
       try {
-        for (const [id, binding] of bindings) if (id !== chartId) binding.view?.showCrosshairAt(time);
+        for (const [id, binding] of bindings) if (id !== chartId) binding.syncCrosshair(sync);
       } finally {
         syncing.current = false;
       }
@@ -61,6 +65,10 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
     },
   }), []);
   const document = useStore(state => state.charts[layout.active]?.chart?.document);
+  useEffect(() => {
+    if (layout.sync.crosshair) return;
+    for (const binding of bindings.values()) binding.syncCrosshair(null);
+  }, [layout.sync.crosshair, bindings]);
   const workspaceError = useStore(state => state.workspaceError);
   const domOpen = useStore(state => Boolean(state.ui[panelId]?.dom));
   const caps = useInstrumentCapabilities(ctx, document?.instrument.instrumentId);
@@ -68,6 +76,11 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
   useEffect(() => {
     if (domOpen && domUnsupported) setUi(panelId, { dom: false });
   }, [panelId, domOpen, domUnsupported]);
+  // Chart setting for wheel zoom sensitivity (Settings → Chart): every chart in this panel follows it.
+  useEffect(() => watchWheelZoom(ctx, value => {
+    wheelZoomRef.current = value;
+    for (const binding of bindings.values()) binding.setWheelZoom(value);
+  }), [ctx, bindings]);
   // The current view: the active chart's symbol, timeframe and visible range; refreshed before Agent reads it.
   useEffect(() => {
     if (!document) return;
@@ -157,10 +170,11 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
                   active={chartId === layout.active}
                   showActiveBorder={layout.charts.length > 1 && chartId === layout.active}
                   onActivate={() => { if (current.current.active !== chartId) setLayout(panelId, value => ({ ...value, active: chartId })); }}
-                  events={events(chartId)} bindings={bindings}
+                  events={events(chartId)} bindings={bindings} initialWheelZoom={wheelZoomRef.current}
                   onJumpToLatest={() => jumpToLatest(chartId)}
                   onIndicatorSettings={(id, indicatorId) => openOverlay(panelId, { kind: "indicatorSettings", chartId: id, indicatorId })} />
               </div>)}
+              <FavoriteTools panelId={panelId} />
             </div>
             {domOpen && !domUnsupported && <DomPanel ctx={ctx} panelId={panelId} chartId={layout.active} />}
           </div>

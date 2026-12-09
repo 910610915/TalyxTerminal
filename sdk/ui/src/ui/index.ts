@@ -11,10 +11,10 @@ export { createViewUnavailable } from "./unavailable";
 export {
   TxAlert, TxButton, TxCheckbox, TxColorInput, TxDetails, TxDialog, TxDisclosure, TxEmpty, TxField, TxIconButton, TxInput,
   TxContextMenu, TxMenu, TxPanel, TxPopover, TxProgress, TxRoot, TxRow, TxSegmented, TxSelect, TxSheet, TxSkeleton,
-  TxStatus, TxSwitch, TxTable, TxTabs, TxTd, TxTextarea, TxTh, TxToastProvider, TxTooltip, TxFieldLayout,
+  TxSlider, TxStatus, TxSwitch, TxTable, TxTabs, TxTd, TxTextarea, TxTh, TxToastProvider, TxTooltip, TxFieldLayout,
   TxTooltipProvider, useTxToast, TxSettingsGroup, TxSettingsNote, TxSettingsPage,
   type TxButtonProps, type TxCheckboxProps, type TxEmptyProps, type TxFieldProps, type TxIconButtonProps,
-  type TxContextMenuProps, type TxInputProps, type TxColorInputProps, type TxMenuItem, type TxPopoverProps, type TxSearchProps, type TxSegmentedProps, type TxSwitchProps,
+  type TxContextMenuProps, type TxInputProps, type TxColorInputProps, type TxMenuItem, type TxPopoverProps, type TxSearchProps, type TxSegmentedProps, type TxSliderProps, type TxSwitchProps,
   type TxTabsProps, type TxToastOptions, type TxOverlaySize, type TxDensity,
 } from "./components";
 export { TxSearch } from "./components";

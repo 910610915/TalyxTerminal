@@ -2,7 +2,10 @@
    event marks, workspace lock/sync fixes, and watchlist reconnect. */
 import { describe, expect, it, vi } from "vitest";
 import type { ModuleContext } from "@talyx/sdk";
+import type { Instrument } from "@talyx/vocab";
 import { post } from "./api";
+import { DomController } from "./chart/domController";
+import { isFootprintSupportedForInstrument } from "./chart/footprintController";
 import { isChartWatchlistEligible, MAX_CHART_WATCHLIST_MEMBERS, watchlistMemberCount } from "./rail/watchlists";
 import {
   ensureInstrumentCapabilities,
@@ -32,21 +35,26 @@ import {
   resolveFootprintCandleRange,
   type FootprintBarData,
 } from "./engine/orderFlowPrimitives";
+import { resolveVisibleFootprintBaseStep } from "./engine/footprintPrimitive";
+import { buildHeatmapColumns } from "./engine/heatmapPrimitive";
 import {
   computeAnchoredRange,
   computeWheelRange,
   FOOTPRINT_DEFAULT_SPACING,
   FOOTPRINT_MIN_INITIAL_SPACING,
   footprintInitialSpacing,
+  type ChartView,
 } from "./engine/ChartView";
 import { chartColorsWith } from "./engine/theme";
 import { TimeMap, logicalToX } from "./engine/timeMap";
 import {
   bucketEventsToBars,
+  clusterVisibleBadges,
   isMacroEventsEnabled,
   macroProviderMatchesLanguage,
   relevantEconomiesForInstrument,
   type ChartEventItem,
+  type StandingBadge,
 } from "./engine/eventMarksPrimitive";
 import {
   eventProviderLabel,
@@ -62,7 +70,7 @@ import { formatConditionSourceLabel } from "./panel/conditions";
 import { initialLayout, parseTarget } from "./module";
 import { DEFAULT_FAVORITES, store, switchSymbol, toggleChartLock, watchWorkspace, type ChartEntry, type Layout } from "./store";
 import { ChartFeed } from "./feed";
-import type { ChartState, Watchlist } from "./wire";
+import type { ChartDocument, ChartState, Watchlist } from "./wire";
 
 function fakeWatchlist(id: string, count: number): Watchlist {
   return {
@@ -1458,5 +1466,292 @@ describe("Chart order flow & v0.3.0 rework frontend", () => {
     expect(formatEventDateTime("2026-12-04T13:30:00Z", "UTC+8")).toBe("2026-12-04 21:30");
     expect(formatEventDateTime("2026-12-04T13:30:00Z", "America/New_York")).toBe("2026-12-04 08:30");
     expect(formatEventDateTime("2026-12-04", "Asia/Shanghai")).toBe("2026-12-04");
+  });
+
+  it("clusters dense visible event badges and formats YoY values", () => {
+    const badge = (id: string, barTime: number): StandingBadge => ({
+      key: `D:${barTime}`,
+      barTime,
+      mark: "D",
+      events: [{ id, kind: "action", mark: "D", title: `Div ${id}`, time: new Date(barTime).toISOString(), importance: 1, provider: "market" } as StandingBadge["events"][number]],
+    });
+    const clustered = clusterVisibleBadges([
+      { badge: badge("d1", 1000), x: 100 },
+      { badge: badge("d2", 2000), x: 106 },
+      { badge: badge("d3", 3000), x: 112 },
+      { badge: badge("d4", 4000), x: 200 },
+    ], 16);
+    expect(clustered).toHaveLength(2);
+    expect(clustered[0].events.map(e => e.id)).toEqual(["d1", "d2", "d3"]);
+    expect(clustered[0].barCount).toBe(3);
+    expect(clustered[1].events.map(e => e.id)).toEqual(["d4"]);
+    expect(clustered[1].barCount).toBe(1);
+
+    expect(fmtYoY(12.34)).toBe("+12.3% YoY");
+    expect(fmtYoY(-4.5)).toBe("-4.5% YoY");
+  });
+});
+
+describe("OrderFlowController, DomController, Heatmap, and Footprint regressions", () => {
+  function fakeInstrument(overrides: Partial<Instrument> = {}): Instrument {
+    return {
+      identityVersion: 1,
+      instrumentId: "vi1_okx_btc_usdt",
+      venueId: "okx",
+      symbol: "BTC/USDT",
+      displaySymbol: "BTCUSDT",
+      marketType: "spot",
+      assetClass: "crypto",
+      calendarId: "24_7",
+      adjustmentEligible: false,
+      ...overrides,
+    } as Instrument;
+  }
+
+  function fakeDoc(overrides: Partial<ChartDocument> = {}): ChartDocument {
+    const inst = overrides.instrument ?? fakeInstrument();
+    return {
+      id: "chart-of",
+      instrument: inst,
+      series: {
+        identityVersion: 1,
+        seriesId: `ser-${inst.instrumentId}-1m`,
+        instrumentId: inst.instrumentId,
+        capability: "ohlcv",
+        timeframe: "1m",
+        priceBasis: "last",
+        sessionScope: "continuous",
+        adjustment: "not_applicable",
+        adjustmentAnchor: null,
+        importId: null,
+      },
+      chartType: "candles",
+      panes: [{ id: "price", height: 3, collapsed: false }],
+      indicators: [],
+      comparisons: [],
+      layers: [],
+      drawings: {},
+      display: {},
+      ...overrides,
+    };
+  }
+
+  function fakeView() {
+    return {
+      chart: {
+        timeScale: () => ({
+          getVisibleRange: () => ({ from: 1_700_000_000_000, to: 1_700_003_600_000 }),
+          getVisibleLogicalRange: () => ({ from: 0, to: 10 }),
+          timeToCoordinate: () => 100,
+          options: () => ({ barSpacing: 40 }),
+        }),
+      },
+      timeMap: { toLogical: () => 0 },
+      viewportWidth: () => 800,
+      attachMainPrimitive: vi.fn(),
+      detachMainPrimitive: vi.fn(),
+      setFootprintCanvasMode: vi.fn(),
+      ensureMinBarSpacing: vi.fn(),
+    } as unknown as ChartView;
+  }
+
+  function initChartStore(chartId: string, doc: ChartDocument) {
+    const feed = new ChartFeed();
+    feed.takeBars({
+      type: "bars", op: "replace",
+      time: [1_700_000_000_000, 1_700_000_060_000], closeTime: [1_700_000_060_000, 1_700_000_120_000],
+      open: [100, 101], high: [102, 103], low: [99, 100], close: [101, 102], volume: [50, 60],
+      hasMoreBefore: false, limitReached: false, boxSize: null,
+    });
+    store.setState(state => ({
+      charts: {
+        ...state.charts,
+        [chartId]: {
+          chart: { chartId, revision: 1, document: doc, drawingGroup: "g", canUndo: false, canRedo: false },
+          status: null, indicatorErrors: {}, replay: null, error: null, feed,
+          hover: null, pricePointer: null, selectedDrawing: null, focus: null,
+          exchangeZone: "UTC", atStart: false, autoScale: true,
+          footprintDegraded: null, footprintLoading: false, heatmapState: null, domBook: null,
+        } as ChartEntry,
+      },
+    }));
+  }
+
+  it("auto-reconnects DomController on transient onEnd and stops cleanly on dispose", async () => {
+    const onEnds: ((err?: Error) => void)[] = [];
+    const ctx = {
+      streams: {
+        subscribe: vi.fn(async (_name, _params, _cb, opts?: { onEnd?: (err?: Error) => void }) => {
+          if (opts?.onEnd) onEnds.push(opts.onEnd);
+          return { id: "dom", close: vi.fn(async () => undefined) };
+        }),
+      },
+    } as unknown as ModuleContext;
+    const dom = new DomController(ctx, "c-dom-rec", () => undefined, () => undefined);
+    dom.sync(fakeDoc({ id: "c-dom-rec" }), true, false, { loaded: true, liveOrderBook: true, trades: true, bookHistory: false });
+    await vi.waitFor(() => expect(onEnds.length).toBe(1));
+    vi.useFakeTimers();
+    try {
+      onEnds[0](new Error("dropped"));
+      await vi.advanceTimersByTimeAsync(500);
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(onEnds.length).toBe(2));
+      dom.dispose();
+      vi.useFakeTimers();
+      onEnds[1](new Error("after dispose"));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(onEnds.length).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("DomController obSeq prevents ABA subscription leak across rapid BTC -> ETH -> BTC switches", async () => {
+    const chartId = "chart-dom-aba";
+    const btc = fakeInstrument({ instrumentId: "vi1_okx_btc", displaySymbol: "BTCUSDT" });
+    const eth = fakeInstrument({ instrumentId: "vi1_okx_eth", displaySymbol: "ETHUSDT" });
+    const docBtc = fakeDoc({ id: chartId, instrument: btc });
+    const docEth = fakeDoc({ id: chartId, instrument: eth });
+    initChartStore(chartId, docBtc);
+
+    const caps = { trades: true, orderBook: true, liveOrderBook: true, loaded: true };
+    const closedSubs: number[] = [];
+    const openSubs: { id: number; close: ReturnType<typeof vi.fn> }[] = [];
+    const ctx = {
+      actions: { call: vi.fn(() => Promise.resolve({})) },
+      streams: {
+        subscribe: vi.fn(() => {
+          const id = openSubs.length + 1;
+          const close = vi.fn(() => { closedSubs.push(id); });
+          const sub = { id, close };
+          openSubs.push(sub);
+          return Promise.resolve(sub);
+        }),
+      },
+    } as unknown as ModuleContext;
+
+    const dom = new DomController(ctx, chartId, vi.fn(), vi.fn());
+    dom.sync(docBtc, true, false, caps);
+    dom.sync(docEth, true, false, caps);
+    dom.sync(docBtc, true, false, caps);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(openSubs).toHaveLength(1);
+    expect(closedSubs).toEqual([]);
+    dom.dispose();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(closedSubs).toEqual([1]);
+  });
+
+  it("Liquidity Heatmap exposes loading -> no_data, preserves snapshots across hide/show, and aggregates zoomed-out columns", async () => {
+    const chartId = "chart-hm-state";
+    const btc = fakeInstrument();
+    const hmInd = {
+      id: "hm1", definition: { source: "builtin" as const, id: "liquidity_heatmap" },
+      params: { price_step: 0, intensity: 1 }, paneId: "price", visible: true, styles: {},
+    };
+    const docVisible = fakeDoc({ id: chartId, instrument: btc, indicators: [hmInd] });
+    initChartStore(chartId, docVisible);
+    store.setState(state => ({
+      capabilities: { ...state.capabilities, [btc.instrumentId]: { trades: true, orderBook: true, liveOrderBook: true, loaded: true } },
+    }));
+
+    let resolveReadSeries!: (value: unknown) => void;
+    const readSeriesPromise = new Promise(resolve => { resolveReadSeries = resolve; });
+    const ctx = {
+      actions: { call: vi.fn((action: string) => (action === "market.read_series" ? readSeriesPromise : Promise.resolve({}))) },
+      streams: { subscribe: vi.fn(() => Promise.resolve({ close: vi.fn() })) },
+    } as unknown as ModuleContext;
+
+    const ctrl = new OrderFlowController(ctx, chartId, fakeView(), docVisible, false);
+    expect(store.getState().charts[chartId].heatmapState).toBe("loading");
+
+    resolveReadSeries({ columns: { time: [], levels: [] } });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(store.getState().charts[chartId].heatmapState).toBe("no_data");
+
+    ctrl.heatmap.upsertSnapshot({
+      time: 1_700_000_000_000,
+      levels: [{ price: 100, qty: 25, side: "bid" }, { price: 101, qty: 30, side: "ask" }],
+    });
+    expect(ctrl.heatmap.snapshotCount()).toBe(1);
+
+    ctrl.sync({ ...docVisible, indicators: [{ ...hmInd, visible: false }] }, false);
+    expect(ctrl.heatmap.snapshotCount()).toBe(1);
+    expect(store.getState().charts[chartId].heatmapState).toBeNull();
+
+    ctrl.sync(docVisible, false);
+    expect(ctrl.heatmap.snapshotCount()).toBe(1);
+    expect(store.getState().charts[chartId].heatmapState).toBe("ready");
+    ctrl.dispose();
+
+    const dense = Array.from({ length: 20 }, (_, i) => ({
+      x: 10 + i * 0.4,
+      entry: { inferredStep: 1, snap: { time: 1_700_000_000_000 + i * 60_000, levels: [{ price: 100, qty: i + 1, side: "bid" as const }] } },
+    }));
+    const cols = buildHeatmapColumns(dense, 0.4, 800);
+    expect(cols.length).toBeGreaterThan(0);
+    expect(cols.length).toBeLessThan(dense.length);
+    expect(cols.every(c => c.colW >= 2)).toBe(true);
+    expect(Math.max(...cols.flatMap(c => c.levels.map(l => l.qty)))).toBe(20);
+  });
+
+  it("Footprint visibleBaseStep, clear() while loading, HK venue guard, and BTC -> AAPL stale DOM clear", async () => {
+    const barSteps = new Map<number, number>([[1000, 50], [2000, 0.5], [3000, 1.0]]);
+    expect(resolveVisibleFootprintBaseStep([2000, 3000], barSteps, 50)).toBe(1.0);
+    expect(resolveVisibleFootprintBaseStep([], barSteps, 0.25)).toBe(0.25);
+
+    const states: (string | null)[] = [];
+    const fp = new FootprintPrimitive(chartColorsWith(undefined), reason => { states.push(reason); });
+    fp.configure({ enabled: true });
+    fp.setLoading(true);
+    const sampleBar: FootprintBarData = {
+      time: 2000, open: 100, high: 102, low: 99, close: 101,
+      volume: 10, buyVolume: 6, sellVolume: 4, delta: 2, poc: 101,
+      sideKind: "exchange", buyImbalanceRuns: [], sellImbalanceRuns: [],
+      levels: [{ price: 101, buyVolume: 6, sellVolume: 4, totalVolume: 10, delta: 2, buyImbalance: false, sellImbalance: false }],
+    };
+    fp.setData([sampleBar], 2.5);
+    expect(fp.currentPriceStep()).toBe(2.5);
+    fp.clear();
+    expect(fp.currentPriceStep()).toBe(0);
+    expect(states).not.toContain("no_trades");
+
+    expect(isFootprintSupportedForInstrument({ venueId: "HK", calendarId: "XHKG" })).toBe(false);
+    expect(isFootprintSupportedForInstrument({ venueId: "US", calendarId: "XNYS" })).toBe(true);
+    expect(isFootprintSupportedForInstrument({ venueId: "okx", calendarId: "24_7" })).toBe(true);
+
+    const chartId = "chart-dom-switch";
+    const btc = fakeInstrument({ instrumentId: "vi1_okx_btc", displaySymbol: "BTCUSDT" });
+    const aapl = fakeInstrument({
+      identityVersion: 2, instrumentId: "vi2_aapl", venueId: "US", symbol: "AAPL", displaySymbol: "AAPL",
+      assetClass: "equity", calendarId: "XNYS",
+    });
+    const docBtc = fakeDoc({ id: chartId, instrument: btc });
+    initChartStore(chartId, docBtc);
+    store.setState(state => ({
+      capabilities: { ...state.capabilities, [btc.instrumentId]: { trades: true, orderBook: true, liveOrderBook: true, loaded: true } },
+    }));
+
+    let pushBookItem!: (item: unknown) => void;
+    const ctx = {
+      actions: { call: vi.fn(() => Promise.resolve({ capabilities: [] })) },
+      streams: {
+        subscribe: vi.fn((_name: string, _params: unknown, cb: (item: unknown) => void) => {
+          pushBookItem = cb;
+          return Promise.resolve({ close: vi.fn() });
+        }),
+      },
+    } as unknown as ModuleContext;
+
+    const ctrl = new OrderFlowController(ctx, chartId, fakeView(), docBtc, true);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    pushBookItem({ type: "replace", page: { columns: { time: [1_700_000_000_000], bids: [[[65000, 1.5]]], asks: [[[65001, 2.0]]] } } });
+    expect(store.getState().charts[chartId].domBook?.bids).toEqual([[65000, 1.5]]);
+
+    ctrl.sync(fakeDoc({ id: chartId, instrument: aapl }), true);
+    expect(store.getState().charts[chartId].domBook?.bids).toEqual([]);
+    expect(store.getState().charts[chartId].domBook?.asks).toEqual([]);
+    expect(store.getState().charts[chartId].domBook?.status).toBe("connecting");
+    ctrl.dispose();
   });
 });

@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from host.app import Host, HostConfig
 from host.secrets import MemorySecrets
+
+pytestmark = pytest.mark.slow
 
 
 class Running:

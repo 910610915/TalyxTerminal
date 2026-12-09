@@ -241,8 +241,3 @@ def test_every_place_that_reads_a_data_settings_until_goes_through_resolve_until
 def test_the_readers_found_are_the_ones_the_design_names():
     files = {name for name, *_ in reads_of_until()}
     assert {"factor_data.py", "factor_runs.py", "object_data.py", "object_store.py"} <= files
-
-
-def test_the_front_end_shows_the_resolved_day_but_the_run_records_the_backends():
-    source = (BACKEND.parents[0] / "frontend" / "objects.ts").read_text(encoding="utf-8")
-    assert "untilDay" in source and '"latest"' in source

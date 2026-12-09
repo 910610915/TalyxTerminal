@@ -242,6 +242,7 @@ def test_a_batch_missing_one_day_per_symbol_is_rejected_before_fetch(tmp_path, m
     assert failure.value.code == "fill_too_large"
 
 
+@pytest.mark.slow
 def test_a_default_public_page_of_a_500_symbol_selection_fits_and_continues(tmp_path):
     import orjson
     from talyx_sdk.process import Codec

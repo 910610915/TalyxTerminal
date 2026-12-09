@@ -42,8 +42,10 @@ class Notifications:
         """Send once for this identity: a repeated identity is the same notice and is not sent again."""
         if not (await self.settings())[category] or self.records.find(NOTICE, identity) is not None:
             return
+        from .runtime import WORKSPACE
         notice = self.records.put(NOTICE, {"id": identity, "title": title, "body": body, "toasted": False, "channelIds": None, "attempts": 0,
-                                           "status": "sending", "nextAt": None, "error": None, "createdAt": now(), "category": category})
+                                           "status": "sending", "nextAt": None, "error": None, "createdAt": now(), "category": category,
+                                           "workspaceId": WORKSPACE.get()})
         await self.attempt(notice)
 
     async def long_run(self, identity, title, body, seconds):
@@ -56,15 +58,18 @@ class Notifications:
 
     async def attempt(self, notice):
         # Each step that succeeded is remembered, so a retry repeats only what failed; the channels take the same notificationId.
+        from .runtime import WORKSPACE
+        ws = notice.get("workspaceId") or WORKSPACE.get()
+        call_kwargs = {"workspace": ws} if ws is not None else {}
         try:
             if not notice["toasted"]:
-                await self.ctx.call("platform.notifications.toast", {"title": notice["title"], "message": notice["body"]})
+                await self.ctx.call("platform.notifications.toast", {"title": notice["title"], "message": notice["body"]}, **call_kwargs)
                 notice = self.records.put(NOTICE, {**notice, "toasted": True})
             if notice["channelIds"] is None:
                 channels = await self.ctx.call("platform.notifications.channels", {})
                 notice = self.records.put(NOTICE, {**notice, "channelIds": [item["id"] for item in channels if item["enabled"] and item["configured"]]})
             if notice["channelIds"]:
-                await self.ctx.call("platform.notifications.send", {"notificationId": notice["id"], "channelIds": notice["channelIds"], "title": notice["title"], "body": notice["body"]})
+                await self.ctx.call("platform.notifications.send", {"notificationId": notice["id"], "channelIds": notice["channelIds"], "title": notice["title"], "body": notice["body"]}, **call_kwargs)
         except ContractError as error:
             attempts = notice["attempts"] + 1
             failed = attempts > len(RETRY_AFTER)

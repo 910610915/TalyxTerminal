@@ -1,10 +1,10 @@
 // Done criterion 3: the backend (tests/unit/chart/test_time_mapping.py) runs the same inputs and expected values.
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import rawFixture from "../../../../tests/fixtures/chart/time_mapping.json";
 import { TimeMap, lineValueAt, logicalToX } from "./timeMap";
 
 interface Case { bars: { time: number[]; closeTime: number[] }; future: { time: number[]; closeTime: number[] }; coveredUntil: number }
-const fixture = JSON.parse(readFileSync(new URL("../../../../tests/fixtures/chart/time_mapping.json", import.meta.url), "utf8")) as {
+const fixture = rawFixture as {
   daily: Case & { trendline: { time: number; price: number }[]; values: { time: number; value: number | null }[] };
   hourly: Case & { anchors: { time: number; index: number | null; barTime: number | null }[] };
 };

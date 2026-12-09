@@ -17,11 +17,28 @@ export interface OverlayGeometryHit {
   distance: number;
 }
 
+/** A compact bounding box used for O(1) hit-testing on heavy multi-primitive drawings (e.g. volume profile). */
+export interface OverlayHitRegion {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  figureKey?: string | null;
+}
+
+/** A position tool's resizable edges: "top" (target price), "bottom" (stop price), "entry" (entry price),
+    "left" (left time boundary), and "right" (right time boundary). */
+export type OverlayEdge = "top" | "bottom" | "entry" | "left" | "right";
+
 export interface OverlayControlHandle {
   id: string;
   kind: "anchor" | "derived";
   role: string;
   point: OverlayPixelPoint;
+  /** Set on a derived handle that resizes one edge of a position tool. */
+  edge?: OverlayEdge;
+  /** The edge's two ends, so a press anywhere along it grabs the edge, not only its midpoint. */
+  segment?: readonly [OverlayPixelPoint, OverlayPixelPoint];
 }
 
 export interface OverlayInteractionSurface {
@@ -29,6 +46,8 @@ export interface OverlayInteractionSurface {
   figures: readonly OverlayGeometryFigure[];
   handles: readonly OverlayControlHandle[];
   tolerance: number;
+  /** Optional bounding-box hit regions; when non-empty, hit testing checks these in O(1) instead of scanning `figures`. */
+  hitRegions?: readonly OverlayHitRegion[];
 }
 
 export type OverlayInteractionHit =
@@ -194,6 +213,8 @@ const HANDLE_ROLES: Partial<Record<OverlayType, readonly string[]>> = {
   cross_line: ["time and value"],
   arrow: ["arrow tail", "arrow head"],
   path: ["path start", "path vertex"],
+  line_brush: ["line start", "line end"],
+  volume_profile: ["range start", "range end"],
   parallel_channel: ["baseline start", "baseline end", "channel width"],
   price_channel: ["midline start", "midline end", "channel width"],
   regression_trend: ["regression range start", "regression range end"],
@@ -219,8 +240,6 @@ const HANDLE_ROLES: Partial<Record<OverlayType, readonly string[]>> = {
   comment: ["comment anchor"],
   price_label: ["price label"],
   arrow_marker: ["arrow marker"],
-  long_position: ["entry", "target", "stop"],
-  short_position: ["entry", "target", "stop"],
   measure: ["measure start", "measure end"],
   date_range: ["time range start", "time range end"],
   price_range: ["value range start", "value range end"],
@@ -236,10 +255,63 @@ const HANDLE_ROLES: Partial<Record<OverlayType, readonly string[]>> = {
   elliott_triangle: ["0", "A", "B", "C", "D", "E"],
 };
 
+/** Shared segments for a position tool's five draggable edges (target, stop, entry, left time, right time).
+    Vertical bounds include `entry.y` so a trailing stop moved into profit never truncates the side handles, and
+    `left`/`right` always sit on the outer box edges so they never collapse onto each other. */
+export function positionEdgeSegments(
+  coordinates: readonly OverlayPixelPoint[],
+): Record<OverlayEdge, readonly [OverlayPixelPoint, OverlayPixelPoint]> | null {
+  if (coordinates.length < 3) return null;
+  const [entry, target, stop] = coordinates;
+  const left = Math.min(entry.x, target.x, stop.x);
+  const right = Math.max(entry.x, target.x, stop.x);
+  const top = Math.min(entry.y, target.y, stop.y);
+  const bottom = Math.max(entry.y, target.y, stop.y);
+  return {
+    top: [{ x: left, y: target.y }, { x: right, y: target.y }],
+    bottom: [{ x: left, y: stop.y }, { x: right, y: stop.y }],
+    entry: [{ x: left, y: entry.y }, { x: right, y: entry.y }],
+    left: [{ x: left, y: top }, { x: left, y: bottom }],
+    right: [{ x: right, y: top }, { x: right, y: bottom }],
+  };
+}
+
+/** A position tool's five resizable edge handles: target, stop, independent entry price, left time, right time. */
+function positionEdgeHandles(coordinates: readonly OverlayPixelPoint[]): OverlayControlHandle[] {
+  const segments = positionEdgeSegments(coordinates);
+  if (!segments) return [];
+  const edgeHandle = (edge: OverlayEdge, role: string): OverlayControlHandle => {
+    const [from, to] = segments[edge];
+    return {
+      id: `derived:edge:${edge}`,
+      kind: "derived",
+      role,
+      point: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 },
+      edge,
+      segment: [from, to],
+    };
+  };
+  return [
+    edgeHandle("top", "target edge"),
+    edgeHandle("bottom", "stop edge"),
+    edgeHandle("entry", "entry edge"),
+    edgeHandle("left", "entry time edge"),
+    edgeHandle("right", "target time edge"),
+  ];
+}
+
+/** Puts every anchor handle on the same price row (keeping its x), so a volume profile's two anchors ride its POC line;
+    derived handles are not moved. A null row (no volume in range) leaves the handles where they are. */
+export function anchorHandlesAtY(handles: readonly OverlayControlHandle[], y: number | null): OverlayControlHandle[] {
+  if (y === null || !Number.isFinite(y)) return [...handles];
+  return handles.map((handle) => handle.kind === "anchor" ? { ...handle, point: { ...handle.point, y } } : handle);
+}
+
 export function overlayControlHandles(
   type: OverlayType,
   coordinates: readonly OverlayPixelPoint[],
 ): OverlayControlHandle[] {
+  if (type === "long_position" || type === "short_position") return positionEdgeHandles(coordinates);
   const continuous = overlayInteraction(type) === "continuous";
   const anchors = continuous && coordinates.length > 2
     ? [coordinates[0], coordinates[coordinates.length - 1]]
@@ -272,12 +344,27 @@ export function hitTestOverlayInteractionSurface(
   if (![pointer.x, pointer.y].every(Number.isFinite)) return null;
   let nearestHandle: OverlayInteractionHit | null = null;
   for (const handle of surface.handles) {
-    const distance = Math.hypot(pointer.x - handle.point.x, pointer.y - handle.point.y);
+    // An edge handle is grabbable along its whole segment; a point handle only near its point.
+    const distance = handle.segment
+      ? pointSegmentDistance(pointer, handle.segment[0], handle.segment[1])
+      : Math.hypot(pointer.x - handle.point.x, pointer.y - handle.point.y);
     if (distance > surface.tolerance ||
         (nearestHandle?.kind === "handle" && distance >= nearestHandle.distance)) continue;
     nearestHandle = { kind: "handle", handle, distance };
   }
   if (nearestHandle) return nearestHandle;
+  if (surface.hitRegions && surface.hitRegions.length > 0) {
+    let best: OverlayGeometryHit | null = null;
+    for (let index = 0; index < surface.hitRegions.length; index++) {
+      const region = surface.hitRegions[index];
+      const dx = Math.max(region.minX - pointer.x, 0, pointer.x - region.maxX);
+      const dy = Math.max(region.minY - pointer.y, 0, pointer.y - region.maxY);
+      const distance = Math.hypot(dx, dy);
+      if (distance > surface.tolerance || (best && distance >= best.distance)) continue;
+      best = { figureIndex: index, figureKey: region.figureKey ?? null, distance };
+    }
+    return best ? { kind: "geometry", geometry: best } : null;
+  }
   const geometry = hitTestOverlayGeometry(surface.figures, pointer, surface.tolerance);
   return geometry ? { kind: "geometry", geometry } : null;
 }
@@ -293,9 +380,21 @@ export function constrainDrawingPointer(type:OverlayType,anchor:OverlayPixelPoin
 }
 
 /** TradingView's one-click Long and Short Position, in pane pixels so the defaults follow the chart in view: entry where
-    clicked, target and stop a tenth of the pane's height away (the target above for a long, below for a short), the box
-    20 bars wide. Gives the target and the stop. */
-export function positionPixels(type:"long_position"|"short_position",entry:OverlayPixelPoint,paneHeight:number,barSpacing:number):[OverlayPixelPoint,OverlayPixelPoint] {
-  const away=paneHeight/10*(type==="long_position"?-1:1),x=entry.x+20*barSpacing;
+    clicked, target and stop a tenth of the pane's height away (the target above for a long, below for a short). The box is
+    20 bars wide, never narrower than 120px and capped at a third of the pane width when known. Gives the target and stop. */
+export function positionPixels(type:"long_position"|"short_position",entry:OverlayPixelPoint,paneHeight:number,barSpacing:number,paneWidth=0):[OverlayPixelPoint,OverlayPixelPoint] {
+  const away=paneHeight/10*(type==="long_position"?-1:1);
+  // A pane that cannot report a width (hidden, still laying out) keeps the floor rather than collapsing the box.
+  const width=Math.min(Math.max(20*barSpacing,120),paneWidth>0?paneWidth/3:Number.POSITIVE_INFINITY),x=entry.x+width;
   return [{x,y:entry.y+away},{x,y:entry.y-away}];
+}
+
+/** The resize cursor a position tool's edge asks for: target/stop/entry resize vertically, left/right resize horizontally. */
+export function overlayEdgeCursor(edge: OverlayEdge): "ns-resize" | "ew-resize" {
+  return edge === "top" || edge === "bottom" || edge === "entry" ? "ns-resize" : "ew-resize";
+}
+
+/** The cursor over a control handle: a position edge keeps its own resize direction, other handles use pointer. */
+export function overlayHandleCursor(handle: OverlayControlHandle): "ns-resize" | "ew-resize" | "pointer" {
+  return handle.edge ? overlayEdgeCursor(handle.edge) : "pointer";
 }

@@ -105,6 +105,7 @@ def test_chart_commands_imports_copies_and_global_templates(tmp_path, monkeypatc
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_public_backfill_export_and_replay_share_the_window(tmp_path, monkeypatch):
     async def main():
         market, app = opened(tmp_path)

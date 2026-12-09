@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import time
 from types import SimpleNamespace
 
 from modules.quant.backend import runtime
@@ -71,9 +70,8 @@ def test_closing_a_workspace_leaves_the_open_process_to_the_others_and_stops_its
         await asyncio.sleep(0.2)
         b2 = run("B", 0.05, "b2")                                   # waits behind A's
         await asyncio.sleep(0.2)
-        stopping = time.monotonic()
-        await ctx.sdk.process.stop_workspace("A")
-        assert time.monotonic() - stopping < 5 and a2.cancelled()
+        await asyncio.wait_for(ctx.sdk.process.stop_workspace("A"), timeout=5.0)
+        assert a2.cancelled()
         assert (await asyncio.wait_for(b2, 10))["name"] == "b2" and resident.started == 2
         await engine.close()
 

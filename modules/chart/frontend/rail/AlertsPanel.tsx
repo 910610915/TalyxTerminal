@@ -22,6 +22,32 @@ function formatAlertTime(ms: number): string {
   return new Date(ms).toLocaleString(intlLocale(), { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
+const DELIVERY_ORDER = ["toast", "sound", "mobile"] as const;
+
+function failedChannelLabel(channel: string): string {
+  switch (channel) {
+    case "toast": return t("Popup failed");
+    case "sound": return t("Sound failed");
+    case "mobile": return t("Channel push failed");
+    default: return t("{channel} failed", { channel });
+  }
+}
+
+/** Compact summary of failed notification channels on a fired alert log entry, or null when every channel succeeded. */
+export function failedDeliverySummary(delivered?: Record<string, "sent" | "failed"> | null): string | null {
+  if (!delivered) return null;
+  const failed = Object.entries(delivered)
+    .filter(([, status]) => status === "failed")
+    .map(([channel]) => channel);
+  if (!failed.length) return null;
+  failed.sort((a, b) => {
+    const ia = DELIVERY_ORDER.indexOf(a as (typeof DELIVERY_ORDER)[number]);
+    const ib = DELIVERY_ORDER.indexOf(b as (typeof DELIVERY_ORDER)[number]);
+    return (ia === -1 ? DELIVERY_ORDER.length : ia) - (ib === -1 ? DELIVERY_ORDER.length : ib) || a.localeCompare(b);
+  });
+  return failed.map(failedChannelLabel).join(" · ");
+}
+
 export function AlertsPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const [tab, setTab] = useState<"alerts" | "log">("alerts");
   const [logCount, setLogCount] = useState(0);
@@ -125,8 +151,29 @@ function AlertList({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   </>;
 }
 
+/** Format a fired alert log entry with symbol + timeframe header, alert name, and optional custom message detail. */
+export function formatAlertLogEntry(
+  event: Fired,
+  alerts: Record<string, Alert>,
+): { title: string; primary: string; detail: string | null } {
+  const fallback = alerts[event.alertId];
+  const fallbackTf = fallback
+    ? (fallback.target.kind === "series" ? fallback.target.series.timeframe : fallback.target.timeframe)
+    : null;
+  const tf = event.timeframe ?? fallbackTf ?? null;
+  const title = tf ? `${event.symbol}, ${timeframeLabel(tf)}` : event.symbol;
+  const rawName = event.alertName !== undefined ? event.alertName : (fallback?.name ?? null);
+  const name = rawName?.trim() || null;
+  const msg = event.message.trim();
+  if (name) {
+    return { title, primary: name, detail: msg && msg !== name ? msg : null };
+  }
+  return { title, primary: msg || event.symbol, detail: null };
+}
+
 /** The log the backend keeps, then what fires while the panel is open (the workspace stream). */
 function AlertLog({ ctx, onCountChange }: { ctx: ModuleContext; onCountChange(count: number): void }) {
+  const alerts = useStore(state => state.alerts);
   const live = useStore(state => state.fired);
   const clearedAll = useStore(state => state.firedClearedAll);
   const clearedIds = useStore(state => state.clearedFiringIds);
@@ -173,15 +220,21 @@ function AlertLog({ ctx, onCountChange }: { ctx: ModuleContext; onCountChange(co
   if (!earlier) return <p className="chart-muted chart-rail-note">{t("Loading…")}</p>;
   if (!events.length) return <TxEmpty title={t("Nothing fired yet")} />;
   return <div className="chart-rail-list" role="list">
-    {events.map(event => <div key={event.id} className="chart-alert-log-item" role="listitem">
-      <div className="chart-alert-text">
-        <span className="chart-alert-title">{event.symbol}</span>
-        <span className="chart-muted">{event.message}</span>
-      </div>
-      <time className="chart-muted chart-alert-time" dateTime={new Date(event.at).toISOString()}>{formatAlertTime(event.at)}</time>
-      <span className="chart-alert-log-actions">
-        <TxIconButton size="sm" icon="trash" label={t("Remove")} onClick={() => removeOne(event.id)} />
-      </span>
-    </div>)}
+    {events.map(event => {
+      const failedText = failedDeliverySummary(event.delivered);
+      const { title, primary, detail } = formatAlertLogEntry(event, alerts);
+      return <div key={event.id} className="chart-alert-log-item" role="listitem">
+        <div className="chart-alert-head">
+          <span className="chart-alert-title" title={title}>{title}</span>
+          <time className="chart-muted chart-alert-time" dateTime={new Date(event.at).toISOString()}>{formatAlertTime(event.at)}</time>
+          <span className="chart-alert-log-actions">
+            <TxIconButton size="sm" icon="trash" label={t("Remove")} onClick={() => removeOne(event.id)} />
+          </span>
+        </div>
+        <span className="chart-alert-log-name" title={primary}>{primary}</span>
+        {detail && <span className="chart-alert-log-detail" title={detail}>{detail}</span>}
+        {failedText && <span className="chart-alert-error chart-alert-delivery-fail" title={failedText}>{failedText}</span>}
+      </div>;
+    })}
   </div>;
 }

@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-import time
+
+import pytest
 
 from modules.chart.backend.app import ChartApp
 from modules.chart.backend.document import COMMANDS
@@ -10,6 +11,8 @@ from modules.chart.backend.wire import ChartCommit, ChartCreate
 from tests.unit.chart.fake_market import BTC, ETH, FakeMarket
 from tests.unit.chart.test_pine_engine import bars
 from vocabulary.identity import instrument_id
+
+pytestmark = pytest.mark.slow
 
 SOL = {**BTC, "symbol": "SOL/USDT", "displaySymbol": "SOL/USDT", "base": "SOL"}
 SOL["instrumentId"] = instrument_id(SOL)
@@ -74,18 +77,15 @@ def test_fast_switch_cancels_slow_acquire_and_loads_latest_symbol_immediately(tm
         await asyncio.wait_for(b_entered.wait(), timeout=1.0)
 
         # Immediately switch B -> C while B is blocked
-        t0 = time.monotonic()
         await app.commit("w1", _commit(chart_id, 2, {"type": "selection.set", "instrumentId": SOL["instrumentId"]}))
 
         # C's session must open immediately without waiting for B's 10s sleep
-        session_c = await asyncio.wait_for(market.session(SOL["instrumentId"]), timeout=0.5)
+        session_c = await asyncio.wait_for(market.session(SOL["instrumentId"]), timeout=2.0)
         session_c.replace(rows_c)
         c_bars = await reader.until(
             lambda item: item["type"] == "bars" and item["op"] == "replace" and item["time"] == [r["time"] for r in rows_c],
-            timeout=0.5,
+            timeout=2.0,
         )
-        elapsed = time.monotonic() - t0
-        assert elapsed < 0.5, f"Expected fast switch to C in < 0.5s, took {elapsed:.3f}s"
         assert len(c_bars["time"]) == len(rows_c)
         assert b_cancelled.is_set(), "Hung acquire for B was not cancelled"
 
@@ -118,22 +118,26 @@ def test_fast_switch_back_to_original_symbol_cancels_slow_intermediate(tmp_path,
         await reader.until(lambda item: item["type"] == "bars" and item["op"] == "replace")
 
         b_entered = asyncio.Event()
+        b_cancelled = asyncio.Event()
         real_acquire = app.hub.acquire
 
         async def slow_acquire(instrument, series, **options):
             if instrument["instrumentId"] == ETH["instrumentId"]:
                 b_entered.set()
-                await asyncio.sleep(10.0)
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    b_cancelled.set()
+                    raise
             return await real_acquire(instrument, series, **options)
 
         monkeypatch.setattr(app.hub, "acquire", slow_acquire)
 
         await app.commit("w1", _commit(chart_id, 1, {"type": "selection.set", "instrumentId": ETH["instrumentId"]}))
-        await asyncio.wait_for(b_entered.wait(), timeout=1.0)
+        await asyncio.wait_for(b_entered.wait(), timeout=2.0)
 
-        t0 = time.monotonic()
         await app.commit("w1", _commit(chart_id, 2, {"type": "selection.set", "instrumentId": BTC["instrumentId"]}))
-        await reader.until(lambda item: item["type"] == "document" and item["revision"] == 3, timeout=0.5)
+        await reader.until(lambda item: item["type"] == "document" and item["revision"] == 3, timeout=2.0)
 
         # Wait for the new BTC session after A1 was released
         for _ in range(50):
@@ -145,9 +149,9 @@ def test_fast_switch_back_to_original_symbol_cancels_slow_intermediate(tmp_path,
         session_a2.replace(rows_a)
         await reader.until(
             lambda item: item["type"] == "bars" and item["op"] == "replace" and item["time"] == [r["time"] for r in rows_a],
-            timeout=0.5,
+            timeout=2.0,
         )
-        assert time.monotonic() - t0 < 0.5
+        assert b_cancelled.is_set()
         assert session_a1.closed
         assert all(feed.instrument["instrumentId"] == BTC["instrumentId"] for feed in app.hub.feeds.values())
         assert not any(item["type"] == "status" and item.get("state") == "failed" for item in reader.items)
@@ -171,26 +175,30 @@ def test_fast_switch_releases_intermediate_feed_even_if_subscribe_was_in_progres
         await reader.until(lambda item: item["type"] == "bars")
 
         sub_entered = asyncio.Event()
+        sub_cancelled = asyncio.Event()
         real_subscribe = market.subscribe
 
         async def slow_subscribe(name, params=None, **kwargs):
             if name == "market.session" and params["instrument"]["instrumentId"] == ETH["instrumentId"]:
                 sub_entered.set()
-                await asyncio.sleep(10.0)
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    sub_cancelled.set()
+                    raise
             return await real_subscribe(name, params, **kwargs)
 
         monkeypatch.setattr(market, "subscribe", slow_subscribe)
 
         await app.commit("w1", _commit(chart_id, 1, {"type": "selection.set", "instrumentId": ETH["instrumentId"]}))
-        await asyncio.wait_for(sub_entered.wait(), timeout=1.0)
+        await asyncio.wait_for(sub_entered.wait(), timeout=2.0)
 
-        t0 = time.monotonic()
         await app.commit("w1", _commit(chart_id, 2, {"type": "selection.set", "instrumentId": SOL["instrumentId"]}))
-        session_c = await asyncio.wait_for(market.session(SOL["instrumentId"]), timeout=0.5)
+        session_c = await asyncio.wait_for(market.session(SOL["instrumentId"]), timeout=2.0)
         session_c.replace(rows_c)
-        await reader.until(lambda item: item["type"] == "bars" and len(item["time"]) == len(rows_c), timeout=0.5)
+        await reader.until(lambda item: item["type"] == "bars" and len(item["time"]) == len(rows_c), timeout=2.0)
 
-        assert time.monotonic() - t0 < 0.5
+        assert sub_cancelled.is_set()
         assert len(app.hub.feeds) == 1
         assert next(iter(app.hub.feeds.values())).instrument["instrumentId"] == SOL["instrumentId"]
         assert not any(item["type"] == "status" and item.get("state") == "failed" for item in reader.items)

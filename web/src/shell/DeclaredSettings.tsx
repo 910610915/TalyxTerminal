@@ -1,12 +1,13 @@
 /* Settings a module (or the platform) declares, drawn by the platform from the declaration: one row per setting, in
    the global layer or one workspace's. A workspace shows each setting as following global or as its own value with
    "Reset to global"; global-only settings follow global there and cannot be changed. */
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  normalizeHexColor, tokenValue, translator, TxButton, TxColorInput, TxInput, TxRow, TxSegmented, TxSelect,
+  normalizeHexColor, tokenValue, translator, TxButton, TxColorInput, TxInput, TxRow, TxSegmented, TxSelect, TxSlider,
   TxSettingsGroup, TxSettingsNote, TxStatus, TxSwitch, TxTooltip, useThemeVersion, type Json, type Platform, type Translate,
 } from "@talyx/sdk";
 import { applyTheme, DEFAULT_THEME, type ThemePolarity } from "../design/theme";
+import { applyLayoutScale, clampLayoutScale, DEFAULT_LAYOUT_SCALE, MAX_LAYOUT_SCALE, MIN_LAYOUT_SCALE } from "../design/layoutScale";
 import { platformRuntime } from "../kernel/runtime";
 import { t } from "./i18n";
 
@@ -64,10 +65,15 @@ function Control({ name, spec, words, value, disabled, onChange }: {
 
 /** One module's declared settings as they apply in `workspaceId` ("global" for the global layer), under the
     headings their declarations name. */
-export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; workspaceId: string }) {
+export function DeclaredSettings({ moduleId, workspaceId, excludeGroups }: {
+  moduleId: string;
+  workspaceId: string;
+  excludeGroups?: readonly string[];
+}) {
   useThemeVersion();
   const runtime = platformRuntime();
-  const declared = declaredSettings(moduleId);
+  const excluded = excludeGroups?.length ? new Set(excludeGroups) : null;
+  const declared = declaredSettings(moduleId).filter(([, spec]) => !excluded?.has(spec.group));
   const words = translator(moduleId);   // the declaration is the module's English, translated with its dictionary
   const [values, setValues] = useState<Record<string, Value> | null>(null);
   const [loadedKey, setLoadedKey] = useState<string>("");
@@ -107,11 +113,13 @@ export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; 
     return () => { closed = true; void close?.(); };
   }, [runtime, moduleId, workspaceId, read]);
 
-  const write = async (key: string, value: Json) => {
+  const write = async (key: string, value: Json): Promise<boolean> => {
     setValues(current => current && { ...current, [key]: { ...current[key], value, source: workspaceId === "global" ? "global" : "workspace" } });
+    let ok = true;
     try { await runtime.bridge.call("platform.settings.write", { module: moduleId, workspaceId, values: { [key]: value } }); setError(null); }
-    catch (failure) { setError(reason(failure)); }
+    catch (failure) { ok = false; setError(reason(failure)); }
     await read();
+    return ok;
   };
   const writeMany = async (patch: Record<string, Json>) => {
     setValues(current => {
@@ -208,6 +216,12 @@ export function DeclaredSettings({ moduleId, workspaceId }: { moduleId: string; 
           })}>{t("Restore defaults")}</TxButton>
         </div>
       </TxRow>;
+    }
+    if (moduleId === "platform" && key === "layoutScale") {
+      const scale = typeof current.value === "number" ? clampLayoutScale(current.value) : DEFAULT_LAYOUT_SCALE;
+      return <LayoutScaleRow key={key} title={tipTitle(spec)} label={words(spec.title)} value={scale}
+        inWorkspace={inWorkspace} source={current.source}
+        onCommit={next => write(key, next)} />;
     }
     if (moduleId === "platform" && key === "themeAccent") return null;
     const own = inWorkspace && current.source === "workspace";
@@ -497,7 +511,7 @@ function NetworkProxyGroup({ title, inWorkspace, words }: { title: string; inWor
   </TxSettingsGroup>;
 }
 
-/** Continuous contrast slider (0..100): previews live on drag and commits cleanly on release/change. */
+/** Continuous contrast slider (0..100): previews live on drag and commits cleanly on release/settle. */
 function ContrastRow({ title, label, value, inWorkspace, own, source, preset, background, accent, onCommit, onReset }: {
   title: ReactNode; label: string; value: number; inWorkspace: boolean; own: boolean; source: string;
   preset: ThemePolarity; background: string | null; accent: string | null;
@@ -514,26 +528,63 @@ function ContrastRow({ title, label, value, inWorkspace, own, source, preset, ba
   return <TxRow title={title} detail={inWorkspace ? (own ? undefined : t("Following global")) : undefined}>
     <div className="tx-row tx-nowrap talyx-setting-control talyx-contrast-control" data-setting="themeContrast" data-source={source}>
       {own && <TxButton size="sm" variant="quiet" onClick={onReset}>{t("Reset to global")}</TxButton>}
-      <input
-        type="range"
+      <TxSlider
+        aria-label={label}
         min={0}
         max={100}
         step={1}
         value={draft}
-        aria-label={label}
-        className="talyx-range"
-        style={{ "--talyx-range-pct": `${draft}%` } as CSSProperties}
-        onPointerDown={() => { dragging.current = true; }}
-        onChange={event => {
-          const next = Number(event.target.value);
+        onValueChange={next => {
+          dragging.current = true;
           setDraft(next);
           applyTheme({ preset, contrast: next, background, accent });
-          if (!dragging.current) commit(next);
         }}
-        onPointerUp={event => commit(Number((event.target as HTMLInputElement).value))}
-        onBlur={event => commit(Number(event.target.value))}
+        onValueCommit={commit}
       />
-      <span className="tx-num talyx-contrast-value">{draft}</span>
+    </div>
+  </TxRow>;
+}
+
+/** Layout scale (80..150%): the whole interface is drawn at this size. The slider previews its number while it moves and
+    the window takes the new size when the interaction settles, so the rail under the pointer never moves mid-drag. */
+function LayoutScaleRow({ title, label, value, inWorkspace, source, onCommit }: {
+  title: ReactNode; label: string; value: number; inWorkspace: boolean; source: string; onCommit: (next: number) => Promise<boolean>;
+}) {
+  const [draft, setDraft] = useState(value);
+  const dragging = useRef(false);
+  useEffect(() => {
+    if (inWorkspace) dragging.current = false;
+    if (!dragging.current) setDraft(value);
+  }, [value, inWorkspace]);
+  const commit = (next: number) => {
+    dragging.current = false;
+    const scale = clampLayoutScale(next);
+    // A top-level window takes the size at once; a workspace frame inherits it from its window.
+    applyLayoutScale(scale);
+    if (scale !== value) {
+      void onCommit(scale).then(ok => {
+        if (!ok) applyLayoutScale(value);
+      });
+    }
+  };
+  return <TxRow title={title} detail={inWorkspace ? t("Global only") : undefined}>
+    <div className="tx-row tx-nowrap talyx-setting-control talyx-scale-control" data-setting="layoutScale" data-source={source}>
+      {!inWorkspace && draft !== DEFAULT_LAYOUT_SCALE && (
+        <TxButton size="sm" variant="quiet" onClick={() => { setDraft(DEFAULT_LAYOUT_SCALE); commit(DEFAULT_LAYOUT_SCALE); }}>
+          {t("Reset")}
+        </TxButton>
+      )}
+      <TxSlider
+        aria-label={label}
+        value={draft}
+        min={MIN_LAYOUT_SCALE}
+        max={MAX_LAYOUT_SCALE}
+        step={1}
+        suffix="%"
+        disabled={inWorkspace}
+        onValueChange={next => { dragging.current = true; setDraft(next); }}
+        onValueCommit={commit}
+      />
     </div>
   </TxRow>;
 }

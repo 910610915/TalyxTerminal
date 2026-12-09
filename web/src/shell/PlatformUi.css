@@ -19,8 +19,8 @@ body:has([data-platform-controls]) { background: var(--tx-bg); }
 /* Settings: a near-full-window dialog. Sections on the glass at the left, the
    page on a solid surface at the right so text and tables stay readable. */
 .tx-dialog.talyx-settings {
-  width: min(calc(var(--tx-settings-width) + var(--tx-space-8) * 5), calc(100vw - var(--tx-space-6) * 2));
-  height: min(var(--tx-settings-height), calc(100dvh - var(--tx-space-6) * 2));
+  width: min(calc(var(--tx-settings-width) + var(--tx-space-8) * 5), calc((100vw / var(--tx-ui-scale, 1)) - var(--tx-space-6) * 2));
+  height: min(var(--tx-settings-height), calc((100dvh / var(--tx-ui-scale, 1)) - var(--tx-space-6) * 2));
   max-width: none;
   max-height: none;
 }
@@ -111,32 +111,9 @@ body:has([data-platform-controls]) { background: var(--tx-bg); }
 .talyx-tip-target { display: inline-flex; cursor: default; }
 .talyx-settings-attention .tx-settings-card { border-color: var(--tx-ember-line); background: var(--tx-ember-select); }
 
-/* Appearance controls: continuous contrast slider and two custom color slots. */
-.talyx-contrast-control { gap: var(--tx-space-2-half); }
-.talyx-range {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 156px;
-  height: 4px;
-  border-radius: var(--tx-radius-pill);
-  background: linear-gradient(90deg, var(--tx-ember) 0%, var(--tx-ember) var(--talyx-range-pct, 50%), var(--tx-line-2) var(--talyx-range-pct, 50%), var(--tx-line-2) 100%);
-  outline: none;
-  cursor: pointer;
-}
-.talyx-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--tx-raised);
-  border: var(--tx-stroke) solid var(--tx-ember);
-  box-shadow: 0 1px 3px var(--tx-black-35);
-  transition: transform var(--tx-fast) var(--tx-ease);
-}
-.talyx-range:hover::-webkit-slider-thumb { transform: scale(1.1); }
-.talyx-range:focus-visible { outline: var(--tx-space-half) solid var(--tx-ember); outline-offset: 4px; }
-.talyx-contrast-value { min-width: 24px; text-align: right; font-size: var(--tx-size-xs); color: var(--tx-text-2); }
+/* Appearance controls: unified contrast & layout-scale sliders and two custom color slots. */
+.talyx-contrast-control, .talyx-scale-control { gap: var(--tx-space-2); }
+.talyx-contrast-control .tx-slider, .talyx-scale-control .tx-slider { width: 200px; }
 .talyx-theme-custom { gap: var(--tx-space-3); }
 .talyx-theme-slot { display: inline-flex; align-items: center; gap: var(--tx-space-1-half); }
 .talyx-theme-slot-label { font-size: var(--tx-size-xs); color: var(--tx-text-3); }
@@ -188,6 +165,150 @@ body:has([data-platform-controls]) { background: var(--tx-bg); }
 .talyx-form-guide { display: inline-flex; align-items: center; gap: var(--tx-space-1-half); align-self: flex-start; color: var(--tx-text-3); font-size: var(--tx-size-sm); cursor: default; }
 .talyx-form-guide .tx-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); }
 .talyx-form-guide:hover { color: var(--tx-text-2); }
+.talyx-secret-field-row { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; }
+.talyx-secret-field-row-top { align-items: flex-start; }
+.talyx-secret-field-row > :first-child { flex: 1; min-width: 0; }
+.talyx-code-textarea { font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); line-height: var(--tx-leading-code); }
+
+/* In-app notification banner stack: floating top-right glass cards below the top bar. */
+.talyx-banner-stack {
+  position: fixed;
+  top: calc(var(--tx-topbar-height) + var(--tx-space-1-half));
+  right: var(--tx-space-4);
+  z-index: 62;
+  width: min(calc(var(--tx-toast-min-width) + var(--tx-space-8) * 2.5), calc((100vw / var(--tx-ui-scale, 1)) - var(--tx-space-4) * 2));
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2);
+  pointer-events: none;
+}
+.talyx-banner-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2);
+}
+.talyx-banner-list[data-scrollable="true"] {
+  max-height: calc(45dvh / var(--tx-ui-scale, 1));
+  overflow-y: auto;
+  pointer-events: auto;
+}
+.talyx-banner-card {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--tx-space-2);
+  padding: var(--tx-space-2-half) var(--tx-space-2) var(--tx-space-2-half) var(--tx-space-3);
+  border-radius: var(--tx-radius-menu);
+  border-left: var(--tx-space-3-quarter) solid var(--tx-ember);
+  pointer-events: auto;
+  animation: talyx-banner-in var(--tx-thumb-time) var(--tx-ease);
+}
+.talyx-banner-card[data-clickable="true"]:hover {
+  border-color: var(--tx-line-3);
+  border-left-color: var(--tx-ember);
+}
+.talyx-banner-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-half);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+button.talyx-banner-body {
+  cursor: pointer;
+}
+button.talyx-banner-body:focus-visible {
+  outline: var(--tx-space-half) solid var(--tx-ember);
+  outline-offset: var(--tx-space-half);
+  border-radius: var(--tx-radius-xs);
+}
+.talyx-banner-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-2);
+  min-width: 0;
+}
+.talyx-banner-module {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--tx-space-1-half);
+  height: calc(var(--tx-space-4) + var(--tx-space-half));
+  border-radius: var(--tx-radius-xs);
+  background: var(--tx-ember-select);
+  border: var(--tx-hairline) solid var(--tx-ember-line);
+  color: var(--tx-ember-text);
+  font-size: var(--tx-size-2xs);
+  font-weight: var(--tx-weight-medium);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.talyx-banner-time {
+  margin-left: auto;
+  flex: none;
+  color: var(--tx-text-3);
+  font-family: var(--tx-font-mono);
+  font-size: var(--tx-size-2xs);
+  font-variant-numeric: tabular-nums;
+}
+.talyx-banner-title {
+  color: var(--tx-text);
+  font-size: var(--tx-size-sm);
+  font-weight: var(--tx-weight-medium);
+  line-height: var(--tx-leading);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.talyx-banner-message {
+  color: var(--tx-text-2);
+  font-size: var(--tx-size-xs);
+  line-height: var(--tx-leading);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.talyx-banner-close {
+  flex: none;
+  margin-top: calc(-1 * var(--tx-space-half));
+  margin-right: calc(-1 * var(--tx-space-half));
+}
+.talyx-banner-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--tx-space-2);
+  padding: var(--tx-space-1) var(--tx-space-2);
+  border-radius: var(--tx-radius-menu);
+  pointer-events: auto;
+}
+.talyx-banner-count {
+  padding-left: var(--tx-space-1);
+  color: var(--tx-text-2);
+  font-size: var(--tx-size-xs);
+  font-weight: var(--tx-weight-medium);
+  font-variant-numeric: tabular-nums;
+}
+.talyx-banner-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-1);
+}
+@keyframes talyx-banner-in {
+  from { opacity: 0; transform: translateY(calc(-1 * var(--tx-space-1-half))); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .talyx-banner-card { animation: none; }
+}
 
 /* A changed module setting held in Global until Apply. */
 .talyx-apply-bar {
@@ -310,8 +431,8 @@ body:has([data-platform-controls]) { background: var(--tx-bg); }
 
 @media (max-width: 760px) {
   .tx-dialog.talyx-settings {
-    width: calc(100vw - var(--tx-space-3) * 2);
-    height: calc(100dvh - var(--tx-space-3) * 2);
+    width: calc((100vw / var(--tx-ui-scale, 1)) - var(--tx-space-3) * 2);
+    height: calc((100dvh / var(--tx-ui-scale, 1)) - var(--tx-space-3) * 2);
   }
   .talyx-settings-layout { flex-direction: column; }
   .talyx-settings-nav {

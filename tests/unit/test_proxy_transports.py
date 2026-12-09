@@ -298,6 +298,7 @@ def test_socks_tunnel_keeps_webreader_pinned_ip_and_tls_hostname(settings, tmp_p
     assert destinations == ["203.0.113.1"] and sni == ["feed.test"]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("kind", ["http", "socks"])
 def test_uv_resolves_from_a_local_proxy_without_touching_the_project(settings, monkeypatch, kind):
     import io

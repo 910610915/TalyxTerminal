@@ -52,7 +52,17 @@ describe("TALYX professional overlay geometry", () => {
                 lower: [pixels[2], pixels[1]] as const,
               },
             }
-          : runtime;
+          : tool.id === "volume_profile" && runtime.volumeProfile
+            ? {
+                ...runtime,
+                projectedVolumeProfile: {
+                  bins: runtime.volumeProfile.bins.map((_, i) => ({ top: 20 + i * 4, bottom: 24 + i * 4 })),
+                  poc: 50,
+                  valueAreaTop: 30,
+                  valueAreaBottom: 90,
+                },
+              }
+            : runtime;
       const figures = buildOverlayGeometry(
         tool.id,
         pixels.slice(0, pointCount),
@@ -163,5 +173,77 @@ describe("TALYX professional overlay geometry", () => {
         expect(y).toBeLessThan(55);
       }
     }
+  });
+
+  it("skips log-scale Fib levels where priceToCoordinate returned null instead of clamping to y=0", () => {
+    const figures = buildOverlayGeometry(
+      "fib",
+      [{ x: 10, y: 50 }, { x: 100, y: 150 }],
+      { width: 400, height: 300 },
+      {
+        levels: [0, 0.5, 2.0],
+        levelValues: [100, 50, -25],
+        projectedLevels: [{ x: 0, y: 50 }, { x: 0, y: 100 }, null],
+      },
+    );
+    const levelKeys = figures.filter(f => f.key?.startsWith("level:")).map(f => f.key);
+    expect(levelKeys).toEqual(["level:0", "level:0.5"]);
+  });
+
+  it("aligns position textPosition default (undefined) with 'right', supports left/center/right, showBorder and showCost", () => {
+    const posPoints: OverlayPoint[] = [
+      { timestamp: 1_000, value: 100 },
+      { timestamp: 86_401_000, value: 120 },
+      { timestamp: 86_401_000, value: 90 },
+    ];
+    const posPixels = [{ x: 40, y: 100 }, { x: 160, y: 60 }, { x: 160, y: 140 }];
+    const make = (settings: Record<string, unknown>) => {
+      const runtime = buildOverlayRuntimeData("long_position", posPoints, [], undefined, { accountSize: 10000, risk: 1, ...settings }, 1);
+      return buildOverlayGeometry("long_position", posPixels, { width: 400, height: 300 }, runtime);
+    };
+
+    const def = make({});
+    const explicitRight = make({ textPosition: "right" });
+    const left = make({ textPosition: "left" });
+    const center = make({ textPosition: "center" });
+    const readoutOf = (figs: ReturnType<typeof make>) => figs.find(f => f.type === "text")!;
+
+    // Default (undefined) must match explicit "right" exactly so UI and canvas never disagree.
+    expect(readoutOf(def).attrs).toEqual(readoutOf(explicitRight).attrs);
+    expect(readoutOf(explicitRight).attrs.align).toBe("right");
+    expect(readoutOf(left).attrs.align).toBe("left");
+    expect(readoutOf(center).attrs.align).toBe("center");
+    expect(String(readoutOf(def).attrs.text)).toContain("Notional");
+
+    const noCost = make({ showCost: false });
+    expect(String(readoutOf(noCost).attrs.text)).not.toContain("Notional");
+
+    const withBorder = make({ showBorder: true });
+    const noBorder = make({ showBorder: false });
+    expect(withBorder.filter(f => f.type === "rect").every(f => f.styles?.stroke !== false)).toBe(true);
+    expect(noBorder.filter(f => f.type === "rect").every(f => f.styles?.stroke === false)).toBe(true);
+  });
+
+  it("omits null-projected volume_profile bins and POC safely on log scale", () => {
+    const runtime = buildOverlayRuntimeData("volume_profile", points.slice(0, 2), [
+      { time: 1_000, open: 99, high: 102, low: 98, close: 101, volume: 10 },
+      { time: 86_401_000, open: 117, high: 117, low: 108, close: 110, volume: 20 },
+    ], undefined, { volumeProfileBins: 2 });
+    const figures = buildOverlayGeometry("volume_profile", [{ x: 20, y: 100 }, { x: 180, y: 100 }], { width: 400, height: 300 }, {
+      ...runtime,
+      projectedVolumeProfile: {
+        bins: [
+          { top: null, bottom: 80 },
+          { top: 80, bottom: 100 },
+        ],
+        poc: null,
+        valueAreaTop: null,
+        valueAreaBottom: null,
+      },
+    });
+    expect(figures.filter(f => f.key?.startsWith("bin:0"))).toHaveLength(0);
+    expect(figures.filter(f => f.key?.startsWith("bin:1")).length).toBeGreaterThan(0);
+    expect(figures.find(f => f.key === "poc")).toBeUndefined();
+    expect(figures.find(f => f.type === "text")).toBeUndefined();
   });
 });

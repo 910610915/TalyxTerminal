@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import socket
@@ -25,6 +26,7 @@ from talyx_sdk import i18n
 from talyx_sdk.jobs import Job
 
 from host.files import default_data_dir, platform_locale_files
+from host.notifications.aumid import APP_USER_MODEL_ID
 from host.updates import update_folder
 
 from . import install
@@ -40,6 +42,16 @@ ADAPTER = Path(__file__).with_name("adapter.js").read_text(encoding="utf8")
 MIN_SIZE = (960, 600)
 DARK_BACKGROUND = "#050506"
 LIGHT_BACKGROUND = "#f3f1ed"
+MIN_LAYOUT_SCALE = 80
+MAX_LAYOUT_SCALE = 150
+DEFAULT_LAYOUT_SCALE = 100
+
+
+def _layout_scale_factor(raw) -> float:
+    """Convert a persisted layoutScale percentage (80..150) to a WebView2 ZoomFactor (0.8..1.5)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        return DEFAULT_LAYOUT_SCALE / 100.0
+    return min(MAX_LAYOUT_SCALE, max(MIN_LAYOUT_SCALE, round(raw))) / 100.0
 
 
 def _hex_polarity(color: str | None, fallback: str) -> tuple[str, str]:
@@ -97,6 +109,27 @@ class WindowAPI:
         from System import Func, Object
 
         return self._state.window.native.Invoke(Func[Object](work))
+
+    def set_zoom(self, factor):
+        """Sets this window's page zoom (1 = 100%), the browser's own zoom so text and canvas stay crisp."""
+        self._trusted()
+        if isinstance(factor, bool):
+            raise ValueError("Zoom factor must be a number")
+        try:
+            value = float(factor)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Zoom factor must be a number") from exc
+        if not math.isfinite(value) or not 0.5 <= value <= 2.5:
+            raise ValueError("Zoom factor must be between 0.5 and 2.5")
+
+        def work():
+            control = self._state.window.native.browser.webview
+            if control.ZoomFactor != value:
+                control.ZoomFactor = value
+            return True
+
+        self._on_ui(work)
+        self._desktop.zoom_factor = value
 
     def minimize_window(self):
         self._trusted()
@@ -293,6 +326,7 @@ class Desktop:
         self.running_mutex = None
         self.background_color = DARK_BACKGROUND
         self.theme_polarity = "dark"
+        self.zoom_factor = DEFAULT_LAYOUT_SCALE / 100.0
         self.backend = self.bridge = self.job = self.tray = self.stdout_thread = None
 
     def start_backend(self):
@@ -372,7 +406,7 @@ class Desktop:
         )
 
     def _on_bridge_reconnect(self) -> None:
-        """Re-sync desktop language/theme and open windows' state after /ws/bridge reconnects."""
+        """Re-sync desktop language/theme/zoom and open windows' state after /ws/bridge reconnects."""
         if self.quitting:
             return
         with contextlib.suppress(OSError, RuntimeError, KeyError):
@@ -383,22 +417,30 @@ class Desktop:
             try:
                 from System import Func, Object
 
-                maximized = bool(state.window.native.Invoke(Func[Object](state.frame.maximized)))
+                def sync_window(win_state=state):
+                    control = win_state.window.native.browser.webview
+                    if control.ZoomFactor != self.zoom_factor:
+                        control.ZoomFactor = self.zoom_factor
+                    return win_state.frame.maximized()
+
+                maximized = bool(state.window.native.Invoke(Func[Object](sync_window)))
             except (ImportError, OSError, RuntimeError):
                 continue
             state.notify_maximized(maximized)
 
     def read_language(self):
-        """The tray's words and initial window theme polarity, read once before creating the window and tray."""
+        """The tray's words, initial window theme polarity and layout zoom, read once before creating the window and tray."""
         read = self.bridge.call(
             "platform.settings.read",
-            {"module": "platform", "workspaceId": "global", "keys": ["language", "themePreset", "themeBackground"]},
+            {"module": "platform", "workspaceId": "global", "keys": ["language", "themePreset", "themeBackground", "layoutScale"]},
         )
         values = read["values"]
         i18n.configure(platform_locale_files(), values["language"]["value"])
         preset = values["themePreset"]["value"] if "themePreset" in values else "dark"
         custom_bg = values["themeBackground"]["value"] if "themeBackground" in values else None
         self.background_color, self.theme_polarity = _hex_polarity(custom_bg, preset)
+        raw_scale = values["layoutScale"]["value"] if "layoutScale" in values else DEFAULT_LAYOUT_SCALE
+        self.zoom_factor = _layout_scale_factor(raw_scale)
         _apply_native_menu_theme(self.theme_polarity)
 
     def _activated(self, state):
@@ -471,8 +513,16 @@ class Desktop:
                         event.Cancel = True
 
                 def setup():
-                    core = state.window.native.browser.webview.CoreWebView2
+                    control = state.window.native.browser.webview
+                    core = control.CoreWebView2
                     core.NavigationStarting += navigating
+                    try:
+                        # Disable built-in Ctrl+Wheel / Ctrl++ zoom so accidental input never desyncs from layoutScale.
+                        core.Settings.IsZoomControlEnabled = False
+                    except (AttributeError, OSError):
+                        log.debug("WebView2 IsZoomControlEnabled unavailable", exc_info=True)
+                    control.ZoomFactor = self.zoom_factor
+                    return True
 
                 state.window.native.Invoke(Func[Object](setup))
                 state.initialized = True
@@ -648,7 +698,7 @@ class Desktop:
     def run(self, workspace_id=None, started=None, *, on_ready=None):
         enable_per_monitor_dpi()
         # Its own taskbar group, so Windows shows TALYX's icon rather than the Python interpreter's.
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TALYX.Desktop")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
         # Hold AppMutex only for installed builds or the default data directory so isolated trial runs
         # do not block Inno Setup upgrades on the same machine.
         if os.environ.get("TALYX_RELEASE_LAUNCHER") or self.data_root.resolve() == (ROOT / "data/store").resolve():

@@ -403,6 +403,8 @@ class Fired(Model):
     platform's notifications reported per channel."""
     id: str
     alertId: str
+    alertName: str | None = None
+    timeframe: str | None = None
     at: Ms
     barTime: Ms
     instrumentId: str
@@ -540,6 +542,7 @@ class BarsItem(TypedDict):
     hasMoreBefore: NotRequired[bool]        # replace: Market has older bars
     windowRows: NotRequired[int]            # first frame of a window delivered in several pieces
     limitReached: NotRequired[bool]         # replace: the window holds 30,000 bars
+    partial: NotRequired[bool]              # replace: Market is still filling the initial window
     boxSize: NotRequired[float | None]      # replace on projected types: their box, if they have one
 
 

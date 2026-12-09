@@ -89,19 +89,33 @@ class ChartApp:
     def workspace_stream(self, workspace: str):
         return self.workspaces.subscribe(workspace)
 
+    async def has_active_notification_channels(self) -> bool:
+        channels = await self.ctx.call("platform.notifications.channels", {})
+        return any(bool(ch.get("enabled")) and bool(ch.get("configured")) for ch in channels)
+
     async def read_alert_defaults(self, workspace: str) -> dict:
         keys = ["alertPopup", "alertSound", "alertMobile", "alertSoundId", "alertSoundDuration", "alertSoundVolume"]
         values = (await self.ctx.call("platform.settings.read", {"module": "chart", "keys": keys,
                                                                  "workspaceId": workspace}))["values"]
+        alert_mobile = bool(values.get("alertMobile", {}).get("value", True))
+        mobile = alert_mobile and await self.has_active_notification_channels()
         self.defaults[workspace] = {
             "toast": values.get("alertPopup", {}).get("value", True),
             "sound": values.get("alertSound", {}).get("value", True),
-            "mobile": values.get("alertMobile", {}).get("value", False),
+            "mobile": mobile,
             "soundId": values.get("alertSoundId", {}).get("value", DEFAULT_SOUND_ID),
             "soundDuration": values.get("alertSoundDuration", {}).get("value", DEFAULT_DURATION),
             "soundVolume": values.get("alertSoundVolume", {}).get("value", DEFAULT_VOLUME),
         }
         return self.defaults[workspace]
+
+    async def effective_alert_channels(self, workspace: str) -> dict:
+        defaults = await self.read_alert_defaults(workspace)
+        return {
+            "toast": defaults["toast"],
+            "sound": defaults["sound"],
+            "mobile": defaults["mobile"],
+        }
 
     async def alert_defaults_changed(self, workspace: str) -> None:
         """A global change reaches every open workspace that follows it."""

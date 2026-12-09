@@ -539,13 +539,13 @@
   },
   "alertMobile": {
    "title": "Push via channels",
-   "description": "Whether a new alert pushes to configured notification channels; each alert can change it.",
+   "description": "Whether a new alert pushes to notification channels when at least one channel is enabled; each alert can change it.",
    "globalOnly": false,
    "group": "New alerts",
    "schema": {
     "type": "boolean"
    },
-   "default": false
+   "default": true
   },
   "alertSoundId": {
    "title": "Alert sound",
@@ -594,6 +594,18 @@
     "minimum": 0
    },
    "default": 80
+  },
+  "wheelZoomSensitivity": {
+   "title": "Wheel zoom sensitivity",
+   "description": "How fast the mouse wheel zooms the chart: 1 is the standard speed, lower is slower. Values are kept between 0.1 and 3.0.",
+   "globalOnly": false,
+   "group": "Chart",
+   "schema": {
+    "type": "number",
+    "maximum": 3.0,
+    "minimum": 0.1
+   },
+   "default": 1.0
   }
  },
  "$defs": {
