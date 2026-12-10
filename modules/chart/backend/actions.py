@@ -20,16 +20,26 @@ from pathlib import Path
 
 from pydantic import ValidationError
 from talyx_sdk import ContractError
+from talyx_sdk.atomic import write_text_atomic
 from talyx_sdk.i18n import t
 
 from vocabulary.python.types import FileRef
 
-from . import exports, wire
+from . import authoring, exports, wire
 from .charts import MAX_CHARTS_PER_WORKSPACE
 from .document import COMMANDS, PRICE_PANE, Indicator, drawing_group
 from .flows import PROJECTED
 from .models import ResearchLayer
+from .orderflow import is_native_builtin
+from .pine import preflight
 from .pine.indicators import ALERT_CONDITION
+
+_NATIVE_OUTPUTS: dict[str, list[str]] = {
+    "cvd": ["cvd"],
+    "delta": ["delta"],
+    "liquidity_heatmap": [],
+    "footprint": ["buy_imbalance_runs", "sell_imbalance_runs", "poc", "delta"],
+}
 
 READ_LIMIT = 20_000
 DATA_LIMIT = 18_000
@@ -62,6 +72,17 @@ def ms_of(text: str, field: str) -> int:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
     return int(moment.timestamp() * 1000)
+
+
+def ms_of_any(raw: str | int, field: str) -> int:
+    """Accept an ISO-8601 string or UTC epoch milliseconds integer."""
+    if isinstance(raw, bool):
+        raise ContractError("invalid_input", t("{field}: expected an ISO-8601 date/time or epoch milliseconds", field=field))
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ContractError("invalid_input", t("{field}: timestamp must be non-negative", field=field))
+        return raw
+    return ms_of(str(raw), field)
 
 
 def encode_cursor(value: dict) -> str:
@@ -181,17 +202,52 @@ async def read_chart(app, value: dict, call_ctx) -> dict:
         raise ContractError("invalid_input", t("view=one needs chartId"))
     entry = app.charts.entry(workspace, value["chartId"])
     document = entry.document
+    flows = app.flows.get((workspace, entry.id))
+    flow = flows[-1] if flows else None
+    active_bindings = (
+        flow.replay_bindings if (flow is not None and flow.replay is not None)
+        else (flow.bindings if flow is not None else {})
+    )
+    if flow is not None and flow.replay is not None:
+        raw_replay = flow.replay.raw
+        replay_state = {
+            "active": True,
+            "at": iso(raw_replay.columns["time"][-1]) if raw_replay.columns["time"] else None,
+            "end": raw_replay.shown == len(raw_replay.all["time"]),
+        }
+    else:
+        replay_state = {"active": False, "at": None, "end": False}
+
+    def _indicator_runtime(indicator_id: str) -> dict:
+        binding = active_bindings.get(indicator_id)
+        instance = binding.instance if binding is not None else None
+        if instance is None:
+            return {"error": None, "outputs": None}
+        err = (
+            {"code": instance.error["code"], "message": instance.error["message"], "line": instance.error.get("line")}
+            if instance.error is not None
+            else None
+        )
+        outs = (
+            [key for key in instance.output["values"] if not key.startswith(ALERT_CONDITION)]
+            if instance.output is not None
+            else None
+        )
+        return {"error": err, "outputs": outs}
+
     head = {"view": "one", "chart": chart_summary(app, entry),
-              "display": document.display,
-              "panes": [pane.model_dump(mode="json") for pane in document.panes],
-              "indicators": [{"id": item.id, "name": item.definition.id, "source": item.definition.source,
-                              "params": item.params, "paneId": item.paneId, "visible": item.visible,
-                              "label": item.name, "styles": {k: v.model_dump() for k, v in item.styles.items()}}
-                             for item in document.indicators],
-              "layers": [{"id": item.id, "label": item.label, "instrumentId": item.instrumentId,
-                          "adjustment": item.adjustment, "visible": item.visible} for item in document.layers],
-              "comparisons": [{"id": item.id, "symbol": symbol_of(item.instrument), "scale": item.scale,
-                               "visible": item.visible} for item in document.comparisons]}
+            "canUndo": bool(entry.undo), "canRedo": bool(entry.redo), "replay": replay_state,
+            "display": document.display,
+            "panes": [pane.model_dump(mode="json") for pane in document.panes],
+            "indicators": [{"id": item.id, "name": item.definition.id, "source": item.definition.source,
+                            "params": item.params, "paneId": item.paneId, "visible": item.visible,
+                            "label": item.name, "styles": {k: v.model_dump() for k, v in item.styles.items()},
+                            **_indicator_runtime(item.id)}
+                           for item in document.indicators],
+            "layers": [{"id": item.id, "label": item.label, "instrumentId": item.instrumentId,
+                        "adjustment": item.adjustment, "visible": item.visible} for item in document.layers],
+            "comparisons": [{"id": item.id, "symbol": symbol_of(item.instrument), "scale": item.scale,
+                             "visible": item.visible} for item in document.comparisons]}
     return paged([drawing_view(item) for item in document.drawings.get(drawing_group(document), [])], value, 50, 200,
                  lambda page, cursor: {**head, "drawings": page, "nextCursor": cursor})
 
@@ -436,7 +492,10 @@ async def write_chart(app, value: dict, call_ctx) -> dict:
     workspace = workspace_of(call_ctx)
     operation = value["operation"]
     if operation["op"] == "create":
-        if operation.get("copyOf") and any(key in operation for key in ("symbol", "timeframe", "importId", "indicators", "layers")):
+        if operation.get("copyOf") and any(
+            key in operation
+            for key in ("symbol", "timeframe", "chartType", "priceBasis", "adjustment", "importId", "indicators", "layers")
+        ):
             raise ContractError("invalid_input", t("Give copyOf alone to copy a chart"))
         record = await resolve(app, operation["symbol"]) if operation.get("symbol") else None
         indicators = []
@@ -476,12 +535,25 @@ async def write_chart(app, value: dict, call_ctx) -> dict:
                     "invalid_input",
                     t("A workspace can hold at most {limit} charts", limit=MAX_CHARTS_PER_WORKSPACE),
                 )
-        state = await app.charts.create(workspace, instrument, timeframe,
-                                       operation.get("importId"), operation.get("copyOf"),
-                                       indicators=indicators if "indicators" in operation or layers else None, layers=layers)
+        state = await app.charts.create(
+            workspace, instrument, timeframe,
+            operation.get("importId"), operation.get("copyOf"),
+            indicators=indicators if "indicators" in operation or layers else None,
+            layers=layers,
+            price_basis=operation.get("priceBasis"),
+            chart_type=operation.get("chartType"),
+            adjustment=operation.get("adjustment"),
+        )
         return {"chartId": state["chartId"], "revision": state["revision"],
                 **({"layerIds": [item["id"] for item in state["document"]["layers"]]} if layers else {}),
-                "openTarget": {"module":"chart", "panelType":"main", "objectId":"chart:" + state["chartId"]}}
+                "openTarget": {"module": "chart", "panelType": "main", "objectId": "chart:" + state["chartId"]}}
+    if operation["op"] == "delete":
+        deleted = await app.delete_chart(workspace, operation["chartId"])
+        return {"chartId": deleted["chartId"], "revision": deleted["revision"], "deleted": True}
+    if operation["op"] in ("undo", "redo"):
+        state = app.charts.step(workspace, operation["chartId"], back=operation["op"] == "undo")
+        return {"chartId": state["chartId"], "revision": state["revision"],
+                "canUndo": state["canUndo"], "canRedo": state["canRedo"]}
     entry = app.charts.entry(workspace, operation["chartId"])
     if operation["baseRevision"] != entry.revision:
         raise ContractError("conflict", t("The chart changed since that revision; read it again"),
@@ -554,7 +626,72 @@ async def write_template(app, op, call_ctx) -> dict:
     return {"chartId": op.chartId, "revision": state["revision"]}
 
 
+# ── manage_panel, navigate_chart, retry_indicator ──
+
+
+async def manage_panel(app, value: dict, call_ctx) -> dict:
+    workspace = workspace_of(call_ctx)
+    if value.get("charts") is not None:
+        if len(set(value["charts"])) != len(value["charts"]):
+            raise ContractError("invalid_input", t("Charts list must not contain duplicate chart ids"))
+        for chart_id in value["charts"]:
+            app.charts.entry(workspace, chart_id)
+    return await app.send_panel_command(workspace, value)
+
+
+async def navigate_chart(app, value: dict, call_ctx) -> dict:
+    workspace = workspace_of(call_ctx)
+    chart_id = value["chartId"]
+    op = value["op"]
+    command: dict = {"op": op}
+    if op == "goto_time":
+        if value.get("at") is None:
+            raise ContractError("invalid_input", t("goto_time requires at"))
+        command["at"] = ms_of_any(value["at"], "at")
+    elif op == "goto_range":
+        if value.get("from") is None:
+            raise ContractError("invalid_input", t("goto_range requires from"))
+        start = ms_of_any(value["from"], "from")
+        command["from"] = start
+        if value.get("to") is not None:
+            end = ms_of_any(value["to"], "to")
+            if end < start:
+                raise ContractError("invalid_input", t("to must be at or after from"))
+            command["to"] = end
+    elif op == "set_auto_scale":
+        if value.get("autoScale") is None:
+            raise ContractError("invalid_input", t("set_auto_scale requires autoScale"))
+        command["autoScale"] = bool(value["autoScale"])
+    ack = await app.send_chart_navigation(workspace, chart_id, command)
+    return {
+        "chartId": chart_id,
+        "op": op,
+        "from": iso(ack.get("from")),
+        "to": iso(ack.get("to")),
+        "autoScale": bool(ack.get("autoScale", True)),
+        "backfilling": bool(ack.get("backfilling", False)),
+    }
+
+
+async def retry_indicator(app, value: dict, call_ctx) -> dict:
+    workspace = workspace_of(call_ctx)
+    await app.retry_indicator(
+        workspace,
+        wire.ChartIndicatorRetry(chartId=value["chartId"], instanceId=value.get("instanceId")),
+    )
+    return {"chartId": value["chartId"], "instanceId": value.get("instanceId")}
+
+
 # ── read_indicator, write_indicator ──
+
+
+def _known_indicator_outputs(app, ref: dict, definition) -> list[str]:
+    if is_native_builtin(ref):
+        return list(_NATIVE_OUTPUTS.get(ref["id"], ()))
+    for instance in app.engine.instances.values():
+        if instance.definition.digest == definition.digest and instance.output is not None:
+            return [key for key in instance.output["values"] if not key.startswith(ALERT_CONDITION)]
+    return preflight.extract_outputs(definition.path)
 
 
 async def read_indicator(app, value: dict, call_ctx) -> dict:
@@ -575,13 +712,49 @@ async def read_indicator(app, value: dict, call_ctx) -> dict:
     if "name" not in value:
         raise ContractError("invalid_input", t("view=one needs the indicator's name"))
     ref = indicator_ref(value, app.catalog)
+    definition = app.catalog.definition(ref)
     entry = await app.catalog.describe(ref)
     answer = {"view": "one", "name": entry["id"], "source": entry["source"], "title": entry["title"],
               "shortTitle": entry["shortTitle"], "description": entry["description"], "category": entry["category"],
-              "overlay": entry["overlay"], "inputs": entry["inputs"], "alertConditions": entry["alertConditions"],
-              "digest": entry["digest"], "error": entry["error"], "line": entry["line"]}
+              "overlay": entry["overlay"], "visibleRange": bool(entry.get("visibleRange", False)),
+              "inputs": entry["inputs"], "outputs": _known_indicator_outputs(app, ref, definition),
+              "alertConditions": entry["alertConditions"], "digest": entry["digest"],
+              "error": entry["error"], "line": entry["line"]}
     if ref["source"] == "user":  # its code, to read before changing it with write_indicator
-        answer["uri"] = app.catalog.definition(ref).path.as_uri()
+        answer["uri"] = definition.path.as_uri()
+    if value.get("includeSource") or value.get("file"):
+        req_file = value.get("file")
+        if is_native_builtin(ref):
+            default_name = f"{ref['id']}.py"
+            if req_file and req_file != default_name:
+                raise ContractError("not_found", t("No file {file} in indicator {name}", file=req_file, name=ref["id"]))
+            answer["file"] = default_name
+            answer["files"] = [default_name]
+            answer["sourceCode"] = authoring._native_doc(ref["id"])
+        elif definition.root is not None:
+            root_resolved = definition.root.resolve()
+            files = sorted(
+                item.relative_to(root_resolved).as_posix()
+                for item in root_resolved.rglob("*.py")
+                if "__pycache__" not in item.parts
+            )
+            chosen = req_file or "main.py"
+            target = (root_resolved / chosen).resolve()
+            if not target.is_relative_to(root_resolved):
+                raise ContractError("invalid_input", t("File must be inside the indicator folder"))
+            rel_parts = target.relative_to(root_resolved).parts
+            if not target.is_file() or target.suffix != ".py" or "__pycache__" in rel_parts:
+                raise ContractError("not_found", t("No file {file} in indicator {name}", file=chosen, name=ref["id"]))
+            answer["file"] = target.relative_to(root_resolved).as_posix()
+            answer["files"] = files
+            answer["sourceCode"] = await asyncio.to_thread(target.read_text, encoding="utf-8")
+        else:
+            default_name = definition.path.name
+            if req_file and req_file != default_name:
+                raise ContractError("not_found", t("No file {file} in indicator {name}", file=req_file, name=ref["id"]))
+            answer["file"] = default_name
+            answer["files"] = [default_name]
+            answer["sourceCode"] = await asyncio.to_thread(definition.path.read_text, encoding="utf-8")
     return fitted(lambda size: answer, 1)
 
 
@@ -604,8 +777,34 @@ async def save_document(ctx, project_id: str, path: Path, content: str, *, creat
         raise ContractError("conflict", t("{name} was not saved: {value}", name=path.name, value=saved['message'] or saved['status']))
 
 
+async def _save_indicator_file(ctx, folder: Path, path: Path, content: str, *, create: bool) -> None:
+    """Save through Developer when enabled, falling back to an atomic disk write when Developer is absent."""
+    if path.parent.exists() and not path.parent.is_dir():
+        raise ContractError("conflict", t("{name} already exists as a file", name=path.parent.name))
+    if create and path.exists():
+        raise ContractError("conflict", t("{name} already exists; update it", name=path.name))
+    if not create and not path.is_file():
+        raise ContractError("not_found", t("No file {name} in the indicators folder; create it", name=path.name))
+    project = None
+    try:
+        project = await ctx.call("developer.projects.open", {"directory": str(folder.resolve()), "name": "Indicators"})
+    except ContractError as error:
+        if error.code not in ("not_found", "unavailable", "unknown_capability", "unknown_action", "module_unavailable"):
+            raise
+    except KeyError:
+        project = None
+    if project is not None:
+        await save_document(ctx, project["projectId"], path, content, create=create)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(write_text_atomic, path, content, encoding="utf-8")
+
+
 async def write_indicator(app, value: dict, call_ctx) -> dict:
     operation = value["operation"]
+    if operation["op"] == "reload":
+        app.notify_indicators_changed()
+        return {"name": None, "file": None, "check": None, "reloaded": True}
     name, folder = operation["name"], app.catalog.user_dir
     if any(part in {".", ".."} or ntpath.isreserved(part) for part in name.split("/")):
         raise ContractError("invalid_input", t("Use a file or folder name valid on Windows"))
@@ -621,13 +820,52 @@ async def write_indicator(app, value: dict, call_ctx) -> dict:
         raise ContractError("invalid_input", t("Choose an indicator file inside the indicators folder"))
     if "/" in name and path.name != "main.py" and not (path.parent / "main.py").is_file():
         raise ContractError("invalid_input", t("Create {name}/main.py before its helper files", name=path.parent.name))
-    project = await app.ctx.call("developer.projects.open", {"directory": str(folder.resolve()), "name": "Indicators"})
-    await save_document(app.ctx, project["projectId"], path, operation["content"], create=operation["op"] == "create")
-    entry = await app.catalog.describe({"source": "user", "id": name.partition("/")[0]})  # a file, or its folder
+    await _save_indicator_file(app.ctx, folder, path, operation["content"], create=operation["op"] == "create")
+    ref = {"source": "user", "id": name.partition("/")[0]}  # a file, or its folder
+    definition = app.catalog.definition(ref)
+    ast_report = await asyncio.to_thread(preflight.check_ast, definition.path, definition.root)
+    entry = await app.catalog.describe(ref)
+    error_msg = entry["error"]
+    error_line = entry["line"]
+    outputs = list(ast_report.outputs)
+    all_na: list[str] = []
+    smoke_summary: dict | None
+    if error_msg:
+        smoke_summary = {"status": "skipped", "reason": "Load failed"}
+    elif ast_report.error:
+        error_msg = ast_report.error
+        error_line = ast_report.line
+        smoke_summary = {"status": "skipped", "reason": "Static AST check failed"}
+    else:
+        smoke_reply = await app.engine.smoke(definition)
+        if "ok" in smoke_reply:
+            ok = smoke_reply["ok"]
+            if ok.get("skipped"):
+                smoke_summary = {"status": "skipped", "reason": ok.get("reason") or "Uses request.security / request.security_lower_tf"}
+            else:
+                outputs = list(ok["outputs"])
+                all_na = list(ok["allNaOutputs"])
+                smoke_summary = {"status": "ok", "bars": ok["bars"], "drawings": ok["drawings"]}
+        else:
+            error_msg = smoke_reply["error"]
+            error_line = smoke_reply.get("line")
+            smoke_summary = {
+                "status": "timeout" if smoke_reply.get("timeout") else "error",
+                "error": error_msg,
+                "line": error_line,
+                **({"file": smoke_reply["errorFile"]} if smoke_reply.get("errorFile") else {}),
+            }
     app.notify_indicators_changed()
-    return {"name": entry["id"], "file": name,
-            "check": {key: entry[key] for key in ("title", "shortTitle", "overlay", "inputs", "alertConditions",
-                                                  "error", "line")}}
+    check = {
+        **{key: entry[key] for key in ("title", "shortTitle", "overlay", "inputs", "alertConditions")},
+        "error": error_msg,
+        "line": error_line,
+        "warnings": list(ast_report.warnings),
+        "outputs": outputs,
+        "allNaOutputs": all_na,
+        "smokeRun": smoke_summary,
+    }
+    return {"name": entry["id"], "file": name, "check": check}
 
 
 def handlers(app) -> dict:
@@ -640,4 +878,5 @@ def handlers(app) -> dict:
         return handler
     return {name: bind(function) for name, function in (
         ("read_chart", read_chart), ("read_data", read_data), ("write_chart", write_chart),
+        ("manage_panel", manage_panel), ("navigate_chart", navigate_chart), ("retry_indicator", retry_indicator),
         ("read_indicator", read_indicator), ("write_indicator", write_indicator), *object_actions.ACTIONS)}

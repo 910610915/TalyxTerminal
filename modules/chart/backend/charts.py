@@ -107,7 +107,8 @@ class Charts:
 
     async def create(self, workspace: str, instrument_id: str | None, timeframe: str | None,
                      import_id: str | None, copy_of: str | None, *, indicators: list[Indicator] | None = None,
-                     layers: Sequence[ResearchLayer] = (), price_basis: str | None = None) -> dict:
+                     layers: Sequence[ResearchLayer] = (), price_basis: str | None = None,
+                     chart_type: str | None = None, adjustment: str | None = None) -> dict:
         chart_id = "chart-" + uuid.uuid4().hex[:12]
         if copy_of is not None:
             document = self.entry(workspace, copy_of).document.model_copy(update={"id": chart_id}, deep=True)
@@ -119,9 +120,10 @@ class Charts:
             panes = [Pane(id=PRICE_PANE, height=3.0), *(Pane(id=pane_id) for pane_id in extra_panes)]
             saved_layers = [await self.prepare_layer(layer, instrument) for layer in layers]
             normalized_basis = normalize_price_basis(instrument, price_basis)
+            effective_adjustment = layers[0].adjustment if layers else adjustment
             series = self.market.default_series(instrument, timeframe or "1d", import_id=import_id,
                                                 **({"price_basis": normalized_basis} if normalized_basis else {}),
-                                                **({"adjustment": layers[0].adjustment} if layers else {}))
+                                                **({"adjustment": effective_adjustment} if effective_adjustment else {}))
             if layers:
                 ids = {layer.id for layer in layers}
                 for old_id in self.store.charts(workspace):
@@ -130,6 +132,7 @@ class Charts:
                         return self.commit_resolved(old, [{"type": "selection.set", "instrument": instrument, "series": series},
                             *({"type": "layer.set", "layer": layer.model_dump(mode="json", by_alias=True)} for layer in saved_layers)])
             document = ChartDocument(id=chart_id, instrument=instrument, panes=panes,
+                                     chartType=chart_type or "candles",
                                      layers=saved_layers,
                                      series=series,
                                      # TradingView's: a new chart comes with Volume, an indicator like any other.
@@ -224,7 +227,7 @@ class Charts:
         entry = self.entry(workspace, chart_id)
         source, target = (entry.undo, entry.redo) if back else (entry.redo, entry.undo)
         if not source:
-            raise ContractError("invalid_input", "Nothing to " + ("undo" if back else "redo"))
+            raise ContractError("invalid_input", t("Nothing to undo") if back else t("Nothing to redo"))
         current = entry.document
 
         def _update_history() -> None:
@@ -233,6 +236,15 @@ class Charts:
 
         self.set(entry, source[-1], on_commit=_update_history)
         return self.state(entry)
+
+    def delete(self, workspace: str, chart_id: str) -> dict:
+        """Delete one chart document from the workspace, notify alerts and mounted panels."""
+        entry = self.entry(workspace, chart_id)
+        self.store.delete_chart(chart_id)
+        self.entries.pop(chart_id, None)
+        self.drawings_changed(workspace, chart_id, None)
+        self.publish(workspace, {"type": "chart_removed", "chartId": chart_id})
+        return {"chartId": chart_id, "revision": entry.revision}
 
     def set(self, entry: Entry, document: ChartDocument, *, on_commit: Callable[[], None] | None = None) -> None:
         """The chart's next revision: written first, so a write that fails leaves the chart (and its undo) as it was and

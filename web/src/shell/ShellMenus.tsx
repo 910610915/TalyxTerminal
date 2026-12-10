@@ -33,7 +33,6 @@ export interface WorkspaceMenuActions {
   onSave: () => void;
   onRename: () => void;
   onFolder: () => void;
-  onCopyAiAddress: () => void;
   onOpenNewWindow: () => void;
   onClose: () => void;
 }
@@ -54,7 +53,6 @@ export function WorkspaceMenu({ name, point, onOpenChange, actions }: {
     { id: "rename", label: t("Rename…"), icon: "edit", disabled: actions.saveBusy, onSelect: actions.onRename },
     ...(actions.canDuplicate ? [{ id: "duplicate", label: t("Duplicate"), icon: "copy" as const, disabled: actions.saveBusy || actions.duplicateBusy, onSelect: actions.onDuplicate }] : []),
     { id: "folder", label: t("Folder…"), icon: "folder", onSelect: actions.onFolder },
-    { id: "ai", label: t("Copy AI connection address"), icon: "copy", onSelect: actions.onCopyAiAddress },
     ...(actions.aiWork > 0 ? [{ id: "stop-ai", label: t("Stop AI work"), icon: "stop" as const, hint: String(actions.aiWork), onSelect: actions.onStopAiWork }] : []),
     { id: "window", label: t("Open in new window"), icon: "external", separated: true, onSelect: actions.onOpenNewWindow },
     { id: "close", label: t("Close workspace"), icon: "close", onSelect: actions.onClose },

@@ -13,7 +13,7 @@ const packageDependencies = Object.keys(createRequire(import.meta.url)("./packag
 export const designSystemPaths = fileURLToPath(new URL("./node_modules/", import.meta.url));
 
 export default defineConfig({
-  plugins: [react({ exclude: [/node_modules/, /[/\\]shared[/\\][0-5]\.js$/] }), sharedDependencies(), moduleSources()],
+  plugins: [react({ exclude: [/node_modules/, /[/\\]shared[/\\][0-5](?:-[0-9a-f]{8})?\.js$/] }), sharedDependencies(), moduleSources()],
   build: { rollupOptions: { external: [...sharedNames, "react-dom/client"] } },
   resolve: {
     // Repository modules use the application's installed dependency tree.

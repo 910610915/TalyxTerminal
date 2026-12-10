@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { ModuleContextProvider, TxRoot, TxToastProvider, failure, type Json, type ModuleContext, type PanelRef } from "@talyx/sdk";
 import { post } from "./api";
-import { DEFAULT_FAVORITES, MAX_WORKSPACE_CHARTS, commit, createChart, closeChart, focusChart, newPanelUi, onlyActiveChanged, openChart, opensChart, openOverlay, setLayout, settleCharts, setUi, store, watchWorkspace, withLayoutDefaults, workspaceChartCount, type Layout } from "./store";
+import { DEFAULT_FAVORITES, MAX_WORKSPACE_CHARTS, commit, createChart, closeChart, focusChart, newPanelUi, onlyActiveChanged, openChart, opensChart, openOverlay, registerPanelEmptyHandler, setLayout, settleCharts, setUi, store, watchWorkspace, withLayoutDefaults, workspaceChartCount, type Layout } from "./store";
 import { ChartPanel } from "./panel/ChartPanel";
 import { chartStyles } from "./styles";
 import { reportHealth } from "./health";
@@ -216,6 +216,9 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
   render(<div className="chart-loading">{t("Opening chart…")}</div>);
   stops.push(watchWorkspace(ctx, (chartId, saved) => {
     if (!saved && store.getState().layouts[panelId]?.charts.includes(chartId)) ctx.panel?.stateChanged();
+  }));
+  stops.push(registerPanelEmptyHandler(panelId, () => {
+    if (!disposed && ctx.panelRef) void ctx.platform.panels.close(ctx.panelRef).catch(() => undefined);
   }));
   const show = (rawLayout: Layout) => {
     if (disposed) return;

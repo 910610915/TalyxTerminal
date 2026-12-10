@@ -91,3 +91,70 @@ it("acknowledges a module stop only after the workspace's input guard completes"
   await expect(runtime.bridge.windowActions.prepare_module_stop(request, caller)).resolves.toEqual({});
   expect(guard).toHaveBeenCalledWith("editor", "reload");
 });
+
+it("wires capture_panel activate, arrange_panel, close_panel force, save_workspace, rename_workspace, and list_panels layout metadata", async () => {
+  const runtime = new PlatformRuntime();
+  const order: string[] = [];
+  const capture = vi.fn(async () => {
+    order.push("capture");
+    return { path: "C:/tmp/p1.png", bytes: 12, sha256: "abc" };
+  });
+  vi.stubGlobal("window", { top: { talyxDesktop: { capturePanel: capture } } });
+
+  const ref = { sessionId: "s1", panelId: "p1", mountId: "m1" };
+  runtime.kernel.panels.set("p1", {
+    type: "chart.main",
+    ref,
+    scope: { disposed: false },
+    ctx: { initialState: null },
+    instance: { dispose: () => undefined },
+    prepareDispose: () => undefined,
+    focusedAt: 1,
+    active: { get: () => true },
+    visible: { get: () => true },
+  } as never);
+  const closeSpy = vi.fn(async () => undefined);
+  const arrangeSpy = vi.fn();
+  const saveSpy = vi.fn(async (name?: string) => ({
+    snapshotId: "snap-1", workspaceId: "W", name: name ?? "Desk", savedAt: "2026-01-01T00:00:00Z", revision: "rev-1",
+  }));
+  const renameSpy = vi.fn(async (name: string) => ({ workspaceId: "W", name }));
+  runtime.kernel.shell = {
+    open: vi.fn(),
+    activate: () => { order.push("activate"); },
+    close: closeSpy,
+    settings: vi.fn(),
+    panelLayout: () => ({ groupId: "g-1", rect: { x: 0, y: 0, w: 0.5, h: 1 }, maximized: false }),
+    arrange: arrangeSpy,
+    saveWorkspace: saveSpy,
+    renameWorkspace: renameSpy,
+  };
+
+  const listed = runtime.bridge.windowActions.list_panels({}, { origin: "ai", module: null }) as { panels: Array<Record<string, unknown>> };
+  expect(listed.panels).toEqual([expect.objectContaining({
+    panelId: "p1",
+    type: "chart.main",
+    title: "chart.main",
+    groupId: "g-1",
+    rect: { x: 0, y: 0, w: 0.5, h: 1 },
+    maximized: false,
+  })]);
+
+  await runtime.bridge.windowActions.capture_panel({ panelId: "p1", activate: true }, { workspaceId: "W" } as never);
+  expect(order).toEqual(["activate", "capture"]);
+
+  const arranged = runtime.bridge.windowActions.arrange_panel({ panelId: "p1", op: "resize", ratio: 0.6 }, { origin: "ai", module: null });
+  expect(arrangeSpy).toHaveBeenCalledWith({ panelId: "p1", op: "resize", ratio: 0.6 });
+  expect(arranged).toMatchObject({ panelId: "p1", groupId: "g-1", maximized: false });
+
+  await runtime.bridge.windowActions.close_panel({ panelId: "p1", force: true }, { origin: "ai", module: null });
+  expect(closeSpy).toHaveBeenCalledWith(ref, { force: true });
+
+  await expect(runtime.bridge.windowActions.save_workspace({ name: "Alpha" }, { origin: "ai", module: null }))
+    .resolves.toMatchObject({ snapshotId: "snap-1", name: "Alpha" });
+  expect(saveSpy).toHaveBeenCalledWith("Alpha");
+
+  await expect(runtime.bridge.windowActions.rename_workspace({ name: "Beta" }, { origin: "ai", module: null }))
+    .resolves.toEqual({ workspaceId: "W", name: "Beta" });
+  expect(renameSpy).toHaveBeenCalledWith("Beta");
+});

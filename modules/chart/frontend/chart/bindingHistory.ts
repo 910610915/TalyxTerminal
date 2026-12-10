@@ -39,8 +39,9 @@ export interface HistoryHost {
   readonly view: Pick<ChartView, "centerOn" | "showTimes"> | null;
   readonly disposed: boolean;
   backfilling: boolean;
+  backfillToken?: number;
   showFocus(): void;
-  settleKeepCenter?(): void;
+  settleKeepCenter?(completedRange?: { to: number } | { bars: number }, failed?: boolean): void;
   fetchOlder(range: { to: number } | { bars: number }): void;
   onNotice?(title: string, detail: string): void;
 }
@@ -85,31 +86,37 @@ export function fetchOlderHistory(host: HistoryHost, range: { to: number } | { b
   if (host.backfilling) return;
   const feed = chartEntry(host.chartId).feed;
   if (!feed.loaded || !feed.current || feed.partial) return;
+  const token = (host.backfillToken ?? 0) + 1;
+  host.backfillToken = token;
   host.backfilling = true;
+  const isCurrent = () => host.backfillToken === undefined || host.backfillToken === token;
   const seriesId = host.document?.series.seriesId;
   setDataLoading(host.chartId, "history");
   const body = "to" in range ? { to: Math.round(range.to) } : { bars: Math.round(range.bars) };
   post(host.ctx, "/charts/backfill", { chartId: host.chartId, ...body }).then(result => {
-    if (host.disposed || feed !== chartEntry(host.chartId)?.feed || seriesId !== host.document?.series.seriesId) return;
+    if (host.disposed || !isCurrent() || feed !== chartEntry(host.chartId)?.feed || seriesId !== host.document?.series.seriesId) return;
     if (!result.loaded) {
       feed.hasMoreBefore = !result.reachedStart;
       feed.limitReached = result.limitReached;
+      host.backfilling = false;
       if ("to" in range) {
         const pending = chartEntry(host.chartId)?.focus;
         if (pending && focusMatchesChart(pending, host.document, host.barsSeries)) {
           if (result.reachedStart || result.limitReached) host.showFocus();
           else focusChart(host.chartId, null);
         }
-        host.settleKeepCenter?.();
       }
+      host.settleKeepCenter?.(range, false);
     }
   }).catch(error => {
     const current = chartEntry(host.chartId)?.feed;
-    if (!host.disposed && current === feed && current.loaded && seriesId === host.document?.series.seriesId) {
+    if (!host.disposed && isCurrent() && current === feed && current.loaded && seriesId === host.document?.series.seriesId) {
+      host.backfilling = false;
       reportChartError(host.chartId, message(error), () => host.fetchOlder(range));
-      if ("to" in range) host.settleKeepCenter?.();
+      host.settleKeepCenter?.(range, true);
     }
   }).finally(() => {
+    if (!isCurrent()) return;
     host.backfilling = false;
     // Clear even if this binding unmounted/remounted while the request was in flight, as long as the chart still owns
     // the same feed and series so a stale request never wipes a newer series' loading pill.

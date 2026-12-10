@@ -133,17 +133,6 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
   const [folder, setFolder] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const tabAnchor = () => document.querySelector<HTMLElement>(".talyx-ws-tab[aria-pressed='true']");
-  const copyAiAddress = () => {
-    void (async () => {
-      const session = platformRuntime().bridge.getSessionId();
-      if (!session) throw new Error(t("The workspace is disconnected"));
-      const response = await fetch("/api/platform/ai/connection", { headers: { "x-talyx-session": session } });
-      if (!response.ok) throw new Error(t("The AI connection address is unavailable"));
-      const value = await response.json() as { url: string };
-      await navigator.clipboard.writeText(value.url);
-      onNotice(t("AI connection address copied"));
-    })().catch(error => onError(String(error)));
-  };
   const stopAiWork = () => {
     void stopWorkspaceAI(workspaceId).then(() => onNotice(t("AI work in this workspace stopped"))).catch(error => onError(String(error)));
   };
@@ -158,7 +147,6 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
       { id: "rename", group: t("This workspace"), label: t("Rename…"), icon: "edit", keywords: "name", run: call(value => value.onStartRename()) },
       ...(current.canDuplicate ? [{ id: "duplicate", group: t("This workspace"), label: t("Duplicate"), icon: "copy" as IconName, keywords: "copy clone", run: call(value => value.onDuplicate()) }] : []),
       { id: "folder", group: t("This workspace"), label: t("Folder…"), icon: "folder", run: () => setFolder(true) },
-      { id: "ai", group: t("This workspace"), label: t("Copy AI connection address"), icon: "copy", keywords: "mcp", run: copyAiAddress },
       { id: "window", group: t("This workspace"), label: t("Open in new window"), icon: "external", keywords: "screen monitor", run: call(value => value.onOpenNewWindow()) },
       { id: "close", group: t("This workspace"), label: t("Close workspace"), icon: "close", run: call(value => value.onCloseWorkspace()) },
       ...current.modules.filter(item => !item.failed).map(item => ({
@@ -171,6 +159,7 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
       { id: "home", group: t("Go to"), label: t("Home"), icon: "arrow-left", run: call(value => value.onBack()) },
       { id: "community", group: t("Go to"), label: t("Community"), icon: "globe", keywords: "modules install discover", run: call(value => value.onCommunity()) },
       { id: "settings", group: t("Go to"), label: t("Settings"), icon: "settings", keywords: "preferences options", run: () => openPlatformSettings() },
+      { id: "external-ai", group: t("Go to"), label: t("External AI"), icon: "settings", keywords: "mcp ai claude codex", run: () => openPlatformSettings("external_ai") },
     ];
   }, [tabKey, moduleKey, props.canDuplicate]);
 
@@ -204,7 +193,6 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
         onSave: props.onSave,
         onRename: props.onStartRename,
         onFolder: () => setFolder(true),
-        onCopyAiAddress: copyAiAddress,
         onOpenNewWindow: props.onOpenNewWindow,
         onClose: props.onCloseWorkspace,
       }} />

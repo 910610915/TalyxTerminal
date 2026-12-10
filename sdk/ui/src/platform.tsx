@@ -23,6 +23,14 @@ output: CallRecord[]
 input: CatalogQuery
 output: (ModulesPage | ToolsPage | ActionDetail)
 }
+"ai.external_disconnect": {
+input: ExternalDisconnectInput
+output: ExternalDisconnectOutput
+}
+"ai.external_status": {
+input: Empty
+output: ExternalStatus
+}
 "ai.guide": {
 input: GuideQuery
 output: GuidePage
@@ -111,12 +119,16 @@ output: Empty
 input: PanelId
 output: Empty
 }
+"panels.arrange": {
+input: PanelArrangeInput
+output: Panel
+}
 "panels.capture": {
-input: PanelId
+input: PanelCaptureInput
 output: PanelCapture
 }
 "panels.close": {
-input: PanelId
+input: PanelCloseInput
 output: Empty
 }
 "panels.list": {
@@ -128,7 +140,7 @@ input: PanelOpen
 output: PanelId
 }
 "panels.open_target": {
-input: PanelTarget
+input: PanelOpenTarget
 output: PanelId
 }
 "runs.calls": {
@@ -219,6 +231,10 @@ output: Empty
 input: WorkspaceInput
 output: string[]
 }
+"workspace.focus": {
+input: FocusWorkspaceInput
+output: FocusedWorkspace
+}
 "workspace.folder": {
 input: WorkspaceInput
 output: FolderOutput
@@ -239,12 +255,24 @@ output: SavedWorkspace
 input: OpenInput
 output: OpenRecord
 }
+"workspace.register_shell": {
+input: Empty
+output: Empty
+}
+"workspace.rename": {
+input: RenameWorkspaceInput
+output: RenamedWorkspace
+}
 "workspace.rollback_save": {
 input: RollbackSaveInput
 output: RollbackSaveOutput
 }
 "workspace.save": {
 input: SaveInput
+output: Saved
+}
+"workspace.save_current": {
+input: SaveCurrentInput
 output: Saved
 }
 "workspace.set_folder": {
@@ -470,6 +498,39 @@ export interface OutputField {
 name: string
 type: string
 unit?: (string | null)
+}
+export interface ExternalDisconnectInput {
+sessionId: string
+}
+export interface ExternalDisconnectOutput {
+sessionId: string
+disconnected: boolean
+}
+export interface ExternalStatus {
+port: number
+unifiedUrl: string
+jsonConfig: string
+stdioCommand: string
+stdioArgs: string[]
+stdioJsonConfig: string
+workspaces: ExternalWorkspaceEndpoint[]
+sessions: ExternalSession[]
+}
+export interface ExternalWorkspaceEndpoint {
+workspaceId: string
+name: (string | null)
+url: string
+}
+export interface ExternalSession {
+sessionId: string
+client: string
+clientVersion?: (string | null)
+mode: ("unified" | "locked")
+workspaceId?: (string | null)
+workspaceName?: (string | null)
+workspaceOpen: boolean
+connectedAt: string
+lastActiveAt: string
 }
 export interface GuideQuery {
 module: string
@@ -741,13 +802,21 @@ silent?: boolean
 export interface PanelId {
 panelId: string
 }
-export interface PanelCapture {
-path: string
-bytes: number
-sha256: string
-}
-export interface Panels {
-panels: Panel[]
+export interface PanelArrangeInput {
+panelId: string
+op: ("move" | "resize" | "maximize" | "restore")
+/**
+ * For op='move': target panel to dock relative to; omit with a side direction to dock along the outer edge.
+ */
+referencePanelId?: (string | null)
+/**
+ * For op='move': 'left'|'right'|'top'|'bottom'|'within'. For op='resize': optional split axis hint.
+ */
+direction?: (("left" | "right" | "top" | "bottom" | "within") | null)
+/**
+ * For op='resize': target share (0.05-0.95) of the parent split along its axis.
+ */
+ratio?: (number | null)
 }
 export interface Panel {
 panelId: string
@@ -755,12 +824,47 @@ panelId: string
  * module.panel
  */
 type: string
+title: string
 active: boolean
 visible: boolean
+groupId: string
+/**
+ * Normalized 0-1 bounding box of the panel's group inside the workspace dock.
+ */
+rect?: (PanelRect | null)
+maximized: boolean
 /**
  * What the panel reports it shows (its module's own words), if it reports anything.
  */
 view?: unknown
+}
+export interface PanelRect {
+x: number
+y: number
+w: number
+h: number
+}
+export interface PanelCaptureInput {
+panelId: string
+/**
+ * Bring the workspace window to the foreground and activate the panel tab before capturing.
+ */
+activate?: boolean
+}
+export interface PanelCapture {
+path: string
+bytes: number
+sha256: string
+}
+export interface PanelCloseInput {
+panelId: string
+/**
+ * Close even if the panel reports unsaved changes (hard busy guards still refuse with conflict).
+ */
+force?: boolean
+}
+export interface Panels {
+panels: Panel[]
 }
 export interface PanelOpen {
 /**
@@ -768,6 +872,24 @@ export interface PanelOpen {
  */
 type: string
 state?: unknown
+position?: (PanelPosition | null)
+}
+export interface PanelPosition {
+/**
+ * Optional panel id to position relative to; omit with a side direction to dock along the outer workspace edge.
+ */
+referencePanelId?: (string | null)
+direction: ("left" | "right" | "top" | "bottom" | "within")
+}
+export interface PanelOpenTarget {
+module: string
+panelType: string
+objectId: string
+position?: (PanelPosition | null)
+/**
+ * When true (default), reuse an existing panel showing this target; set false to open a new panel.
+ */
+reuse?: boolean
 }
 export interface RunId {
 runId: string
@@ -961,13 +1083,24 @@ name?: (string | null)
 export interface Copied {
 snapshotId: string
 workspaceId: string
+name: string
 savedAt: string
 revision: string
-name: string
 }
 export interface DeleteInput {
 snapshotId: string
 expectedRevision?: (string | null)
+}
+export interface FocusWorkspaceInput {
+workspaceId: string
+/**
+ * Open the workspace in a separate desktop window instead of focusing it in the current window.
+ */
+newWindow?: boolean
+}
+export interface FocusedWorkspace {
+workspaceId: string
+hasWindow: boolean
 }
 export interface FolderOutput {
 workspaceId: string
@@ -1006,6 +1139,8 @@ workspaceId: string
 name: (string | null)
 snapshotId: (string | null)
 presentation?: unknown
+hasWindow?: boolean
+unsaved?: (boolean | null)
 }
 export interface SnapshotId {
 snapshotId: string
@@ -1035,6 +1170,32 @@ name?: (string | null)
  * What the window keeps for the workspace while it is open (its unsaved layout).
  */
 presentation?: unknown
+/**
+ * When a TALYX window is running, mount and bring this workspace to the front (skipped silently in headless runs).
+ */
+show?: boolean
+}
+export interface RenameWorkspaceInput {
+/**
+ * An open or saved workspace's id; defaults to the calling workspace when snapshotId is also omitted.
+ */
+workspaceId?: (string | null)
+/**
+ * A saved workspace's snapshotId to rename in place.
+ */
+snapshotId?: (string | null)
+name: string
+/**
+ * Optional saved revision to guard against concurrent edits.
+ */
+expectedRevision?: (string | null)
+}
+export interface RenamedWorkspace {
+workspaceId: string
+snapshotId: (string | null)
+name: string
+revision: (string | null)
+savedAt: (string | null)
 }
 export interface RollbackSaveInput {
 snapshotId: string
@@ -1096,8 +1257,15 @@ state?: unknown
 export interface Saved {
 snapshotId: string
 workspaceId: string
+name: string
 savedAt: string
 revision: string
+}
+export interface SaveCurrentInput {
+/**
+ * Optional name to save under; omit to keep the current workspace's name.
+ */
+name?: (string | null)
 }
 export interface SetFolderInput {
 workspaceId: string
@@ -1111,6 +1279,10 @@ workspaceId: string
 moduleInstances: {
 [k: string]: number
 }
+/**
+ * Whether the workspace currently has unsaved layout or panel changes.
+ */
+unsaved?: (boolean | null)
 }
 export interface ModulesChanged {
 version: number
@@ -1198,7 +1370,7 @@ action?: (string | null)
 }
 
 export const MODULE = "platform";
-export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "modules.definitions", "modules.disable", "modules.enable", "modules.install", "modules.list", "modules.reload", "modules.uninstall", "network.pac_problem", "network.proxy_configure", "network.proxy_read", "network.test_proxy", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.set", "settings.read", "settings.reset", "settings.write", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.rollback_save", "workspace.save", "workspace.set_folder", "workspace.shown"] as const;
+export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.external_disconnect", "ai.external_status", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "modules.definitions", "modules.disable", "modules.enable", "modules.install", "modules.list", "modules.reload", "modules.uninstall", "network.pac_problem", "network.proxy_configure", "network.proxy_read", "network.test_proxy", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.arrange", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.set", "settings.read", "settings.reset", "settings.write", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.focus", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.register_shell", "workspace.rename", "workspace.rollback_save", "workspace.save", "workspace.save_current", "workspace.set_folder", "workspace.shown"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = [] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

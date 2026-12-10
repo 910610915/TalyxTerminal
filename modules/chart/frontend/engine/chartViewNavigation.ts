@@ -331,6 +331,7 @@ export class ChartNavigationController {
       this.markUserDriven();
       if (this.placing) this.placing.interactive = true;
     } else {
+      if (this.placing) this.placing.interactive = false;
       this.suppressRangeSync();
     }
     scale.applyOptions({ rightOffset: anchored.rightMargin });
@@ -571,6 +572,7 @@ export class ChartNavigationController {
       this.markUserDriven();
       if (this.placing) this.placing.interactive = true;
     } else {
+      if (this.placing) this.placing.interactive = false;
       this.suppressRangeSync();
     }
     const applied = this.host.getApplied();
@@ -591,9 +593,21 @@ export class ChartNavigationController {
   syncCenterOn(time: number): boolean {
     const at = this.host.getTimeMap().toLogical(time), range = this.host.chart.timeScale().getVisibleLogicalRange();
     if (at === null || !range) return false;
-    const target = centeredRange(at, range, this.host.getApplied());
+    const applied = this.host.getApplied();
+    const target = centeredRange(at, range, applied);
     this.resetPendingWheel();
+    this.anchoredShort = false;
+    this.preShortSpacing = null;
+    if (this.placing) this.placing.interactive = false;
     this.suppressRangeSync();
+    if (this.placing) {
+      this.placing.keep = {
+        following: target.to >= applied - 1,
+        right: applied - 1 - target.to,
+        width: target.to - target.from,
+        from: this.host.getTimeMap().toTime(target.from),
+      };
+    }
     if (Math.abs((range.from + range.to) / 2 - (target.from + target.to) / 2) < 1e-4) return true;
     this.host.chart.timeScale().setVisibleLogicalRange(target);
     return true;

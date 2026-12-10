@@ -228,7 +228,8 @@ def test_tool_definitions_stay_small():
     contract = json.loads((ROOT / "modules/chart/public/contract.json").read_text(encoding="utf-8"))
     assert set(contract["actions"]) == {"read_chart", "read_data", "write_chart", "read_indicator", "read_alert",
                                         "write_alert", "restart_indicators", "retry_alert_save", "write_indicator", "backfill_chart",
-                                        "export_chart", "replay_chart", "write_template"}
+                                        "export_chart", "replay_chart", "write_template",
+                                        "manage_panel", "navigate_chart", "retry_indicator"}
     assert all(len(json.dumps(spec, ensure_ascii=False)) <= 9_000 for spec in contract["actions"].values())
 
 

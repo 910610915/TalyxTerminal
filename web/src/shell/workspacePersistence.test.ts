@@ -6,6 +6,7 @@ const { mockPlatform } = vi.hoisted(() => ({
   mockPlatform: {
     "workspace.load": vi.fn(),
     "workspace.save": vi.fn(),
+    "workspace.rename": vi.fn(),
   },
 }));
 
@@ -18,6 +19,7 @@ import { composeWorkspace, renameSavedWorkspace, restoreWorkspace } from "./work
 afterEach(() => {
   mockPlatform["workspace.load"].mockReset();
   mockPlatform["workspace.save"].mockReset();
+  mockPlatform["workspace.rename"].mockReset();
 });
 
 const envelope = (state: unknown) => ({ linkageVersion: 1, panelType: "gone.main", stateVersion: 1, state });
@@ -40,32 +42,22 @@ describe("a saved workspace keeps every panel", () => {
     expect(restored.activePanelId).toBe("b");
   });
 
-  it("renameSavedWorkspace immediately validates revision and persists the new name to disk", async () => {
-    const savedLayout = {
-      version: 6,
-      layout: { grid: { root: { type: "branch", data: [] }, width: 1000, height: 1000, orientation: "HORIZONTAL" }, panels: {} },
-      panels: [],
-      activePanelId: "",
-    };
-    mockPlatform["workspace.load"].mockResolvedValueOnce({
-      snapshotId: "snap-1", workspaceId: "ws-1", name: "Old", savedAt: "2026-01-01T00:00:00Z", revision: "rev-1", workspace: savedLayout,
-    });
-    mockPlatform["workspace.save"].mockResolvedValueOnce({
-      snapshotId: "snap-1", workspaceId: "ws-1", savedAt: "2026-01-02T00:00:00Z", revision: "rev-2",
+  it("renameSavedWorkspace delegates directly to platform.workspace.rename without transferring layout JSON", async () => {
+    mockPlatform["workspace.rename"].mockResolvedValueOnce({
+      snapshotId: "snap-1", workspaceId: "ws-1", name: "New Name", savedAt: "2026-01-02T00:00:00Z", revision: "rev-2",
     });
 
     const receipt = await renameSavedWorkspace({ snapshotId: "snap-1", expectedRevision: "rev-1", name: "  New Name  " });
-    expect(receipt.revision).toBe("rev-2");
-    expect(mockPlatform["workspace.save"]).toHaveBeenCalledWith(expect.objectContaining({
+    expect(receipt).toMatchObject({ snapshotId: "snap-1", workspaceId: "ws-1", name: "New Name", revision: "rev-2" });
+    expect(mockPlatform["workspace.rename"]).toHaveBeenCalledWith({
       name: "New Name",
       snapshotId: "snap-1",
       expectedRevision: "rev-1",
-    }));
-
-    mockPlatform["workspace.load"].mockResolvedValueOnce({
-      snapshotId: "snap-1", workspaceId: "ws-1", name: "New Name", savedAt: "2026-01-02T00:00:00Z", revision: "rev-2", workspace: savedLayout,
     });
-    mockPlatform["workspace.save"].mockRejectedValueOnce(new Error("A saved workspace is already called Taken"));
+    expect(mockPlatform["workspace.load"]).not.toHaveBeenCalled();
+    expect(mockPlatform["workspace.save"]).not.toHaveBeenCalled();
+
+    mockPlatform["workspace.rename"].mockRejectedValueOnce(new Error("A saved workspace is already called Taken"));
     await expect(renameSavedWorkspace({ snapshotId: "snap-1", expectedRevision: "rev-2", name: "Taken" }))
       .rejects.toThrow("A saved workspace is already called Taken");
   });

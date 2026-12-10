@@ -347,15 +347,16 @@ class Indicators:
         go back that far, up to ``INTRABARS``."""
         need = (symbol, timeframe)
         market = self.hub.market
-        derived = derived_of(symbol)
+        clean_symbol = symbol.split("\x1f", 1)[0]
+        derived = derived_of(clean_symbol)
 
         def failed(message: str) -> None:
-            self.engine.secondary_failed(need, series_unavailable(symbol, timeframe, message))
+            self.engine.secondary_failed(need, series_unavailable(clean_symbol, timeframe, message))
         points = derived is not None and derived[1] not in PRICE_SUFFIXES
         feed = None
         try:
             try:
-                base = derived[0] if derived else symbol
+                base = derived[0] if derived else clean_symbol
                 venue, code = split_symbol(base)
                 lookup = f"{venue.lower()}:{code}" if venue else code
                 instrument, = await market.records([lookup])

@@ -537,6 +537,30 @@ export class ChartView implements DrawingSurface {
     return logical === null ? null : this.timeAtLogical(Math.round(logical));
   }
 
+  /** Resolve the bar timestamp (ms) at a client point in any chart pane plot area or the bottom time scale.
+      Returns null on price scales, pane separators, outside the chart bounds, or when no bars are loaded. */
+  timeAtClient(clientX: number, clientY: number): number | null {
+    if (this.bars.time.length === 0) return null;
+    const hit = this.paneAt(clientX, clientY);
+    if (hit) return this.timeAtX(hit.x);
+    const timeScale = this.chart.timeScale();
+    const plotWidth = timeScale.width();
+    const timeHeight = timeScale.height();
+    if (plotWidth <= 0 || timeHeight <= 0) return null;
+    const rect = this.element.getBoundingClientRect();
+    const leftWidth = this.chart.priceScale("left").width();
+    const x = clientX - rect.left - leftWidth;
+    if (x < 0 || x > plotWidth) return null;
+    if (clientY < rect.bottom - timeHeight || clientY > rect.bottom) return null;
+    return this.timeAtX(x);
+  }
+
+  /** Whether a client point sits on a draggable alert price line in the price pane. */
+  hasAlertLineAt(clientX: number, clientY: number): boolean {
+    const hit = this.paneAt(clientX, clientY);
+    return Boolean(hit && hit.pane === this.pricePane && this.overlays.alertLineNear(hit.y, ALERT_GRAB) !== null);
+  }
+
   paneAt(clientX: number, clientY: number): PaneHit | null {
     const panes = this.chart.panes();
     for (let index = 0; index < panes.length; index++) {

@@ -138,7 +138,10 @@ class Store:
                    (chart_id,))
 
     def delete_chart(self, chart_id: str) -> None:
-        self.write("DELETE FROM charts WHERE id = ?", (chart_id,))
+        with self.transaction():
+            if (call := changes.current_call()) and (previous := self.chart(chart_id)) is not None:
+                self.recorded(call, "chart", chart_id, previous["workspace"], previous["document"], None)
+            self.write("DELETE FROM charts WHERE id = ?", (chart_id,))
 
     # workspace objects (alerts, watchlists, screens; templates have no workspace)
 

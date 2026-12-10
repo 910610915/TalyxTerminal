@@ -6,7 +6,7 @@ The public interface is defined by [public/contract.json](public/contract.json).
 
 ## What you see
 
-- **Layouts, charts and pane lock.** One Chart panel is one layout holding 1–8 charts, with at most 8 charts per workspace in total. A layout can sync symbol, timeframe, crosshair (projecting exact cursor price across matching instruments and time-only vertical line across different instruments), time and date range. Each active pane has a **lock toggle**: when an `instrument:...` open target arrives (for example from Market detail's Chart button or `Enter`), platform `acceptTarget` routes it to the most recently active unlocked pane; locked panes ignore external symbol switches, and if all panes are locked or no chart is open, a new chart is created. A new panel with no target opens OKX BTC/USDT spot on the daily timeframe; a chart added to a layout copies the current chart's symbol and timeframe.
+- **Layouts, charts and pane lock.** One Chart panel is one layout holding 1–8 charts, with at most 8 charts per workspace in total. A layout can sync symbol, timeframe, crosshair (projecting exact cursor price across matching instruments and time-only vertical line across different instruments), time (clicking any bar or time-axis tick jumps and centers sibling panes bi-directionally, backfilling earlier history automatically when needed) and date range (syncing visible time range during pan/zoom). Each active pane has a **lock toggle**: when an `instrument:...` open target arrives (for example from Market detail's Chart button or `Enter`), platform `acceptTarget` routes it to the most recently active unlocked pane; locked panes ignore external symbol switches, and if all panes are locked or no chart is open, a new chart is created. A new panel with no target opens OKX BTC/USDT spot on the daily timeframe; a chart added to a layout copies the current chart's symbol and timeframe.
 - **Chart documents.** Each chart is one document containing:
   - the full series identity: instrument, timeframe, price basis (last, mark, index), adjustment and anchor, import set;
   - the chart type: candles, hollow candles, bars (OHLC), line, line with markers, step line, area, HLC area, baseline, columns, high-low, Heikin Ashi, five brick types (Renko, Kagi, P&F, Line break and Range), and **Volume Footprint**;
@@ -97,16 +97,19 @@ The public interface is defined by [public/contract.json](public/contract.json).
 
   | Action | What it does |
   |---|---|
-  | `read_chart` | `list`: charts in the workspace; `one`: a chart's display settings, panes, indicators, drawings and comparison symbols; `templates`: list and read templates; `workspace`: alert defaults and runtime state |
+  | `read_chart` | `list`: charts in the workspace; `one`: a chart's display settings, panes, indicators (including live error and output columns), drawings, comparison symbols, replay and undo/redo state; `templates`: list and read templates; `workspace`: alert defaults and runtime state |
   | `read_data` | Bars and indicator outputs of a chart, or of an instrument plus indicators (computed without opening a chart) |
-  | `write_chart` | `create` makes a chart, optionally from an import set or as a copy of a chart in the same workspace, optionally with research layers (`layers`; a layer with the same id reuses the existing chart). `edit` and `remove` submit panel commands in batches against `baseRevision`, covering display, panes, drawings, indicators, comparison lines and layers (`kind=layer` adds or replaces by id); deletions and whole-group replacement use `remove` |
+  | `write_chart` | `create` makes a chart (with optional `chartType`, `priceBasis`, `adjustment`, import set, copy of an existing chart, or research `layers`); `edit` and `remove` submit panel commands in batches against `baseRevision`; `delete` removes a chart document and frees its slot in the 8-chart limit; `undo`/`redo` step the chart undo stack |
+  | `manage_panel` | Controls a mounted Chart panel's 1–8 chart grid arrangement, slot assignment, active chart, layout sync toggles, pane locks, DOM ladder and right rail |
+  | `navigate_chart` | Viewport navigation: jump to a timestamp or range (`goto_time`/`goto_range`), jump to latest (`jump_latest`), reset view (`reset_view`), or toggle auto-scale (`set_auto_scale`) |
   | `backfill_chart` | Extends an open chart backwards by bar count or date; `read_data` can read the extended window |
   | `replay_chart` | Starts replay on an open chart, steps a given number of bars, returns to live |
   | `export_chart` | Exports the whole window's closed bars and indicator columns as CSV, JSON or Parquet; returns the row count and a file reference, kept for at least 24 hours |
   | `write_template` | Saves indicator, chart-settings and drawing templates from a chart, applies them by revision, or deletes global templates |
-  | `write_indicator` | Creates, updates, checks or deletes user indicators |
-  | `read_indicator` | The indicator catalogue, and one definition's inputs, outputs and source location |
-  | `read_alert`, `write_alert` | Alerts and trigger history; `create`, `update`, `pause`, `resume`, `delete` |
+  | `write_indicator` | Creates, updates, hot-reloads (`reload`) or deletes user indicators (writes atomically even when Developer is disabled); runs static AST preflight checks and an offline 260-bar (+ 1 forming tick) synthetic smoke run including `request.security*` |
+  | `read_indicator` | The indicator catalogue, and one definition's inputs, outputs, source location and optional source text (`includeSource`/`file`) |
+  | `retry_indicator` | Recomputes one indicator instance or all indicators on an open chart |
+  | `read_alert`, `write_alert` | Alerts and trigger history; `create`, `update`, `update_latest` (upgrade an alert to the latest indicator digest), `pause`, `resume`, `delete` |
 
   Also `restart_indicators`: restarts the indicator process pool; Chart's status item **Restart** calls it (platform status items can only call public actions). Watchlists (`read_watchlist`/`write_watchlist`) and screens (`read_screen`/`write_screen`) moved to [Market](../market/README.md) and are no longer part of Chart's contract.
 

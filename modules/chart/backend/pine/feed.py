@@ -169,7 +169,7 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
         need = getattr(threading.current_thread(), "need", None)  # in the worker: an instance's thread
         if need is not None:
             need(self.symbol, self.timeframe)
-        prefix, ticker = split_symbol(self.symbol)
+        prefix, ticker = split_symbol(self.symbol.split("\x1f", 1)[0])
         self.syminfo = SymInfo(prefix=prefix, ticker=ticker, description=ticker, period=self.timeframe,
                                currency="", basecurrency=None, type="crypto", mintick=1e-8, pricescale=100_000_000,
                                pointvalue=1, mincontract=1, opening_hours=[], session_starts=[], session_ends=[],

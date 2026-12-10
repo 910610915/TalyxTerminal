@@ -15,13 +15,18 @@ QUANT = ROOT / "modules" / "quant"
 SMOKE = ROOT / "output" / "native-smoke"
 
 
+def smoke_dir() -> Path:
+    override = os.environ.get("TALYX_NATIVE_CACHE_DIR")
+    return Path(override) if override else SMOKE
+
+
 def environment(lock_name, python):
     override = os.environ.get("TALYX_DEEP_PYTHON")
     if override and lock_name.startswith("deep-"):
         return Path(override)  # an environment installed from this lock elsewhere (a drive with room)
     lock = bundled_wheels((QUANT / "runtime" / lock_name).read_text(encoding="utf-8"), QUANT / "runtime")
     key = hashlib.sha256((python + lock).encode()).hexdigest()[:16]
-    target = SMOKE / f"{Path(lock_name).stem}-{key}"
+    target = smoke_dir() / f"{Path(lock_name).stem}-{key}"
     interpreter = target / "Scripts" / "python.exe"
     if not (target / "ready").is_file():
         shutil.rmtree(target, ignore_errors=True)

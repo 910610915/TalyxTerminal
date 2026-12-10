@@ -1,4 +1,5 @@
 import { build } from "esbuild";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -19,9 +20,22 @@ const versionDefines = {
   __TALYX_VOCAB_VERSION__: JSON.stringify(sharedVersions["@talyx/vocab"]),
 };
 const generated = new Map();
+const contentHash = text => createHash("sha256").update(text).digest("hex").slice(0, 8);
+function importsFromAssets(assetMap) {
+  const byIndex = new Map();
+  for (const fileName of assetMap.keys()) {
+    const match = /^shared\/(\d+)(?:-[0-9a-f]{8})?\.js$/.exec(fileName);
+    if (match) byIndex.set(Number(match[1]), `/${fileName}`);
+  }
+  const map = Object.fromEntries(sharedNames.map((name, i) => [name, byIndex.get(i) ?? `/shared/${i}.js`]));
+  map["react-dom/client"] = map["react-dom"];
+  map["react/jsx-dev-runtime"] = map["react/jsx-runtime"];
+  return map;
+}
 export async function sharedAssets(environment = "production") {
   if (generated.has(environment)) return generated.get(environment);
   const pending = (async () => {
+    const hashed = environment === "production";
     const modules = [
       `import value from "react"; export default value; export const {${Object.keys(require("react")).filter(k => k !== "default").join(",")}} = value;`,
       `import value from "react-dom"; import client from "react-dom/client"; export default value; export const {${Object.keys(require("react-dom")).filter(k => k !== "default" && k !== "createRoot" && k !== "hydrateRoot").join(",")}} = value; export const {hydrateRoot} = client; const _faultSym = Symbol.for("talyx.panelFaultHandlers"); function _findFault(node) { const map = globalThis[_faultSym]; let cur = node; while (cur && map) { const fn = map.get(cur); if (fn) return fn; cur = cur.parentNode || cur.host || null; } return null; } export function createRoot(container, options) { const report = _findFault(container); if (!report) return client.createRoot(container, options); const prev = options && options.onUncaughtError; return client.createRoot(container, { ...options, onUncaughtError(error, info) { report(error instanceof Error ? error.message : String(error)); if (prev) prev(error, info); } }); }`,
@@ -30,20 +44,24 @@ export async function sharedAssets(environment = "production") {
     ];
     if (environment === "development") modules.push(`import value from "react/jsx-dev-runtime"; export default value; export const {Fragment, jsxDEV} = value;`);
     const assets = new Map();
+    let reactUrl = "/shared/0.js";
     for (let i = 0; i < modules.length; i++) {
       const result = await build({
         absWorkingDir: root, bundle: true, write: false, format: "esm", jsx: "automatic", platform: "browser", minify: environment === "production",
         nodePaths: [fileURLToPath(new URL("../node_modules", import.meta.url))],
         define: { ...versionDefines, "process.env.NODE_ENV": JSON.stringify(environment) },
-        external: i < 3 || i === 5 ? ["/shared/0.js"] : ["/shared/0.js", "react-dom", "react-dom/client", "react/jsx-runtime", "react/jsx-dev-runtime"],
+        external: i < 3 || i === 5 ? [reactUrl] : [reactUrl, "react-dom", "react-dom/client", "react/jsx-runtime", "react/jsx-dev-runtime"],
         plugins: i === 0 ? [] : [{ name: "shared-react-interop", setup(builder) {
           builder.onResolve({ filter: /^react$/ }, () => ({ path: "react", namespace: "shared-react" }));
-          builder.onLoad({ filter: /.*/, namespace: "shared-react" }, () => ({ contents: 'export * from "/shared/0.js"; export {default} from "/shared/0.js";', loader: "js" }));
+          builder.onLoad({ filter: /.*/, namespace: "shared-react" }, () => ({ contents: `export * from ${JSON.stringify(reactUrl)}; export {default} from ${JSON.stringify(reactUrl)};`, loader: "js" }));
         } }],
         ...(modules[i] ? { stdin: { contents: modules[i], resolveDir: root } } :
           { entryPoints: [i === 3 ? "../sdk/ui/src/linkage.tsx" : "../vocabulary/ts/index.ts"] }),
       });
-      assets.set(`shared/${i}.js`, result.outputFiles[0].text);
+      const text = result.outputFiles[0].text;
+      const fileName = hashed ? `shared/${i}-${contentHash(text)}.js` : `shared/${i}.js`;
+      if (i === 0) reactUrl = `/${fileName}`;
+      assets.set(fileName, text);
     }
     return assets;
   })();
@@ -80,7 +98,10 @@ export function sharedDependencies() {
     configResolved(config) {
       if (serving) config.optimizeDeps.include = (config.optimizeDeps.include ?? []).filter(name => !(name in sharedImports));
     },
-    async buildStart() { await assets(); },
+    async buildStart() {
+      const built = await assets();
+      if (!serving) imports = importsFromAssets(built);
+    },
     resolveId(id) {
       if (id === "virtual:talyx-shared-versions") return "\0talyx-versions";
       if (serving && Object.values(imports).includes(id)) return { id, external: true };
@@ -94,8 +115,9 @@ export function sharedDependencies() {
       const url = imports[name];
       return `export * from ${JSON.stringify(url)};${name === "react" || name === "react-dom" ? `export {default} from ${JSON.stringify(url)};` : ""}`;
     },
-    transformIndexHtml: { order: "pre", handler() {
-      return [{ tag: "script", attrs: { type: "importmap" }, children: JSON.stringify({ imports }), injectTo: "head-prepend" }];
+    transformIndexHtml: { order: "pre", async handler() {
+      const currentImports = serving ? imports : importsFromAssets(await assets());
+      return [{ tag: "script", attrs: { type: "importmap" }, children: JSON.stringify({ imports: currentImports }), injectTo: "head-prepend" }];
     } },
     async configureServer(server) {
       await assets();

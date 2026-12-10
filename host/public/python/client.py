@@ -34,6 +34,14 @@ class PlatformClient:
         """List modules with their AI guide summaries and authoring docs. Supply a module to read its AI actions, effects, Returns the result."""
         return await self.ctx.call("platform.ai.catalog", input, workspace=workspace)
 
+    async def ai_external_disconnect(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Terminate an active external MCP session immediately. Returns the result."""
+        return await self.ctx.call("platform.ai.external_disconnect", input, workspace=workspace)
+
+    async def ai_external_status(self, input: dict, *, workspace: str | None = None) -> Any:
+        """External MCP connection addresses, setup snippets, and active sessions. Returns the result."""
+        return await self.ctx.call("platform.ai.external_status", input, workspace=workspace)
+
     async def ai_guide(self, input: dict, *, workspace: str | None = None) -> Any:
         """Read a module's Markdown guide, or with topic one of its authoring docs: how to write code the module runs Returns the result."""
         return await self.ctx.call("platform.ai.guide", input, workspace=workspace)
@@ -122,16 +130,20 @@ class PlatformClient:
         """Bring a panel of the workspace's window to the front. Returns the result."""
         return await self.ctx.call("platform.panels.activate", input, workspace=workspace)
 
+    async def panels_arrange(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Rearrange a panel in the workspace dock: move relative to another panel or workspace edge, resize its split Returns the result."""
+        return await self.ctx.call("platform.panels.arrange", input, workspace=workspace)
+
     async def panels_capture(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Capture a laid-out panel in its desktop workspace window. Returns a PNG file reference kept for 24 hours. Returns the result."""
+        """Capture a laid-out panel in its desktop workspace window. Set activate=true to bring the workspace and panel Returns the result."""
         return await self.ctx.call("platform.panels.capture", input, workspace=workspace)
 
     async def panels_close(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Close a panel in the workspace window. A busy panel can refuse with conflict; declining its confirmation Returns the result."""
+        """Close a panel in the workspace window. A busy panel refuses with conflict; a panel with unsaved changes Returns the result."""
         return await self.ctx.call("platform.panels.close", input, workspace=workspace)
 
     async def panels_list(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Panels in the workspace's window, with what each reports it shows. Returns the result."""
+        """Panels in the workspace's window, with title, dock group/rect, maximized state, and what each reports it shows. Returns the result."""
         return await self.ctx.call("platform.panels.list", input, workspace=workspace)
 
     async def panels_open(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -139,7 +151,7 @@ class PlatformClient:
         return await self.ctx.call("platform.panels.open", input, workspace=workspace)
 
     async def panels_open_target(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Open an object in its module's panel (an open target, such as one object of that module). Returns the result."""
+        """Open an object in its module's panel (an open target, such as one object of that module). Set reuse=false Returns the result."""
         return await self.ctx.call("platform.panels.open_target", input, workspace=workspace)
 
     async def runs_calls(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -230,6 +242,10 @@ class PlatformClient:
         """List what deleting this workspace would remove: the modules' contents, then the folder TALYX made for it. Returns the result."""
         return await self.ctx.call("platform.workspace.delete_preview", input, workspace=workspace)
 
+    async def workspace_focus(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Mount and bring an open workspace to the foreground (or open it in a new desktop window) and wait until its Returns the result."""
+        return await self.ctx.call("platform.workspace.focus", input, workspace=workspace)
+
     async def workspace_folder(self, input: dict, *, workspace: str | None = None) -> Any:
         """The workspace's folder: its files, which modules read directly. Returns the result."""
         return await self.ctx.call("platform.workspace.folder", input, workspace=workspace)
@@ -239,7 +255,7 @@ class PlatformClient:
         return await self.ctx.call("platform.workspace.list", input, workspace=workspace)
 
     async def workspace_list_open(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Open workspaces, most recently opened last. Returns the result."""
+        """Open workspaces, most recently opened last, with window mount and unsaved status. Returns the result."""
         return await self.ctx.call("platform.workspace.list_open", input, workspace=workspace)
 
     async def workspace_load(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -247,8 +263,16 @@ class PlatformClient:
         return await self.ctx.call("platform.workspace.load", input, workspace=workspace)
 
     async def workspace_open(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Open a workspace: a new one, one by its workspaceId, or a saved one by snapshotId; the window shows it. Returns the result."""
+        """Open a workspace: a new one, one by its workspaceId, or a saved one by snapshotId; when a TALYX window is Returns the result."""
         return await self.ctx.call("platform.workspace.open", input, workspace=workspace)
+
+    async def workspace_register_shell(self, input: dict, *, workspace: str | None = None) -> Any:
+        """(The shell host window) register this bridge session as a live top-level window that can mount workspaces. Returns the result."""
+        return await self.ctx.call("platform.workspace.register_shell", input, workspace=workspace)
+
+    async def workspace_rename(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Rename a saved workspace in place on disk or rename an open unsaved workspace in memory and its tab. Returns the result."""
+        return await self.ctx.call("platform.workspace.rename", input, workspace=workspace)
 
     async def workspace_rollback_save(self, input: dict, *, workspace: str | None = None) -> Any:
         """Restore the prior workspace snapshot after a failed module save, or remove an unfinished first-save snapshot. Returns the result."""
@@ -257,6 +281,10 @@ class PlatformClient:
     async def workspace_save(self, input: dict, *, workspace: str | None = None) -> Any:
         """Save the calling workspace's state (the window's layout and panels) under a name; a workspace has one saved Returns the result."""
         return await self.ctx.call("platform.workspace.save", input, workspace=workspace)
+
+    async def workspace_save_current(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Save the calling workspace through its live window (flushing panel state and persisting module data) without Returns the result."""
+        return await self.ctx.call("platform.workspace.save_current", input, workspace=workspace)
 
     async def workspace_set_folder(self, input: dict, *, workspace: str | None = None) -> Any:
         """Bind the workspace to an existing folder (the user's choice), or back to its own. Returns the result."""

@@ -127,24 +127,31 @@ describe("panels", () => {
 
   it("open through the window's layout; another module's private panel can't be opened; a target opens once", async () => {
     const { kernel } = await running(definition("table", { panels }), definition("agent"));
-    const opened: [string, Json][] = [];
+    const opened: [string, Json, unknown][] = [];
     const shell: PanelShell = {
-      open: async (type, state) => { opened.push([type, state]); return mount(kernel, type, `p${opened.length}`, state).ref; },
+      open: async (type, state, position) => { opened.push([type, state, position]); return mount(kernel, type, `p${opened.length}`, state).ref; },
       activate: vi.fn(), close: vi.fn(async () => undefined), settings: vi.fn(),
     };
     kernel.shell = shell;
-    await kernel.openPanel("agent", { type: "table.main", state: { row: 1 } });
+    await kernel.openPanel("agent", { type: "table.main", state: { row: 1 }, position: { direction: "right" } });
     await expect(kernel.openPanel("agent", { type: "table.secret" })).rejects.toMatchObject({ code: "permission_denied" });
     await kernel.openPanel("table", { type: "table.secret" });
     const first: PanelRef = await kernel.openTarget({ module: "table", panelType: "main", objectId: "row:7" });
     const again = await kernel.openTarget({ module: "table", panelType: "main", objectId: "row:7" });
     expect(again).toEqual(first);
     expect(shell.activate).toHaveBeenCalledWith(first);
-    expect(opened.map(([type]) => type)).toEqual(["table.main", "table.secret", "table.main"]);
+    const fresh = await kernel.openTarget({
+      module: "table", panelType: "main", objectId: "row:7", reuse: false, position: { referencePanelId: first.panelId, direction: "bottom" },
+    });
+    expect(fresh.panelId).not.toBe(first.panelId);
+    expect(opened.map(([type]) => type)).toEqual(["table.main", "table.secret", "table.main", "table.main"]);
+    expect(opened[0][2]).toEqual({ direction: "right" });
+    expect(opened[3][2]).toEqual({ referencePanelId: first.panelId, direction: "bottom" });
     expect(kernel.listPanels().map(panel => ({ ...panel, panelId: undefined }))).toEqual([
-      { type: "table.main", active: false, visible: true, view: null },
-      { type: "table.secret", active: false, visible: true, view: null },
-      { type: "table.main", active: false, visible: true, view: null },
+      { type: "table.main", title: "Main", active: false, visible: true, groupId: "", rect: null, maximized: false, view: null },
+      { type: "table.secret", title: "Secret", active: false, visible: true, groupId: "", rect: null, maximized: false, view: null },
+      { type: "table.main", title: "Main", active: false, visible: true, groupId: "", rect: null, maximized: false, view: null },
+      { type: "table.main", title: "Main", active: false, visible: true, groupId: "", rect: null, maximized: false, view: null },
     ].map(panel => ({ ...panel, panelId: undefined })));
   });
 

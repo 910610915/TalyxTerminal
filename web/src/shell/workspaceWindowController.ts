@@ -154,7 +154,7 @@ export class WorkspaceWindowController {
       if (existing) { await this.claim(existing.workspaceId); return this.refresh(); }
       const record = await platform["workspace.open"]({
         ...(command.presentation ? { workspaceId: command.presentation.workspaceId, presentation: JSON.parse(JSON.stringify(command.presentation)) } : {}),
-        snapshotId: command.snapshotId, name: command.name,
+        snapshotId: command.snapshotId, name: command.name, show: false,
       });
       await this.claim(record.workspaceId);
     } else if (command.kind === "select") await this.claim(command.id);
@@ -291,9 +291,69 @@ export class WorkspaceWindowController {
     if (this.releases.has(id)) return this.reveal(id, request);
     return this.broadcastRequest(id, request);
   }
+  private broadcastFocus(id: string): Promise<boolean> {
+    return new Promise<boolean>(resolve => {
+      const requestId = crypto.randomUUID();
+      const finish = (ok: boolean) => {
+        clearTimeout(timer);
+        this.navigation.removeEventListener("message", receive);
+        resolve(ok);
+      };
+      const receive = (event: MessageEvent) => {
+        if (event.data?.requestId !== requestId || event.data?.focusWorkspaceId) return;
+        finish(Boolean(event.data?.focused));
+      };
+      const timer = setTimeout(() => finish(false), this.timeouts.remoteMs);
+      this.navigation.addEventListener("message", receive);
+      this.navigation.postMessage({ focusWorkspaceId: id, requestId });
+    });
+  }
+
+  /** Mounts and focuses an open workspace here, or opens it in a separate window when requested by the Host. */
+  async focusWorkspace(id: string, newWindow = false): Promise<{ detached: boolean }> {
+    await this.refresh();
+    if (newWindow) {
+      if (this.releases.has(id)) {
+        await this.execute({ kind: "new-window", id });
+        return { detached: true };
+      }
+      if (await this.lockedElsewhere(id)) {
+        if (window.talyxDesktop) {
+          await window.talyxDesktop.openWorkspaceWindow(id);
+        } else {
+          await this.broadcastFocus(id);
+        }
+        return { detached: false };
+      }
+      if (window.talyxDesktop) {
+        await window.talyxDesktop.openWorkspaceWindow(id);
+        return { detached: false };
+      }
+      const url = new URL(location.href);
+      url.searchParams.set("workspaceId", id);
+      window.open(url.href, "_blank");
+      return { detached: false };
+    }
+    try {
+      await this.claim(id);
+    } catch (error) {
+      if (!window.talyxDesktop && await this.broadcastFocus(id)) return { detached: false };
+      throw error;
+    }
+    if (this.releases.has(id) && typeof requestAnimationFrame === "function") {
+      await new Promise<void>(resolve => {
+        let done = false;
+        const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve(); } };
+        const timer = setTimeout(finish, 100);
+        requestAnimationFrame(finish);
+      });
+    }
+    return { detached: false };
+  }
+
   async navigate(target: PanelNavigation): Promise<void> {
     if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
-    await platformRuntime().platform["workspace.open"]({ workspaceId: target.workspaceId });
+    await platformRuntime().platform["workspace.open"]({ workspaceId: target.workspaceId, show: false });
     await this.refresh();
     await this.request(target.workspaceId, { notificationNavigation: target });
     if (window.talyxDesktop) await window.talyxDesktop.openWorkspaceWindow(target.workspaceId);
@@ -344,10 +404,26 @@ export class WorkspaceWindowController {
     // This window owns navigation; workspace panels live in its frames.
     runtime.kernel.displayed.set(false);
     runtime.bridge.onHostRestart = () => this.reloadKeepingUnsaved();
-    const stopReconnect = runtime.bridge.onReconnect?.(() => { void this.refresh().catch(reason => this.fail(reason)); });
+    if (runtime.bridge.windowActions) {
+      runtime.bridge.windowActions.focus_workspace = async input => {
+        const { workspaceId, newWindow } = input as { workspaceId: string; newWindow?: boolean };
+        return await this.focusWorkspace(workspaceId, Boolean(newWindow));
+      };
+    }
+    const stopReconnect = runtime.bridge.onReconnect?.(() => {
+      void runtime.platform["workspace.register_shell"]?.({}).catch(reason => this.fail(reason));
+      void this.refresh().catch(reason => this.fail(reason));
+    });
     this.navigation.onmessage = event => {
-      const { id, request, requestId } = event.data as { id: string; request?: FrameRequest; requestId: string };
-      if (!request || !this.releases.has(id)) return;
+      const data = event.data as { id?: string; request?: FrameRequest; requestId?: string; focusWorkspaceId?: string };
+      if (data.focusWorkspaceId && data.requestId) {
+        if (!this.releases.has(data.focusWorkspaceId)) return;
+        this.select(data.focusWorkspaceId);
+        this.navigation.postMessage({ requestId: data.requestId, focused: true });
+        return;
+      }
+      const { id, request, requestId } = data;
+      if (!id || !request || !requestId || !this.releases.has(id)) return;
       if (request.notificationNavigation) this.select(id);
       void this.reveal(id, request).then(unsaved => this.navigation.postMessage({ requestId, unsaved }), reason => this.navigation.postMessage({ requestId, error: String(reason) }));
     };
@@ -379,6 +455,8 @@ export class WorkspaceWindowController {
     void (async () => {
       await runtime.ready();
       if (stopped) return;
+      await runtime.platform["workspace.register_shell"]?.({});
+      if (stopped) return;
       const records = await this.refresh();
       if (stopped) return;
       subscriptions.push(runtime.bridge.subscribe("platform.workspace.changes", {}, () => { void this.refresh().catch(reason => this.fail(reason)); }));
@@ -398,7 +476,7 @@ export class WorkspaceWindowController {
         }
       } catch { /* storage unavailable */ }
       if (requested && !records.some(record => record.workspaceId === requested)) {
-        await runtime.platform["workspace.open"]({ workspaceId: requested });
+        await runtime.platform["workspace.open"]({ workspaceId: requested, show: false });
         await this.refresh();
       }
       const id = requested ?? (reloadPlace === "shell" ? undefined : records.at(-1)?.workspaceId);
@@ -407,6 +485,7 @@ export class WorkspaceWindowController {
     return () => {
       stopped = true;
       this.disposed = true;
+      if (runtime.bridge.windowActions) delete runtime.bridge.windowActions.focus_workspace;
       window.removeEventListener("message", receive);
       window.removeEventListener("talyx-desktop-ready", desktopReady); releaseDesktop?.();
       stopReconnect?.();

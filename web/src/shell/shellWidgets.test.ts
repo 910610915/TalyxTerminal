@@ -345,6 +345,112 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
     createRoot(document.getElementById("root")).render(React.createElement(App));
   </script>`;
 
+  const externalAiFixture = `<div id="root"></div><script type="module">
+    import React from "react";
+    import { createRoot } from "react-dom/client";
+    import { TxRoot } from "@talyx/sdk";
+    import { ExternalAiSection, PlatformControls, openPlatformSettings } from "/src/shell/PlatformControls.tsx";
+
+    let sessions = [
+      {
+        sessionId: "sess-1",
+        client: "claude-code",
+        clientVersion: "1.4.0",
+        mode: "unified",
+        workspaceId: null,
+        workspaceName: null,
+        workspaceOpen: false,
+        connectedAt: new Date().toISOString(),
+        lastActiveAt: new Date().toISOString(),
+      },
+      {
+        sessionId: "sess-2",
+        client: "codex",
+        clientVersion: "0.9.0",
+        mode: "locked",
+        workspaceId: "ws-alpha",
+        workspaceName: "Alpha",
+        workspaceOpen: true,
+        connectedAt: new Date().toISOString(),
+        lastActiveAt: new Date().toISOString(),
+      },
+    ];
+    window.__disconnected = [];
+    window.__copied = [];
+    window.__aiCallsCount = 0;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async text => { window.__copied.push(text); },
+      },
+    });
+    window.__shellTestRuntime = {
+      kernel: {
+        definitions: new Map(),
+        contributions: () => [],
+        statusValues: new Map(),
+        modules: new Map(),
+        change: { watch: () => () => undefined },
+      },
+      unreadable: [],
+      faults: new Map(),
+      platform: {
+        "network.pac_problem": async () => false,
+        "updates.read": async () => ({ current: "0.3.3", latest: null, checkedAt: null, problem: null, download: null, notes: null }),
+        "settings.read": async () => ({ module: "platform", workspaceId: "global", values: {} }),
+        "ai.external_status": async () => ({
+          port: 18765,
+          unifiedUrl: "http://127.0.0.1:18765/mcp",
+          jsonConfig: '{"mcpServers":{"talyx":{"type":"http","url":"http://127.0.0.1:18765/mcp"}}}',
+          stdioCommand: "python",
+          stdioArgs: ["-B", "-m", "host.mcp_bridge"],
+          stdioJsonConfig: '{"mcpServers":{"talyx":{"command":"python","args":["-B","-m","host.mcp_bridge"]}}}',
+          workspaces: [{ workspaceId: "ws-alpha", name: "Alpha", url: "http://127.0.0.1:18765/mcp/workspaces/ws-alpha" }],
+          sessions: [...sessions],
+        }),
+        "ai.external_disconnect": async ({ sessionId }) => {
+          window.__disconnected.push(sessionId);
+          sessions = sessions.filter(item => item.sessionId !== sessionId);
+          return { sessionId, disconnected: true };
+        },
+        "ai.calls": async () => {
+          window.__aiCallsCount += 1;
+          return [
+            {
+              callId: "c-1",
+              capability: "chart.read_chart",
+              caller: { origin: "ai", module: null, workspaceId: "ws-alpha", ai: { client: "codex", conversation: "sess-2" } },
+              startedAt: new Date().toISOString(),
+              endedAt: new Date().toISOString(),
+              ok: true,
+              error: null,
+              summary: '{"charts":1}',
+            },
+            {
+              callId: "c-other",
+              capability: "market.read_data",
+              caller: { origin: "ai", module: null, workspaceId: "ws-alpha", ai: { client: "other", conversation: "sess-other" } },
+              startedAt: new Date().toISOString(),
+              endedAt: new Date().toISOString(),
+              ok: true,
+              error: null,
+              summary: "{}",
+            },
+          ];
+        },
+      },
+    };
+    window.__openPlatformSettings = openPlatformSettings;
+    createRoot(document.getElementById("root")).render(
+      React.createElement(
+        TxRoot,
+        null,
+        React.createElement(ExternalAiSection),
+        React.createElement(PlatformControls),
+      ),
+    );
+  </script>`;
+
   beforeAll(async () => {
     server = await createServer({
       root: fileURLToPath(new URL("../../", import.meta.url)),
@@ -358,6 +464,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
         resolveId(source, importer) {
           if (source === "./runtime" && importer?.includes("RegisteredPanelHost.tsx")) return "\0shell-test-runtime";
           if (source === "../kernel/runtime" && importer?.includes("DeclaredSettings.tsx")) return "\0shell-test-runtime";
+          if (source === "../kernel/runtime" && importer?.includes("PlatformControls.tsx")) return "\0shell-test-runtime";
         },
         load(id) {
           if (id === "\0shell-test-runtime") return "export const platformRuntime=()=>window.__shellTestRuntime;";
@@ -374,6 +481,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
             "/__sw_dialog_drag__": dialogDragFixture,
             "/__sw_dialog_head_ctrl__": dialogHeadControlFixture,
             "/__sw_slider__": sliderFixture,
+            "/__sw_external_ai__": externalAiFixture,
           };
           for (const [path, html] of Object.entries(routes)) {
             dev.middlewares.use(path, async (request, response) => {
@@ -762,6 +870,68 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
     const forced = page.getByLabel("Forced focus");
     expect(await forced.getAttribute("data-force")).toBe("focus");
     expect(await forced.locator("xpath=..").getAttribute("data-force")).toBeNull();
+    await page.close();
+  }, 30_000);
+
+  it("renders ExternalAiSection generic HTTP/JSON/Stdio tabs, copy, and sessions disconnect without vendor or recent-calls sections", async () => {
+    const page = await context.newPage();
+    await page.goto(`${origin}/__sw_external_ai__`);
+
+    const code = page.locator(".talyx-extai-code");
+    await page.getByText("http://127.0.0.1:18765/mcp", { exact: true }).waitFor({ timeout: 30_000 });
+    expect(await code.textContent()).toBe("http://127.0.0.1:18765/mcp");
+
+    // Hint line guides users to their AI client's MCP settings; collapsed by default so ai.calls is not polled yet.
+    await page.getByText("Add this in your AI client's MCP settings, then confirm a workspace when prompted.").waitFor({ timeout: 5_000 });
+    expect(await page.getByRole("button", { name: "Claude Code", exact: true }).count()).toBe(0);
+    expect(await page.getByRole("button", { name: "Codex", exact: true }).count()).toBe(0);
+    expect(await page.getByText("Single workspace only").count()).toBe(0);
+    expect(await page.getByText("Recent calls").count()).toBe(0);
+    expect(await page.evaluate(() => (window as unknown as { __aiCallsCount: number }).__aiCallsCount)).toBe(0);
+
+    // Copy works across HTTP, JSON, and Stdio tabs and resets label on tab change.
+    await page.getByRole("button", { name: "Copy" }).click();
+    await page.getByRole("button", { name: "Copied" }).waitFor({ timeout: 5_000 });
+
+    await page.getByRole("button", { name: "JSON" }).click();
+    const expectedJson = '{"mcpServers":{"talyx":{"type":"http","url":"http://127.0.0.1:18765/mcp"}}}';
+    await page.waitForFunction(expected => document.querySelector(".talyx-extai-code")?.textContent === expected, expectedJson);
+    await page.getByRole("button", { name: "Copy" }).click();
+    await page.getByRole("button", { name: "Copied" }).waitFor({ timeout: 5_000 });
+
+    await page.getByRole("button", { name: "Stdio" }).click();
+    const expectedStdio = '{"mcpServers":{"talyx":{"command":"python","args":["-B","-m","host.mcp_bridge"]}}}';
+    await page.waitForFunction(expected => document.querySelector(".talyx-extai-code")?.textContent === expected, expectedStdio);
+    await page.getByRole("button", { name: "Copy" }).click();
+    await page.getByRole("button", { name: "Copied" }).waitFor({ timeout: 5_000 });
+
+    expect(await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied)).toEqual([
+      "http://127.0.0.1:18765/mcp",
+      expectedJson,
+      expectedStdio,
+    ]);
+
+    // Connected sessions are flat TxRow items with Disconnect and Disconnect all (no expandable call logs; ai.calls never polled).
+    await page.getByText("Choose a workspace", { exact: false }).waitFor({ timeout: 5_000 });
+    await page.getByText("Alpha · Locked", { exact: false }).waitFor({ timeout: 5_000 });
+    await page.getByRole("button", { name: "Disconnect all" }).waitFor({ timeout: 5_000 });
+    const disconnectButtons = page.getByRole("button", { name: "Disconnect", exact: true });
+    expect(await disconnectButtons.count()).toBe(2);
+    await disconnectButtons.first().click();
+    await page.waitForFunction(() => (window as unknown as { __disconnected?: string[] }).__disconnected?.length === 1);
+    expect(await page.evaluate(() => (window as unknown as { __disconnected: string[] }).__disconnected)).toEqual(["sess-1"]);
+    expect(await disconnectButtons.count()).toBe(1);
+    expect(await page.getByRole("button", { name: "Disconnect all" }).count()).toBe(0);
+    expect(await page.evaluate(() => (window as unknown as { __aiCallsCount: number }).__aiCallsCount)).toBe(0);
+
+    // Programmatic openPlatformSettings("external_ai") jumps directly to Global > External AI,
+    // including when Settings is already open on the "This workspace" scope.
+    await page.evaluate(() => (window as unknown as { __openPlatformSettings: (s?: string) => void }).__openPlatformSettings("external_ai"));
+    await page.locator('[data-settings-section="external_ai"][data-settings-scope="global"]').waitFor({ timeout: 5_000 });
+    await page.getByRole("button", { name: "This workspace" }).click();
+    await page.locator('[data-settings-scope="workspace"]').waitFor({ timeout: 5_000 });
+    await page.evaluate(() => (window as unknown as { __openPlatformSettings: (s?: string) => void }).__openPlatformSettings("external_ai"));
+    await page.locator('[data-settings-section="external_ai"][data-settings-scope="global"]').waitFor({ timeout: 5_000 });
     await page.close();
   }, 30_000);
 });

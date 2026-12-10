@@ -1,17 +1,23 @@
 import { displayedPanelTitle } from "./workspaceSummary";
 import { t } from "./i18n";
-import { TxTooltipProvider } from "@talyx/sdk";
+import { failure, TxTooltipProvider } from "@talyx/sdk";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef } from "react";
 import { type IDockviewReactProps, type DockviewGroupPanel, DockviewReact, type DockviewApi, type DockviewReadyEvent, type SerializedDockview } from "dockview-react";
 import "dockview-react/dist/styles/dockview.css";
 import "./ExperienceDockview.css";
 
 import { useThemePolarity } from "../design/theme";
+import type { PanelArrangeInput, PanelLayoutInfo, PanelPosition } from "../kernel/registry";
 import type { ShellPanel } from "./workspaceChanges";
 import type { ShellModuleChoice } from "./shellChrome";
-import { sameArrangement, type DropPlan, type DropTarget } from "./dockLayout";
+import { panelRects, planDrop, planResize, sameArrangement, type DropPlan, type DropTarget } from "./dockLayout";
 import { arrangement, FREE, planFor, useDividers, usePanelDrag, withoutDeclaredMinimums } from "./dockDrag";
 import { DockEmptyWatermark, DockGroupAdd, DockGroupRestore, DockModuleTab, DockPreviewContext, dockComponents, noTabMenu, talyxDockThemeFor } from "./dockParts";
+
+export interface DockController {
+  panelLayout(panelId: string): PanelLayoutInfo | null;
+  arrange(input: PanelArrangeInput): void;
+}
 
 interface ExperienceDockviewProps {
   panels: ShellPanel[];
@@ -23,6 +29,8 @@ interface ExperienceDockviewProps {
   onRequestRemovePanel: (id: string) => boolean | Promise<boolean>;
   onLayoutChange: (layout: SerializedDockview, source?: "panel-sync") => void;
   registerLayoutReader?: (reader: (() => SerializedDockview) | null) => void;
+  registerDockController?: (controller: DockController | null) => void;
+  consumePanelPlacement?: (panelId: string) => PanelPosition | undefined;
   onAddModule: (anchor?: HTMLElement | null) => void;
   /** What an empty workspace offers to start with. */
   modules?: ShellModuleChoice[];
@@ -84,6 +92,8 @@ export function ExperienceDockview({
   onRequestRemovePanel,
   onLayoutChange,
   registerLayoutReader,
+  registerDockController,
+  consumePanelPlacement,
   onAddModule,
   modules = [],
   onAddModuleKind,
@@ -107,6 +117,8 @@ export function ExperienceDockview({
   const onRemovePanelRef = useRef(onRemovePanel);
   const onLayoutChangeRef = useRef(onLayoutChange);
   const registerLayoutReaderRef = useRef(registerLayoutReader);
+  const registerDockControllerRef = useRef(registerDockController);
+  const consumePanelPlacementRef = useRef(consumePanelPlacement);
 
   panelsRef.current = panels;
   activePanelIdRef.current = activePanelId;
@@ -114,6 +126,8 @@ export function ExperienceDockview({
   onRemovePanelRef.current = onRemovePanel;
   onLayoutChangeRef.current = onLayoutChange;
   registerLayoutReaderRef.current = registerLayoutReader;
+  registerDockControllerRef.current = registerDockController;
+  consumePanelPlacementRef.current = consumePanelPlacement;
 
 
   /** Publishes the live arrangement when it is a real rearrangement, not the same one at another window size. */
@@ -166,6 +180,76 @@ export function ExperienceDockview({
     const api = event.api;
     apiRef.current = api;
     registerLayoutReaderRef.current?.(() => durableLayoutRef.current ?? api.toJSON());
+    registerDockControllerRef.current?.({
+      panelLayout: panelId => {
+        const panel = api.getPanel(panelId);
+        if (!panel) return null;
+        const rects = panelRects(api.toJSON());
+        return {
+          groupId: panel.group.id,
+          rect: rects.get(panelId)?.rect ?? null,
+          maximized: panel.api.isMaximized(),
+        };
+      },
+      arrange: input => {
+        const panel = api.getPanel(input.panelId);
+        if (!panel) throw failure("target_gone", t("The panel is not open"));
+        const bounds = hostRef.current?.getBoundingClientRect();
+        const layout = arrangement(api);
+        const width = bounds && bounds.width > 0 ? Math.round(bounds.width) : (layout.grid.width || 1000);
+        const height = bounds && bounds.height > 0 ? Math.round(bounds.height) : (layout.grid.height || 1000);
+        if (input.op === "maximize") {
+          panel.api.setActive();
+          if (!panel.api.isMaximized()) panel.api.maximize();
+          return;
+        }
+        if (input.op === "restore") {
+          if (panel.api.isMaximized()) panel.api.exitMaximized();
+          else if (api.hasMaximizedGroup()) api.exitMaximizedGroup();
+          return;
+        }
+        if (input.op === "move") {
+          if (!input.direction) throw failure("invalid_input", t("direction is required for move"));
+          if (api.hasMaximizedGroup()) api.exitMaximizedGroup();
+          const source = { groupId: panel.group.id, panelId: input.panelId };
+          let target: DropTarget;
+          if (input.referencePanelId) {
+            const refPanel = api.getPanel(input.referencePanelId);
+            if (!refPanel) throw failure("target_gone", t("Reference panel is not open"));
+            target = {
+              kind: "group",
+              groupId: refPanel.group.id,
+              zone: input.direction === "within" ? "center" : input.direction,
+            };
+          } else {
+            if (input.direction === "within") {
+              throw failure("invalid_input", t("referencePanelId is required when direction is within"));
+            }
+            target = { kind: "edge", side: input.direction };
+          }
+          const plan = planDrop(arrangement(api), source, target, width, height);
+          if (plan) {
+            installArrangement(api, plan.layout, input.panelId);
+            publishLayout(api);
+          } else {
+            panel.api.setActive();
+          }
+          return;
+        }
+        if (input.op === "resize") {
+          if (typeof input.ratio !== "number" || input.ratio <= 0.05 || input.ratio >= 0.95) {
+            throw failure("invalid_input", t("ratio must be between 0.05 and 0.95"));
+          }
+          if (api.hasMaximizedGroup()) api.exitMaximizedGroup();
+          const side = input.direction && input.direction !== "within" ? input.direction : undefined;
+          const resized = planResize(arrangement(api), panel.group.id, input.ratio, width, height, side);
+          if (resized) {
+            installArrangement(api, resized, input.panelId);
+            publishLayout(api);
+          }
+        }
+      },
+    });
     syncingRef.current = true;
     disposablesRef.current.push(api.onDidAddGroup(group => group.api.setConstraints(FREE)));
 
@@ -219,7 +303,7 @@ export function ExperienceDockview({
       api.panels.forEach((panel) => {
         if (!desiredIds.has(panel.id)) api.removePanel(panel);
       });
-      const added: { id: string; group: DockviewGroupPanel }[] = [];
+      const added: { id: string; group: DockviewGroupPanel; placement?: PanelPosition; refGroupId?: string }[] = [];
       panels.forEach((panel) => {
         const existing = api.getPanel(panel.id);
         if (existing) {
@@ -229,7 +313,9 @@ export function ExperienceDockview({
           existing.api.updateParameters({ panel });
           return;
         }
-        const referencePanel = api.activePanel ?? api.panels[api.panels.length - 1];
+        const placement = consumePanelPlacementRef.current?.(panel.id);
+        const explicitRef = placement?.referencePanelId ? api.getPanel(placement.referencePanelId) : undefined;
+        const referencePanel = explicitRef ?? api.activePanel ?? api.panels[api.panels.length - 1];
         api.addPanel({
           id: panel.id,
           component: "module",
@@ -238,12 +324,26 @@ export function ExperienceDockview({
           position: referencePanel ? { referencePanel, direction: "within" } : undefined,
         });
         const group = api.getPanel(panel.id)!.group;
-        // A new panel takes the right half of the group it is added to, unless either half would be too narrow to
-        // use (then it waits there as a tab).
-        if (referencePanel) added.push({ id: panel.id, group });
+        if (referencePanel) {
+          added.push({ id: panel.id, group, placement, refGroupId: explicitRef?.group.id });
+        }
       });
       const bounds = hostRef.current?.getBoundingClientRect();
       for (const item of added) {
+        if (item.placement) {
+          if (item.placement.direction === "within") continue;
+          if (api.hasMaximizedGroup()) api.exitMaximizedGroup();
+          const layout = arrangement(api);
+          const width = bounds && bounds.width > 0 ? Math.round(bounds.width) : (layout.grid.width || 1000);
+          const height = bounds && bounds.height > 0 ? Math.round(bounds.height) : (layout.grid.height || 1000);
+          const source = { groupId: item.group.id, panelId: item.id };
+          const target: DropTarget = item.placement.referencePanelId && item.refGroupId
+            ? { kind: "group", groupId: item.refGroupId, zone: item.placement.direction }
+            : { kind: "edge", side: item.placement.direction };
+          const plan = planDrop(layout, source, target, width, height);
+          if (plan) installArrangement(api, plan.layout, item.id);
+          continue;
+        }
         if (!bounds || bounds.width <= 0 || bounds.height <= 0) break;
         const width = Math.round(bounds.width), height = Math.round(bounds.height);
         const layout = arrangement(api);
@@ -267,6 +367,7 @@ export function ExperienceDockview({
     if (layoutTimerRef.current != null) window.clearTimeout(layoutTimerRef.current);
     if (settleTimerRef.current != null) window.clearTimeout(settleTimerRef.current);
     registerLayoutReaderRef.current?.(null);
+    registerDockControllerRef.current?.(null);
     apiRef.current = null;
   }, []);
 

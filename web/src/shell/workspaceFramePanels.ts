@@ -2,7 +2,8 @@ import { t } from "./i18n";
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { failure, type Json, type PanelRef } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
-import type { FrontendKernel } from "../kernel/registry";
+import type { FrontendKernel, PanelPosition } from "../kernel/registry";
+import type { DockController } from "./ExperienceDockview";
 import { change, undoFailedOpen, unsaved, type ShellPanel, type WorkspaceState } from "./workspaceChanges";
 import { freshPanel } from "./workspacePersistence";
 import { reloading } from "./workspaceFrameState";
@@ -11,19 +12,37 @@ import type { ShellModuleChoice } from "./shellChrome";
 
 type Commit = (next: (current: WorkspaceState) => WorkspaceState) => void;
 
+export interface FramePanelControls {
+  dockControllerRef?: MutableRefObject<DockController | null>;
+  saveWorkspace?: (name?: string) => Promise<{ snapshotId: string; workspaceId: string; name: string; savedAt: string; revision: string }>;
+  renameWorkspace?: (name: string) => Promise<{ workspaceId: string; name: string }>;
+}
+
 /** A frame's panels: adding, closing (asking the module first), activating; and the kernel's way to do the same for
     modules and AI (platform.panels.*). */
-export function useFramePanels(ref: MutableRefObject<WorkspaceState | null>, commit: Commit, ready: boolean, say: (title: string, failed?: boolean) => void) {
+export function useFramePanels(
+  ref: MutableRefObject<WorkspaceState | null>,
+  commit: Commit,
+  ready: boolean,
+  say: (title: string, failed?: boolean) => void,
+  controls?: FramePanelControls,
+) {
   const kernel = platformRuntime().kernel;
   const [panelConfirm, setPanelConfirm] = useState<{ title: string; message: string; resolve: (ok: boolean) => void } | null>(null);
   const confirmedClose = useRef<string | null>(null);
+  const pendingPlacements = useRef(new Map<string, PanelPosition>());
+  const consumePanelPlacement = useCallback((id: string) => {
+    const placement = pendingPlacements.current.get(id);
+    pendingPlacements.current.delete(id);
+    return placement;
+  }, []);
 
   const addPanel = useCallback((panel: ShellPanel) => commit(current => change(current, { panels: [...current.panels, panel], activePanelId: panel.id })), [commit]);
   const addModule = useCallback((module: ShellModuleChoice) => {
     try { addPanel(freshPanel(module.kind.slice("module:".length))); }
     catch (reason) { say(t("Module not added: {reason}", { reason: reason instanceof Error ? reason.message : String(reason) }), true); }
   }, [addPanel, say]);
-  const removePanel = useCallback((id: string) => {
+  const removePanel = useCallback((id: string, options?: { force?: boolean }) => {
     const decision = kernel.panels.get(id)?.instance.prepareLeave?.("close");
     if (decision?.decision === "block") {
       const reason = failure("conflict", decision.message ?? t("A module is busy"));
@@ -31,9 +50,10 @@ export function useFramePanels(ref: MutableRefObject<WorkspaceState | null>, com
       return reason;
     }
     const confirmed = confirmedClose.current === id;
-    confirmedClose.current = null;
-    if (decision?.decision === "confirm" && !confirmed && !window.confirm(decision.message ?? t("Close this module?")))
-      return failure("cancelled", t("Panel close cancelled"));
+    if (confirmed) confirmedClose.current = null;
+    if (decision?.decision === "confirm" && !confirmed && !options?.force) {
+      return failure("conflict", decision.message ?? t("Panel has unsaved changes. Close again with force to discard them."));
+    }
     commit(current => {
       const panels = current.panels.filter(panel => panel.id !== id);
       return change(current, { panels, activePanelId: current.activePanelId === id ? panels[0]?.id ?? null : current.activePanelId });
@@ -52,44 +72,66 @@ export function useFramePanels(ref: MutableRefObject<WorkspaceState | null>, com
   const activatePanel = useCallback((id: string) => commit(current =>
     current.activePanelId === id || !current.panels.some(panel => panel.id === id) ? current : change(current, { activePanelId: id }, { derived: true })), [commit]);
 
+  const dockControllerRef = controls?.dockControllerRef;
+  const saveWorkspaceFn = controls?.saveWorkspace;
+  const renameWorkspaceFn = controls?.renameWorkspace;
+
   useEffect(() => {
     if (!ready) return;
-    const mounted = (ref: PanelRef) => { if (kernel.panels.get(ref.panelId)?.ref.mountId !== ref.mountId) throw failure("target_gone"); };
+    const mounted = (panelRef: PanelRef) => { if (kernel.panels.get(panelRef.panelId)?.ref.mountId !== panelRef.mountId) throw failure("target_gone"); };
     kernel.shell = {
-      open: async (type: string, state: Json): Promise<PanelRef> => {
+      open: async (type: string, state: Json, position?: PanelPosition | null): Promise<PanelRef> => {
         const declared = kernel.panelType(type);
         if (!declared) throw failure("unavailable");
+        if (position?.referencePanelId && !ref.current?.panels.some(item => item.id === position.referencePanelId)) {
+          throw failure("target_gone", t("Reference panel is not open"));
+        }
         const id = `module-${crypto.randomUUID()}`;
         const panel: ShellPanel = { id, kind: `module:${declared.owner}`, title: declared.spec.title, state: { panelType: type, state } };
         const before = ref.current!;
+        if (position) pendingPlacements.current.set(id, position);
         let stop = () => undefined as void;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           addPanel(panel);
           // Resolved with the mount that survives React's commit (StrictMode replays setup and cleanup).
           return await new Promise<PanelRef>((resolve, reject) => {
-            const check = () => queueMicrotask(() => { const mounted = kernel.panels.get(id); if (mounted) resolve(mounted.ref); });
+            const check = () => queueMicrotask(() => { const mountedPanel = kernel.panels.get(id); if (mountedPanel) resolve(mountedPanel.ref); });
             stop = kernel.change.watch(check);
             timer = setTimeout(() => reject(failure("unavailable", t("Panel did not mount"))), 10000);
             check();
           });
         } catch (reason) {
+          pendingPlacements.current.delete(id);
           commit(current => undoFailedOpen(current, before, id));
           throw reason;
         } finally { stop(); if (timer) clearTimeout(timer); }
       },
-      activate: ref => { mounted(ref); activatePanel(ref.panelId); },
-      close: async ref => {
-        mounted(ref);
-        const denied = removePanel(ref.panelId);
+      activate: panelRef => { mounted(panelRef); activatePanel(panelRef.panelId); },
+      close: async (panelRef, options) => {
+        mounted(panelRef);
+        const denied = removePanel(panelRef.panelId, options);
         if (denied) throw denied;
       },
       settings: section => window.dispatchEvent(new CustomEvent("talyx:settings", { detail: section })),
+      panelLayout: panelId => dockControllerRef?.current?.panelLayout(panelId) ?? null,
+      arrange: input => {
+        if (!dockControllerRef?.current) throw failure("unavailable", t("Workspace dock is not ready"));
+        dockControllerRef.current.arrange(input);
+      },
+      saveWorkspace: name => {
+        if (!saveWorkspaceFn) throw failure("unavailable", t("Workspace cannot be saved right now"));
+        return saveWorkspaceFn(name);
+      },
+      renameWorkspace: name => {
+        if (!renameWorkspaceFn) throw failure("unavailable", t("Workspace cannot be renamed right now"));
+        return renameWorkspaceFn(name);
+      },
     };
     return () => { kernel.shell = undefined; };
-  }, [ready, activatePanel, addPanel, commit, kernel, ref, removePanel]);
+  }, [ready, activatePanel, addPanel, commit, kernel, ref, removePanel, dockControllerRef, saveWorkspaceFn, renameWorkspaceFn]);
 
-  return { addModule, removePanel, requestPanelClose, activatePanel, panelConfirm, setPanelConfirm };
+  return { addModule, removePanel, requestPanelClose, activatePanel, consumePanelPlacement, panelConfirm, setPanelConfirm };
 }
 
 /** Extract a reusable `openTarget` when notification state holds only a non-empty `objectId` for a `module.panel` target. */

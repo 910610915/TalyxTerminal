@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SerializedDockview } from "dockview-react";
-import { layoutSummary } from "./dockLayout";
+import { groupRects, layoutSummary, panelRects, planResize } from "./dockLayout";
 
 /* The summary saved with each workspace: every panel's module and its place as
    shares of the workspace, read from the arrangement as saved. */
@@ -48,5 +48,45 @@ describe("layout summary", () => {
     ]);
     const many = layout(Array.from({ length: 70 }, (_, index) => leaf(`g${index}`, ["a"], 10)), 700, 100);
     expect(layoutSummary(many, moduleOf).tiles).toHaveLength(64);
+  });
+});
+
+describe("panelRects and planResize", () => {
+  it("reports each panel's groupId and normalized 0-1 rect including stacked tabs", () => {
+    const nested = layout([
+      leaf("g1", ["a"], 400),
+      { type: "branch", size: 600, data: [leaf("g2", ["b"], 300), leaf("g3", ["c", "d"], 600, "c")] },
+    ], 1000, 900);
+    const map = panelRects(nested);
+    expect(map.get("a")).toEqual({ groupId: "g1", rect: { x: 0, y: 0, w: 0.4, h: 1 } });
+    expect(map.get("b")).toEqual({ groupId: "g2", rect: { x: 0.4, y: 0, w: 0.6, h: 0.3333 } });
+    expect(map.get("c")).toEqual({ groupId: "g3", rect: { x: 0.4, y: 0.3333, w: 0.6, h: 0.6667 } });
+    expect(map.get("d")).toEqual({ groupId: "g3", rect: { x: 0.4, y: 0.3333, w: 0.6, h: 0.6667 } });
+  });
+
+  it("resizes a column split proportionally and redistributes siblings", () => {
+    const three = layout([leaf("g1", ["a"], 200), leaf("g2", ["b"], 400), leaf("g3", ["c"], 400)], 1000, 800);
+    const resized = planResize(three, "g1", 0.5, 1000, 800)!;
+    const rects = groupRects(resized, 1, 1);
+    expect(rects.get("g1")!.width).toBeCloseTo(0.5, 2);
+    expect(rects.get("g2")!.width).toBeCloseTo(0.25, 2);
+    expect(rects.get("g3")!.width).toBeCloseTo(0.25, 2);
+  });
+
+  it("respects axis hint in nested splits and returns null for a single-group dock", () => {
+    const nested = layout([
+      leaf("g1", ["a"], 400),
+      { type: "branch", size: 600, data: [leaf("g2", ["b"], 300), leaf("g3", ["c"], 700)] },
+    ], 1000, 1000);
+    const vertical = planResize(nested, "g2", 0.6, 1000, 1000, "top")!;
+    expect(groupRects(vertical, 1, 1).get("g2")!.height).toBeCloseTo(0.6, 2);
+    expect(groupRects(vertical, 1, 1).get("g1")!.width).toBeCloseTo(0.4, 2);
+
+    const horizontal = planResize(nested, "g2", 0.7, 1000, 1000, "right")!;
+    expect(groupRects(horizontal, 1, 1).get("g2")!.width).toBeCloseTo(0.7, 2);
+    expect(groupRects(horizontal, 1, 1).get("g1")!.width).toBeCloseTo(0.3, 2);
+
+    const single = layout([leaf("g1", ["a"], 1000)], 1000, 800);
+    expect(planResize(single, "g1", 0.5, 1000, 800)).toBeNull();
   });
 });

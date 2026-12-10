@@ -33,6 +33,7 @@ from .visible import VIEW
 START_SECONDS = 120.0
 STEP_SECONDS = 10.0
 DESCRIBE_SECONDS = 15.0
+SMOKE_SECONDS = 8.0
 RETIRE_SECONDS = 60.0  # a replaced history file stays this long: children of the runs it fed may still read it
 SLEEP_JUMP_SECONDS = 3.0  # monotonic gap larger than this indicates OS sleep/suspend/process freeze
 MAX_BARS = 30_000
@@ -754,6 +755,20 @@ class PineEngine:
             return {"error": t("The indicator took too long to load"), "line": None}
         except (WorkerGone, OSError, AssertionError, ValueError) as error:
             return {"error": str(error) or t("The indicator process stopped while loading"), "line": None}
+
+    async def smoke(self, definition: Definition, timeout: float = SMOKE_SECONDS) -> dict:
+        worker = min((self.worker(definition.sites, index) for index in range(pool_size(definition.sites))),
+                     key=lambda item: len(item.instances))
+        try:
+            await asyncio.wait_for(asyncio.shield(worker.started), DESCRIBE_SECONDS)
+            return await asyncio.wait_for(worker.process.smoke(definition.path, definition.root), timeout)
+        except TimeoutError:
+            if worker.state()[0] == "ok":
+                worker.silent_restart = True
+                worker.process.kill()
+            return {"error": t("Smoke run timed out after {seconds} seconds", seconds=f"{timeout:.0f}"), "line": None, "timeout": True}
+        except (WorkerGone, OSError, AssertionError, ValueError) as error:
+            return {"error": str(error) or t("The indicator process stopped during smoke run"), "line": None}
 
     # ── health ──
 

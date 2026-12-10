@@ -174,6 +174,7 @@ export interface Routes {
   "/charts/view": [{ chartId: string; left: number; right: number; rightMargin?: number } | { chartId: string; bars: number; rightMargin?: number }, Empty];
   "/charts/retry-indicator": [{ chartId: string; instanceId?: string }, Empty];
   "/charts/export": [{ chartId: string; format: "csv" | "json" | "parquet" }, { filename: string; mediaType: string; data: string; rows: number }];
+  "/panel/ack": [{ requestId: string; ok: boolean; result?: Record<string, unknown> | null; errorCode?: string | null; errorMessage?: string | null; ignored?: boolean }, Empty];
   "/replay/start": [{ chartId: string; at: number }, Empty];
   "/replay/step": [{ chartId: string; bars?: number }, Empty];
   "/replay/stop": [{ chartId: string }, Empty];
@@ -213,15 +214,29 @@ export type ChartItem =
   | { type: "indicator"; instanceId: string; op: "replace" | "append" | "update" | "splice"; replay: boolean; start?: number; meta?: PineMeta[]; time: number[]; values: Record<string, (number | null)[]>; colors: Record<string, unknown[]>; drawings?: PineDrawingSet & { t?: string }; drawingChanges?: PineDrawingChanges; barIndexOffset?: number; behindChart?: boolean; noScale?: boolean }
   | { type: "indicator_error"; instanceId: string; code: string; message: string; line?: number }
   | { type: "comparison"; comparisonId: string; op: "replace" | "append" | "update"; time: number[]; value: (number | null)[]; priceFormat?: PriceFormat }
-  | { type: "replay"; active: boolean; at: number | null; end: boolean };
+  | { type: "replay"; active: boolean; at: number | null; end: boolean }
+  | { type: "navigate"; requestId: string; op: "goto_time" | "goto_range" | "jump_latest" | "reset_view" | "set_auto_scale"; at?: number; from?: number; to?: number | null; autoScale?: boolean };
 
 // ── workspace stream (`chart.workspace`) ─────────────────────────────────
+
+export interface PanelCommand {
+  panelId?: string;
+  arrangement?: string;
+  charts?: string[];
+  activeChartId?: string;
+  sync?: Partial<{ symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean }>;
+  lockedCharts?: Record<string, boolean>;
+  dom?: boolean;
+  rightPanel?: "watchlist" | "alerts" | "objects" | null;
+}
 
 export type WorkspaceItem =
   | { type: "snapshot"; alerts: Alert[]; templates: Template[]; alertDefaults: AlertDefaults; health: Health }
   | ({ type: "health" } & Health)
   | { type: "alert_defaults"; value: AlertDefaults }
   | { type: "chart"; chartId: string; revision: number; saved: boolean }
+  | { type: "chart_removed"; chartId: string }
+  | { type: "panel_command"; requestId: string; command: PanelCommand }
   | { type: "alert"; value: Alert } | { type: "template"; value: Template }
   | { type: "alert_removed" | "template_removed"; id: string }
   | { type: "fired"; event: Fired }

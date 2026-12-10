@@ -126,37 +126,28 @@ body:has([data-platform-controls]) { background: var(--tx-bg); }
 .talyx-proxy-auth .tx-input { width: 132px; }
 .talyx-proxy-actions { gap: var(--tx-space-2); align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 
-/* External AI: one row per connection, its recent calls under it. */
-.talyx-connection > .talyx-calls { margin: 0 var(--tx-pad) var(--tx-space-3); }
-.talyx-calls {
+/* External AI: single-card connection snippet without nested borders. */
+.talyx-extai-snippet {
   display: flex;
-  flex-direction: column;
-  padding: var(--tx-space-1);
-  border: var(--tx-hairline) solid var(--tx-line);
-  border-radius: var(--tx-radius-sm);
-  background: var(--tx-white-02);
-}
-.talyx-calls > .tx-btn { align-self: flex-start; margin-top: var(--tx-space-1); }
-.talyx-call {
-  display: flex;
-  width: 100%;
   align-items: center;
   gap: var(--tx-space-3);
-  min-height: var(--tx-control);
-  padding: 0 var(--tx-space-2);
-  border: 0;
-  border-radius: var(--tx-radius-sm);
-  background: transparent;
-  color: var(--tx-text);
-  font: inherit;
-  font-size: var(--tx-size-sm);
-  text-align: left;
-  cursor: pointer;
+  padding: var(--tx-space-3) var(--tx-pad);
 }
-.talyx-call:hover, .talyx-call[aria-expanded="true"] { background: var(--tx-white-04); }
-.talyx-call-action { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.talyx-call-time { flex: none; color: var(--tx-text-3); font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); }
-.talyx-call-body { padding: var(--tx-space-1) var(--tx-space-2) var(--tx-space-2); }
+.talyx-extai-snippet[data-multiline="true"] { align-items: flex-start; }
+.talyx-extai-code {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  color: var(--tx-text);
+  font-family: var(--tx-font-mono);
+  font-size: var(--tx-size-xs);
+  line-height: var(--tx-leading-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.talyx-extai-snippet > .tx-btn { flex: none; }
 
 /* Forms in settings dialogs. */
 .talyx-settings-form { display: flex; flex-direction: column; gap: var(--tx-space-3); }

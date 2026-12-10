@@ -306,7 +306,7 @@ class ChartFlow:
                 self.failed("unavailable", str(error))
         task = asyncio.create_task(run())
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(lambda done: (self._tasks.discard(done), work.close()))
         return task
 
     def failed(self, code: str, message: str) -> None:

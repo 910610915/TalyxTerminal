@@ -114,6 +114,38 @@
     }
    ]
   },
+  "ai.external_disconnect": {
+   "description": "Terminate an active external MCP session immediately.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ExternalDisconnectInput"
+   },
+   "output": {
+    "$ref": "#/$defs/ExternalDisconnectOutput"
+   }
+  },
+  "ai.external_status": {
+   "description": "External MCP connection addresses, setup snippets, and active sessions.",
+   "effects": [
+    "read"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/ExternalStatus"
+   }
+  },
   "ai.guide": {
    "description": "Read a module's Markdown guide, or with topic one of its authoring docs: how to write code the module runs\n(where the files go, the API, how to save and check them). ai.catalog lists each module's docs. Continue with\nnextCursor.",
    "effects": [
@@ -577,16 +609,61 @@
     {
      "panelId": "panel-1"
     }
+   ],
+   "errors": [
+    "ui_required",
+    "target_gone",
+    "unavailable"
+   ]
+  },
+  "panels.arrange": {
+   "description": "Rearrange a panel in the workspace dock: move relative to another panel or workspace edge, resize its split\nratio, or maximize/restore its group.",
+   "effects": [
+    "write"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/PanelArrangeInput"
+   },
+   "output": {
+    "$ref": "#/$defs/Panel"
+   },
+   "examples": [
+    {
+     "panelId": "panel-1",
+     "op": "move",
+     "referencePanelId": "panel-2",
+     "direction": "right"
+    },
+    {
+     "panelId": "panel-1",
+     "op": "resize",
+     "ratio": 0.6
+    },
+    {
+     "panelId": "panel-1",
+     "op": "maximize"
+    },
+    {
+     "panelId": "panel-1",
+     "op": "restore"
+    }
+   ],
+   "errors": [
+    "ui_required",
+    "target_gone",
+    "invalid_input",
+    "unavailable"
    ]
   },
   "panels.capture": {
-   "description": "Capture a laid-out panel in its desktop workspace window. Returns a PNG file reference kept for 24 hours.",
+   "description": "Capture a laid-out panel in its desktop workspace window. Set activate=true to bring the workspace and panel\ntab to the front first. Returns a PNG file reference kept for 24 hours.",
    "effects": [
     "read"
    ],
    "task": false,
    "input": {
-    "$ref": "#/$defs/PanelId"
+    "$ref": "#/$defs/PanelCaptureInput"
    },
    "output": {
     "$ref": "#/$defs/PanelCapture"
@@ -603,13 +680,13 @@
    ]
   },
   "panels.close": {
-   "description": "Close a panel in the workspace window. A busy panel can refuse with conflict; declining its confirmation\nreturns cancelled. The panel stays open in both cases.",
+   "description": "Close a panel in the workspace window. A busy panel refuses with conflict; a panel with unsaved changes\nrefuses with conflict unless force is true.",
    "effects": [
     "write"
    ],
    "task": false,
    "input": {
-    "$ref": "#/$defs/PanelId"
+    "$ref": "#/$defs/PanelCloseInput"
    },
    "output": {
     "$ref": "#/$defs/Empty"
@@ -620,13 +697,14 @@
     }
    ],
    "errors": [
+    "ui_required",
     "conflict",
-    "cancelled",
-    "target_gone"
+    "target_gone",
+    "unavailable"
    ]
   },
   "panels.list": {
-   "description": "Panels in the workspace's window, with what each reports it shows.",
+   "description": "Panels in the workspace's window, with title, dock group/rect, maximized state, and what each reports it shows.",
    "effects": [
     "read"
    ],
@@ -639,10 +717,14 @@
    },
    "examples": [
     {}
+   ],
+   "errors": [
+    "ui_required",
+    "unavailable"
    ]
   },
   "panels.open": {
-   "description": "To open a module, call platform.panels.open with {\"type\": \"module.panel\"} using the exact type listed below.\nFor a particular object, use platform.panels.open_target with module, panelType (the part after the dot)\nand the object's openTarget objectId.",
+   "description": "To open a module, call platform.panels.open with {\"type\": \"module.panel\"} using the exact type listed below.\nOptionally pass position {referencePanelId?, direction} to control dock placement.\nFor a particular object, use platform.panels.open_target with module, panelType (the part after the dot)\nand the object's openTarget objectId.",
    "effects": [
     "write"
    ],
@@ -657,16 +739,23 @@
     {
      "type": "example.main"
     }
+   ],
+   "errors": [
+    "ui_required",
+    "unknown_capability",
+    "permission_denied",
+    "target_gone",
+    "unavailable"
    ]
   },
   "panels.open_target": {
-   "description": "Open an object in its module's panel (an open target, such as one object of that module).",
+   "description": "Open an object in its module's panel (an open target, such as one object of that module). Set reuse=false\nand/or position to open a fresh panel at a specific dock placement.",
    "effects": [
     "write"
    ],
    "task": false,
    "input": {
-    "$ref": "#/$defs/PanelTarget"
+    "$ref": "#/$defs/PanelOpenTarget"
    },
    "output": {
     "$ref": "#/$defs/PanelId"
@@ -677,6 +766,12 @@
      "panelType": "main",
      "objectId": "item-1"
     }
+   ],
+   "errors": [
+    "ui_required",
+    "invalid_input",
+    "target_gone",
+    "unavailable"
    ]
   },
   "runs.calls": {
@@ -1070,6 +1165,29 @@
     }
    ]
   },
+  "workspace.focus": {
+   "description": "Mount and bring an open workspace to the foreground (or open it in a new desktop window) and wait until its\nworkspace frame is ready for panel actions.",
+   "effects": [
+    "write"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/FocusWorkspaceInput"
+   },
+   "output": {
+    "$ref": "#/$defs/FocusedWorkspace"
+   },
+   "examples": [
+    {
+     "workspaceId": "research"
+    }
+   ],
+   "errors": [
+    "ui_required",
+    "target_gone",
+    "unavailable"
+   ]
+  },
   "workspace.folder": {
    "description": "The workspace's folder: its files, which modules read directly.",
    "effects": [
@@ -1105,7 +1223,7 @@
    ]
   },
   "workspace.list_open": {
-   "description": "Open workspaces, most recently opened last.",
+   "description": "Open workspaces, most recently opened last, with window mount and unsaved status.",
    "effects": [
     "read"
    ],
@@ -1142,7 +1260,7 @@
    ]
   },
   "workspace.open": {
-   "description": "Open a workspace: a new one, one by its workspaceId, or a saved one by snapshotId; the window shows it.",
+   "description": "Open a workspace: a new one, one by its workspaceId, or a saved one by snapshotId; when a TALYX window is\nrunning and show is true, mounts and focuses it automatically.",
    "effects": [
     "write"
    ],
@@ -1157,6 +1275,52 @@
     {
      "name": "Research"
     }
+   ]
+  },
+  "workspace.register_shell": {
+   "description": "(The shell host window) register this bridge session as a live top-level window that can mount workspaces.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/Empty"
+   }
+  },
+  "workspace.rename": {
+   "description": "Rename a saved workspace in place on disk or rename an open unsaved workspace in memory and its tab.",
+   "effects": [
+    "write"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/RenameWorkspaceInput"
+   },
+   "output": {
+    "$ref": "#/$defs/RenamedWorkspace"
+   },
+   "examples": [
+    {
+     "name": "Research v2"
+    },
+    {
+     "snapshotId": "saved-research",
+     "name": "Research v2"
+    }
+   ],
+   "errors": [
+    "not_found",
+    "target_gone",
+    "conflict",
+    "already_exists",
+    "invalid_input",
+    "unavailable"
    ]
   },
   "workspace.rollback_save": {
@@ -1212,6 +1376,33 @@
       }
      }
     }
+   ]
+  },
+  "workspace.save_current": {
+   "description": "Save the calling workspace through its live window (flushing panel state and persisting module data) without\npassing raw Dockview layout JSON.",
+   "effects": [
+    "write"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/SaveCurrentInput"
+   },
+   "output": {
+    "$ref": "#/$defs/Saved"
+   },
+   "examples": [
+    {},
+    {
+     "name": "Research"
+    }
+   ],
+   "errors": [
+    "ui_required",
+    "conflict",
+    "already_exists",
+    "invalid_input",
+    "too_large",
+    "unavailable"
    ]
   },
   "workspace.set_folder": {
@@ -2669,6 +2860,10 @@
      "title": "Workspaceid",
      "type": "string"
     },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
     "savedAt": {
      "title": "Savedat",
      "type": "string"
@@ -2676,18 +2871,14 @@
     "revision": {
      "title": "Revision",
      "type": "string"
-    },
-    "name": {
-     "title": "Name",
-     "type": "string"
     }
    },
    "required": [
     "snapshotId",
     "workspaceId",
+    "name",
     "savedAt",
-    "revision",
-    "name"
+    "revision"
    ],
    "title": "Copied",
    "type": "object"
@@ -2936,6 +3127,250 @@
    "additionalProperties": false,
    "properties": {},
    "title": "Empty",
+   "type": "object"
+  },
+  "ExternalDisconnectInput": {
+   "additionalProperties": false,
+   "properties": {
+    "sessionId": {
+     "maxLength": 200,
+     "minLength": 1,
+     "title": "Sessionid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "sessionId"
+   ],
+   "title": "ExternalDisconnectInput",
+   "type": "object"
+  },
+  "ExternalDisconnectOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "sessionId": {
+     "title": "Sessionid",
+     "type": "string"
+    },
+    "disconnected": {
+     "title": "Disconnected",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "sessionId",
+    "disconnected"
+   ],
+   "title": "ExternalDisconnectOutput",
+   "type": "object"
+  },
+  "ExternalSession": {
+   "additionalProperties": false,
+   "properties": {
+    "sessionId": {
+     "title": "Sessionid",
+     "type": "string"
+    },
+    "client": {
+     "title": "Client",
+     "type": "string"
+    },
+    "clientVersion": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Clientversion"
+    },
+    "mode": {
+     "enum": [
+      "unified",
+      "locked"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "workspaceId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspaceid"
+    },
+    "workspaceName": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspacename"
+    },
+    "workspaceOpen": {
+     "title": "Workspaceopen",
+     "type": "boolean"
+    },
+    "connectedAt": {
+     "title": "Connectedat",
+     "type": "string"
+    },
+    "lastActiveAt": {
+     "title": "Lastactiveat",
+     "type": "string"
+    }
+   },
+   "required": [
+    "sessionId",
+    "client",
+    "mode",
+    "workspaceOpen",
+    "connectedAt",
+    "lastActiveAt"
+   ],
+   "title": "ExternalSession",
+   "type": "object"
+  },
+  "ExternalStatus": {
+   "additionalProperties": false,
+   "properties": {
+    "port": {
+     "title": "Port",
+     "type": "integer"
+    },
+    "unifiedUrl": {
+     "title": "Unifiedurl",
+     "type": "string"
+    },
+    "jsonConfig": {
+     "title": "Jsonconfig",
+     "type": "string"
+    },
+    "stdioCommand": {
+     "title": "Stdiocommand",
+     "type": "string"
+    },
+    "stdioArgs": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Stdioargs",
+     "type": "array"
+    },
+    "stdioJsonConfig": {
+     "title": "Stdiojsonconfig",
+     "type": "string"
+    },
+    "workspaces": {
+     "items": {
+      "$ref": "#/$defs/ExternalWorkspaceEndpoint"
+     },
+     "title": "Workspaces",
+     "type": "array"
+    },
+    "sessions": {
+     "items": {
+      "$ref": "#/$defs/ExternalSession"
+     },
+     "title": "Sessions",
+     "type": "array"
+    }
+   },
+   "required": [
+    "port",
+    "unifiedUrl",
+    "jsonConfig",
+    "stdioCommand",
+    "stdioArgs",
+    "stdioJsonConfig",
+    "workspaces",
+    "sessions"
+   ],
+   "title": "ExternalStatus",
+   "type": "object"
+  },
+  "ExternalWorkspaceEndpoint": {
+   "additionalProperties": false,
+   "properties": {
+    "workspaceId": {
+     "title": "Workspaceid",
+     "type": "string"
+    },
+    "name": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Name"
+    },
+    "url": {
+     "title": "Url",
+     "type": "string"
+    }
+   },
+   "required": [
+    "workspaceId",
+    "name",
+    "url"
+   ],
+   "title": "ExternalWorkspaceEndpoint",
+   "type": "object"
+  },
+  "FocusWorkspaceInput": {
+   "additionalProperties": false,
+   "properties": {
+    "workspaceId": {
+     "maxLength": 200,
+     "minLength": 1,
+     "title": "Workspaceid",
+     "type": "string"
+    },
+    "newWindow": {
+     "default": false,
+     "description": "Open the workspace in a separate desktop window instead of focusing it in the current window.",
+     "title": "Newwindow",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "workspaceId"
+   ],
+   "title": "FocusWorkspaceInput",
+   "type": "object"
+  },
+  "FocusedWorkspace": {
+   "additionalProperties": false,
+   "properties": {
+    "workspaceId": {
+     "title": "Workspaceid",
+     "type": "string"
+    },
+    "hasWindow": {
+     "title": "Haswindow",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "workspaceId",
+    "hasWindow"
+   ],
+   "title": "FocusedWorkspace",
    "type": "object"
   },
   "FolderOutput": {
@@ -3604,6 +4039,12 @@
      "default": null,
      "description": "What the window keeps for the workspace while it is open (its unsaved layout).",
      "title": "Presentation"
+    },
+    "show": {
+     "default": true,
+     "description": "When a TALYX window is running, mount and bring this workspace to the front (skipped silently in headless runs).",
+     "title": "Show",
+     "type": "boolean"
     }
    },
    "title": "OpenInput",
@@ -3641,6 +4082,23 @@
     "presentation": {
      "default": null,
      "title": "Presentation"
+    },
+    "hasWindow": {
+     "default": false,
+     "title": "Haswindow",
+     "type": "boolean"
+    },
+    "unsaved": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Unsaved"
     }
    },
    "required": [
@@ -3694,12 +4152,36 @@
      "title": "Type",
      "type": "string"
     },
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
     "active": {
      "title": "Active",
      "type": "boolean"
     },
     "visible": {
      "title": "Visible",
+     "type": "boolean"
+    },
+    "groupId": {
+     "title": "Groupid",
+     "type": "string"
+    },
+    "rect": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/PanelRect"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Normalized 0-1 bounding box of the panel's group inside the workspace dock."
+    },
+    "maximized": {
+     "title": "Maximized",
      "type": "boolean"
     },
     "view": {
@@ -3711,10 +4193,88 @@
    "required": [
     "panelId",
     "type",
+    "title",
     "active",
-    "visible"
+    "visible",
+    "groupId",
+    "maximized"
    ],
    "title": "Panel",
+   "type": "object"
+  },
+  "PanelArrangeInput": {
+   "additionalProperties": false,
+   "properties": {
+    "panelId": {
+     "minLength": 1,
+     "title": "Panelid",
+     "type": "string"
+    },
+    "op": {
+     "enum": [
+      "move",
+      "resize",
+      "maximize",
+      "restore"
+     ],
+     "title": "Op",
+     "type": "string"
+    },
+    "referencePanelId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "For op='move': target panel to dock relative to; omit with a side direction to dock along the outer edge.",
+     "title": "Referencepanelid"
+    },
+    "direction": {
+     "anyOf": [
+      {
+       "enum": [
+        "left",
+        "right",
+        "top",
+        "bottom",
+        "within"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "For op='move': 'left'|'right'|'top'|'bottom'|'within'. For op='resize': optional split axis hint.",
+     "title": "Direction"
+    },
+    "ratio": {
+     "anyOf": [
+      {
+       "exclusiveMaximum": 0.95,
+       "exclusiveMinimum": 0.05,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "For op='resize': target share (0.05-0.95) of the parent split along its axis.",
+     "title": "Ratio"
+    }
+   },
+   "required": [
+    "panelId",
+    "op"
+   ],
+   "title": "PanelArrangeInput",
    "type": "object"
   },
   "PanelCapture": {
@@ -3739,6 +4299,48 @@
     "sha256"
    ],
    "title": "PanelCapture",
+   "type": "object"
+  },
+  "PanelCaptureInput": {
+   "additionalProperties": false,
+   "properties": {
+    "panelId": {
+     "minLength": 1,
+     "title": "Panelid",
+     "type": "string"
+    },
+    "activate": {
+     "default": false,
+     "description": "Bring the workspace window to the foreground and activate the panel tab before capturing.",
+     "title": "Activate",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "panelId"
+   ],
+   "title": "PanelCaptureInput",
+   "type": "object"
+  },
+  "PanelCloseInput": {
+   "additionalProperties": false,
+   "properties": {
+    "panelId": {
+     "minLength": 1,
+     "title": "Panelid",
+     "type": "string"
+    },
+    "force": {
+     "default": false,
+     "description": "Close even if the panel reports unsaved changes (hard busy guards still refuse with conflict).",
+     "title": "Force",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "panelId"
+   ],
+   "title": "PanelCloseInput",
    "type": "object"
   },
   "PanelId": {
@@ -3767,12 +4369,136 @@
     "state": {
      "default": null,
      "title": "State"
+    },
+    "position": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/PanelPosition"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     }
    },
    "required": [
     "type"
    ],
    "title": "PanelOpen",
+   "type": "object"
+  },
+  "PanelOpenTarget": {
+   "additionalProperties": false,
+   "properties": {
+    "module": {
+     "title": "Module",
+     "type": "string"
+    },
+    "panelType": {
+     "title": "Paneltype",
+     "type": "string"
+    },
+    "objectId": {
+     "title": "Objectid",
+     "type": "string"
+    },
+    "position": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/PanelPosition"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "reuse": {
+     "default": true,
+     "description": "When true (default), reuse an existing panel showing this target; set false to open a new panel.",
+     "title": "Reuse",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "module",
+    "panelType",
+    "objectId"
+   ],
+   "title": "PanelOpenTarget",
+   "type": "object"
+  },
+  "PanelPosition": {
+   "additionalProperties": false,
+   "properties": {
+    "referencePanelId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional panel id to position relative to; omit with a side direction to dock along the outer workspace edge.",
+     "title": "Referencepanelid"
+    },
+    "direction": {
+     "enum": [
+      "left",
+      "right",
+      "top",
+      "bottom",
+      "within"
+     ],
+     "title": "Direction",
+     "type": "string"
+    }
+   },
+   "required": [
+    "direction"
+   ],
+   "title": "PanelPosition",
+   "type": "object"
+  },
+  "PanelRect": {
+   "additionalProperties": false,
+   "properties": {
+    "x": {
+     "maximum": 1,
+     "minimum": 0,
+     "title": "X",
+     "type": "number"
+    },
+    "y": {
+     "maximum": 1,
+     "minimum": 0,
+     "title": "Y",
+     "type": "number"
+    },
+    "w": {
+     "maximum": 1,
+     "minimum": 0,
+     "title": "W",
+     "type": "number"
+    },
+    "h": {
+     "maximum": 1,
+     "minimum": 0,
+     "title": "H",
+     "type": "number"
+    }
+   },
+   "required": [
+    "x",
+    "y",
+    "w",
+    "h"
+   ],
+   "title": "PanelRect",
    "type": "object"
   },
   "PanelTarget": {
@@ -4245,6 +4971,118 @@
    "title": "ReleaseNotes",
    "type": "object"
   },
+  "RenameWorkspaceInput": {
+   "additionalProperties": false,
+   "properties": {
+    "workspaceId": {
+     "anyOf": [
+      {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "An open or saved workspace's id; defaults to the calling workspace when snapshotId is also omitted.",
+     "title": "Workspaceid"
+    },
+    "snapshotId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "A saved workspace's snapshotId to rename in place.",
+     "title": "Snapshotid"
+    },
+    "name": {
+     "maxLength": 200,
+     "minLength": 1,
+     "title": "Name",
+     "type": "string"
+    },
+    "expectedRevision": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional saved revision to guard against concurrent edits.",
+     "title": "Expectedrevision"
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "title": "RenameWorkspaceInput",
+   "type": "object"
+  },
+  "RenamedWorkspace": {
+   "additionalProperties": false,
+   "properties": {
+    "workspaceId": {
+     "title": "Workspaceid",
+     "type": "string"
+    },
+    "snapshotId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Snapshotid"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "revision": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Revision"
+    },
+    "savedAt": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Savedat"
+    }
+   },
+   "required": [
+    "workspaceId",
+    "snapshotId",
+    "name",
+    "revision",
+    "savedAt"
+   ],
+   "title": "RenamedWorkspace",
+   "type": "object"
+  },
   "RevertChange": {
    "additionalProperties": false,
    "properties": {
@@ -4421,6 +5259,28 @@
    "title": "RunToken",
    "type": "object"
   },
+  "SaveCurrentInput": {
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "anyOf": [
+      {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional name to save under; omit to keep the current workspace's name.",
+     "title": "Name"
+    }
+   },
+   "title": "SaveCurrentInput",
+   "type": "object"
+  },
   "SaveInput": {
    "additionalProperties": false,
    "properties": {
@@ -4489,6 +5349,10 @@
      "title": "Workspaceid",
      "type": "string"
     },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
     "savedAt": {
      "title": "Savedat",
      "type": "string"
@@ -4501,6 +5365,7 @@
    "required": [
     "snapshotId",
     "workspaceId",
+    "name",
     "savedAt",
     "revision"
    ],
@@ -4967,6 +5832,19 @@
      "description": "How many panels of each module the window holds.",
      "title": "Moduleinstances",
      "type": "object"
+    },
+    "unsaved": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Whether the workspace currently has unsaved layout or panel changes.",
+     "title": "Unsaved"
     }
    },
    "required": [

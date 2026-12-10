@@ -113,8 +113,9 @@ def test_panels_are_opened_closed_activated_and_listed_by_anyone_in_the_window_s
         async with running(tmp_path) as platform:
             workspace = await platform.workspace("shown")
             other = await platform.workspace("not shown")
-            panels = {"panels": [{"panelId": "p1", "type": "echo.main", "active": True, "visible": True,
-                                  "view": {"symbol": "BTC/USDT"}}]}
+            panels = {"panels": [{"panelId": "p1", "type": "echo.main", "title": "Echo", "active": True,
+                                  "visible": True, "groupId": "g1", "rect": {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0},
+                                  "maximized": False, "view": {"symbol": "BTC/USDT"}}]}
             answers = {"platform.open_panel": {"panelId": "p2"}, "platform.close_panel": {},
                        "platform.activate_panel": {}, "platform.list_panels": panels}
             async with websockets.connect(f"ws://127.0.0.1:{platform.port}/ws/bridge", origin=platform.host.config.ui_url.rstrip("/"), max_size=None) as socket:

@@ -19,8 +19,29 @@ type LivePanel = Presentation & { type: string; ctx: ModuleContext; instance: In
 type PanelHost = { ref: PanelRef; state: Json; active: Presentation["active"]; visible: Presentation["visible"]; notifications: PanelHostNotifications };
 type HostedView = { ref: ViewRef; props: Json; on: Record<string, (payload: Json) => void>; emits: Record<string, Schema> };
 export interface PanelHostNotifications { onTitleChange(title: string): void; onStateChange(change: { derived: boolean }): void }
-/** A panel as the Host reads it (panels.list): what it is and what it reports it shows. */
-export interface PanelListing { panelId: string; type: string; active: boolean; visible: boolean; view: ViewReport | null }
+export type PanelDirection = "left" | "right" | "top" | "bottom" | "within";
+export interface PanelPosition { referencePanelId?: string | null; direction: PanelDirection }
+export interface PanelRect { x: number; y: number; w: number; h: number }
+export interface PanelLayoutInfo { groupId: string; rect: PanelRect | null; maximized: boolean }
+export interface PanelArrangeInput {
+  panelId: string;
+  op: "move" | "resize" | "maximize" | "restore";
+  referencePanelId?: string | null;
+  direction?: PanelDirection | null;
+  ratio?: number | null;
+}
+/** A panel as the Host reads it (panels.list): what it is, where it sits in the dock, and what it reports it shows. */
+export interface PanelListing {
+  panelId: string;
+  type: string;
+  title: string;
+  active: boolean;
+  visible: boolean;
+  groupId: string;
+  rect: PanelRect | null;
+  maximized: boolean;
+  view: ViewReport | null;
+}
 /** The Host connection: public actions and streams. */
 export interface Remote {
   call(name: string, input: Json, options?: { module?: string; signal?: AbortSignal }): Promise<Json>;
@@ -28,8 +49,14 @@ export interface Remote {
 }
 /** What the workspace frame does for the kernel: panels are its layout's. */
 export interface PanelShell {
-  open(type: string, state: Json): Promise<PanelRef>;
-  activate(ref: PanelRef): void; close(ref: PanelRef): Promise<void>; settings(section?: string): void;
+  open(type: string, state: Json, position?: PanelPosition | null): Promise<PanelRef>;
+  activate(ref: PanelRef): void;
+  close(ref: PanelRef, options?: { force?: boolean }): Promise<void>;
+  settings(section?: string): void;
+  panelLayout?(panelId: string): PanelLayoutInfo | null;
+  arrange?(input: PanelArrangeInput): void;
+  saveWorkspace?(name?: string): Promise<{ snapshotId: string; workspaceId: string; name: string; savedAt: string; revision: string }>;
+  renameWorkspace?(name: string): Promise<{ workspaceId: string; name: string }>;
 }
 
 const identity = (ref: PanelRef) => `${ref.sessionId}/${ref.panelId}/${ref.mountId}`;
@@ -195,63 +222,84 @@ export class FrontendKernel {
   /* ── panels ─────────────────────────────────────────────────────────────────────────────────────────────── */
 
   /** Opens a panel of a running module. `owner` opening another module's panel needs it to be public. */
-  async openPanel(owner: string, input: { type: string; state?: Json }): Promise<PanelRef> {
+  async openPanel(owner: string, input: { type: string; state?: Json; position?: PanelPosition | null }): Promise<PanelRef> {
     const declared = this.panelType(input.type);
     if (!declared) throw failure("unknown_capability", t("No panel type {type}", { type: input.type }));
     if (declared.owner !== owner && owner !== "platform" && declared.spec.visibility === "private") throw failure("permission_denied", t("{type} is private to its module", { type: input.type }));
-    return this.mountable(input.type).open(input.type, input.state ?? null);
+    return this.mountable(input.type).open(input.type, input.state ?? null, input.position);
   }
   /** Opens one object in the panel its module declares for it; the caller needs no dependency on that module. A panel
-      already showing it is brought forward: what a panel shows is what its last view report lists as open targets,
-      or, before it has reported them, what it was opened for. */
-  async openTarget(target: { module: string; panelType: string; objectId: string }): Promise<PanelRef> {
+      already showing it is brought forward unless `reuse === false`: what a panel shows is what its last view report
+      lists as open targets, or, before it has reported them, what it was opened for. */
+  async openTarget(target: { module: string; panelType: string; objectId: string; position?: PanelPosition | null; reuse?: boolean }): Promise<PanelRef> {
     const type = `${target.module}.${target.panelType}`;
     const declared = this.panelType(type);
     if (!declared || declared.spec.visibility === "private") throw failure("invalid_input", t("{type} is not a public panel", { type }));
-    const shows = (panel: LivePanel) => {
-      const reported = this.viewReports.get(panel.ref.panelId)?.openTargets;
-      return reported ? reported.some(item => item.key === target.objectId)
-        : (panel.ctx.initialState as { objectId?: unknown } | null)?.objectId === target.objectId;
-    };
-    const existing = [...this.panels.values()].find(panel => panel.type === type && !panel.scope.disposed && shows(panel));
-    if (existing) {
-      if (typeof existing.instance.acceptTarget !== "function") {
-        this.shell?.activate(existing.ref);
-        return existing.ref;
+    if (target.reuse !== false) {
+      const shows = (panel: LivePanel) => {
+        const reported = this.viewReports.get(panel.ref.panelId)?.openTargets;
+        return reported ? reported.some(item => item.key === target.objectId)
+          : (panel.ctx.initialState as { objectId?: unknown } | null)?.objectId === target.objectId;
+      };
+      const existing = [...this.panels.values()].find(panel => panel.type === type && !panel.scope.disposed && shows(panel));
+      if (existing) {
+        if (typeof existing.instance.acceptTarget !== "function") {
+          this.shell?.activate(existing.ref);
+          return existing.ref;
+        }
+        const accepted = await existing.instance.acceptTarget(target.objectId);
+        if (accepted === true) {
+          this.shell?.activate(existing.ref);
+          return existing.ref;
+        }
+        if (accepted && typeof accepted === "object" && "panelId" in accepted) {
+          return accepted;
+        }
       }
-      const accepted = await existing.instance.acceptTarget(target.objectId);
-      if (accepted === true) {
-        this.shell?.activate(existing.ref);
-        return existing.ref;
-      }
-      if (accepted && typeof accepted === "object" && "panelId" in accepted) {
-        return accepted;
+      const candidates = [...this.panels.values()]
+        .filter(panel => panel !== existing && panel.type === type && !panel.scope.disposed && typeof panel.instance.acceptTarget === "function")
+        .sort((a, b) => b.focusedAt - a.focusedAt);
+      for (const candidate of candidates) {
+        const accepted = await candidate.instance.acceptTarget!(target.objectId);
+        if (accepted === true) {
+          this.shell?.activate(candidate.ref);
+          return candidate.ref;
+        }
+        if (accepted && typeof accepted === "object" && "panelId" in accepted) {
+          return accepted;
+        }
       }
     }
-    const candidates = [...this.panels.values()]
-      .filter(panel => panel !== existing && panel.type === type && !panel.scope.disposed && typeof panel.instance.acceptTarget === "function")
-      .sort((a, b) => b.focusedAt - a.focusedAt);
-    for (const candidate of candidates) {
-      const accepted = await candidate.instance.acceptTarget!(target.objectId);
-      if (accepted === true) {
-        this.shell?.activate(candidate.ref);
-        return candidate.ref;
-      }
-      if (accepted && typeof accepted === "object" && "panelId" in accepted) {
-        return accepted;
-      }
-    }
-    return this.mountable(type).open(type, { objectId: target.objectId });
+    return this.mountable(type).open(type, { objectId: target.objectId }, target.position);
   }
   private mountable(type: string): PanelShell {
     if (!this.modules.get(type.split(".", 1)[0])?.ready || !this.factories.has(type)) throw failure("unavailable", t("{type} is not available", { type }));
     if (!this.shell) throw failure("ui_required", t("No workspace is shown in this window"));
     return this.shell;
   }
+  private panelListing(panel: LivePanel): PanelListing {
+    const layout = this.shell?.panelLayout?.(panel.ref.panelId);
+    return {
+      panelId: panel.ref.panelId,
+      type: panel.type,
+      title: this.title(panel),
+      active: panel.active.get(),
+      visible: panel.visible.get(),
+      groupId: layout?.groupId ?? "",
+      rect: layout?.rect ?? null,
+      maximized: layout?.maximized ?? false,
+      view: this.viewReports.get(panel.ref.panelId) ?? null,
+    };
+  }
   /** The panels as the Host reads them (panels.list). */
   listPanels(): PanelListing[] {
-    return [...this.panels.values()].map(panel => ({ panelId: panel.ref.panelId, type: panel.type,
-      active: panel.active.get(), visible: panel.visible.get(), view: this.viewReports.get(panel.ref.panelId) ?? null }));
+    return [...this.panels.values()].map(panel => this.panelListing(panel));
+  }
+  /** One panel as the Host reads it (e.g. after panels.arrange). */
+  listPanel(panelId: string): PanelListing {
+    const panel = this.panels.get(panelId);
+    if (!panel) throw failure("target_gone", t("The panel is not open"));
+    return this.panelListing(panel);
   }
   private title(panel: LivePanel): string { return this.panelTitles.get(panel.ref.panelId) ?? this.panelType(panel.type)?.spec.title ?? panel.type; }
 

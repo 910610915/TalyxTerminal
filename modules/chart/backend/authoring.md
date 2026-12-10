@@ -1,37 +1,36 @@
 # Writing Chart indicators
 
-A Chart indicator is a Python script run by PyneCore, which follows TradingView's indicator API
-(`ta`, `plot`, `input`, `request.security`, ...).
+A Chart indicator is a Python script run by PyneCore 6.10.7, which follows TradingView's indicator
+API (`ta`, `plot`, `input`, `request.security`, ...).
 
 ## Put a new indicator on a new chart
 
 1. Write the script using the examples below. Save the whole file in one call:
    `chart.write_indicator {"operation":{"op":"create","name":"new_high.py","content":"<Python source>"}}`.
-   Its reply includes the name and the load check. If `check.error` has a message, correct that line
-   and save again with `"op":"update"`.
+   `write_indicator` works even when the optional Developer module is disabled, and automatically runs:
+   - **Layer 1 static AST pre-check** (catches fatal PyneCore traps with line numbers and fix hints, plus semantic `check.warnings`);
+   - **Load check** (`title`, `shortTitle`, `overlay`, `inputs`, `alertConditions`);
+   - **Layer 2 synthetic smoke run** (260 synthetic 1h bars + 1 forming tick, zero network, 8s timeout, including offline `request.security*` feeds, default input round-trip, and wire JSON verification), returning `check.outputs`, `check.allNaOutputs`, and `check.smokeRun`.
+   If `check.error` is non-null, fix that line and save again with `"op":"update"`. Check `check.warnings` and `check.allNaOutputs` before attaching.
 2. Use that name when creating the chart:
    `chart.write_chart {"operation":{"op":"create","symbol":"AAPL","timeframe":"1d","indicators":[{"name":"new_high.py"}]}}`.
-3. Show the chart with `platform.panels.open_target` using the returned `openTarget` object itself;
-   in the same step, read `chart.read_data {"chartId":"<returned id>","limit":30}` to check its values.
+3. Show the chart with `platform.panels.open_target` using the returned `openTarget` object;
+   in the same step, read `chart.read_data {"chartId":"<returned id>","limit":30}` to check values on real bars.
 
-## Where your indicators live
+## Where your indicators live & reading source
 
 Chart resolves the relative name in `write_indicator` inside its indicator library
-(`module-files/chart/indicators/` in the personal files directory). That name is all the action
-needs to locate the file. Each indicator is either:
+(`user/indicators/` in the personal files directory). Each indicator is either:
 
 - one `.py` file (its name is the file name, `chan.py`), or
 - a folder with a `main.py` (a multi-file project, named after the folder, `chan`). `main.py`
   imports its other modules by name (`import helpers`).
 
-Chart lists everything in that folder next to the built-ins. An indicator's identity is the
-content of its code, so a change you save is a new version.
-
 Create a multi-file indicator's `main.py` first, then save its helpers by relative name.
-For an existing chart use `{"kind":"indicator","name":"chan.py"}` in an edit. Runtime errors
-come from `chart.read_data` (`indicators[].error`, with `line`). To change one of the user's indicators,
-`chart.read_indicator {"view": "one", "name": ...}` gives its code's `uri`; read it with
-`developer.documents.open {"source": {"kind": "file", "uri": ...}}` and `developer.documents.read`.
+To read any built-in or user indicator's source directly without Developer, call:
+`chart.read_indicator {"view":"one","name":"rsi","includeSource":true}` (pass `"file":"helpers.py"` for a helper inside a multi-file folder; the reply lists all `files` and known `outputs`).
+To hot-reload the indicator catalog and open charts after external edits, call
+`chart.write_indicator {"operation":{"op":"reload"}}`.
 
 ## A script
 
@@ -48,33 +47,30 @@ def main(length: int = input.int(50, "Length", minval=1)):
     plot(100 * (close - average) / average, "Distance", color=color.teal)
 ```
 
-- The file starts with the `"""@pyne"""` docstring. A helper module that uses series values
-  (`close[1]`, `ta.*`) needs it too; plain Python helpers do not.
-- `@script.indicator(title, shorttitle=..., overlay=...)` declares it. `overlay=True` draws on
-  the price pane, `False` in its own pane. With `overlay=True`, `scale=scale.none` puts the plots
-  on a hidden scale of their own in the pane's bottom fifth, like the built-in Volume.
-- Parameters of `main` with `input.*` defaults are the indicator's settings.
-- `DESCRIPTION` and `CATEGORY` are optional. Chart shows them in the indicator list. Without a
-  category, the indicator goes under "Other".
-- `alertcondition(condition, title="...")` gives alerts a condition to trigger on.
-- A colour the user should be able to change on its own (a rising and a falling colour of one plot) is an
-  input: `up: color.Color = input.color(color.teal, "Up color")`, then `color=up if rising else down`. The
-  colour box on the Style tab paints the whole output in one colour.
+- Start the file with `"""@pyne"""`. Helper modules that use series values (`close[1]`, `ta.*`) need it too; plain Python helpers do not.
+- `@script.indicator(title, shorttitle=..., overlay=...)` declares it (`overlay=True` draws on price, `False` in its own pane; `scale=scale.none` hides its scale at the pane's bottom fifth). Do not pass `timeframe=...` here — use `request.security` instead.
+- All `input.*` calls **must** be default values of `def main(...)` parameters, never statements in function bodies or at module top-level. `input.enum` must use `StrEnum` (string values).
+- `DESCRIPTION` and `CATEGORY` are optional metadata shown in the indicator library.
+- `alertcondition(condition, title="Literal Title")` directly in `main.py` exposes alert triggers.
+- User-configurable dynamic colors belong in inputs (`up: color.Color = input.color(color.teal, "Up")`).
 
-## State across bars
+## State across bars & Core PyneCore 6.10.7 Pitfalls
 
-`main` runs once per bar, oldest first, like a Pine script. Its local variables start again on
-every bar, except:
+`main` runs once per bar, oldest first. Local variables reset each bar unless annotated:
 
-- `Persistent[T]` (from `pynecore.types`, Pine's `var`): `count: Persistent[int] = 0` is set
-  once and keeps its value from bar to bar; a list kept this way
-  (`points: Persistent[list] = []`) holds whatever the script collects, such as pivots.
-- `Series[T]` (from `pynecore.types`) and the price series index back in time: `close[1]` is
-  the previous bar's close, `value[2]` two bars ago. `bar_index` numbers the bars from 0.
-- `na` is a missing value; `na(x)` tests for it. `ta.pivothigh(high, left, right)` and
-  `ta.pivotlow(low, left, right)` give a pivot `right` bars after it, at the bar it happened.
-
-A stateful script can keep a typed scalar and publish a named value only on event bars:
+- `Persistent[T]` (Pine `var`): preserves state across bars (`count: Persistent[int] = 0`, `items: Persistent[list] = []`). Never reassign enclosing `Persistent` vars with `nonlocal` inside nested functions (return the new value or mutate a `Persistent` dict/list/@udt).
+- `Series[T]`: enables historical lookback `x[1]`, `x[2]`. Always initialize at declaration (`x: Series[float] = na(float)` — bare `x: Series[float]` stays `NA` permanently), and assign `ta.*` calls to `Series[float]` before indexing (`s: Series[float] = ta.sma(close, 20)`, then `s[1]`). Only use `Series`/`Persistent` on local `AnnAssign` (never return annotations).
+- `PersistentSeries[T]` / `IBPersistentSeries[T]`: use when a variable must **both** persist across bars AND support `[1]` lookback.
+- `na(float)` creates typed `na`; test with `na(x)` (never `x != x`). Always use `x is None` / `x is not None` (never `== None`/`!= None`), never `<`/`>` on non-numbers (`str`/`tuple`/`Color`), and guard `/` by `0` (`1.0 / 0.0` yields `inf`, where `inf > 0` is `True`).
+- `and` / `or` are coerced to `bool`: write `a if a else default` or `nz(a, default)`, never `a or default`.
+- `plot*`, `hline`, `fill`, `bgcolor`, `barcolor` must be called directly inside `def main()`, never in helper functions.
+- Never call `ta.*` / stateful helpers in `for`/`while`/comprehensions, `class` methods, or dynamic callees (`fns[k](...)`); never use `global` or mutate module-level objects inside functions.
+- Never shadow `range`, `float`, or ANY name imported via `from pynecore.lib import ...` (`high`, `low`, `line`, `label`, `box`, `color`, `time`, ...); never subscript `line.all[...]` / `syminfo.ticker[...]` directly (assign to a local variable first).
+- `Pine int` (`input.int`, `bar_index`, `Persistent[int]`, `Series[int]`, and bare `int(x)`, rewritten to 1-arg `safe_int` returning `float`) is `float` at runtime: for Python `list` indexing/slicing `lst[i]`/`lst[a:b]`, `range(...)`, `[0] * n`, bitwise ops, or `:d`, use `array.get`/`array.set` or `from builtins import int as py_int` / `builtins.int(x)` (never bare `int(x)`).
+- Colors require `Color` objects (`color.*`, `color.rgb(...)`, `color.new(...)`, 6/8-digit `color.Color("#RRGGBB")`), never raw hex strings or 3/4-digit `#F00`; never do arithmetic on `display.*`.
+- Drawing counts (`max_lines_count`, `max_labels_count`, `max_boxes_count`, `max_polylines_count`) default to **50** — raise them in `@script.indicator(...)` when drawing many objects.
+- `request.security` / `timeframe.change` require strict TradingView uppercase timeframes (`"1"`, `"15"`, `"60"`, `"240"`, `"D"`, `"W"`, `"M"`), never `"1h"`/`"1d"`; omit `from __future__ import annotations` when using `request.security*`.
+- Exchange sessions are empty in TALYX: `session.is*` flags are always `False`, and bare `ta.vwap` always returns `na` — pass an explicit anchor (`ta.vwap(hlc3, timeframe.change("D"))`).
 
 ```python
 """@pyne"""
@@ -90,40 +86,23 @@ def main():
     plot(highest if fresh else na(float), "New high", color=color.green, style=plot.style_circles, linewidth=2)
 ```
 
-Each plot title names its output. Calling `plot` on every bar keeps its column aligned; a missing
-value leaves that bar empty.
-
-Drawings follow the bar indexes: `line.new(x1, y1, x2, y2, color=..., width=2)` and
-`label.new(x, y, text, style=label.style_label_down)` with `x` a `bar_index`; keep what you draw
-in a `Persistent` list to move or delete it later (`line.delete(item)`).
+Drawings follow `bar_index`: `line.new(x1, y1, x2, y2, color=..., width=2)` and `label.new(x, y, text, style=label.style_label_down)`; keep handles in a `Persistent[list]` to move or delete them.
 
 ## What a script can use
 
-- `pynecore.lib`: price series, `ta`, `math`, `input`, plots (`plot`, `plotshape`,
-  `plotcandle`, `hline`, `fill`, `bgcolor`, ...), drawings (`line`, `label`, `box`, `table`,
-  `polyline`, `linefill`) and `alertcondition`.
-- The Python standard library, and the other modules of its own folder.
-- `request.security` and `request.security_lower_tf` for other symbols and timeframes. A symbol
-  is written `VENUE:CODE`, for example `"OKX:ETH/USDT"`; `syminfo.tickerid` is the chart's own.
-  A lower timeframe of raw price fields only (`request.security_lower_tf(syminfo.tickerid, "1",
-  (high, low, volume))`) is the fastest: it is read directly, with no script run per intrabar.
-- `chart.left_visible_bar_time` and `chart.right_visible_bar_time`: the chart's visible range.
-  The script runs again when the chart is scrolled or zoomed, so keep it quick; it runs on charts
-  only, not in alerts or screens.
+- `pynecore.lib`: price series, `ta`, `math`, `input`, plots (`plot`, `plotshape`, `plotcandle`, `hline`, `fill`, `bgcolor`, ...), drawings (`line`, `label`, `box`, `table`, `polyline`, `linefill`) and `alertcondition`.
+- Python standard library and sibling modules in the indicator's folder.
+- `request.security` (including `ticker.heikinashi(syminfo.tickerid)`) and `request.security_lower_tf`. A symbol is `VENUE:CODE` (e.g. `"OKX:ETH/USDT"`). Raw-field `request.security_lower_tf(syminfo.tickerid, "1", (high, low, volume))` is fast-pathed.
+- `chart.left_visible_bar_time` and `chart.right_visible_bar_time` (runs on charts only, not alerts).
 
 ### Market's derived data
-
-Add a suffix to a symbol to read Market's derived series as bars with `request.security`:
 
 | Suffix | Series |
 |---|---|
 | `_OI` | Open interest |
 | `_FR` | Funding rate (settled rates only) |
-| `_MARK` | Mark price |
-| `_INDEX` | Index price |
-
-`_MARK` and `_INDEX` only work for futures and perpetual contracts. When the source does not
-provide a series, the indicator fails and says why.
+| `_MARK` | Mark price (futures/perpetuals only) |
+| `_INDEX` | Index price (futures/perpetuals only) |
 
 ```python
 oi = request.security(syminfo.tickerid + "_OI", timeframe.period, close)
@@ -131,24 +110,15 @@ oi = request.security(syminfo.tickerid + "_OI", timeframe.period, close)
 
 ## Examples
 
-- Relative Strength Index (`rsi`): inputs, a plot, bands and a fill.
-- Open Interest (`open_interest`): `_OI` as candles.
-- Derivatives Basis (`derivatives_basis`): `_MARK` and `_INDEX`.
-- Cumulative Volume Delta (`cumulative_volume_delta`): `Persistent` values.
-- Fixed Range Volume Profile (`fixed_range_volume_profile`): boxes and lines kept in
-  `Persistent` lists.
-
-Every built-in's code reads the same way: `developer.documents.read_source {"source": {"kind":
-"contribution", "providerId": "chart:indicator-docs", "sourceKey": "builtin/rsi"}}`.
+Inspect any built-in directly via `chart.read_indicator {"view":"one","name":"<id>","includeSource":true}`:
+- `rsi`: inputs, plot, bands and fill
+- `open_interest`: `_OI` candles
+- `derivatives_basis`: `_MARK` and `_INDEX`
+- `fixed_range_volume_profile`: boxes and lines kept in `Persistent` lists
 
 ## Limits
 
-- An indicator runs on the chart's window: the latest 10,000 bars, up to 30,000 when you scroll
-  back. Alerts and screens always use the latest 10,000.
-- A script can request at most 40 symbol and timeframe pairs (TradingView's limit).
-- A script that takes longer than 120 seconds for its history, or 10 seconds for one new bar,
-  is stopped and its legend says so.
-- If a script fails, only its own legend shows the error, with the line number when known.
-  Other indicators keep running.
-- Alerts and screens keep the code they were made with. After you change an indicator, an
-  existing alert keeps the old version and is marked as outdated.
+- Chart window: latest 10,000 bars (up to 30,000 when backfilled). Alerts always use latest 10,000.
+- At most 40 `(symbol, timeframe)` pairs per script.
+- Timeout: 120s for history, 10s per live bar (8s for `write_indicator` synthetic smoke run).
+- Alerts pin the indicator digest at creation; after updating an indicator, call `chart.write_alert {"operation":{"op":"update_latest","alertId":...,"revision":...}}` to upgrade an outdated alert.

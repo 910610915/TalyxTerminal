@@ -43,7 +43,7 @@ A workspace is a layout of panels and everything in it: charts, watchlists, aler
 - **Add module…** adds a panel.
 - **Save** (Ctrl+S). TALYX asks before closing a workspace with unsaved changes; if you close without saving, charts return to their saved state and charts never saved are deleted.
 - **Rename…**, **Folder…** (each workspace has a folder for its files; you can point it to an existing folder), **Open in new window**, **Close workspace**.
-- **Copy AI connection address** and **Stop AI work** concern AI apps outside TALYX ([Agent](#6-agent)).
+- **Stop AI work** stops background work started by AI in this workspace ([Agent](#6-agent)).
 
 Closing a workspace stops its background work (downloads, runs, notebook kernels, alerts, bots); the confirmation lists what will stop. Market downloads resume when you reopen it and model training continues from its finished windows; other runs are not restarted.
 
@@ -59,7 +59,7 @@ The gear in the top bar opens **Settings**. **Scope** switches between **Global*
 
 - **General**: **Language** (English or 简体中文; the window reloads and keeps unsaved work), **Up color** (**Green up** or **Red up**, for prices, P&L, buy and sell everywhere), **Start TALYX when you sign in**, **Keep the computer awake while work is running**, version and updates.
 - **Notifications**: **Notification channels** (global) for Telegram, Feishu, DingTalk, Discord, or **Custom webhook**, with **Send test**. Custom webhooks support an optional JSON object template (`{{title}}`, `{{body}}`, `{{text}}`, `{{producer}}`, `{{timestamp}}`), custom request headers, and HMAC-SHA256 signing headers (`X-TALYX-Timestamp` and `X-TALYX-Signature`). **In-app notifications** controls the floating top-right notification banner globally or per workspace, including per-module toggles. Chart alerts, Quant, and Agent can notify through them.
-- **External AI**: the calls made by AI apps outside TALYX.
+- **External AI**: copy generic MCP connection config (**HTTP**, **JSON**, or **Stdio**) and manage active external AI sessions.
 - Below these, each module's own pages, such as **Market data › Sources** or **Chart › General**.
 
 When a module fails to start, an orange dot appears on the TALYX mark and the gear, and **Needs attention** in Settings gives the reason and **Retry**.
@@ -246,7 +246,7 @@ Agent is an AI assistant that works through TALYX: it sees what you are looking 
 
 **Settings › Agent** also has **General**, **Chats**, **Bots**, **Personalization** (instructions, memory, knowledge folders with read-only or read-write access), **Search** (the model's own, Exa, or Tavily with a key), **Skills**, **Knowledge**, **Usage** and **Spending limit** (a monthly cap that stops new paid requests).
 
-**AI apps outside TALYX** that support MCP, such as Claude Code or Codex, use the same actions. **Copy AI connection address** in the workspace menu gives an address bound to that workspace; for Claude Code, `claude mcp add --transport http talyx <address>`. The outside app's own approvals apply. **Settings › External AI** lists their calls.
+**AI apps outside TALYX** that support MCP (for example Claude Code via `claude mcp add --transport http talyx http://127.0.0.1:<port>/mcp`, Codex, or any MCP-compatible client) use the same actions. Open **Settings › External AI** to copy the generic **HTTP** endpoint (`/mcp`), **JSON** (`mcpServers` HTTP config), or **Stdio** (`python -m host.mcp_bridge`, which discovers TALYX's active port automatically) configuration. A new `/mcp` session asks you to confirm which workspace to bind before acting (scripts that need a workspace-locked endpoint can still target `/mcp/workspaces/<workspaceId>`). The outside app's own approvals apply. **Settings › External AI** also lists active sessions with **Disconnect**.
 
 ## 7. Developer: writing your own modules
 

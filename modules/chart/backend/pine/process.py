@@ -63,7 +63,12 @@ class PineProcess:
         with self.log.open("ab") as stderr:
             self.process, self.job = await spawn(
                 [sys.executable, "-m", "modules.chart.backend.pine.worker", str(self.feeds), *self.sites],
-                cwd=ROOT, env={**os.environ, "PYTHONPYCACHEPREFIX": str(self.pycache)},
+                cwd=ROOT, env={
+                    **os.environ,
+                    "PYTHONPYCACHEPREFIX": str(self.pycache),
+                    "PYTHONUTF8": "1",
+                    "PYTHONIOENCODING": "utf-8:replace",
+                },
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr, limit=LINE_LIMIT)
         ready = json.loads(await self.process.stdout.readline())
         assert ready == {"op": "ready"}
@@ -126,7 +131,19 @@ class PineProcess:
         request = next(self.requests)
         future = self.replies[request] = asyncio.get_running_loop().create_future()
         self.send({"op": "describe", "request": request, "path": str(path), "root": str(root) if root else None})
-        return await future
+        try:
+            return await future
+        finally:
+            self.replies.pop(request, None)
+
+    async def smoke(self, path: Path, root: Path | None) -> dict:
+        request = next(self.requests)
+        future = self.replies[request] = asyncio.get_running_loop().create_future()
+        self.send({"op": "smoke", "request": request, "path": str(path), "root": str(root) if root else None})
+        try:
+            return await future
+        finally:
+            self.replies.pop(request, None)
 
     def kill(self) -> None:
         """Ends the process and what its scripts started; ``on_exit`` follows (a stuck user script)."""

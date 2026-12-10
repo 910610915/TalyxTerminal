@@ -83,6 +83,7 @@ def revert(app, call_id, direction):
                     app.store.delete_chart(key)
                     app.charts.entries.pop(key, None)
                     app.charts.drawings_changed(ws, key, None)
+                    app.workspaces.publish(ws, {"type": "chart_removed", "chartId": key})
                     closing_flows.extend(app.flows.pop((ws, key), ()))
                 elif app.store.chart(key) is None:
                     app.store.put_chart(key, ws, 1, value)

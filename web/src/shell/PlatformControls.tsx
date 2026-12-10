@@ -1,7 +1,7 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ModuleView, TxButton, TxDetails, TxEmpty, TxIconButton, TxRoot, TxRow, TxSegmented, TxSettingsGroup, TxSettingsNote, TxSettingsPage,
-  TxStatus, TxDialog, TxToastProvider, TxTooltip, TxTooltipProvider, intlLocale, translator,
+  ModuleView, TxButton, TxEmpty, TxIconButton, TxRoot, TxRow, TxSegmented, TxSettingsGroup, TxSettingsNote,
+  TxSettingsPage, TxDialog, TxToastProvider, TxTooltip, TxTooltipProvider, intlLocale, translator,
   type Json,
 } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
@@ -13,7 +13,7 @@ import { VersionGroup } from "./UpdateNotice";
 import type { TalyxDesktop } from "../../../host/desktop/preload";
 import type { Platform } from "@talyx/sdk";
 import "./PlatformUi.css";
-type Recorded = Platform.CallRecord;
+type ExternalStatus = Platform.ExternalStatus;
 type PlatformTypes = Platform.ContractTypes;
 
 /** Opens or closes settings from platform events (`talyx:settings` / `talyx:settings-close`). */
@@ -127,13 +127,7 @@ function GeneralSection({ attention, workspaceId }: { attention: Attention[]; wo
   </TxSettingsPage>;
 }
 
-/** One recorded call (platform.ai.calls): who called, what, when it started and ended, and how it went. */
-type CallRecord = Omit<Recorded, "caller"> & { caller: { origin?: string; module?: string | null; workspaceId?: string | null; ai?: { client?: string } | null } };
-
-const callStatus = (call: CallRecord): { tone: "busy" | "done" | "failed"; label: string } =>
-  call.endedAt === null ? { tone: "busy", label: t("Running") } : call.ok ? { tone: "done", label: t("Done") } : { tone: "failed", label: t("Failed") };
-
-/** An ISO time, as the call log records it. */
+/** An ISO timestamp formatted relative to now. */
 function when(iso: string): string {
   const date = new Date(iso), now = new Date();
   const ago = (now.getTime() - date.getTime()) / 1000;
@@ -143,74 +137,161 @@ function when(iso: string): string {
   return date.toDateString() === now.toDateString() ? time : `${date.toLocaleDateString(intlLocale(), { month: "short", day: "numeric" })} ${time}`;
 }
 
-/** An action, in its declaration's words: its first paragraph collapsed onto one line. */
-function actionTitle(action: string): string {
-  const [owner, ...rest] = action.split(".");
-  const description = platformRuntime().kernel.definitions.get(owner)?.contract.actions[rest.join(".")]?.description;
-  if (!description) return action;
-  const firstParagraph = description.split(/\r?\n\s*\r?\n/, 1)[0] ?? description;
-  const normalized = firstParagraph.replace(/\s*\r?\n\s*/g, " ").trim().replace(/\.$/, "");
-  return normalized ? translator(owner)(normalized) : action;
-}
+type ConnectTab = "http" | "json" | "stdio";
 
-/** External AI: what AI apps connected over MCP did, newest first, by app. The platform keeps a
-    record of every call and stops none; whether to ask first is the AI app's own permission setting. */
-function ExternalAiSection() {
+/** External AI: generic MCP connection snippets and active MCP sessions. */
+export function ExternalAiSection() {
   const runtime = platformRuntime();
-  const [calls, setCalls] = useState<CallRecord[] | null>(null);
-  const [names, setNames] = useState<Map<string, string>>(new Map());
-  const [error, setError] = useState<string | null>(null);
-  const [opened, setOpened] = useState<string | null>(null);
+  const [status, setStatus] = useState<ExternalStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [tab, setTab] = useState<ConnectTab>("http");
+  const [copied, setCopied] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const [disconnecting, setDisconnecting] = useState<string | null>(null);
+  const [disconnectError, setDisconnectError] = useState<string | null>(null);
+  const copiedTimer = useRef<number | null>(null);
+  const live = useRef(true);
+  const refreshSeq = useRef(0);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeq.current;
     try {
-      const all = await runtime.platform["ai.calls"]({ limit: 200 }) as CallRecord[];
-      // A module's AI calls carry that module; an external app's carry none.
-      setCalls(all.filter(call => call.caller.origin === "ai" && !call.caller.module));
-      setError(null);
+      const next = await runtime.platform["ai.external_status"]({});
+      if (!live.current || seq !== refreshSeq.current) return;
+      setStatus(next);
+      setStatusError(null);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      if (!live.current || seq !== refreshSeq.current) return;
+      setStatusError(reason instanceof Error ? reason.message : String(reason));
     }
   }, [runtime]);
 
   useEffect(() => {
+    live.current = true;
     void refresh();
-    void workspaceWindowCommand({ kind: "list" })
-      .then(open => setNames(new Map(open.map(item => [item.workspaceId, item.name ?? t("Untitled")]))))
-      .catch(() => setNames(new Map()));
-    // Calls are recorded as they happen; there is no push for them, so the list is re-read while open.
+    // Sessions update as external apps connect and disconnect; poll while the page is open.
     const timer = window.setInterval(() => void refresh(), 5000);
-    return () => window.clearInterval(timer);
+    return () => {
+      live.current = false;
+      window.clearInterval(timer);
+      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
+    };
   }, [refresh]);
 
-  const apps = new Map<string, CallRecord[]>();
-  for (const call of calls ?? []) {
-    const app = call.caller.ai?.client ?? t("AI app");
-    apps.set(app, [...apps.get(app) ?? [], call]);
-  }
+  const copyText = async (key: string, text: string) => {
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      const fallback = document.createElement("textarea");
+      fallback.value = text;
+      fallback.setAttribute("readonly", "");
+      fallback.style.position = "fixed";
+      fallback.style.opacity = "0";
+      document.body.appendChild(fallback);
+      fallback.select();
+      try { ok = document.execCommand("copy"); } catch { ok = false; }
+      fallback.remove();
+    }
+    if (!live.current) return;
+    if (ok) {
+      setCopyError(null);
+      setCopied(key);
+      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
+      copiedTimer.current = window.setTimeout(() => { if (live.current) setCopied(null); }, 1500);
+    } else {
+      setCopyError(t("Couldn't copy to clipboard"));
+    }
+  };
+
+  const disconnect = async (sessionId: string) => {
+    setDisconnecting(sessionId);
+    setDisconnectError(null);
+    try {
+      await runtime.platform["ai.external_disconnect"]({ sessionId });
+      if (!live.current) return;
+      await refresh();
+    } catch (reason) {
+      if (live.current) setDisconnectError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (live.current) setDisconnecting(null);
+    }
+  };
+
+  const disconnectAll = async () => {
+    const ids = status?.sessions.map(item => item.sessionId) ?? [];
+    if (!ids.length) return;
+    setDisconnecting("__all__");
+    setDisconnectError(null);
+    try {
+      await Promise.all(ids.map(sessionId => runtime.platform["ai.external_disconnect"]({ sessionId })));
+      if (!live.current) return;
+      await refresh();
+    } catch (reason) {
+      if (live.current) setDisconnectError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (live.current) setDisconnecting(null);
+    }
+  };
+
+  const snippet = status
+    ? tab === "http" ? status.unifiedUrl
+    : tab === "json" ? status.jsonConfig
+    : status.stdioJsonConfig
+    : "";
+
   return <TxSettingsPage>
-    {error && <TxSettingsGroup title={t("AI apps")}><TxSettingsNote tone="error">{t("Couldn't read the call record. {error}", { error })}</TxSettingsNote></TxSettingsGroup>}
-    {!error && !calls && <TxSettingsGroup title={t("AI apps")}><TxSettingsNote>{t("Loading…")}</TxSettingsNote></TxSettingsGroup>}
-    {calls && calls.length === 0 && <TxSettingsGroup title={t("AI apps")}><TxEmpty title={t("No AI app has called TALYX yet")} /></TxSettingsGroup>}
-    {[...apps].map(([app, items]) => <TxSettingsGroup key={app} title={app}>
-      <div className="talyx-calls">
-        {items.map(call => {
-          const status = callStatus(call);
-          return <Fragment key={call.callId}>
-            <button type="button" className="talyx-call" aria-expanded={opened === call.callId}
-              onClick={() => setOpened(current => current === call.callId ? null : call.callId)}>
-              <span className="talyx-call-action">{actionTitle(call.capability)}</span>
-              <span className="talyx-call-time">{names.get(call.caller.workspaceId ?? "") ?? t("Closed workspace")}</span>
-              <TxStatus tone={status.tone} label={status.label} />
-              <span className="talyx-call-time">{when(call.startedAt)}</span>
-            </button>
-            {opened === call.callId && <div className="talyx-call-body">
-              {call.error ? <span className="tx-error" role="alert">{call.error}</span> : <TxDetails label={t("Result")}>{call.summary}</TxDetails>}
-            </div>}
-          </Fragment>;
-        })}
-      </div>
-    </TxSettingsGroup>)}
+    <TxSettingsGroup
+      title={t("Connect")}
+      detail={t("Add this in your AI client's MCP settings, then confirm a workspace when prompted.")}
+      action={<TxSegmented label={t("Format")} size="sm" value={tab} onChange={next => { setTab(next); setCopyError(null); }} options={[
+        { value: "http", label: "HTTP" }, // i18n-ignore
+        { value: "json", label: "JSON" }, // i18n-ignore
+        { value: "stdio", label: "Stdio" }, // i18n-ignore
+      ]} />}
+    >
+      {statusError && <TxSettingsNote tone="error">{t("Couldn't read external AI status. {error}", { error: statusError })}</TxSettingsNote>}
+      {copyError && <TxSettingsNote tone="error">{copyError}</TxSettingsNote>}
+      {!statusError && !status && <TxSettingsNote>{t("Loading…")}</TxSettingsNote>}
+      {status && <div className="talyx-extai-snippet" data-multiline={tab !== "http" || undefined}>
+        <pre className="talyx-extai-code"><code>{snippet}</code></pre>
+        <TxButton size="sm" onClick={() => void copyText(`tab:${tab}`, snippet)}>
+          {copied === `tab:${tab}` ? t("Copied") : t("Copy")}
+        </TxButton>
+      </div>}
+    </TxSettingsGroup>
+
+    <TxSettingsGroup
+      title={t("Connected sessions")}
+      action={status && status.sessions.length > 1
+        ? <TxButton size="sm" loading={disconnecting === "__all__"} disabled={disconnecting !== null} onClick={() => void disconnectAll()}>
+            {t("Disconnect all")}
+          </TxButton>
+        : undefined}
+    >
+      {disconnectError && <TxSettingsNote tone="error">{disconnectError}</TxSettingsNote>}
+      {!statusError && !status && <TxSettingsNote>{t("Loading…")}</TxSettingsNote>}
+      {status && status.sessions.length === 0 && <TxEmpty title={t("No active external AI sessions")} />}
+      {status && status.sessions.map(session => {
+        const workspaceLabel = !session.workspaceId
+          ? t("Choose a workspace")
+          : session.workspaceOpen
+            ? (session.workspaceName ?? t("Untitled"))
+            : t("Closed workspace");
+        const meta = [
+          workspaceLabel,
+          ...(session.mode === "locked" ? [t("Locked")] : []),
+          when(session.lastActiveAt),
+        ].join(" · ");
+        return <TxRow key={session.sessionId}
+          title={<span title={session.clientVersion ? `${session.client} ${session.clientVersion}` : session.client}>{session.client}</span>}
+          detail={meta}>
+          <TxButton size="sm" loading={disconnecting === session.sessionId} disabled={disconnecting !== null}
+            onClick={() => void disconnect(session.sessionId)}>{t("Disconnect")}</TxButton>
+        </TxRow>;
+      })}
+    </TxSettingsGroup>
   </TxSettingsPage>;
 }
 
@@ -278,15 +359,15 @@ function useCurrentWorkspace(open: boolean): { id: string; name: string } | null
   return workspace;
 }
 
-function SettingsDialog({ open, onOpenChange, selection, onSelectionChange }: {
+function SettingsDialog({ open, onOpenChange, selection, onSelectionChange, requestId }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   selection: string | null;
   onSelectionChange: (selection: string) => void;
+  requestId: number;
 }) {
   const kernel = useKernelChange();
   const desktop = useDesktop();
-  const [requested, setRequested] = useState<string | null>(selection);
   const [exitError, setExitError] = useState<string | null>(null);
   const [scope, setScope] = useState<Scope>("global");
   const workspace = useCurrentWorkspace(open);
@@ -298,7 +379,7 @@ function SettingsDialog({ open, onOpenChange, selection, onSelectionChange }: {
   const names = new Map([...kernel.definitions.values()].map(item => [item.id, item.name]));
   const shownNames = new Map([...names].map(([id, name]) => [id, translator(id)(name)]));
   const { groups, titles } = navigation(sections, shownNames, scope);
-  const selected = requested ?? "general";
+  const selected = selection ?? "general";
   // A module id or name ("my-module") opens that module's first section, as Installed links to it.
   const settingsOf = selected.startsWith("settings:") ? selected.slice("settings:".length)
     : [...names.keys()].find(id => id !== "platform" && (id === selected || slug(id) === selected || slug(names.get(id) ?? "") === selected) && declaredSettings(id).length);
@@ -312,8 +393,7 @@ function SettingsDialog({ open, onOpenChange, selection, onSelectionChange }: {
   const heading = titles.get(activeKey)!;
   const layer = scope === "global" ? "global" : workspace?.id;
 
-  useEffect(() => { if (open) setRequested(selection); }, [open, selection]);
-  useEffect(() => { if (open) setScope("global"); }, [open]);
+  useEffect(() => { if (open) setScope("global"); }, [open, requestId]);
   // The window opens with the page in focus (arrow keys scroll it), not with a ring on the first control.
   const pane = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -342,7 +422,7 @@ function SettingsDialog({ open, onOpenChange, selection, onSelectionChange }: {
         {scope === "global" || workspace ? groups.map(group => <div key={group.key} className="talyx-settings-group">
           {group.label && <div className="talyx-settings-group-label">{group.label}</div>}
           {group.items.map(item => <TxButton key={item.key} variant="row" className="talyx-settings-link"
-            aria-current={item.key === activeKey ? "page" : undefined} onClick={() => { setRequested(item.key); onSelectionChange(item.key); }}>
+            aria-current={item.key === activeKey ? "page" : undefined} onClick={() => onSelectionChange(item.key)}>
             <span>{item.title}</span>
           </TxButton>)}
         </div>) : null}
@@ -401,7 +481,12 @@ export function ShellStatusStrip() {
 export function PlatformControls() {
   const [open, setOpen] = useState(false);
   const [selection, setSelection] = useState<string | null>(null);
-  const openSettings = useCallback((section: string | null) => { setSelection(section); setOpen(true); }, []);
+  const [requestId, setRequestId] = useState(0);
+  const openSettings = useCallback((section: string | null) => {
+    setSelection(section);
+    setRequestId(value => value + 1);
+    setOpen(true);
+  }, []);
   const closeSettings = useCallback(() => setOpen(false), []);
   useSettingsRequest(openSettings, closeSettings);
   // The provider lives inside the component so a caller cannot mount the
@@ -410,10 +495,10 @@ export function PlatformControls() {
     <TxTooltipProvider>
       <TxRoot className="talyx-platform-controls" data-platform-controls="">
         <TxTooltip label={t("Settings")}>
-          <TxIconButton label={t("Settings")} icon="settings" onClick={() => { setSelection(null); setOpen(true); }} />
+          <TxIconButton label={t("Settings")} icon="settings" onClick={() => openSettings(null)} />
         </TxTooltip>
       </TxRoot>
-      <SettingsDialog open={open} onOpenChange={setOpen} selection={selection} onSelectionChange={setSelection} />
+      <SettingsDialog open={open} onOpenChange={setOpen} selection={selection} onSelectionChange={setSelection} requestId={requestId} />
     </TxTooltipProvider>
   </TxToastProvider>;
 }

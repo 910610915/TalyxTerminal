@@ -49,6 +49,7 @@
   "POST /layers/file": {"userOnly":"The embedded view validates the caller's JSON file reference before passing it to the canvas."},
   "POST /layers/history": {"actions":["market.read_data"]},
   "POST /layers/stored": {"actions":["chart.read_chart"]},
+  "POST /panel/ack": {"userOnly":"Frontend workspace panel internal callback delivering asynchronous command acknowledgement results for panel layout and navigation."},
   "POST /replay/start": {"actions":["chart.replay_chart"]},
   "POST /replay/step": {"actions":["chart.replay_chart"]},
   "POST /replay/stop": {"actions":["chart.replay_chart"]},

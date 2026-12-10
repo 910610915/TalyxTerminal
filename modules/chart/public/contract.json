@@ -50,6 +50,61 @@
     "unavailable"
    ]
   },
+  "manage_panel": {
+   "description": "Manage a mounted Chart panel's multi-chart grid, slot charts, active chart, layout sync switches, chart locks,\nDOM ladder and right rail panel. Omit panelId to target the workspace's open Chart panel. Returns the updated layout.",
+   "effects": [
+    "write"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ManagePanelInput"
+   },
+   "output": {
+    "$ref": "#/$defs/PanelLayoutState"
+   },
+   "examples": [
+    {
+     "arrangement": "2h",
+     "sync": {
+      "symbol": true,
+      "crosshair": true
+     }
+    }
+   ],
+   "errors": [
+    "not_found",
+    "invalid_input",
+    "ui_required",
+    "unavailable"
+   ]
+  },
+  "navigate_chart": {
+   "description": "Navigate an open chart's viewport: goto_time {at} centers on a timestamp (ISO-8601 or epoch ms), goto_range\n{from, to?} zooms a time range, jump_latest anchors to the newest bar, reset_view resets spacing and auto-scale,\nand set_auto_scale {autoScale} toggles price auto-scale. Returns the resulting visible range.",
+   "effects": [
+    "write"
+   ],
+   "target": "chartId",
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/NavigateChartInput"
+   },
+   "output": {
+    "$ref": "#/$defs/NavigateChartResult"
+   },
+   "examples": [
+    {
+     "chartId": "chart-1a2b",
+     "op": "goto_time",
+     "at": "2026-01-15T12:00:00Z"
+    }
+   ],
+   "errors": [
+    "not_found",
+    "invalid_input",
+    "ui_required",
+    "unavailable"
+   ]
+  },
   "read_alert": {
    "description": "The workspace's alerts. view=list (20 per page, filter by state active, paused, triggered, expired) and\nview=one: target (a chart's series, a symbol and timeframe, or every member of a watchlist on a timeframe),\nconditions, frequency, state and why, Market's state of the series, outdated (an indicator changed since), last\nfired. view=log: triggers newest first (time, bar, symbol, message, value, delivery), optionally of one alertId;\n90 days are kept. Example: {\"view\":\"log\",\"limit\":20}.",
    "effects": [
@@ -76,7 +131,7 @@
    ]
   },
   "read_chart": {
-   "description": "Read the workspace's charts: what the user sees. view=list: every chart (chartId, symbol, timeframe, chart\ntype, revision, saved, Market's data status while it is open, how many indicators, drawings and comparisons).\nview=one: one chart's panes, indicators (id, name, params, pane), comparisons and the drawings shown now (tool,\npoints with ISO-8601 UTC times and prices, text), 50 drawings per page (nextCursor). The chart's bars and indicator\nvalues come from read_data with its chartId; change a chart with write_chart at its revision. The current view\nresource names the chart on screen. view=layer with chartId and layerId returns the saved research layer or its JSON FileRef.\nview=workspace reads alert defaults and engine/storage health.\nview=templates lists global templates, or reads one including content by templateId. Example: {\"view\":\"one\",\"chartId\":\"chart-1a2b\"}.",
+   "description": "Read the workspace's charts: what the user sees. view=list: every chart (chartId, symbol, timeframe, chart\ntype, revision, saved, Market's data status while it is open, how many indicators, drawings and comparisons).\nview=one: one chart's panes, canUndo, canRedo, replay state, indicators (id, name, params, pane, live error and\noutputs), comparisons and drawings shown now (tool, points with ISO-8601 UTC times and prices, text), 50 drawings\nper page (nextCursor). Bars and indicator values come from read_data; change a chart with write_chart at its\nrevision. view=layer with chartId and layerId returns the saved research layer or its JSON FileRef.\nview=workspace reads alert defaults and engine/storage health.\nview=templates lists global templates, or reads one including content by templateId.",
    "effects": [
     "read"
    ],
@@ -135,7 +190,7 @@
    ]
   },
   "read_indicator": {
-   "description": "The indicator library. view=list: built-in and the user's indicators (name, source builtin or user, title,\nshort title, category, overlay), filter by query, category or source, 100 per page. view=one: one indicator's\ndescription, inputs (id, type, default, bounds, options), alert conditions and, for the user's, whether it loads\n(error, line) and its code's file uri. Output ids appear as read_data columns. Example:\n{\"view\":\"one\",\"name\":\"rsi\"}.",
+   "description": "The indicator library. view=list: built-in and user indicators (name, source, title, shortTitle, category,\noverlay), filter by query, category or source, 100 per page. view=one: description, visibleRange, inputs, outputs,\nalertConditions, load error/line, and user file uri. Pass includeSource=true (and optional file for multi-file\nfolders) to read sourceCode and list folder files directly for both built-in and user indicators.",
    "effects": [
     "read"
    ],
@@ -223,8 +278,32 @@
     {}
    ]
   },
+  "retry_indicator": {
+   "description": "Recompute one indicator instance (instanceId) or all indicators on an open chart.",
+   "effects": [
+    "write"
+   ],
+   "target": "chartId",
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/RetryIndicatorInput"
+   },
+   "output": {
+    "$ref": "#/$defs/RetryIndicatorResult"
+   },
+   "examples": [
+    {
+     "chartId": "chart-1a2b"
+    }
+   ],
+   "errors": [
+    "not_found",
+    "invalid_input",
+    "unavailable"
+   ]
+  },
   "write_alert": {
-   "description": "Create and manage alerts. They watch while the workspace is open, on realtime bars only. op=create {target,\nconditions, frequency, expiresAt, message, name, channels}: target {chartId} (that chart's series), {symbol,\ntimeframe} or {watchlistId, timeframe}; up to 5 conditions that must all hold: {left, op, right} with operands\nprice, indicator, drawing (a chart's drawing; not on watchlists), value; channel ops take a\nchannel drawing or right and right2; moving ops take left, amount and bars; triggered takes an alertcondition.\nfrequency once (default), once_per_bar, once_per_bar_close, once_per_minute. op=update at its revision merges:\nthe fields given replace, null clears an optional one, the rest stay; op=pause, op=resume (also retries a failed\none) at its revision; op=delete; op=clear_log clears the workspace alert log (or one firingId).",
+   "description": "Create and manage alerts. They watch while the workspace is open, on realtime bars only. op=create {target,\nconditions, frequency, expiresAt, message, name, channels}: target {chartId} (that chart's series), {symbol,\ntimeframe} or {watchlistId, timeframe}; up to 5 conditions that must all hold: {left, op, right} with operands\nprice, indicator, drawing (a chart's drawing; not on watchlists), value; channel ops take a\nchannel drawing or right and right2; moving ops take left, amount and bars; triggered takes an alertcondition.\nfrequency once (default), once_per_bar, once_per_bar_close, once_per_minute. op=update at its revision merges:\nthe fields given replace, null clears an optional one, the rest stay; op=update_latest switches an outdated alert\nto the latest on-disk indicator versions; op=pause, op=resume (also retries a failed one) at its revision;\nop=delete; op=clear_log clears the workspace alert log (or one firingId).",
    "effects": [
     "write",
     "delete"
@@ -238,6 +317,12 @@
       ]
      },
      "update": {
+      "effects": [
+       "write"
+      ],
+      "target": "operation.alertId"
+     },
+     "update_latest": {
       "effects": [
        "write"
       ],
@@ -314,7 +399,7 @@
    ]
   },
   "write_chart": {
-   "description": "op=create makes a new chart {symbol, timeframe, indicators [{name, params}]} (names and params from\nread_indicator; oscillators get their own pane) and returns its chartId, revision and openTarget; show it with\nplatform.panels.open_target. Other ops change a chart at the revision you read (baseRevision; a stale one fails\nwith conflict and the current revision). op=edit applies changes in order, adding or changing only: kind=selection {symbol, timeframe,\npriceBasis, adjustment}; kind=chart_type {chartType}; kind=indicator {name (from read_indicator),\nparams, paneId, label, visible} adds one, or with the id of one on the chart changes it; new oscillators get\ntheir own pane; kind=drawing {tool, points [{time ISO-8601, price}], text, style, settings, label, locked, visible} adds one\n(tools: trendline, ray, extended_line, hline, horizontal_ray, vline, rect, parallel_channel, fib, text, note,\narrow_marker, long_position, short_position, path, ...), or with an id changes it; kind=comparison {symbol,\nscale, color} adds another symbol, or with an id changes it. op=remove deletes indicators, drawings or\ncomparisons or layers by id. For research snapshots create with layers:[ResearchLayer]; an existing chart with a\nmatching layer id is reused. kind=layer {layer} adds or replaces a snapshot by id. The change is on the user's undo stack. Returns the\nnew revision and the ids of what was added. Create accepts importId or copyOf alone. For panel edits use\ncommands instead of changes, with the panel's type and fields (times in epoch milliseconds). Examples:\n[{type:\"display.update\",patch:{timeZone:\"UTC\"}},{type:\"pane.update\",id:\"price\",height:4}].\nUse op=remove for a batch containing deletion or drawings.replace/indicators.replace. See the Chart guide.",
+   "description": "op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params}]}\n(oscillators get their own pane) and returns chartId, revision and openTarget; show it with platform.panels.open_target.\nop=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer).\nop=remove deletes indicators, drawings, comparisons or layers by id at baseRevision.\nop=delete deletes a chart document and closes its slot in mounted panels.\nop=undo / op=redo steps a chart's undo stack. Create also accepts layers:[ResearchLayer|FileRef], importId or copyOf alone.\nFor panel edits pass commands instead of changes (see editing guide).",
    "effects": [
     "write",
     "delete"
@@ -336,6 +421,24 @@
      "remove": {
       "effects": [
        "delete"
+      ],
+      "target": "operation.chartId"
+     },
+     "delete": {
+      "effects": [
+       "delete"
+      ],
+      "target": "operation.chartId"
+     },
+     "undo": {
+      "effects": [
+       "write"
+      ],
+      "target": "operation.chartId"
+     },
+     "redo": {
+      "effects": [
+       "write"
       ],
       "target": "operation.chartId"
      }
@@ -395,7 +498,7 @@
    ]
   },
   "write_indicator": {
-   "description": "Save one of the user's indicators and check it, as Chart's editor does (how to write one: the indicators doc,\nplatform.ai.guide {module:\"chart\", topic:\"indicators\"}). op=create writes a new file, op=update replaces a file's\nwhole text, op=delete removes an indicator. name is the file in the user's indicators folder: chan.py, or\nchan/main.py and chan/helpers.py for an indicator of several files (named chan). Returns the indicator's name and\ncheck: how Chart loads it now (title, overlay, inputs, alert conditions; error and line when it does not load).\nFix the error and update until it loads, then add it to a chart with write_chart by that name.",
+   "description": "Save a user indicator and run static AST pre-check + load check + 80-bar synthetic smoke run (guide:\nplatform.ai.guide {module:\"chart\", topic:\"indicators\"}). op=create writes a new file, op=update replaces a file,\nop=delete removes an indicator, op=reload hot-reloads the catalog and open charts. Works even without Developer.\nReturns check with title, overlay, inputs, outputs, allNaOutputs, warnings, smokeRun, and error/line.",
    "effects": [
     "write",
     "code",
@@ -422,6 +525,11 @@
        "delete"
       ],
       "target": "operation.name"
+     },
+     "reload": {
+      "effects": [
+       "write"
+      ]
      }
     }
    },
@@ -1343,6 +1451,32 @@
    "title": "AlertUpdate",
    "type": "object"
   },
+  "AlertUpdateLatest": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "update_latest",
+     "title": "Op",
+     "type": "string"
+    },
+    "alertId": {
+     "minLength": 1,
+     "title": "Alertid",
+     "type": "string"
+    },
+    "revision": {
+     "title": "Revision",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "op",
+    "alertId",
+    "revision"
+   ],
+   "title": "AlertUpdateLatest",
+   "type": "object"
+  },
   "BackfillChart": {
    "additionalProperties": false,
    "properties": {
@@ -1839,6 +1973,42 @@
      ],
      "default": null,
      "title": "Opentarget"
+    },
+    "deleted": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Deleted"
+    },
+    "canUndo": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Canundo"
+    },
+    "canRedo": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Canredo"
     }
    },
    "required": [
@@ -1881,6 +2051,72 @@
      ],
      "default": null,
      "title": "Timeframe"
+    },
+    "chartType": {
+     "anyOf": [
+      {
+       "enum": [
+        "candles",
+        "hollow_candles",
+        "bars",
+        "line",
+        "line_markers",
+        "step_line",
+        "area",
+        "hlc_area",
+        "baseline",
+        "columns",
+        "high_low",
+        "heikin_ashi",
+        "footprint",
+        "renko",
+        "kagi",
+        "point_figure",
+        "line_break",
+        "range"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Charttype"
+    },
+    "priceBasis": {
+     "anyOf": [
+      {
+       "enum": [
+        "last",
+        "mark",
+        "index"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Pricebasis"
+    },
+    "adjustment": {
+     "anyOf": [
+      {
+       "enum": [
+        "raw",
+        "split",
+        "split_dividend"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Adjustment"
     },
     "importId": {
      "anyOf": [
@@ -1935,6 +2171,27 @@
     "op"
    ],
    "title": "ChartCreate",
+   "type": "object"
+  },
+  "ChartDelete": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "delete",
+     "title": "Op",
+     "type": "string"
+    },
+    "chartId": {
+     "minLength": 1,
+     "title": "Chartid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "op",
+    "chartId"
+   ],
+   "title": "ChartDelete",
    "type": "object"
   },
   "ChartEdit": {
@@ -2104,6 +2361,35 @@
     "baseRevision"
    ],
    "title": "ChartRemove",
+   "type": "object"
+  },
+  "ChartSlotId": {
+   "minLength": 1,
+   "title": "ChartSlotId",
+   "type": "string"
+  },
+  "ChartUndoRedo": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "enum": [
+      "undo",
+      "redo"
+     ],
+     "title": "Op",
+     "type": "string"
+    },
+    "chartId": {
+     "minLength": 1,
+     "title": "Chartid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "op",
+    "chartId"
+   ],
+   "title": "ChartUndoRedo",
    "type": "object"
   },
   "ColumnName": {
@@ -2296,7 +2582,7 @@
        "type": "null"
       }
      ],
-     "description": "Why the indicator does not load; null when it loads.",
+     "description": "Why the indicator does not load or fails smoke run; null when clean.",
      "title": "Error"
     },
     "line": {
@@ -2310,6 +2596,44 @@
      ],
      "description": "Line of the error in the indicator's code, when known.",
      "title": "Line"
+    },
+    "warnings": {
+     "description": "Non-fatal PyneCore/TALYX semantic warnings.",
+     "items": {
+      "type": "string"
+     },
+     "title": "Warnings",
+     "type": "array"
+    },
+    "outputs": {
+     "description": "Plot output column ids discovered.",
+     "items": {
+      "type": "string"
+     },
+     "title": "Outputs",
+     "type": "array"
+    },
+    "allNaOutputs": {
+     "description": "Outputs that stayed na on every bar of the smoke run.",
+     "items": {
+      "type": "string"
+     },
+     "title": "Allnaoutputs",
+     "type": "array"
+    },
+    "smokeRun": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Synthetic 80-bar 1h smoke-run summary.",
+     "title": "Smokerun"
     }
    },
    "required": [
@@ -2352,6 +2676,21 @@
    "minLength": 1,
    "title": "IndicatorId",
    "type": "string"
+  },
+  "IndicatorReload": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "reload",
+     "title": "Op",
+     "type": "string"
+    }
+   },
+   "required": [
+    "op"
+   ],
+   "title": "IndicatorReload",
+   "type": "object"
   },
   "IndicatorRequest": {
    "additionalProperties": false,
@@ -2447,9 +2786,17 @@
    "additionalProperties": false,
    "properties": {
     "name": {
-     "description": "The indicator's name, as read_indicator, read_data and write_chart take it.",
-     "title": "Name",
-     "type": "string"
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "The indicator's name, as read_indicator, read_data and write_chart take it; null after reload.",
+     "title": "Name"
     },
     "file": {
      "anyOf": [
@@ -2460,7 +2807,8 @@
        "type": "null"
       }
      ],
-     "description": "The file written; null after a delete.",
+     "default": null,
+     "description": "The file written; null after delete or reload.",
      "title": "File"
     },
     "check": {
@@ -2472,15 +2820,303 @@
        "type": "null"
       }
      ],
-     "description": "How Chart loads the indicator now; null after a delete."
+     "default": null,
+     "description": "How Chart loads and smoke-runs the indicator now; null after delete or reload."
+    },
+    "reloaded": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "True after op=reload.",
+     "title": "Reloaded"
+    }
+   },
+   "title": "IndicatorWritten",
+   "type": "object"
+  },
+  "ManagePanelInput": {
+   "additionalProperties": false,
+   "properties": {
+    "panelId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Panelid"
+    },
+    "arrangement": {
+     "anyOf": [
+      {
+       "enum": [
+        "1",
+        "2h",
+        "2v",
+        "3h",
+        "3v",
+        "3l",
+        "3r",
+        "3t",
+        "3b",
+        "4",
+        "4h",
+        "4v",
+        "4l",
+        "4t",
+        "5",
+        "5h",
+        "5l",
+        "6",
+        "6v",
+        "6h",
+        "7",
+        "8",
+        "8v"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Arrangement"
+    },
+    "charts": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/ChartSlotId"
+       },
+       "maxItems": 8,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Charts"
+    },
+    "activeChartId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Activechartid"
+    },
+    "sync": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/PanelSyncPatch"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "lockedCharts": {
+     "anyOf": [
+      {
+       "additionalProperties": {
+        "type": "boolean"
+       },
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Lockedcharts"
+    },
+    "dom": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Dom"
+    },
+    "rightPanel": {
+     "anyOf": [
+      {
+       "enum": [
+        "watchlist",
+        "alerts",
+        "objects"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rightpanel"
+    }
+   },
+   "title": "ManagePanelInput",
+   "type": "object"
+  },
+  "NavigateChartInput": {
+   "additionalProperties": false,
+   "properties": {
+    "chartId": {
+     "minLength": 1,
+     "title": "Chartid",
+     "type": "string"
+    },
+    "op": {
+     "enum": [
+      "goto_time",
+      "goto_range",
+      "jump_latest",
+      "reset_view",
+      "set_auto_scale"
+     ],
+     "title": "Op",
+     "type": "string"
+    },
+    "at": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "At"
+    },
+    "from": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "From"
+    },
+    "to": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "To"
+    },
+    "autoScale": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Autoscale"
     }
    },
    "required": [
-    "name",
-    "file",
-    "check"
+    "chartId",
+    "op"
    ],
-   "title": "IndicatorWritten",
+   "title": "NavigateChartInput",
+   "type": "object"
+  },
+  "NavigateChartResult": {
+   "additionalProperties": false,
+   "properties": {
+    "chartId": {
+     "title": "Chartid",
+     "type": "string"
+    },
+    "op": {
+     "title": "Op",
+     "type": "string"
+    },
+    "from": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "From"
+    },
+    "to": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "To"
+    },
+    "autoScale": {
+     "title": "Autoscale",
+     "type": "boolean"
+    },
+    "backfilling": {
+     "default": false,
+     "title": "Backfilling",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "chartId",
+    "op",
+    "autoScale"
+   ],
+   "title": "NavigateChartResult",
    "type": "object"
   },
   "Operand": {
@@ -2503,6 +3139,138 @@
     "kind"
    ],
    "title": "Operand",
+   "type": "object"
+  },
+  "PanelLayoutState": {
+   "additionalProperties": false,
+   "properties": {
+    "panelId": {
+     "title": "Panelid",
+     "type": "string"
+    },
+    "arrangement": {
+     "title": "Arrangement",
+     "type": "string"
+    },
+    "charts": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Charts",
+     "type": "array"
+    },
+    "activeChartId": {
+     "title": "Activechartid",
+     "type": "string"
+    },
+    "sync": {
+     "additionalProperties": {
+      "type": "boolean"
+     },
+     "title": "Sync",
+     "type": "object"
+    },
+    "lockedCharts": {
+     "additionalProperties": {
+      "type": "boolean"
+     },
+     "title": "Lockedcharts",
+     "type": "object"
+    },
+    "dom": {
+     "title": "Dom",
+     "type": "boolean"
+    },
+    "rightPanel": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rightpanel"
+    }
+   },
+   "required": [
+    "panelId",
+    "arrangement",
+    "charts",
+    "activeChartId",
+    "sync",
+    "lockedCharts",
+    "dom"
+   ],
+   "title": "PanelLayoutState",
+   "type": "object"
+  },
+  "PanelSyncPatch": {
+   "additionalProperties": false,
+   "properties": {
+    "symbol": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Symbol"
+    },
+    "interval": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Interval"
+    },
+    "crosshair": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Crosshair"
+    },
+    "time": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Time"
+    },
+    "dateRange": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Daterange"
+    }
+   },
+   "title": "PanelSyncPatch",
    "type": "object"
   },
   "ReadAlertInput": {
@@ -2839,6 +3607,24 @@
      ],
      "default": null,
      "title": "Category"
+    },
+    "includeSource": {
+     "default": false,
+     "title": "Includesource",
+     "type": "boolean"
+    },
+    "file": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "File"
     },
     "cursor": {
      "anyOf": [
@@ -3210,6 +3996,60 @@
    "title": "RestartIndicatorsInput",
    "type": "object"
   },
+  "RetryIndicatorInput": {
+   "additionalProperties": false,
+   "properties": {
+    "chartId": {
+     "minLength": 1,
+     "title": "Chartid",
+     "type": "string"
+    },
+    "instanceId": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Instanceid"
+    }
+   },
+   "required": [
+    "chartId"
+   ],
+   "title": "RetryIndicatorInput",
+   "type": "object"
+  },
+  "RetryIndicatorResult": {
+   "additionalProperties": false,
+   "properties": {
+    "chartId": {
+     "title": "Chartid",
+     "type": "string"
+    },
+    "instanceId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Instanceid"
+    }
+   },
+   "required": [
+    "chartId"
+   ],
+   "title": "RetryIndicatorResult",
+   "type": "object"
+  },
   "TemplateApply": {
    "additionalProperties": false,
    "properties": {
@@ -3345,6 +4185,9 @@
        "$ref": "#/$defs/AlertUpdate"
       },
       {
+       "$ref": "#/$defs/AlertUpdateLatest"
+      },
+      {
        "$ref": "#/$defs/AlertPause"
       },
       {
@@ -3379,6 +4222,12 @@
       },
       {
        "$ref": "#/$defs/ChartRemove"
+      },
+      {
+       "$ref": "#/$defs/ChartDelete"
+      },
+      {
+       "$ref": "#/$defs/ChartUndoRedo"
       }
      ],
      "title": "Operation"
@@ -3400,6 +4249,9 @@
       },
       {
        "$ref": "#/$defs/IndicatorDelete"
+      },
+      {
+       "$ref": "#/$defs/IndicatorReload"
       }
      ],
      "title": "Operation"
