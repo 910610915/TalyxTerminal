@@ -60,9 +60,18 @@ export interface BindingEvents {
   toolDone(): void;
   /** The crosshair moved on this chart (time + comparable price info, or null when it left). */
   crosshair(sync: CrosshairSync | null): void;
-  /** The visible time window moved on this chart (for multi-chart Time / Date range sync). */
+  /** The visible time window moved on this chart (for multi-chart Date range sync). */
   visibleRange?(range: VisibleTimeRange): void;
+  /** The user clicked a time point on the plot or bottom time scale (for multi-chart Time sync). */
+  timeClick?(time: number): void;
 }
+
+/** Max pointer travel (px) between pointerdown and click before treating the gesture as a pan/drag instead of a click. */
+export const CLICK_DRAG_THRESHOLD = 4;
+/** Window (ms) after the last post-drag kinetic-scroll frame during which a click arrests the glide instead of syncing time. */
+export const KINETIC_COAST_WINDOW_MS = 80;
+
+const BLOCKED_CLICK_TARGET = "button, a, input, textarea, select, [role=dialog], [role=menu], [role=toolbar]";
 
 export class ChartBinding {
   view: ChartView | null = null;
@@ -77,6 +86,11 @@ export class ChartBinding {
   private futureFor = "";
   private calendarAnchoredAt: number | null = null;
   private backfilling = false;
+  private backfillToken = 0;
+  private clickGesture: { x: number; y: number; pointerId?: number; moved: boolean; blocked: boolean } | null = null;
+  private pointerPressed = false;
+  private dragCoasting = false;
+  private lastCoastRangeAt = 0;
   /** The series and chart-type projection mode the engine's bars belong to. */
   private barsSeries = "";
   private barsTimeframe = "";
@@ -140,7 +154,14 @@ export class ChartBinding {
 
   private attachDomAndStoreSubscriptions(element: HTMLElement, chartId: string): void {
     element.addEventListener("contextmenu", this.contextMenu);
+    element.addEventListener("pointerdown", this.handlePointerDown, true);
+    element.addEventListener("pointermove", this.handlePointerMove, true);
+    element.addEventListener("pointercancel", this.handlePointerCancel, true);
     element.addEventListener("click", this.handleCanvasClick, true);
+    if (typeof window !== "undefined") {
+      window.addEventListener("pointerup", this.handleWindowPointerUp, true);
+      window.addEventListener("pointercancel", this.handlePointerCancel, true);
+    }
     // A crosshair shown by layout sync is not the pointer: the "+" by the price scale follows only the pointer.
     // Moving onto the "+" itself keeps it where it is (it then clears the pointer when the pointer leaves it).
     const enter = () => { this.pointerInside = true; };
@@ -154,14 +175,24 @@ export class ChartBinding {
     element.addEventListener("pointerup", scaled); element.addEventListener("dblclick", scaled);
     this.stops.push(() => {
       element.removeEventListener("contextmenu", this.contextMenu);
+      element.removeEventListener("pointerdown", this.handlePointerDown, true);
+      element.removeEventListener("pointermove", this.handlePointerMove, true);
+      element.removeEventListener("pointercancel", this.handlePointerCancel, true);
       element.removeEventListener("click", this.handleCanvasClick, true);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pointerup", this.handleWindowPointerUp, true);
+        window.removeEventListener("pointercancel", this.handlePointerCancel, true);
+      }
       element.removeEventListener("pointerenter", enter); element.removeEventListener("pointerleave", leave);
       element.removeEventListener("pointerup", scaled); element.removeEventListener("dblclick", scaled);
     });
     this.stops.push(store.subscribe((state, previous) => {
       const now = state.charts[chartId]?.chart, before = previous.charts[chartId]?.chart;
       if (now && now !== before) { this.pendingDocument = now; this.queueFlush(); }
-      if (state.charts[chartId]?.focus && state.charts[chartId]?.focus !== previous.charts[chartId]?.focus) this.showFocus();
+      if (state.charts[chartId]?.focus && state.charts[chartId]?.focus !== previous.charts[chartId]?.focus) {
+        this.keepCenterAt = null;
+        this.showFocus();
+      }
       if (state.alerts !== previous.alerts) this.showAlerts();
       const replayNow = state.charts[chartId]?.replay, replayBefore = previous.charts[chartId]?.replay;
       if (replayNow?.active !== replayBefore?.active && this.document && this.document.instrument.calendarId !== "24_7") {
@@ -232,22 +263,105 @@ export class ChartBinding {
 
   setSelectedEventKey(key: string | null): void { this.eventMarks.setSelectedKey(key); }
 
-  private readonly handleCanvasClick = (event: MouseEvent) => {
-    if (!this.view || !this.eventCallbacks) return;
+  private isBlockedTarget(target: EventTarget | null): boolean {
+    if (!target || typeof (target as { closest?: unknown }).closest !== "function") return false;
+    return Boolean((target as Element).closest(BLOCKED_CLICK_TARGET));
+  }
+
+  private isTimeClickBlocked(event: MouseEvent): boolean {
+    if (!this.view) return true;
+    if (this.ui.tool !== null || this.ui.replayPick !== null) return true;
+    if (this.controller?.isInteracting()) return true;
+    if (this.isBlockedTarget(event.target)) return true;
+    if (this.view.onPriceScale(event.clientX)) return true;
     const hitPane = this.view.paneAt(event.clientX, event.clientY);
-    if (!hitPane || hitPane.paneId !== "price") {
-      this.eventCallbacks.onClick(null);
+    if (hitPane) {
+      if (this.controller?.selected) return true;
+      if (this.view.layer(hitPane.pane)?.hit(hitPane.x, hitPane.y)) return true;
+      if (hitPane.paneId === "price") {
+        if (this.eventMarks.badgeAt(hitPane.x, hitPane.y)) return true;
+        if (this.view.hasAlertLineAt(event.clientX, event.clientY)) return true;
+      }
+      return false;
+    }
+    return this.view.timeAtClient(event.clientX, event.clientY) === null;
+  }
+
+  private onPointerDown(event: PointerEvent): void {
+    if (event.button !== 0 || event.isPrimary === false) {
+      this.clickGesture = null;
       return;
     }
-    const badge = this.eventMarks.badgeAt(hitPane.x, hitPane.y);
-    if (badge) {
-      event.stopPropagation();
-      event.preventDefault();
-      this.eventCallbacks.onClick(badge);
-    } else {
-      this.eventCallbacks.onClick(null);
+    const arrestingKinetic = this.dragCoasting && this.lastCoastRangeAt > 0
+      && (Date.now() - this.lastCoastRangeAt) <= KINETIC_COAST_WINDOW_MS;
+    this.pointerPressed = true;
+    this.dragCoasting = false;
+    this.lastCoastRangeAt = 0;
+    this.clickGesture = {
+      x: event.clientX,
+      y: event.clientY,
+      pointerId: event.pointerId,
+      moved: false,
+      blocked: arrestingKinetic || this.isTimeClickBlocked(event),
+    };
+  }
+
+  private onPointerMove(event: PointerEvent): void {
+    const gesture = this.clickGesture;
+    if (!gesture || gesture.moved) return;
+    if (event.pointerId !== undefined && gesture.pointerId !== undefined && event.pointerId !== gesture.pointerId) return;
+    if (Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > CLICK_DRAG_THRESHOLD) {
+      gesture.moved = true;
     }
-  };
+  }
+
+  private onWindowPointerUp(event: PointerEvent): void {
+    const gesture = this.clickGesture;
+    if (gesture && event.pointerId !== undefined && gesture.pointerId !== undefined && event.pointerId !== gesture.pointerId) return;
+    this.pointerPressed = false;
+    if (gesture && !gesture.blocked && gesture.moved) {
+      this.dragCoasting = true;
+      this.lastCoastRangeAt = 0;
+    }
+  }
+
+  private onCanvasClick(event: MouseEvent): void {
+    const gesture = this.clickGesture;
+    this.clickGesture = null;
+    if (!this.view) return;
+    let hitBadge = false;
+    if (this.eventCallbacks) {
+      const hitPane = this.view.paneAt(event.clientX, event.clientY);
+      if (!hitPane || hitPane.paneId !== "price") {
+        this.eventCallbacks.onClick(null);
+      } else {
+        const badge = this.eventMarks.badgeAt(hitPane.x, hitPane.y);
+        if (badge) {
+          hitBadge = true;
+          event.stopPropagation();
+          event.preventDefault();
+          this.eventCallbacks.onClick(badge);
+        } else {
+          this.eventCallbacks.onClick(null);
+        }
+      }
+    }
+    if (hitBadge || !this.events.timeClick) return;
+    if (event.button !== 0 || event.detail > 1) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!gesture || gesture.blocked || gesture.moved) return;
+    if (Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > CLICK_DRAG_THRESHOLD) return;
+    if (this.isTimeClickBlocked(event)) return;
+    const time = this.view.timeAtClient(event.clientX, event.clientY);
+    if (time === null || !Number.isFinite(time)) return;
+    this.events.timeClick(Math.round(time));
+  }
+
+  private readonly handlePointerDown = (event: PointerEvent) => this.onPointerDown(event);
+  private readonly handlePointerMove = (event: PointerEvent) => this.onPointerMove(event);
+  private readonly handleWindowPointerUp = (event: PointerEvent) => this.onWindowPointerUp(event);
+  private readonly handlePointerCancel = () => { this.pointerPressed = false; this.dragCoasting = false; this.lastCoastRangeAt = 0; this.clickGesture = null; };
+  private readonly handleCanvasClick = (event: MouseEvent) => this.onCanvasClick(event);
 
   /** A drawing's own menu is the drawing controller's (it stops the event first). */
   private readonly contextMenu = (event: MouseEvent) => {
@@ -268,6 +382,10 @@ export class ChartBinding {
   }
 
   private teardown(): void {
+    this.pointerPressed = false;
+    this.dragCoasting = false;
+    this.lastCoastRangeAt = 0;
+    this.clickGesture = null;
     this.syncedCrosshair = false;
     if (this.pointerCrosshairActive) {
       this.pointerCrosshairActive = false;
@@ -357,7 +475,10 @@ export class ChartBinding {
     this.controller.arm(this.ui.tool);
     this.showAlerts();
     this.syncIndicators(true);
-    const centered = center !== null && readyWindow && !awaitingBackfill && view.centerOn(Math.max(center, feed.bars.time[0]), false);
+    const latest = feed.bars.time[feed.bars.time.length - 1];
+    const centered = center !== null && readyWindow && !awaitingBackfill
+      && (view.centerOn(Math.max(center, feed.bars.time[0]), false)
+        || (latest !== undefined && center > latest && view.centerOn(latest, false)));
     if (centered) {
       setAutoScale(this.chartId, true);
     } else if ((resetAfterBuild || seriesChanged || brickChanged) && !awaitingBackfill) {
@@ -371,6 +492,43 @@ export class ChartBinding {
     this.viewSync.resend(view);
     this.updateAwayFromLatest();
     this.notifyAlertLayout();
+  }
+
+  /** Sync this chart to a clicked timestamp from another chart in the layout:
+      center immediately when inside the loaded window, backfill older bars first when earlier history is available,
+      or clamp safely to the earliest loaded bar when history is exhausted or capped. */
+  syncTimeTo(time: number): void {
+    if (this.disposed || !Number.isFinite(time)) return;
+    const entry = chartEntry(this.chartId);
+    if (!entry) return;
+    const feed = entry.feed;
+    if (!this.view || feed.partial) {
+      if (!feed.loaded || feed.partial || feed.bars.time.length > 0) this.keepCenterAt = time;
+      return;
+    }
+    if (feed.bars.time.length === 0) return;
+    const earliest = feed.bars.time[0];
+    const latest = feed.bars.time[feed.bars.time.length - 1];
+    if (time < earliest) {
+      if (feed.hasMoreBefore && !feed.limitReached) {
+        this.keepCenterAt = time;
+        this.fetchOlder({ to: time });
+        return;
+      }
+      this.keepCenterAt = null;
+      this.view.syncCenterOn(earliest);
+      return;
+    }
+    this.keepCenterAt = null;
+    if (!this.view.syncCenterOn(time) && time > latest) {
+      this.view.syncCenterOn(latest);
+    }
+  }
+
+  /** Jump this chart to the latest bar and cancel any pending historical center target. */
+  anchorToLatest(): void {
+    this.keepCenterAt = null;
+    this.view?.anchorToLatest();
   }
 
   /** Project another synced chart's crosshair onto this chart: same price scale projects exact price, others vertical line only. */
@@ -415,7 +573,11 @@ export class ChartBinding {
       }
     });
     view.onVisibleRange((range, interactive) => {
-      if (interactive) this.keepCenterAt = null;
+      if (interactive) {
+        this.keepCenterAt = null;
+        if (this.clickGesture) this.clickGesture.moved = true;
+        if (!this.pointerPressed && this.dragCoasting) this.lastCoastRangeAt = Date.now();
+      }
       if (range && range.from < 30) this.backfill();
       setAtStart(this.chartId, range !== null && range.from < 1);
       this.updateAwayFromLatest();
@@ -615,20 +777,38 @@ export class ChartBinding {
       get disposed() { return self.disposed; },
       get backfilling() { return self.backfilling; },
       set backfilling(v: boolean) { self.backfilling = v; },
+      get backfillToken() { return self.backfillToken; },
+      set backfillToken(v: number) { self.backfillToken = v; },
       showFocus: () => this.showFocus(),
-      settleKeepCenter: () => this.settleKeepCenter(),
+      settleKeepCenter: (completedRange?: { to: number } | { bars: number }, failed?: boolean) => this.settleKeepCenter(completedRange, failed),
       fetchOlder: (range: { to: number } | { bars: number }) => this.fetchOlder(range),
       onNotice: (title: string, detail: string) => this.onNotice?.(title, detail),
     };
   }
 
-  private settleKeepCenter(): void {
+  private settleKeepCenter(completedRange?: { to: number } | { bars: number }, failed = false): void {
     const target = this.keepCenterAt;
     if (target === null) return;
-    this.keepCenterAt = null;
     const feed = chartEntry(this.chartId)?.feed;
-    if (!this.view || !feed || !feed.bars.time.length) return;
-    this.view.centerOn(Math.max(target, feed.bars.time[0]), false);
+    if (!this.view || !feed || !feed.bars.time.length) {
+      this.keepCenterAt = null;
+      return;
+    }
+    const earliest = feed.bars.time[0];
+    const needsAnotherFetch = !failed
+      && target < earliest
+      && feed.hasMoreBefore
+      && !feed.limitReached
+      && (!completedRange || !("to" in completedRange) || target < completedRange.to);
+    if (needsAnotherFetch) {
+      this.fetchOlder({ to: target });
+      return;
+    }
+    this.keepCenterAt = null;
+    const latest = feed.bars.time[feed.bars.time.length - 1];
+    if (!this.view.centerOn(Math.max(target, earliest), false) && target > latest) {
+      this.view.centerOn(latest, false);
+    }
     setAutoScale(this.chartId, true);
   }
 

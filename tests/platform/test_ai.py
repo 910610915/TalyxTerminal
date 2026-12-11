@@ -273,3 +273,354 @@ def test_unreadable_declarations_can_be_retried_without_restarting_other_modules
             assert fresh["id"] == "late" and platform.process("echo") is echo
             assert not platform.host.catalog.skipped
     run(scenario())
+
+
+def test_ai_connection_endpoint_returns_workspace_url_and_validates_session_and_workspace(tmp_path):
+    import httpx
+    from websockets.asyncio.client import connect
+
+    async def scenario():
+        async with running(tmp_path, test_modules=()) as platform:
+            base = f"http://127.0.0.1:{platform.port}"
+            ws1 = await platform.workspace("Alpha")
+            ws2 = await platform.workspace("Beta")
+            async with httpx.AsyncClient(base_url=base, trust_env=False) as client:
+                no_session = await client.get("/api/platform/ai/connection")
+                assert no_session.status_code == 403
+                assert no_session.json()["error"]["code"] == "permission_denied"
+
+                async with connect(
+                    f"ws://127.0.0.1:{platform.port}/ws/bridge",
+                    additional_headers={"Origin": base},
+                ) as ws:
+                    welcome_head, _, _ = (await ws.recv()).partition(b"\n")
+                    session_id = json.loads(welcome_head)["session"]
+
+                    no_ws = await client.get("/api/platform/ai/connection", headers={"x-talyx-session": session_id})
+                    assert no_ws.status_code == 404
+                    assert no_ws.json()["error"]["code"] == "target_gone"
+
+                    bad_ws = await client.get(
+                        "/api/platform/ai/connection",
+                        headers={"x-talyx-session": session_id, "x-talyx-workspace": "missing-ws"},
+                    )
+                    assert bad_ws.status_code == 404
+                    assert bad_ws.json()["error"]["code"] == "target_gone"
+
+                    await platform.call(
+                        "platform.workspace.shown",
+                        {"workspaceId": ws1, "moduleInstances": {}},
+                        caller={"origin": "user", "module": None, "workspaceId": ws1, "session": session_id},
+                    )
+                    shown = await client.get("/api/platform/ai/connection", headers={"x-talyx-session": session_id})
+                    assert shown.status_code == 200
+                    assert shown.json() == {"url": f"{base}/mcp/workspaces/{ws1}"}
+
+                    explicit = await client.get(
+                        "/api/platform/ai/connection",
+                        headers={"x-talyx-session": session_id, "x-talyx-workspace": ws2},
+                    )
+                    assert explicit.status_code == 200
+                    assert explicit.json() == {"url": f"{base}/mcp/workspaces/{ws2}"}
+
+    run(scenario())
+
+
+def test_unified_mcp_requires_workspace_binding_tracks_client_info_and_supports_disconnect(tmp_path):
+    import httpx
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    from mcp.types import Implementation
+
+    async def scenario():
+        async with running(tmp_path, test_modules=("echo",)) as platform:
+            base = f"http://127.0.0.1:{platform.port}"
+            url = f"{base}/mcp"
+            client_info = Implementation(name="claude-code", version="1.4.0")
+            async with streamablehttp_client(url) as (read, write, get_session_id), ClientSession(
+                read, write, client_info=client_info
+            ) as session:
+                await session.initialize()
+                mcp_sid = get_session_id()
+                assert mcp_sid
+
+                listed = {tool.name for tool in (await session.list_tools()).tools}
+                assert "platform_mcp_select_workspace" in listed
+                assert "platform_mcp_status" in listed
+                assert "platform_ai_external_status" not in listed
+                assert "platform_ai_external_disconnect" not in listed
+
+                # 0 open workspaces -> business tools are blocked with workspace_required
+                blocked0 = await session.call_tool("echo_whoami", {})
+                assert blocked0.isError
+                err0 = json.loads(blocked0.content[0].text)["error"]
+                assert err0["code"] == "workspace_required"
+                assert err0["details"]["openWorkspaces"] == []
+
+                # Unbound-allowed platform tools still work (including opening a workspace without auto-binding)
+                open_list = await session.call_tool("platform_workspace_list_open", {})
+                assert not open_list.isError and json.loads(open_list.content[0].text) == []
+                catalog_res = await session.call_tool("platform_ai_catalog", {})
+                assert not catalog_res.isError
+                opened_unbound = await session.call_tool("platform_workspace_open", {"name": "Alpha"})
+                assert not opened_unbound.isError
+                ws1 = json.loads(opened_unbound.content[0].text)["workspaceId"]
+
+                # 1 open workspace -> STILL blocked until explicitly bound via platform_mcp_select_workspace
+                blocked1 = await session.call_tool("echo_whoami", {})
+                assert blocked1.isError
+                err1 = json.loads(blocked1.content[0].text)["error"]
+                assert err1["code"] == "workspace_required"
+                assert [w["workspaceId"] for w in err1["details"]["openWorkspaces"]] == [ws1]
+
+                # Multiple open workspaces -> STILL blocked and lists all
+                ws2 = await platform.workspace("Beta")
+                blocked2 = await session.call_tool("echo_whoami", {})
+                assert blocked2.isError
+                err2 = json.loads(blocked2.content[0].text)["error"]
+                assert err2["code"] == "workspace_required"
+                assert {w["workspaceId"] for w in err2["details"]["openWorkspaces"]} == {ws1, ws2}
+
+                # platform.ai.external_status reports live session metadata and dynamic endpoints
+                ext = await platform.call("platform.ai.external_status")
+                assert ext["port"] == platform.port
+                assert ext["unifiedUrl"] == url
+                assert "claudeCodeCommand" not in ext
+                assert "codexCommand" not in ext
+                assert url in ext["jsonConfig"]
+                assert "host.mcp_bridge" in ext["stdioArgs"]
+                assert len(ext["sessions"]) == 1
+                s0 = ext["sessions"][0]
+                assert s0["sessionId"] == mcp_sid
+                assert s0["client"] == "claude-code"
+                assert s0["clientVersion"] == "1.4.0"
+                assert s0["mode"] == "unified"
+                assert s0["workspaceId"] is None and s0["workspaceOpen"] is False
+
+                # Bind to ws1 -> business tools succeed and record real client name
+                selected1 = await session.call_tool("platform_mcp_select_workspace", {"workspaceId": ws1})
+                assert not selected1.isError
+                assert json.loads(selected1.content[0].text)["workspaceId"] == ws1
+
+                whoami1 = await session.call_tool("echo_whoami", {})
+                assert not whoami1.isError
+                who1 = json.loads(whoami1.content[0].text)
+                assert who1["workspaceId"] == ws1
+                assert who1["ai"]["client"] == "claude-code"
+
+                # Top-level anyOf tool works over real MCP call_tool
+                recent = await platform.call("platform.ai.calls", {"workspaceId": ws1})
+                echo_call = next(item for item in reversed(recent) if item["capability"] == "echo.whoami")
+                assert echo_call["caller"]["ai"]["client"] == "claude-code"
+                anyof_res = await session.call_tool("platform_changes_list", {"callIds": [echo_call["callId"]]})
+                assert not anyof_res.isError
+                assert json.loads(anyof_res.content[0].text) == []
+
+                # Switch to ws2
+                selected2 = await session.call_tool("platform_mcp_select_workspace", {"workspaceId": ws2})
+                assert not selected2.isError
+                whoami2 = await session.call_tool("echo_whoami", {})
+                assert not whoami2.isError
+                assert json.loads(whoami2.content[0].text)["workspaceId"] == ws2
+
+                # Close ws2 -> next business call fails with target_gone and lists remaining open workspaces
+                await platform.call("platform.workspace.close", {"workspaceId": ws2})
+                gone = await session.call_tool("echo_whoami", {})
+                assert gone.isError
+                gone_err = json.loads(gone.content[0].text)["error"]
+                assert gone_err["code"] == "target_gone"
+                assert [w["workspaceId"] for w in gone_err["details"]["openWorkspaces"]] == [ws1]
+
+                # Recovery works: list open workspaces still succeeds, then re-bind ws1
+                listed_open = await session.call_tool("platform_workspace_list_open", {})
+                assert not listed_open.isError
+                rebound = await session.call_tool("platform_mcp_select_workspace", {"workspaceId": ws1})
+                assert not rebound.isError
+                whoami3 = await session.call_tool("echo_whoami", {})
+                assert not whoami3.isError and json.loads(whoami3.content[0].text)["workspaceId"] == ws1
+
+                # Disconnect via platform.ai.external_disconnect revokes the session immediately
+                disc = await platform.call("platform.ai.external_disconnect", {"sessionId": mcp_sid})
+                assert disc == {"sessionId": mcp_sid, "disconnected": True}
+                assert (await platform.call("platform.ai.external_status"))["sessions"] == []
+
+                async with httpx.AsyncClient(base_url=base, trust_env=False) as http:
+                    rejected = await http.post(
+                        "/mcp",
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept": "application/json, text/event-stream",
+                            "Mcp-Session-Id": mcp_sid,
+                        },
+                        json={"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {}},
+                    )
+                    assert rejected.status_code == 404
+
+    run(scenario())
+
+
+def test_locked_mcp_endpoint_refuses_switching_and_cross_endpoint_session_reuse(tmp_path):
+    import httpx
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    from mcp.types import Implementation
+
+    async def scenario():
+        async with running(tmp_path, test_modules=("echo",)) as platform:
+            base = f"http://127.0.0.1:{platform.port}"
+            ws1 = await platform.workspace("One")
+            ws2 = await platform.workspace("Two")
+            url = f"{base}/mcp/workspaces/{ws1}"
+            async with streamablehttp_client(url) as (read, write, get_session_id), ClientSession(
+                read, write, client_info=Implementation(name="codex", version="0.2.0")
+            ) as session:
+                await session.initialize()
+                mcp_sid = get_session_id()
+                assert mcp_sid
+                listed = {tool.name for tool in (await session.list_tools()).tools}
+                assert "platform_mcp_status" in listed
+                assert "platform_mcp_select_workspace" not in listed
+
+                refused = await session.call_tool("platform_mcp_select_workspace", {"workspaceId": ws2})
+                assert refused.isError
+                assert json.loads(refused.content[0].text)["error"]["code"] == "permission_denied"
+
+                async with httpx.AsyncClient(base_url=base, trust_env=False) as http:
+                    cross_ws = await http.post(
+                        f"/mcp/workspaces/{ws2}",
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept": "application/json, text/event-stream",
+                            "Mcp-Session-Id": mcp_sid,
+                        },
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                    )
+                    assert cross_ws.status_code == 403
+                    assert cross_ws.json()["error"]["code"] == "permission_denied"
+
+                    cross_unified = await http.post(
+                        "/mcp",
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept": "application/json, text/event-stream",
+                            "Mcp-Session-Id": mcp_sid,
+                        },
+                        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                    )
+                    assert cross_unified.status_code == 403
+
+                    # Closing ws1 blocks POST with 404, but DELETE still cleans up the locked session.
+                    await platform.call("platform.workspace.close", {"workspaceId": ws1})
+                    post_closed = await http.post(
+                        f"/mcp/workspaces/{ws1}",
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept": "application/json, text/event-stream",
+                            "Mcp-Session-Id": mcp_sid,
+                        },
+                        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                    )
+                    assert post_closed.status_code == 404
+                    del_closed = await http.delete(
+                        f"/mcp/workspaces/{ws1}",
+                        headers={"Mcp-Session-Id": mcp_sid},
+                    )
+                    assert del_closed.status_code < 400
+                    assert (await platform.call("platform.ai.external_status"))["sessions"] == []
+
+    run(scenario())
+
+
+def test_read_and_replay_preserves_http_disconnect():
+    from host.ai import _read_and_replay
+
+    async def scenario():
+        events = iter([{"type": "http.disconnect"}])
+
+        async def receive():
+            return next(events)
+
+        raw, replay = await _read_and_replay(receive)
+        assert raw == b""
+        assert await replay() == {"type": "http.disconnect"}
+
+    run(scenario())
+
+
+def test_mcp_instructions_include_workspace_rules_and_enabled_module_guides_and_docs(tmp_path):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    from tests.platform.harness import prepare
+
+    async def scenario():
+        root = prepare(tmp_path / "modules", ("echo",))
+        manifest = root / "echo" / "talyx.module.json"
+        declaration = json.loads(manifest.read_text(encoding="utf-8"))
+        declaration["ai"] = {
+            "guide": "ABOUT.md",
+            "docs": [{"topic": "indicators", "title": "Write indicators", "file": "docs/indicators.md"}],
+        }
+        manifest.write_text(json.dumps(declaration), encoding="utf-8")
+        (root / "echo" / "ABOUT.md").write_text("---\nname: Echo\ndescription: Echo tools for diagnostics\n---\nBody", encoding="utf-8")
+        (root / "echo" / "docs").mkdir()
+        (root / "echo" / "docs" / "indicators.md").write_text("# Indicators\nGuide text", encoding="utf-8")
+
+        async with running(tmp_path, ("echo",), official_root=root) as platform:
+            url = f"http://127.0.0.1:{platform.port}/mcp"
+            async with streamablehttp_client(url) as (read, write, _), ClientSession(read, write) as session:
+                init = await session.initialize()
+                instructions = init.instructions or ""
+                assert "platform_mcp_select_workspace" in instructions
+                assert "platform_ai_guide" in instructions
+                assert "echo" in instructions
+                assert "Echo tools for diagnostics" in instructions
+                assert "indicators (Write indicators)" in instructions
+
+            await platform.host.disable("echo")
+            async with streamablehttp_client(url) as (read, write, _), ClientSession(read, write) as session:
+                init_after = await session.initialize()
+                assert "Echo tools for diagnostics" not in (init_after.instructions or "")
+
+    run(scenario())
+
+
+def test_stale_unbound_mcp_sessions_are_pruned_while_recent_bound_sessions_stay(tmp_path):
+    import httpx
+
+    async def scenario():
+        async with running(tmp_path) as platform:
+            ws = await platform.workspace()
+            headers = {"Accept": "application/json, text/event-stream"}
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{platform.port}", headers=headers) as http:
+                r1 = await http.post("/mcp", json={
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "Probe", "version": "1.0"}},
+                })
+                stale_sid = r1.headers["mcp-session-id"]
+                r2 = await http.post("/mcp", json={
+                    "jsonrpc": "2.0", "id": 2, "method": "initialize",
+                    "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "Live", "version": "1.0"}},
+                })
+                bound_sid = r2.headers["mcp-session-id"]
+                await http.post("/mcp", headers={"Mcp-Session-Id": bound_sid}, json={
+                    "jsonrpc": "2.0", "method": "notifications/initialized",
+                })
+                await http.post("/mcp", headers={"Mcp-Session-Id": bound_sid}, json={
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "platform_mcp_select_workspace", "arguments": {"workspaceId": ws}},
+                })
+
+                # Age both by 10 minutes: unbound (5 min TTL) should expire; bound (24 h TTL) stays active.
+                ten_min_ago = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+                platform.host.mcp.sessions[stale_sid]["lastActiveAt"] = ten_min_ago
+                platform.host.mcp.sessions[bound_sid]["lastActiveAt"] = ten_min_ago
+
+                status = await platform.call("platform.ai.external_status")
+                assert [item["sessionId"] for item in status["sessions"]] == [bound_sid]
+                stale_follow = await http.post("/mcp", headers={"Mcp-Session-Id": stale_sid}, json={
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {},
+                })
+                assert stale_follow.status_code == 404
+
+    run(scenario())

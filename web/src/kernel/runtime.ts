@@ -2,7 +2,7 @@ import { t } from "../i18n";
 /* The window's platform runtime: the Host connection, the module registry, and every module's frontend, loaded the
    same way whoever made the module: from the address its declaration gives. */
 import { failure, installLanguage, Platform, type CallOptions, type Dictionary, type Json, type Language, type ModuleContext, type ModuleDefinition, type Subscription } from "@talyx/sdk";
-import { FrontendKernel } from "./registry";
+import { FrontendKernel, type PanelArrangeInput, type PanelPosition } from "./registry";
 import { BridgeClient } from "./bridge";
 
 /** The platform's actions as the window itself calls them (the user, in the workspace this window shows). */
@@ -34,11 +34,34 @@ export class PlatformRuntime {
         await this.kernel.prepareStop(id, reason);
         return {};
       },
-      open_panel: async (input, caller) => ({ panelId: (await this.kernel.openPanel(caller.module ?? "platform", input as { type: string; state?: Json })).panelId }),
-      open_target: async input => ({ panelId: (await this.kernel.openTarget(input as { module: string; panelType: string; objectId: string })).panelId }),
+      open_panel: async (input, caller) => ({
+        panelId: (await this.kernel.openPanel(
+          caller.module ?? "platform",
+          input as { type: string; state?: Json; position?: PanelPosition | null },
+        )).panelId,
+      }),
+      open_target: async input => ({
+        panelId: (await this.kernel.openTarget(
+          input as { module: string; panelType: string; objectId: string; position?: PanelPosition | null; reuse?: boolean },
+        )).panelId,
+      }),
       list_panels: () => ({ panels: this.kernel.listPanels() as unknown as Json }),
       capture_panel: async (input, caller) => {
         const panel = this.panelRef(input);
+        const { activate } = input as { panelId: string; activate?: boolean };
+        if (activate) {
+          this.kernel.shell?.activate(panel);
+          await new Promise<void>(resolve => {
+            if (typeof requestAnimationFrame === "function") {
+              let done = false;
+              const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve(); } };
+              const timer = setTimeout(finish, 120);
+              requestAnimationFrame(() => requestAnimationFrame(finish));
+            } else {
+              setTimeout(resolve, 0);
+            }
+          });
+        }
         const desktop = window.top?.talyxDesktop;
         if (!desktop || !caller.workspaceId) throw failure("unavailable", t("Open the workspace in the desktop window to capture its panel."));
         try { return await desktop.capturePanel(caller.workspaceId, panel.panelId); }
@@ -50,7 +73,26 @@ export class PlatformRuntime {
         }
       },
       activate_panel: input => { this.kernel.shell!.activate(this.panelRef(input)); return {}; },
-      close_panel: async input => { await this.kernel.shell!.close(this.panelRef(input)); return {}; },
+      arrange_panel: input => {
+        this.panelRef(input);
+        if (!this.kernel.shell?.arrange) throw failure("ui_required", t("No workspace is shown in this window"));
+        const arrangeInput = input as unknown as PanelArrangeInput;
+        this.kernel.shell.arrange(arrangeInput);
+        return this.kernel.listPanel(arrangeInput.panelId) as unknown as Json;
+      },
+      close_panel: async input => {
+        const { force } = input as { panelId: string; force?: boolean };
+        await this.kernel.shell!.close(this.panelRef(input), { force: Boolean(force) });
+        return {};
+      },
+      save_workspace: async input => {
+        if (!this.kernel.shell?.saveWorkspace) throw failure("ui_required", t("No workspace is shown in this window"));
+        return await this.kernel.shell.saveWorkspace((input as { name?: string }).name) as unknown as Json;
+      },
+      rename_workspace: async input => {
+        if (!this.kernel.shell?.renameWorkspace) throw failure("ui_required", t("No workspace is shown in this window"));
+        return await this.kernel.shell.renameWorkspace((input as { name: string }).name) as unknown as Json;
+      },
     };
   }
   private panelRef(input: Json) {

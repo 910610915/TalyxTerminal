@@ -211,13 +211,35 @@ class CreateIndicator(Model):
 
 
 class ChartCreate(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
     op: Literal["create"]
     symbol: str | None = Field(default=None, min_length=1)
     timeframe: str | None = Field(default=None, min_length=1)
+    chartType: Literal["candles", "hollow_candles", "bars", "line", "line_markers", "step_line", "area", "hlc_area", "baseline", "columns", "high_low", "heikin_ashi", "footprint", "renko", "kagi", "point_figure", "line_break", "range"] | None = None
+    priceBasis: Literal["last", "mark", "index"] | None = None
+    adjustment: Literal["raw", "split", "split_dividend"] | None = None
     importId: str | None = Field(default=None, min_length=1)
     copyOf: str | None = Field(default=None, min_length=1)
     indicators: list[CreateIndicator] = Field(default_factory=list, max_length=100)
     layers: list[ResearchLayer | FileRef] = Field(default_factory=list)
+
+
+class ChartDelete(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["delete"]
+    chartId: Annotated[str, Field(min_length=1)]
+
+
+class ChartUndoRedo(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["undo", "redo"]
+    chartId: Annotated[str, Field(min_length=1)]
 
 
 class ChartChangeResult(Model):
@@ -227,13 +249,97 @@ class ChartChangeResult(Model):
     revision: int
     added: dict[str, list[str]] | None = None
     openTarget: dict[str, str] | None = None
+    deleted: bool | None = None
+    canUndo: bool | None = None
+    canRedo: bool | None = None
 
 
 class WriteChartInput(Model):
     model_config = ConfigDict(
         extra="forbid",
     )
-    operation: ChartCreate | ChartEdit | ChartRemove
+    operation: ChartCreate | ChartEdit | ChartRemove | ChartDelete | ChartUndoRedo
+
+
+class PanelSyncPatch(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    symbol: bool | None = None
+    interval: bool | None = None
+    crosshair: bool | None = None
+    time: bool | None = None
+    dateRange: bool | None = None
+
+
+class ChartSlotId(RootModel[str]):
+    root: Annotated[str, Field(min_length=1)]
+
+
+ArrangementId = Literal[
+    "1", "2h", "2v", "3h", "3v", "3l", "3r", "3t", "3b",
+    "4", "4h", "4v", "4l", "4t", "5", "5h", "5l",
+    "6", "6v", "6h", "7", "8", "8v",
+]
+
+
+class ManagePanelInput(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    panelId: Annotated[str | None, Field(min_length=1)] = None
+    arrangement: ArrangementId | None = None
+    charts: Annotated[list[ChartSlotId] | None, Field(min_length=1, max_length=8)] = None
+    activeChartId: Annotated[str | None, Field(min_length=1)] = None
+    sync: PanelSyncPatch | None = None
+    lockedCharts: dict[str, bool] | None = None
+    dom: bool | None = None
+    rightPanel: Literal["watchlist", "alerts", "objects"] | None = None
+
+
+class PanelLayoutState(Model):
+    panelId: str
+    arrangement: str
+    charts: list[str]
+    activeChartId: str
+    sync: dict[str, bool]
+    lockedCharts: dict[str, bool]
+    dom: bool
+    rightPanel: str | None = None
+
+
+class NavigateChartInput(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    chartId: Annotated[str, Field(min_length=1)]
+    op: Literal["goto_time", "goto_range", "jump_latest", "reset_view", "set_auto_scale"]
+    at: str | int | None = None
+    from_: str | int | None = Field(default=None, alias="from")
+    to: str | int | None = None
+    autoScale: bool | None = None
+
+
+class NavigateChartResult(Model):
+    chartId: str
+    op: str
+    from_: str | None = Field(default=None, alias="from")
+    to: str | None = None
+    autoScale: bool
+    backfilling: bool = False
+
+
+class RetryIndicatorInput(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    chartId: Annotated[str, Field(min_length=1)]
+    instanceId: Annotated[str | None, Field(min_length=1)] = None
+
+
+class RetryIndicatorResult(Model):
+    chartId: str
+    instanceId: str | None = None
 
 
 class ExportedChart(Model):
@@ -305,6 +411,8 @@ class ReadIndicatorInput(Model):
     source: Literal["builtin", "user"] | None = None
     query: str | None = None
     category: Annotated[str | None, Field(min_length=1)] = None
+    includeSource: bool = False
+    file: Annotated[str | None, Field(min_length=1)] = None
     cursor: str | None = None
     """
     nextCursor of the previous page
@@ -339,11 +447,18 @@ class IndicatorDelete(Model):
     """
 
 
+class IndicatorReload(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["reload"]
+
+
 class WriteIndicatorInput(Model):
     model_config = ConfigDict(
         extra="forbid",
     )
-    operation: IndicatorSave | IndicatorDelete
+    operation: IndicatorSave | IndicatorDelete | IndicatorReload
 
 
 class IndicatorCheck(Model):
@@ -352,14 +467,19 @@ class IndicatorCheck(Model):
     overlay: bool
     inputs: list[dict[str, Any]]
     alertConditions: list[str]
-    error: str | None = Field(description="Why the indicator does not load; null when it loads.")
+    error: str | None = Field(description="Why the indicator does not load or fails smoke run; null when clean.")
     line: int | None = Field(description="Line of the error in the indicator's code, when known.")
+    warnings: list[str] = Field(default_factory=list, description="Non-fatal PyneCore/TALYX semantic warnings.")
+    outputs: list[str] = Field(default_factory=list, description="Plot output column ids discovered.")
+    allNaOutputs: list[str] = Field(default_factory=list, description="Outputs that stayed na on every bar of the smoke run.")
+    smokeRun: dict[str, Any] | None = Field(default=None, description="Synthetic 80-bar 1h smoke-run summary.")
 
 
 class IndicatorWritten(Model):
-    name: str = Field(description="The indicator's name, as read_indicator, read_data and write_chart take it.")
-    file: str | None = Field(description="The file written; null after a delete.")
-    check: IndicatorCheck | None = Field(description="How Chart loads the indicator now; null after a delete.")
+    name: str | None = Field(default=None, description="The indicator's name, as read_indicator, read_data and write_chart take it; null after reload.")
+    file: str | None = Field(default=None, description="The file written; null after delete or reload.")
+    check: IndicatorCheck | None = Field(default=None, description="How Chart loads and smoke-runs the indicator now; null after delete or reload.")
+    reloaded: bool | None = Field(default=None, description="True after op=reload.")
 
 
 class ReadAlertInput(Model):
@@ -493,6 +613,15 @@ class AlertUpdate(Model):
     channels: AlertChannels | None = None
 
 
+class AlertUpdateLatest(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["update_latest"]
+    alertId: Annotated[str, Field(min_length=1)]
+    revision: int
+
+
 class AlertPause(Model):
     model_config = ConfigDict(
         extra="forbid",
@@ -531,7 +660,7 @@ class WriteAlertInput(Model):
     model_config = ConfigDict(
         extra="forbid",
     )
-    operation: AlertCreate | AlertUpdate | AlertPause | AlertResume | AlertDelete | AlertClearLog
+    operation: AlertCreate | AlertUpdate | AlertUpdateLatest | AlertPause | AlertResume | AlertDelete | AlertClearLog
 
 
 class RestartIndicatorsInput(Model):

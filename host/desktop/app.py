@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import queue
+import shutil
 import socket
 import subprocess
 import sys
@@ -45,6 +46,74 @@ LIGHT_BACKGROUND = "#f3f1ed"
 MIN_LAYOUT_SCALE = 80
 MAX_LAYOUT_SCALE = 150
 DEFAULT_LAYOUT_SCALE = 100
+WEB_CACHE_STAMP_NAME = ".talyx-web-cache-stamp"
+_WEBVIEW_HTTP_CACHE_DIRS = (
+    Path("EBWebView") / "Default" / "Cache",
+    Path("EBWebView") / "Default" / "Code Cache",
+)
+
+
+def frontend_build_stamp(dist_dir: Path) -> str | None:
+    """Hash web/dist/index.html plus shared/ and entries/ relative paths and bytes, or None if unbuilt."""
+    index_html = dist_dir / "index.html"
+    if not index_html.is_file():
+        return None
+    files: list[Path] = [index_html]
+    for folder_name in ("shared", "entries"):
+        folder = dist_dir / folder_name
+        if folder.is_dir():
+            files.extend(
+                sorted(
+                    (item for item in folder.rglob("*") if item.is_file()),
+                    key=lambda item: item.relative_to(dist_dir).as_posix(),
+                )
+            )
+    hasher = hashlib.sha256()
+    for item in files:
+        rel = item.relative_to(dist_dir).as_posix()
+        data = item.read_bytes()
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(f"{len(data)}\0".encode("ascii"))
+        hasher.update(data)
+    return hasher.hexdigest()
+
+
+def invalidate_stale_web_cache(profile: Path, dist_dir: Path) -> bool:
+    """Clear only WebView2 HTTP/code caches when web/dist build stamp changes; preserve all user storage."""
+    try:
+        stamp = frontend_build_stamp(dist_dir)
+    except OSError:
+        log.warning("Failed to compute frontend build stamp under %s", dist_dir, exc_info=True)
+        return False
+    if stamp is None:
+        return False
+    stamp_file = profile / WEB_CACHE_STAMP_NAME
+    try:
+        current = stamp_file.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        current = None
+    except OSError:
+        log.warning("Failed to read WebView2 cache stamp %s", stamp_file, exc_info=True)
+        return False
+    if current == stamp:
+        return False
+    for rel_dir in _WEBVIEW_HTTP_CACHE_DIRS:
+        cache_dir = profile / rel_dir
+        if not cache_dir.exists():
+            continue
+        try:
+            shutil.rmtree(cache_dir)
+        except OSError:
+            log.warning("Failed to clear stale WebView2 cache %s; will retry next startup", cache_dir, exc_info=True)
+            return False
+    try:
+        profile.mkdir(parents=True, exist_ok=True)
+        stamp_file.write_text(stamp + "\n", encoding="utf-8")
+    except OSError:
+        log.warning("Failed to write WebView2 cache stamp %s", stamp_file, exc_info=True)
+        return False
+    return True
 
 
 def _layout_scale_factor(raw) -> float:
@@ -621,18 +690,33 @@ class Desktop:
             return {k: self.pending_exit[k] for k in ("requestId", "preview")}
 
     def request_exit(self, icon=None, item=None):
+        fallback_thread = None
         with self.lock:
             if self.quitting or self.previewing:
                 return
-            self.previewing = True
+            ready_states = [s for s in self.windows.copy() if s.ready]
+            if ready_states and not any(s.listening for s in ready_states):
+                self.pending_exit = None
+                self.quitting = True
+                fallback_thread = threading.Thread(target=self.confirmed_exit, name="desktop-exit")
+                self.exit_thread = fallback_thread
+            else:
+                self.previewing = True
+        if fallback_thread is not None:
+            fallback_thread.start()
+            return
         try:
             if not self.pending_exit:
                 self.pending_exit = {"requestId": uuid4().hex, "preview": self.exit_preview()}
             state = self.open_interface()
             with self.lock:
-                payload = self.delivery(state) if state is not None and state.listening else None
-            if payload and state is not None:
-                state.js(
+                if state is not None and state.ready and state.listening:
+                    target = state
+                else:
+                    target = next((s for s in reversed(self.windows) if s.ready and s.listening), None)
+                payload = self.delivery(target) if target is not None else None
+            if payload and target is not None:
+                target.js(
                     "window.dispatchEvent(new CustomEvent('talyx-desktop-exit',{detail:"
                     + json.dumps(payload)
                     + "}))"
@@ -729,6 +813,7 @@ class Desktop:
             if on_ready is not None:
                 on_ready(self)
             webview.settings["OPEN_DEVTOOLS_IN_DEBUG"] = False
+            invalidate_stale_web_cache(self.profile, ROOT / "web" / "dist")
             webview.start(
                 started, gui="edgechromium", private_mode=False, storage_path=str(self.profile)
             )

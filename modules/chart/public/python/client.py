@@ -22,6 +22,14 @@ class ChartClient:
         """Export all closed bars and computed indicator columns of the open chart window to CSV, JSON or Parquet. Returns the result."""
         return await self.ctx.call("chart.export_chart", input, workspace=workspace)
 
+    async def manage_panel(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Manage a mounted Chart panel's multi-chart grid, slot charts, active chart, layout sync switches, chart locks, Returns the result."""
+        return await self.ctx.call("chart.manage_panel", input, workspace=workspace)
+
+    async def navigate_chart(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Navigate an open chart's viewport: goto_time {at} centers on a timestamp (ISO-8601 or epoch ms), goto_range Returns the result."""
+        return await self.ctx.call("chart.navigate_chart", input, workspace=workspace)
+
     async def read_alert(self, input: dict, *, workspace: str | None = None) -> Any:
         """The workspace's alerts. view=list (20 per page, filter by state active, paused, triggered, expired) and Returns the result."""
         return await self.ctx.call("chart.read_alert", input, workspace=workspace)
@@ -35,7 +43,7 @@ class ChartClient:
         return await self.ctx.call("chart.read_data", input, workspace=workspace)
 
     async def read_indicator(self, input: dict, *, workspace: str | None = None) -> Any:
-        """The indicator library. view=list: built-in and the user's indicators (name, source builtin or user, title, Returns the result."""
+        """The indicator library. view=list: built-in and user indicators (name, source, title, shortTitle, category, Returns the result."""
         return await self.ctx.call("chart.read_indicator", input, workspace=workspace)
 
     async def replay_chart(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -50,16 +58,20 @@ class ChartClient:
         """Retry pending alert saves from the storage status item. Returns the result."""
         return await self.ctx.call("chart.retry_alert_save", input, workspace=workspace)
 
+    async def retry_indicator(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Recompute one indicator instance (instanceId) or all indicators on an open chart. Returns the result."""
+        return await self.ctx.call("chart.retry_indicator", input, workspace=workspace)
+
     async def write_alert(self, input: dict, *, workspace: str | None = None) -> Any:
         """Create and manage alerts. They watch while the workspace is open, on realtime bars only. op=create {target, Returns the result."""
         return await self.ctx.call("chart.write_alert", input, workspace=workspace)
 
     async def write_chart(self, input: dict, *, workspace: str | None = None) -> Any:
-        """op=create makes a new chart {symbol, timeframe, indicators [{name, params}]} (names and params from Returns the result."""
+        """op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params}]} Returns the result."""
         return await self.ctx.call("chart.write_chart", input, workspace=workspace)
 
     async def write_indicator(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Save one of the user's indicators and check it, as Chart's editor does (how to write one: the indicators doc, Returns the result."""
+        """Save a user indicator and run static AST pre-check + load check + 80-bar synthetic smoke run (guide: Returns the result."""
         return await self.ctx.call("chart.write_indicator", input, workspace=workspace)
 
     async def write_template(self, input: dict, *, workspace: str | None = None) -> Any:

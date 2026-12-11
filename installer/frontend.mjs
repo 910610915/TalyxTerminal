@@ -1,5 +1,4 @@
 // Imported from the staged web/ so Vite resolves the checkout's locked packages.
-import { createHash } from "node:crypto";
 import { build } from "vite";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -17,22 +16,33 @@ for (const name of readdirSync(modules)) {
   manifests.push({ file, manifest });
 }
 
-await build({
+const result = await build({
   build: {
     // The shell loads module entries by URL. Its stylesheet must include their static CSS too.
     cssCodeSplit: false,
     rollupOptions: {
       input, preserveEntrySignatures: "strict",
-      output: { entryFileNames: "entries/[name].js" },
+      output: { entryFileNames: "entries/[name]-[hash].js" },
     },
   },
 });
+const entryFiles = new Map();
+for (const bundle of Array.isArray(result) ? result : [result]) {
+  if (!bundle || !Array.isArray(bundle.output)) continue;
+  for (const item of bundle.output) {
+    if (item.type === "chunk" && item.isEntry) {
+      entryFiles.set(item.name, item.fileName.replace(/\\/g, "/"));
+    }
+  }
+}
 for (const { file, manifest } of manifests) {
+  const fileName = entryFiles.get(manifest.id);
+  if (!fileName) {
+    throw new Error(`Missing built frontend entry chunk for module ${manifest.id}`);
+  }
   const entry = "frontend/installed.js";
-  const bundle = readFileSync(resolve(web, "dist/entries", manifest.id + ".js"));
-  const version = createHash("sha256").update(bundle).digest("hex");
   writeFileSync(resolve(modules, manifest.id, entry),
-    `export { activate } from "/entries/${manifest.id}.js?v=${version}";\n`);
+    `export { activate } from "/${fileName}";\n`);
   manifest.entries.frontend = entry;
   writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n");
 }

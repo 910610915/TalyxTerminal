@@ -6,12 +6,13 @@ import asyncio
 import contextlib
 import logging
 import mimetypes
+import re
 import secrets
 import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 import orjson
@@ -42,6 +43,34 @@ _MODULE_ASSET_SUFFIXES = {
     ".js", ".mjs", ".cjs", ".css", ".map", ".json", ".svg", ".png", ".jpg", ".jpeg",
     ".webp", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".wasm", ".html",
 }
+_CACHE_NO_STORE = {"Cache-Control": "no-store"}
+_CACHE_NO_CACHE = {"Cache-Control": "no-cache"}
+_CACHE_IMMUTABLE = {"Cache-Control": "public, max-age=31536000, immutable"}
+_STATIC_ASSET_PREFIXES = ("assets", "entries", "shared", "fonts")
+_HASHED_BUNDLE_RE = re.compile(r"^.+-[A-Za-z0-9_-]{8,}\.(?:js|mjs|css)(?:\.map)?$")
+
+
+def _static_cache_headers(rel_path: str) -> dict[str, str]:
+    """Return Cache-Control headers for a resolved file path under web/dist."""
+    if rel_path == "index.html":
+        return _CACHE_NO_STORE
+    first = rel_path.split("/", 1)[0]
+    if first == "assets":
+        return _CACHE_IMMUTABLE
+    if first in ("shared", "entries"):
+        name = rel_path.rsplit("/", 1)[-1]
+        if _HASHED_BUNDLE_RE.match(name):
+            return _CACHE_IMMUTABLE
+        return _CACHE_NO_CACHE
+    return _CACHE_NO_CACHE
+
+
+def _is_static_asset_path(path: str) -> bool:
+    """True when a missing path looks like a static asset rather than an SPA route."""
+    first = path.split("/", 1)[0]
+    if first in _STATIC_ASSET_PREFIXES:
+        return True
+    return "." in Path(path).name
 
 log = logging.getLogger("talyx.server")
 # The window's frames: an envelope line, then the body (JSON), in one binary WebSocket message.
@@ -167,6 +196,19 @@ def create_app(host: Host) -> FastAPI:
     async def health():
         return {"instance": host.instance, "modules": host.modules_list()}
 
+    @app.get("/api/platform/ai/connection")
+    async def ai_connection(request: Request):
+        session = request.headers.get("x-talyx-session")
+        if session not in host.sessions:
+            return failed(ContractError("permission_denied", t("AI connection belongs to an open window")), 403)
+        try:
+            workspace_id = window_workspace(host, session, request.headers.get("x-talyx-workspace"))
+        except ContractError as exc:
+            return failed(exc, 404)
+        if not workspace_id:
+            return failed(ContractError("target_gone", t("No workspace is shown in this window")), 404)
+        return {"url": f"http://127.0.0.1:{host.config.port}/mcp/workspaces/{quote(workspace_id, safe='')}"}
+
     @app.websocket("/ws/bridge")
     async def bridge(socket: WebSocket):
         origins = socket.headers.getlist("origin")
@@ -218,6 +260,7 @@ def create_app(host: Host) -> FastAPI:
             pass
         finally:
             host.sessions.pop(session, None)
+            host.unregister_shell(session)
             host.workspaces.window_closed(session)
             host.router.endpoint_closed(window)
             window.outgoing.put_nowait(None)
@@ -364,14 +407,15 @@ def create_app(host: Host) -> FastAPI:
         )
         if target not in allowed_locales and not in_frontend:
             return failed(ContractError("permission_denied", t("Private path must stay inside the module")), 403)
-        return FileResponse(target)
+        return FileResponse(target, headers=_CACHE_NO_CACHE)
 
     @app.get("/api/platform/files/{path:path}")
     async def platform_file(path: str):
         if path not in PLATFORM_LOCALES.values():
             return failed(ContractError("not_found", t("The platform has no file {path}", path=path)), 404)
-        return FileResponse(PLATFORM_DIRECTORY / path)
+        return FileResponse(PLATFORM_DIRECTORY / path, headers=_CACHE_NO_CACHE)
 
+    app.router.routes.append(StarletteRoute("/mcp", host.mcp, methods=["GET", "POST", "DELETE"]))
     app.router.routes.append(StarletteRoute("/mcp/workspaces/{workspace_id}", host.mcp, methods=["GET", "POST",
                                                                                              "DELETE"]))
 
@@ -387,8 +431,13 @@ def create_app(host: Host) -> FastAPI:
                 if path:
                     candidate = (web_dist / path).resolve()
                     if candidate.is_relative_to(web_dist) and candidate.is_file():
-                        return FileResponse(candidate)
-                return FileResponse(index_html)
+                        rel = candidate.relative_to(web_dist).as_posix()
+                        return FileResponse(candidate, headers=_static_cache_headers(rel))
+                    if _is_static_asset_path(path):
+                        response = failed(ContractError("not_found", t("The platform has no file {path}", path=path)), 404)
+                        response.headers["Cache-Control"] = "no-store"
+                        return response
+                return FileResponse(index_html, headers=_CACHE_NO_STORE)
 
     return app
 

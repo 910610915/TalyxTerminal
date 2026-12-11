@@ -57,6 +57,7 @@ class ChartApp:
                              self.workspaces.publish, Notifier(ctx, sound_player=self.sound_player),
                              defaults_of=lambda ws: self.defaults.get(ws, AlertDefaults().model_dump()))
         self.flows: dict[tuple[str, str], list[ChartFlow]] = {}
+        self._ui_acks: dict[str, dict] = {}
         self.opening: dict[str, asyncio.Task] = {}
         self.platform_watches = []
         self.warming: asyncio.Task | None = None
@@ -190,6 +191,7 @@ class ChartApp:
                 flows = self.flows.get((workspace, chart_id))
                 if flows and flow in flows:
                     flows.remove(flow)
+                self._fail_ui_acks(workspace, flow=flow)
                 await flow.close()
         return items()
 
@@ -254,6 +256,81 @@ class ChartApp:
             raise ContractError("invalid_input", t("Give left and right (left first), or bars"))
         self.flow(workspace, body.chartId).set_view(view)
         return {}
+
+    def _fail_ui_acks(self, workspace: str, *, flow: ChartFlow | None = None) -> None:
+        for pending in list(self._ui_acks.values()):
+            if pending["workspace"] != workspace:
+                continue
+            if flow is not None and pending.get("flow") is not flow:
+                continue
+            if not pending["future"].done():
+                pending["future"].set_exception(
+                    ContractError("ui_required", t("Chart panel closed before completing the command"))
+                )
+
+    async def ack_ui_command(self, workspace, body):
+        pending = self._ui_acks.get(body.requestId)
+        if pending is None or pending["workspace"] != workspace or pending["future"].done():
+            return {}
+        if body.ignored:
+            pending["ignored"] += 1
+            if pending["ignored"] >= pending["expected"]:
+                code = body.errorCode or "not_found"
+                msg = body.errorMessage or t("No matching Chart panel is open in this workspace")
+                pending["future"].set_exception(ContractError(code, msg))
+            return {}
+        if body.ok:
+            pending["future"].set_result(body.result or {})
+        else:
+            code = body.errorCode or "unavailable"
+            msg = body.errorMessage or t("Chart panel could not complete the command")
+            pending["future"].set_exception(ContractError(code, msg))
+        return {}
+
+    async def send_panel_command(self, workspace: str, command: dict, timeout: float = 10.0) -> dict:
+        outboxes = self.workspaces.outboxes.get(workspace) or []
+        if not outboxes:
+            raise ContractError("ui_required", t("Open a Chart panel in this workspace first"))
+        request_id = "ui-" + uuid.uuid4().hex[:12]
+        future = asyncio.get_running_loop().create_future()
+        self._ui_acks[request_id] = {"future": future, "expected": len(outboxes), "ignored": 0, "workspace": workspace}
+        try:
+            self.workspaces.publish(workspace, {"type": "panel_command", "requestId": request_id, "command": command})
+            return await asyncio.wait_for(future, timeout)
+        except TimeoutError:
+            raise ContractError(
+                "unavailable",
+                t("Chart panel did not respond within {seconds} seconds", seconds=f"{timeout:.0f}"),
+            ) from None
+        finally:
+            self._ui_acks.pop(request_id, None)
+
+    async def send_chart_navigation(self, workspace: str, chart_id: str, command: dict, timeout: float = 10.0) -> dict:
+        self.charts.entry(workspace, chart_id)
+        flows = self.flows.get((workspace, chart_id))
+        if not flows:
+            raise ContractError("ui_required", t("Open chart {chart_id} with platform.panels.open_target first", chart_id=chart_id))
+        flow = flows[-1]
+        request_id = "nav-" + uuid.uuid4().hex[:12]
+        future = asyncio.get_running_loop().create_future()
+        self._ui_acks[request_id] = {"future": future, "expected": 1, "ignored": 0, "workspace": workspace, "flow": flow}
+        try:
+            flow.out.put({"type": "navigate", "requestId": request_id, **command})
+            return await asyncio.wait_for(future, timeout)
+        except TimeoutError:
+            raise ContractError(
+                "unavailable",
+                t("Chart view did not respond within {seconds} seconds", seconds=f"{timeout:.0f}"),
+            ) from None
+        finally:
+            self._ui_acks.pop(request_id, None)
+
+    async def delete_chart(self, workspace: str, chart_id: str) -> dict:
+        deleted = self.charts.delete(workspace, chart_id)
+        for flow in list(self.flows.pop((workspace, chart_id), ())):
+            self._fail_ui_acks(workspace, flow=flow)
+            await flow.close()
+        return deleted
 
     async def retry_indicator(self, workspace, body):
         self.charts.entry(workspace, body.chartId)
@@ -379,6 +456,7 @@ class ChartApp:
                 "/charts/undo": self.undo, "/charts/redo": self.redo, "/charts/save": self.save,
                 "/charts/backfill": self.backfill, "/charts/view": self.set_view,
                 "/charts/retry-indicator": self.retry_indicator, "/charts/export": self.export_chart,
+                "/panel/ack": self.ack_ui_command,
                 "/replay/start": self.start_replay, "/replay/step": self.step_replay, "/replay/stop": self.stop_replay,
                 "/indicators/catalog": self.catalog_entries, "/indicators/reload": self.reload_indicators,
                 "/alerts/create": self.create_alert, "/alerts/update": self.update_alert,
@@ -417,6 +495,7 @@ class ChartApp:
         self.opening[workspace] = task
 
     def workspace_closed(self, workspace: str) -> None:
+        self._fail_ui_acks(workspace)
         opening = self.opening.pop(workspace, None)
         if opening is not None:
             opening.cancel()
@@ -442,6 +521,10 @@ class ChartApp:
         logging.getLogger("talyx.chart").error("%s subscription failed", task.get_name(), exc_info=error)
 
     async def close(self) -> None:
+        for pending in list(self._ui_acks.values()):
+            if not pending["future"].done():
+                pending["future"].cancel()
+        self._ui_acks.clear()
         for _, task in self.platform_watches:
             task.cancel()
         for changes, task in self.platform_watches:

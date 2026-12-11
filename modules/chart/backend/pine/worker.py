@@ -19,11 +19,13 @@ A script that reads the chart's visible range gets its chart's in its params (``
 """
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -58,9 +60,24 @@ intrabars.quiet_empty_periods()  # at import, not in main(): the security childr
 
 
 def install_inputs() -> None:
-    """Two of PyneCore's inputs, as Chart takes them: a colour param in any of the forms above (an AI may write #F00),
-    and ``input.time`` described as a time (PyneCore's records an int input), so the settings offer a date and time."""
+    """Adapt PyneCore's inputs to Chart's JSON params: accept flexible colour formats (``#F00``, ``color.red``, CSS),
+    mark ``input.time`` as ``"time"``, and coerce ``Color`` / ``Enum`` overrides on bare ``input(...)`` too."""
+    call_input = script._Input.__call__
     color_input, time_input = script._Input.color.__func__, script._Input.time.__func__
+
+    def call_(self, defval, *args, _id: str = "", **kwargs):
+        if isinstance(defval, Color) and _id in script._old_input_values:
+            raw = script._old_input_values[_id]
+            if not isinstance(raw, Color):
+                script._old_input_values[_id] = Color(color_param(raw))
+        elif isinstance(defval, Enum) and _id in script._old_input_values:
+            raw = script._old_input_values[_id]
+            if not isinstance(raw, type(defval)):
+                script._old_input_values[_id] = type(defval)(raw)
+        value = call_input(self, defval, *args, _id=_id, **kwargs)
+        if isinstance(defval, Enum) and _id in script.inputs:
+            script.inputs[_id].input_type = "enum"
+        return value
 
     def color(cls, defval, *args, _id: str = "", **kwargs):
         if _id in script._old_input_values:
@@ -72,11 +89,29 @@ def install_inputs() -> None:
         script.inputs[_id].input_type = "time"
         return value
 
+    script._Input.__call__ = call_
     script._Input.color = classmethod(color)
     script._Input.time = classmethod(time_)
 
 
+def install_pynecore_fixes() -> None:
+    """Fix PyneCore 6.10.7 runtime defects that otherwise break valid Pine scripts in TALYX."""
+    # 1. PyneCore 6.10.7 defines polyline.style_* as empty LineEnum("") instead of line.style_* codes.
+    for attr in ("style_solid", "style_dashed", "style_dotted", "style_arrow_left", "style_arrow_right", "style_arrow_both"):
+        if hasattr(lib.line, attr) and hasattr(lib.polyline, attr):
+            setattr(lib.polyline, attr, getattr(lib.line, attr))
+    defaults = getattr(lib.polyline.new, "__defaults__", None)
+    if isinstance(defaults, tuple) and len(defaults) >= 7 and defaults[5] == "":
+        patched = list(defaults)
+        patched[5] = lib.line.style_solid
+        lib.polyline.new.__defaults__ = tuple(patched)
+    # 2. Isolate pynecore.types.na._bool_na per runner context so na_bool=True scripts never leak.
+    if "pynecore.types.na" not in runner_context._EXTRA_KEYS:
+        runner_context._EXTRA_KEYS["pynecore.types.na"] = ("_bool_na",)
+
+
 install_inputs()  # at import too: the security children run the script's inputs as well
+install_pynecore_fixes()
 
 _out = threading.Lock()
 _imports = threading.Lock()
@@ -265,27 +300,181 @@ def isolated(root: Path | None):
     ``utils.py`` never mix, two instances of one project never share module state);
     third-party packages stay shared."""
     with _imports:
+        importlib.invalidate_caches()
         before = set(sys.modules)
-        if root is not None:
-            sys.path.insert(0, str(root))
+        resolved_root = root.resolve() if root is not None else None
+        if resolved_root is not None:
+            sys.path.insert(0, str(resolved_root))
         try:
             yield
         finally:
-            if root is not None:
-                sys.path.remove(str(root))
+            if resolved_root is not None:
+                sys.path.remove(str(resolved_root))
                 for name in set(sys.modules) - before:
-                    origin = getattr(sys.modules[name], "__file__", None)
-                    if origin and Path(origin).resolve().is_relative_to(root):
-                        del sys.modules[name]
+                    mod = sys.modules.get(name)
+                    if mod is None:
+                        continue
+                    origin = getattr(mod, "__file__", None)
+                    if origin:
+                        try:
+                            if Path(origin).resolve().is_relative_to(resolved_root):
+                                del sys.modules[name]
+                                continue
+                        except OSError:
+                            pass
+                    mod_paths = getattr(mod, "__path__", None)
+                    if mod_paths:
+                        try:
+                            if any(Path(p).resolve().is_relative_to(resolved_root) for p in mod_paths):
+                                del sys.modules[name]
+                        except OSError:
+                            pass
 
 
-def script_line(error: BaseException, path: Path, root: Path | None) -> int | None:
+def script_line(error: BaseException, path: Path, root: Path | None) -> tuple[str | None, int | None]:
+    """Return ``(relative_file, line)`` for an error inside the indicator script or any module under ``root``."""
+    resolved_path = path.resolve()
+    resolved_root = root.resolve() if root is not None else None
+
+    def _match(filename: str | None) -> tuple[bool, str | None]:
+        if not filename:
+            return False, None
+        try:
+            candidate = Path(filename).resolve()
+        except OSError:
+            return False, None
+        if candidate == resolved_path:
+            if resolved_root is not None and candidate.is_relative_to(resolved_root):
+                return True, candidate.relative_to(resolved_root).as_posix()
+            return True, None
+        if resolved_root is not None and candidate.is_relative_to(resolved_root):
+            return True, candidate.relative_to(resolved_root).as_posix()
+        return False, None
+
     if isinstance(error, SyntaxError) and error.lineno:
-        return error.lineno
+        matched, rel = _match(error.filename)
+        return (rel if matched else None), error.lineno
     for frame in reversed(traceback.extract_tb(error.__traceback__)):
-        if Path(frame.filename).resolve() == path.resolve():
-            return frame.lineno
-    return None
+        matched, rel = _match(frame.filename)
+        if matched:
+            return rel, frame.lineno
+    return None, None
+
+
+def _scrub_json(value):
+    """Normalize non-finite floats (NaN/Inf) and PyneCore NA objects into JSON-safe ``None`` recursively."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, NA):
+        return None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _scrub_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_json(item) for item in value]
+    if isinstance(value, tuple):
+        return [_scrub_json(item) for item in value]
+    if isinstance(value, Color):
+        return viz.color_str(value)
+    if isinstance(value, Enum):
+        return _scrub_json(value.value)
+    return value
+
+
+_PYNE_RUNTIME_HINTS: tuple[tuple[type[BaseException], tuple[str, ...], str], ...] = (
+    (
+        TypeError,
+        (
+            "list indices must be integers or slices, not float",
+            "slice indices must be integers or None",
+            "'float' object cannot be interpreted as an integer",
+            "can't multiply sequence by non-int of type 'float'",
+        ),
+        "in @pyne files, Pine int and bare int(x) return float; "
+        "use array.get/array.set or `from builtins import int as py_int` / `builtins.int(x)`",
+    ),
+    (
+        TypeError,
+        (
+            "unsupported operand type(s) for -: 'float' and 'NoneType'",
+            "unsupported operand type(s) for -: 'NoneType' and 'float'",
+        ),
+        "PyneCore's float tolerance rewrites `x == None` / `x != None` to subtraction; use `x is None` / `x is not None`",
+    ),
+    (
+        TypeError,
+        (
+            "unsupported operand type(s) for -: 'str'",
+            "unsupported operand type(s) for -: 'tuple'",
+            "unsupported operand type(s) for -: 'Color'",
+            "not supported between instances of 'float' and 'datetime.timedelta'",
+        ),
+        "PyneCore's float tolerance rewrites `<`/`<=`/`>`/`>=` to `a - b`; "
+        "use `operator.lt`/`le`/`gt`/`ge` or compare numeric keys",
+    ),
+    (
+        TypeError,
+        ("safe_int() takes 1 positional argument", "safe_float() takes 1 positional argument"),
+        "bare `int()`/`float()` are rewritten to 1-arg safe_int/safe_float; use `builtins.int(...)` / `builtins.float(...)`",
+    ),
+    (
+        TypeError,
+        ("'NA' object is not iterable", "for //: 'NA'", "for ** or pow(): 'NA'", "unary +: 'NA'", "not 'NA'"),
+        "bare `na` (NA(None)) lacks some Python operators; initialize numeric vars with `na(float)` or guard with `nz(x, 0)`",
+    ),
+    (
+        AttributeError,
+        ("'str' object has no attribute 'value'",),
+        "PyneCore requires Color objects (`color.Color(\"#RRGGBB\")`, `color.rgb(...)`, `color.*`), "
+        "not raw hex strings, and `input.color(...)` for color inputs",
+    ),
+    (
+        IndexError,
+        ("Slice stop index out of range!", "Negative indices not supported in slice!"),
+        "direct subscripting on `pynecore.lib` attributes (e.g. `line.all[-1]`, `syminfo.ticker[:3]`) is rewritten as a Series; "
+        "assign to a local variable first (`items = line.all; items[-1]`)",
+    ),
+    (
+        TypeError,
+        ("missing 1 required positional argument", "required positional argument"),
+        "stateful/`ta.*` calls in class methods, dynamic callees (`fns[k](...)`), or forward-called capturing inner functions "
+        "in `main()` break PyneCore state injection; use module-level functions and explicit calls/params",
+    ),
+    (
+        SyntaxError,
+        ("assignment expression cannot be used in a comprehension iterable expression",),
+        "bind the comprehension iterable expression (containing `!=` or `if`/`or`) to a local variable before the comprehension",
+    ),
+    (
+        SyntaxError,
+        ("from __future__ imports must occur at the beginning of the file",),
+        "remove `from __future__ import annotations` when using `request.security*` or `@script.strategy`",
+    ),
+    (
+        ValueError,
+        ("cannot convert float NaN to integer",),
+        "guard missing values with `if not na(x):` or `nz(x, 0)` before converting to int",
+    ),
+    (
+        ModuleNotFoundError,
+        ("No module named '_pyne_script_",),
+        "returning a @udt from request.security() in a multi-file indicator cannot be unpickled; "
+        "return a plain tuple `(a, b, ...)` instead",
+    ),
+)
+
+
+def _format_script_error(error: BaseException, path: Path, root: Path | None) -> tuple[str, int | None, str | None]:
+    rel_file, line_no = script_line(error, path, root)
+    base_msg = f"{type(error).__name__}: {error}"
+    for exc_type, tokens, hint in _PYNE_RUNTIME_HINTS:
+        if isinstance(error, exc_type) and any(token in base_msg for token in tokens):
+            base_msg += f" (PyneCore hint: {hint})"
+            break
+    is_helper = rel_file is not None and root is not None and (root / rel_file).resolve() != path.resolve()
+    msg = f"{rel_file}: {base_msg}" if is_helper else base_msg
+    return msg[:2000], line_no, rel_file
 
 
 class Series:
@@ -338,7 +527,7 @@ class Instance(threading.Thread):
     def meta_record(self, meta) -> dict:
         """A meta record as sent: PyneCore's, with the script's na colours as ``NA_COLOR`` (PyneCore drops them like
         colours not given), and ``format`` its own, else the script's (Pine's format.inherit)."""
-        record = viz.serialize_meta(meta)
+        record = _scrub_json(viz.serialize_meta(meta))
         for field in META_COLORS:
             if isinstance(getattr(meta, field), NA):
                 record[field] = NA_COLOR
@@ -361,7 +550,7 @@ class Instance(threading.Thread):
             message["meta"] = [self.meta_record(meta) for meta in lib._plot_meta.values()]
             lib._plot_meta_new.clear()
         if any(module._registry for module in _DRAWING_MODULES) or self.drawings:
-            snapshot = viz.drawings_snapshot()
+            snapshot = _scrub_json(viz.drawings_snapshot())
             del snapshot["t"]
             drawings = {family: {item["id"]: item for item in items} for family, items in snapshot.items()}
             if op == "replace" or self.drawings is None:
@@ -551,11 +740,16 @@ class Instance(threading.Thread):
                     self.times.append(result[0].timestamp)
                     self.read_row(result[1])
         except BaseException as error:  # a script's error ends this instance only
+            if isinstance(error, MissingData):
+                msg = str(error)[:2000]
+                line_no, rel_file = None, None
+            else:
+                msg, line_no, rel_file = _format_script_error(error, self.path, self.root)
             emit({"id": self.instance_id, "op": "error",
                   "code": "missing_data" if isinstance(error, MissingData) else "script_error",
-                  "message": str(error)[:2000] if isinstance(error, MissingData)
-                  else f"{type(error).__name__}: {error}"[:2000],
-                  "line": script_line(error, self.path, self.root),
+                  "message": msg,
+                  "line": line_no,
+                  **({"errorFile": rel_file} if rel_file else {}),
                   **({"series": error.series} if isinstance(error, MissingData) and error.series else {})}, self)
         finally:
             bars.close()  # here, not when the collector gets to it in another thread: a run that stopped holds no lock
@@ -649,11 +843,14 @@ def describe(path: Path, root: Path | None) -> dict:
         # request.security reads history (``close[1]``) leaves its inputs there after that, and the next script described
         # in this process listed them as its own.
         script.inputs.clear()
-        declaration = import_script(path).main.script
+        try:
+            declaration = import_script(path).main.script
+        finally:
+            script.inputs.clear()
 
     def options(value):
         # An enum input without options offers every member (Pine's input.enum)
-        choices = value.options or (list(type(value.defval)) if value.input_type == "enum" else None)
+        choices = value.options or (list(type(value.defval)) if value.input_type == "enum" and isinstance(value.defval, Enum) else None)
         return [input_value(item) for item in choices] if choices else None
 
     def bound(value):
@@ -667,9 +864,222 @@ def describe(path: Path, root: Path | None) -> dict:
                         "tooltip": value.tooltip} for key, value in declaration.inputs.items()]}
 
 
+SMOKE_BARS = 260
+SMOKE_START_MS = 1_767_225_600_000  # 2026-01-01T00:00:00Z
+SMOKE_STEP_MS = 3_600_000           # 1h
+
+
+def _smoke_tf_ms(tf: str) -> int:
+    text = str(tf or "").strip()
+    if text.isdigit():
+        return max(60_000, int(text) * 60_000)
+    if len(text) >= 2 and text[:-1].isdigit():
+        n = max(1, int(text[:-1]))
+        unit = text[-1]
+        if unit in {"s", "S"}:
+            return n * 1_000
+        if unit == "m":
+            return n * 60_000
+        if unit in {"h", "H"}:
+            return n * 3_600_000
+        if unit in {"d", "D"}:
+            return n * 86_400_000
+        if unit in {"w", "W"}:
+            return n * 7 * 86_400_000
+        if unit == "M":
+            return n * 30 * 86_400_000
+    upper = text.upper()
+    if upper == "D":
+        return 86_400_000
+    if upper == "W":
+        return 7 * 86_400_000
+    if text == "M":
+        return 30 * 86_400_000
+    return SMOKE_STEP_MS
+
+
+def _smoke_rows_for_tf(base_rows: list[tuple[int, int, float, float, float, float, float]], tf: str) -> list[tuple[int, int, float, float, float, float, float]]:
+    step = _smoke_tf_ms(tf)
+    if step == SMOKE_STEP_MS:
+        return base_rows
+    if step < SMOKE_STEP_MS:
+        parts = min(12, max(2, SMOKE_STEP_MS // step))
+        sub_step = SMOKE_STEP_MS // parts
+        rows: list[tuple[int, int, float, float, float, float, float]] = []
+        for ts, _close_ts, o, h, lo, c, v in base_rows:
+            sub_v = v / parts
+            for idx in range(parts):
+                s_ts = ts + idx * sub_step
+                s_close = ts + (idx + 1) * sub_step if idx + 1 < parts else ts + SMOKE_STEP_MS
+                s_o = o + (c - o) * (idx / parts)
+                s_c = o + (c - o) * ((idx + 1) / parts)
+                s_h = h if idx == 0 else max(s_o, s_c)
+                s_l = lo if idx == parts - 1 else min(s_o, s_c)
+                rows.append((s_ts, s_close, s_o, s_h, s_l, s_c, sub_v))
+        return rows
+    buckets: list[tuple[int, int, float, float, float, float, float]] = []
+    for ts, _close_ts, o, h, lo, c, v in base_rows:
+        bucket_start = (ts // step) * step
+        if buckets and buckets[-1][0] == bucket_start:
+            b_start, _b_close, b_o, b_h, b_l, _b_c, b_v = buckets[-1]
+            buckets[-1] = (b_start, bucket_start + step, b_o, max(b_h, h), min(b_l, lo), c, b_v + v)
+        else:
+            buckets.append((bucket_start, bucket_start + step, o, h, lo, c, v))
+    # For long HTFs (e.g. D/W/M), prepend synthetic warmup bars before the chart window so HTF TA indicators warm up.
+    if buckets and len(buckets) < 40:
+        first_start, _first_close, first_o, _fh, _fl, _fc, _fv = buckets[0]
+        needed = 40 - len(buckets)
+        warmup: list[tuple[int, int, float, float, float, float, float]] = []
+        px = first_o
+        for back in range(needed, 0, -1):
+            w_start = first_start - back * step
+            w_o = max(10.0, px - math.sin(back * 0.25) * 1.4)
+            w_c = max(10.0, w_o + math.cos(back * 0.3) * 1.2)
+            w_h = max(w_o, w_c) + 1.1
+            w_l = max(5.0, min(w_o, w_c) - 1.1)
+            warmup.append((w_start, w_start + step, w_o, w_h, w_l, w_c, 12_000.0))
+            px = w_c
+        buckets = warmup + buckets
+    return buckets
+
+
+def smoke(path: Path, root: Path | None) -> dict:
+    """Run the script on ~260 synthetic 1h OHLCV bars + 1 forming tick (zero network, including local synthetic
+    request.security feeds, default param round-trip, and wire JSON verification)."""
+    times = [SMOKE_START_MS + index * SMOKE_STEP_MS for index in range(SMOKE_BARS)]
+    base_rows: list[tuple[int, int, float, float, float, float, float]] = []
+    price = 100.0
+    for index, ts in enumerate(times):
+        # Multi-swing wave + trend shifts so 200-bar ATR/MA, 50-bar pivots, BOS/CHoCH, and OB branches execute.
+        drift = math.sin(index * 0.08) * 1.6 + math.cos(index * 0.23) * 1.1 + (0.6 if (index // 45) % 2 == 0 else -0.55)
+        open_px = max(10.0, price)
+        close_px = max(10.0, open_px + drift)
+        high_px = max(open_px, close_px) + 0.8 + (index % 5) * 0.25
+        low_px = max(5.0, min(open_px, close_px) - 0.8 - (index % 4) * 0.25)
+        vol = 1000.0 + (index % 7) * 150.0
+        base_rows.append((ts, ts + SMOKE_STEP_MS, open_px, high_px, low_px, close_px, vol))
+        price = close_px
+    forming_ts = times[-1] + SMOKE_STEP_MS
+    forming_close = max(10.0, price + 0.4)
+    forming_row = (forming_ts, forming_ts + SMOKE_STEP_MS, price, max(price, forming_close) + 0.5,
+                   max(5.0, min(price, forming_close) - 0.5), forming_close, 450.0)
+
+    def synth_bars():
+        for ts, close_ts, open_px, high_px, low_px, close_px, vol in base_rows:
+            intrabars.closing(ts, close_ts)
+            yield OHLCV(timestamp=ts, open=open_px, high=high_px, low=low_px, close=close_px, volume=vol, is_closed=True)
+        yield LIVE_TRANSITION
+        f_ts, f_close_ts, f_o, f_h, f_l, f_c, f_v = forming_row
+        intrabars.closing(f_ts, f_close_ts)
+        yield OHLCV(timestamp=f_ts, open=f_o, high=f_h, low=f_l, close=f_c, volume=f_v, is_closed=False)
+
+    # Round-trip default params exactly like Chart's real attachment path (_with_default_params).
+    desc = describe(path, root)
+    smoke_inputs = {item["id"]: item["default"] for item in desc["inputs"] if item["default"] is not None}
+
+    syminfo = SymInfo(
+        prefix="SYNTH", description="Synthetic", ticker="TEST/USDT",
+        currency="USDT", basecurrency="TEST", period="60", type="crypto",
+        mintick=0.01, pricescale=100, pointvalue=1, mincontract=1,
+        opening_hours=[], session_starts=[], session_ends=[], timezone="UTC",
+    )
+    bars_gen = synth_bars()
+    visible.use(visible.Range({"bars": SMOKE_BARS + 1}, [*times, forming_ts]))
+    thread = threading.current_thread()
+    previous_need = getattr(thread, "need", None)
+    try:
+        with tempfile.TemporaryDirectory(prefix="talyx-smoke-", ignore_cleanup_errors=True) as smoke_dir:
+            smoke_path = Path(smoke_dir)
+            written: set[tuple[str, str]] = set()
+
+            def smoke_need(symbol: str, timeframe: str) -> None:
+                key = (symbol, timeframe)
+                if key in written:
+                    return
+                written.add(key)
+                rows = _smoke_rows_for_tf(base_rows, timeframe)
+                target = feed_file(smoke_path, symbol, timeframe)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                lines = [
+                    row_line("c", {"time": ts, "closeTime": close_ts, "open": o, "high": h, "low": lo, "close": c, "volume": v})
+                    for ts, close_ts, o, h, lo, c, v in rows
+                ]
+                write_text_atomic(target, "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+            thread.need = smoke_need
+            provider = TalyxFeed(config=TalyxFeedConfig(
+                directory=str(smoke_path), history_through=times[-1] + SMOKE_STEP_MS, replay=False,
+            ))
+            provider.history_ends_dataset = False
+            intrabars.serve(provider)
+            with isolated(root):
+                script.inputs.clear()
+                try:
+                    runner = ScriptRunner(
+                        path, bars_gen, syminfo, inputs=smoke_inputs, live=True,
+                        lossless_prices=True, lossless_volume=True,
+                        chart_provider_name="talyx", chart_provider_instance=provider,
+                        last_bar_time=forming_ts, last_bar_index=SMOKE_BARS,
+                    )
+                    modules = [runner.script_module, *(sys.modules[main.__module__] for _title, main
+                                                      in script._registered_libraries if main.__module__ in sys.modules)]
+                    for module in modules:
+                        for context in (getattr(module, "__security_contexts__", None) or {}).values():
+                            context["authoritative_observations"] = True
+                finally:
+                    script.inputs.clear()
+            seen_outputs: dict[str, bool] = {}  # output_id -> has any finite non-na value
+            drawings_summary: dict[str, int] = {}
+            bar_count = 0
+            run_it = runner.run_iter()
+            try:
+                for _bar, plot_data in run_it:
+                    bar_count += 1
+                    with runner_context.inside(runner._talyx_context):
+                        for key, raw_val in plot_data.items():
+                            if key.startswith(ALERT_CONDITION):
+                                continue
+                            val = number(raw_val)
+                            seen_outputs[key] = seen_outputs.get(key, False) or (val is not None)
+                        for key, raw_col in lib._viz_dyn.items():
+                            color_channel(raw_col, lib._plot_meta[key].kind)
+                        if lib._plot_meta_new:
+                            meta_records = [_scrub_json(viz.serialize_meta(meta)) for meta in lib._plot_meta.values()]
+                            json.dumps(meta_records, separators=(",", ":"), allow_nan=False)
+                            lib._plot_meta_new.clear()
+                with runner_context.inside(runner._talyx_context):
+                    meta_records = [_scrub_json(viz.serialize_meta(meta)) for meta in lib._plot_meta.values()]
+                    json.dumps(meta_records, separators=(",", ":"), allow_nan=False)
+                    if any(module._registry for module in _DRAWING_MODULES):
+                        snapshot = _scrub_json(viz.drawings_snapshot())
+                        snapshot.pop("t", None)
+                        json.dumps(snapshot, separators=(",", ":"), allow_nan=False)
+                        drawings_summary = {family: len(items) for family, items in snapshot.items() if items}
+            finally:
+                run_it.close()
+                bars_gen.close()
+            outputs = list(seen_outputs.keys())
+            all_na = [key for key, has_finite in seen_outputs.items() if not has_finite]
+            return {"bars": bar_count, "outputs": outputs, "allNaOutputs": all_na, "drawings": drawings_summary}
+    finally:
+        if previous_need is None:
+            if hasattr(thread, "need"):
+                delattr(thread, "need")
+        else:
+            thread.need = previous_need
+        bars_gen.close()
+        intrabars.serve(None)
+        visible.use(None)
+
+
 def main() -> None:
     global FEEDS
     sys.setswitchinterval(0.0005)
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
     lib.alertcondition = alertcondition  # before any script imports it
     visible.install()
     intrabars.install()
@@ -833,10 +1243,25 @@ def main() -> None:
                 try:
                     emit({"reply": req, "ok": describe(path, project_root)})
                 except BaseException as error:  # the script cannot load; say why
-                    emit({"reply": req, "error": f"{type(error).__name__}: {error}"[:2000],
-                          "line": script_line(error, path, project_root)})
+                    msg, line_no, rel_file = _format_script_error(error, path, project_root)
+                    emit({"reply": req, "error": msg, "line": line_no,
+                          **({"errorFile": rel_file} if rel_file else {})})
 
             threading.Thread(target=_run_describe, daemon=True, name=f"describe-{request_id}").start()
+        elif op == "smoke":
+            request_id = message["request"]
+            script_path = Path(message["path"])
+            root = Path(message["root"]).resolve() if message["root"] else None
+
+            def _run_smoke(req=request_id, path=script_path, project_root=root):
+                try:
+                    emit({"reply": req, "ok": smoke(path, project_root)})
+                except BaseException as error:  # runtime failure during synthetic smoke run
+                    msg, line_no, rel_file = _format_script_error(error, path, project_root)
+                    emit({"reply": req, "error": msg, "line": line_no,
+                          **({"errorFile": rel_file} if rel_file else {})})
+
+            threading.Thread(target=_run_smoke, daemon=True, name=f"smoke-{request_id}").start()
 
 
 if __name__ == "__main__":

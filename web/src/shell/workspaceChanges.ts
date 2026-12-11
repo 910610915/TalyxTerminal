@@ -36,18 +36,19 @@ export function change(workspace: WorkspaceState, patch: Partial<WorkspaceState>
 }
 
 /** After a save that captured the workspace at `captured` changes: later changes stay unsaved. */
-export function savedAt(workspace: WorkspaceState, captured: number, receipt: { snapshotId: string; revision: string; savedAt?: string }): WorkspaceState {
+export function savedAt(workspace: WorkspaceState, captured: number, receipt: { snapshotId: string; revision: string; savedAt?: string; name?: string }): WorkspaceState {
   return {
     ...workspace,
     snapshotId: receipt.snapshotId,
     snapshotRevision: receipt.revision,
+    ...(receipt.name !== undefined && workspace.changes === captured ? { name: receipt.name } : {}),
     ...(receipt.savedAt !== undefined ? { lastSavedAt: receipt.savedAt } : {}),
     savedChanges: captured,
   };
 }
 
-type Receipt = { snapshotId: string; revision: string; savedAt?: string };
-type RestoredSnapshot = { snapshotId: string | null; revision: string | null; savedAt?: string | null };
+type Receipt = { snapshotId: string; revision: string; savedAt?: string; name?: string };
+type RestoredSnapshot = { snapshotId: string | null; revision: string | null; savedAt?: string | null; name?: string | null };
 type Commit = (update: (latest: WorkspaceState) => WorkspaceState) => void;
 
 /** Key identifying a rolled-back save receipt so late async `saved` events for it are ignored. */
@@ -58,14 +59,14 @@ export function rolledBackKey(snapshotId: string, revision: string): string {
 /** Save: the platform writes the saved state, then each module persists what the save captured. When `rollback` is
     provided and any module save fails, the platform restores the prior snapshot (or removes an unfinished first-save
     snapshot) so disk layout and module state stay aligned while the workspace remains unsaved for retry. */
-export async function saveWorkspace(
+export async function saveWorkspace<R extends Receipt>(
   commit: Commit,
   captured: number,
-  write: () => Promise<Receipt>,
-  modulesSaved: (receipt: Receipt) => Promise<void>,
-  rollback?: (receipt: Receipt) => Promise<RestoredSnapshot>,
+  write: () => Promise<R>,
+  modulesSaved: (receipt: R) => Promise<void>,
+  rollback?: (receipt: R) => Promise<RestoredSnapshot>,
   rolledBack?: Set<string>,
-): Promise<Receipt> {
+): Promise<R> {
   const receipt = await write();
   rolledBack?.delete(rolledBackKey(receipt.snapshotId, receipt.revision));
   commit(latest => ({ ...latest, snapshotId: receipt.snapshotId, snapshotRevision: receipt.revision }));
@@ -81,6 +82,7 @@ export async function saveWorkspace(
           snapshotId: restored.snapshotId,
           snapshotRevision: restored.revision,
           lastSavedAt: restored.savedAt ?? null,
+          ...(restored.name != null ? { name: restored.name } : {}),
         }));
       }
     }

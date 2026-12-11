@@ -1,5 +1,6 @@
 """Small ranked snapshots for the home screen, shared by all windows."""
 import asyncio
+import re
 from datetime import UTC, date, datetime
 from math import isfinite
 from time import monotonic
@@ -7,6 +8,7 @@ from time import monotonic
 from talyx_sdk.i18n import t
 
 from .common import MarketError
+from .routing import in_worker
 from .sources.eastmoney import STOCK_SELECTION_URL
 
 
@@ -53,9 +55,13 @@ class HomeRankings:
         rows = []
         dates = []
         for item in records:
+            if not isinstance(item, dict):
+                continue
             symbol = item.get("SECUCODE", "")
+            name = item.get("SECURITY_NAME_ABBR")
             price, pct = number(item.get("NEW_PRICE")), number(item.get("CHANGE_RATE"))
-            if not symbol.endswith((".SH", ".SZ", ".BJ")) or not item.get("SECURITY_NAME_ABBR") or price is None or price <= 0 or pct is None:
+            if (not isinstance(symbol, str) or not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", symbol)
+                    or not isinstance(name, str) or not name.strip() or price is None or price <= 0 or pct is None):
                 continue
             try:
                 day = date.fromisoformat(item["MAX_TRADE_DATE"]).isoformat()
@@ -63,11 +69,29 @@ class HomeRankings:
                 continue
             dates.append(day)
             if pct > 0:
-                rows.append((day, {"symbol": symbol, "name": item["SECURITY_NAME_ABBR"], "price": price, "pct": pct}))
+                rows.append((day, {"symbol": symbol, "name": name.strip(), "price": price, "pct": pct}))
         if not dates:
             raise MarketError("source_unavailable", t("No data"), source_id="eastmoney")
         as_of = max(dates)
-        return {"asOf": as_of, "rows": sorted((r for day, r in rows if day == as_of), key=lambda r: (-r["pct"], r["symbol"]))}
+        current = sorted((r for day, r in rows if day == as_of), key=lambda r: (-r["pct"], r["symbol"]))
+        await in_worker(self._register_missing, current)
+        return {"asOf": as_of, "rows": current}
+
+    def _register_missing(self, rows):
+        # A new listing can reach the gainers before the daily exchange directory refresh.
+        mics = {"SH": "XSHG", "SZ": "XSHE", "BJ": "XBSE"}
+        missing = {}
+        for row in rows:
+            code = row["symbol"]
+            if self.market.identity.find_code("CN", code) or self.market.identity.code_holders("CN", code):
+                continue
+            missing[code] = {
+                "type": "listing", "market": "CN", "code": code, "name": row["name"],
+                "assetClass": "equity", "securityType": "common_stock", "currency": "CNY",
+                "mic": mics[code[-2:]], "calendarId": "XSHG",
+            }
+        if missing:
+            self.market.instruments.ingest(list(missing.values()), "eastmoney", names="fill")
 
     async def crypto(self):
         payload = await self.market.egress.json("okx", "https://www.okx.com/api/v5/market/tickers",

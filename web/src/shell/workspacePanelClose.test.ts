@@ -12,15 +12,29 @@ vi.mock("react", async original => ({
 
 afterEach(() => vi.unstubAllGlobals());
 
-it.each(["block", "confirm"])("public panel close reports a %s decision", async decision => {
+it("public panel close rejects block and unforced confirm with conflict without calling window.confirm, and allows forced confirm", async () => {
   vi.stubGlobal("location", { href: "http://localhost/" });
-  vi.stubGlobal("window", { confirm: () => false });
+  const confirmSpy = vi.fn(() => false);
+  vi.stubGlobal("window", { confirm: confirmSpy });
   const { useFramePanels } = await import("./workspaceFramePanels");
   const ref = { sessionId: "s", panelId: "p", mountId: "m" };
-  kernel.panels.set("p", { ref, instance: { prepareLeave: () => ({ decision, message: "Busy" }) } });
   const commit = vi.fn();
+
+  kernel.panels.set("p", { ref, instance: { prepareLeave: () => ({ decision: "block", message: "Busy" }) } });
   useFramePanels({ current: null as WorkspaceState | null }, commit, true, vi.fn());
-  const shell = (kernel as unknown as FrontendKernel).shell!;
-  await expect(shell.close(ref)).rejects.toMatchObject({ code: decision === "block" ? "conflict" : "cancelled" });
+  let shell = (kernel as unknown as FrontendKernel).shell!;
+  await expect(shell.close(ref)).rejects.toMatchObject({ code: "conflict", message: "Busy" });
+  await expect(shell.close(ref, { force: true })).rejects.toMatchObject({ code: "conflict", message: "Busy" });
   expect(commit).not.toHaveBeenCalled();
+
+  kernel.panels.set("p", { ref, instance: { prepareLeave: () => ({ decision: "confirm", message: "Unsaved draft" }) } });
+  useFramePanels({ current: null as WorkspaceState | null }, commit, true, vi.fn());
+  shell = (kernel as unknown as FrontendKernel).shell!;
+  await expect(shell.close(ref)).rejects.toMatchObject({ code: "conflict", message: "Unsaved draft" });
+  expect(confirmSpy).not.toHaveBeenCalled();
+  expect(commit).not.toHaveBeenCalled();
+
+  await expect(shell.close(ref, { force: true })).resolves.toBeUndefined();
+  expect(commit).toHaveBeenCalledOnce();
+  expect(confirmSpy).not.toHaveBeenCalled();
 });

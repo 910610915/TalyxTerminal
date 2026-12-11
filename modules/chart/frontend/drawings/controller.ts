@@ -130,8 +130,15 @@ export class DrawingController {
   }
 
   get selected(): string | null {
-    for (const layer of this.surface.layers()) if (layer.focus.selected) return layer.focus.selected;
+    for (const layer of this.surface.layers()) {
+      if (layer.focus.selected && layer.drawing(layer.focus.selected)) return layer.focus.selected;
+    }
     return null;
+  }
+
+  /** Whether a drawing tool is armed, a drawing is being placed, or an existing drawing is being dragged. */
+  isInteracting(): boolean {
+    return this.tool !== null || this.making !== null || this.drag !== null;
   }
 
   // ── pointer ───────────────────────────────────────────────────────────

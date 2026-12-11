@@ -246,6 +246,7 @@ export class PineDrawings implements ISeriesPrimitive<number> {
       ...this.set.lines.filter(line => !this.isLineTrimmed(line)).flatMap(line => [line.y1, line.y2]),
       ...this.set.boxes.filter(box => !this.isBoxTrimmed(box)).flatMap(box => [box.top, box.bottom]),
       ...this.set.labels.filter(label => !this.isLabelTrimmed(label)).map(label => label.y),
+      ...this.set.polylines.flatMap(polyline => polyline.points.map(point => point.price)),
     ].filter((price): price is number => price !== null);
     return prices.length ? { min: Math.min(...prices), max: Math.max(...prices) } : null;
   }
@@ -419,7 +420,7 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     const hasBg = Boolean(background && style !== "none" && style !== "text_outline");
     const text = pineColor(label.textcolor) ?? (hasBg ? contrastInk(background!) : this.textColor());
     context.font = `${size}px ${this.font}`;
-    const lines = label.text.split("\n"), textWidth = Math.max(...lines.map(line => context.measureText(line).width));
+    const lines = (label.text ?? "").split("\n"), textWidth = Math.max(...lines.map(line => context.measureText(line).width));
     const boxWidth = textWidth + 12, boxHeight = lines.length * (size + 3) + 6;
     const direction = style === "up" || label.yloc === "belowbar" ? 1 : style === "down" || label.yloc === "abovebar" ? -1 : 0;
     let left = x - boxWidth / 2, top = y - boxHeight / 2;

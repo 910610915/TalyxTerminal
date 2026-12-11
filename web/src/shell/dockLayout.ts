@@ -293,6 +293,67 @@ export function planFits(plan: DropPlan): boolean {
   return true;
 }
 
+/** Resize `groupId`'s share of its split branch (or the nearest ancestor matching `side`'s axis) to `ratio` (0–1).
+    Returns null when no resizable split branch exists for this group. */
+export function planResize(
+  current: SerializedDockview,
+  groupId: string,
+  ratio: number,
+  width: number,
+  height: number,
+  side?: Side,
+): SerializedDockview | null {
+  if (!(ratio > 0 && ratio < 1)) return null;
+  const layout = normalized(current, width, height);
+  const chain: Array<{ node: GridNode; parent: Branch; index: number; orientation: Orientation }> = [];
+  const walk = (node: GridNode, parent: Branch | null, index: number, orientation: Orientation): boolean => {
+    if (node.type === "leaf") {
+      if (leafData(node).id !== groupId) return false;
+      if (parent) chain.push({ node, parent, index, orientation });
+      return true;
+    }
+    const children = node.data as GridNode[];
+    for (let i = 0; i < children.length; i += 1) {
+      if (walk(children[i], node, i, parent ? orthogonal(orientation) : orientation)) {
+        if (parent) chain.push({ node, parent, index, orientation });
+        return true;
+      }
+    }
+    return false;
+  };
+  if (!walk(rootOf(layout), null, 0, layout.grid.orientation as Orientation)) return null;
+
+  const desiredAxis = side ? axisOf(side) : null;
+  const target = chain.find(entry => {
+    const visible = (entry.parent.data as GridNode[]).filter(shown);
+    return visible.length >= 2 && (!desiredAxis || entry.orientation === desiredAxis);
+  }) ?? chain.find(entry => (entry.parent.data as GridNode[]).filter(shown).length >= 2);
+  if (!target) return null;
+
+  const visible = (target.parent.data as GridNode[]).filter(shown);
+  const total = visible.reduce((sum, child) => sum + (child.size ?? 0), 0);
+  if (total <= 0) return null;
+
+  const minChild = target.orientation === "HORIZONTAL" ? DOCK_MIN.width : DOCK_MIN.height;
+  const others = visible.filter(child => child !== target.node);
+  const minTarget = total >= minChild * visible.length ? minChild : 1;
+  const maxTarget = total >= minChild * visible.length ? total - minChild * others.length : total - others.length;
+  const nextSize = Math.max(minTarget, Math.min(maxTarget, Math.round(total * ratio)));
+  const rest = total - nextSize;
+  const othersTotal = others.reduce((sum, child) => sum + (child.size ?? 0), 0);
+
+  target.node.size = nextSize;
+  let used = 0;
+  others.forEach((child, index) => {
+    const size = index === others.length - 1
+      ? rest - used
+      : Math.max(1, Math.round(othersTotal > 0 ? ((child.size ?? 0) / othersTotal) * rest : rest / others.length));
+    child.size = size;
+    used += size;
+  });
+  return normalized(layout, width, height);
+}
+
 /* ── Comparing arrangements ─────────────────────────────────────────────────────────────────────────────────── */
 
 /** The arrangement with sizes as shares of their branch, for telling a real rearrangement from the window being
@@ -327,7 +388,23 @@ export interface LayoutTile { module: string; x: number; y: number; w: number; h
 export interface LayoutSummary { tiles: LayoutTile[] }
 
 const MAX_TILES = 64;
-const share = (value: number) => Math.round(value * 10_000) / 10_000;
+const share = (value: number) => Math.max(0, Math.min(1, Math.round(value * 10_000) / 10_000));
+
+/** Each panel's groupId and normalized 0–1 bounding box in the dock. */
+export function panelRects(layout: SerializedDockview): Map<string, { groupId: string; rect: { x: number; y: number; w: number; h: number } }> {
+  const rects = groupRects(layout, 1, 1);
+  const result = new Map<string, { groupId: string; rect: { x: number; y: number; w: number; h: number } }>();
+  const visit = (node: GridNode) => {
+    if (node.type === "branch") { (node.data as GridNode[]).forEach(visit); return; }
+    const data = leafData(node);
+    const box = rects.get(data.id);
+    if (!box) return;
+    const normalizedRect = { x: share(box.x), y: share(box.y), w: share(box.width), h: share(box.height) };
+    for (const view of data.views) result.set(view, { groupId: data.id, rect: normalizedRect });
+  };
+  visit(rootOf(layout));
+  return result;
+}
 
 /** Each panel's module and its place in the workspace as shares (0–1) of its width and height; panels stacked in one
     group share its place, the one in front last. */

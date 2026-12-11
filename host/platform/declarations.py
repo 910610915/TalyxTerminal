@@ -131,6 +131,8 @@ class OpenInput(Model):
     name: str | None = None
     presentation: Json = None
     """What the window keeps for the workspace while it is open (its unsaved layout)."""
+    show: bool = True
+    """When a TALYX window is running, mount and bring this workspace to the front (skipped silently in headless runs)."""
 
 
 class OpenRecord(Model):
@@ -138,6 +140,42 @@ class OpenRecord(Model):
     name: str | None
     snapshotId: str | None
     presentation: Json = None
+    hasWindow: bool = False
+    unsaved: bool | None = None
+
+
+class FocusWorkspaceInput(Model):
+    workspaceId: WorkspaceRef
+    newWindow: bool = False
+    """Open the workspace in a separate desktop window instead of focusing it in the current window."""
+
+
+class FocusedWorkspace(Model):
+    workspaceId: str
+    hasWindow: bool
+
+
+class SaveCurrentInput(Model):
+    name: Annotated[str, Field(min_length=1, max_length=200)] | None = None
+    """Optional name to save under; omit to keep the current workspace's name."""
+
+
+class RenameWorkspaceInput(Model):
+    workspaceId: WorkspaceRef | None = None
+    """An open or saved workspace's id; defaults to the calling workspace when snapshotId is also omitted."""
+    snapshotId: str | None = None
+    """A saved workspace's snapshotId to rename in place."""
+    name: Annotated[str, Field(min_length=1, max_length=200)]
+    expectedRevision: str | None = None
+    """Optional saved revision to guard against concurrent edits."""
+
+
+class RenamedWorkspace(Model):
+    workspaceId: str
+    snapshotId: str | None
+    name: str
+    revision: str | None
+    savedAt: str | None
 
 
 class WorkspaceInput(Model):
@@ -219,6 +257,8 @@ class Shown(Model):
     workspaceId: WorkspaceRef
     moduleInstances: dict[str, int]
     """How many panels of each module the window holds."""
+    unsaved: bool | None = None
+    """Whether the workspace currently has unsaved layout or panel changes."""
 
 
 class WindowOf(Model):
@@ -302,6 +342,7 @@ class SaveInput(Model):
 class Saved(Model):
     snapshotId: str
     workspaceId: str
+    name: str
     savedAt: str
     revision: str
 
@@ -319,7 +360,7 @@ class RollbackSaveOutput(Model):
 
 
 class Copied(Saved):
-    name: str
+    pass
 
 
 class SnapshotId(Model):
@@ -351,14 +392,47 @@ class SavedList(Model):
 
 @module.action("workspace.open", effects=["write"], examples=[{"name": "Research"}])
 async def workspace_open(input: OpenInput, call) -> OpenRecord:
-    """Open a workspace: a new one, one by its workspaceId, or a saved one by snapshotId; the window shows it."""
-    return await s.HOST.workspaces.open(input.model_dump(exclude_unset=True))
+    """Open a workspace: a new one, one by its workspaceId, or a saved one by snapshotId; when a TALYX window is
+    running and show is true, mounts and focuses it automatically."""
+    payload = input.model_dump(exclude_unset=True)
+    payload.pop("show", None)
+    return await s.HOST.open_workspace(call.caller, payload, show=input.show)
 
 
 @module.action("workspace.list_open", effects=["read"], examples=[{}])
 async def workspace_list_open(input: Empty, call) -> list[OpenRecord]:
-    """Open workspaces, most recently opened last."""
+    """Open workspaces, most recently opened last, with window mount and unsaved status."""
     return s.HOST.workspaces.list_open()
+
+
+@module.action("workspace.focus", effects=["write"], examples=[{"workspaceId": "research"}],
+               errors=["ui_required", "target_gone", "unavailable"])
+async def workspace_focus(input: FocusWorkspaceInput, call) -> FocusedWorkspace:
+    """Mount and bring an open workspace to the foreground (or open it in a new desktop window) and wait until its
+    workspace frame is ready for panel actions."""
+    return await s.HOST.focus_workspace(call.caller, input.workspaceId, new_window=input.newWindow)
+
+
+@module.action("workspace.register_shell", effects=["write"], callers=["user"])
+async def workspace_register_shell(input: Empty, call) -> Empty:
+    """(The shell host window) register this bridge session as a live top-level window that can mount workspaces."""
+    s.HOST.register_shell(call.caller["session"])
+    return {}
+
+
+@module.action("workspace.save_current", effects=["write"], examples=[{}, {"name": "Research"}],
+               errors=["ui_required", "conflict", "already_exists", "invalid_input", "too_large", "unavailable"])
+async def workspace_save_current(input: SaveCurrentInput, call) -> Saved:
+    """Save the calling workspace through its live window (flushing panel state and persisting module data) without
+    passing raw Dockview layout JSON."""
+    return await s.HOST.save_current_workspace(call.caller, input.model_dump(exclude_none=True))
+
+
+@module.action("workspace.rename", effects=["write"], examples=[{"name": "Research v2"}, {"snapshotId": "saved-research", "name": "Research v2"}],
+               errors=["not_found", "target_gone", "conflict", "already_exists", "invalid_input", "unavailable"])
+async def workspace_rename(input: RenameWorkspaceInput, call) -> RenamedWorkspace:
+    """Rename a saved workspace in place on disk or rename an open unsaved workspace in memory and its tab."""
+    return await s.HOST.rename_workspace(call.caller, input.model_dump(exclude_none=True))
 
 
 @module.action("workspace.close", effects=["write", "delete"], examples=[{"workspaceId": "research"}])
@@ -392,7 +466,7 @@ async def workspace_set_folder(input: SetFolderInput, call) -> FolderOutput:
 @module.action("workspace.shown", effects=["write"], callers=["user"])
 async def workspace_shown(input: Shown, call) -> Empty:
     """(The window) which open workspace this window shows and how many panels of each module it holds."""
-    s.HOST.workspaces.show(call.caller["session"], input.workspaceId, input.moduleInstances)
+    s.HOST.workspaces.show(call.caller["session"], input.workspaceId, input.moduleInstances, input.unsaved)
     return {}
 
 
@@ -476,21 +550,81 @@ async def activity_stop(input: ActivityStop, call) -> Empty:
 
 # ── panels: the window's ─────────────────────────────────────────────────────
 
+PanelDirection = Literal["left", "right", "top", "bottom", "within"]
+
+
+class PanelPosition(Model):
+    referencePanelId: Annotated[str, Field(min_length=1)] | None = None
+    """Optional panel id to position relative to; omit with a side direction to dock along the outer workspace edge."""
+    direction: PanelDirection
+
+
+class PanelRect(Model):
+    x: Annotated[float, Field(ge=0, le=1)]
+    y: Annotated[float, Field(ge=0, le=1)]
+    w: Annotated[float, Field(ge=0, le=1)]
+    h: Annotated[float, Field(ge=0, le=1)]
+
+
 class PanelOpen(Model):
     type: str = Field(description="module.panel")
     state: Json = None
+    position: PanelPosition | None = None
+
+
+class PanelOpenTarget(PanelTarget):
+    position: PanelPosition | None = None
+    reuse: bool = True
+    """When true (default), reuse an existing panel showing this target; set false to open a new panel."""
 
 
 class PanelId(Model):
     panelId: Annotated[str, Field(min_length=1)]
 
 
+class PanelCloseInput(PanelId):
+    force: bool = False
+    """Close even if the panel reports unsaved changes (hard busy guards still refuse with conflict)."""
+
+
+class PanelCaptureInput(PanelId):
+    activate: bool = False
+    """Bring the workspace window to the foreground and activate the panel tab before capturing."""
+
+
+class PanelArrangeInput(Model):
+    panelId: Annotated[str, Field(min_length=1)]
+    op: Literal["move", "resize", "maximize", "restore"]
+    referencePanelId: Annotated[str, Field(min_length=1)] | None = None
+    """For op='move': target panel to dock relative to; omit with a side direction to dock along the outer edge."""
+    direction: PanelDirection | None = None
+    """For op='move': 'left'|'right'|'top'|'bottom'|'within'. For op='resize': optional split axis hint."""
+    ratio: Annotated[float, Field(gt=0.05, lt=0.95)] | None = None
+    """For op='resize': target share (0.05-0.95) of the parent split along its axis."""
+
+    @model_validator(mode="after")
+    def validate_op_fields(self):
+        if self.op == "move":
+            if self.direction is None:
+                raise ValueError("direction is required when op is 'move'")
+            if self.direction == "within" and self.referencePanelId is None:
+                raise ValueError("referencePanelId is required when direction is 'within'")
+        elif self.op == "resize" and self.ratio is None:
+            raise ValueError("ratio is required when op is 'resize'")
+        return self
+
+
 class Panel(Model):
     panelId: str
     type: str
     """module.panel"""
+    title: str
     active: bool
     visible: bool
+    groupId: str
+    rect: PanelRect | None = None
+    """Normalized 0-1 bounding box of the panel's group inside the workspace dock."""
+    maximized: bool
     view: Json = None
     """What the panel reports it shows (its module's own words), if it reports anything."""
 
@@ -507,41 +641,61 @@ class PanelCapture(Model):
 
 @module.action("panels.capture", effects=["read"], examples=[{"panelId": "panel-1"}],
                errors=["ui_required", "target_gone", "unavailable"])
-async def panels_capture(input: PanelId, call) -> PanelCapture:
-    """Capture a laid-out panel in its desktop workspace window. Returns a PNG file reference kept for 24 hours."""
-    return await s.HOST.window_call(call.caller, "capture_panel", input.model_dump())
+async def panels_capture(input: PanelCaptureInput, call) -> PanelCapture:
+    """Capture a laid-out panel in its desktop workspace window. Set activate=true to bring the workspace and panel
+    tab to the front first. Returns a PNG file reference kept for 24 hours."""
+    return await s.HOST.capture_panel(call.caller, input.model_dump(exclude_unset=True))
 
 
-@module.action("panels.open", effects=["write"], examples=[{"type": "example.main"}])
+@module.action("panels.open", effects=["write"], examples=[{"type": "example.main"}],
+               errors=["ui_required", "unknown_capability", "permission_denied", "target_gone", "unavailable"])
 async def panels_open(input: PanelOpen, call) -> PanelId:
     """To open a module, call platform.panels.open with {"type": "module.panel"} using the exact type listed below.
+    Optionally pass position {referencePanelId?, direction} to control dock placement.
     For a particular object, use platform.panels.open_target with module, panelType (the part after the dot)
     and the object's openTarget objectId."""
     return await s.HOST.window_call(call.caller, "open_panel", input.model_dump(exclude_unset=True))
 
 
-@module.action("panels.open_target", effects=["write"], examples=[{"module": "example", "panelType": "main", "objectId": "item-1"}])
-async def panels_open_target(input: PanelTarget, call) -> PanelId:
-    """Open an object in its module's panel (an open target, such as one object of that module)."""
-    return await s.HOST.window_call(call.caller, "open_target", input.model_dump())
+@module.action("panels.open_target", effects=["write"], examples=[{"module": "example", "panelType": "main", "objectId": "item-1"}],
+               errors=["ui_required", "invalid_input", "target_gone", "unavailable"])
+async def panels_open_target(input: PanelOpenTarget, call) -> PanelId:
+    """Open an object in its module's panel (an open target, such as one object of that module). Set reuse=false
+    and/or position to open a fresh panel at a specific dock placement."""
+    return await s.HOST.window_call(call.caller, "open_target", input.model_dump(exclude_unset=True))
 
 
-@module.action("panels.activate", effects=["write"], examples=[{"panelId": "panel-1"}])
+@module.action("panels.activate", effects=["write"], examples=[{"panelId": "panel-1"}],
+               errors=["ui_required", "target_gone", "unavailable"])
 async def panels_activate(input: PanelId, call) -> Empty:
     """Bring a panel of the workspace's window to the front."""
     return await s.HOST.window_call(call.caller, "activate_panel", input.model_dump())
 
 
-@module.action("panels.close", effects=["write"], errors=["conflict", "cancelled", "target_gone"], examples=[{"panelId": "panel-1"}])
-async def panels_close(input: PanelId, call) -> Empty:
-    """Close a panel in the workspace window. A busy panel can refuse with conflict; declining its confirmation
-    returns cancelled. The panel stays open in both cases."""
-    return await s.HOST.window_call(call.caller, "close_panel", input.model_dump())
+@module.action("panels.arrange", effects=["write"],
+               examples=[
+                   {"panelId": "panel-1", "op": "move", "referencePanelId": "panel-2", "direction": "right"},
+                   {"panelId": "panel-1", "op": "resize", "ratio": 0.6},
+                   {"panelId": "panel-1", "op": "maximize"},
+                   {"panelId": "panel-1", "op": "restore"},
+               ],
+               errors=["ui_required", "target_gone", "invalid_input", "unavailable"])
+async def panels_arrange(input: PanelArrangeInput, call) -> Panel:
+    """Rearrange a panel in the workspace dock: move relative to another panel or workspace edge, resize its split
+    ratio, or maximize/restore its group."""
+    return await s.HOST.window_call(call.caller, "arrange_panel", input.model_dump(exclude_none=True))
 
 
-@module.action("panels.list", effects=["read"], examples=[{}])
+@module.action("panels.close", effects=["write"], errors=["ui_required", "conflict", "target_gone", "unavailable"], examples=[{"panelId": "panel-1"}])
+async def panels_close(input: PanelCloseInput, call) -> Empty:
+    """Close a panel in the workspace window. A busy panel refuses with conflict; a panel with unsaved changes
+    refuses with conflict unless force is true."""
+    return await s.HOST.window_call(call.caller, "close_panel", input.model_dump(exclude_unset=True))
+
+
+@module.action("panels.list", effects=["read"], examples=[{}], errors=["ui_required", "unavailable"])
 async def panels_list(input: Empty, call) -> Panels:
-    """Panels in the workspace's window, with what each reports it shows."""
+    """Panels in the workspace's window, with title, dock group/rect, maximized state, and what each reports it shows."""
     return await s.HOST.window_call(call.caller, "list_panels", {})
 
 
@@ -1223,10 +1377,61 @@ async def ai_call(input: AICall, call) -> AICallResult:
     return await s.HOST.ai.call(call.caller, input.model_dump())
 
 
+class ExternalWorkspaceEndpoint(Model):
+    workspaceId: str
+    name: str | None
+    url: str
+
+
+class ExternalSession(Model):
+    sessionId: str
+    client: str
+    clientVersion: str | None = None
+    mode: Literal["unified", "locked"]
+    workspaceId: str | None = None
+    workspaceName: str | None = None
+    workspaceOpen: bool
+    connectedAt: str
+    lastActiveAt: str
+
+
+class ExternalStatus(Model):
+    port: int
+    unifiedUrl: str
+    jsonConfig: str
+    stdioCommand: str
+    stdioArgs: list[str]
+    stdioJsonConfig: str
+    workspaces: list[ExternalWorkspaceEndpoint]
+    sessions: list[ExternalSession]
+
+
+class ExternalDisconnectInput(Model):
+    sessionId: Annotated[str, Field(min_length=1, max_length=200)]
+
+
+class ExternalDisconnectOutput(Model):
+    sessionId: str
+    disconnected: bool
+
+
 @module.action("ai.calls", effects=["read"], examples=[{"limit": 10}])
 async def ai_calls(input: CallsInput, call) -> list[CallRecord]:
     """Recent recorded calls by AI and running code."""
     return s.HOST.calls.recent(input.workspaceId, input.limit)
+
+
+@module.action("ai.external_status", effects=["read"], callers=["user"])
+async def ai_external_status(input: Empty, call) -> ExternalStatus:
+    """External MCP connection addresses, setup snippets, and active sessions."""
+    return await s.HOST.mcp.external_status()
+
+
+@module.action("ai.external_disconnect", effects=["write"], callers=["user"])
+async def ai_external_disconnect(input: ExternalDisconnectInput, call) -> ExternalDisconnectOutput:
+    """Terminate an active external MCP session immediately."""
+    disconnected = await s.HOST.mcp.disconnect_session(input.sessionId)
+    return {"sessionId": input.sessionId, "disconnected": disconnected}
 
 
 class ChangeCalls(Model):

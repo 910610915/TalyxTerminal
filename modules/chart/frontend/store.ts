@@ -3,13 +3,15 @@
 import { createStore } from "zustand/vanilla";
 import { useStore as useZustand } from "zustand";
 import type { ErrorValue, ModuleContext, Subscription } from "@talyx/sdk";
+import { t } from "./i18n";
 import { onPageVisible, post, reconnectDelay, subscribeChart, subscribeWorkspace } from "./api";
+import { ARRANGEMENTS } from "./chart/layouts";
 import { ChartFeed } from "./feed";
 import type { Magnet } from "./drawings/controller";
 import { clampMagnetRange, DEFAULT_STRONG_RANGE, DEFAULT_WEAK_RANGE, MAX_MAGNET_RANGE } from "./drawings/magnet";
 import type { OverlayType } from "./drawings/registry";
 import { PRICE_PANE } from "./wire";
-import type { Alert, AlertDefaults, CatalogEntry, ChartItem, ChartState, Command, Fired, Health, IndicatorRef, MarketProblem, MarketState, Template, Watchlist, WorkspaceItem } from "./wire";
+import type { Alert, AlertDefaults, CatalogEntry, ChartItem, ChartState, Command, Fired, Health, IndicatorRef, MarketProblem, MarketState, PanelCommand, Template, Watchlist, WorkspaceItem } from "./wire";
 import type { ContractTypes as MarketTypes } from "../../market/public/ts/types";
 
 export interface InstrumentCapabilities {
@@ -295,6 +297,158 @@ const openPromises = new Map<string, Promise<unknown>>();
 /** Most recent unresolved open/commit failure per chart, propagated by `settleCharts` so `prepareSave()` never silently saves stale revisions. */
 const lastSyncErrors = new Map<string, Error>();
 
+export type NavigateCommand = Extract<ChartItem, { type: "navigate" }>;
+export type PanelCommander = (command: PanelCommand) => Promise<Record<string, unknown>>;
+export type ChartNavigator = (command: NavigateCommand) => Promise<Record<string, unknown>>;
+
+interface PanelCommanderEntry {
+  handler: PanelCommander;
+  isActive?: () => boolean;
+}
+
+const panelCommanders = new Map<string, PanelCommanderEntry>();
+const chartNavigators = new Map<string, ChartNavigator>();
+const panelEmptyHandlers = new Map<string, () => void>();
+const handledPanelCommands = new Set<string>();
+const MAX_HANDLED_PANEL_COMMANDS = 256;
+
+export function registerPanelCommander(
+  panelId: string,
+  handler: PanelCommander,
+  isActive?: () => boolean,
+): () => void {
+  const entry: PanelCommanderEntry = { handler, isActive };
+  panelCommanders.set(panelId, entry);
+  return () => { if (panelCommanders.get(panelId) === entry) panelCommanders.delete(panelId); };
+}
+
+function defaultPanelCommanderId(): string | undefined {
+  for (const [panelId, entry] of panelCommanders) {
+    if (entry.isActive?.()) return panelId;
+  }
+  return panelCommanders.keys().next().value;
+}
+
+function markPanelCommandHandled(requestId: string): boolean {
+  if (handledPanelCommands.has(requestId)) return false;
+  handledPanelCommands.add(requestId);
+  if (handledPanelCommands.size > MAX_HANDLED_PANEL_COMMANDS) {
+    const oldest = handledPanelCommands.values().next().value;
+    if (oldest !== undefined) handledPanelCommands.delete(oldest);
+  }
+  return true;
+}
+
+export function registerChartNavigator(chartId: string, handler: ChartNavigator): () => void {
+  chartNavigators.set(chartId, handler);
+  return () => { if (chartNavigators.get(chartId) === handler) chartNavigators.delete(chartId); };
+}
+
+export function registerPanelEmptyHandler(panelId: string, handler: () => void): () => void {
+  panelEmptyHandlers.set(panelId, handler);
+  return () => { if (panelEmptyHandlers.get(panelId) === handler) panelEmptyHandlers.delete(panelId); };
+}
+
+function errorCodeOf(error: unknown): string {
+  const code = (error as { code?: unknown })?.code;
+  return typeof code === "string" && code ? code : "unavailable";
+}
+
+function dispatchChartNavigation(ctx: ModuleContext, chartId: string, item: NavigateCommand): void {
+  const handler = chartNavigators.get(chartId);
+  if (!handler) {
+    void post(ctx, "/panel/ack", {
+      requestId: item.requestId,
+      ok: false,
+      errorCode: "ui_required",
+      errorMessage: t("Chart {chartId} view is not ready", { chartId }),
+    }).catch(() => undefined);
+    return;
+  }
+  void Promise.resolve()
+    .then(() => handler(item))
+    .then(
+      result => post(ctx, "/panel/ack", { requestId: item.requestId, ok: true, result }),
+      error => post(ctx, "/panel/ack", {
+        requestId: item.requestId,
+        ok: false,
+        errorCode: errorCodeOf(error),
+        errorMessage: message(error),
+      }),
+    )
+    .catch(() => undefined);
+}
+
+export function dispatchPanelCommand(ctx: ModuleContext, requestId: string, command: PanelCommand): void {
+  if (!markPanelCommandHandled(requestId)) {
+    void post(ctx, "/panel/ack", { requestId, ok: false, ignored: true }).catch(() => undefined);
+    return;
+  }
+  const targetId = command.panelId ?? defaultPanelCommanderId();
+  const entry = targetId ? panelCommanders.get(targetId) : undefined;
+  if (!entry) {
+    void post(ctx, "/panel/ack", {
+      requestId,
+      ok: false,
+      ignored: true,
+      errorCode: command.panelId ? "not_found" : "ui_required",
+      errorMessage: command.panelId
+        ? t("No Chart panel {panelId} is mounted", { panelId: command.panelId })
+        : t("No Chart panel is mounted in this workspace"),
+    }).catch(() => undefined);
+    return;
+  }
+  void Promise.resolve()
+    .then(() => entry.handler(command))
+    .then(
+      result => post(ctx, "/panel/ack", { requestId, ok: true, result }),
+      error => post(ctx, "/panel/ack", {
+        requestId,
+        ok: false,
+        errorCode: errorCodeOf(error),
+        errorMessage: message(error),
+      }),
+    )
+    .catch(() => undefined);
+}
+
+export function removeChartFromPanels(chartId: string): void {
+  closeChart(chartId);
+  const state = store.getState();
+  const emptyPanels: string[] = [];
+  for (const [panelId, layout] of Object.entries(state.layouts)) {
+    if (!layout.charts.includes(chartId)) continue;
+    const remaining = layout.charts.filter(id => id !== chartId);
+    if (remaining.length === 0) {
+      setLayout(panelId, current => {
+        const { lockedCharts: _dropped, ...rest } = current;
+        return { ...rest, charts: [], active: "" };
+      });
+      emptyPanels.push(panelId);
+      continue;
+    }
+    const nextArr = ARRANGEMENTS.find(item => item.count === remaining.length) ?? ARRANGEMENTS[0];
+    setLayout(panelId, current => {
+      const { lockedCharts: previousLocked, ...rest } = current;
+      const lockedCharts = previousLocked
+        ? Object.fromEntries(Object.entries(previousLocked).filter(([id, locked]) => locked && id !== chartId))
+        : null;
+      return {
+        ...rest,
+        arrangement: nextArr.id,
+        charts: remaining,
+        active: remaining.includes(current.active) ? current.active : remaining[0],
+        ...(lockedCharts && Object.keys(lockedCharts).length ? { lockedCharts } : {}),
+      };
+    });
+    const ui = store.getState().ui[panelId];
+    if (ui?.replayPick === chartId) setUi(panelId, { replayPick: null });
+  }
+  for (const panelId of emptyPanels) {
+    panelEmptyHandlers.get(panelId)?.();
+  }
+}
+
 function disposeStreamHandle(handle: ChartStreamHandle | undefined): void {
   if (!handle) return;
   handle.closed = true;
@@ -352,7 +506,7 @@ function openStream(ctx: ModuleContext, chartId: string): void {
       item => {
         if (handle.closed || streams.get(chartId) !== handle) return;
         handle.attempt = 0;
-        receive(chartId, item);
+        receive(ctx, chartId, item);
       },
       onDrop,
     ).then(
@@ -469,9 +623,13 @@ export function closeChart(chartId: string): void {
   store.setState(state => { const charts = { ...state.charts }; delete charts[chartId]; return { charts }; });
 }
 
-function receive(chartId: string, item: ChartItem): void {
+function receive(ctx: ModuleContext, chartId: string, item: ChartItem): void {
   const entry = store.getState().charts[chartId];
   if (!entry) return;
+  if (item.type === "navigate") {
+    dispatchChartNavigation(ctx, chartId, item);
+    return;
+  }
   // What the stream sends before the document of the series shown now belongs to the old series (see ChartFeed.current).
   if (item.type === "document") entry.feed.streamReached(item.revision);
   else if (item.type !== "replay" && !entry.feed.current) return;
@@ -800,6 +958,8 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
         holder.streamAttempt = 0;
         if (store.getState().workspaceError) store.setState({ workspaceError: null });
         if (item.type === "catalog") void refreshCatalog(ctx).catch(failed);
+        else if (item.type === "panel_command") dispatchPanelCommand(ctx, item.requestId, item.command);
+        else if (item.type === "chart_removed") removeChartFromPanels(item.chartId);
         else takeWorkspace(item, listeners);
       }, error => {
         if (holder.closed) return;
@@ -929,7 +1089,7 @@ const byId = <T extends { id: string }>(items: T[]) => Object.fromEntries(items.
 type Keyed = "alerts" | "templates";
 const COLLECTIONS: Record<string, Keyed> = { alert: "alerts", template: "templates" };
 
-function takeWorkspace(item: Exclude<WorkspaceItem, { type: "catalog" }>, listeners: Set<ChartChanged>): void {
+function takeWorkspace(item: Exclude<WorkspaceItem, { type: "catalog" | "panel_command" | "chart_removed" }>, listeners: Set<ChartChanged>): void {
   switch (item.type) {
     case "snapshot": store.setState({ alerts: byId(item.alerts), templates: byId(item.templates), alertDefaults: item.alertDefaults, health: item.health }); return;
     case "health": store.setState({ health: { pine: item.pine, alertStore: item.alertStore } }); return;

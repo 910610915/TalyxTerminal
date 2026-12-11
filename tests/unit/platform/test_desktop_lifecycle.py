@@ -801,3 +801,163 @@ def test_capture_handles_fractional_zoom_and_dpi_boundaries():
     assert desktop_capture.rects_close([961.65, 600.75, 0.0, 48.0, 961.65, 600.75], [961.65, 600.75, 0.2, 48.1, 961.65, 600.75])
     assert not desktop_capture.rects_close([961.65, 600.75, 0.0, 48.0, 961.65, 600.75], [961.65, 600.75, 10.0, 48.0, 961.65, 600.75])
     assert not desktop_capture.rects_close([961.65, 600.75, 0.0, 48.0, 961.65, 600.75], None)
+
+
+def test_invalidate_stale_web_cache_clears_only_http_caches_and_retries_on_error(monkeypatch, tmp_path):
+    """Startup cache invalidation deletes only WebView2 HTTP/code caches on dist build changes,
+    preserves Local/Session Storage & IndexedDB, and leaves the stamp untouched on OSError so next launch retries."""
+    profile = tmp_path / "desktop"
+    dist_dir = tmp_path / "web_dist"
+    stamp_file = profile / desktop_app.WEB_CACHE_STAMP_NAME
+
+    cache_dir = profile / "EBWebView" / "Default" / "Cache"
+    code_cache_dir = profile / "EBWebView" / "Default" / "Code Cache"
+    local_storage = profile / "EBWebView" / "Default" / "Local Storage" / "leveldb"
+    session_storage = profile / "EBWebView" / "Default" / "Session Storage"
+    indexed_db = profile / "EBWebView" / "Default" / "IndexedDB"
+
+    def populate_profile() -> None:
+        (cache_dir / "Cache_Data").mkdir(parents=True, exist_ok=True)
+        (cache_dir / "Cache_Data" / "data_0").write_bytes(b"stale-http")
+        (code_cache_dir / "js").mkdir(parents=True, exist_ok=True)
+        (code_cache_dir / "js" / "index").write_bytes(b"stale-js")
+        local_storage.mkdir(parents=True, exist_ok=True)
+        (local_storage / "000001.ldb").write_bytes(b"user-local")
+        session_storage.mkdir(parents=True, exist_ok=True)
+        (session_storage / "000001.log").write_bytes(b"user-session")
+        indexed_db.mkdir(parents=True, exist_ok=True)
+        (indexed_db / "user.db").write_bytes(b"user-idb")
+
+    populate_profile()
+
+    # Without built web/dist/index.html (dev mode): do nothing.
+    assert desktop_app.frontend_build_stamp(dist_dir) is None
+    assert desktop_app.invalidate_stale_web_cache(profile, dist_dir) is False
+    assert (cache_dir / "Cache_Data" / "data_0").is_file()
+    assert not stamp_file.exists()
+
+    # Built dist without prior stamp (<= v0.3.3 upgrade): clear only HTTP caches and write stamp.
+    (dist_dir / "shared").mkdir(parents=True)
+    (dist_dir / "entries").mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<html>v1</html>", encoding="utf-8")
+    (dist_dir / "shared" / "0-11111111.js").write_text("export default 1;", encoding="utf-8")
+    (dist_dir / "entries" / "market-22222222.js").write_text("export const m = 1;", encoding="utf-8")
+
+    stamp_v1 = desktop_app.frontend_build_stamp(dist_dir)
+    assert stamp_v1 is not None
+    assert desktop_app.invalidate_stale_web_cache(profile, dist_dir) is True
+    assert not cache_dir.exists()
+    assert not code_cache_dir.exists()
+    assert (local_storage / "000001.ldb").read_bytes() == b"user-local"
+    assert (session_storage / "000001.log").read_bytes() == b"user-session"
+    assert (indexed_db / "user.db").read_bytes() == b"user-idb"
+    assert stamp_file.read_text(encoding="utf-8").strip() == stamp_v1
+
+    # Same build stamp on next startup: keep newly built cache untouched.
+    (cache_dir / "Cache_Data").mkdir(parents=True, exist_ok=True)
+    (cache_dir / "Cache_Data" / "fresh").write_bytes(b"fresh-v1")
+    assert desktop_app.invalidate_stale_web_cache(profile, dist_dir) is False
+    assert (cache_dir / "Cache_Data" / "fresh").read_bytes() == b"fresh-v1"
+
+    # Build change + OSError during deletion: stamp stays at v1 so next startup retries.
+    (dist_dir / "entries" / "market-33333333.js").write_text("export const m = 2;", encoding="utf-8")
+    (code_cache_dir / "js").mkdir(parents=True, exist_ok=True)
+    (code_cache_dir / "js" / "v1").write_bytes(b"v1-code")
+    stamp_v2 = desktop_app.frontend_build_stamp(dist_dir)
+    assert stamp_v2 != stamp_v1
+
+    real_rmtree = desktop_app.shutil.rmtree
+
+    def flaky_rmtree(path, *args, **kwargs):
+        if Path(path) == code_cache_dir:
+            raise PermissionError("locked by antivirus")
+        return real_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(desktop_app.shutil, "rmtree", flaky_rmtree)
+        assert desktop_app.invalidate_stale_web_cache(profile, dist_dir) is False
+    assert stamp_file.read_text(encoding="utf-8").strip() == stamp_v1
+    assert code_cache_dir.exists()
+
+    # Next startup without lock succeeds, clears remaining cache, and writes v2 stamp.
+    assert desktop_app.invalidate_stale_web_cache(profile, dist_dir) is True
+    assert not code_cache_dir.exists()
+    assert stamp_file.read_text(encoding="utf-8").strip() == stamp_v2
+    assert (local_storage / "000001.ldb").read_bytes() == b"user-local"
+
+    # Desktop.run() calls invalidate_stale_web_cache strictly before webview.start().
+    order: list[str] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(desktop_app, "enable_per_monitor_dpi", lambda: None)
+        mp.setattr(desktop_app, "_apply_native_menu_theme", lambda _pol: None)
+        mp.setattr(desktop_app, "DesktopActivation", lambda *_a, **_kw: SimpleNamespace(close=lambda: None))
+        mp.setattr(desktop_app.pystray, "Icon", lambda *_a, **_kw: SimpleNamespace(run=lambda: None, stop=lambda: None))
+        mp.setattr(desktop_app.Image, "open", lambda *_a, **_kw: object())
+        mp.setattr(
+            desktop_app,
+            "invalidate_stale_web_cache",
+            lambda prof, dist: order.append(f"invalidate:{prof == profile}:{dist == desktop_app.ROOT / 'web' / 'dist'}"),
+        )
+        mp.setattr(desktop_app.webview, "start", lambda *_a, **_kw: order.append("webview.start"))
+        desktop_run = desktop_app.Desktop("http://127.0.0.1:8766/", backend_port=8766, profile=profile, data_root=tmp_path)
+        mp.setattr(desktop_run, "start_backend", lambda: None)
+        mp.setattr(desktop_run, "read_language", lambda: None)
+        mp.setattr(desktop_run, "open_window", lambda *_a, **_kw: None)
+        assert desktop_run.run() == 0
+    assert order == ["invalidate:True:True", "webview.start"]
+
+
+def test_desktop_request_exit_falls_back_when_loaded_window_not_listening(tmp_path):
+    """Tray -> Quit falls back to confirmed_exit when loaded window(s) have no exit listener (e.g. error boundary),
+    while preserving pending exit for not-yet-ready windows and delivering to another listening window."""
+    desktop = desktop_app.Desktop("http://127.0.0.1:8762/", backend_port=8762, data_root=tmp_path)
+    exited = threading.Event()
+    desktop.confirmed_exit = lambda: exited.set()
+    desktop.exit_preview = lambda: (_ for _ in ()).throw(RuntimeError("bridge unavailable"))
+
+    crashed_window = desktop_app.WindowState()
+    crashed_window.ready = True
+    crashed_window.listening = False
+    desktop.windows = [crashed_window]
+
+    desktop.request_exit()
+    assert desktop.quitting is True
+    assert desktop.pending_exit is None
+    assert desktop.exit_thread is not None
+    desktop.exit_thread.join(timeout=5)
+    assert exited.is_set()
+
+    # Not-yet-ready window preserves pending_exit without force-quitting.
+    desktop2 = desktop_app.Desktop("http://127.0.0.1:8763/", backend_port=8763, data_root=tmp_path)
+    loading_window = desktop_app.WindowState()
+    loading_window.ready = False
+    loading_window.listening = False
+    desktop2.windows = [loading_window]
+    desktop2.exit_preview = lambda: {"workspaces": []}
+    desktop2.open_interface = lambda: loading_window
+
+    desktop2.request_exit()
+    assert desktop2.quitting is False
+    assert desktop2.pending_exit is not None
+    assert desktop2.exit_thread is None
+    assert desktop2.previewing is False
+
+    # When active window is not listening but another loaded window IS listening, deliver to the listening window.
+    desktop3 = desktop_app.Desktop("http://127.0.0.1:8764/", backend_port=8764, data_root=tmp_path)
+    dispatched: list[str] = []
+    healthy = desktop_app.WindowState()
+    healthy.ready = True
+    healthy.listening = True
+    healthy.js = lambda script: dispatched.append(script)
+    crashed = desktop_app.WindowState()
+    crashed.ready = True
+    crashed.listening = False
+    desktop3.windows = [healthy, crashed]
+    desktop3.exit_preview = lambda: {"workspaces": []}
+    desktop3.open_interface = lambda: crashed
+
+    desktop3.request_exit()
+    assert desktop3.quitting is False
+    assert desktop3.exit_thread is None
+    assert len(dispatched) == 1 and "talyx-desktop-exit" in dispatched[0]
+    assert desktop3.pending_exit["deliveredTo"] == healthy.id

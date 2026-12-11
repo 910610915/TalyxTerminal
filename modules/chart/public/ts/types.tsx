@@ -2,6 +2,7 @@
 /* eslint-disable */
 import { client, type TypedClient } from "@talyx/sdk";
 
+export type ChartSlotId = string
 export type ColumnName = string
 export type IndicatorId = string
 export type DrawingId = string
@@ -22,6 +23,14 @@ output: BackfillResult
 export_chart: {
 input: ExportChart
 output: ExportedChart
+}
+manage_panel: {
+input: ManagePanelInput
+output: PanelLayoutState
+}
+navigate_chart: {
+input: NavigateChartInput
+output: NavigateChartResult
 }
 read_alert: {
 input: ReadAlertInput
@@ -60,6 +69,10 @@ output: RestartIndicatorsInput
 retry_alert_save: {
 input: Empty
 output: Empty
+}
+retry_indicator: {
+input: RetryIndicatorInput
+output: RetryIndicatorResult
 }
 write_alert: {
 input: WriteAlertInput
@@ -174,6 +187,55 @@ mediaType: string
 rows: number
 file: FileRef
 }
+export interface ManagePanelInput {
+panelId?: (string | null)
+arrangement?: (("1" | "2h" | "2v" | "3h" | "3v" | "3l" | "3r" | "3t" | "3b" | "4" | "4h" | "4v" | "4l" | "4t" | "5" | "5h" | "5l" | "6" | "6v" | "6h" | "7" | "8" | "8v") | null)
+charts?: ([ChartSlotId]|[ChartSlotId, ChartSlotId]|[ChartSlotId, ChartSlotId, ChartSlotId]|[ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId]|[ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId]|[ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId]|[ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId]|[ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId, ChartSlotId] | null)
+activeChartId?: (string | null)
+sync?: (PanelSyncPatch | null)
+lockedCharts?: ({
+[k: string]: boolean
+} | null)
+dom?: (boolean | null)
+rightPanel?: (("watchlist" | "alerts" | "objects") | null)
+}
+export interface PanelSyncPatch {
+symbol?: (boolean | null)
+interval?: (boolean | null)
+crosshair?: (boolean | null)
+time?: (boolean | null)
+dateRange?: (boolean | null)
+}
+export interface PanelLayoutState {
+panelId: string
+arrangement: string
+charts: string[]
+activeChartId: string
+sync: {
+[k: string]: boolean
+}
+lockedCharts: {
+[k: string]: boolean
+}
+dom: boolean
+rightPanel?: (string | null)
+}
+export interface NavigateChartInput {
+chartId: string
+op: ("goto_time" | "goto_range" | "jump_latest" | "reset_view" | "set_auto_scale")
+at?: (string | number | null)
+from?: (string | number | null)
+to?: (string | number | null)
+autoScale?: (boolean | null)
+}
+export interface NavigateChartResult {
+chartId: string
+op: string
+from?: (string | null)
+to?: (string | null)
+autoScale: boolean
+backfilling?: boolean
+}
 export interface ReadAlertInput {
 view: ("list" | "one" | "log")
 alertId?: (string | null)
@@ -227,6 +289,8 @@ name?: (string | null)
 source?: (("builtin" | "user") | null)
 query?: (string | null)
 category?: (string | null)
+includeSource?: boolean
+file?: (string | null)
 /**
  * nextCursor of the previous page
  */
@@ -259,8 +323,16 @@ export interface RestartIndicatorsInput {
 export interface Empty {
 
 }
+export interface RetryIndicatorInput {
+chartId: string
+instanceId?: (string | null)
+}
+export interface RetryIndicatorResult {
+chartId: string
+instanceId?: (string | null)
+}
 export interface WriteAlertInput {
-operation: (AlertCreate | AlertUpdate | AlertPause | AlertResume | AlertDelete | AlertClearLog)
+operation: (AlertCreate | AlertUpdate | AlertUpdateLatest | AlertPause | AlertResume | AlertDelete | AlertClearLog)
 }
 export interface AlertCreate {
 op: "create"
@@ -346,6 +418,11 @@ right2?: (Operand | null)
 amount?: (number | null)
 bars?: (number | null)
 }
+export interface AlertUpdateLatest {
+op: "update_latest"
+alertId: string
+revision: number
+}
 export interface AlertPause {
 op: "pause"
 alertId: string
@@ -365,12 +442,15 @@ op: "clear_log"
 firingId?: (string | null)
 }
 export interface WriteChartInput {
-operation: (ChartCreate | ChartEdit | ChartRemove)
+operation: (ChartCreate | ChartEdit | ChartRemove | ChartDelete | ChartUndoRedo)
 }
 export interface ChartCreate {
 op: "create"
 symbol?: (string | null)
 timeframe?: (string | null)
+chartType?: (("candles" | "hollow_candles" | "bars" | "line" | "line_markers" | "step_line" | "area" | "hlc_area" | "baseline" | "columns" | "high_low" | "heikin_ashi" | "footprint" | "renko" | "kagi" | "point_figure" | "line_break" | "range") | null)
+priceBasis?: (("last" | "mark" | "index") | null)
+adjustment?: (("raw" | "split" | "split_dividend") | null)
 importId?: (string | null)
 copyOf?: (string | null)
 /**
@@ -460,6 +540,14 @@ comparisons?: (ComparisonId[] | null)
  */
 layers?: (string[] | null)
 }
+export interface ChartDelete {
+op: "delete"
+chartId: string
+}
+export interface ChartUndoRedo {
+op: ("undo" | "redo")
+chartId: string
+}
 export interface ChartChangeResult {
 /**
  * For create with research layers, the stable layer IDs on the committed chart.
@@ -473,9 +561,12 @@ added?: ({
 openTarget?: ({
 [k: string]: string
 } | null)
+deleted?: (boolean | null)
+canUndo?: (boolean | null)
+canRedo?: (boolean | null)
 }
 export interface WriteIndicatorInput {
-operation: (IndicatorSave | IndicatorDelete)
+operation: (IndicatorSave | IndicatorDelete | IndicatorReload)
 }
 export interface IndicatorSave {
 op: ("create" | "update")
@@ -496,19 +587,26 @@ op: "delete"
  */
 name: string
 }
+export interface IndicatorReload {
+op: "reload"
+}
 export interface IndicatorWritten {
 /**
- * The indicator's name, as read_indicator, read_data and write_chart take it.
+ * The indicator's name, as read_indicator, read_data and write_chart take it; null after reload.
  */
-name: string
+name?: (string | null)
 /**
- * The file written; null after a delete.
+ * The file written; null after delete or reload.
  */
-file: (string | null)
+file?: (string | null)
 /**
- * How Chart loads the indicator now; null after a delete.
+ * How Chart loads and smoke-runs the indicator now; null after delete or reload.
  */
-check: (IndicatorCheck | null)
+check?: (IndicatorCheck | null)
+/**
+ * True after op=reload.
+ */
+reloaded?: (boolean | null)
 }
 export interface IndicatorCheck {
 title: string
@@ -519,13 +617,31 @@ inputs: {
 }[]
 alertConditions: string[]
 /**
- * Why the indicator does not load; null when it loads.
+ * Why the indicator does not load or fails smoke run; null when clean.
  */
 error: (string | null)
 /**
  * Line of the error in the indicator's code, when known.
  */
 line: (number | null)
+/**
+ * Non-fatal PyneCore/TALYX semantic warnings.
+ */
+warnings?: string[]
+/**
+ * Plot output column ids discovered.
+ */
+outputs?: string[]
+/**
+ * Outputs that stayed na on every bar of the smoke run.
+ */
+allNaOutputs?: string[]
+/**
+ * Synthetic 80-bar 1h smoke-run summary.
+ */
+smokeRun?: ({
+[k: string]: unknown
+} | null)
 }
 export interface WriteTemplate {
 operation: (TemplateSave | TemplateApply | TemplateDelete)
@@ -571,7 +687,7 @@ objectId: string
 }
 
 export const MODULE = "chart";
-export const ACTIONS = ["backfill_chart", "export_chart", "read_alert", "read_chart", "read_data", "read_indicator", "replay_chart", "restart_indicators", "retry_alert_save", "write_alert", "write_chart", "write_indicator", "write_template"] as const;
+export const ACTIONS = ["backfill_chart", "export_chart", "manage_panel", "navigate_chart", "read_alert", "read_chart", "read_data", "read_indicator", "replay_chart", "restart_indicators", "retry_alert_save", "retry_indicator", "write_alert", "write_chart", "write_indicator", "write_template"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = [] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

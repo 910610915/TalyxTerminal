@@ -6,11 +6,13 @@ import { workspaceWindowChannel } from "./workspaceWindows";
 const { mockPlatform, mockBridge } = vi.hoisted(() => ({
   mockPlatform: {
     "workspace.list_open": vi.fn(async () => []),
+    "workspace.register_shell": vi.fn(async () => ({})),
   },
   mockBridge: {
     onHostRestart: () => undefined,
     subscribe: vi.fn(async () => ({ id: "sub-1", close: vi.fn(async () => undefined) })),
     onReconnect: vi.fn(() => () => undefined),
+    windowActions: {} as Record<string, (input: unknown, caller?: unknown) => unknown>,
   },
 }));
 
@@ -25,8 +27,10 @@ vi.mock("../kernel/runtime", () => ({
 
 afterEach(() => {
   mockPlatform["workspace.list_open"].mockReset().mockResolvedValue([]);
+  mockPlatform["workspace.register_shell"].mockReset().mockResolvedValue({});
   mockBridge.subscribe.mockReset().mockResolvedValue({ id: "sub-1", close: vi.fn(async () => undefined) });
   mockBridge.onReconnect.mockReset().mockReturnValue(() => undefined);
+  mockBridge.windowActions = {};
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -322,6 +326,91 @@ describe("WorkspaceWindowController and desktop exit orchestration", () => {
       remotePeer.close();
     } finally {
       stop();
+    }
+  });
+
+  it("registers as a shell host and handles focus_workspace for claim, newWindow, and remote tab focus", async () => {
+    const win = new EventTarget() as EventTarget & {
+      postMessage: ReturnType<typeof vi.fn>;
+      open: ReturnType<typeof vi.fn>;
+    };
+    win.postMessage = vi.fn();
+    win.open = vi.fn();
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/" });
+    vi.stubGlobal("history", { replaceState: vi.fn() });
+
+    const channels: Array<{ onmessage: ((event: MessageEvent) => void) | null; listeners: Set<(event: MessageEvent) => void> }> = [];
+    class FakeBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      listeners = new Set<(event: MessageEvent) => void>();
+      constructor() { channels.push(this); }
+      addEventListener(_type: string, fn: (event: MessageEvent) => void) { this.listeners.add(fn); }
+      removeEventListener(_type: string, fn: (event: MessageEvent) => void) { this.listeners.delete(fn); }
+      postMessage(data: unknown) {
+        const event = { data } as MessageEvent;
+        for (const peer of channels) {
+          if (peer === this) continue;
+          peer.onmessage?.(event);
+          for (const listener of [...peer.listeners]) listener(event);
+        }
+      }
+      close() {
+        const idx = channels.indexOf(this);
+        if (idx >= 0) channels.splice(idx, 1);
+      }
+    }
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
+
+    const held = new Set<string>(["talyx-workspace:ws-elsewhere"]);
+    const locks = {
+      request: vi.fn((name: string, _opts: unknown, cb: (lock: object | null) => Promise<void> | void) => {
+        if (held.has(name)) { void cb(null); return Promise.resolve(); }
+        held.add(name);
+        void cb({});
+        return Promise.resolve();
+      }),
+      query: vi.fn(async () => ({ held: [...held].map(name => ({ name })) })),
+    };
+    vi.stubGlobal("navigator", { locks });
+
+    mockPlatform["workspace.list_open"].mockResolvedValue([
+      { workspaceId: "ws-local", name: "Local", snapshotId: null, presentation: null },
+      { workspaceId: "ws-elsewhere", name: "Elsewhere", snapshotId: null, presentation: null },
+    ]);
+
+    const views: Array<{ active: string | null; owned: string[] }> = [];
+    const controller = new WorkspaceWindowController(
+      { show: view => views.push({ active: view.active, owned: [...view.owned] }), close: vi.fn(), fail: vi.fn() },
+      { readyMs: 200, replyMs: 200, saveMs: 200, remoteMs: 200 },
+    );
+    const stop = controller.start();
+
+    try {
+      await vi.waitFor(() => expect(mockPlatform["workspace.register_shell"]).toHaveBeenCalledOnce());
+      expect(typeof mockBridge.windowActions.focus_workspace).toBe("function");
+
+      await mockBridge.windowActions.focus_workspace({ workspaceId: "ws-local", newWindow: false });
+      expect(views.at(-1)?.active).toBe("ws-local");
+      expect(views.at(-1)?.owned).toContain("ws-local");
+
+      const peer = new FakeBroadcastChannel();
+      const focusedRemote: string[] = [];
+      peer.onmessage = event => {
+        if (event.data?.focusWorkspaceId && event.data?.requestId) {
+          focusedRemote.push(event.data.focusWorkspaceId);
+          peer.postMessage({ requestId: event.data.requestId, focused: true });
+        }
+      };
+      await mockBridge.windowActions.focus_workspace({ workspaceId: "ws-elsewhere", newWindow: false });
+      expect(focusedRemote).toEqual(["ws-elsewhere"]);
+      peer.close();
+
+      await mockBridge.windowActions.focus_workspace({ workspaceId: "ws-new", newWindow: true });
+      expect(win.open).toHaveBeenCalledWith("http://127.0.0.1/?workspaceId=ws-new", "_blank");
+    } finally {
+      stop();
+      expect(mockBridge.windowActions.focus_workspace).toBeUndefined();
     }
   });
 });

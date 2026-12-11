@@ -245,7 +245,12 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
   }
   if (replace && host.view !== viewBefore) {
     // documentChanged already rebuilt the view directly on the replaced feed.bars (including centerOn/resetView/indicators).
-    host.backfilling = false;
+    const awaitingBackfill = host.keepCenterAt !== null
+      && feed.bars.time.length > 0
+      && host.keepCenterAt < feed.bars.time[0]
+      && feed.hasMoreBefore
+      && !feed.limitReached;
+    if (!awaitingBackfill) host.backfilling = false;
     if (feed.bars.time.length > 0) host.onBarsReplaced();
     return;
   }
@@ -291,11 +296,13 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     let awaitingBackfill = false;
     if (center !== null && readyWindow) {
       const earliest = feed.bars.time[0];
+      const latest = feed.bars.time[feed.bars.time.length - 1];
       if (center < earliest && feed.hasMoreBefore && !feed.limitReached && host.fetchOlder) {
         host.setKeepCenter?.(center);
         awaitingBackfill = true;
       } else {
-        centered = host.view.centerOn(Math.max(center, earliest), false);
+        centered = host.view.centerOn(Math.max(center, earliest), false)
+          || (center > latest && host.view.centerOn(latest, false));
         host.clearKeepCenter();
       }
     }

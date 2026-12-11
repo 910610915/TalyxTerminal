@@ -208,6 +208,8 @@ async def write_alert(app, value: dict, call_ctx) -> dict:
                 spec[key] = ms_of(value, key) if key == "expiresAt" else value
         spec = validated(AlertSpec, spec)
         return {"alert": alert_out(await app.alerts.update(workspace, operation["alertId"], operation["revision"], spec))}
+    if op == "update_latest":
+        return {"alert": alert_out(await app.alerts.update_to_latest(workspace, operation["alertId"], operation["revision"]))}
     if op in ("pause", "resume"):
         state = "paused" if op == "pause" else "active"
         return {"alert": alert_out(app.alerts.set_state(workspace, operation["alertId"], operation["revision"], state))}

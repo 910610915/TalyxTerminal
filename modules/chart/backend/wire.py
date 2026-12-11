@@ -460,6 +460,15 @@ class Empty(Model):
     pass
 
 
+class PanelCommandAck(Model):
+    requestId: Id
+    ok: bool
+    result: dict | None = None
+    errorCode: str | None = None
+    errorMessage: str | None = None
+    ignored: bool = False
+
+
 # path, request body, response
 ROUTES = {
     "/charts/open": (ChartOpen, ChartState),
@@ -476,6 +485,7 @@ ROUTES = {
     "/charts/view": (VisibleRange, Empty),
     "/charts/retry-indicator": (ChartIndicatorRetry, Empty),
     "/charts/export": (ExportChart, ExportResult),
+    "/panel/ack": (PanelCommandAck, Empty),
     "/replay/start": (ReplayStart, Empty),
     "/replay/step": (ReplayStep, Empty),
     "/replay/stop": (ChartTarget, Empty),
@@ -642,8 +652,18 @@ class PriceFormatItem(TypedDict):
     priceFormat: PriceFormat
 
 
+class NavigateItem(TypedDict):
+    """Viewport navigation command pushed to an open chart canvas."""
+    type: Literal["navigate"]
+    requestId: str
+    op: Literal["goto_time", "goto_range", "jump_latest", "reset_view", "set_auto_scale"]
+    at: NotRequired[int]
+    to: NotRequired[int | None]
+    autoScale: NotRequired[bool]
+
+
 ChartItem = DocumentItem | BarsItem | UpdateItem | StatusItem | PriceFormatItem | IndicatorItem \
-    | IndicatorErrorItem | ComparisonItem | ReplayItem
+    | IndicatorErrorItem | ComparisonItem | ReplayItem | NavigateItem
 
 
 # ── Workspace stream items (``chart.workspace``) ──
@@ -724,6 +744,19 @@ class CatalogChangedItem(TypedDict):
     type: Literal["catalog"]
 
 
-WorkspaceItem = SnapshotItem | ChartChangedItem | ObjectItem | RemovedItem | AlertDefaultsItem | FiredItem \
-    | FiredClearedItem | HealthItem | CatalogChangedItem
+class ChartRemovedItem(TypedDict):
+    """A chart document was deleted; panels holding it close its slot."""
+    type: Literal["chart_removed"]
+    chartId: str
+
+
+class PanelCommandItem(TypedDict):
+    """A layout/panel control command pushed from a public action to a mounted Chart panel."""
+    type: Literal["panel_command"]
+    requestId: str
+    command: dict
+
+
+WorkspaceItem = SnapshotItem | ChartChangedItem | ChartRemovedItem | PanelCommandItem | ObjectItem | RemovedItem \
+    | AlertDefaultsItem | FiredItem | FiredClearedItem | HealthItem | CatalogChangedItem
 __all__ = ["ROUTES", "ChartItem", "WorkspaceItem", "Json", "Id", "Name"]

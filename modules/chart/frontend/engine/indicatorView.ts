@@ -218,7 +218,7 @@ export class IndicatorView {
     const { meta } = this.data;
     const pane = this.placement.pane;
     // An hline in na draws nothing (Pine), whatever colour the user chose.
-    const hlines = meta.filter(item => item.kind === "hline" && this.shown(item) && item.color !== NA_COLOR);
+    const hlines = meta.filter(item => item.kind === "hline" && this.shown(item) && item.color !== NA_COLOR && item.price != null && Number.isFinite(item.price));
     let colorIndex = 0;
     const nextColor = (item: PineMeta) => this.placement.styles[item.id]?.color ?? pineColor(item.color) ?? this.placement.palette[colorIndex++ % this.placement.palette.length];
     // Fills first: a pane draws its series in the order they were added, and Pine draws fills under the plots.

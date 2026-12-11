@@ -82,6 +82,9 @@ PLATFORM_FORMAT = 2
 PLATFORM_FORMAT_STEPS: dict = {2: separate_installed_modules}
 # How long a module may take to be ready for, and then to do, its part of copying a workspace.
 COPY_SECONDS = 60.0
+WINDOW_CALL_SECONDS = 30.0
+WINDOW_SAVE_SECONDS = 60.0
+FOCUS_WORKSPACE_SECONDS = 15.0
 PROXY_SETTING_KEYS = frozenset({"proxyMode", "proxyProtocol", "proxyHost", "proxyPort", "proxyUsername"})
 PROXY_PASSWORD_SECRET = "network.proxy.password"
 PROXY_TEST_PROBES = (
@@ -244,6 +247,7 @@ class Host:
         self.internal = InternalEndpoint(self)
         self.asked: dict[str, tuple[ModuleProcess, asyncio.Future]] = {}
         self.sessions: dict[str, Endpoint] = {}
+        self.shell_sessions: list[str] = []
         self.workspaces = Workspaces(data / "platform", config.user_dir / "workspaces",
                                      (data.resolve(), self.catalog.installed_root.resolve()))
         self.settings = Settings(data / "platform" / "settings.json", self.setting_declarations,
@@ -575,6 +579,7 @@ class Host:
             # Only the desktop app looks for a newer version by itself (the installed TALYX always runs as it).
             self.update_checks = asyncio.create_task(self.updates.run())
         self.catalog.discover()
+        self.mcp.refresh_instructions()
         for skipped, reason in self.catalog.skipped.items():
             log.warning("Module %s is not loaded: %s", skipped, reason.problem)
         await self.supervisor.listen()
@@ -931,6 +936,7 @@ class Host:
 
     def modules_changed(self) -> None:
         self.catalog_version += 1
+        self.mcp.refresh_instructions()
         for queue in self.change_listeners:
             queue.put_nowait(None)
         for process in self.supervisor.processes.values():
@@ -1152,14 +1158,131 @@ class Host:
 
     # ── the window ───────────────────────────────────────────────────────
 
-    async def window_call(self, caller: dict, action: str, value) -> Any:
+    def register_shell(self, session: str) -> None:
+        if session not in self.sessions:
+            return
+        if session in self.shell_sessions:
+            self.shell_sessions.remove(session)
+        self.shell_sessions.append(session)
+
+    def unregister_shell(self, session: str) -> None:
+        if session in self.shell_sessions:
+            self.shell_sessions.remove(session)
+
+    def live_shell_session(self) -> tuple[str, Endpoint] | None:
+        for session in reversed(self.shell_sessions):
+            endpoint = self.sessions.get(session)
+            if endpoint is not None:
+                return session, endpoint
+        return None
+
+    async def window_call(self, caller: dict, action: str, value, *, timeout: float = WINDOW_CALL_SECONDS) -> Any:
         """Run one of the window's own actions (panels, layout) in the window showing the caller's workspace."""
         workspace = caller.get("workspaceId")
         session = self.workspaces.window_of(workspace) if workspace else caller.get("session")
         endpoint = self.sessions.get(session) if session else None
         if endpoint is None:
             raise ContractError("ui_required", t("No window shows this workspace"))
-        return await self.internal.call(caller, f"platform.{action}", value, endpoint=endpoint)
+        try:
+            return await asyncio.wait_for(
+                self.internal.call(caller, f"platform.{action}", value, endpoint=endpoint),
+                timeout,
+            )
+        except TimeoutError as exc:
+            raise ContractError("unavailable", t("The workspace window did not respond in time")) from exc
+
+    async def focus_workspace(
+        self,
+        caller: dict,
+        workspace_id: str,
+        *,
+        new_window: bool = False,
+        timeout: float = FOCUS_WORKSPACE_SECONDS,
+    ) -> dict:
+        """Mount and bring an open workspace to the foreground via a live shell host window, then wait until its
+        workspace frame registers via workspace.shown."""
+        self.workspaces.require(workspace_id)
+        shell = self.live_shell_session()
+        if shell is None:
+            raise ContractError("ui_required", t("No TALYX window is open"))
+        _, endpoint = shell
+        previous = self.workspaces.window_of(workspace_id)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        try:
+            focus_result = await asyncio.wait_for(
+                self.internal.call(
+                    caller,
+                    "platform.focus_workspace",
+                    {"workspaceId": workspace_id, "newWindow": new_window},
+                    endpoint=endpoint,
+                ),
+                timeout,
+            )
+        except TimeoutError as exc:
+            raise ContractError("unavailable", t("The TALYX window did not respond in time")) from exc
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise ContractError("unavailable", t("Workspace window did not become ready in time"))
+        detached = bool(focus_result.get("detached", True)) if isinstance(focus_result, dict) else True
+        try:
+            await self.workspaces.wait_shown(
+                workspace_id,
+                remaining,
+                exclude_session=previous if (new_window and detached) else None,
+            )
+        except TimeoutError as exc:
+            raise ContractError("unavailable", t("Workspace window did not become ready in time")) from exc
+        return {"workspaceId": workspace_id, "hasWindow": True}
+
+    async def open_workspace(self, caller: dict, args: dict, *, show: bool = True) -> dict:
+        record = await self.workspaces.open(args)
+        if show and self.live_shell_session() is not None:
+            await self.focus_workspace(caller, record["workspaceId"], new_window=False)
+            record = self.workspaces.open_record(record["workspaceId"])
+        return record
+
+    async def rename_workspace(self, caller: dict, args: dict) -> dict:
+        clean_name = args["name"].strip()
+        if not clean_name:
+            raise ContractError("invalid_input", t("Workspace name cannot be empty"))
+        snapshot_id = args.get("snapshotId")
+        workspace_id = args.get("workspaceId")
+        expected_revision = args.get("expectedRevision")
+        if snapshot_id is not None:
+            return await self.workspaces.rename_saved(
+                snapshot_id,
+                clean_name,
+                expected_revision,
+                workspace_id=workspace_id,
+            )
+        target_ws = workspace_id or caller.get("workspaceId")
+        if not target_ws:
+            raise ContractError("invalid_input", t("Specify a workspaceId or snapshotId to rename"))
+        saved_snap = await self.workspaces.snapshot_id_of(target_ws)
+        if saved_snap is not None:
+            return await self.workspaces.rename_saved(
+                saved_snap,
+                clean_name,
+                expected_revision,
+                workspace_id=target_ws,
+            )
+        self.workspaces.require(target_ws)
+        if expected_revision is not None:
+            raise ContractError("conflict", t("This workspace has not been saved yet"))
+        if self.workspaces.window_of(target_ws) is not None:
+            await self.window_call({**caller, "workspaceId": target_ws}, "rename_workspace", {"name": clean_name})
+        return await self.workspaces.rename_open(target_ws, clean_name)
+
+    async def save_current_workspace(self, caller: dict, args: dict) -> dict:
+        return await self.window_call(caller, "save_workspace", args, timeout=WINDOW_SAVE_SECONDS)
+
+    async def capture_panel(self, caller: dict, args: dict) -> dict:
+        if args.get("activate"):
+            workspace_id = caller.get("workspaceId")
+            if workspace_id and self.live_shell_session() is not None:
+                await self.focus_workspace(caller, workspace_id, new_window=False)
+        return await self.window_call(caller, "capture_panel", args)
 
     # ── data kept for modules ────────────────────────────────────────────
 
