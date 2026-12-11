@@ -1,0 +1,86 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>TALYX · V2.2 异动回放</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0c0e;--ink:#e7e8e9;--muted:#a3a6af;--line:#292b30;--accent:#ffa45d;--up:#ff777b;--dn:#42cfa5;--tip:#eab867}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 "Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1450px;margin:auto;padding:20px 3vw 45px}header,nav,.line{display:flex;align-items:center;gap:9px;flex-wrap:wrap}header{justify-content:space-between}h1,h2,h3,p{margin:0}h1{font-size:24px;font-weight:650}h2{font-size:17px}h3{font-size:14px}small,.soft,th{font-weight:400;color:var(--muted);font-size:13px}em,a,summary{color:var(--accent);font-style:normal}a{text-decoration:none}
+section,details{border:1px solid var(--line);border-radius:13px;background:#121316;margin-top:16px;padding:17px}
+select,button{border:1px solid #35383d;padding:6px 10px;font:inherit;font-size:13px;border-radius:7px;color:inherit;background:#1a1c21;cursor:pointer}button:hover,button.on{color:var(--accent);background:#302117;border-color:#975729}button:disabled{opacity:.5}nav{margin-bottom:14px}nav span{flex:1}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:15px}.cards div{padding:12px 16px;border:1px solid var(--line);background:linear-gradient(160deg,#191b20,#121316);border-radius:12px}.cards b{display:block;font-size:24px;line-height:1.4}
+.pane{display:grid;grid-template-columns:minmax(0,1fr) 365px;gap:18px}.pane>div{min-width:0}.badge{color:#98d5ff;font-size:12px}.side{border-left:1px solid var(--line);padding-left:16px}.scroll{overflow:auto}#feed{height:403px;margin-top:6px;position:relative;scrollbar-width:thin}#feed h3{color:#c2c6ce;margin:12px 0 3px;font-size:12px;letter-spacing:.5px}#feed button{border:1px solid transparent;padding:7px 5px;background:transparent;width:100%;display:grid;grid-template-columns:44px 1fr 65px 66px;gap:4px;text-align:left;align-items:center}#feed button:hover,#feed button.sel{background:#2c2018;border-color:#865336}#feed button span:nth-last-child(-n+2){text-align:right}#feed button+button{border-top-color:#24262b}.up{color:var(--up)}.dn{color:var(--dn)}.vol{color:var(--tip)}.tip{color:#97c8ff}#reason{border-left:3px solid var(--accent);background:#1a1c21;margin-top:12px;padding:10px 14px;min-height:77px}#reason small{display:block}svg{display:block;width:100%;margin:5px 0}svg text{font:12px sans-serif;fill:#a3a9b6}svg g{cursor:pointer}input{accent-color:#ff954a;flex:1;min-width:72px}#scrub{gap:6px}#clock{font-family:monospace;color:var(--accent);font-size:16px}table{border-collapse:collapse;width:100%;white-space:nowrap;margin:8px 0}td,th{padding:7px 9px;border-bottom:1px solid var(--line);text-align:right}td:first-child,th:first-child{text-align:left}tbody tr:nth-child(2){background:#2a211a}summary{cursor:pointer}p{margin-top:9px}footer{margin-top:14px;font-size:13px}#caption{min-height:22px}
+@media(max-width:1030px){.pane{grid-template-columns:1fr}.side{border:0;padding:0}#feed{height:260px}}@media(max-width:680px){main{padding:12px}.cards{gap:5px}.cards div{padding:9px}.cards b{font-size:18px}small{font-size:12px}section{padding:11px}nav span{display:none}}
+</style>
+<main><header><div><em>TALYX　 /　盯盘实验室　 /　V2.2</em><h1>同一轮行情，哪些变化值得再提醒？</h1></div><small>2026.12.07 — 12.11　·　北京时间　·　离线回放</small></header>
+<div class=cards><div><small>21 股 · 原始信号 → 合并弹窗</small><b>2,090 → 1,688</b><small>减少 402 条，保留完整记录</small></div><div><small>提前 1–4 分钟的波动段数</small><b>128 → <em>182</em></b><small>启用预警弹窗后，另有 1 段窗口内无弹窗</small></div><div><small>4 分钟内获同向确认的预警</small><b>166 / 380</b><small>179 到期 · 22 反向 · 13 观察截止</small></div></div>
+<section><nav><select id=stock aria-label="股票"></select><select id=date aria-label="日期"></select><select id=src aria-label="数据来源"><option value="sina">新浪财经</option><option value="tx">腾讯财经</option></select><span></span><button id=example>拓维信息 · 拉升回落</button><button id=counter>新易盛 · 预警过早</button></nav>
+<div class=pane><div><header><h2 id=title></h2><span class=soft id=counts></span></header>
+<div class=line style="margin:9px 0"><button data-mode="v21">V2.1 原始提醒</button><button data-mode="push">V2.2 合并提醒</button><button data-mode="fast">V2.2 预警也弹窗</button></div>
+<div class=line><small>分钟收盘价及成交量</small><small class=up>● 上行</small><small class=dn>● 下行</small><small class=vol>● 放量</small><small class=tip>◇ 预警</small><small>空心只记录</small></div>
+<svg id=chart viewBox="0 0 800 300" aria-label="当日分时与提醒节点"></svg>
+<div id=scrub class=line><button id=play>▶ 播放</button><button id=prev>−1 分</button><input type=range min=0 max=236 value=236 id=cursor aria-label="回放进度"><b id=clock></b><button id=next>+1 分</button><button id=end>全天</button></div>
+<div id=reason></div></div><div class=side><header><h2>异动时间线</h2><small>点选节点查看依据</small></header><div id=feed class=scroll></div></div></div>
+<p class=soft id=caption></p></section>
+<section><header><h2>提醒速度与打扰次数</h2><select id=sample aria-label="评估样本"><option value="all">新浪 · 全部 21 股</option><option value="base">新浪 · 原 14 股</option><option value="extra">新浪 · 新增 7 股</option><option value="tencent">腾讯 · 12 月 11 日 7 股</option></select></header>
+<div class=scroll><table><thead><tr><th>对照模式</th><th>模拟弹窗</th><th>相邻同类¹</th><th>提前 1–4 分钟</th><th>当分钟</th><th>窗口内无提示</th><th>较 V2.1 更早</th></tr></thead><tbody id=metrics></tbody></table></div>
+<p id=description></p>
+<p class=soft>¹ 同一股票两次同方向或两次纯放量提示间隔不足 5 个交易分钟，仅用于衡量密度。并不意味着每一条都多余。</p>
+<p class=soft>明显波动沿用 V2.1 定义，近 5 个交易分钟涨跌达到 1%，同方向相邻达标间隔不超过 5 分钟并为一段。取首次达标当分钟及前 4 分钟里最早的同方向提示。仅放量不算方向提示。此处的提前是相对阈值的时间差，并非预测收益。</p></section>
+<details><summary>关联规则、预警代价和样本范围</summary>
+<p>每只股票独立追踪。相邻信号或预警间隔不超过 8 个交易分钟并入同一轮，每轮最长 30 分钟，午休和跨日断开。首次放量、出现方向、方向反转会通知。连续量能变化及同向延续只更新记录，距同向提醒超过 4 分钟且带量或变动至少 0.50% 时可再提醒。这是按时间和方向归组的实验规则，不能证明波动由同一原因引起。</p>
+<p>上行或下行预警要求突破此前 5 根收价，单分钟变动至少 0.10%，两分钟至少变动 0.02 元，且量能或连续走势支持。两分钟同向变化达到 0.45% 且五分钟达到 0.20%，或五分钟达到 0.50% 且两分钟达到 0.25%。同向近期已有信号时不重复预警。预警出现后 4 分钟内首次方向信号确定结果，反向则失效。到期或观察截止不会把原记录抹去。</p>
+<p>合并模式把预警静默展示，原信号仍按合并规则提醒。预警弹窗模式会在预警出现时通知，随后同方向确认只更新。预警确认指 V2.1 产生同方向信号，和达到 1% 是两种口径。下方指标按模拟通知计算，均未触发系统通知。</p>
+<p>每股使用前三个交易日预热，12 月 7 日至 11 日回放，每天 237 根收线样本，09:31–11:30、13:01–14:57。新浪没有独立的 14:58、14:59，双方都排除尾盘集合竞价。首 5 根为日内预热。原 14 股用于调试，新增 7 股来自同一时期，未用于调整规则。腾讯复核只替换 12 月 11 日的盘中数据，沿用新浪历史基准，不叠加计数。没有测逐笔行情、网络延迟或交易收益。</p></details>
+<footer><a href="replay.json">全部回放记录</a>　<a href="engine.py">事件关联代码</a>　<a href="test_v22.py">回归测试</a>　<span class=soft>本地文件 · 无账户连接 · 无系统通知</span></footer></main>
+<script>
+const D=__DATA__,$=id=>document.getElementById(id),grid=D.grid,fmt=(n,k=2)=>n==null?'—':n.toFixed(k),pct=n=>(n>0?'+':'')+fmt(n)+'%',modes={v21:'V2.1',push:'合并提醒',fast:'预警也弹窗'};
+let q,mode='push',until=236,chosen=-1,timer;
+$('stock').innerHTML=Object.entries(D.names).map(([c,n])=>'<option value="'+c+'">'+n+' '+c.slice(2)+'</option>').join('');
+$('date').innerHTML=D.days.slice(3).reverse().map(d=>'<option>'+d+'</option>').join('');
+const notify=e=>mode==='v21'?e.kind==='signal':e[mode],color=e=>e.kind==='tip'?'tip':e.side>0?'up':e.side<0?'dn':'vol',isSignal=e=>['tip','signal'].includes(e.kind);
+function stop(){clearInterval(timer);timer=null;$('play').textContent='▶ 播放'}
+function load(idx){stop();const match=c=>c.code===$('stock').value&&c.date===$('date').value,tx=D.peers.find(match);$('src').options[1].disabled=!tx;if(!tx)$('src').value='sina';q=$('src').value==='tx'?tx:D.cases.find(match);until=236;chosen=q.events.findIndex(e=>e.i===idx&&isSignal(e));render()}
+function render(){
+const visible=q.events.map((e,j)=>({...e,j})).filter(e=>e.i<=until&&(mode!=='v21'||e.kind==='signal'));
+const marks=visible.filter(isSignal),selected=visible.find(e=>e.j===chosen)||marks.at(-1);
+$('title').textContent=D.names[q.code]+'　'+fmt(q.close[until])+' 元';
+$('counts').textContent='截至 '+grid[until]+'　原信号 '+visible.filter(e=>e.kind==='signal').length+'　模拟弹窗 '+marks.filter(notify).length;
+$('clock').textContent=grid[until];$('cursor').value=until;
+document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('on',b.dataset.mode===mode));
+let html='',last=-1;
+for(const e of visible){
+if(last!==e.group&&mode!=='v21'){last=e.group;html+='<h3>第 '+last+' 轮　·　'+grid[e.i]+' 开始</h3>'}
+let status=notify(e)?'<em>弹窗</em>':e.kind==='signal'?'更新':e.kind==='tip'?'静默':'';
+html+='<button data-j="'+e.j+'" class="'+(e===selected?'sel':'')+'"><small>'+grid[e.i]+'</small><span class="'+(isSignal(e)?color(e):'soft')+'">'+e.label+'</span><span>'+fmt(e.price)+'</span><small>'+status+'</small></button>'}
+$('feed').innerHTML=html||'<small>当前尚无提醒。</small>';
+$('feed').querySelectorAll('button').forEach(b=>b.onclick=()=>{stop();chosen=+b.dataset.j;render()});
+const active=$('feed').querySelector('.sel');if(active)$('feed').scrollTop=active.offsetTop-130;
+const path=q.close.slice(0,until+1),lo=Math.min(...path),hi=Math.max(...path),mv=Math.max(...q.volume.slice(0,until+1)),x=i=>14+717*i/236,y=v=>181-150*(v-lo)/(hi-lo||1);
+let s='';
+if(selected&&mode!=='v21'){let a=marks.filter(e=>e.group===selected.group);if(a.length)s+='<rect x="'+(x(a[0].i)-5)+'" y="14" width="'+(x(a.at(-1).i)-x(a[0].i)+10)+'" height="249" fill="#ffffff09"/>'}
+for(let i=0;i<5;i++){let yy=31+i*37.5;s+='<path stroke="#2a2c31" d="M14 '+yy+'H731"/><text x="739" y="'+(yy+4)+'">'+fmt(hi-i*(hi-lo)/4)+'</text>'}
+s+='<polyline fill="none" stroke="#aec8df" stroke-width="1.65" points="'+path.map((v,i)=>x(i)+','+y(v)).join(' ')+'"/>';
+path.forEach((v,i)=>s+='<path stroke="'+(v>=path[i-1]?'#984e53':'#317466')+'" stroke-width="2" d="M'+x(i)+' 265v-'+60*q.volume[i]/(mv||1)+'"/>');
+for(const i of [0,59,119,178,236])s+='<text y="288" x="'+(x(i)-9)+'">'+(i===119?'午休':grid[i])+'</text>';
+if(selected)s+='<path stroke="#f1a364" stroke-dasharray="3 3" d="M'+x(selected.i)+' 10V265"/>';
+const occupied=[];for(const e of marks){let c={tip:'#97c8ff',up:'#ff777b',dn:'#42cfa5',vol:'#eab867'}[color(e)],r=e===selected?6:4;
+let px=x(e.i),py=y(e.price),my=py+(e.side===0?12:0);
+for(let offset=0;occupied.some(([xx,yy])=>Math.hypot(xx-px,yy-my)<14);offset++){my=py+(offset%2===0?1:-1)*(1+Math.floor(offset/2))*15;if(my<9)my=py+15*(2+Math.floor(offset/2))}
+occupied.push([px,my]);if(my!==py)s+='<path stroke="#696c72" stroke-width="0.7" d="M'+px+' '+py+'V'+my+'"/>';
+s+='<g data-j="'+e.j+'" transform="translate('+x(e.i)+' '+my+')" stroke="'+(e===selected?'white':c)+'" stroke-width="1.6" fill="'+(notify(e)?c:'#121316')+'"><title>'+grid[e.i]+' '+e.label+'</title>'+(e.kind==='tip'?'<rect transform="rotate(45)" x="-4" y="-4" width="8" height="8"/>':'<circle r="'+r+'"/>')+'</g>'}
+$('chart').innerHTML=s;$('chart').querySelectorAll('g').forEach(g=>g.onclick=()=>{stop();chosen=+g.dataset.j;render()});
+if(selected){let e=selected,done=visible.find(a=>a.kind==='result'&&a.ref===e.i),words=e.kind==='tip'?'近 2 分钟 '+pct(e.two)+'，近 5 分钟 '+pct(e.five)+(done?'。'+grid[done.i]+' '+done.label+'。':'。等待 4 分钟内的方向信号。'):e.kind==='signal'?(mode==='v21'?'':e.stage+' · ')+'近 1 分钟 '+pct(e.one)+'，近 5 分钟 '+pct(e.five)+'，成交量为此前 5 分钟均量的 '+fmt(e.recent)+' 倍。':e.kind==='result'?'关联 '+grid[e.ref]+' 的预警，经过 '+(e.i-e.ref)+' 个交易分钟。':'本轮追踪结束。';
+$('reason').innerHTML='<b>'+grid[e.i]+'　'+e.label+'</b>　'+(isSignal(e)?notify(e)?'<em>模拟弹窗</em>':'只更新记录':'')+'<small>'+words+'</small>'}
+else $('reason').textContent='等待信号。';
+$('caption').textContent=(q.code==='sz300502'&&q.date.endsWith('11')?'新易盛在 10:33 预警，10:36 确认，10:40 达标。预警模式下 10:36 只更新，故按 4 分钟窗口计为漏报。':q.code==='sz002261'&&q.date.endsWith('11')&&$('src').value==='sina'?'留意 13:12 放量之后的拉升与回落，以及 13:26 未获确认的预警。':'点击图中标记或右侧行可查看节点详情。') ;
+if(until<236)$('caption').textContent='逐分钟回放只显示当时已经出现的节点。午休暂停归组，下午另起一轮。';
+}
+for(const id of ['stock','date','src'])$(id).onchange=()=>load(-1);
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{mode=b.dataset.mode;render()});
+function jump(c,i){$('src').value='sina';$('stock').value=c;$('date').value='2026-12-11';mode='fast';load(i)}
+$('example').onclick=()=>jump('sz002261',132);$('counter').onclick=()=>jump('sz300502',62);
+function seek(t){until=Math.max(0,Math.min(236,t));chosen=-1;render();if(until===236)stop()}
+$('play').onclick=()=>{if(timer)return stop();if(until===236)seek(0);$('play').textContent='暂停';timer=setInterval(()=>seek(until+1),450)};
+$('cursor').oninput=()=>{stop();seek(+$('cursor').value)};$('prev').onclick=()=>{stop();seek(until-1)};$('next').onclick=()=>{stop();seek(until+1)};$('end').onclick=()=>seek(236);
+function stats(){let s=D.stats[$('sample').value];$('metrics').innerHTML=Object.keys(modes).map(k=>{let v=s[k];return '<tr>'+[modes[k],v.count,v.sameWithin5,v.early,v.at,v.miss,v.better].map(t=>'<td>'+t+'</td>').join('')+'</tr>'}).join('');
+$('description').textContent=s.days+' 个股票交易日，'+s.targets+' 段明显波动。合并模式省去 '+(s.v21.count-s.push.count)+' 次弹窗。共出现 '+s.tips+' 条预警，'+(s.confirmations['方向确认']||0)+' 条获同向确认，'+s.tipTargets+' 条在后续 4 分钟内遇到同向的 1% 波动段起点。'}
+$('sample').onchange=stats;stats();load(132)
+</script></html>
