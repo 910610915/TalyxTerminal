@@ -19,6 +19,13 @@ export const styles = `
 .mn header,.mn footer,.mn-warning { flex:none; padding:10px 14px; border-bottom:1px solid var(--tx-line-2) }
 .mn header b { font-size:15px }
 .mn-spacer { flex:1 }
+.mn .mn-mode[aria-pressed=true] { color:var(--tx-ember-text); border-color:var(--tx-ember-line); background:var(--tx-ember-wash) }
+.tx-popover.mn-sync { width:min(306px,92vw); display:grid; gap:9px; padding:14px; max-height:min(450px,var(--radix-popover-content-available-height,90vh)); overflow:auto }
+.mn-sync > div { border-top:1px solid var(--tx-line); padding-top:8px }
+.mn-sync small { display:block; color:var(--tx-text-2); font-size:12px; line-height:1.45; margin-top:3px }
+.mn-charts { flex-direction:column }
+.mn-charts > .mn-tabs button { cursor:pointer }
+.mn-pane[data-focused=false] .mn-tabs button[aria-selected=true] { box-shadow:inset 0 -2px var(--tx-line-3) }
 .mn-main,.mn-stage,.mn-split { display:flex; min-height:0; flex:1; overflow:hidden }
 .mn aside,.mn-pane,.mn-log,.mn-dialog { display:flex; flex-direction:column; min-height:0 }
 .mn aside { width:clamp(260px,22%,340px); border-right:1px solid var(--tx-line-2) }
@@ -51,6 +58,9 @@ export const styles = `
 .mn-periods { display:flex; padding:0 6px; overflow-x:auto; scrollbar-width:thin; flex:none; border-bottom:1px solid var(--tx-line) }
 .mn .mn-periods button { border:none; border-radius:0; color:var(--tx-text-2); gap:2px; font-size:12px; padding:5px 10px 7px }
 .mn .mn-periods button[aria-pressed=true] { color:var(--tx-ember-text); box-shadow:inset 0 -2px var(--tx-ember); background:var(--tx-ember-wash) }
+.mn .mn-periods .mn-latest { margin-left:auto; padding-inline:6px }
+.mn-guide { position:absolute; top:0; bottom:0; z-index:3; border-left:1px dashed var(--tx-text-2); pointer-events:none }
+@container sheet (max-width: 470px) { .mn .mn-periods button { padding-inline:5px } .mn-periods button span { display:none } .mn-periods button:has(span)::after { content:"分" } }
 @container sheet (max-width: 370px) { .mn .mn-periods button { padding:4px; font-size:11px } }
 .mn-plot { position:relative; flex:1; min-height:0; overflow:hidden }
 .mn-ohlc { position:absolute; left:10px; top:4px; background:var(--tx-panel); color:var(--tx-text-2); font-size:11px; z-index:4; pointer-events:none }

@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { CandlestickSeries, ColorType, createChart, HistogramSeries, LineSeries, type UTCTimestamp } from "lightweight-charts";
+import { CandlestickSeries, ColorType, createChart, CrosshairMode, HistogramSeries, LineSeries, type UTCTimestamp } from "lightweight-charts";
 import { pct, stamp, tone, type Bar, type Quote, type Stock } from "./types";
 
 import { aggregate, periods, type Period } from "./periods";
+import { attachLink, type LinkTarget } from "./timeLink";
 
-function Plot({ rows, quote, period }: {rows: Bar[]; quote?: Quote; period: Period}) {
+function Plot({ rows, quote, period, id, symbol, link }: LinkTarget & {rows: Bar[]; quote?: Quote}) {
   const line = period === 0;
   const host = useRef<HTMLDivElement>(null);
   const update = useRef<(data: Bar[], q?: Quote) => void>();
   const [hover, setHover] = useState<Bar>();
+  const [guide, setGuide] = useState<number>();
   useEffect(() => {
     const el = host.current!;
     const css = getComputedStyle(el);
@@ -16,6 +18,7 @@ function Plot({ rows, quote, period }: {rows: Bar[]; quote?: Quote; period: Peri
     const up = color("up"), down = color("down");
     const chart = createChart(el, {
       autoSize: true,
+      crosshair: {mode:CrosshairMode.Normal},
       layout: { background: { type: ColorType.Solid, color: color("panel") }, textColor: color("text-2"), fontSize: 11 },
       grid: { vertLines: {color: color("line")}, horzLines: {color: color("line")} },
       timeScale: { timeVisible: true, secondsVisible: false, borderVisible: false, minBarSpacing: .3,
@@ -30,7 +33,8 @@ function Plot({ rows, quote, period }: {rows: Bar[]; quote?: Quote; period: Peri
       priceLineVisible: false, lastValueVisible: false});
     volume.priceScale().applyOptions({scaleMargins: {top: .82, bottom: 0}});
     let current: Bar[] = [], previous = "", date = "";
-    chart.subscribeCrosshairMove(e => setHover(e.time ? current.find(b => b[0] === Number(e.time) * 1000) : undefined));
+    const detach = attachLink({id,symbol,link,period}, el, chart, line ? price : candle, () => current,
+      (bar,x) => { setHover(bar); setGuide(x); });
     update.current = (data, q) => {
       const key = JSON.stringify([data, q?.price, q && Math.floor(q.time / 60000)]);
       if (previous === key) return;
@@ -48,17 +52,18 @@ function Plot({ rows, quote, period }: {rows: Bar[]; quote?: Quote; period: Peri
       const next = stamp(last[0]).slice(0,5);
       if (next !== date) { date = next; chart.timeScale().fitContent(); }
     };
-    return () => { update.current = undefined; chart.remove(); };
-  }, [line, period]);
+    return () => { update.current = undefined; detach(); chart.remove(); };
+  }, [line, period, id, symbol, link]);
   useEffect(() => { update.current?.(rows, quote); }, [rows, quote, period]);
   return <div className="mn-plot" ref={host}>
+    {guide !== undefined && <div className="mn-guide" style={{left:guide}}/>}
     {hover && <div className="mn-ohlc">{stamp(hover[0]).slice(6,11)}　开 {hover[1]}　高 {hover[2]}　低 {hover[3]}　收 {hover[4]}　量 {hover[5].toLocaleString()} 股</div>}
   </div>;
 }
 
-export function MinuteChart({symbol, stock, quote, rows, missing, stale, edit, period, onPeriod}: {
-  period: Period; onPeriod: (value: Period) => void;
-  symbol: string; stock: Stock; quote?: Quote; rows?: Bar[]; missing: boolean; stale: boolean; edit: () => void;
+export function MinuteChart({id, link, symbol, stock, quote, rows, missing, stale, edit, period, onPeriod}: LinkTarget & {
+  onPeriod: (value: Period) => void;
+  stock: Stock; quote?: Quote; rows?: Bar[]; missing: boolean; stale: boolean; edit: () => void;
 }) {
   return <>
     <div className="mn-strip">
@@ -71,12 +76,14 @@ export function MinuteChart({symbol, stock, quote, rows, missing, stale, edit, p
       <button onClick={edit}>提醒 · {stock.rules.length}</button>
     </div>
     <div className="mn-periods" role="group" aria-label="图表周期">
-      {periods.map(n => <button key={n} aria-pressed={period === n} onClick={() => onPeriod(n)}
+      {periods.map(n => <button key={n} aria-pressed={period === n} aria-label={n ? n + "分钟" : "分时"} onClick={() => onPeriod(n)}
         title={n ? n + " 分钟 K 线 · 不改变提醒设置" : "分时折线"}>
         {n ? <>{n}<span>分钟</span></> : "分时"}
       </button>)}
+      <button className="mn-latest" title="回到最新 K 线" aria-label="回到最新 K 线"
+        disabled={!rows?.length} onClick={() => link.dispatcher.jumpToLatest(id)}>最新 ↦</button>
     </div>
-    {rows?.length ? <Plot key={period} rows={rows} quote={quote} period={period}/> :
+    {rows?.length ? <Plot key={period} id={id} symbol={symbol} link={link} rows={rows} quote={quote} period={period}/> :
       <div className="mn-center">{!stock.enabled ? "已暂停，开启后加载分钟图" : missing ?
         "腾讯暂未提供有效分钟线，价格提醒可独立运行" : "正在读取分钟行情…"}</div>}
   </>;

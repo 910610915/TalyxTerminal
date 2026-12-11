@@ -185,6 +185,7 @@ export { Scope, signalValue } from "./scope";
 export * as Platform from "./platform";
 /* The design system travels with the SDK so modules share the host's React. */
 export * from "./ui/index";
+export { createLayoutSyncDispatcher, type SyncableBinding, type LayoutSyncOptions } from "./layoutSync";
 
 export * from "./workspaceContext";
 export * from "./i18n";

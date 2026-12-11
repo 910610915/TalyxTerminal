@@ -1,4 +1,4 @@
-import type { Layout } from "./layout";
+import type { SavedLayout } from "./views";
 
 export const kinds = {
   crossUp: ["上穿", "元", "前一报价不高于目标价，最新价高于目标价"],
@@ -29,7 +29,7 @@ export type Quote = {price: number; prevClose: number; high: number; low: number
 export type Bar = [number, number, number, number, number, number];
 export type Snapshot = {config: Config; quotes: Record<string, Quote>; events: {
   time: number; name: string; symbol: string; rule: string; price: number; failed?: boolean;
-}[]; charts: Record<string, Bar[]>; session: string; time: number; error: string; missing: string[]; layout?: Layout};
+}[]; charts: Record<string, Bar[]>; session: string; time: number; error: string; missing: string[]; layout?: SavedLayout};
 export const pct = (q?: Quote) => q?.changePct == null ? "—" : (q.changePct > 0 ? "+" : "") + q.changePct.toFixed(2) + "%";
 export const tone = (q?: Quote) => (q?.changePct ?? 0) > 0 ? "var(--tx-up)" : (q?.changePct ?? 0) < 0 ? "var(--tx-down)" : "inherit";
 export const stamp = (ms: number) => new Date(ms + 8 * 3600000).toISOString().slice(5, 19).replace("T", " ");

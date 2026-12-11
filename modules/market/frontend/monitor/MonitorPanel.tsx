@@ -1,15 +1,25 @@
 import { useEffect, useRef, useState } from "react";
-import { TxIcon, type ModuleContext } from "@talyx/sdk";
+import { TxIcon, TxPopover, TxSwitch, type LayoutSyncOptions, type ModuleContext } from "@talyx/sdk";
 import { panelCall } from "../panel/data";
 import { Editor } from "./Editor";
 import { Sheets, stale } from "./Sheets";
 import { grid, group, leaves, mapGroups, reconcile, type Layout } from "./layout";
 import { pct, stamp, tone, type Config, type Snapshot } from "./types";
 import { styles } from "./styles";
+import { restoreViews, setPeriod, syncOptions, type Views, type SavedLayout } from "./views";
+
+const switches: [keyof LayoutSyncOptions, string, string][] = [
+  ["symbol", "代码", "开启同股多周期，切换股票时所有分屏一起切换。关闭后恢复多股布局。"],
+  ["interval", "间隔", "切换周期时，其他可见图表也切换到相同周期。"],
+  ["crosshair", "十字光标", "移动鼠标，在其他图表标出对应时刻。"],
+  ["time", "时间", "单击 K 线，让其他图表定位到对应时刻。"],
+  ["dateRange", "日期范围", "拖动或缩放时，其他图表跟随显示相同的交易时段。"],
+];
 
 export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
   const [snap, show] = useState<Snapshot>();
   const [tree, setTree] = useState<Layout>(group([]));
+  const [views, setViews] = useState<Views>(() => restoreViews(group([])));
   const [selected, select] = useState<string[]>([]);
   const [editing, edit] = useState<string[] | null>(null);
   const [removing, remove] = useState(false);
@@ -18,13 +28,17 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
   const [offline, disconnected] = useState(false);
   const [history, toggleHistory] = useState(true);
   const [sidebar, toggleSidebar] = useState(true);
+  const [menu, setMenu] = useState(false);
   const [refresh, reload] = useState(0);
   const revision = useRef(-1);
   const symbols = Object.keys(snap?.config.stocks ?? {});
-  const visible = leaves(tree).map(g => g.active).filter(Boolean);
+  const visible = views.single ? [views.symbol] : leaves(tree).map(g => g.active).filter(Boolean);
   const key = visible.join(",");
   const latest = useRef(tree);
-  function change(next: Layout) { latest.current = next; setTree(next); }
+  function change(next: Layout, focus?: string) {
+    latest.current = next; setTree(next);
+    setViews(prev => restoreViews(next, focus ? {...prev, symbol: focus} : prev));
+  }
   useEffect(() => {
     let gone = false, timer = 0;
     async function poll() {
@@ -32,7 +46,10 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
         const data = await panelCall<Snapshot>(ctx, "monitor", {visible: key ? key.split(",") : []});
         if (gone || data.config.revision < revision.current) return;
         if (revision.current !== data.config.revision) {
-          change(reconcile(data.layout ?? latest.current, Object.keys(data.config.stocks)));
+          const {views: saved, ...layout}: SavedLayout = data.layout ?? latest.current;
+          const next = reconcile(layout, Object.keys(data.config.stocks));
+          latest.current = next; setTree(next);
+          setViews(restoreViews(next, saved));
           revision.current = data.config.revision;
           select(prev => prev.filter(s => !!data.config.stocks[s]));
         }
@@ -46,10 +63,10 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
   useEffect(() => {
     if (!leaves(tree)[0].active) return;
     const id = window.setTimeout(() => {
-      panelCall(ctx, "monitor", {action: "layout", layout: tree}).catch(() => warn("分屏布局保存失败"));
+      panelCall(ctx, "monitor", {action: "layout", layout: {...tree, views}}).catch(() => warn("分屏布局保存失败"));
     }, 180);
     return () => window.clearTimeout(id);
-  }, [tree, ctx]);
+  }, [tree, views, ctx]);
 
   async function mutate(action: string, args: Record<string, unknown>) {
     if (!snap || busy) return;
@@ -61,7 +78,7 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
       revision.current = result.config.revision;
       const next = reconcile(latest.current, Object.keys(result.config.stocks));
       const focus = action === "add" ? result.targets[0] : "";
-      change(focus ? mapGroups(next, g => g.tabs.includes(focus) ? {...g, active: focus} : g) : next);
+      change(focus && !views.single ? mapGroups(next, g => g.tabs.includes(focus) ? {...g, active: focus} : g) : next, focus);
       show(prev => prev && {...prev, config: result.config});
       select([]); edit(null); remove(false); reload(i => i + 1);
     } catch { warn("操作未完成，请检查行情服务后重试"); }
@@ -71,7 +88,17 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
   const {config: {stocks}, quotes, events} = snap;
   const enabled = symbols.filter(s => stocks[s].enabled).length;
   function openEditor(ids: string[]) { warn(""); edit(ids); }
-  function focus(s: string) { change(mapGroups(tree, g => g.tabs.includes(s) ? {...g, active: s} : g)); }
+  function focus(s: string) {
+    if (views.single) setViews(prev => ({...prev, symbol:s}));
+    else change(mapGroups(tree, g => g.tabs.includes(s) ? {...g, active: s} : g), s);
+  }
+  function sync(key: keyof LayoutSyncOptions, enabled: boolean) {
+    setViews(prev => {
+      if (key === "symbol") return restoreViews(tree, {...prev, single:enabled});
+      const mode = prev.single ? "together" : "separate";
+      return {...prev, [mode]: {...prev[mode], [key]:enabled}};
+    });
+  }
   const add = <button className="primary" onClick={() => openEditor([])}>＋ 添加股票</button>;
   return <div className="mn">
     <style>{styles}</style>
@@ -80,10 +107,25 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
       <small>腾讯财经 · {snap.session}　已开启 {enabled} / {symbols.length}</small>
       {symbols.length > 0 && <>
         <button aria-pressed={sidebar} onClick={() => toggleSidebar(!sidebar)}>列表</button>
-        <select aria-label="图表布局" value="" onChange={e => change(grid(symbols, +e.target.value))}>
-          <option value="" disabled>布局 · {visible.length} 屏</option>
-          {[1,2,4,8].map(n => <option key={n} value={n} disabled={n > symbols.length}>{n === 1 ? "合并为标签页" : n + " 屏"}</option>)}
+        <button aria-pressed={views.single} className="mn-mode" onClick={() => sync("symbol", !views.single)}
+          title={views.single ? "恢复之前的多股标签和分屏" : "用当前股票同时查看多个周期，共用原提醒"}>
+          {views.single ? "返回多股" : "同股多周期"}
+        </button>
+        <select aria-label="图表布局" value="" onChange={e => {
+          const count = Number(e.target.value);
+          if (views.single) setViews(prev => ({...prev, count}));
+          else change(grid(symbols, count));
+        }}>
+          <option value="" disabled>布局 · {views.single ? views.count : visible.length} 屏</option>
+          {(views.single ? [2,4,6] : [1,2,4,8]).map(n => <option key={n} value={n} disabled={!views.single && n > symbols.length}>{n === 1 ? "合并为标签页" : n + " 屏"}</option>)}
         </select>
+        <TxPopover label="图表联动" open={menu} onOpenChange={setMenu} className="mn-sync" trigger={<button>图表联动</button>}>
+          <b>在布局中同步</b>
+          {switches.map(([key, label, hint]) => <div key={key}>
+            <TxSwitch label={label} checked={syncOptions(views)[key]} onCheckedChange={checked => sync(key,checked)}/>
+            <small>{hint}</small>
+          </div>)}
+        </TxPopover>
       </>}
       <span className="mn-spacer"/>
       <button aria-pressed={history} onClick={() => toggleHistory(!history)}>提醒记录 · {events.length}</button>
@@ -118,14 +160,16 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
         <small className="mn-hint">交易时段约 3 秒取一次报价。切换页面后继续监控，完全退出 TALYX 后停止。</small>
       </aside>}
       <div className="mn-stage">
-        {symbols.length ? <Sheets tree={tree} snap={snap} change={change} edit={s => openEditor([s])}/> :
+        {symbols.length ? <Sheets tree={tree} snap={snap} change={change} edit={s => openEditor([s])}
+          views={views} update={setViews} focus={focus}
+          onPeriod={(id,p) => setViews(prev => setPeriod(prev,id,p,tree))}/> :
           <div className="mn-center"><TxIcon name="bell"/><b>添加第一组盯盘股票</b>
             <small>输入多只 A 股或导入自选，设置提醒后自动打开分钟图。</small>{add}</div>}
       </div>
     </div>
     {history && <section className="mn-log">
       <div className="mn-tools"><b>提醒记录</b><small>最近 100 条 · 北京时间</small><span className="mn-spacer"/>
-        <small>拖动标签到图表边缘分屏，拖到中央合并</small></div>
+        <small>{views.single ? "切换股票时保留各屏周期，提醒按股票共用" : "拖动标签到图表边缘分屏，拖到中央合并"}</small></div>
       <div className="mn-list">{events.length ? events.map((evt,i) =>
         <button key={i} onClick={() => focus(evt.symbol)} disabled={!stocks[evt.symbol]}>
           <small>{stamp(evt.time)}</small><b>{evt.name}</b><small>{evt.symbol}</small><span>{evt.rule}</span>
