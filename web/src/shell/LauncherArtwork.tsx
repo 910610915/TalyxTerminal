@@ -95,7 +95,17 @@ function TerminalWindow() {
   </g>;
 }
 
+function Radar() {
+  return <g fill="none" stroke="currentColor" strokeOpacity=".48">
+    {[15, 29, 43].map(r => <circle key={r} cx="81" cy="52" r={r} />)}
+    <path d="M28 52h106M81 0v104" strokeOpacity=".22" />
+    <path className="talyx-radar" d="M81 52L111 21A43 43 0 0 1 124 52Z" fill="currentColor" fillOpacity=".16" />
+    <g fill="currentColor"><circle cx="62" cy="38" r="2" /><circle cx="102" cy="68" r="3" /></g>
+  </g>;
+}
+
 const illustrations = new Map<string, ComponentType>([
+  ["market.monitor", Radar],
   ["market", MarketTiles], ["chart", CandlestickChart], ["market.intelligence", NewsCards],
   ["quant", BacktestCurves], ["agent", ChatBubbles], ["developer", TerminalWindow],
 ]);

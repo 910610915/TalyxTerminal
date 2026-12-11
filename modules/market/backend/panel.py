@@ -88,6 +88,9 @@ class Panel:
     async def _home_gainers(self, value: dict, _ctx) -> dict:
         return await self.home_rankings.read(value.get("market"))
 
+    async def _monitor(self, value: dict, _ctx) -> dict:
+        return await self.market.monitor.request(value)
+
     async def _library(self, value: dict, _ctx) -> dict:
         # Thousands of rows each read their identity record and codes: off the event loop (the panel asks every
         # 2 s while a fetch runs, and on the loop that stalled live charts by up to half a second).

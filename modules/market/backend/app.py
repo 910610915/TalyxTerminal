@@ -90,6 +90,8 @@ class Market:
         self.screener = Screener(self)
         self.intel = IntelService(self)
         self.board = BoardService(self)
+        from .monitor import Monitor
+        self.monitor = Monitor(self)
         self.panel = Panel(self)
         self.public = PublicActions(self)
         self._tasks: set[asyncio.Task] = set()
@@ -137,6 +139,7 @@ class Market:
         self.track_task(asyncio.create_task(self._watch_routes()))
         self.watchlists.check_migration_pending()
         await self.microstructure.resume_recordings()
+        self.monitor.start()
 
     async def auto_update_enabled(self) -> bool:
         """True when background auto-updating of stored series is enabled (Market setting ``autoUpdate``)."""

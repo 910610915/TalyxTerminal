@@ -3,7 +3,7 @@ import { t } from "../i18n";
 /* One condition, as alerts and screens write it (TradingView's alert condition row): a source, the operator, what it is
    compared with (another source or a value, or a channel's two bounds), or an amount within some bars. */
 import { useEffect, useState } from "react";
-import { TxInput, TxSelect } from "@talyx/sdk";
+import { TxButton, TxIcon, TxInput, TxPopover, TxSelect } from "@talyx/sdk";
 import type { ChartEntry } from "../store";
 import type { CatalogEntry, Condition, ConditionOp, Operand } from "../wire";
 
@@ -20,6 +20,50 @@ export const OPS: { op: ConditionOp; label: string; right: 0 | 1 | 2; amount?: b
 
 /** The sources a condition can pick, keyed for a select. */
 export type Sources = Map<string, { label: string; operand: Operand }>;
+
+const operatorHelp: Record<ConditionOp, string> = {
+  crossing: "The value crosses the reference in either direction. Touching it alone does not trigger.",
+  crossing_up: "The previous value was at or below the reference and the new value is above it.",
+  crossing_down: "The previous value was at or above the reference and the new value is below it.",
+  greater: "The current value is above the reference. It need not cross it first.",
+  less: "The current value is below the reference. It need not cross it first.",
+  entering_channel: "The value moves from outside or on a boundary to strictly between the two bounds.",
+  exiting_channel: "The value moves from strictly inside the bounds to a boundary or beyond.",
+  inside_channel: "The current value lies strictly between the two bounds.",
+  outside_channel: "The current value is at or below the lower bound, or at or above the upper bound.",
+  moving_up: "The value has risen by at least the set amount from N bars ago, in the source's own units.",
+  moving_down: "The value has fallen by at least the set amount from N bars ago, in the source's own units.",
+  moving_up_percent: "The increase from N bars ago reaches the set percentage. A zero starting value cannot trigger.",
+  moving_down_percent: "The decrease from N bars ago reaches the set percentage. A zero starting value cannot trigger.",
+  triggered: "The indicator's own alert condition is true.",
+};
+
+function OperatorPicker({ choices, value, onChange }: {
+  choices: typeof OPS; value: ConditionOp; onChange(value: ConditionOp): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [preview, setPreview] = useState(value);
+  const selected = choices.find(item => item.op === value)!;
+  return <TxPopover label={t("Operator")} open={open} onOpenChange={next => { setPreview(value); setOpen(next); }}
+    className="chart-operator-picker"
+    trigger={<TxButton className="chart-operator-trigger" size="sm" aria-label={`${t("Operator")} · ${selected.label}`} title={t(operatorHelp[value])}>
+      {selected.label}<TxIcon name="chevron-down" />
+    </TxButton>}>
+    <div className="chart-operator-choices" onKeyDown={event => {
+      const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+      if (!step) return;
+      const buttons = Array.from(event.currentTarget.querySelectorAll("button"));
+      const index = buttons.indexOf(event.target as HTMLButtonElement);
+      event.preventDefault();
+      buttons[(index + step + buttons.length) % buttons.length]?.focus();
+    }}>
+      {choices.map(item => <button key={item.op} type="button" className="tx-menu-item" aria-pressed={item.op === value}
+        aria-description={t(operatorHelp[item.op])} onMouseEnter={() => setPreview(item.op)} onFocus={() => setPreview(item.op)}
+        onClick={() => { onChange(item.op); setOpen(false); }}>{item.label}{item.op === value && <TxIcon name="check" />}</button>)}
+    </div>
+    <div className="chart-operator-help">{t(operatorHelp[preview])}</div>
+  </TxPopover>;
+}
 
 /** Format an alert/screen indicator source label cleanly without duplicating identical single-plot names (e.g. "CVD: CVD", "量: 成交量") and with locale-consistent colon punctuation. */
 export function formatConditionSourceLabel(
@@ -166,9 +210,8 @@ export function ConditionFields({ condition, sources, last, onChange }: { condit
   };
   return <div className="chart-condition">
     <OperandPick label={t("Source")} sources={sources} value={condition.left} onChange={setLeft} allowValue={false} />
-    <TxSelect aria-label={t("Operator")} value={condition.op} onChange={event => setOp(event.target.value as ConditionOp)}>
-      {OPS.filter(item => (item.op === "triggered") === firing && !(isDrawingLeft && item.amount)).map(item => <option key={item.op} value={item.op}>{item.label}</option>)}
-    </TxSelect>
+    <OperatorPicker choices={OPS.filter(item => (item.op === "triggered") === firing && !(isDrawingLeft && item.amount))}
+      value={condition.op} onChange={setOp} />
     {shape.right >= 1 && <OperandPick label={shape.right === 2 ? t("Upper bound") : t("Against")} sources={sources} value={condition.right ?? null} onChange={right => set({ right })} allowValue />}
     {shape.right === 2 && <OperandPick label={t("Lower bound")} sources={sources} value={condition.right2 ?? null} onChange={right2 => set({ right2 })} allowValue />}
     {shape.amount && <div className="chart-style-row">

@@ -41,7 +41,7 @@ from vocabulary.identity import timeframe_nanoseconds
 from vocabulary.instruments import MarketSeries
 
 from . import bars, calendars
-from .common import MarketError, now_ns
+from .common import DAY_NS, NS, MarketError, now_ns
 from .data import WINDOW_FILL_LIMIT, Fill, Plan
 from .routing import LIVE, PRIORITY, in_worker
 from .store import SeriesKey
@@ -384,7 +384,8 @@ class SeriesSession:
     # building items
 
     def same_base(self) -> bool:
-        return self.live_plan is not None and self.live_plan.key == self.plan.key
+        return (self.live_plan is not None and self.live_plan.key == self.plan.key
+                and self.live_plan.source_id == self.plan.source_id)
 
     def same_timeframe(self) -> bool:
         return self.live_plan is not None and self.live_plan.base == self.target
@@ -876,6 +877,87 @@ class Upstream:
         return None
 
 
+class TencentUpstream(Upstream):
+    """A shared, memory-only tail. The original provider owns all historical rows and revisions."""
+
+    snapshot: tuple[int, bars.Columns] | None = None
+
+    async def join(self, session: SeriesSession) -> None:
+        async with self.lock:
+            if session in self.sessions:
+                if self.snapshot is not None:
+                    await self._deliver(session, *self.snapshot)
+                session.set_status(self.state, self.problem)
+
+    async def _deliver(self, session: SeriesSession, stamp: int, raw: bars.Columns) -> None:
+        if self.plan.base == "1d" and session.target != "1d":
+            # Week/month bars also need the preceding sessions from the daily history.
+            row = {key: values[-1].item() for key, values in raw.items()}
+            if stamp >= row["close_time"]:
+                await session.on_closed(row)
+            else:
+                await session.on_forming(row)
+            return
+        rows = await in_worker(session._render, raw)
+        if session not in self.sessions or not bars.length(rows):
+            return
+        closed = rows["close_time"] <= stamp
+        if closed.any():
+            session._append(bars.take(rows, closed))
+        if closed[-1]:
+            session.forming = None
+        elif session.last_closed is None or rows["time"][-1] > session.last_closed:
+            session._update(rows)
+
+    async def run(self) -> None:
+        registry = self.market.registry
+        source = registry.entry(self.source_id).source
+        attempt = 0
+        while True:
+            now = now_ns()
+            midnight = (now + 8 * 3600 * NS) // DAY_NS * DAY_NS - 8 * 3600 * NS
+            opens, closes = calendars.bar_grid("XSHG", "1m", midnight, midnight + DAY_NS)
+            active = bool(np.any((opens <= now) & (now < closes)))
+            past = closes[closes <= now]
+            cutoff = int(past[-1]) if len(past) else 0
+            if not registry.enabled(self.source_id):
+                self.snapshot = None
+                self.subscribed = False
+                self.set_state("history_only")
+                await asyncio.sleep(source.poll_seconds)
+                continue
+            # During lunch and after the close, obtain the last completed bar once, then
+            # check the clock locally. Do not turn yesterday's snapshot into a live tick.
+            if (not active and self.snapshot is not None
+                    and (self.snapshot[0] >= cutoff or now - cutoff >= 120 * NS)):
+                self.set_state("market_closed")
+                await asyncio.sleep(source.poll_seconds)
+                continue
+            try:
+                stamp, rows = await registry.call(self.source_id, "chart_snapshot", self.instrument,
+                                                  self.plan.base, priority=LIVE)
+                now = now_ns()
+                if (stamp > now + 5 * NS or (active and stamp < max(int(opens[0]), now - 90 * NS))
+                        or (self.snapshot is not None and stamp < self.snapshot[0])
+                        or (self.plan.base == "1m" and active and rows["close_time"][-1] < stamp - 60 * NS)):
+                    raise MarketError("no_data", t("No quote returned for {symbol}", symbol=self.instrument["symbol"]),
+                                      source_id=self.source_id)
+                async with self.lock:
+                    if self.snapshot is not None and stamp - self.snapshot[0] > 90 * NS and self.state == "live":
+                        self.set_state("recovering")
+                    self.snapshot = stamp, rows
+                    for session in tuple(self.sessions):
+                        await self._deliver(session, stamp, rows)
+                    self.subscribed = True
+                    self.set_state("live" if active else "market_closed")
+                attempt = 0
+                await asyncio.sleep(source.poll_seconds)
+            except Exception as exc:
+                if await self._handle_run_error(exc, attempt):
+                    return
+                attempt += 1
+
+
 def _same_rows(a: bars.Columns, b: bars.Columns) -> bool:
     if not b or bars.length(a) != bars.length(b) or not np.array_equal(a["time"], b["time"]):
         return False
@@ -1011,9 +1093,26 @@ class Sessions:
 
     def upstream_for(self, session: SeriesSession) -> Upstream | None:
         plan = session.plan
+        registry = self.market.registry
+        instrument = session.instrument
+        tencent = registry.entries.get("tencent")
+        if (instrument.get("venueId") == "CN" and instrument.get("assetClass") == "equity"
+                and not instrument.get("delistedAt") and not instrument.get("retiredAt")
+                and (instrument["symbol"].endswith((".SH", ".SZ"))
+                     or (instrument["symbol"].endswith(".BJ") and not bars.is_intraday(session.target)))
+                and not instrument["symbol"].startswith(("200", "900", "43", "83", "87"))
+                and session.series.priceBasis == "last" and session.series.sessionScope == "regular"
+                and plan.source_id in ("baostock", "sina", "yfinance", None) and not session.series.importId
+                and tencent is not None and registry.usable(tencent) and "quotes" not in tencent.denied_kinds):
+            base = "1m" if bars.is_intraday(session.target) else "1d"
+            key = ("tencent", instrument["instrumentId"], plan.kind, base, "last", "regular", session.environment)
+            if key not in self.upstreams:
+                live_plan = dc_replace(plan, source_id="tencent", base=base,
+                                       key=dc_replace(plan.key, timeframe=base), period=None)
+                self.upstreams[key] = TencentUpstream(self, key, "tencent", instrument, live_plan, session.environment)
+            return self.upstreams[key]
         if plan.source_id is None or plan.source_id.startswith("import:"):
             return None
-        registry = self.market.registry
         entry = registry.entries.get(plan.source_id)
         if entry is None or "live" not in entry.descriptor["supports"]:
             return None

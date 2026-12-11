@@ -57,6 +57,88 @@ def row_of(page, day):
     return {name: values[index] for name, values in page["columns"].items()}
 
 
+def test_tencent_minutes_use_exchange_boundaries_and_latest_price(tmp_path, monkeypatch):
+    from modules.market.backend.common import NS
+
+    async def scenario():
+        market = Market(None, tmp_path, egress=ReplayEgress())
+        source = market.registry.entry("tencent").source
+        fields = [""] * 38
+        fields[2:7] = ["000301", "9.19", "9.18", "9.17", "500"]
+        fields[30] = "20240619130012"
+        fields[33:35] = ["9.24", "9.10"]
+
+        async def get_minutes(*args, **kwargs):
+            minutes = [[stamp, "9.17", "9.17", "9.18", "9.16", "20"]
+                       for stamp in ("202406181500", "202406191130", "202406191200", "202406191301")]
+            return {"data": {"sz000301": {"qt": {"sz000301": fields}, "m1": minutes}}}
+
+        monkeypatch.setattr(source.egress, "json", get_minutes)
+        try:
+            _, rows = await source.chart_snapshot("tencent", {"venueId": "CN", "symbol": "000301.SZ"}, "1m")
+            midnight = day_ns("2024-06-19")
+            assert rows["time"].tolist() == [midnight + minute * 60 * NS for minute in (689, 780)]
+            assert rows["close"].tolist() == [9.17, 9.19]
+            assert rows["high"].tolist() == [9.18, 9.19]
+            assert rows["volume"].tolist() == [2000, 2000]
+        finally:
+            await market.close()
+
+    run(scenario())
+
+
+def test_baostock_daily_chart_uses_tencent_without_writing_snapshot_to_history(tmp_path, monkeypatch):
+    from modules.market.backend import common
+
+    BaostockReplay(monkeypatch, "cn")
+    midnight = day_ns("2024-06-19")
+    clock = [midnight + 10 * 3600 * common.NS]
+    monkeypatch.setattr(common, "_clock", lambda: clock[0])
+
+    async def scenario():
+        market = await open_cn(tmp_path, allow_sina=True)
+        source = market.registry.entry("tencent").source
+        source.poll_seconds = 0.01
+        quotes = asyncio.Queue()
+
+        async def fetch(url):
+            assert url.endswith("sh600519")
+            stamp, price = await quotes.get()
+            fields = [""] * 38
+            fields[2:7] = ["600519", price, "1500", "1500", "500"]
+            fields[30] = "20240619" + stamp
+            fields[33:35] = ["1510", "1490"]
+            return 'v_sh600519="' + "~".join(fields) + '"'
+
+        monkeypatch.setattr(source, "_fetch_text", fetch)
+        try:
+            record = await stock(market, "600519.SH")
+            params = {"instrument": record, "series": series(record)}
+            session = await market.sessions._session(params)
+            assert session.plan.source_id == "baostock"
+            assert session.upstream.source_id == "tencent"
+            consumer = session.add()
+            await quotes.put(("100000", "1501"))
+            async with asyncio.timeout(5):
+                while session.state != "live":
+                    await asyncio.sleep(0.01)
+                assert session.forming["close"] == "1501"
+                clock[0] = midnight + 15 * 3600 * common.NS
+                await quotes.put(("150000", "1505"))
+                while session.state != "market_closed" or not len(session.sent["time"]):
+                    await asyncio.sleep(0.01)
+            assert session.sent["time"].tolist() == [midnight]
+            assert session.forming is None
+            assert market.store.pointer(session.plan.key) is None
+            session.remove(consumer)
+            market.registry.set_enabled("tencent", False)
+            assert market.sessions.upstream_for(session) is None
+        finally:
+            await market.close()
+
+    run(scenario())
+
+
 # ── 22. A-share code change ────────────────────────────────────────────────
 
 

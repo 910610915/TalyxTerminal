@@ -473,7 +473,7 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
         {spec.conditions.length > 1 && <span className="chart-muted">{t("+{count} additional condition(s) preserved", { count: spec.conditions.length - 1 })}</span>}
       </TxField>
       <TxField label={t("Interval")} layout="inline">
-        <TxSelect aria-label={t("Interval")} value={targetTfNorm} onChange={event => {
+        <TxSelect aria-label={t("Interval")} title={t("The interval sets the bar length. With incoming quotes, the open bar can change before it closes.")} value={targetTfNorm} onChange={event => {
           const nextTf = event.target.value;
           setError(null);
           const nextTarget = spec.target.kind === "series"

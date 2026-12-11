@@ -31,10 +31,12 @@ function moduleTiles(): { id: string; name: string }[] {
 }
 
 function homeEntries(modules: ReturnType<typeof moduleTiles>) {
-  const order = ["market", "chart", "market.intelligence", "quant", "agent", "developer"];
+  const order = ["market", "chart", "market.intelligence", "quant", "agent", "developer", "market.monitor"];
   const entries = modules.map(({ id, name }) => ({ id, owner: id, name: id === "quant" ? t("Quant & backtests") : name }));
   if (platformRuntime().kernel.panelType("market.intelligence"))
     entries.push({ id: "market.intelligence", owner: "market", name: t("Market intelligence") });
+  if (platformRuntime().kernel.panelType("market.monitor"))
+    entries.push({ id: "market.monitor", owner: "market", name: t("Stock monitor") });
   const rank = (id: string) => order.includes(id) ? order.indexOf(id) : order.length;
   return entries.sort((a, b) => rank(a.id) - rank(b.id));
 }
@@ -178,7 +180,7 @@ function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunit
         {homeEntries(modules).map(({ id, owner, name }) =>
           <button type="button" key={id} className="talyx-home-card talyx-home-launcher" onClick={() => onModule(id)}>
             <LauncherArtwork module={id} />
-            <ModuleIcon module={owner} /><span>{name}</span><TxIcon name="arrow-up-right" />
+            {id === "market.monitor" ? <TxIcon name="bell" /> : <ModuleIcon module={owner} />}<span>{name}</span><TxIcon name="arrow-up-right" />
           </button>)}
       </nav>
       <button type="button" className="talyx-home-card talyx-home-community" aria-label={t("Open Community")} onClick={onOpenCommunity}>
@@ -274,7 +276,7 @@ export function HomeWindow() {
       } else {
         const panel = freshPanel(entry.owner, entry.name);
         panel.id = workspaceId + "-main";
-        if (id === "market.intelligence") panel.state = { panelType: id, state: null };
+        if (id === "market.intelligence" || id === "market.monitor") panel.state = { panelType: id, state: null };
         if (chartTarget) panel.state = { panelType: "chart.main", state: { objectId: chartTarget } };
         await workspaceWindowCommand({ kind: "open", snapshotId: null, name: entry.name, presentation: {
           workspaceId, snapshotId: null, snapshotRevision: null, name: entry.name, panels: [panel],

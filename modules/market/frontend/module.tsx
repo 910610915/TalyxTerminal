@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { ModuleContextProvider, TxRoot, type Json, type ModuleContext } from "@talyx/sdk";
 import { IntelligencePanel, StockIntelligence } from "./Intelligence";
+import { MonitorPanel } from "./monitor/MonitorPanel";
 import { Board, boardStart } from "./board/Board";
 import { SearchBox, type SearchViewProps } from "./SearchBox";
 import { explicitMarketRoute, parseMarketTarget, type MarketRoute } from "./panel/targets";
@@ -25,6 +26,14 @@ export async function activate(ctx: ModuleContext): Promise<void> {
     root.render(<ModuleContextProvider.Provider value={view}><TxRoot overlay={view.overlayRoot}>
       <style>{marketPanelStyles}</style><SourcesSettings ctx={view} /></TxRoot></ModuleContextProvider.Provider>);
     return { dispose: () => root.unmount() };
+  });
+  ctx.panels.provide("monitor", (element, panel) => {
+    const root = createRoot(element);
+    element.style.height = "100%";
+    root.render(<ModuleContextProvider.Provider value={panel}><TxRoot overlay={panel.overlayRoot} style={{height:"100%"}}>
+      <MonitorPanel ctx={panel} />
+    </TxRoot></ModuleContextProvider.Provider>);
+    return { captureState: () => null, dispose: () => root.unmount() };
   });
   ctx.panels.provide("intelligence", (element, panel) => {
     const root = createRoot(element);

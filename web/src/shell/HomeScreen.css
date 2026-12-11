@@ -75,6 +75,11 @@
 .talyx-home-launchers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: minmax(var(--tx-space-6), 1fr); gap: var(--tx-space-2); min-height: 0; overflow-y: auto; }
 #talyx-layout-manager-candidate .talyx-home-card.talyx-home-launcher { flex-direction: row; align-items: center; gap: var(--tx-space-2); padding: var(--tx-space-3); }
 .talyx-home-launcher span { font-weight: var(--tx-weight-medium); }
+.talyx-home-launcher:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.talyx-home-launcher .talyx-radar { transform-origin: 81px 52px; transition: transform var(--talyx-home-drift) var(--tx-ease); }
+@media (prefers-reduced-motion: no-preference) {
+  .talyx-home-launcher:is(:hover, :focus-visible) .talyx-radar { transform: rotate(135deg); }
+}
 .talyx-home-launcher > svg { flex: none; width: var(--tx-icon-sm); height: var(--tx-icon-sm); color: var(--tx-text-2); }
 .talyx-home-launcher > svg:last-child { margin-left: auto; color: var(--tx-text-3); }
 .talyx-launcher-art { position: absolute; inset: 0; pointer-events: none; overflow: hidden; mask-image: linear-gradient(105deg, transparent 21%, #000 65%); }

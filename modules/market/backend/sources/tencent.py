@@ -28,10 +28,12 @@ from zoneinfo import ZoneInfo
 import numpy as np
 from talyx_sdk.i18n import t
 
-from ..common import NS, MarketError, now_ns
+from .. import bars, calendars
+from ..common import DAY_NS, NS, MarketError, now_ns
 from .base import History, Source, Target, coverage, empty_history, row
 
 QUOTES_URL = "https://qt.gtimg.cn/q="
+MINUTES_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
 TICKS_URL = "https://stock.gtimg.cn/data/index.php"
 MAX_BATCH = 800
 
@@ -198,6 +200,7 @@ def parse_tencent_quotes(text: str) -> dict[str, dict[str, Any]]:
             "code": fields[2],
             "price": price,
             "prevClose": prev_close,
+            "limitUp": _float_or_none(fields[47]) if len(fields) > 47 and tcode.startswith(("sh", "sz", "bj")) else None,
             "open": open_p,
             "high": high,
             "low": low,
@@ -261,6 +264,29 @@ def parse_tencent_ticks(text: str, tcode: str, trading_day: date | None = None) 
     return out
 
 
+def _minute_rows(tcode: str, rows: list, midnight: int, as_of: int) -> bars.Columns:
+    """Tencent labels each minute by its end. Match the exchange grid, including the lunch break."""
+    opens, closes = calendars.bar_grid("XSHG", "1m", midnight, midnight + DAY_NS)
+    day = datetime.fromtimestamp(midnight / NS, _SHANGHAI).strftime("%Y%m%d")
+    positions = {int((end - midnight) // (60 * NS)): i for i, end in enumerate(closes)}
+    values = {}
+    for candle in rows:
+        stamp = candle[0]
+        if len(stamp) != 12 or not stamp.startswith(day):
+            continue
+        pos = positions.get(int(stamp[8:10]) * 60 + int(stamp[10:]))
+        if pos is None or opens[pos] > as_of:
+            continue
+        opening, close, high, low, volume = map(float, candle[1:6])
+        values[pos] = (opening, high, low, close, volume * _volume_multiplier(tcode))
+    if not values:
+        return bars.empty()
+    keys = sorted(values)
+    data = np.asarray([values[key] for key in keys], dtype=np.float64)
+    return {"time": opens[keys], "close_time": closes[keys],
+            **dict(zip(bars.BAR_COLUMNS[2:], data.T, strict=True))}
+
+
 class TencentSource(Source):
     """Real-time snapshots for CN/HK/US (up to 800 symbols/request) + CN live trades."""
 
@@ -276,6 +302,7 @@ class TencentSource(Source):
     }
 
     quotes_url = QUOTES_URL
+    minutes_url = MINUTES_URL
     ticks_url = TICKS_URL
     poll_seconds = 3.0
     max_tick_pages = 250
@@ -295,6 +322,42 @@ class TencentSource(Source):
         if not item or item["asOfNs"] is None or not np.isfinite(item["price"]):
             raise MarketError("no_data", t("No quote returned for {symbol}", symbol="600519.SH"), source_id=source_id)
         return item["quote"]
+
+    async def chart_snapshot(self, source_id: str, instrument: dict, base: str) -> tuple[int, bars.Columns]:
+        """Current A-share session only. Never advertise these snapshots as archival history."""
+        code = tencent_symbol(instrument)
+        if base == "1m":
+            payload = await self.egress.json(source_id, self.minutes_url, params={"param": f"{code},m1,,240"}, timeout=10)
+            data = payload["data"][code]
+            fields = data["qt"][code]
+            text = f'v_{code}="{"~".join(fields)}"'
+        else:
+            text = await self._fetch_text(f"{self.quotes_url}{code}")
+        item = parse_tencent_quotes(text).get(code)
+        missing = MarketError("no_data", t("No quote returned for {symbol}", symbol=instrument["symbol"]),
+                              source_id=source_id)
+        if not item or not item["asOfNs"]:
+            raise missing
+        as_of = item["asOfNs"]
+        midnight = (as_of + 8 * 3600 * NS) // DAY_NS * DAY_NS - 8 * 3600 * NS
+        if base == "1m":
+            rows = _minute_rows(code, data["m1"], midnight, as_of)
+            # The snapshot can move before Tencent refreshes the forming minute's OHLC.
+            if bars.length(rows) and rows["time"][-1] <= as_of < rows["close_time"][-1]:
+                rows["close"][-1] = item["price"]
+                rows["high"][-1] = max(rows["high"][-1], item["price"])
+                rows["low"][-1] = min(rows["low"][-1], item["price"])
+        else:
+            opens, closes = calendars.bar_grid("XSHG", "1d", midnight, midnight + DAY_NS)
+            if not len(opens):
+                raise missing
+            rows = {"time": opens, "close_time": closes,
+                    **{key: np.asarray([item[key]], dtype=np.float64) for key in ("open", "high", "low", "volume")},
+                    "close": np.asarray([item["price"]], dtype=np.float64)}
+        if (not bars.length(rows) or not all(np.isfinite(rows[key]).all() for key in bars.BAR_COLUMNS[2:])
+                or np.any(rows["low"] <= 0) or np.any(rows["volume"] < 0) or bars.inconsistent(rows).any()):
+            raise missing
+        return as_of, rows
 
     async def _latest_trading_day(self, tcode: str) -> date | None:
         """Query the lightweight Tencent quote snapshot to determine the actual trading date of the tick feed."""

@@ -103,6 +103,10 @@ class Data:
         """The series keeps the source holding its rows; otherwise the best ranked one."""
         ranked = self.market.registry.rank(instrument, kind, timeframe)
         best = ranked[0][0] if ranked else None
+        if (kind == "bars" and timeframe == "1d" and instrument.get("venueId") == "CN"
+                and instrument.get("assetClass") == "equity" and instrument["symbol"].endswith((".SH", ".SZ"))
+                and best in ("sina", "yfinance") and any(source == "baostock" for source, _ in ranked)):
+            best = "baostock"
         if key is not None:
             pointer = self.store.pointer(key)
             if pointer and pointer.get("source") and pointer["parts"]:

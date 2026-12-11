@@ -21,6 +21,7 @@
     "developer": {"optional": true}
   },
   "panels": {
+    "monitor": {"title": "Stock monitor", "icon": "bell", "launcher": false, "description": "Intraday A-share charts and price alerts"},
     "intelligence": {"title": "Market intelligence", "icon": "layers", "launcher": false, "description": "A-share movers, headlines, disclosures and fund flows"},
     "main": {
       "title": "Market",
