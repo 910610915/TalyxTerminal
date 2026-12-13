@@ -76,11 +76,7 @@ TalyxTerminal은 하나의 거대한 애플리케이션이 아닙니다. 얇은 
 
 ## 커뮤니티 모듈
 
-커뮤니티 모듈은 공식 모듈과 동일한 공개 계약으로 동작합니다. **Community › Installed › Install from file…** 에서 `.zip` 파일을 선택해 설치할 수 있습니다:
-
-- **[AssetFeed](https://github.com/assetfeed/talyx-market-data)** — Market용 암호화폐 및 미국 주식 일간 언급량·심리 데이터 소스(`ASSETFEED:<SYMBOL>`). 본인 소유의 AssetFeed API 키가 필요합니다.
-
-> 커뮤니티 모듈은 각 작성자가 독립적으로 개발하고 유지보수합니다. 설치 전에 서드파티 코드와 데이터 소스 약관을 확인하세요.
+커뮤니티 모듈은 공식 모듈과 동일한 공개 계약으로 동작합니다. 전체 커뮤니티 모듈과 작성자 목록 확인 또는 모듈 등록은 [docs/community-modules.md](../community-modules.md)에서 볼 수 있습니다.
 
 ## 사용 안내서
 

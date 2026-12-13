@@ -76,11 +76,7 @@ The design is described in [docs/architecture.md](docs/architecture.md). Buildin
 
 ## Community modules
 
-Community-built modules plug into the exact same public contracts as official modules. Install a module archive via **Community › Installed › Install from file…**:
-
-- **[AssetFeed](https://github.com/assetfeed/talyx-market-data)** — Daily crypto and US stock mentions and sentiment data source for Market (`ASSETFEED:<SYMBOL>`). Requires your own AssetFeed API key.
-
-> Community modules are independently developed and maintained by their respective authors. Review third-party module code and source terms before installing.
+Community-built modules use the same public contracts as official modules. Browse all community modules and contributors — or submit your own — in [docs/community-modules.md](docs/community-modules.md).
 
 ## User guide
 

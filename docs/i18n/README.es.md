@@ -76,11 +76,7 @@ El diseño se describe en [docs/architecture.md](../architecture.md) (en inglés
 
 ## Módulos de la comunidad
 
-Los módulos creados por la comunidad usan exactamente los mismos contratos públicos que los oficiales. Instala un archivo `.zip` desde **Community › Installed › Install from file…**:
-
-- **[AssetFeed](https://github.com/assetfeed/talyx-market-data)** — Fuente diaria de menciones y sentimiento para criptomonedas y acciones estadounidenses en Market (`ASSETFEED:<SYMBOL>`). Requiere tu propia clave API de AssetFeed.
-
-> Los módulos de la comunidad son desarrollados y mantenidos de forma independiente por sus autores. Revisa el código de terceros y las condiciones del proveedor antes de instalarlos.
+Los módulos creados por la comunidad usan exactamente los mismos contratos públicos que los oficiales. Consulta todos los módulos de la comunidad y sus autores — o envía el tuyo — en [docs/community-modules.md](../community-modules.md).
 
 ## Guía de uso
 

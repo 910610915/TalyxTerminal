@@ -76,11 +76,7 @@ TalyxTerminal はひとつの巨大なアプリケーションではありませ
 
 ## コミュニティモジュール
 
-コミュニティ製モジュールは公式モジュールと同じ公開契約で動作します。**Community › Installed › Install from file…** から `.zip` を選択してインストールできます：
-
-- **[AssetFeed](https://github.com/assetfeed/talyx-market-data)** — Market 向けの暗号資産・米国株デイリー言及数およびセンチメントデータソース（`ASSETFEED:<SYMBOL>`）。ご自身の AssetFeed API キーが必要です。
-
-> コミュニティモジュールは各作者によって独立して開発・保守されています。インストール前にサードパーティのコードとデータソースの利用規約をご確認ください。
+コミュニティ製モジュールは公式モジュールと同じ公開契約で動作します。すべてのコミュニティモジュールと作者の一覧、または新規掲載の申請は [docs/community-modules.md](../community-modules.md) をご覧ください。
 
 ## ユーザーガイド
 

@@ -76,11 +76,7 @@ TalyxTerminal 不是一個大而全的應用程式，而是一層很薄的平台
 
 ## 社群模組
 
-社群開發者編寫的模組與官方模組使用完全相同的公開契約。在 **Community › Installed › Install from file…** 中直接匯入 `.zip` 即可安裝：
-
-- **[AssetFeed](https://github.com/assetfeed/talyx-market-data)** — 面向 Market 的加密貨幣與美股每日提及度與情緒資料來源（`ASSETFEED:<SYMBOL>`），需要你自己的 AssetFeed API Key。
-
-> 社群模組由各自作者獨立開發與維護，安裝前請自行確認第三方程式碼與資料來源條款。
+社群開發者編寫的模組與官方模組使用完全相同的公開契約。查看全部社群模組與作者，或提交你的模組：[docs/community-modules.md](../community-modules.md)。
 
 ## 使用指南
 
