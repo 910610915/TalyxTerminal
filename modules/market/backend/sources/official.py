@@ -60,23 +60,33 @@ def handlers(source) -> dict:
         return await source.describe(value["sourceId"])
 
     async def search(value, _ctx):
-        return {"candidates": await source.search(value["sourceId"], value["query"], value.get("scope", {}),
+        return {"candidates": await source.search(value["sourceId"], value["query"], value.get("scope") or {},
                                                   value["limit"])}
 
     async def catalog(value, _ctx):
-        candidates, cursor = await source.catalog(value["sourceId"], value["scope"],
-                                                  value.get("environment", "production"), value["cursor"])
+        candidates, cursor = await source.catalog(value["sourceId"], value.get("scope") or {},
+                                                  value.get("environment") or "production", value.get("cursor"))
         return {"candidates": candidates, "nextCursor": cursor}
 
     async def history(value, _ctx):
         target = value["target"]
-        result = await source.history(value["sourceId"], Target(target["instrument"], target["codes"],
-                                                                target.get("sourceKey"), target.get("key"),
-                                                                target.get("environment", "production")),
-                                      value["kind"], value["timeframe"], value.get("priceBasis", "last"),
-                                      int(value["start"]), int(value["end"]),
-                                      (value["archive"]["unit"], int(value["archive"]["start"]))
-                                      if "archive" in value else None)
+        archive = value.get("archive")
+        result = await source.history(
+            value["sourceId"],
+            Target(
+                target["instrument"],
+                target.get("codes") or [],
+                target.get("sourceKey"),
+                target.get("key"),
+                target.get("environment") or "production",
+            ),
+            value["kind"],
+            value.get("timeframe"),
+            value.get("priceBasis") or "last",
+            int(value["start"]),
+            int(value["end"]),
+            (archive["unit"], int(archive["start"])) if archive is not None else None,
+        )
         return {"columns": bars.to_wire(result.columns), "next": None if result.next is None else str(result.next),
                 "emptyReason": "missing" if result.missing else result.empty_reason,
                 "none": [time_range(a, b) for a, b in result.none]}
@@ -89,10 +99,20 @@ def handlers(source) -> dict:
 
     async def live(params, _subscription):
         target = params["target"]
-        events = source.live(params["sourceId"], Target(target["instrument"], target["codes"], target.get("sourceKey"),
-                                                        target.get("key"), target.get("environment", "production")),
-                             params["kind"], params.get("timeframe"), params.get("priceBasis", "last"),
-                             params.get("depth"))
+        events = source.live(
+            params["sourceId"],
+            Target(
+                target["instrument"],
+                target.get("codes") or [],
+                target.get("sourceKey"),
+                target.get("key"),
+                target.get("environment") or "production",
+            ),
+            params["kind"],
+            params.get("timeframe"),
+            params.get("priceBasis") or "last",
+            params.get("depth"),
+        )
         async for event in events:
             yield to_wire_event(event)
 

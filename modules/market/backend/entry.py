@@ -284,7 +284,9 @@ async def start(ctx: Context) -> None:
     watcher = asyncio.create_task(follow_workspaces(market.jobs, changes))
     market.workspace_watch = changes, watcher
     watcher.add_done_callback(_workspace_watch_done)
-    market.extensions_changed(await ctx.extensions("data_source"))
+    init_tasks = market.extensions_changed(await ctx.extensions("data_source"))
+    if init_tasks:
+        await asyncio.gather(*init_tasks)
 
 
 async def open_workspaces(ctx: Context, jobs):

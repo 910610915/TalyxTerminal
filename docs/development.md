@@ -1,6 +1,6 @@
 # Development
 
-How to run TalyxTerminal from source, where it keeps its files, and how to check a change. For how the platform is put together, read [architecture.md](architecture.md) first.
+How to run TalyxTerminal from source, where it keeps its files, and how to check a change. For how the platform is put together, read [architecture.md](architecture.md) first. To build an external module or `market.data_source`, see the [Module Development Guide](developer-guide.md).
 
 ## Requirements
 
@@ -28,7 +28,7 @@ uv sync --python 3.13 --managed-python --locked --compile-bytecode
 npm.cmd --prefix web ci
 ```
 
-Chart's PyneCore and Quant's Qlib wheels ship in the repository. To run Quant strategies, download the NautilusTrader `.whl` from the same release on the Releases page into `modules/quant/runtime/wheels/`. The expected file name and SHA-256 are in `modules/quant/runtime/strategy.identity.json`; the runtime files are described in [modules/quant/runtime](../modules/quant/runtime/README.md).
+Chart's PyneCore wheel ships in the repository, and Quant's core scientific Python dependencies are locked directly in `pyproject.toml` and `uv.lock` under the unified Python 3.13 `.venv` (no separate NautilusTrader or Qlib wheel download is required). Extra user packages installed inside Quant run in isolated overlay environments managed by the platform.
 
 ## Run
 
@@ -114,7 +114,7 @@ npm --prefix web run test:contracts
 - Public contracts are generated from code; see [scripts/contracts](../scripts/contracts/README.md).
 - Both `pytest` and `npm --prefix web test --` accept specific paths.
 
-The native engines (Qlib, NautilusTrader, deep models) have separate smoke tests on small fixed inputs. They are not part of the everyday set:
+The Quant notebook kernel smoke tests run separately from the everyday unit suite:
 
 ```powershell
 $env:TALYX_NATIVE_SMOKE = '1'
@@ -139,10 +139,10 @@ Both commands change the data folder, so use a disposable one. `scripts/quant_sc
 
 ## Building the installer
 
-After installing from source, put the matching NautilusTrader source archive (`*-source.tar.gz`) from the release in `modules/quant/runtime/upstream/`, then run:
+After installing from source, run:
 
 ```powershell
 & .\.venv\Scripts\python.exe -B installer/build.py
 ```
 
-The script builds from the current Git commit, verifies the native files, builds the frontend and downloads the packaging tools. The result is in `output/installer/`. A release uploads the installer together with the NautilusTrader wheel and its source archive.
+The script builds from the current Git commit, creates the unified Python 3.13 environment, compiles the frontend, and downloads the packaging tools. The result is in `output/installer/` (`TALYX-Setup-x64.exe`, `TALYX-Update-x64-<fingerprint>.exe`, and `dependencies.json`).

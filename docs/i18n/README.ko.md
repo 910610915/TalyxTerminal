@@ -42,7 +42,7 @@ TalyxTerminal은 하나의 거대한 애플리케이션이 아닙니다. 얇은 
 
 <p align="center"><img src="../../.github/assets/screenshot-community.png" alt="Community"></p>
 
-설계에 대한 자세한 내용은 [docs/architecture.md](../architecture.md)(영문)에 있습니다.
+설계에 대한 자세한 내용은 [docs/architecture.md](../architecture.md)(영문)에 있으며, 서드파티 모듈 및 데이터 소스 개발은 [모듈 개발 가이드](../developer-guide.md)(영문)를 참고하세요.
 
 ## 공식 모듈
 
@@ -51,11 +51,10 @@ TalyxTerminal은 하나의 거대한 애플리케이션이 아닙니다. 얇은 
 - 지표는 Python: Pine으로 표현할 수 있는 것은 모두 쓸 수 있고, scikit-learn이나 PyTorch 같은 라이브러리도 쓸 수 있어 머신러닝 모델을 차트에 바로 그릴 수 있습니다
 - 오더플로우 풋프린트 차트, 유동성 히트맵, 호가창(DOM)과 차트 위 실적·거시지표·뉴스 마커; 가격·지표·드로잉 알림, 바 리플레이, 지표 조건으로 종목 목록을 거르는 스크리닝
 
-**[Quant](../../modules/quant/README.md): 퀀트 리서치와 백테스트.** 아이디어에서 믿을 수 있는 전략까지, 모든 과정을 여기서.
-- 팩터: 한 줄짜리 수식을 쓰면 몇 초 만에 IC, 분위 수익률, 회전율을 확인
-- 모델: 머신러닝으로 팩터를 결합해 신호를 만들고, 워크포워드 방식으로 학습·검증
-- Nautilus 엔진 기반 백테스트. 수수료, 스프레드, 시장 충격, 대차 비용, 펀딩 비용과 MetaTrader 5 3단계 CFD 백테스트(봉, 1분봉, 실제 틱)를 반영하며, 결과는 자산 곡선과 낙폭, 위기 구간, 스타일 귀속, 비용, 운용 용량까지 담은 완전한 리포트
-- 포트폴리오 배분, 노트북, 그리고 리서치 결과를 게시하고 계속 갱신해 전략이 쓸 수 있게 하는 라이브러리
+**[Quant](../../modules/quant/README.md): 퀀트 리서치와 백테스트.** 아이디어에서 믿을 수 있는 전략까지, 통합된 Python 3.13 환경에서 실행됩니다.
+- 시그널 연구: 한 줄 수식, 멀티팩터 조합, 테이블 ML 모델(LightGBM, XGBoost, CatBoost, scikit-learn) 또는 사용자 Python으로 Rank IC, ICIR, 분위 스프레드, 가상 롱숏 포트폴리오 검증
+- 전략 백테스트: 수수료, 인지세, 스프레드, 대차·펀딩 비용을 반영한 봉 단위 시뮬레이션, 파라미터 스윕, 워크포워드 검증, 룩어헤드 검사, 자산 곡선·낙폭·위기 구간·스타일 귀속·비용·운용 용량 리포트 제공
+- 포트폴리오 배분(14가지 내장 기법 또는 사용자 Python), 대화형 Python 노트북, 전략에서 재사용할 수 있는 버전 관리 스냅샷 라이브러리
 
 <p align="center"><img src="../../.github/assets/screenshot-quant-results.png" alt="Quant 전략 결과"></p>
 
@@ -73,7 +72,15 @@ TalyxTerminal은 하나의 거대한 애플리케이션이 아닙니다. 얇은 
 
 <p align="center"><img src="../../.github/assets/screenshot-market.png" alt="Market 개요와 S&P 500 히트맵"></p>
 
-**[Developer](../../modules/developer/README.md): 모듈과 지표를 작성하는 곳.** 코드, 문서, 예제가 한곳에 있고, VS Code에서 중단점 디버깅도 할 수 있습니다.
+**[Developer](../../modules/developer/README.md): 모듈과 지표를 작성하는 곳.** 코드, 문서, 예제가 한곳에 있고 Node.js 없이 Python 핫 리로드 및 VS Code 중단점 디버깅을 지원합니다. 자세한 내용은 [모듈 개발 가이드](../developer-guide.md)(영문)를 참고하세요.
+
+## 커뮤니티 모듈
+
+커뮤니티 모듈은 공식 모듈과 동일한 공개 계약으로 동작합니다. **Community › Installed › Install from file…** 에서 `.zip` 파일을 선택해 설치할 수 있습니다:
+
+- **[AssetFeed](https://github.com/assetfeed/talyx-market-data)** — Market용 암호화폐 및 미국 주식 일간 언급량·심리 데이터 소스(`ASSETFEED:<SYMBOL>`). 본인 소유의 AssetFeed API 키가 필요합니다.
+
+> 커뮤니티 모듈은 각 작성자가 독립적으로 개발하고 유지보수합니다. 설치 전에 서드파티 코드와 데이터 소스 약관을 확인하세요.
 
 ## 사용 안내서
 
@@ -89,7 +96,7 @@ npm --prefix web ci
 .\.venv\Scripts\python.exe -m host.desktop
 ```
 
-현재 Windows x64를 지원합니다. Quant 런타임 파일을 포함한 전체 설치 방법은 [docs/development.md](../development.md)(영문)에 있습니다.
+현재 Windows x64를 지원합니다. 전체 소스 설치 방법은 [docs/development.md](../development.md)(영문), 외부 모듈 개발은 [docs/developer-guide.md](../developer-guide.md)(영문)에 있습니다.
 
 ## 데이터는 어디서 오나요
 
@@ -124,6 +131,6 @@ USDT는 TRC20(트론) 네트워크로만 보내 주세요. 다른 네트워크�
 
 ## 라이선스와 감사의 말
 
-TalyxTerminal은 [Apache-2.0](../../LICENSE) 라이선스로 배포됩니다. TradingView Lightweight Charts, NautilusTrader, Qlib, PyneCore를 비롯한 많은 오픈소스 프로젝트 위에 만들어졌습니다. 자세한 내용은 [NOTICE](../../NOTICE)를 참고하세요.
+TalyxTerminal은 [Apache-2.0](../../LICENSE) 라이선스로 배포됩니다. TradingView Lightweight Charts, PyneCore, skfolio, LightGBM을 비롯한 많은 오픈소스 프로젝트 위에 만들어졌습니다. 자세한 내용은 [NOTICE](../../NOTICE)를 참고하세요.
 
 TalyxTerminal은 투자 조언이 아닙니다.

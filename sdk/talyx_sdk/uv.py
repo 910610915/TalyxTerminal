@@ -15,12 +15,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
 import shutil
 import sys
+import sysconfig
 import time
+from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -112,6 +115,20 @@ def runtime_roots(interpreter: str | Path) -> list[str]:
     return list(dict.fromkeys(roots))
 
 
+@cache
+def base_packages() -> dict:
+    """Identity of the host installation for opt-in overlays. Installed wheels
+    supply per-file hashes in RECORD. The host installation is fixed per process.
+    """
+    roots = sorted({str(Path(sysconfig.get_path(key)).resolve()) for key in ("purelib", "platlib")})
+    packages = []
+    for dist in importlib.metadata.distributions(path=roots):
+        record = dist.read_text("RECORD") or ""
+        packages.append((dist.name, dist.version, hashlib.sha256(record.encode()).hexdigest()))
+    identity = {"interpreter": sys.executable, "python": sys.version, "roots": roots, "packages": sorted(packages)}
+    return {"roots": roots, "digest": hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()}
+
+
 class Environments:
     """The shared environments, as one module process uses them."""
 
@@ -158,6 +175,8 @@ class Environments:
         interpreter = folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         if record["state"] == "completed" and not interpreter.is_file():
             record = {**record, "state": "missing"}   # deleted since (by hand, or a disk clean-up)
+        if record["state"] == "completed" and record.get("base") and record["base"] != base_packages():
+            record = {**record, "state": "missing"}
         ready = record["state"] == "completed"
         return {**record, "environmentPath": str(folder),
                 "interpreterPath": str(interpreter) if ready else None,
@@ -183,7 +202,7 @@ class Environments:
 
     # ── asking for one ──────────────────────────────────────────────────────────────────────────────────────────────
     def submit(self, *, python_version: str, requirements_lock: str, verify_imports: list[str], profile_id: str = "",
-               lock_digest: str | None = None, **_ignored) -> dict:
+               lock_digest: str | None = None, inherit_packages: bool = False, **_ignored) -> dict:
         """The environment for this lock; preparation starts now unless it is there or under way. ``duplicate`` says
         it existed. Asking again is using it (it keeps it from being pruned)."""
         if not _PYTHON_VERSION.fullmatch(python_version):
@@ -195,8 +214,12 @@ class Environments:
             raise ContractError("conflict", platform_t("The lock does not match its digest"), {"expected": lock_digest, "actual": actual})
         if not verify_imports or any(not _IMPORT.fullmatch(name) for name in verify_imports):
             raise ContractError("invalid_input", platform_t("verifyImports names an invalid module"))
-        intent = hashlib.sha256(json.dumps({"python": python_version, "lock": actual, "imports": verify_imports},
-                                           sort_keys=True).encode()).hexdigest()
+        identity = {"python": python_version, "lock": actual, "imports": verify_imports}
+        if inherit_packages:
+            if python_version != f"{sys.version_info.major}.{sys.version_info.minor}":
+                raise ContractError("invalid_input", platform_t("pythonVersion must name CPython 3.8 to 3.13"))
+            identity["base"] = base_packages()
+        intent = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         preparation_id = "pep_" + intent[:32]
         lock = self.locks / f"{actual}.requirements.txt"
         if not lock.exists():
@@ -212,6 +235,8 @@ class Environments:
         record = {"preparationId": preparation_id, "profileId": profile_id, "profileDigest": intent,
                   "pythonVersion": python_version, "lockDigest": actual, "verifyImports": list(verify_imports),
                   "state": "queued", "attempt": 1, "error": None, "packages": [], "createdAt": _now()}
+        if inherit_packages:
+            record["base"] = identity["base"]
         self._save(record)
         self._start(preparation_id)
         return {**self.get(preparation_id), "duplicate": False}
@@ -351,12 +376,15 @@ class Environments:
         try:
             if not self.uv:
                 raise RuntimeError("uv is needed to prepare Python environments; install uv and try again")
+            base = record.get("base")
+            if base and base != base_packages():
+                raise RuntimeError("The base Python installation changed.")
             if folder.exists():
                 await asyncio.to_thread(shutil.rmtree, folder)
-            # A managed Python comes from GitHub, the packages from the index.
+            python = [sys.executable] if base else [record["pythonVersion"], "--managed-python"]
             if await self._run(preparation_id, [self.uv, *UV_ISOLATED, "venv", "--no-project", "--python",
-                                                record["pythonVersion"], "--managed-python", str(folder)],
-                               await asyncio.to_thread(uv_environment, python_download=True)):
+                                                *python, str(folder)],
+                               await asyncio.to_thread(uv_environment, python_download=not base)):
                 raise RuntimeError("uv venv failed; see the preparation log")
             # Each environment owns its files (no hard links into uv's cache): one environment changing a file must
             # not change another's.
@@ -364,13 +392,19 @@ class Environments:
                                                 "--link-mode", "copy", "--require-hashes", str(lock)],
                                await asyncio.to_thread(uv_environment)):
                 raise RuntimeError("uv pip sync failed; see the preparation log")
+            if base:
+                # An overlay owns only its additions. The base directory comes after
+                # installed packages and is never an install/sync destination.
+                packages = folder / ("Lib/site-packages" if os.name == "nt" else
+                                     f"lib/python{record['pythonVersion']}/site-packages")
+                write_text_atomic(packages / "talyx-base.pth", "\n".join(base["roots"]) + "\n")
             check = (
                 "import importlib,json;"
                 f"[importlib.import_module(n) for n in {record['verifyImports']!r}];"
                 "import importlib.metadata as m;"
                 f"print({_PACKAGES_MARKER!r}+json.dumps(sorted((d.metadata.get('Name') or '',d.version) for d in m.distributions())))"
             )
-            if await self._run(preparation_id, [str(interpreter), "-X", "utf8", "-c", check]):
+            if await self._run(preparation_id, [str(interpreter), "-B", "-X", "utf8", "-c", check]):
                 raise RuntimeError("The environment does not import what it must; see the preparation log")
             stdout_text = await asyncio.to_thread(read_text_shared, self.logs / f"{preparation_id}.stdout.log", encoding="utf-8", errors="replace")
             marker_line = next(

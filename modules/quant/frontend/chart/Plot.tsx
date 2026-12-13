@@ -327,7 +327,7 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
       margin: { l: 8, r: 8, t: keepTitle ? 44 : 10, b: 8, ...(nativeLayout.margin as object ?? {}), ...(keepTitle ? { l: 52, r: 16 } : {}), ...(!keepTitle && !slotted && (keys.length || scales) ? { t: 26 } : {}) },
       autosize: true,
       // Plotly's own hover box and axis labels are never shown: the read-out is the platform's.
-      hoverlabel: { bgcolor: "rgba(0,0,0,0)", bordercolor: "rgba(0,0,0,0)", font: { color: "rgba(0,0,0,0)" } },
+      hoverlabel: { bgcolor: token("--tx-clear"), bordercolor: token("--tx-clear"), font: { color: token("--tx-clear") } },
     };
     if (!keepTitle) { layout.showlegend = false; Object.assign(layout, axisUnits(layout, traces, root.current?.clientWidth ?? 0, root.current?.clientHeight ?? 0)); }
     // On a category axis Plotly places an annotation by the category's number: one written as the category's name ("2024") would stretch the axis to 2024.

@@ -1,21 +1,18 @@
-"""A notebook as the panel sees it, and as the .ipynb file holds it.
-
-Quant parses and writes the notebook; Developer only keeps the file as a text document, so a save goes through
-`developer.documents.edit` with the version the panel read, and VS Code opens the same file.
-"""
+"""nbformat conversion and conditional commits for notebook cells, panels and outputs."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from uuid import uuid4
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
-from .materials import plain
+from . import edit_files
 
 OUTPUT_LIMIT = 2 * 1024 * 1024
 TOO_LARGE = "Output too large, not saved. Run the cell again to see it."
-KERNELSPEC = {"display_name": "Python 3 (TALYX research)", "language": "python", "name": "python3"}
+KERNELSPEC = {"display_name": "Python 3.13", "language": "python", "name": "python3"}
 CELL_TYPES = {"code", "markdown", "raw"}
 # nbformat stores these as lists of lines; every other value is kept as it is.
 LINE_MIMES = ("application/javascript", "image/svg+xml")
@@ -48,6 +45,8 @@ def parse(text):
     """The panel's model of an .ipynb file: cells with source, outputs and execution count, and the notebook's own metadata."""
     try:
         raw = json.loads(text)
+        if type(raw.get("nbformat_minor", 0)) is not int:
+            raise ValueError("nbformat_minor")
         if raw["nbformat"] != 4:
             raise ContractError("unavailable", t("This notebook is nbformat {nbformat}; only nbformat 4 is supported.", nbformat=raw['nbformat']))
         cells = []
@@ -69,11 +68,23 @@ def parse(text):
                 cell["executionCount"] = item["execution_count"] if "execution_count" in item else None
             if "attachments" in item:
                 cell["attachments"] = item["attachments"]
+            extra = {k: v for k, v in item.items() if k not in {
+                "id", "cell_type", "source", "execution_count", "outputs", "metadata", "attachments"
+            }}
+            if extra:
+                cell["extra"] = extra
             cells.append(cell)
-        metadata = {key: value for key, value in (raw["metadata"] if "metadata" in raw else {}).items() if key != "kernelspec"}
+        metadata = {key: value for key, value in (raw["metadata"] if "metadata" in raw else {}).items() if key != "kernelspec" or value != KERNELSPEC}
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         raise ContractError("invalid_input", t("This file is not a notebook Quant can read."), {"reason": str(error)}) from error
-    return {"cells": cells, "metadata": metadata}
+    model = {"cells": cells, "metadata": metadata}
+    extra = {k: v for k, v in raw.items() if k not in {"nbformat", "nbformat_minor", "cells", "metadata"}}
+    if raw.get("nbformat_minor", 5) > 5:
+        extra["nbformat_minor"] = raw["nbformat_minor"]
+    if extra:
+        model["extra"] = extra
+    check_model(model)
+    return model
 
 
 def split(text):
@@ -94,11 +105,13 @@ def write_output(output):
 
 
 def check_model(model):
-    if not isinstance(model, dict) or not isinstance(model.get("cells"), list):
+    if (not isinstance(model, dict) or not isinstance(model.get("cells"), list)
+            or not isinstance(model.get("extra", {}), dict) or not isinstance(model.get("metadata", {}), dict)):
         raise ContractError("invalid_input", t("A notebook needs a list of cells."))
     seen = set()
     for cell in model["cells"]:
         if (not isinstance(cell, dict) or cell.get("type") not in CELL_TYPES or not isinstance(cell.get("id"), str) or not cell["id"]
+                or not isinstance(cell.get("extra", {}), dict) or not isinstance(cell.get("metadata", {}), dict)
                 or not isinstance(cell.get("source"), str) or not isinstance(cell.get("outputs"), list)):
             raise ContractError("invalid_input", t("Each cell needs an id, a type (code, markdown or raw), its source text and a list of outputs."))
         if cell["id"] in seen:
@@ -126,14 +139,14 @@ def serialize(model):
     check_model(model)
     cells = []
     for cell in model["cells"]:
-        item = {"cell_type": cell["type"], "id": cell["id"], "metadata": cell.get("metadata") or {}, "source": split(source_text(cell["source"]))}
+        item = {**cell.get("extra", {}), "cell_type": cell["type"], "id": cell["id"], "metadata": cell.get("metadata") or {}, "source": split(source_text(cell["source"]))}
         if cell["type"] == "code":
             item.update(execution_count=cell.get("executionCount"), outputs=[write_output(output) for output in cell["outputs"]])
         if "attachments" in cell and cell["type"] in {"markdown", "raw"}:
             item["attachments"] = cell["attachments"]
         cells.append(item)
-    metadata = {**(model.get("metadata") or {}), "kernelspec": KERNELSPEC}
-    return json.dumps({"cells": cells, "metadata": metadata, "nbformat": 4, "nbformat_minor": 5}, ensure_ascii=False, indent=1, allow_nan=False) + "\n"
+    metadata = {"kernelspec": KERNELSPEC, **(model.get("metadata") or {})}
+    return json.dumps({"nbformat_minor": 5, **model.get("extra", {}), "cells": cells, "metadata": metadata, "nbformat": 4}, ensure_ascii=False, indent=1, allow_nan=False) + "\n"
 
 
 def code_of(model, cell_id):
@@ -143,70 +156,27 @@ def code_of(model, cell_id):
     return cell["source"]
 
 
-class NotebookFiles:
-    """The notebook object's .ipynb, read and written the way every Developer file is."""
+def read(obj):
+    if obj["kind"] != "notebook":
+        raise ContractError("invalid_input", t("This Quant object is not a notebook."))
+    digest = edit_files.project_digest(obj)
+    path = edit_files.file_path(Path(obj["directory"]), obj["entry"])
+    try:
+        model = parse(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError) as error:
+        raise ContractError("unavailable", t("This file is not a notebook Quant can read.")) from error
+    if edit_files.project_digest(obj) != digest:
+        raise ContractError("conflict", t("The project changed while reading."))
+    return model, {"version": obj["version"], "projectDigest": digest}
 
-    def __init__(self, ctx, store):
-        self.ctx, self.store = ctx, store
 
-    def path(self, object_id):
-        record = self.store.read(object_id)
-        if record["kind"] != "notebook":
-            raise ContractError("invalid_input", t("This Quant object is not a notebook."))
-        return self.store.source_path(record), record
+def check_baseline(args, baseline):
+    if (args.get("expectedVersion") != baseline["version"]
+            or args.get("expectedProjectDigest") != baseline["projectDigest"]):
+        raise ContractError("conflict", t("This object was edited in another window."), baseline)
 
-    async def document(self, path):
-        opened = plain(await self.ctx.developer("developer.documents.open", {"source": {"kind": "file", "uri": path.as_uri()}}))
-        if opened is None:
-            # No Developer: the file on disk is the document; its version is its content's digest.
-            import hashlib
-            return {"documentId": None, "dirty": False, "conflict": False,
-                    "version": hashlib.sha256(path.read_bytes()).hexdigest()[:16]}
-        if opened["conflict"]:
-            raise ContractError("conflict", t("{name} changed on disk while it has unsaved edits. Resolve it in Developer first.", name=path.name))
-        return opened
 
-    async def saved(self, path):
-        """The document with its edits saved, so the file on disk is what Developer holds."""
-        opened = await self.document(path)
-        if opened["dirty"]:
-            saved = plain(await self.ctx.call("developer.documents.save", {"documentId": opened["documentId"], "expectedVersion": opened["version"]}))
-            if saved["status"] not in {"saved", "clean"}:
-                raise ContractError("conflict", t("{name} could not be saved before it was read: {message}.", name=path.name, message=saved['message'] or saved['status']))
-            opened = await self.document(path)
-        return opened
-
-    async def read(self, object_id):
-        path, record = self.path(object_id)
-        opened = await self.saved(path)
-        return {"objectId": object_id, "name": record["name"], "version": opened["version"], "documentId": opened["documentId"],
-                "notebook": parse(path.read_text(encoding="utf-8"))}
-
-    async def write(self, object_id, model, expected_version):
-        """Replace the whole file with the panel's model, if nothing changed it since the panel read it."""
-        path, _ = self.path(object_id)
-        content = serialize(model)
-        opened = await self.document(path)
-        if opened["version"] != expected_version:
-            raise ContractError("conflict", t("The notebook changed since it was read. Reload it before saving."), {"version": opened["version"]})
-        if opened["documentId"] is None:   # no Developer: written directly
-            path.write_text(content, encoding="utf-8")
-            return {"objectId": object_id, "version": (await self.document(path))["version"], "documentId": None}
-        edited = plain(await self.ctx.call("developer.documents.edit", {"documentId": opened["documentId"], "expectedVersion": opened["version"], "content": content}))
-        saved = plain(await self.ctx.call("developer.documents.save", {"documentId": edited["documentId"], "expectedVersion": edited["version"]}))
-        if saved["status"] not in {"saved", "clean"}:
-            raise ContractError("conflict", t("{name} could not be saved: {message}.", name=path.name, message=saved['message'] or saved['status']))
-        return {"objectId": object_id, "version": saved["version"], "documentId": edited["documentId"]}
-
-    async def cell_code(self, object_id, cell_id):
-        """A saved cell's code, for the run an AI asks for."""
-        return code_of((await self.read(object_id))["notebook"], cell_id)
-
-    async def save_execution(self, object_id, cell_id, code, result):
-        read = await self.read(object_id)
-        for cell in read["notebook"]["cells"]:
-            if cell["id"] == cell_id and cell["type"] == "code" and cell["source"] == code:
-                cell.update(outputs=result["outputs"], executionCount=result["executionCount"])
-                await self.write(object_id, read["notebook"], read["version"])
-                return
-        raise ContractError("conflict", t("The executed cell was edited or removed before its output could be saved."), {"cellId": cell_id})
+async def save(store, obj, model, args):
+    check_baseline(args, {"version": obj["version"], "projectDigest": edit_files.project_digest(obj)})
+    saved = await store.save(obj, obj, {obj["entry"]: serialize(model).encode()}, args)
+    return {"objectId": obj["id"], "version": saved["version"], "projectDigest": edit_files.project_digest(saved)}

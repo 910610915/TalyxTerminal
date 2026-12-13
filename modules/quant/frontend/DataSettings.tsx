@@ -1,14 +1,26 @@
+import type { Draft } from "./shared/draft";
 import { t } from "./i18n";
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { ContractError, TxButton, TxEmpty, TxParamRow, TxDialog, TxIcon, TxIconButton, TxInput, TxMenu, TxPopover, TxSearch, TxSegmented, TxSelect, TxSkeleton, TxTabs, TxTag, type ModuleContext } from "@talyx/sdk";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { ContractError, TxTextarea, TxButton, TxEmpty, TxDialog, TxIcon, TxIconButton, TxInput, TxMenu, TxPopover, TxSearch, TxSegmented, TxSelect, TxSkeleton, TxTabs, type ModuleContext } from "@talyx/sdk";
+import "./shared/dataControls.css";
 import { createClient as marketClient, type ContractTypes as MarketTypes } from "../../market/public/ts/types";
-import { RESEARCH_KINDS, TIMEFRAMES, dataSummary, monthsBack, plain, rangeLabel, lastFullDay, untilDay, useEvent, type Api, type DataDefaults, type DataSettings, type IndexMaterial,
+import { RESEARCH_KINDS, TIMEFRAMES, universeText, monthsBack, plain, rangeLabel, lastFullDay, untilDay, useEvent,
+  symbolEntryDisplay, symbolEntryId, symbolEntryInstrument, symbolEntryVenue,
+  type Api, type DataDefaults, type DataSettings, type IndexMaterial,
   type CoverageItem, type IndexSelection, type Instrument, type Kind, type ResearchList, type ResearchListSummary, type Timeframe } from "./objects";
-import { DayInput, dayShown } from "./shared/DayInput";
+import { dayRead } from "./shared/DayInput";
+import { useProjection } from "./shared/projection";
 
-/** Public spot precious metals (FX:XAUUSD, FX:XAGUSD) have no execution terms and are omitted from Quant's instrument picker. */
-export function isQuantSelectableInstrument(instrument: Pick<Instrument, "venueId" | "marketType" | "assetClass" | "identityVersion">): boolean {
-  return !(instrument.assetClass === "precious_metal" && instrument.marketType === "spot" && (instrument.venueId === "FX" || instrument.identityVersion === 2));
+type ResearchInstrument = Pick<Instrument, "venueId" | "marketType" | "assetClass" | "identityVersion">
+  & Partial<Pick<Instrument, "contractOrientation" | "quote" | "settle" | "contractSize" | "expiry">>;
+
+export function isQuantSelectableInstrument(item: ResearchInstrument): boolean {
+  if (item.venueId.toUpperCase().startsWith("MT5:") || ["future", "option", "cfd"].includes(item.marketType)) return false;
+  if (item.marketType === "swap") {
+    return item.assetClass === "crypto" && item.contractOrientation === "linear" && !!item.settle
+      && item.settle === item.quote && Number(item.contractSize) > 0 && item.expiry == null;
+  }
+  return item.assetClass !== "crypto" || item.marketType === "spot";
 }
 
 type Universe = "symbols" | "list" | "index" | "code";
@@ -28,11 +40,6 @@ export function verifiedTimeframes(rows: CapabilityRow[]): Timeframe[] {
   const bases = rows.filter(row => row.capability === "ohlcv").flatMap(row => row.available.periods);
   return TIMEFRAMES.filter(period => bases.some(base => base === period ||
     duration(base) > 0 && period.endsWith("d") === base.endsWith("d") && duration(period) % duration(base) === 0));
-}
-/** Finer bars the venue can match orders on: verified, and shorter than the signal bars (5 minutes and 1 minute). */
-export function fillChoices(verified: Timeframe[], timeframe: Timeframe | undefined): ("5m" | "1m")[] {
-  const rank = timeframe === undefined ? TIMEFRAMES.length : TIMEFRAMES.indexOf(timeframe);
-  return (["5m", "1m"] as const).filter(item => verified.includes(item) && TIMEFRAMES.indexOf(item) < rank);
 }
 const SERIES_NAMES: Record<string, string> = {funding_rate: t("Funding rate"), open_interest: t("Open interest")};
 /** The series beyond prices Market has for this instrument, in words. */
@@ -66,31 +73,23 @@ export function useCapabilities(ctx: ModuleContext, instrument: Instrument | und
 
 /** Settings that make sense for a new symbol: hourly bars for crypto, daily otherwise, two years. */
 export function withSymbol(data: DataSettings, instrument: Instrument): DataSettings {
-  const symbols = [...(data.symbols ?? []).filter(item => item.instrument.instrumentId !== instrument.instrumentId), {instrument}];
-  return {...data, symbols, timeframe: data.timeframe ?? (instrument.assetClass === "crypto" ? "1h" : "1d"),
+  const rest = Object.fromEntries(
+    Object.entries(data).filter(([key]) => !["list", "listId", "index", "universe", "candidates"].includes(key)),
+  ) as DataSettings;
+  const symbols = [...(data.symbols ?? []).filter(item => symbolEntryId(item) !== instrument.instrumentId), {instrument}];
+  return {...rest, symbols, timeframe: data.timeframe ?? (instrument.assetClass === "crypto" ? "1h" : "1d"),
     since: data.since ?? monthsBack(24), until: data.until ?? "latest"};
 }
-/** Where research on an index starts unless set: long enough for a model's default three years of training and the windows after it. */
+/** Where research on an index starts unless set: long enough for multi-year factor/model training windows. */
 const RESEARCH_SINCE = "2016-01-01";
-/** What a new factor starts with, as the draft shows a new one: S&P 500 members, daily, from Jan 2016 to the latest day; null when Market has no such index (nothing is made up). */
+/** What a new signal/research object starts with: S&P 500 members, daily, from Jan 2016 to latest; null when Market has no such index. */
 export function defaultResearchData(items: IndexMaterial[]): DataSettings | null {
   const found = items.find(item => item.index.symbol === "^GSPC");
   return found === undefined ? null : {index: selectionOf(found), timeframe: "1d", since: RESEARCH_SINCE, until: "latest"};
 }
-/** The last day of the data: the latest close (resolved when a run starts, per each name's calendar) or a date of one's own. */
-export function UntilField({until, since, onChange}: {until: string | undefined; since: string | undefined; onChange(until: string): void}) {
-  const fixed = until !== undefined && until !== "latest";
-  return <span className="qx-data-until">
-    <TxSelect aria-label={t("To")} value={fixed ? "date" : "latest"} onChange={event => onChange(event.target.value === "latest" ? "latest" : fixed ? until! : lastFullDay())}>
-      <option value="latest">{t("Latest close")}</option>
-      <option value="date">{t("A date")}</option>
-    </TxSelect>
-    {fixed && <DayInput label={t("To")} value={until!} min={since} onChange={day => {if (day) onChange(day);}} />}
-  </span>;
-}
 /** The same settings choosing the symbols another way; whatever chose them before is dropped. */
 function choose(data: DataSettings, universe: Universe, list?: string, index?: IndexSelection): DataSettings {
-  const rest = Object.fromEntries(Object.entries(data).filter(([key]) => !["symbols", "list", "index", "universe"].includes(key))) as DataSettings;
+  const rest = Object.fromEntries(Object.entries(data).filter(([key]) => !["symbols", "list", "listId", "index", "universe", "candidates"].includes(key))) as DataSettings;
   const base = {...rest, timeframe: data.timeframe ?? "1d", since: data.since ?? (universe === "index" ? RESEARCH_SINCE : monthsBack(24)), until: data.until ?? "latest"};
   return universe === "symbols" ? {...base, symbols: []} : universe === "list" ? {...base, list} : universe === "index" ? {...base, index} : {...base, universe: "code"};
 }
@@ -109,7 +108,7 @@ export function HistoryStart({boundary, onStart}: {boundary: HistoryBoundary; on
     {onStart && <TxButton size="sm" onClick={() => onStart((boundary.earliestDate ?? firstFullDay(boundary.earliestAt)))}>{t("Start on {earliestDate}", { earliestDate: (boundary.earliestDate ?? firstFullDay(boundary.earliestAt)) })}</TxButton>}
   </div>;
 }
-const universeOf = (data: DataSettings): Universe => data.list ? "list" : data.index ? "index" : data.universe === "code" ? "code" : "symbols";
+const universeOf = (data: DataSettings): Universe => (data.list || data.listId) ? "list" : data.index ? "index" : data.universe === "code" ? "code" : "symbols";
 const selectionOf = (item: IndexMaterial): IndexSelection => ({instrument: item.index});
 const sameIndex = (item: IndexMaterial, selection: IndexSelection | undefined) =>
   selection !== undefined && item.index.instrumentId === selection.instrument.instrumentId;
@@ -156,197 +155,432 @@ export function useResearchLists(ctx: ModuleContext, api: Api) {
   return {items, error};
 }
 
-/** The toolbar summary of the data settings; opening it edits them in place, each change saved at once. */
 /** Each save starts once the one before has answered, so an older one cannot land after a newer one. */
 export function savesInTurn<T>(onSave: (next: T) => Promise<unknown>, onError: (reason: unknown) => void): (next: T) => void {
   let last: Promise<unknown> = Promise.resolve();
   return next => {last = last.then(() => onSave(next)).catch(onError);};
 }
 
-export function DataSettingsChip({ctx, api, kind, data, defaults, defaultsError, boundary, open, onOpenChange, onSave, trigger, children, alsoBuilt}: {
-  ctx: ModuleContext; api: Api; kind: Kind; data: DataSettings; defaults: DataDefaults | null; defaultsError: string | null;
-  /** The range starts before the history the source has. */
-  boundary: HistoryBoundary | null;
-  open: boolean; onOpenChange(open: boolean): void; onSave(data: DataSettings): Promise<void>;
-  /** A page's own chip in place of the summary, and what it adds under the settings (a factor's data limits and extra series). */
-  trigger?: ReactNode; children?: ReactNode;
-  /** The larger bars the code builds from the signal bars (e.g. "4 hours, 1 day from 1 hour"), read from the code; shown only when there are some. */
-  alsoBuilt?: string | null;
+async function commonIntervals(ctx: ModuleContext, ids: string[]): Promise<Timeframe[]> {
+  const market = marketClient(ctx);
+  // Presets may spell a symbol as US:SPY. Market groups its answer by canonical id.
+  const groups = new Map<string, CapabilityRow[]>();
+  for (let i = 0; i < ids.length; i += 50) {
+    const symbols = ids.slice(i, i+50) as [string, ...string[]];
+    let cursor: string | null = null;
+    do {
+      const page = await market.read_coverage({symbols, data:"bars", cursor, limit:500});
+      const identity = page.columns.findIndex(c => c.name === "instrumentId");
+      const available = page.columns.findIndex(c => c.name === "available");
+      for (const row of page.rows) if (row[available]) {
+        const id = String(row[identity]);
+        const rows = groups.get(id) ?? [];
+        rows.push({capability:"ohlcv", available:row[available] as CoverageItem["available"], source:null, local:null});
+        groups.set(id, rows);
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+  }
+  if (groups.size !== ids.length) return [];
+  const periods = Array.from(groups.values(), verifiedTimeframes);
+  return TIMEFRAMES.filter(tf => periods.every(values => values.includes(tf)));
+}
+
+async function resolveNames(ctx:ModuleContext, names:string[]) {
+  const market = marketClient(ctx);
+  const resolved = new Map<string,Instrument>();
+  for (let start = 0; start < names.length; start += 500) {
+    const symbols = names.slice(start,start+500) as [string, ...string[]];
+    let cursor: string|null = null;
+    let index = 0;
+    do {
+      const page = await market["instruments.get"]({symbols, limit:100, cursor});
+      for (const match of page.items) {
+        if (match.instrument) resolved.set(symbols[index],match.instrument);
+        index++;
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+  }
+  return resolved;
+}
+
+export type DataPanel = "symbols" | "interval" | "date" | "adjustment";
+
+type EditorProps = {
+  objectId: string; draft: Draft; ctx: ModuleContext; api: Api; kind: Kind; data: DataSettings;
+};
+
+interface ChipProps extends EditorProps {
+  defaults: DataDefaults | null; defaultsError: string | null; boundary: HistoryBoundary | null;
+  open: DataPanel | false; onOpenChange(open: DataPanel | false): void;
+  onSave(data: DataSettings): Promise<void>; alsoBuilt?: string | null;
+}
+
+export function dateCaption(data: DataSettings) {
+  return data.since && data.until ? data.since + " – " + (data.until === "latest" ? t("latest") : data.until) : t("Range");
+}
+
+function DateFields({data, boundary, busy, onApply, onCancel}: {
+  data: DataSettings; boundary: HistoryBoundary | null; busy: boolean; onApply(next: DataSettings): void; onCancel(): void;
 }) {
+  const [start, setStart] = useState(data.since ?? "");
+  const [end, setEnd] = useState(data.until ?? "latest");
+  const since = dayRead(start);
+  const until = end === "latest" ? "latest" : dayRead(end);
+  const invalid = !since || !until || since > (until === "latest" ? lastFullDay() : until);
+  const range = since && until === "latest" ? rangeLabel(since, until) : "";
+  return <div className="qd-dates">
+    <TxSegmented label={t("Range")} value={range} options={RANGES.map(([label]) => ({value: label, label}))}
+      onChange={label => {setStart(monthsBack(RANGES.find(item => item[0] === label)![1])); setEnd("latest");}} />
+    <label>{t("From")}<TxInput value={start} aria-label={t("From")} placeholder="YYYY-MM-DD" aria-invalid={!since || undefined}
+      onChange={event => setStart(event.target.value)}/></label>
+    <label>{t("To")}<TxSelect aria-label={t("To")} value={end === "latest" ? "latest" : "date"}
+      onChange={event => setEnd(event.target.value === "latest" ? "latest" : lastFullDay())}>
+      <option value="latest">{t("Latest close")}</option>
+      <option value="date">{t("A date")}</option>
+    </TxSelect></label>
+    {end !== "latest" && <TxInput value={end} aria-label={t("End date")} placeholder="YYYY-MM-DD" aria-invalid={!until || undefined}
+      onChange={event => setEnd(event.target.value)} />}
+    {boundary && <HistoryStart boundary={boundary} onStart={setStart}/>}
+    {invalid && start && <span role="alert" className="qx-error">{t("Choose valid dates in chronological order.")}</span>}
+    <div className="qx-data-foot"><span className="tx-spacer" />
+      <TxButton size="sm" disabled={busy} onClick={onCancel}>{t("Cancel")}</TxButton>
+      <TxButton size="sm" variant="primary" loading={busy} disabled={invalid} onClick={() => {
+        if (since && until && !invalid) onApply({...data, since, until});
+      }}>{t("Apply")}</TxButton>
+    </div>
+  </div>;
+}
+
+const intervalName = (value: Timeframe) => value === "1d" ? t("Daily") : value;
+const adjustments = [
+  {value: "split_dividend", label: t("Adjusted for splits and dividends"), caption: t("Adjusted")},
+  {value: "split", label: t("Splits"), caption: t("Splits")},
+  {value: "raw", label: t("Raw"), caption: t("Raw")},
+] as const;
+
+export function DataSettingsChip(props: ChipProps) {
+  const {objectId, draft, ctx, api, kind, data, defaults, defaultsError, boundary, open, onOpenChange, onSave, alsoBuilt} = props;
   const {items: lists, error: listsError} = useResearchLists(ctx, api);
   const indexes = useIndexMaterials(ctx);
-  const summary = dataSummary(data, lists, indexes.items);
-  const research = RESEARCH_KINDS.includes(kind);
-  const first = (data.symbols ?? [])[0]?.instrument;
-  const {rows: capabilities, error: capabilityError} = useCapabilities(ctx, research ? undefined : first);
-  const verified = capabilities === null || first === undefined ? null : verifiedTimeframes(capabilities);
-  const [searching, setSearching] = useState<"symbols" | "list" | null>(null);
-  const [listDialog, setListDialog] = useState<"create" | "import" | "rename" | "delete" | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  // Saves go one after another, each from the settings the one before left: symbols added in quick succession all stay (four of eleven were lost,
-  // each add starting again from settings that did not have the one before).
-  const latest = useRef(data);
-  useEffect(() => {latest.current = data;}, [data]);
-  // The symbols last chosen: looking at a research list or an index and coming back to Symbols brings them back instead of an empty pool.
-  const kept = useRef(data.symbols ?? []);
-  if (data.symbols?.length) kept.current = data.symbols;
-  const saves = useRef<(next: DataSettings) => void>();
-  const saveNow = useRef(onSave); saveNow.current = onSave;
-  saves.current ??= savesInTurn(next => saveNow.current(next), reason => {setPicked(null); setError(message(reason));});
-  // What was picked shows at once; the saved settings replace it when they come back (picking Index waited 0.8 s and more on the save, ).
-  const [picked, setPicked] = useState<DataSettings | null>(null);
-  useEffect(() => setPicked(null), [data]);
-  const save = (next: DataSettings) => {setError(null); latest.current = next; setPicked(next); saves.current!(next);};
-  const [added, setAdded] = useState<string[]>([]);
   const symbols = data.symbols ?? [];
-  const universe = universeOf(picked ?? data);
-  const range = data.since && data.until ? rangeLabel(data.since, data.until) : "";
-  const {detail: list, error: listError} = useListDetail(ctx, api, data.list);
-  const searchingRef = useRef(searching); searchingRef.current = searching;
-  const listRef = useRef(list); listRef.current = list;
-  const apiRef = useRef(api); apiRef.current = api;
-  const onOpenRef = useRef(onOpenChange); onOpenRef.current = onOpenChange;
-  const onSelectInstrument = useMemo(() => (instrument: Instrument) => {
-    const target = searchingRef.current;
-    // Symbols: the search stays open for the next one (an eleven-asset pool took eleven round trips); a list member closes it as before.
-    if (target === "symbols") {save(withSymbol(latest.current, instrument)); setAdded(current => current.includes(instrument.displaySymbol) ? current : [...current, instrument.displaySymbol]); return;}
-    setSearching(null); onOpenRef.current(true);
-    const currentList = listRef.current;
-    if (currentList !== null && !currentList.members.some(member => member.instrument.instrumentId === instrument.instrumentId))
-      void apiRef.current.updateList(currentList.id, {members: [...currentList.members.map(member => ({instrument: member.instrument})), {instrument}]}).catch(reason => setError(message(reason)));
-  }, []);
-  const onCloseSearch = useMemo(() => () => {setSearching(null); onOpenRef.current(true);}, []);
-  const universes: {value: Universe; label: string}[] = [{value: "symbols", label: t("Symbols")}, {value: "list", label: t("Research list")}, {value: "index", label: t("Index")},
-    ...(research ? [{value: "code" as const, label: t("Rule in the code")}] : [])];
-  const pickUniverse = (value: Universe) => {
-    if (value === universe) return;
-    if (value === "list" && lists !== null && lists.length === 0) {setListDialog("create"); return;}
-    if (value === "index") {
-      if (indexes.items === null) return;
-      if (indexes.items.length === 0) {setError(t("Market keeps historical members for no index.")); return;}
-      // Index members are stocks: daily bars suit them, whatever the symbols used before.
-      save({...choose(data, "index", undefined, selectionOf(indexes.items[0])), timeframe: "1d"});
+  const first = kind === "allocation" || open !== "interval" || symbols.length !== 1 ? undefined : symbolEntryInstrument(symbols[0]);
+  const {rows: capabilities, error: capabilityError} = useCapabilities(ctx, first);
+  const ids = symbols.map(symbolEntryId);
+  const lookup = open === "interval" && !first && ids.length > 0;
+  const shared = useProjection(lookup ? JSON.stringify(ids) : "", () => commonIntervals(ctx, ids));
+  const verified = lookup ? shared.value : capabilities && verifiedTimeframes(capabilities);
+  const [multi, setMulti] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const change = (next: DataPanel | false, add = false) => {
+    if (busyRef.current) return;
+    setError(null);
+    setMulti(add);
+    onOpenChange(next);
+  };
+  const commit = async (next: DataSettings, code?: string): Promise<boolean> => {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      if (code === undefined) await onSave(next);
+      else await draft.transform(base => api.settings(base, {data:next, universeCode:code}));
+      busyRef.current = false;
+      setBusy(false);
+      setError(null);
+      setMulti(false);
+      onOpenChange(false);
+      return true;
+    } catch (reason) {
+      setError(message(reason));
+      return false;
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+  const venueSummary = (() => {
+    if (!defaults) return boundary !== null ? "—" : defaultsError;
+    if (defaults.instruments.length > 0) {
+      const venues = [...new Set(defaults.instruments.map(item => `${item.venueLabel} ${item.marketType === "swap" ? "perpetual" : item.marketType}`))].join(", ");
+      const feePart = defaults.instruments.some(item => item.marketType === "cfd")
+        ? t("Commission per lot, configured in Run settings")
+        : defaults.account.fee === null
+          ? (defaults.instruments.some(item => item.assetClass !== "equity" && item.assetClass !== "fund") ? t("Fees per symbol, from Market") : t("Stock commission and taxes follow instrument rules"))
+          : t("Fees {maker} maker / {taker} taker", { maker: fee(defaults.account.fee.maker), taker: fee(defaults.account.fee.taker) });
+      return `${venues} · ${feePart}`;
+    }
+    if (defaults.market) {
+      return `${defaults.market} · ${defaults.account.currency}${defaults.timezone ? ` · ${defaults.timezone}` : ""}`;
+    }
+    return "—";
+  })();
+
+  const label = symbols.length > 2
+    ? t("{symbol} and {count} more", {symbol: symbolEntryDisplay(symbols[0]), count: symbols.length - 1})
+    : universeText(data, lists, indexes.items) ?? t("Choose symbols…");
+  const adjustment = data.adjustment ?? "split_dividend";
+  const select = (panel: DataPanel) => (opened: boolean) => change(opened ? panel : false);
+  const fault = error && <p role="alert" className="qx-error">{error}</p>;
+  const interval = data.timeframe ? intervalName(data.timeframe) : t("Interval");
+  const days = dateCaption(data);
+  const intervalOptions: readonly Timeframe[] = data.index || data.candidates?.index ? ["1d"]
+    : symbols.length ? verified ?? [] : TIMEFRAMES;
+  return <div className="qd-controls">
+    {kind !== "allocation" && <>
+      <TxButton size="sm" variant="quiet" className="qd-symbol-btn" title={label} onClick={() => change("symbols")}>
+        <span className="qd-cut">{label}</span><TxIcon name="chevron" className="qd-chevron"/>
+      </TxButton>
+      {universeOf(data) === "symbols" && symbols.length > 0 &&
+        <TxIconButton size="sm" label={t("Add symbols")} icon="plus" onClick={() => change("symbols", true)}/>}
+      {open === "symbols" && <UniverseEditor {...{objectId, draft, ctx, api, kind, data, lists, indexes, busy}}
+        error={error ?? listsError} multiple={multi} onClose={() => change(false)} onApply={commit}/>}
+      <TxPopover open={open === "interval"} onOpenChange={select("interval")} className="qd-options" label={t("Interval")}
+        trigger={<TxButton size="sm" variant="quiet" title={t("Interval")}><span>{interval}</span><TxIcon name="chevron" className="qd-chevron"/></TxButton>}>
+        {intervalOptions.map(tf => <TxButton key={tf} size="sm" variant="row" disabled={busy} aria-pressed={tf === data.timeframe}
+          onClick={() => { if (tf === data.timeframe) change(false); else void commit({...data, timeframe:tf}); }}>{intervalName(tf)}</TxButton>)}
+        {(capabilityError || shared.error) && <span className="qx-error" role="alert">{capabilityError || shared.error}</span>}
+        {!intervalOptions.length && !capabilityError && !shared.error &&
+          <span className="qx-muted">{verified ? t("No available intervals") : t("Loading…")}</span>}
+        {kind === "strategy" && <div className="qd-context">
+          {venueSummary && <div>{venueSummary}</div>}
+          {alsoBuilt && <div>{t("Also built")} · {alsoBuilt}</div>}
+          {capabilities && <div>{extraSeriesOf(capabilities).join(", ")}</div>}
+        </div>}
+        {fault}
+      </TxPopover>
+    </>}
+    <TxPopover open={open === "date"} onOpenChange={select("date")} className="qd-date-pop" label={t("Range")}
+      trigger={<TxButton size="sm" variant="quiet" title={days} aria-label={days}>
+        <span className="qd-long">{days}</span><span className="qd-short">{t("Range")}</span><TxIcon name="chevron" className="qd-chevron"/>
+      </TxButton>}>
+      <DateFields data={data} boundary={boundary} busy={busy} onApply={commit} onCancel={() => change(false)} />
+      {fault}
+    </TxPopover>
+    {RESEARCH_KINDS.includes(kind) && <TxPopover open={open === "adjustment"} onOpenChange={select("adjustment")}
+      label={t("Prices")} className="qd-options"
+      trigger={<TxButton size="sm" variant="quiet" title={t("Prices")}>
+        <span className="qd-long">{adjustments.find(item => item.value === adjustment)?.caption}</span>
+        <span className="qd-short">{t("Prices")}</span><TxIcon name="chevron" className="qd-chevron"/>
+      </TxButton>}>
+      {adjustments.map(item => <TxButton key={item.value} variant="row" size="sm" disabled={busy} aria-pressed={item.value === adjustment}
+        onClick={() => {if (item.value === adjustment) change(false); else void commit({...data, adjustment:item.value});}}>{item.label}</TxButton>)}
+      {fault}
+    </TxPopover>}
+  </div>;
+}
+
+
+type UniverseProps = EditorProps & {
+  lists: ResearchListSummary[] | null;
+  indexes: ReturnType<typeof useIndexMaterials>;
+  busy: boolean;
+  error: string | null;
+  multiple: boolean;
+  onClose(): void;
+  onApply(data: DataSettings, code?: string): Promise<boolean> | void;
+};
+
+export function UniverseEditor({objectId, draft, ctx, api, kind, data, lists, indexes, busy, error, multiple, onClose, onApply}: UniverseProps) {
+  const [source, setSource] = useState(() => universeOf(data));
+  const [batch, setBatch] = useState(multiple || (data.symbols?.length ?? 0) > 1 || universeOf(data) !== "symbols");
+  const [selection, setSelection] = useState<DataSettings>(() => ({...data, symbols:data.symbols ?? data.candidates?.symbols ?? []}));
+  const [candidateSource, setCandidateSource] = useState<DataSettings>(data.candidates ?? data);
+  const [listId, setListId] = useState(data.list ?? data.listId);
+  const [chosenIndex, setChosenIndex] = useState(data.index);
+  const [issue, setIssue] = useState<string | null>(null);
+  const [listDialog, setListDialog] = useState<"create" | "import" | "rename" | "delete" | null>(null);
+  const [members, setMembers] = useState<ResearchList["members"] | null>(null);
+  const [rule, setRule] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const {detail: list, error: listError} = useListDetail(ctx, api, listId);
+  const index = indexes.items?.find(item => sameIndex(item, chosenIndex));
+  const requested = selection.symbols ?? [];
+  const names = requested.filter(item => typeof item === "string").map(symbolEntryId);
+  const resolved = useProjection(batch && source === "symbols" && names.length ? JSON.stringify(names) : "", () => resolveNames(ctx,names));
+  const symbols = requested.map(item => {
+    const exact = resolved.value?.get(symbolEntryId(item));
+    return exact ? {instrument:exact} : item;
+  });
+  const working = busy || checking || resolved.busy;
+  const added = useMemo(() => new Set(symbols.map(symbolEntryId)), [symbols]);
+  const [confirmPeriod, setConfirmPeriod] = useState<DataSettings | null>(null);
+  const options: {value: Universe; label: string}[] = [
+    {value: "symbols", label: t("Symbols")}, {value: "list", label: t("Research list")},
+    {value: "index", label: t("Index")}, {value: "code", label: t("Rule in the code")},
+  ];
+  const proposal = source === "list" ? choose(data, "list", listId)
+    : source === "index" ? {...choose(data, "index", undefined, chosenIndex), timeframe:"1d" as const}
+    : source === "symbols" ? {...choose(selection, "symbols"), symbols}
+    : data;
+  const previous = universeOf(data);
+  const candidates = candidateSource.index ? {index: candidateSource.index}
+    : candidateSource.list || candidateSource.listId ? {list: candidateSource.list ?? candidateSource.listId}
+    : {symbols: candidateSource.symbols};
+  const canApply = source === "symbols" ? symbols.length > 0 : source === "list" ? Boolean(list && list.members.length > 0)
+    : source === "index" ? !!index : !!rule?.trim() && !!(candidates?.index || candidates?.list || candidates?.symbols?.length);
+
+  const chooseSource = (next: Universe) => {
+    if (working || source === next) return;
+    setIssue(null);
+    setConfirmPeriod(null);
+    if (source !== "code" && canApply) setCandidateSource(proposal);
+    setSource(next);
+    setBatch(true);
+  };
+  useEffect(() => {
+    if (source !== "code" || rule !== null) return;
+    let live = true;
+    setChecking(true);
+    void draft.flush().then(base => api.universe(base)).then(existing => {
+      if (live) setRule(existing ?? "def select_universe(as_of, candidates):\n    return [item[\"instrumentId\"] for item in candidates]\n"); // i18n-ignore
+    }, reason => {if (live) setIssue(message(reason));}).finally(() => {if (live) setChecking(false);});
+    return () => {live=false;};
+  }, [source, rule, draft, api]);
+
+  const apply = async (next: DataSettings) => {
+    if (working) return;
+    setIssue(null);
+    if (source === "code") {
+      if (!rule || !canApply) return;
+      setChecking(true);
+      try {
+        await api.validateUniverse(objectId, rule);
+        onApply({...choose(candidateSource, "code"), since:data.since ?? candidateSource.since ?? monthsBack(24),
+          until:data.until ?? candidateSource.until ?? "latest", timeframe:candidates.index ? "1d" : data.timeframe ?? "1d",
+          adjustment:data.adjustment, candidates}, rule);
+      } catch (reason) { setIssue(message(reason)); }
+      finally {setChecking(false);}
       return;
     }
-    if (value === "symbols") {save({...choose(data, "symbols"), symbols: kept.current}); return;}
-    save(choose(data, value, value === "list" && lists !== null ? lists[0].id : undefined));
+    if (source === "symbols" && next.timeframe && kind !== "allocation" && !confirmPeriod) {
+      const changed = next.symbols?.filter(item => !(data.symbols ?? []).some(old => symbolEntryId(old) === symbolEntryId(item))) ?? [];
+      if (changed.length) {
+        setChecking(true);
+        try {
+          const supported = await commonIntervals(ctx, next.symbols!.map(symbolEntryId));
+          if (!supported.includes(next.timeframe)) {
+            if (!supported.length) {setIssue(t("No shared interval is available.")); return;}
+            setBatch(true);
+            setSelection(next);
+            setConfirmPeriod({...next, timeframe: supported.includes("1d") ? "1d" : supported[0]});
+            return;
+          }
+        } catch (reason) {setIssue(message(reason));return;}
+        finally {setChecking(false);}
+      }
+    }
+    const applied = await onApply(confirmPeriod ?? next);
+    if (applied !== false) setSelection(confirmPeriod ?? next);
   };
-  const index = indexes.items === null ? undefined : indexes.items.find(item => sameIndex(item, (picked ?? data).index));
+
+  const toggle = (inst: Instrument) => {
+    if (working) return;
+    setIssue(null);
+    setConfirmPeriod(null);
+    if (!batch) {
+      const next = withSymbol({...selection, symbols:[]}, inst);
+      void apply(next);
+    } else if (added.has(inst.instrumentId)) {
+      setSelection({...selection, symbols:symbols.filter(s => symbolEntryId(s) !== inst.instrumentId)});
+    } else setSelection(withSymbol({...selection,symbols}, inst));
+  };
+
+  const listCreated = (created: ResearchList) => {setListId(created.id);setListDialog(null);};
+  const saveMembers = async () => {
+    if (!list || !members) return;
+    setChecking(true);
+    try {
+      await api.updateList(list.id, {members:members.map(({instrument}) => ({instrument}))});
+      setMembers(null); setIssue(null);
+    } catch (reason) {setIssue(message(reason));}
+    finally {setChecking(false);}
+  };
+  const fault = issue ?? error ?? resolved.error ?? (source === "list" ? listError : source === "index" ? indexes.error : null);
+  const title = members ? t("Edit shared list") : !batch && symbols.length ? t("Replace {symbol}", {symbol: symbolEntryDisplay(symbols[0])})
+    : batch ? t("Universe") : t("Choose symbol");
   return <>
-    <TxPopover open={open} onOpenChange={onOpenChange} label={t("Data settings")} className="qx-data"
-      trigger={trigger ?? <button type="button" className="qx-chip" data-need={summary === null}><TxIcon name="list" /><span className="qx-chip-text">{summary ?? t("Set data")}</span></button>}>
-      <div className="qx-data-grid">
-        <span className="qx-data-key">{t("Universe")}</span>
-        <TxSegmented label={t("Universe")} value={universe} options={universes} onChange={pickUniverse} />
-        {universe === "symbols" && <>
-          <span className="qx-data-key">{t("Symbols")}</span>
-          <div className="qx-data-symbols">
-            {symbols.map(item => <span key={item.instrument.instrumentId} className="qx-symbol">
-              <span>{item.instrument.displaySymbol}</span><span className="qx-muted">{item.instrument.venueId}</span>
-              <TxIconButton size="sm" label={t("Remove {displaySymbol}", { displaySymbol: item.instrument.displaySymbol })} icon="close"
-                onClick={() => save({...latest.current, symbols: (latest.current.symbols ?? []).filter(other => other.instrument.instrumentId !== item.instrument.instrumentId)})} />
+    <TxDialog open onOpenChange={value => {if (!value && !working) {if (members) setMembers(null); else onClose();}}} title={title} size="standard"
+      footer={<>
+        {fault && <span role="alert" className="qx-error">{fault}</span>}
+        <span className="tx-spacer"/>
+        <TxButton size="sm" disabled={working} onClick={() => members ? setMembers(null) : onClose()}>{t("Cancel")}</TxButton>
+        {members
+          ? <TxButton size="sm" variant="primary" loading={working} onClick={() => void saveMembers()}>{t("Save shared list")}</TxButton>
+          : batch && <TxButton size="sm" variant="primary" loading={working} disabled={!canApply}
+              onClick={() => void apply(proposal)}>{t("Apply")}</TxButton>}
+      </>}>
+      <div className="qd-chooser">
+        {!members && <TxTabs label={t("Universe")} value={source} options={options} onChange={chooseSource}/>}
+        {source !== previous && <span className="qx-data-note">{t("Applying replaces {source} for this research.", {
+          source: universeText(data, lists, indexes.items) ?? t("Universe")})}</span>}
+        {confirmPeriod && <span className="fx-attn">{t("The new selection requires a different interval. Apply {interval}?", {interval:intervalName(confirmPeriod.timeframe!)})}</span>}
+        {source === "symbols" && <>
+          {batch && !!symbols.length && <div className="qx-data-symbols qd-selection">
+            {symbols.map(item => <span className="qx-symbol" key={symbolEntryId(item)}>
+              <span>{symbolEntryDisplay(item)}</span><span className="qx-muted">{symbolEntryVenue(item)}</span>
+              <TxIconButton size="sm" icon="close" label={t("Remove {displaySymbol}", {displaySymbol:symbolEntryDisplay(item)})}
+                onClick={() => {setConfirmPeriod(null); setSelection({...selection, symbols:symbols.filter(other => symbolEntryId(other)!==symbolEntryId(item))});}}/>
             </span>)}
-            <TxButton size="sm" onClick={() => {onOpenChange(false); setAdded([]); setSearching("symbols");}}><TxIcon name="plus" />{symbols.length ? t("Add") : t("Choose symbol")}</TxButton>
+          </div>}
+          <div className="qd-search-host">
+            <QuantSymbolSearch ctx={ctx} selected={batch ? added : undefined} onSelected={toggle} onClosed={() => {if (!working) onClose();}}/>
           </div>
         </>}
-        {universe === "list" && <>
-          <span className="qx-data-key">{t("List")}</span>
+        {source === "list" && !members && <>
           <div className="qx-data-list">
-            <TxSelect aria-label={t("Research list")} value={data.list} onChange={event => save(choose(data, "list", event.target.value))}>
+            <TxSelect aria-label={t("Research list")} value={listId ?? ""} onChange={event => setListId(event.target.value)}>
+              <option disabled value="">{t("Choose a list")}</option>
               {(lists ?? []).map(item => <option key={item.id} value={item.id}>{item.name} · {item.count}</option>)}
             </TxSelect>
-            <TxButton size="sm" onClick={() => setListDialog("create")}><TxIcon name="plus" />{t("New list")}</TxButton>
+            <TxButton size="sm" onClick={() => setListDialog("create")}><TxIcon name="plus"/>{t("New list")}</TxButton>
             <TxMenu label={t("List actions")} align="end" items={[
-              {id: "import", label: t("Import from watchlist…"), icon: "download", onSelect: () => setListDialog("import")},
-              {id: "rename", label: t("Rename…"), icon: "edit", onSelect: () => setListDialog("rename")},
-              {id: "delete", label: t("Delete…"), icon: "trash", tone: "danger", onSelect: () => setListDialog("delete")},
-            ]} trigger={<TxIconButton size="sm" label={t("List actions")} icon="more" />} />
+              {id: "import", label: t("Import from watchlist…"), icon:"download", onSelect: () => setListDialog("import")},
+              {id: "rename", label: t("Rename…"), icon:"edit", disabled:!list, onSelect: () => setListDialog("rename")},
+              {id: "delete", label: t("Delete…"), icon:"trash", disabled:!list || listId === (data.list ?? data.listId),
+                detail:listId === (data.list ?? data.listId) ? t("Switch to another source before deleting this list.") : undefined, onSelect: () => setListDialog("delete")},
+            ]} trigger={<TxIconButton size="sm" label={t("List actions")} icon="more"/>}/>
           </div>
-          <span className="qx-data-key">{t("Members")}</span>
-          {list === null ? listError ? <span className="qx-error">{listError}</span> : <TxSkeleton width="50%" /> : <ListMembers list={list} onAdd={() => {onOpenChange(false); setSearching("list");}}
-            onRemove={id => void api.updateList(list.id, {members: list.members.filter(member => member.instrument.instrumentId !== id).map(member => ({instrument: member.instrument}))})
-              .catch(reason => setError(message(reason)))} />}
+          {list && <>
+            {list.members.length === 0
+              ? <span className="qx-data-note">{t("Add at least one symbol to this list before applying.")}</span>
+              : <ListMembers list={list}/>}
+            <TxButton size="sm" onClick={() => setMembers(list.members)}>{t("Edit shared list")}</TxButton>
+          </>}
         </>}
-        {universe === "index" && <>
-          <span className="qx-data-key">{t("Index")}</span>
-          <div className="qx-data-list">
-            <TxSelect aria-label={t("Historical index")} value={index === undefined ? "" : index.index.instrumentId}
-              onChange={event => {const next = indexes.items!.find(item => item.index.instrumentId === event.target.value)!; save(choose(data, "index", undefined, selectionOf(next)));}}>
-              {index === undefined && <option value="">{indexes.items === null ? t("Loading…") : t("Not found in Market")}</option>}
-              {(indexes.items ?? []).map(item => <option key={item.index.instrumentId} value={item.index.instrumentId}>{indexLabel(item)}</option>)}
-            </TxSelect>
-          </div>
-          <span className="qx-data-key">{t("Members")}</span>
-          {index === undefined ? <span className="qx-muted">{indexes.error ?? "—"}</span> : <IndexFacts ctx={ctx} item={index} at={untilDay(data) ?? lastFullDay()} asOf={data.index?.asOf} />}
+        {members && list && <>
+          <span className="qx-data-note">{t("Saving changes this list for all research that uses it.")}</span>
+          <ListMembers list={{...list, members}} onRemove={id => setMembers(members.filter(m => m.instrument.instrumentId !== id))}/>
+          <div className="qd-search-host"><QuantSymbolSearch ctx={ctx} onClosed={() => {if (!working) setMembers(null);}}
+            onSelected={instrument => {
+              if (!members.some(m => m.instrument.instrumentId === instrument.instrumentId))
+                setMembers([...members, {instrument, displaySymbol:instrument.displaySymbol, venue:instrument.venueId}]);
+            }}/></div>
         </>}
-        {universe === "code" && <>
-          <span className="qx-data-key">{t("Rule")}</span>
-          <span className="qx-muted">{t("Picked by the code")}</span>
+        {source === "index" && <>
+          <TxSelect aria-label={t("Historical index")} value={chosenIndex?.instrument.instrumentId ?? ""}
+            onChange={event => {const next = indexes.items?.find(item => item.index.instrumentId === event.target.value); if (next) setChosenIndex(selectionOf(next));}}>
+            <option value="" disabled>{indexes.items === null ? t("Loading…") : indexes.items.length ? t("Choose an index") : t("Market keeps historical members for no index.")}</option>
+            {(indexes.items ?? []).map(item => <option key={item.index.instrumentId} value={item.index.instrumentId}>{indexLabel(item)}</option>)}
+          </TxSelect>
+          {data.timeframe && data.timeframe !== "1d" && <span className="fx-attn">{t("Index members use daily bars.")}</span>}
+          {index && <IndexFacts ctx={ctx} item={index} at={untilDay(data) ?? lastFullDay()} asOf={chosenIndex?.asOf}/>}
         </>}
-        <span className="qx-data-key">{t("Interval")}</span>
-        <TxSegmented label={t("Interval")} value={data.timeframe ?? ("" as Timeframe)} options={(verified === null ? TIMEFRAMES : TIMEFRAMES.filter(value => verified.includes(value) || value === data.timeframe)).map(value => ({value, label: value}))}
-          onChange={timeframe => save({...latest.current, timeframe, ...(latest.current.fillBars ? {fillBars: undefined} : {})})} />
-        <span className="qx-data-key">{t("Range")}</span>
-        <div className="qx-data-range">
-          <TxSegmented label={t("Range")} value={range} options={RANGES.map(([label]) => ({value: label, label}))}
-            onChange={label => save({...latest.current, since: monthsBack(RANGES.find(item => item[0] === label)![1]), until: "latest"})} />
-          <DayInput label={t("From")} value={data.since ?? null} max={untilDay(data)} onChange={day => {if (day) save({...latest.current, since: day});}} />
-          <UntilField until={data.until} since={data.since} onChange={until => save({...latest.current, until})} />
-        </div>
-        {boundary !== null && <><span className="qx-data-key" /><HistoryStart boundary={boundary} onStart={since => save({...latest.current, since})} /></>}
-        {research && <>
-          <span className="qx-data-key">{t("Prices")}</span>
-          <TxSegmented label={t("Prices")} value={data.adjustment ?? "adjusted"} options={[{value: "adjusted", label: t("Adjusted for splits and dividends")}, {value: "raw", label: t("Raw")}]}
-            onChange={adjustment => save({...latest.current, adjustment})} />
-        </>}
-        {kind === "strategy" && verified !== null && fillChoices(verified, data.timeframe).length > 0 && <>
-          <span className="qx-data-key">{t("Fill with")}</span>
-          <TxSelect aria-label={t("Fill with")} value={data.fillBars ?? ""} onChange={event => save({...latest.current, fillBars: (event.target.value || undefined) as DataSettings["fillBars"]})}>
-            <option value="">{t("Same bars")}</option>{fillChoices(verified, data.timeframe).map(item => <option key={item} value={item}>{item === "5m" ? t("5 minutes") : t("1 minute")}</option>)}</TxSelect>
-        </>}
-        {kind === "strategy" && alsoBuilt && <><span className="qx-data-key">{t("Also built")}</span><span className="qx-data-defaults">{alsoBuilt}</span></>}
-        {kind === "strategy" && first !== undefined && capabilities !== null && extraSeriesOf(capabilities).length > 0 && <>
-          <span className="qx-data-key">{t("Extra series")}</span><span className="qx-data-defaults">{extraSeriesOf(capabilities).join(", ")}</span></>}
-        {kind === "strategy" && <><span className="qx-data-key">{t("Held out from")}</span><span className="qx-data-defaults">{data.heldOutFrom ? dayShown(data.heldOutFrom) : t("none")}</span></>}
-        {!research && (defaults !== null || defaultsError !== null || boundary !== null) && <>
-          <span className="qx-data-key">{t("Venue")}</span>
-          <span className="qx-data-defaults">{defaults ? <>
-            {[...new Set(defaults.instruments.map(item => `${item.venueLabel} ${item.marketType === "swap" ? "perpetual" : item.marketType}`))].join(", ")}
-            {" · "}{defaults.instruments.some(item => item.marketType === "cfd")
-              ? t("Commission per lot, configured in Run settings")
-              : defaults.account.fee === null
-              ? (defaults.instruments.some(item => item.assetClass !== "equity" && item.assetClass !== "fund") ? t("Fees per symbol, from Market") : t("Stock commission and taxes follow instrument rules"))
-              : <>{t("Fees {maker} maker / {taker} taker", { maker: fee(defaults.account.fee.maker), taker: fee(defaults.account.fee.taker) })}</>}
-          </> : boundary !== null ? "—" : defaultsError}</span>
+        {source === "code" && <>
+          <span className="qx-data-note">{t("Candidates")} · {universeText(candidates ?? {}, lists, indexes.items) ?? t("Choose symbols, a list or an index as the code's candidates.")}</span>
+          <TxTextarea rows={12} aria-label={t("Edit universe.py")} value={rule ?? ""} disabled={working || rule === null} onChange={event => setRule(event.target.value)}/>
         </>}
       </div>
-      {children}
-      {(error ?? listsError ?? capabilityError) && <p role="alert" className="qx-error">{error ?? listsError ?? capabilityError}</p>}
-      <div className="qx-data-foot">
-        <span className="tx-spacer" />
-        <TxButton variant="primary" onClick={() => onOpenChange(false)}>{t("Done")}</TxButton>
-      </div>
-    </TxPopover>
-    <TxDialog open={searching !== null} onOpenChange={value => {if (!value) {setSearching(null); onOpenChange(true);}}} title={searching === "list" && list !== null ? t("Add to {name}", { name: list.name }) : t("Add symbols")} size="standard"
-      footer={searching === "symbols" ? <><span className="qx-muted">{added.length ? t("Added {added}", { added: added.join(", ") }) : ""}</span><span className="tx-spacer" />
-        <TxButton size="sm" variant="primary" onClick={() => {setSearching(null); onOpenChange(true);}}>{t("Done")}</TxButton></> : undefined}>
-      <div className="qx-search-host">{searching !== null && <QuantSymbolSearch ctx={ctx} onSelected={onSelectInstrument} onClosed={onCloseSearch} />}</div>
     </TxDialog>
-    {/* A dialog opened from the data settings goes back to them when it closes, as the symbol search does. */}
     {listDialog === "import" && <ImportWatchlistDialog ctx={ctx} api={api} names={(lists ?? []).map(item => item.name)}
-      onClose={() => {setListDialog(null); onOpenChange(true);}}
-      onCreated={created => {setListDialog(null); onOpenChange(true); save(choose(data, "list", created.id));}} />}
+      onClose={() => setListDialog(null)} onCreated={listCreated}/>}
     {listDialog !== null && listDialog !== "import" && <ListDialog action={listDialog} api={api} list={list} names={(lists ?? []).map(item => item.name)}
-      onImport={() => setListDialog("import")}
-      onClose={() => {setListDialog(null); onOpenChange(true);}}
-      onCreated={created => {setListDialog(null); onOpenChange(true); save(choose(data, "list", created.id));}}
-      onDelete={async () => {
-        // This page selects the list, so it lets go of it first; if something else still selects it, the deletion is refused and the choice comes back.
-        const listId = list!.id;
-        await onSave(choose(data, "symbols"));
-        try {await api.deleteList(listId);} catch (reason) {await onSave(data); throw reason;}
-        setListDialog(null); onOpenChange(true);
-      }} />}
+      onImport={() => setListDialog("import")} onClose={() => setListDialog(null)} onCreated={listCreated}
+      onDelete={async () => {await api.deleteList(list!.id); setListId(undefined); setListDialog(null);}}/>}
   </>;
 }
 
@@ -354,46 +588,6 @@ function indexLabel(item: IndexMaterial) {
   const range = item.start === null ? "" : " · " + item.start.slice(0, 7) + " – " + (item.end === null ? "latest" : item.end.slice(0, 7));
   return (item.index.name ?? item.index.displaySymbol) + " · " + item.source.name + range;
 }
-/** The universe, the members and the range as rows in a page's own settings group (the wide and full model layouts): the same state and saving as the popover. */
-export function DataInline({ctx, api, data, onSave, onOpenData}: {ctx: ModuleContext; api: Api; data: DataSettings; onSave(data: DataSettings): Promise<void>; onOpenData?(): void}) {
-  const {items: lists} = useResearchLists(ctx, api);
-  const indexes = useIndexMaterials(ctx);
-  const [error, setError] = useState<string | null>(null);
-  const [picked, setPicked] = useState<DataSettings | null>(null);
-  useEffect(() => setPicked(null), [data]);
-  const save = (next: DataSettings) => {setError(null); setPicked(next); void onSave(next).catch(reason => {setPicked(null); setError(message(reason));});};
-  const universe = universeOf(picked ?? data);
-  const pick = (value: Universe) => {
-    if (value === universe) return;
-    if (value === "list") {
-      if (lists !== null && lists.length > 0) save(choose(data, "list", lists[0].id));
-      else onOpenData?.();
-      return;
-    }
-    if (value === "index") {
-      if (indexes.items !== null && indexes.items.length > 0) save({...choose(data, "index", undefined, selectionOf(indexes.items[0])), timeframe: "1d"});
-      else onOpenData?.();
-      return;
-    }
-    save(choose(data, value));
-  };
-  const index = indexes.items === null ? undefined : indexes.items.find(item => sameIndex(item, (picked ?? data).index));
-  const options: {value: Universe; label: string}[] = [{value: "symbols", label: t("Symbols")}, {value: "list", label: t("Research list")}, {value: "index", label: t("Index")}];
-  const symbolCount = (data.symbols ?? []).length;
-  return <>
-    <TxParamRow label={t("Universe")}><TxSegmented label={t("Universe")} value={universe} options={options} onChange={pick} /></TxParamRow>
-    {universe === "symbols" && <TxParamRow label={t("Symbols")}><span className="qx-data-symbols">
-      <span className="qx-muted">{symbolCount > 0 ? t("{count} names", { count: symbolCount }) : t("No symbols yet")}</span>
-      {onOpenData && <TxButton size="sm" variant="quiet" onClick={onOpenData}>{t("Choose symbols…")}</TxButton>}
-    </span></TxParamRow>}
-    {universe === "index" && <TxParamRow label={t("Members")}>{indexes.items === null && !indexes.error ? <TxSkeleton width="60%" /> : index === undefined ? <span className="qx-muted">{indexes.error ?? t("Not found in Market")}</span> : <IndexFacts ctx={ctx} item={index} at={untilDay(data) ?? lastFullDay()} asOf={data.index?.asOf} />}</TxParamRow>}
-    {universe === "list" && <TxParamRow label={t("Members")}><span className="qx-muted">{t("{count} names", { count: (lists ?? []).find(item => item.id === data.list)?.count ?? "—" })}</span></TxParamRow>}
-    <TxParamRow label={t("From")}><DayInput label={t("From")} value={data.since ?? null} max={untilDay(data)} onChange={day => {if (day) save({...data, since: day});}} /></TxParamRow>
-    <TxParamRow label={t("To")}><UntilField until={data.until} since={data.since} onChange={until => save({...data, until})} /></TxParamRow>
-    {error && <p role="alert" className="qx-error">{error}</p>}
-  </>;
-}
-
 function IndexFacts({ctx, item, at, asOf}: {ctx: ModuleContext; item: IndexMaterial; at: string; asOf?: number}) {
   const market = useMemo(() => marketClient(ctx), [ctx]);
   const [counts, setCounts] = useState<{mapped: number; unmapped: number} | null>(null);
@@ -429,20 +623,19 @@ function useListDetail(ctx: ModuleContext, api: Api, listId: string | undefined)
   return {detail: detail !== null && detail.id === listId ? detail : null, error};
 }
 
-function ListMembers({list, onAdd, onRemove}: {list: ResearchList; onAdd(): void; onRemove(instrumentId: string): void}) {
+function ListMembers({list, onRemove}: {list: ResearchList; onRemove?(instrumentId: string): void}) {
   const [all, setAll] = useState(false);
   const shown = all ? list.members : list.members.slice(0, SHOWN);
   return <div className="qx-data-symbols">
     {shown.map(member => <span key={member.instrument.instrumentId} className="qx-symbol">
       <span>{member.displaySymbol}</span><span className="qx-muted">{member.venue}</span>
-      <TxIconButton size="sm" label={t("Remove {displaySymbol} from {name}", { displaySymbol: member.displaySymbol, name: list.name })} icon="close" onClick={() => onRemove(member.instrument.instrumentId)} />
+      {onRemove && <TxIconButton size="sm" label={t("Remove {displaySymbol} from {name}", { displaySymbol: member.displaySymbol, name: list.name })} icon="close" onClick={() => onRemove(member.instrument.instrumentId)} />}
     </span>)}
     {list.members.length > SHOWN && <TxButton size="sm" variant="quiet" onClick={() => setAll(!all)}>{all ? t("Show fewer") : t("Show all {membersCount}", { membersCount: list.members.length })}</TxButton>}
-    <TxButton size="sm" onClick={onAdd}><TxIcon name="plus" />{t("Add symbol")}</TxButton>
   </div>;
 }
 
-/** The name a new list gets when none is typed, as a new object gets one: "List 1", or the next number no list has. */
+/** The name a new list gets when none is typed: "List 1", or the next available number. */
 export const nextListName = (names: string[]) => {
   const taken = new Set(names.map(name => name.trim().toLowerCase()));
   let at = 1;
@@ -450,12 +643,11 @@ export const nextListName = (names: string[]) => {
   return t("List {number}", { number: at });
 };
 
-/** Create, rename or delete a research list. Deleting one that something's data settings still select is refused, with who selects it. */
+/** Create, rename or delete a research list. */
 function ListDialog({action, api, list, names, onImport, onClose, onCreated, onDelete}: {
   action: "create" | "rename" | "delete"; api: Api; list: ResearchList | null; names: string[]; onImport(): void; onClose(): void; onCreated(list: ResearchList): void; onDelete(): Promise<void>;
 }) {
   const [name, setName] = useState(action === "rename" && list !== null ? list.name : "");
-  // An empty name creates the next "List N" (shown as the placeholder); an emptied rename keeps the name it had.
   const fallback = action === "create" ? nextListName(names) : list?.name ?? "";
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -479,16 +671,17 @@ function ListDialog({action, api, list, names, onImport, onClose, onCreated, onD
         {action === "create" ? t("Create") : action === "rename" ? t("Rename") : t("Delete")}</TxButton>
     </>}>
     {action === "delete" ? <p>{t("Delete {value}? This page stops using it; runs that used it keep the members they ran with.", { value: list === null ? t("this list") : list.name })}</p>
-      : <>
-        <TxInput autoFocus aria-label={t("Name")} placeholder={fallback} value={name} onChange={event => setName(event.target.value)}
-          onKeyDown={event => {if (event.key === "Enter" && !busy) void submit();}} />
-      </>}
+      : <TxInput autoFocus aria-label={t("Name")} placeholder={fallback} value={name} onChange={event => setName(event.target.value)}
+          onKeyDown={event => {if (event.key === "Enter" && !busy) void submit();}} />}
     {error && <p role="alert" className="qx-error">{error}</p>}
   </TxDialog>;
 }
 
-/** Import an independent research list copy from a Market watchlist. */
+/** Import an independent research list copy from a Market watchlist via write_research_list(fromWatchlist). */
 export async function importMarketWatchlist(ctx: ModuleContext, api: Api, watchlistId: string, name: string): Promise<ResearchList> {
+  if (typeof api.createListFromWatchlist === "function") {
+    return api.createListFromWatchlist(watchlistId, name);
+  }
   const market = marketClient(ctx);
   const members: {instrument: Instrument}[] = [];
   const seen = new Set<string>();
@@ -498,7 +691,6 @@ export async function importMarketWatchlist(ctx: ModuleContext, api: Api, watchl
     if (page.view === "one") {
       for (const row of page.members) {
         const inst = row.instrument as Instrument;
-        if (!isQuantSelectableInstrument(inst)) continue;
         if (!seen.has(inst.instrumentId)) {
           seen.add(inst.instrumentId);
           members.push({instrument: inst});
@@ -610,8 +802,9 @@ const SEARCH_KINDS: Record<string, string> = {
   spot: t("Spot"), swap: t("Perpetual"), cfd: t("CFD"), future: t("Futures"), option: t("Options"),
 };
 
-/** Quant's own instrument picker over Market's search action, omitting public spot precious metals without execution terms. */
-export function QuantSymbolSearch({ctx, onSelected, onClosed}: {
+/** Quant's instrument picker over Market's search action (plain-text market/kind metadata, no bordered pills). */
+export function QuantSymbolSearch({ctx, onSelected, onClosed, selected}: {
+  selected?: ReadonlySet<string>;
   ctx: ModuleContext; onSelected(instrument: Instrument): void; onClosed(): void;
 }) {
   const [query, setQuery] = useState("");
@@ -632,7 +825,7 @@ export function QuantSymbolSearch({ctx, onSelected, onClosed}: {
 
   useEffect(() => {
     const id = ++latest.current;
-    setActive(null); setError(null);
+    setActive(null); setError(null); setResults([]); setCursor(null);
     if (!query.trim()) { setResults([]); setCursor(null); setLoading(false); return; }
     setLoading(true);
     const timer = setTimeout(async () => {
@@ -659,7 +852,7 @@ export function QuantSymbolSearch({ctx, onSelected, onClosed}: {
   };
 
   return <div className="qx-search">
-    <TxSearch value={query} onValueChange={setQuery} autoFocus placeholder={t("Search symbol")} aria-label={t("Search symbol")}
+    <TxSearch value={query} onValueChange={setQuery} autoFocus data-autofocus="" placeholder={t("Search symbol")} aria-label={t("Search symbol")}
       role="combobox" aria-autocomplete="list" aria-expanded={results.length > 0} aria-controls={listId}
       onKeyDown={event => {
         if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -670,24 +863,28 @@ export function QuantSymbolSearch({ctx, onSelected, onClosed}: {
           setActive(results[idx < 0 ? (step > 0 ? 0 : results.length - 1) : (idx + step + results.length) % results.length].instrument.instrumentId);
         } else if (event.key === "Enter") {
           const chosen = results.find(item => item.instrument.instrumentId === active) ?? results[0];
-          if (chosen) { event.preventDefault(); onSelected(chosen.instrument); }
-        } else if (event.key === "Escape") onClosed();
+          if (chosen && !loading) { event.preventDefault(); onSelected(chosen.instrument); }
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          onClosed();
+        }
       }} />
     <TxTabs value={asset} options={SEARCH_ASSETS} onChange={setAsset} />
     {loading && !results.length && <TxSkeleton width="70%" />}
     {error && <p role="alert" className="qx-error">{error}</p>}
     {!query.trim() && <TxEmpty title={t("Search for a symbol")} text={t("Type a code or a name, such as BTCUSDT, AAPL or 00700.")} />}
     {!loading && !error && query.trim() && !results.length && <TxEmpty title={t("No matches")} text={t("Nothing matches \"{query}\".", { query: query.trim() })} />}
-    {results.length > 0 && <div id={listId} role="listbox" aria-label={t("Instruments")} className="qx-search-results">
+    {(results.length > 0 || cursor !== null) && <div id={listId} role="listbox" aria-multiselectable={!!selected} aria-label={t("Instruments")} className="qx-search-results">
       {results.map(item => {
         const inst = item.instrument;
         const kindTag = inst.marketType === "cfd" ? SEARCH_KINDS.cfd : inst.identityVersion === 2 ? (SEARCH_KINDS[inst.assetClass] ?? inst.assetClass) : (SEARCH_KINDS[inst.marketType] ?? inst.marketType);
-        return <TxButton key={inst.instrumentId} variant="quiet" role="option" aria-selected={inst.instrumentId === active}
+        return <TxButton key={inst.instrumentId} variant="quiet" role="option" aria-selected={selected ? selected.has(inst.instrumentId) : inst.instrumentId === active}
           className="qx-search-row" data-active={inst.instrumentId === active || undefined}
           onClick={() => onSelected(inst)} onFocus={() => setActive(inst.instrumentId)}>
-          <span className="qx-search-sym">{inst.displaySymbol}</span>
+          <span className="qx-search-sym">{selected?.has(inst.instrumentId) && <TxIcon name="check"/>}{inst.displaySymbol}</span>
           <span className="qx-search-name">{inst.name ?? inst.base ?? inst.symbol}</span>
-          <TxTag tone="muted">{kindTag}</TxTag>
+          <span className="qx-search-kind">{kindTag}</span>
           <span className="qx-search-venue">{inst.venueName ?? inst.venueId}</span>
         </TxButton>;
       })}
@@ -695,4 +892,3 @@ export function QuantSymbolSearch({ctx, onSelected, onClosed}: {
     </div>}
   </div>;
 }
-

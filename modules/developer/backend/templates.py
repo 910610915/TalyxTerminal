@@ -107,16 +107,29 @@ export function activate(ctx) {{
     instructions = f"""# {name}
 
 A TALYX module (manifest version 5). Select this project in Developer and click Use in TALYX for the first install.
-After saving changes, click Reload. Read the TALYX SDK references in Developer's Help before changing it.
+After saving changes, click Reload — contract generation for third-party modules runs purely in Python and requires no
+Node.js installation. Read the Module development guide and TALYX SDK references in Developer's Help before changing it.
 
-- `talyx.module.json` is written by hand: id, name, entries, the modules it calls (`requires`), its panels and views.
-  `python.requirements` lists extra Python packages; TALYX then builds the module its own environment.
+- `talyx.module.json` is written by hand: id, name, entries, the modules it calls (`requires`), extension points it
+  implements (`provides`), its panels and views. `python.requirements` lists extra Python packages; TALYX builds an
+  isolated Python environment on top of its own packages.
 - `backend/entry.py` declares what the module offers with `talyx_sdk.declare.Module`: actions (typed input and
-  output, a docstring people and AI read, and their effects), streams, events and settings.
-- `public/` is generated from the declarations each time the module is reloaded. Do not edit it.
-- `frontend/module.js` exports `activate(ctx)` and provides every panel and view the manifest declares. It is loaded
-  as it is: plain JavaScript, with `react`, `react-dom/client` and `@talyx/sdk` from the window.
+  output, a docstring people and AI read, and their effects), streams, events, settings, and extension implementations
+  (`module.implement("owner.point", id, actions=..., streams=...)`).
+- `public/` (`contract.json` and `python/client.py`) is generated from the declarations on Reload without Node. Do not
+  edit it by hand; commit `public/contract.json` when packaging a zip or repository for Install from file.
+- `frontend/module.js` (omit `entries.frontend` for backend-only modules) exports `activate(ctx)` and provides every
+  panel and view the manifest declares. It is loaded as plain JavaScript, with `react`, `react-dom/client` and
+  `@talyx/sdk` from the window.
 - Other modules are reached only through their public actions, streams and events, and only those listed in `requires`.
+- Secrets: store and read API keys through `call.process.ctx.platform` (`set_secret`, `secret`, `secret_configured`)
+  instead of plaintext files or environment variables. Pass `None` (not `""`) to delete a secret.
+- Implementing `market.data_source`: add `"requires": {{"market": {{}}}}` and declare the source under
+  `"provides": {{"market.data_source": [...]}}`. Use the same lowercase venue id across `sourceIds`, `describe()`
+  `scope.venues`, and contract `venueId`. Market resolves custom `VENUE:SYMBOL` tickers from `catalog`
+  (`type: "contract"`), not `search`. Handle empty `configure({{"sourceId": ..., "values": {{}}}})` calls on startup or
+  reload without clearing saved secrets, and return
+  `{{"keyConfigured": await call.process.ctx.platform.secret_configured(...)}}`.
 """
     return {"talyx.module.json": json.dumps(manifest, indent=2) + "\n", "backend/__init__.py": "",
             "backend/entry.py": backend, "frontend/module.js": frontend, "AGENTS.md": instructions,

@@ -1,0 +1,264 @@
+/* Shared Quant research workbench layout primitives (extracted from factor/factor.css).
+   Strictly compliant with web/src/design/moduleUiRules.test.ts:
+   - ZERO hex / rgb / hsl literals or transparent
+   - ZERO custom scrollbar rules
+   - ZERO non-layout overrides on .tx-* library class subjects */
+
+.fx-page {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  background: var(--tx-bg);
+  color: var(--tx-text);
+}
+
+.fx-t2 { color: var(--tx-text-2); }
+.fx-t3 { color: var(--tx-text-3); }
+.fx-t4 { color: var(--tx-text-4); }
+.fx-attn { color: var(--tx-ember-text); }
+.fx-watch { color: var(--tx-watch); }
+.fx-num {
+  font-family: var(--tx-font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--tx-tracking-tight);
+}
+.fx-empty {
+  padding: var(--tx-space-5) var(--tx-space-4);
+  color: var(--tx-text-3);
+  font-size: var(--tx-size-sm);
+}
+
+/* ── Top head ───────────────────────────────────────────────────────────────── */
+.fx-head {
+  gap: var(--tx-space-2);
+}
+.fx-head > .qx-title {
+  flex: 0 1 auto;
+  min-width: 90px;
+}
+.fx-kind {
+  font-size: var(--tx-size-sm);
+  color: var(--tx-text-3);
+  margin-left: calc(-1 * var(--tx-space-1));
+}
+.fx-head > .tx-datachip {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.fx-head .tx-datachip > .tx-icon:first-child {
+  width: 13px;
+  height: 13px;
+}
+
+@container (max-width: 900px) {
+  .fx-kind { display: none; }
+}
+
+/* ── 3-pane desk & main area ────────────────────────────────────────────────── */
+.fx-desk {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+}
+.fx-view {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+.fx-view > .tx-params {
+  min-height: 0;
+}
+.fx-rowwrap { display: contents; }
+.fx-chk {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 12px 0 14px;
+  font-size: var(--tx-size-sm);
+}
+.fx-chk[data-changed]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--tx-ember);
+}
+.fx-paramerror {
+  display: flex;
+  gap: var(--tx-space-2);
+  align-items: flex-start;
+  width: 100%;
+  padding: 6px 12px 6px 14px;
+  text-align: left;
+  font-size: var(--tx-size-xs);
+  color: var(--tx-ember-text);
+  white-space: normal;
+}
+.fx-paramerror .tx-icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  margin-top: 2px;
+}
+.fx-paramnone {
+  padding: 8px 14px;
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-4);
+}
+.fx-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ── Splitters & code side ──────────────────────────────────────────────────── */
+.fx-vsplit {
+  flex: none;
+  width: 7px;
+  margin: 0 -4px 0 -3px;
+  cursor: col-resize;
+  position: relative;
+  z-index: 3;
+  touch-action: none;
+}
+.fx-vsplit::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 1px;
+  background: var(--tx-line);
+}
+.fx-vsplit:hover::after {
+  background: var(--tx-ember-line);
+}
+.fx-hgut {
+  flex: none;
+  height: 7px;
+  cursor: row-resize;
+  position: relative;
+  z-index: 3;
+  touch-action: none;
+}
+.fx-hgut::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 3px;
+  height: 1px;
+  background: var(--tx-line-2);
+}
+.fx-hgut:hover::after {
+  background: var(--tx-ember-line);
+}
+.fx-code {
+  flex: 0 0 40%;
+  min-width: 280px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--tx-panel);
+}
+
+/* ── Solid-surface tables & result boxes ────────────────────────────────────── */
+.fx-pad { padding: 0 16px 16px; }
+.fx-rtable {
+  min-width: 0;
+  overflow-x: auto;
+}
+table.fx-g {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--tx-size-sm);
+  background: var(--tx-panel);
+}
+table.fx-g th {
+  height: 28px;
+  font-weight: var(--tx-weight);
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+  text-align: right;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--tx-line-2);
+  white-space: nowrap;
+  position: sticky;
+  top: 0;
+  background: var(--tx-panel);
+  z-index: 1;
+}
+table.fx-g td {
+  height: 26px;
+  text-align: right;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--tx-line);
+  font-family: var(--tx-font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--tx-tracking-tight);
+  white-space: nowrap;
+}
+table.fx-g .l {
+  text-align: left;
+  font-family: var(--tx-font);
+  letter-spacing: var(--tx-tracking);
+}
+table.fx-g tbody tr:hover td {
+  background: var(--tx-white-02);
+}
+table.fx-g tr[data-selected] td {
+  background: var(--tx-ember-select);
+}
+table.fx-g tr[data-selected] td:first-child {
+  box-shadow: inset 2px 0 0 var(--tx-ember);
+}
+
+.fx-rch {
+  min-width: 0;
+  position: relative;
+  height: max(240px, 36cqh);
+  background: var(--tx-panel);
+}
+.fx-rch[data-size="s"] { height: max(180px, 28cqh); }
+.fx-rch[data-size="m"] { height: 260px; }
+.fx-rch[data-size="dd"] { height: 130px; }
+.fx-rch[data-size="l"] { height: max(300px, 44cqh); }
+
+.fx-why {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--tx-space-2);
+  padding: var(--tx-space-3);
+  border: 1px dashed var(--tx-line-2);
+  border-radius: var(--tx-radius-sm);
+  color: var(--tx-text-2);
+  font-size: var(--tx-size-sm);
+  line-height: var(--tx-leading-note);
+  margin: 0;
+}
+
+@container qx (max-width: 620px) {
+  .fx-head {
+    height: auto;
+    min-height: var(--tx-panel-tabs-height);
+    flex-wrap: wrap;
+    gap: var(--tx-space-1) var(--tx-space-2);
+    padding-block: var(--tx-space-1);
+  }
+  .fx-view:has(> .tx-params) {
+    flex-direction: column;
+  }
+  .fx-view > .tx-params {
+    width: 100%;
+    max-height: 36%;
+  }
+}

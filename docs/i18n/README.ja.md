@@ -42,7 +42,7 @@ TalyxTerminal はひとつの巨大なアプリケーションではありませ
 
 <p align="center"><img src="../../.github/assets/screenshot-community.png" alt="Community"></p>
 
-設計の詳細は [docs/architecture.md](../architecture.md)（英語）にあります。
+設計の詳細は [docs/architecture.md](../architecture.md)（英語）に、サードパーティのモジュールやデータソース開発は [モジュール開発ガイド](../developer-guide.md)（英語）にあります。
 
 ## 公式モジュール
 
@@ -51,11 +51,10 @@ TalyxTerminal はひとつの巨大なアプリケーションではありませ
 - インジケーターは Python：Pine で表現できることはすべて書け、scikit-learn や PyTorch などのライブラリも使えるので、機械学習モデルをそのままチャートに描けます
 - オーダーフローのフットプリントチャート、流動性ヒートマップ、板情報（DOM）、さらにチャート上の決算・経済指標・ニュースマーク；価格・インジケーター・描画ツールのアラート、バーリプレイ、インジケーター条件による銘柄スクリーニング
 
-**[Quant](../../modules/quant/README.md)：クオンツリサーチとバックテスト。** アイデアから信頼できる戦略まで、すべての道のりをここで。
-- ファクター：1 行の数式を書くだけで、数秒で IC、分位リターン、回転率を確認
-- モデル：機械学習でファクターを組み合わせてシグナルにし、ウォークフォワードで学習・検証
-- Nautilus エンジンによるバックテスト。手数料、スプレッド、インパクト、貸株料、資金調達コストに加え、MetaTrader 5 の 3 段階 CFD バックテスト（バー、1 分足、実ティック）にも対応。結果は資産推移とドローダウン、危機期間、スタイル要因分析、コスト、キャパシティまで揃った完全なレポート
-- ポートフォリオ配分、ノートブック、そしてリサーチ結果を公開し更新し続けて戦略から使えるようにするライブラリ
+**[Quant](../../modules/quant/README.md)：クオンツリサーチとバックテスト。** アイデアから信頼できる戦略まで、統一された Python 3.13 環境で完結します。
+- シグナル研究：1 行の数式、マルチファクター、表形式 ML モデル（LightGBM、XGBoost、CatBoost、scikit-learn）、カスタム Python に対応し、Rank IC・ICIR・分位リターン・ロングショート仮想ポートフォリオを検証
+- 戦略バックテスト：手数料・印紙税・スプレッド・貸株料・資金調達コストを含むバー単位のシミュレーション。パラメータ探索、ウォークフォワード検証、ルックアヘッド検査、資産推移・ドローダウン・危機期間・スタイル要因・コスト・キャパシティの完全レポートを提供
+- ポートフォリオ配分（14 種の組み込み手法またはカスタム Python）、対話型 Python ノートブック、下流の戦略から参照できるバージョン管理スナップショットライブラリ
 
 <p align="center"><img src="../../.github/assets/screenshot-quant-results.png" alt="Quant の戦略結果"></p>
 
@@ -73,7 +72,15 @@ TalyxTerminal はひとつの巨大なアプリケーションではありませ
 
 <p align="center"><img src="../../.github/assets/screenshot-market.png" alt="Market 概況と S&P 500 ヒートマップ"></p>
 
-**[Developer](../../modules/developer/README.md)：モジュールとインジケーターを書く場所。** コード、ドキュメント、サンプルが一か所に。VS Code でブレークポイントデバッグもできます。
+**[Developer](../../modules/developer/README.md)：モジュールとインジケーターを書く場所。** コード、ドキュメント、サンプルが一か所に。Node.js 不要の Python ホットリロードと VS Code ブレークポイントデバッグに対応します。詳しくは [モジュール開発ガイド](../developer-guide.md)（英語）をご覧ください。
+
+## コミュニティモジュール
+
+コミュニティ製モジュールは公式モジュールと同じ公開契約で動作します。**Community › Installed › Install from file…** から `.zip` を選択してインストールできます：
+
+- **[AssetFeed](https://github.com/assetfeed/talyx-market-data)** — Market 向けの暗号資産・米国株デイリー言及数およびセンチメントデータソース（`ASSETFEED:<SYMBOL>`）。ご自身の AssetFeed API キーが必要です。
+
+> コミュニティモジュールは各作者によって独立して開発・保守されています。インストール前にサードパーティのコードとデータソースの利用規約をご確認ください。
 
 ## ユーザーガイド
 
@@ -89,7 +96,7 @@ npm --prefix web ci
 .\.venv\Scripts\python.exe -m host.desktop
 ```
 
-現在は Windows x64 に対応しています。Quant の実行ファイルを含む完全なセットアップは [docs/development.md](../development.md)（英語）にあります。
+現在は Windows x64 に対応しています。ソースからの完全なセットアップは [docs/development.md](../development.md)（英語）、サードパーティモジュール開発は [docs/developer-guide.md](../developer-guide.md)（英語）にあります。
 
 ## データの出どころ
 
@@ -124,6 +131,6 @@ USDT は TRC20（Tron）ネットワークでのみ送金してください。�
 
 ## ライセンスと謝辞
 
-TalyxTerminal は [Apache-2.0](../../LICENSE) ライセンスで公開されています。TradingView Lightweight Charts、NautilusTrader、Qlib、PyneCore をはじめ多くのオープンソースプロジェクトの上に成り立っています。詳しくは [NOTICE](../../NOTICE) をご覧ください。
+TalyxTerminal は [Apache-2.0](../../LICENSE) ライセンスで公開されています。TradingView Lightweight Charts、PyneCore、skfolio、LightGBM をはじめ多くのオープンソースプロジェクトの上に成り立っています。詳しくは [NOTICE](../../NOTICE) をご覧ください。
 
 TalyxTerminal は投資助言ではありません。

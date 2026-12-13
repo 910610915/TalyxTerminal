@@ -1,106 +1,80 @@
-"""(the shared data part): names on two calendars are refused naming which names keep which calendar, in an answer an AI can
-carry (the details had tuple keys: "keys must be str ... not tuple")."""
+"""Multi-calendar freezes keep each instrument's own sessions and compute accurate annual counts."""
+from __future__ import annotations
+
 import asyncio
-import json
 
-import pytest
-from talyx_sdk import ContractError
+import numpy as np
+import pandas as pd
 
-from modules.quant.backend import research_data
-
-
-def test_names_on_two_calendars_are_named_with_their_calendars(monkeypatch):
-    calendars = {"BTC/USDT": "24_7", "SPY": "XNYS", "IEF": "XNYS"}
-
-    async def frozen(ctx, data, progress=None):
-        return data, None
-
-    async def resolve(ctx, instrument, timeframe, adjusted=True):
-        return instrument, {"seriesId": instrument["displaySymbol"], "sessionScope": "regular"}
-
-    async def nothing(*args, **kwargs):
-        return None
-
-    async def windows(ctx, instruments, timeframe, since, until):
-        return {item["instrumentId"]: (since, until) for item in instruments}
-
-    async def boundaries(ctx, calendar, timeframe, scope, start, end):
-        return "UTC", [1, 2, 3] if calendar == "24_7" else [1, 3]
-    monkeypatch.setattr(research_data, "frozen_data", frozen)
-    monkeypatch.setattr(research_data, "resolve_series", resolve)
-    monkeypatch.setattr(research_data, "preflight", nothing)
-    monkeypatch.setattr(research_data.research_calendar, "date_windows", windows)
-    monkeypatch.setattr(research_data.research_calendar, "boundaries", boundaries)
-    data = {"symbols": [{"instrument": {"instrumentId": name, "displaySymbol": name, "calendarId": calendar}} for name, calendar in calendars.items()],
-            "timeframe": "1d", "since": "2024-01-01", "until": "2024-06-30"}
-    with pytest.raises(ContractError) as raised:
-        asyncio.run(research_data.prepare(None, data, "owner", "unused"))
-    assert "24_7 (regular): BTC/USDT" in raised.value.message and "XNYS (regular): SPY, IEF" in raised.value.message
-    assert raised.value.details == {"calendars": {"24_7 (regular)": ["BTC/USDT"], "XNYS (regular)": ["SPY", "IEF"]}}
-    json.dumps(raised.value.details)
+from modules.market.backend import calendars
+from modules.quant.backend import research_calendar
+from modules.quant.backend.data_freeze import DataFreezeStore, FreezeService
+from tests.unit.test_quant_freeze_repair import LocalMarket
 
 
-def stub_calendars(monkeypatch, calendars):
-    """Market as the calendar of each name (see `week`)."""
-    async def frozen(ctx, data, progress=None):
-        return data, None
-
-    async def resolve(ctx, instrument, timeframe, adjusted=True):
-        return instrument, {"seriesId": instrument["displaySymbol"], "sessionScope": "regular"}
-
-    async def nothing(*args, **kwargs):
-        return None
-
-    async def windows(ctx, instruments, timeframe, since, until):
-        return {item["instrumentId"]: (since, until) for item in instruments}
-
-    async def boundaries(ctx, calendar, timeframe, scope, start, end):
-        return schedules[calendar, scope]
-    schedules = week()
-    monkeypatch.setattr(research_data, "frozen_data", frozen)
-    monkeypatch.setattr(research_data, "resolve_series", resolve)
-    monkeypatch.setattr(research_data, "preflight", nothing)
-    monkeypatch.setattr(research_data.research_calendar, "date_windows", windows)
-    monkeypatch.setattr(research_data.research_calendar, "boundaries", boundaries)
-    return {"symbols": [{"instrument": {"instrumentId": name, "displaySymbol": name, "calendarId": calendar}} for name, calendar in calendars.items()],
-            "timeframe": "1d", "since": "2024-01-01", "until": "2024-12-31"}
-
-
-def week():
-    """2024 as Market gives it: XNYS sessions 09:30-16:00 New York on weekdays (holidays left out here), 24_7 days 00:00-24:00 UTC."""
-    import pandas as pd
+def _clocks_2024():
     days = pd.date_range("2024-01-01", "2024-12-31", freq="D")
-    stock = [(int(pd.Timestamp(f"{day.date()} 09:30", tz="America/New_York").value // 1_000_000), int(pd.Timestamp(f"{day.date()} 16:00", tz="America/New_York").value // 1_000_000))
-             for day in days if day.weekday() < 5]
-    coin = [(int(day.tz_localize("UTC").value // 1_000_000), int((day + pd.Timedelta(days=1)).tz_localize("UTC").value // 1_000_000)) for day in days]
-    return {("XNYS", "regular"): ("America/New_York", stock), ("24_7", "regular"): ("UTC", coin)}
+    xnys_sessions = {
+        day.strftime("%Y-%m-%d"): [
+            int(pd.Timestamp(f"{day.date()} 09:30", tz="America/New_York").value // 1_000_000),
+            int(pd.Timestamp(f"{day.date()} 16:00", tz="America/New_York").value // 1_000_000),
+        ]
+        for day in days
+        if day.weekday() < 5
+    }
+    crypto_sessions = {
+        day.strftime("%Y-%m-%d"): [
+            int(day.tz_localize("UTC").value // 1_000_000),
+            int((day + pd.Timedelta(days=1)).tz_localize("UTC").value // 1_000_000),
+        ]
+        for day in days
+    }
+    return (
+        {"timezone": "America/New_York", "dayStart": "00:00", "sessions": xnys_sessions, "breaks": {}},
+        {"timezone": "UTC", "dayStart": "00:00", "sessions": crypto_sessions, "breaks": {}},
+    )
 
 
-def test_an_allocation_pool_of_stocks_and_crypto_counts_the_stock_days_a_year():
-    """SPY and BTC are taken on the days both have a close, the stock days, so a year is the stock calendar's (design.md: A from
-    Market's calendar, about 252 for US stocks; weekly and monthly alignment count 52 and 12 in the allocation itself)."""
-    from modules.quant.backend import research_calendar
-    since, until = research_data.day_ms("2024-01-01", False), research_data.day_ms("2024-12-31", True)
-    (calendar, scope), shared = research_data.shared_calendar(week(), "1d")
-    assert (calendar, scope) == ("XNYS", "regular") and len(shared) == 262   # 2024's weekdays, which the stand-in has no holidays on
-    assert research_calendar.annualization(shared, since, until) == 261       # 262 in 366 days, a year of 365.25 days
-    assert research_calendar.annualization(research_data.shared_calendar({("24_7", "regular"): week()["24_7", "regular"]}, "1d")[1], since, until) == 365
+def test_annual_counts_reflect_real_sessions_for_single_and_mixed_calendars():
+    xnys, crypto = _clocks_2024()
+    xnys_days, xnys_bars = research_calendar.annual_counts([xnys], "1h", "2024-12-31")
+    crypto_days, crypto_bars = research_calendar.annual_counts([crypto], "1h", "2024-12-31")
+    mixed_days, mixed_bars = research_calendar.annual_counts([xnys, crypto], "1h", "2024-12-31")
+    # 2024-01-02..2024-12-31 (365-day window excluding 2024-01-01): 261 weekdays, 365 calendar days.
+    assert xnys_days == 261 and xnys_bars == 261 * 7  # 09:30..16:00 yields 7 hourly bar starts
+    assert crypto_days == 365 and crypto_bars == 365 * 24
+    assert mixed_days == 365 and mixed_bars >= crypto_bars
 
 
-def test_an_allocation_takes_a_pool_on_two_calendars_and_a_factor_still_refuses_it(monkeypatch):
-    class Captured(Exception):
-        pass
+def test_freeze_service_supports_multi_calendar_pool_keeping_both_clocks(tmp_path):
+    async def scenario():
+        ctx = LocalMarket(tmp_path / "market")
+        store = DataFreezeStore(tmp_path / "freeze")
+        try:
+            service = FreezeService(ctx, store, None)
+            spy = ctx.listing(1, symbol="SPY", assetClass="fund")
+            btc = ctx.spot("binance", symbol="BTC/USDT", displaySymbol="BTC/USDT")
+            us_days = np.array(["2025-02-03", "2025-02-04", "2025-02-05"], dtype="datetime64[D]")
+            ctx.seed(spy, calendars.local_midnight("XNYS", us_days), "1d", price=500)
+            btc_times = pd.date_range("2025-02-01", periods=5, freq="D", tz="UTC").as_unit("ns").asi8
+            ctx.seed(btc, btc_times, "1d", price=90_000)
 
-    class Materials:
-        def __init__(self, ctx):
-            pass
+            res = await service.freeze_bars(
+                symbols=[spy.instrumentId, btc.instrumentId],
+                timeframe="1d",
+                start="2025-02-01",
+                end="2025-02-05",
+                export=False,
+            )
+            bars, info = store.read_bars(res["freezeId"])
+            assert set(info["calendars"]) == {"XNYS", "24_7"}
+            assert info["annualization"] == 365  # mixed with 24_7 calendar
+            spy_days = bars.loc[bars["instrumentId"] == spy.instrumentId, "sessionDate"].tolist()
+            btc_days = bars.loc[bars["instrumentId"] == btc.instrumentId, "sessionDate"].tolist()
+            assert spy_days == ["2025-02-03", "2025-02-04", "2025-02-05"]
+            assert btc_days == ["2025-02-01", "2025-02-02", "2025-02-03", "2025-02-04", "2025-02-05"]
+        finally:
+            store.close()
+            await ctx.market.close()
 
-        async def capture(self, request, owner):
-            raise Captured(sorted(request["market"]["windows"]))
-    data = stub_calendars(monkeypatch, {"BTC/USDT": "24_7", "SPY": "XNYS"})
-    monkeypatch.setattr(research_data, "Materials", Materials)
-    monkeypatch.setattr(research_data.M, "price_series", lambda instrument, timeframe, adjusted: {"seriesId": instrument["displaySymbol"] + ":raw"})
-    with pytest.raises(ContractError, match="different calendars"):
-        asyncio.run(research_data.prepare(None, data, "owner", "unused"))
-    with pytest.raises(Captured):  # past the calendars, on to fetching the prices
-        asyncio.run(research_data.prepare(None, data, "owner", "unused", calendars="many"))
+    asyncio.run(scenario())

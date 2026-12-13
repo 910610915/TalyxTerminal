@@ -258,6 +258,43 @@
     "source_unavailable"
    ]
   },
+  "documents.replace_files": {
+   "description": "Replace clean shared UTF-8 files after checking all buffer versions and disk SHA-256 values.\nNull content removes the selected file. A dirty buffer or changed file rejects the entire batch.",
+   "effects": [
+    "write",
+    "delete"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ReplaceFilesInput"
+   },
+   "output": {
+    "type": "array",
+    "items": {
+     "$ref": "#/$defs/DocumentReceipt"
+    }
+   },
+   "examples": [
+    {
+     "files": [
+      {
+       "documentId": "document:1a2b",
+       "expectedVersion": 2,
+       "expectedSourceVersion": "0000000000000000000000000000000000000000000000000000000000000000",
+       "content": "print(2)"
+      }
+     ]
+    }
+   ],
+   "errors": [
+    "conflict",
+    "not_found",
+    "permission_denied",
+    "source_replaced",
+    "source_unavailable",
+    "invalid_input"
+   ]
+  },
   "documents.resolve": {
    "description": "Resolve the versions you compared with documents.read_versions. external replaces the buffer with the external\ntext. mine keeps the buffer against that external version; use documents.save to write it. Stale versions conflict.",
    "effects": [
@@ -1520,6 +1557,50 @@
    "title": "Empty",
    "type": "object"
   },
+  "FileReplacement": {
+   "additionalProperties": false,
+   "properties": {
+    "documentId": {
+     "title": "Documentid",
+     "type": "string"
+    },
+    "expectedVersion": {
+     "title": "Expectedversion",
+     "type": "integer"
+    },
+    "expectedSourceVersion": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Expectedsourceversion"
+    },
+    "content": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "Exact UTF-8 input, or null to remove this version of the file.",
+     "title": "Content"
+    }
+   },
+   "required": [
+    "documentId",
+    "expectedVersion",
+    "expectedSourceVersion",
+    "content"
+   ],
+   "title": "FileReplacement",
+   "type": "object"
+  },
   "FileRevisionInput": {
    "additionalProperties": false,
    "properties": {
@@ -2430,6 +2511,24 @@
     "removed"
    ],
    "title": "RemovedProject",
+   "type": "object"
+  },
+  "ReplaceFilesInput": {
+   "additionalProperties": false,
+   "properties": {
+    "files": {
+     "items": {
+      "$ref": "#/$defs/FileReplacement"
+     },
+     "minItems": 1,
+     "title": "Files",
+     "type": "array"
+    }
+   },
+   "required": [
+    "files"
+   ],
+   "title": "ReplaceFilesInput",
    "type": "object"
   },
   "Resolution": {

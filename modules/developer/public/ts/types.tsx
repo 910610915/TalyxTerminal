@@ -203,6 +203,10 @@ output: Document
 input: VersionsInput
 output: VersionsPage
 }
+"documents.replace_files": {
+input: ReplaceFilesInput
+output: DocumentReceipt[]
+}
 "documents.resolve": {
 input: ResolveInput
 output: DocumentReceipt
@@ -458,6 +462,21 @@ version: number
 sourceVersion: (string | number | null)
 baseVersion: (string | number | null)
 }
+export interface ReplaceFilesInput {
+/**
+ * @minItems 1
+ */
+files: [FileReplacement, ...(FileReplacement)[]]
+}
+export interface FileReplacement {
+documentId: string
+expectedVersion: number
+expectedSourceVersion: (string | null)
+/**
+ * Exact UTF-8 input, or null to remove this version of the file.
+ */
+content: (string | null)
+}
 export interface ResolveInput {
 documentId: string
 mode: ("mine" | "external")
@@ -693,7 +712,7 @@ watch?: boolean
 }
 
 export const MODULE = "developer";
-export const ACTIONS = ["documents.create", "documents.create_checkpoint", "documents.edit", "documents.list", "documents.open", "documents.read", "documents.read_checkpoint", "documents.read_source", "documents.read_versions", "documents.resolve", "documents.restore_checkpoint", "documents.save", "help", "projects.create_module", "projects.file_history", "projects.instructions", "projects.list", "projects.module_status", "projects.open", "projects.read_tree", "projects.remove", "projects.restore_revision"] as const;
+export const ACTIONS = ["documents.create", "documents.create_checkpoint", "documents.edit", "documents.list", "documents.open", "documents.read", "documents.read_checkpoint", "documents.read_source", "documents.read_versions", "documents.replace_files", "documents.resolve", "documents.restore_checkpoint", "documents.save", "help", "projects.create_module", "projects.file_history", "projects.instructions", "projects.list", "projects.module_status", "projects.open", "projects.read_tree", "projects.remove", "projects.restore_revision"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = [] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

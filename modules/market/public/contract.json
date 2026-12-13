@@ -5405,6 +5405,30 @@
      "title": "Instrumentid",
      "type": "string"
     },
+    "timezone": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Timezone"
+    },
+    "dayStart": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Daystart"
+    },
     "fees": {
      "anyOf": [
       {
@@ -11834,6 +11858,42 @@
      "title": "Currency",
      "type": "string"
     },
+    "timezone": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Timezone"
+    },
+    "dayStart": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Daystart"
+    },
+    "spreadTable": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Spreadtable"
+    },
     "orderSize": {
      "$ref": "#/$defs/OrderSize"
     },
@@ -12039,6 +12099,21 @@
      "title": "Sellrate",
      "type": "string"
     },
+    "roundUpTo": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Roundupto"
+    },
+    "taxCurrency": {
+     "title": "Taxcurrency",
+     "type": "string"
+    },
     "evidence": {
      "title": "Evidence",
      "type": "string"
@@ -12049,6 +12124,8 @@
     "effectiveUntil",
     "buyRate",
     "sellRate",
+    "roundUpTo",
+    "taxCurrency",
     "evidence"
    ],
    "title": "Tax",

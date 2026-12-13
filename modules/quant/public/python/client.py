@@ -14,296 +14,105 @@ class QuantClient:
     def __init__(self, ctx):
         self.ctx = ctx
 
-    async def add_allocation_shock(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Add a shock to a finished allocation run's Scenarios table: an asset or group moves pct percent (-20 is a 20% Returns the result."""
-        return await self.ctx.call("quant.add_allocation_shock", input, workspace=workspace)
-
-    async def apply_run(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Put an object back to what a run used: without cell, the run's code and all its settings; with cell (a cell of a Returns the result."""
-        return await self.ctx.call("quant.apply_run", input, workspace=workspace)
-
-    async def archive_library_version(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Archive a stopped library version that nothing uses: its stored values, window models and frozen environment Returns the result."""
-        return await self.ctx.call("quant.archive_library_version", input, workspace=workspace)
-
-    async def build_results(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Build the detailed report of a run when read_run says it is not built: a factor run's Results (an older run, or Returns the result."""
-        return await self.ctx.call("quant.build_results", input, workspace=workspace)
-
-    async def cancel_library_update(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Stop the update of this library version that runs now; nothing is added, it is tried again at the next Returns the result."""
-        return await self.ctx.call("quant.cancel_library_update", input, workspace=workspace)
-
-    async def cancel_run(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Stop a running or queued run, batch or publication; what finished stays and the state becomes cancelled. Returns the result."""
-        return await self.ctx.call("quant.cancel_run", input, workspace=workspace)
-
-    async def check_model(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Check a model's saved settings in seconds, without training: training rows per window, each input's coverage Returns the result."""
-        return await self.ctx.call("quant.check_model", input, workspace=workspace)
-
-    async def check_parameters(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Check parameter declarations in proposed source without saving or running it. Returns the result."""
-        return await self.ctx.call("quant.check_parameters", input, workspace=workspace)
-
-    async def combine_model_runs(self, input: dict, *, workspace: str | None = None) -> Any:
-        """A new model experiment: the mean of these runs' predictions, each ranked within its day (same data and Returns the result."""
-        return await self.ctx.call("quant.combine_model_runs", input, workspace=workspace)
+    async def analyze_run(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Run on-demand code-executing follow-up analysis (lookahead check, by_year, strategy_cost_sensitivity, or sweep expand_cell) with neutral reporting. Returns a task id."""
+        return await self.ctx.call("quant.analyze_run", input, workspace=workspace)
 
     async def control_notebook_kernel(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Check the kernel status, interrupt a running cell, stop the kernel, or restart it with a fresh namespace. Returns the result."""
+        """Interrupt only the active execution by sessionId and executionId. Stop and restart discard variables. Returns the result."""
         return await self.ctx.call("quant.control_notebook_kernel", input, workspace=workspace)
 
     async def create_object(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Create a strategy, factor, model, allocation or notebook and, in the same call, set its code, data, params, run, Returns the result."""
+        """Create a signal, allocation, strategy, or notebook. Use fromVersion for a fixed snapshot or fromRun for a review notebook. Returns the result."""
         return await self.ctx.call("quant.create_object", input, workspace=workspace)
 
-    async def create_object_folder(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Create a folder for one kind of object; folders are shared by every workspace. Put an object in it with Returns the result."""
-        return await self.ctx.call("quant.create_object_folder", input, workspace=workspace)
-
-    async def create_research_list(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Create a research list of instruments; an object uses it with update_object {data: {list: <listId>}}. Returns the result."""
-        return await self.ctx.call("quant.create_research_list", input, workspace=workspace)
-
     async def delete_object(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Delete a Quant object (a notebook, factor, model, allocation or strategy): its code and settings go, and the Returns the result."""
+        """Delete a Quant object, backing up its source directory for undo and releasing its snapshot library refs. Fails with busy while a run is active. Returns the result."""
         return await self.ctx.call("quant.delete_object", input, workspace=workspace)
 
-    async def delete_object_folder(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Delete an empty folder; one that still holds objects of any workspace is refused with conflict. Returns the result."""
-        return await self.ctx.call("quant.delete_object_folder", input, workspace=workspace)
+    async def freeze_research_bars(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Freeze raw unadjusted OHLCV bars, real turnover, exact adjustment multipliers (mp/mv), and optional extras into the global read-only freeze layer. Returns a task id."""
+        return await self.ctx.call("quant.freeze_research_bars", input, workspace=workspace)
 
-    async def delete_research_list(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Delete a research list; refused with conflict while an object uses it. Returns the result."""
-        return await self.ctx.call("quant.delete_research_list", input, workspace=workspace)
-
-    async def estimate_sweep(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Estimate combinations, time, concurrency and machine budget before a strategy sweep or walk-forward (kind walk). Returns the result."""
-        return await self.ctx.call("quant.estimate_sweep", input, workspace=workspace)
-
-    async def inspect_model_input(self, input: dict, *, workspace: str | None = None) -> Any:
-        """One model input's distribution before and after processing and its missing share each week, on the windows' Returns the result."""
-        return await self.ctx.call("quant.inspect_model_input", input, workspace=workspace)
-
-    async def install_deep_environment(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Download and install the deep-learning environment with the chosen PyTorch build (cpu or cuda; Returns a task id."""
-        return await self.ctx.call("quant.install_deep_environment", input, workspace=workspace)
-
-    async def list_common_code(self, input: dict, *, workspace: str | None = None) -> Any:
-        """List the shared Quant source directory and files. Pass the directory to developer.projects.open to edit the project. Returns the result."""
-        return await self.ctx.call("quant.list_common_code", input, workspace=workspace)
-
-    async def list_library(self, input: dict, *, workspace: str | None = None) -> Any:
-        """The library: one row per item (factor, model, allocation, data) with its versions, problems first. Narrow by Returns the result."""
-        return await self.ctx.call("quant.list_library", input, workspace=workspace)
+    async def install_packages(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Install extra Python 3.13 packages into an isolated ctx.environments overlay without modifying the host .venv. Returns a task id."""
+        return await self.ctx.call("quant.install_packages", input, workspace=workspace)
 
     async def list_objects(self, input: dict, *, workspace: str | None = None) -> Any:
-        """List research objects (strategies, factors, models, allocations, notebooks), each with its representative run Returns the result."""
+        """List Quant research objects (signal, allocation, strategy, notebook) with representative runs, neutral headline numbers, folders, and counts. Returns the result."""
         return await self.ctx.call("quant.list_objects", input, workspace=workspace)
 
-    async def list_presets(self, input: dict, *, workspace: str | None = None) -> Any:
-        """List the strategy, model and factor presets with their descriptions. Use an id with create_object. Returns the result."""
-        return await self.ctx.call("quant.list_presets", input, workspace=workspace)
-
-    async def list_research_lists(self, input: dict, *, workspace: str | None = None) -> Any:
-        """List the research lists: named sets of instruments every workspace can use; an object reads one with Returns the result."""
-        return await self.ctx.call("quant.list_research_lists", input, workspace=workspace)
-
     async def list_runs(self, input: dict, *, workspace: str | None = None) -> Any:
-        """List an object's runs, newest first: runId, number, runKind, state, numbers (fractions), tested start and end, Returns the result."""
+        """List runs of a Quant object newest first with run kind, state, headline numbers, notes, stars, and published versions. Returns the result."""
         return await self.ctx.call("quant.list_runs", input, workspace=workspace)
 
-    async def manage_package_install(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Install the research requirements, or cancel an active research or deep environment installation. Read progress with read_environments. Returns the result."""
-        return await self.ctx.call("quant.manage_package_install", input, workspace=workspace)
+    async def manage_folders(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Create, rename, or delete an empty Quant object folder across workspaces. Returns the result."""
+        return await self.ctx.call("quant.manage_folders", input, workspace=workspace)
 
-    async def open_run_in_notebook(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Open (or reuse) the notebook made for a run; its first cell reads that run. Returns the result."""
-        return await self.ctx.call("quant.open_run_in_notebook", input, workspace=workspace)
+    async def manage_library(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Switch downstream object references to a newer snapshot version (undoable) or delete an unreferenced snapshot version. Returns the result."""
+        return await self.ctx.call("quant.manage_library", input, workspace=workspace)
 
-    async def plan_held_out(self, input: dict, *, workspace: str | None = None) -> Any:
-        """What validating a run on its held-out span involves, before doing it: the span (start, end), what is computed Returns the result."""
-        return await self.ctx.call("quant.plan_held_out", input, workspace=workspace)
+    async def manage_run(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Cancel, annotate, apply, save a shock scenario or delete a run. For apply, send expectedVersion and expectedProjectDigest Returns the result."""
+        return await self.ctx.call("quant.manage_run", input, workspace=workspace)
 
-    async def plan_publication(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Before publish_run: the next version, checks not passed, the comparison with the previous version, who uses Returns the result."""
-        return await self.ctx.call("quant.plan_publication", input, workspace=workspace)
+    async def preview_snapshot_import(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Preview a workspace-local CSV or Parquet signal/strategy-returns file with point-in-time symbol mapping and market session timing validation. Returns a task id."""
+        return await self.ctx.call("quant.preview_snapshot_import", input, workspace=workspace)
 
-    async def preview_notebook_extract(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Preview code, data settings and omissions before creating a research object from notebook cells. Returns the result."""
-        return await self.ctx.call("quant.preview_notebook_extract", input, workspace=workspace)
+    async def publish_snapshot(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Publish an immutable snapshot from an existing result, a verified import, or a rerun. Returns a task id."""
+        return await self.ctx.call("quant.publish_snapshot", input, workspace=workspace)
 
-    async def promote_model_run(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Move a queued model training run to the front of the queue. Returns the result."""
-        return await self.ctx.call("quant.promote_model_run", input, workspace=workspace)
-
-    async def publish_library_values(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Publish your own dated per-instrument values as a library data item called name, which strategies and models Returns the result."""
-        return await self.ctx.call("quant.publish_library_values", input, workspace=workspace)
-
-    async def publish_run(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Publish a completed factor, model or allocation run to the library as a version of the item called name; a Returns the result."""
-        return await self.ctx.call("quant.publish_run", input, workspace=workspace)
-
-    async def read_environments(self, input: dict, *, workspace: str | None = None) -> Any:
-        """The environments notebooks and code run in: the research and deep-learning kernels and whether each is Returns the result."""
-        return await self.ctx.call("quant.read_environments", input, workspace=workspace)
-
-    async def read_library_item(self, input: dict, *, workspace: str | None = None) -> Any:
-        """One library item by itemId or name: its state and what to do, each version's numbers at publication and since, Returns the result."""
-        return await self.ctx.call("quant.read_library_item", input, workspace=workspace)
-
-    async def read_library_log(self, input: dict, *, workspace: str | None = None) -> Any:
-        """One library version's production record, a row per period (result, times, failed tries). Paged. Returns the result."""
-        return await self.ctx.call("quant.read_library_log", input, workspace=workspace)
-
-    async def read_library_material(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Read a frozen library report, list or read source files, retrieve a named report file, or query a report table. Large JSON results and files return a file reference. Returns the result."""
-        return await self.ctx.call("quant.read_library_material", input, workspace=workspace)
-
-    async def read_library_model(self, input: dict, *, workspace: str | None = None) -> Any:
-        """A published model's frozen files and entries, for code to load. Returns the result."""
-        return await self.ctx.call("quant.read_library_model", input, workspace=workspace)
+    async def read_library(self, input: dict, *, workspace: str | None = None) -> Any:
+        """List global immutable snapshot library items or inspect one item/version (summary, refs, version comparison, frozen source, report, file, or table). Returns the result."""
+        return await self.ctx.call("quant.read_library", input, workspace=workspace)
 
     async def read_library_values(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Values a library version produced: name (its newest version, or version n) or versionId. History: start and end Returns the result."""
+        """Read historical or cross-sectional values of an immutable snapshot version under a single strict availableAt <= asOf anti-lookahead boundary. Returns the result."""
         return await self.ctx.call("quant.read_library_values", input, workspace=workspace)
 
-    async def read_model_figures(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Read model figures by runId and optional keys and comparison run. Supply runIds for a test IC overlay of up to four runs. Large figures return a JSON file. Returns the result."""
-        return await self.ctx.call("quant.read_model_figures", input, workspace=workspace)
-
-    async def read_notebook_variables(self, input: dict, *, workspace: str | None = None) -> Any:
-        """List kernel variables and their last defining cell, or pass name to read its table (large tables return a JSON file). Returns the result."""
-        return await self.ctx.call("quant.read_notebook_variables", input, workspace=workspace)
-
     async def read_object(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Read one object by objectId, from any workspace. part "summary" (default): name, version, the saved settings Returns the result."""
+        """Read a Quant object (summary, options, code, notebook, data_defaults, kernel). Returns the result."""
         return await self.ctx.call("quant.read_object", input, workspace=workspace)
 
-    async def read_quant_attention(self, input: dict, *, workspace: str | None = None) -> Any:
-        """What needs a hand now, across workspaces: library versions that failed, miss periods or lack an input (an input Returns the result."""
-        return await self.ctx.call("quant.read_quant_attention", input, workspace=workspace)
-
-    async def read_queue(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Running and queued Quant work in every workspace: each run's object, workspace, stage, progress and what it Returns the result."""
-        return await self.ctx.call("quant.read_queue", input, workspace=workspace)
-
-    async def read_research_bars(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Freeze bars of many instruments into one Parquet file for code: an index's historical members (each only while Returns a task id."""
-        return await self.ctx.call("quant.read_research_bars", input, workspace=workspace)
-
-    async def read_research_list(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Read one research list with its members as symbols. Returns the result."""
-        return await self.ctx.call("quant.read_research_list", input, workspace=workspace)
+    async def read_resources(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read shared Quant resources: built-in presets, common_code folder info, Python 3.13 single-environment package status, or research_lists. Returns the result."""
+        return await self.ctx.call("quant.read_resources", input, workspace=workspace)
 
     async def read_run(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Read one run, one part at a time. part "summary" (default, and what a finished start_* delivers): state, key Returns the result."""
+        """Read a run's summary, deep report section, chartLayer, code, frozen materials, or pure-memory trials (monte_carlo, cost_sensitivity, shock_preview). Returns the result."""
         return await self.ctx.call("quant.read_run", input, workspace=workspace)
 
-    async def read_run_materials(self, input: dict, *, workspace: str | None = None) -> Any:
-        """The files a run froze, for code to read: the bars and instrument information (paths), the tables behind its Returns the result."""
-        return await self.ctx.call("quant.read_run_materials", input, workspace=workspace)
-
     async def read_run_table(self, input: dict, *, workspace: str | None = None) -> Any:
-        """A run's rows as a table (columns with units, rows, total, nextCursor), or the whole table as a Parquet file with Returns the result."""
+        """Read a paginated or Parquet-exported table of a run (trades, orders, rebalances, daily, log, crossSection, values, windows, periods, cells). Returns the result."""
         return await self.ctx.call("quant.read_run_table", input, workspace=workspace)
 
-    async def rename_object_folder(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Rename a folder of one kind; its objects, in every workspace, move with it. Returns the result."""
-        return await self.ctx.call("quant.rename_object_folder", input, workspace=workspace)
-
-    async def reset_model(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Return a model to the standard pipeline and reset its parameters. Returns the result."""
-        return await self.ctx.call("quant.reset_model", input, workspace=workspace)
-
-    async def resume_run(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Continue a cancelled, interrupted or failed run: a model training from its finished windows (override sets params Returns the result."""
-        return await self.ctx.call("quant.resume_run", input, workspace=workspace)
-
-    async def retry_library_version(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Try a failed, missing or waiting library version now, ahead of the queue. Returns the result."""
-        return await self.ctx.call("quant.retry_library_version", input, workspace=workspace)
-
-    async def review_allocation_period(self, input: dict, *, workspace: str | None = None) -> Any:
-        """The monthly review of a published allocation's newest period: accept it as computed, or apply a one-off Returns the result."""
-        return await self.ctx.call("quant.review_allocation_period", input, workspace=workspace)
-
     async def run_cell(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Run one saved code cell, starting its workspace kernel when needed. Outputs are saved with the cell and Returns the result."""
+        """Execute one saved code cell in the notebook's Python 3.13 kernel, linked to this task. Returns a task id."""
         return await self.ctx.call("quant.run_cell", input, workspace=workspace)
 
-    async def save_notebook(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Save the entire notebook, including cell order, metadata, attachments and outputs. Read part notebook of read_object for the model and document version. Returns the result."""
-        return await self.ctx.call("quant.save_notebook", input, workspace=workspace)
-
-    async def select_sweep_cell(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Save the selected completed combination on a strategy sweep. apply_run separately copies its settings to a strategy. Returns the result."""
-        return await self.ctx.call("quant.select_sweep_cell", input, workspace=workspace)
-
-    async def set_model_concurrency(self, input: dict, *, workspace: str | None = None) -> Any:
-        """How many model runs train at once; each gets the cores divided among them, all within the memory budget. Returns the result."""
-        return await self.ctx.call("quant.set_model_concurrency", input, workspace=workspace)
-
-    async def set_notebook_kernel(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Switch a notebook's kernel environment (research or deep); the kernel restarts and its variables are cleared. Returns the result."""
-        return await self.ctx.call("quant.set_notebook_kernel", input, workspace=workspace)
-
-    async def start_notebook_backtest(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Backtest a strategy (by name) from code, the way q.backtest does: params apply to this run only and are not Returns the result."""
-        return await self.ctx.call("quant.start_notebook_backtest", input, workspace=workspace)
-
     async def start_run(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Run an object exactly as saved (code, data, params, run settings): a strategy backtest, a factor test, one model Returns the result."""
+        """Start a Quant run (single, parameter sweep, walk-forward, or notebook_backtest) and stream compact progress until completion. Returns a task id."""
         return await self.ctx.call("quant.start_run", input, workspace=workspace)
 
-    async def start_sweep(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Run one ordinary run per combination of the axes' values, without changing the object. Returns one runId at Returns the result."""
-        return await self.ctx.call("quant.start_sweep", input, workspace=workspace)
-
-    async def start_walk_forward(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Walk-forward validation of a strategy: each window picks the best combination of the axes over pickOn months Returns the result."""
-        return await self.ctx.call("quant.start_walk_forward", input, workspace=workspace)
-
-    async def trial_allocation(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Fit an allocation's newest rebalance under its saved settings, with changes on top, and return each asset's Returns the result."""
-        return await self.ctx.call("quant.trial_allocation", input, workspace=workspace)
-
-    async def update_library_version(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Stop or resume a library version's production (producing) and turn its automatic update each period on or off Returns the result."""
-        return await self.ctx.call("quant.update_library_version", input, workspace=workspace)
-
     async def update_object(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Change an object's name, folder, settings or code. Changes merge: given keys replace, null resets a key to its Returns the result."""
+        """Patch an object using expectedVersion. To replace existing code, send expectedProjectDigest from read_object. Returns the result."""
         return await self.ctx.call("quant.update_object", input, workspace=workspace)
 
-    async def update_research_list(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Rename a research list, replace its members (symbols) or add and remove some (add, remove; not together with Returns the result."""
-        return await self.ctx.call("quant.update_research_list", input, workspace=workspace)
-
-    async def update_run(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Star a run or write its note; only the given fields change. A starred run represents its object when none is Returns the result."""
-        return await self.ctx.call("quant.update_run", input, workspace=workspace)
-
-    async def validate_factor_formula(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Check a factor formula without running it, in milliseconds: the first mistake with its kind (function, field, Returns the result."""
-        return await self.ctx.call("quant.validate_factor_formula", input, workspace=workspace)
-
-    async def validate_held_out(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Score a completed run on its held-out span (from run.heldOutFrom), once, at the end of the research: a held-out Returns the result."""
-        return await self.ctx.call("quant.validate_held_out", input, workspace=workspace)
-
-    async def write_as_code(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Turn a formula factor, a standard model or a standard allocation into editable Python code in the object's Returns the result."""
-        return await self.ctx.call("quant.write_as_code", input, workspace=workspace)
+    async def validate_object(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read-only precheck of formulas, parameters, signal inputs, sweep budgets or notebook extraction. Returns the result."""
+        return await self.ctx.call("quant.validate_object", input, workspace=workspace)
 
     async def write_cell(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Change one cell of a notebook and save it, as the notebook panel does: op=add a code (or markdown) cell after Returns the result."""
+        """Add, replace, delete, or move a cell in a Quant notebook using version and projectDigest from read_object. Returns the result."""
         return await self.ctx.call("quant.write_cell", input, workspace=workspace)
 
-    async def subscribe_library_facts(self, params: dict, *, workspace: str | None = None, cursor=None):
-        return await self.ctx.subscribe("quant.library_facts", params, workspace=workspace, cursor=cursor)
+    async def write_research_list(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Create, update, or ref-protected delete a cross-workspace shared research list (including one-click import from a Market watchlist). Returns the result."""
+        return await self.ctx.call("quant.write_research_list", input, workspace=workspace)
 
     async def subscribe_research_facts(self, params: dict, *, workspace: str | None = None, cursor=None):
         return await self.ctx.subscribe("quant.research_facts", params, workspace=workspace, cursor=cursor)

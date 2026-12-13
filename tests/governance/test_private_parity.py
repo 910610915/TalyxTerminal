@@ -92,7 +92,7 @@ def private_operations(module):
             ops.update(f"{route}:{op}" for op in operations_in(path, function, "operation"))
     if module == "quant":
         ops.update("WS /notebooks/{object_id}/kernel/socket:" + op for op in
-                   operations_in(backend / "notebook_routes.py", "handle", "kind"))
+                   operations_in(backend / "notebook_routes.py", "handle_op", "op"))
     return ops
 
 

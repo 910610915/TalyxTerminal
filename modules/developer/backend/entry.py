@@ -147,6 +147,16 @@ async def save_document(input: m.SaveDocumentInput, call: Call) -> m.SaveResult:
     return await _running().documents.save(_value(input), call)
 
 
+@module.action("documents.replace_files", effects=["write", "delete"],
+               errors=["conflict", "not_found", "permission_denied", "source_replaced", "source_unavailable", "invalid_input"],
+               examples=[{"files": [{"documentId": "document:1a2b", "expectedVersion": 2,
+                                     "expectedSourceVersion": "0" * 64, "content": "print(2)"}]}])
+async def replace_files(input: m.ReplaceFilesInput, call: Call) -> list[m.DocumentReceipt]:
+    """Replace clean shared UTF-8 files after checking all buffer versions and disk SHA-256 values.
+    Null content removes the selected file. A dirty buffer or changed file rejects the entire batch."""
+    return [documents.receipt(value) for value in await _running().documents.replace_files(_value(input)["files"], call)]
+
+
 @module.action("documents.create", effects=["write"], errors=['conflict', 'permission_denied', 'source_replaced', 'source_unavailable'],
                examples=[{'projectId': '<id>', 'relativePath': 'backend/tools.py', 'content': '...'}])
 async def create_document(input: m.CreateDocumentInput, call: Call) -> m.DocumentReceipt:

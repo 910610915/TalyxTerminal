@@ -1,205 +1,365 @@
-"""Results shared by Quant's public handlers. Native report values keep their declared units."""
+"""Pydantic output models for all 25 Quant public actions.
 
-from typing import Literal, NotRequired, TypedDict
+Key invariants:
+- ``start_run`` (``RunSummary``), ``analyze_run`` (``AnalyzeRunResult``), ``read_run``
+  (``RunSummary`` union branch), and ``publish_snapshot`` (``PublishSnapshotResult``)
+  ALL declare top-level typed ``summary: Summary | None = None`` so ``host/ai.py``
+  ``summaryPaths`` discovers ``["summary"]`` on all 4 actions.
+- ``LibraryPage(TablePage)`` and ``LibraryFile(TableFile)`` preserve ``extra="forbid"``
+  with explicit ``meta: LibraryValuesMeta`` (no legacy ``meta.state``).
+- ``RunChartSection``, ``RunChartLayer``, ``LayerContributor``, and ``LayerAttribution``
+  satisfy both Chart's ``layer_chart`` contract and existing ``RunPrice.tsx``.
+"""
+from __future__ import annotations
 
-from pydantic import JsonValue
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from vocabulary.python.types import FileRef, Summary, TableFile, TablePage
 
-Fields = dict[str, JsonValue]
+ObjectKind = Literal["signal", "allocation", "strategy", "notebook"]
+SnapshotKind = Literal["signal", "strategy_returns", "allocation"]
+ChartAdjustment = Literal["raw", "split", "split_dividend"]
 
 
-class Settings(TypedDict):
-    data: Fields
-    params: Fields
-    run: Fields
+class _Out(BaseModel):
+    model_config = ConfigDict(extra="allow")
 
 
-Change = TypedDict("Change", {"path": str, "from": JsonValue, "to": JsonValue})
+class _StrictOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
-class ObjectSummary(TypedDict):
-    mode: str | None
-    objectId: str
-    name: str
-    kind: str
-    version: int
-    folder: str | None
-    workspaceId: str | None
-    settings: Settings
-    effective: Fields
-    codeErrors: list[Fields]
-    formula: NotRequired[str | None]
-    libraryInputs: NotRequired[dict[str, str]]
-    representative: NotRequired[Fields | None]
-    lastRun: NotRequired[Fields | None]
-    entryUri: NotRequired[str | None]
-    changed: NotRequired[list[Change]]
-    notTaken: NotRequired[list[str]]
-    restore: NotRequired[Fields]
+# ── Group 1 Outputs ───────────────────────────────────────────────────────────
 
-
-class ObjectOptions(TypedDict):
-    objectId: str
-    options: Fields
-
-
-class CodePage(TypedDict):
-    entryUri: str
-    files: list[Fields]
-    nextCursor: str | None
-    total: int
-
-
-class Page(TypedDict):
-    items: list[Fields]
-    total: int
-    nextCursor: str | None
-
-
-class Objects(Page):
-    folders: list[Fields]
-    counts: list[Fields]
-
-
-class RunReceipt(TypedDict):
+class RunBrief(_Out):
     runId: str
-    state: str
-
-
-class Tested(TypedDict):
-    start: str
-    end: str
-    bars: int
-    timeframe: str
-
-
-class SymbolCoverage(TypedDict):
-    set: int
-    used: int
-    dropped: list[dict[str, str]]
-    droppedTotal: int
-
-
-class RunSummary(RunReceipt):
-    objectId: str
-    objectName: str
     number: int
-    kind: str
     runKind: str
-    summary: Summary | None
-    tested: Tested | None
-    requested: Fields
-    heldOutFrom: str | None
-    numbers: dict[str, float | None]
-    symbols: SymbolCoverage
-    createdAt: str
-    endedAt: str | None
-    progress: Fields | None
-    failure: Fields | None
-    settings: Settings
-    checks: list[Fields]
-    changed: list[Change]
-    parts: list[str]
-    tables: list[str]
-    batch: NotRequired[Fields]
-    compare: NotRequired[Fields]
+    state: str
+    numbers: dict[str, Any] = {}
+    createdAt: int | None = None
+    starred: bool = False
+    lookaheadBadge: dict[str, Any] | None = None
 
 
-class RunSection(TypedDict):
-    runId: str
+class ObjectSummary(_Out):
+    objectId: str
+    projectDigest: str | None = None
+    kind: ObjectKind
+    name: str
+    folder: str | None = None
+    mode: str | None = None
+    workspaceId: str
+    version: int = 1
+    entry: str | None = None
+    settings: dict[str, Any] = {}
+    libraryInputs: dict[str, Any] = {}
+    refs: list[dict[str, Any]] = []
+    codeErrors: list[dict[str, Any]] = []
+    representativeRun: RunBrief | None = None
+    latestRun: RunBrief | None = None
+    createdAt: int | None = None
+    updatedAt: int | None = None
+
+
+class ObjectUpdated(ObjectSummary):
+    changed: list[dict[str, Any]] = []
+
+
+class ObjectDeleted(_Out):
+    objectId: str
+    kind: ObjectKind
+    deleted: bool = True
+
+
+class Objects(_Out):
+    items: list[ObjectSummary]
+    folders: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    total: int
+    nextCursor: str | None = None
+
+
+class ObjectReadResult(_Out):
+    objectId: str
+    version: int | None = None
+    projectDigest: str | None = None
     part: str
-    data: Fields
-    compare: NotRequired[Fields]
-    nextCursor: NotRequired[str | None]
 
 
-class LayerInstrument(TypedDict):
+class ValidationResult(_Out):
+    mode: str
+    valid: bool
+
+
+# ── Group 2 Outputs ───────────────────────────────────────────────────────────
+
+class RunSummary(_Out):
+    runId: str
+    workspaceId: str
+    editableObjectId: str | None
+    executionId: str | None = None
+    objectVersion: int | None = None
+    startedAt: int | None = None
+    endedAt: int | None = None
+    objectId: str
+    objectKind: ObjectKind
+    number: int
+    runKind: str
+    state: str
+    name: str | None = None
+    freezeId: str | None = None
+    untilLatest: bool = True
+    resolvedUntil: str | None = None
+    metrics: dict[str, Any] = {}
+    tested: dict[str, Any] | None = None
+    symbols: dict[str, Any] | None = None
+    warnings: list[dict[str, Any]] = []
+    lookaheadBadge: dict[str, Any] | None = None
+    note: str | None = None
+    starred: bool = False
+    publishedVersions: list[dict[str, Any]] = []
+    reportBuilt: bool = True
+    summary: Summary | None = None
+
+
+class AnalyzeRunResult(_Out):
+    runId: str
+    kind: Literal["lookahead", "by_year", "strategy_cost_sensitivity", "expand_cell"]
+    cell: int | None = None
+    data: dict[str, Any] = {}
+    summary: Summary | None = None
+
+
+class RunListItem(_Out):
+    runId: str
+    number: int
+    runKind: str
+    state: str
+    numbers: dict[str, Any] = {}
+    tested: dict[str, Any] | None = None
+    lookaheadBadge: dict[str, Any] | None = None
+    note: str | None = None
+    starred: bool = False
+    publishedVersions: list[dict[str, Any]] = []
+
+
+class RunsPage(_Out):
+    items: list[RunListItem]
+    total: int
+    nextCursor: str | None = None
+
+
+class LayerWindow(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+    from_: str = Field(alias="from")
+    to: str
+
+
+class LayerContributor(_Out):
     instrumentId: str
     symbol: str
     key: str
-
-
-class LayerContributor(LayerInstrument):
     sector: str
     pnl: float
     trades: int
-    weight: float | None
+    weight: float | None = None
 
 
-class LayerSignal(LayerInstrument):
-    latest: float | None
-
-
-class LayerAttribution(TypedDict):
+class LayerAttribution(_Out):
+    currency: str
     net: float
     remainder: float
-    currency: str
 
 
-LayerWindow = TypedDict("LayerWindow", {"from": str, "to": str})
-
-
-class RunChartLayer(TypedDict):
-    layer: FileRef | Fields
-    """Chart's ResearchLayer, inline or as its JSON FileRef."""
+class RunChartLayer(_Out):
     instrumentId: str
-    label: str
-    timeframe: str
-    adjustment: str
+    adjustment: ChartAdjustment
+    adjustmentNormalized: bool = False
+    adjustmentNote: str | None = None
+    layer: FileRef | dict[str, Any]
+    instrumentCount: int = 0
+    nextCursor: str | None = None
     window: LayerWindow
-    truncated: bool
-    buys: int
-    sells: int
-    trades: NotRequired[int]
-    openAtEnd: NotRequired[int]
-    instruments: NotRequired[list[LayerContributor | LayerSignal | LayerInstrument]]
-    """Instrument picker rows when includeInstruments is requested."""
-    attribution: NotRequired[LayerAttribution]
+    truncated: bool = False
+    instruments: list[LayerContributor] | None = None
+    attribution: LayerAttribution | None = None
 
 
-class RunChartSection(TypedDict):
+class RunChartSection(_Out):
     runId: str
-    part: Literal["chartLayer"]
+    part: Literal["chartLayer"] = "chartLayer"
     data: RunChartLayer
 
 
-class ResearchList(TypedDict):
-    listId: str
-    name: str
-    symbols: list[str]
-    changed: NotRequired[list[Change]]
+class RunPartSection(_Out):
+    runId: str
+    part: str
+    data: Any = None
 
 
-class ResearchBars(TypedDict):
-    bars: FileRef
-    info: FileRef
-    coverage: Fields
+ReadRunResult = RunSummary | RunChartSection | RunPartSection
+RunTableResult = TablePage | TableFile
 
 
-class Environments(TypedDict):
-    deep: Fields
-    kernels: list[Fields]
+class ManageRunResult(_Out):
+    runId: str
+    objectId: str | None = None
+    version: int | None = None
+    commonCodeDiff: list[str] | None = None
+    extraFiles: list[str] | None = None
+    nonTextFiles: list[str] | None = None
+    projectDigest: str | None = None
+    op: Literal["cancel", "annotate", "apply", "save_shock", "delete"]
 
 
-class LibraryCatalog(Page):
-    archivable: list[JsonValue]
-    needsAttention: int
-    nextRound: JsonValue
-    production: Fields | None
+# ── Group 3 Outputs ───────────────────────────────────────────────────────────
 
-
-class LibraryMetadata(TypedDict):
+class LibraryValuesMeta(_StrictOut):
+    itemId: str
     versionId: str
     version: int
-    state: str
-    publishedAt: str
+    kind: SnapshotKind
+    publishedAt: int
     producedByRun: str | None
-
-
-class LibraryFile(TableFile):
-    meta: LibraryMetadata
+    currency: str | None
+    calendarId: str | None
+    netOfCost: bool | None
 
 
 class LibraryPage(TablePage):
-    meta: LibraryMetadata
+    meta: LibraryValuesMeta
+
+
+class LibraryFile(TableFile):
+    meta: LibraryValuesMeta
+
+
+ReadLibraryValuesResult = LibraryPage | LibraryFile
+
+
+class LibraryReadResult(_Out):
+    impact: dict[str, Any] | None = None
+    refCount: int | None = None
+    items: list[dict[str, Any]] | None = None
+    total: int | None = None
+    nextCursor: str | None = None
+    item: dict[str, Any] | None = None
+    selectedVersion: dict[str, Any] | None = None
+    versions: list[dict[str, Any]] | None = None
+    refs: list[dict[str, Any]] | None = None
+
+
+class ImportPreviewResult(_Out):
+    total: int
+    nextCursor: str | None = None
+    previewId: str
+    kind: Literal["signal", "strategy_returns"]
+    counts: dict[str, Any]
+    matched: list[dict[str, Any]] = []
+    ambiguous: list[dict[str, Any]] = []
+    unmatched: list[dict[str, Any]] = []
+    alignedNonTrading: list[dict[str, Any]] = []
+    reportFile: FileRef | None = None
+
+
+class PublishSnapshotResult(_Out):
+    baseVersionId: str | None = None
+    sourceRunId: str | None = None
+    canRerun: bool
+    rerunReason: str | None = None
+    start: str | None = None
+    end: str | None = None
+    skippedRows: int = 0
+    runId: str | None = None
+    itemId: str
+    versionId: str
+    name: str
+    kind: SnapshotKind
+    version: int
+    rowCount: int
+    publishedAt: int
+    summary: Summary | None = None
+
+
+class ManageLibraryResult(_Out):
+    op: Literal["switch_refs", "delete_version"]
+
+
+# ── Group 4 Outputs ───────────────────────────────────────────────────────────
+
+class CellWritten(_Out):
+    version: int
+    projectDigest: str
+    objectId: str
+    op: Literal["add", "replace", "delete", "move"]
+    cellId: str
+    cells: list[dict[str, Any]] = []
+
+
+class CellRunResult(_Out):
+    executionId: str
+    sessionId: str
+    taskId: str | None = None
+    saved: bool
+    version: int | None = None
+    projectDigest: str | None = None
+    objectId: str
+    cellId: str
+    status: str
+    outputs: list[dict[str, Any]] = []
+
+
+class KernelControlResult(_Out):
+    objectId: str
+    op: Literal["interrupt", "stop", "restart"]
+    state: str
+
+
+# ── Group 5 Outputs ───────────────────────────────────────────────────────────
+
+class FreezeCoverage(_Out):
+    requested: int
+    used: int
+    droppedTotal: int
+    droppedSample: list[dict[str, Any]] = []
+    start: str
+    end: str
+
+
+class FreezeBarsResult(_Out):
+    freezeId: str
+    bars: FileRef
+    info: FileRef
+    extras: dict[str, FileRef] | None = None
+    coverage: FreezeCoverage
+
+
+class ResearchListResult(_Out):
+    id: str | None = None
+    listId: str | None = None
+    name: str | None = None
+    deleted: bool | None = None
+
+
+class ManageFoldersResult(_Out):
+    op: Literal["create", "rename", "delete"]
+    kind: ObjectKind
+    name: str
+
+
+class ResourcesResult(_Out):
+    part: Literal["presets", "common_code", "packages", "research_lists"]
+
+
+class PackagesStatusResult(_Out):
+    pythonVersion: str
+    mode: Literal["host", "overlay"]
+    interpreterPath: str
+    environmentPath: str
+    requirementsPath: str
+    requested: list[str] = []
+    installed: list[str] = []
+    installing: bool = False

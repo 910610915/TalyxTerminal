@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import { TxIcon, TxIconButton, TxMenu, TxSearch, type TxMenuItem } from "@talyx/sdk";
+import { TxButton, TxIcon, TxIconButton, TxMenu, TxSearch, type TxMenuItem } from "@talyx/sdk";
 import { formatNumber } from "./format";
 import { KINDS, active, percent, type Kind, type ObjectList, type ObjectSummary, type Preset, type RunSummary } from "./objects";
 import type { LibraryRow } from "./library/api";
@@ -7,42 +7,54 @@ import type { LibraryRow } from "./library/api";
 export type ObjectAction = "rename" | "move" | "delete";
 export type FolderAction = "create" | "rename" | "delete";
 
-/** Things by kind, then by folder; this workspace by default, every workspace with "All". */
-/** Every kind's presets as menu items after the empty one, as on the home page: a copy of each is the user's own. */
-export const presetItems = (presets: Preset[], kind: Kind, onCreate: (preset: string) => void): TxMenuItem[] => presets.filter(preset => preset.kind === kind).map(preset =>
-  ({id: "preset-" + preset.id, label: t("From a preset: {label}", { label: preset.label }), icon: KINDS[kind].icon, onSelect: () => onCreate(preset.id)}));
+/** Every kind's presets as menu items after the empty one. */
+export const presetItems = (presets: Preset[], kind: Kind, onCreate: (preset: string) => void): TxMenuItem[] =>
+  presets.filter(preset => preset.kind === kind).map(preset => ({
+    id: "preset-" + preset.id,
+    label: t("From a preset: {label}", { label: preset.label }),
+    icon: KINDS[kind].icon,
+    onSelect: () => onCreate(preset.id),
+  }));
 
 export function ObjectNavigation({list, all, onAll, query, onQuery, current, workspaceId, onOpen, onCreate, presets, onFolder, onObject, library, libraryCurrent, onLibrary, onExpand, onHome}: {
   list: ObjectList | null; all: boolean; onAll(value: boolean): void; query: string; onQuery(value: string): void;
   current?: string; workspaceId: string | null; onOpen(id: string): void; onCreate(kind: Kind, folder?: string, preset?: string): void; presets: Preset[];
   onFolder(action: FolderAction, kind: Kind, name?: string): void; onObject(action: ObjectAction, item: ObjectSummary): void;
-  /** The library is shared by every workspace: its items, the one open (null for the list, undefined when the library is not open). */
   library: LibraryRow[] | null; libraryCurrent: string | null | undefined; onLibrary(itemId?: string): void;
-  /** Open every object, by kind, as a page. */
   onExpand(): void;
-  /** Back to Quant's home page, from anywhere the list opens. */
   onHome?(): void;
 }) {
   const creatable = list ? list.kinds.filter(item => item.creatable) : [];
   const newItems: TxMenuItem[] = [
-    ...creatable.flatMap(item => [{id: item.kind, label: KINDS[item.kind].label, icon: KINDS[item.kind].icon, onSelect: () => onCreate(item.kind)},
-      ...presetItems(presets, item.kind, preset => onCreate(item.kind, undefined, preset))]),
-    ...creatable.map((item, index) => ({id: "folder-" + item.kind, label: creatable.length > 1 ? t("{label} folder", { label: KINDS[item.kind].label }) : t("Folder"), icon: "folder" as const,
-      separated: index === 0, onSelect: () => onFolder("create", item.kind)})),
+    ...creatable.flatMap(item => [
+      {id: item.kind, label: KINDS[item.kind].label, icon: KINDS[item.kind].icon, onSelect: () => onCreate(item.kind)},
+      ...presetItems(presets, item.kind, preset => onCreate(item.kind, undefined, preset)),
+    ]),
+    ...creatable.map((item, index) => ({
+      id: "folder-" + item.kind,
+      label: creatable.length > 1 ? t("{label} folder", { label: KINDS[item.kind].label }) : t("Folder"),
+      icon: "folder" as const,
+      separated: index === 0,
+      onSelect: () => onFolder("create", item.kind),
+    })),
   ];
   return <div className="qx-nav-body">
     <div className="qx-nav-head">
       <TxMenu label={t("Workspace filter")} items={[
         {id: "this", label: t("This workspace"), checked: !all, onSelect: () => onAll(false)},
         {id: "all", label: t("All workspaces"), checked: all, onSelect: () => onAll(true)},
-      ]} trigger={<button type="button" className="qx-scope">{all ? t("All workspaces") : t("This workspace")}<TxIcon name="chevron" /></button>} />
+      ]} trigger={<TxButton size="sm" variant="quiet" className="qx-scope">{all ? t("All workspaces") : t("This workspace")}<TxIcon name="chevron" /></TxButton>} />
       <span className="tx-spacer" />
       <TxIconButton size="sm" label={t("All objects")} icon="list" onClick={onExpand} />
       {newItems.length > 0 && <TxMenu label={t("New")} align="end" items={newItems} trigger={<TxIconButton size="sm" label={t("New")} icon="plus" />} />}
     </div>
     <TxSearch className="qx-nav-search" value={query} onValueChange={onQuery} placeholder={t("Search")} />
     <div className="qx-nav-list" role="tree" aria-label={t("Quant")}>
-      {onHome && <div className="qx-nav-item qx-nav-heading"><button type="button" className="qx-nav-open qx-nav-section" onClick={onHome}><TxIcon name="flask" /><span>{t("Home")}</span></button></div>}
+      {onHome && <div className="qx-nav-item qx-nav-heading">
+        <TxButton size="sm" variant="quiet" className="qx-nav-open qx-nav-section" onClick={onHome}>
+          <TxIcon name="flask" /><span>{t("Home")}</span>
+        </TxButton>
+      </div>}
       {list && list.kinds.map(section => {
         if (section.kind === "library") return <LibrarySection key="library" items={library} current={libraryCurrent} onLibrary={onLibrary} />;
         const items = list.items.filter(item => item.kind === section.kind);
@@ -63,7 +75,6 @@ export function ObjectNavigation({list, all, onAll, query, onQuery, current, wor
               <TxMenu label={t("Folder {name}", { name: folder.name })} align="end" items={[
                 ...(section.creatable ? [{id: "new", label: t("New {label} here", { label: KINDS[folder.kind].label.toLowerCase() }), icon: "plus" as const, onSelect: () => onCreate(folder.kind, folder.name)}] : []),
                 {id: "rename", label: t("Rename…"), icon: "edit", onSelect: () => onFolder("rename", folder.kind, folder.name)},
-                // only an empty folder is deleted: one that holds something offers no Delete
                 ...(folder.count === 0 ? [{id: "delete", label: t("Delete"), icon: "trash" as const, tone: "danger" as const, onSelect: () => onFolder("delete", folder.kind, folder.name)}] : []),
               ]} trigger={<TxIconButton size="sm" className="qx-row-more" label={t("Folder {name} actions", { name: folder.name })} icon="more" />} />
             </div>
@@ -75,26 +86,32 @@ export function ObjectNavigation({list, all, onAll, query, onQuery, current, wor
   </div>;
 }
 
-/** A factor shows its rank IC, everything else its total return. */
+/** A signal/factor shows its rank IC, strategies and allocations show total return or Sharpe. */
 function lastNumber(run: RunSummary) {
-  const rankIc = (run as {numbers?: {rankIc?: number | null}}).numbers?.rankIc;
-  if (typeof rankIc === "number") return <span className="qx-meta tx-num" data-sign={Math.sign(rankIc)} title={t("Rank IC")}>{rankIc > 0 ? "+" : rankIc < 0 ? "−" : ""}{Math.abs(rankIc).toFixed(4)}</span>;
-  const total = run.metrics?.totalReturn;
+  const rankIc = run.numbers?.rankIc ?? run.metrics?.rankIc;
+  if (typeof rankIc === "number") {
+    return <span className="qx-meta tx-num" data-sign={Math.sign(rankIc)} title={t("Rank IC")}>
+      {rankIc > 0 ? "+" : rankIc < 0 ? "−" : ""}{Math.abs(rankIc).toFixed(4)}
+    </span>;
+  }
+  const total = run.metrics?.totalReturn ?? (typeof run.numbers?.totalReturn === "number" ? run.numbers.totalReturn : undefined);
   return typeof total === "number" ? <span className="qx-meta tx-num" data-sign={Math.sign(total)}>{percent(total, 1)}</span> : null;
 }
 
 function Row({item, nested, current, workspaceId, onOpen, onObject}: {item: ObjectSummary; nested?: boolean; current?: string; workspaceId: string | null;
   onOpen(id: string): void; onObject(action: ObjectAction, item: ObjectSummary): void}) {
   const run = item.lastRun;
-  const meta = run === null ? null : active(run) ? <span className="qx-dot" data-tone="busy" aria-label={t("Running")} />
-    : run.state === "failed" ? <span className="qx-meta" data-tone="warn">{t("Failed")}</span>
+  const meta = run === null ? null : active(run)
+    ? <span className="qx-meta">{t("Running")}</span>
+    : run.state === "failed"
+      ? <span className="qx-meta" data-tone="warn">{t("Failed")}</span>
       : run.state === "completed" ? lastNumber(run) : null;
   return <div className="qx-nav-item" data-nested={nested} aria-current={item.id === current} role="treeitem">
-    <button type="button" className="qx-nav-open" onClick={() => onOpen(item.id)} title={item.name}>
+    <TxButton size="sm" variant="quiet" className="qx-nav-open" onClick={() => onOpen(item.id)} title={item.name}>
       <span className="qx-name">{item.name}</span>
-      {item.workspaceId !== workspaceId && <span className="qx-tag">{t("Other workspace")}</span>}
+      {workspaceId && item.workspaceId !== workspaceId && <span className="qx-tag">{t("Other workspace")}</span>}
       {meta}
-    </button>
+    </TxButton>
     <TxMenu label={t("{name} actions", { name: item.name })} align="end" items={[
       {id: "rename", label: t("Rename…"), icon: "edit", onSelect: () => onObject("rename", item)},
       {id: "move", label: t("Move to folder…"), icon: "folder", onSelect: () => onObject("move", item)},
@@ -103,20 +120,27 @@ function Row({item, nested, current, workspaceId, onOpen, onObject}: {item: Obje
   </div>;
 }
 
+function libraryKindLabel(kind: string): string {
+  if (kind === "signal") return t("Signal");
+  if (kind === "allocation") return t("Allocation");
+  if (kind === "strategy_returns") return t("Strategy returns");
+  return kind;
+}
+
 /** The library's items under its heading; the heading opens the whole list. */
 function LibrarySection({items, current, onLibrary}: {items: LibraryRow[] | null; current: string | null | undefined; onLibrary(itemId?: string): void}) {
   return <div role="group" aria-label={t("Library")}>
     <div className="qx-nav-item qx-nav-heading" aria-current={current === null}>
-      <button type="button" className="qx-nav-open qx-nav-section" onClick={() => onLibrary()}>
-        <span>{t("Library")}</span><span className="qx-count">{items === null ? "" : formatNumber(items.length)}</span></button>
+      <TxButton size="sm" variant="quiet" className="qx-nav-open qx-nav-section" onClick={() => onLibrary()}>
+        <span>{t("Library")}</span><span className="qx-count">{items === null ? "" : formatNumber(items.length)}</span>
+      </TxButton>
     </div>
     {(items ?? []).map(item => <div key={item.itemId} className="qx-nav-item" aria-current={item.itemId === current} role="treeitem">
-      <button type="button" className="qx-nav-open" onClick={() => onLibrary(item.itemId)} title={item.name}>
+      <TxButton size="sm" variant="quiet" className="qx-nav-open" onClick={() => onLibrary(item.itemId)} title={item.name}>
         <span className="qx-name">{item.name}</span>
-        {(item.kind === "model" || item.kind === "data") && <span className="qx-tag">{item.kind === "model" ? t("Model") : t("Data")}</span>}
-        {item.attention ? <span className="qx-meta" data-tone="warn">{item.stateLabel}</span> : item.state === "ok" || item.state === "late" ? <span className="qx-meta tx-num">{item.freq === "Daily" ? "1d" : item.freq}</span>
-          : <span className="qx-meta">{item.stateLabel}</span>}
-      </button>
+        {item.kind && <span className="qx-tag">{libraryKindLabel(item.kind)}</span>}
+        {item.attention ? <span className="qx-meta" data-tone="warn">{item.stateLabel}</span> : null}
+      </TxButton>
     </div>)}
   </div>;
 }

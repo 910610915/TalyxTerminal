@@ -805,6 +805,8 @@ nextCursor: (string | null)
 }
 export interface InstrumentTerms {
 instrumentId: string
+timezone?: (string | null)
+dayStart?: (string | null)
 fees: (Fees | null)
 minQuantity: (Decimal | null)
 quantityIncrement: (Decimal | null)
@@ -835,6 +837,9 @@ basis: ("venue_metadata" | "market_fee_table")
 export interface StockExecutionMaterial {
 version: string
 currency: string
+timezone?: (string | null)
+dayStart?: (string | null)
+spreadTable?: (string | null)
 orderSize: OrderSize
 settlement: Settlement
 commission: Commission
@@ -874,6 +879,8 @@ effectiveFrom: string
 effectiveUntil: (string | null)
 buyRate: string
 sellRate: string
+roundUpTo: (string | null)
+taxCurrency: string
 evidence: string
 }
 export interface TradingSession {

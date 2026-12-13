@@ -39,9 +39,11 @@ class Layers:
     def __init__(self, period: dict, price_basis: str, now: int, pieces: int, count, step: int | None):
         """``count(a, b)``: bars in [a, b) on the instrument's calendar; ``step``: the bar length when the calendar
         runs around the clock (API pieces are cut on page boundaries), else None (one piece)."""
-        self.archives = sorted((item for item in period.get("archives", []) if price_basis in item["priceBases"]),
-                               key=lambda item: item["unit"] != "month")
-        self.rows = period.get("basisRows", {}).get(price_basis, period.get("requestRows"))
+        self.archives = sorted(
+            (item for item in (period.get("archives") or ()) if price_basis in (item.get("priceBases") or ())),
+            key=lambda item: item["unit"] != "month",
+        )
+        self.rows = (period.get("basisRows") or {}).get(price_basis, period.get("requestRows"))
         self.api_from = depth_start(period["depth"], now)
         self.count, self.step, self.now, self.pieces = count, step, now, max(1, pieces)
 

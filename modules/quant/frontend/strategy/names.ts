@@ -4,6 +4,25 @@ import { t } from "../i18n";
 import type { Parameter } from "../objects";
 
 const PARAM_TEXT: Record<string, () => string> = {
+  "Fast window": () => t("Fast window"),
+  "Signal snapshot": () => t("Signal snapshot"),
+  "Slow window": () => t("Slow window"),
+  "Trade the short side": () => t("Trade the short side"),
+  "Target weight": () => t("Target weight"),
+  "Momentum window": () => t("Momentum window"),
+  "Top K names": () => t("Top K names"),
+  "Rebalance every N bars": () => t("Rebalance every N bars"),
+  "Total invested weight": () => t("Total invested weight"),
+  "Band window": () => t("Band window"),
+  "Entry z-score": () => t("Entry z-score"),
+  "Stop loss": () => t("Stop loss"),
+  "Take profit": () => t("Take profit"),
+  "Risk per trade": () => t("Risk per trade"),
+  "Hold top N": () => t("Hold top N"),
+  "Hold buffer": () => t("Hold buffer"),
+  "Invested share": () => t("Invested share"),
+  "Breakout window": () => t("Breakout window"),
+  "bars": () => t("bars"),
   "Rebalance": () => t("Rebalance"),
   "Every N signals": () => t("Every N signals"),
   "Every signal": () => t("Every signal"),
@@ -57,13 +76,13 @@ export function signalCadenceHint(every: number, intervalDays: number | null | u
 
 const NAMES: Record<string, string> = {
   capital: t("Capital"), currency: t("Currency"), reportCurrency: t("Report currency"), maxPosition: t("Max position, × equity"), fill: t("Fill at"), accounts: t("Capital by venue"),
-  "benchmark.kind": t("Benchmark"), "benchmark.symbol": t("Benchmark symbol"), heldOutFrom: t("Held out from"), limitThroughTicks: t("Limit orders, ticks through"),
+  "benchmark.kind": t("Benchmark"), "benchmark.symbol": t("Benchmark symbol"), limitThroughTicks: t("Limit orders, ticks through"),
   "exchange.leverage": t("Leverage, ×"), "exchange.maxLeverage": t("Leverage cap, ×"), "exchange.marginModel": t("Margin"), "exchange.liquidation": t("Liquidate below maintenance"),
-  "exchange.maintenancePct": t("Maintenance, %"), "exchange.stopTrigger": t("Stop trigger"), "exchange.positionMode": t("Position mode"),
-  "costs.feePct": t("Taker fee, %"), "costs.makerPct": t("Maker fee, %"), "costs.feeSource": t("Fees"), "costs.commissionBps": t("Commission, bps"), "costs.commissionPerLot": t("Commission per lot"), "costs.halfSpreadBps": t("Half spread, bps"),
+  "exchange.maintenancePct": t("Maintenance, %"), "exchange.stopTrigger": t("Stop trigger"), "exchange.shortMaintenancePct": t("Short maintenance"),
+  "costs.feePct": t("Taker fee, %"), "costs.makerPct": t("Maker fee, %"), "costs.feeSource": t("Fees"), "costs.commissionBps": t("Commission, bps"), "costs.marginInterestPct": t("Margin interest"), "costs.halfSpreadAbs": t("Half spread, price"), "costs.halfSpreadBps": t("Half spread, bps"),
   "costs.impact": t("Impact, σ√q"), "costs.volumeCapPct": t("Volume cap, % ADV"), "costs.funding": t("Funding"), "costs.borrowPct": t("Borrow, % a year"),
   executionMode: t("Execution mode"), shorting: t("Shorting"), halted: t("Halted names"), "riskFree.basis": t("Risk-free"), "riskFree.pct": t("Risk-free rate, %"),
-  "data.since": t("From"), "data.until": "To", "data.timeframe": t("Timeframe"), "data.fillBars": t("Fill bars"), "data.heldOutFrom": t("Held out from"), code: t("Code"),
+  "data.since": t("From"), "data.until": t("To"), "data.timeframe": t("Timeframe"), "data.fillBars": t("Fill bars"), code: t("Code"),
 };
 
 /** Words for a name nobody labelled yet: "volumeCapPct" → "Volume cap", "stop_atr" → "Stop atr" (still not the variable). */

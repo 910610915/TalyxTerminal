@@ -56,7 +56,12 @@ def test_quant_notifications_persist_and_propagate_workspace_on_initial_and_retr
         assert stored["workspaceId"] == "ws-alpha"
         assert stored["status"] == "retrying"
         assert stored["toasted"] is False
-        assert ("platform.notifications.toast", {"title": "Run finished", "message": "Factor run done"}, "ws-alpha") in ctx.calls
+        toast = ("platform.notifications.toast", {
+            "title": "Run finished", "message": "Factor run done",
+            "navigation": {"workspaceId": "ws-alpha", "panel": "quant.workspace",
+                           "state": {"runId": "r1", "view": "results"}},
+        }, "ws-alpha")
+        assert ctx.calls.count(toast) == 1
 
         # Retry outside any workspace context (WORKSPACE.get() is None): toast succeeds with ws-alpha, send fails.
         assert WORKSPACE.get() is None
@@ -68,10 +73,11 @@ def test_quant_notifications_persist_and_propagate_workspace_on_initial_and_retr
         stored = records.find(NOTICE, "run-done:r1")
         assert stored["toasted"] is True
         assert stored["status"] == "retrying"
-        assert ("platform.notifications.toast", {"title": "Run finished", "message": "Factor run done"}, "ws-alpha") in ctx.calls
+        assert ctx.calls.count(toast) == 1
         assert (
             "platform.notifications.send",
-            {"notificationId": "run-done:r1", "channelIds": ["ch-1"], "title": "Run finished", "body": "Factor run done"},
+            {"notificationId": "run-done:r1", "channelIds": ["ch-1"], "title": "Run finished", "body": "Factor run done",
+             "navigation": toast[1]["navigation"]},
             "ws-alpha",
         ) in ctx.calls
 
@@ -85,6 +91,7 @@ def test_quant_notifications_persist_and_propagate_workspace_on_initial_and_retr
         assert stored["status"] == "sent"
         assert [name for name, _, _ in ctx.calls] == ["platform.notifications.send"]
         assert ctx.calls[0][2] == "ws-alpha"
+        assert ctx.calls[0][1]["navigation"] == toast[1]["navigation"]
 
     asyncio.run(scenario())
 

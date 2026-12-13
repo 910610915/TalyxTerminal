@@ -11,6 +11,33 @@ from ..common import SOURCE_CODES, MarketError
 from .base import History, Source, Target
 
 
+def _market_error(source_id: str, exc: ContractError) -> MarketError:
+    code = exc.code if exc.code in SOURCE_CODES else "source_unavailable"
+    details = dict(exc.details) if isinstance(exc.details, dict) else {}
+    raw_status = details.pop("status", None)
+    status = raw_status if type(raw_status) is int else None
+    raw_retry = details.pop("retryAt", None)
+    retry_at: int | None = None
+    if type(raw_retry) is int and raw_retry > 0:
+        retry_at = raw_retry
+    elif isinstance(raw_retry, str):
+        text = raw_retry.strip()
+        if text.isdigit():
+            parsed = int(text)
+            if parsed > 0:
+                retry_at = parsed
+    if "remedy" in details and not isinstance(details["remedy"], dict):
+        details.pop("remedy")
+    return MarketError(
+        code,
+        exc.message,
+        source_id=source_id,
+        status=status,
+        retry_at=retry_at,
+        details=details or None,
+    )
+
+
 class ExtensionSource(Source):
     def __init__(self, market, item: dict):
         super().__init__(market)
@@ -23,11 +50,7 @@ class ExtensionSource(Source):
             return await self.market.ctx.call_extension("data_source", self.module_id, self.implementation, method,
                                                         value)
         except ContractError as exc:
-            code = exc.code if exc.code in SOURCE_CODES else "source_unavailable"
-            details = exc.details if isinstance(exc.details, dict) else {}
-            retry = details.get("retryAt")
-            raise MarketError(code, exc.message, source_id=source_id, status=details.get("status"),
-                              retry_at=int(retry) if retry else None) from exc
+            raise _market_error(source_id, exc) from exc
 
     async def describe(self, source_id: str) -> dict:
         return await self._call(source_id, "describe", {"sourceId": source_id})
@@ -56,12 +79,29 @@ class ExtensionSource(Source):
         missing = result["emptyReason"] == "missing"
         return History(columns, None if result["next"] is None else int(result["next"]),
                        None if missing else result["emptyReason"],
-                       none=[(int(item["start"]), int(item["end"])) for item in result.get("none", [])],
+                       none=[(int(item["start"]), int(item["end"])) for item in (result.get("none") or [])],
                        missing=missing)
+
+    def persisted_non_secret_settings(self, source_id: str) -> dict:
+        """Persisted non-secret settings declared by this source, excluding secret and undeclared keys."""
+        declared = self.descriptor.get("settings") or []
+        non_secret = {item["name"] for item in declared if not item.get("secret")}
+        saved = self.market.registry.saved.get(source_id, {}).get("settings")
+        if not isinstance(saved, dict):
+            return {}
+        return {k: v for k, v in saved.items() if k in non_secret}
+
+    async def load_secrets(self, source_id: str) -> None:
+        if "configure" not in (self.descriptor.get("supports") or ()):
+            return
+        await self.configure(source_id, self.persisted_non_secret_settings(source_id))
 
     async def configure(self, source_id: str, values: dict) -> dict:
         result = await self._call(source_id, "configure", {"sourceId": source_id, "values": values})
-        self.key_configured = result["keyConfigured"]
+        secret = {item["name"] for item in (self.descriptor.get("settings") or []) if item.get("secret")}
+        plain = {name: value for name, value in values.items() if name not in secret}
+        self.settings.update(plain)
+        self.key_configured = bool(result["keyConfigured"])
         return result
 
     async def live(self, source_id: str, target: Target, kind: str, timeframe: str | None, price_basis: str = "last",
@@ -72,12 +112,20 @@ class ExtensionSource(Source):
                   "priceBasis": price_basis}
         if depth:
             params["depth"] = depth
-        subscription = await self.market.ctx.subscribe_extension("data_source", self.module_id, self.implementation,
-                                                                 "live", params)
+        try:
+            subscription = await self.market.ctx.subscribe_extension(
+                "data_source", self.module_id, self.implementation, "live", params
+            )
+        except ContractError as exc:
+            raise _market_error(source_id, exc) from exc
         try:
             async for item in subscription:
                 event = from_wire_event(item)
                 if event is not None:
                     yield event
+        except ContractError as exc:
+            if isinstance(exc, MarketError):
+                raise
+            raise _market_error(source_id, exc) from exc
         finally:
             await subscription.close()

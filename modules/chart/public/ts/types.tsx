@@ -15,6 +15,10 @@ layer: (ResearchLayer | FileRef)
  * ISO-8601 time of the bar to center and highlight.
  */
 focusTime?: string
+/**
+ * Whether to render the built-in Open in Chart action (defaults to true).
+ */
+showOpen?: boolean
 }
 backfill_chart: {
 input: BackfillChart

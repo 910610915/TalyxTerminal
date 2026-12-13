@@ -5,22 +5,32 @@ places. The declarations are the code's own settings layer; the platform's run s
 """
 import ast
 
+from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 LITERAL_TYPES = (int, float, bool, str)
 NAMES = {"param", "library_param", "choice", "pick", "table"}
 COMMON = {"label", "help", "group", "show_if"}
-KEYWORDS = {"param": {"min", "max", "step", "unit", *COMMON}, "library_param": {"label"}, "choice": COMMON, "pick": {"kinds", "multiple", "pinned", *COMMON},
+KEYWORDS = {"param": {"min", "max", "step", "unit", *COMMON}, "library_param": {"label"}, "choice": COMMON, "pick": {"kinds", "multiple", "pinned", "default", *COMMON},
             "table": {"columns", *COMMON}}
-PICK_KINDS = {"factor", "model", "allocation", "strategy", "data", "prediction"}
+PICK_KINDS = {"signal", "strategy_returns", "factor", "model", "allocation", "strategy", "data", "prediction"}
 
 
-def _declaration(call):
-    """The declaring function's name when this call declares a setting, else None."""
+def _imports(tree):
+    modules, names = set(), {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.asname or alias.name for alias in node.names if alias.name == "talyx_quant")
+        elif isinstance(node, ast.ImportFrom) and node.module == "talyx_quant":
+            names.update({alias.asname or alias.name: alias.name for alias in node.names if alias.name in NAMES})
+    return modules, names
+
+
+def _declaration(call, modules, names):
     function = call.func
     if isinstance(function, ast.Attribute):
-        return function.attr if function.attr in NAMES and isinstance(function.value, ast.Name) and function.value.id in {"q", "talyx_quant"} else None
-    return function.id if isinstance(function, ast.Name) and function.id in NAMES else None
+        return function.attr if function.attr in NAMES and isinstance(function.value, ast.Name) and function.value.id in modules else None
+    return names.get(function.id) if isinstance(function, ast.Name) else None
 
 
 def _literal(node, line, what):
@@ -53,9 +63,7 @@ def _columns(raw, line):
 
 def _declared(node, declared, file):
     line = node.lineno
-    positional = 1 if declared == "pick" else 2
-    if declared == "choice":
-        positional = 3
+    positional = 3 if declared == "choice" else 2
     if any(isinstance(arg, ast.Starred) for arg in node.args) or not 1 <= len(node.args) <= positional or declared != "pick" and len(node.args) < positional:
         shape = {"param": "a name and a default", "library_param": "a name and a default", "choice": "a name, a default and the options",
                  "table": "a name and the default rows", "pick": "a name"}[declared]
@@ -98,8 +106,10 @@ def _declared(node, declared, file):
             raise ValueError(t("line {line}: the default {default} is not one of the options", line=line, default=repr(default)))
         item.update(type="choice", default=default, options=choices)
     elif declared == "pick":
-        default = _literal(node.args[1], line, "the default") if len(node.args) > 1 else None
-        kinds = options.get("kinds", ["factor"])
+        if len(node.args) > 1 and "default" in options:
+            raise ValueError(t("line {line}: q.pick has two defaults.", line=line))
+        default = _literal(node.args[1], line, "the default") if len(node.args) > 1 else options.get("default")
+        kinds = options.get("kinds", ["signal"])
         kinds = [kinds] if isinstance(kinds, str) else list(kinds) if isinstance(kinds, (list, tuple)) else None
         if not kinds or any(entry not in PICK_KINDS for entry in kinds):
             raise ValueError(t("line {line}: kinds must be among {PICK_KINDS}", line=line, PICK_KINDS=', '.join(sorted(PICK_KINDS))))
@@ -141,8 +151,9 @@ def read_project(files):
             errors.append({"file": file, "line": error.lineno or 1, "message": t("line {lineno}: {msg}", lineno=error.lineno, msg=error.msg)})
             continue
         found = []
+        modules, names = _imports(tree)
         for node in ast.walk(tree):
-            declared = _declaration(node) if isinstance(node, ast.Call) else None
+            declared = _declaration(node, modules, names) if isinstance(node, ast.Call) else None
             if declared is None:
                 continue
             try:
@@ -167,12 +178,53 @@ def read_project(files):
     return {"parameters": parameters, "errors": errors}
 
 
+def project_parameters(directory, entry, code=None):
+    """Read declarations in auxiliary files and an optional unsaved entry."""
+    from pathlib import Path
+
+    from .project_paths import EXCLUDED
+
+    files = {}
+    if directory:
+        root = Path(directory)
+        for path in root.rglob("*.py"):
+            relative = path.relative_to(root)
+            if EXCLUDED.intersection(relative.parts) or path.resolve() != path:
+                continue
+            files[relative.as_posix()] = path.read_text(encoding="utf-8-sig")
+    if code is not None:
+        files[entry] = code
+    parsed = read_project(files)
+    return parsed["parameters"], parsed["errors"]
+
+
+def check_project_inputs(directory, entry, params, axes=()):
+    """Validate declared overrides and sweep axes against the selected project revision."""
+    definitions, errors = project_parameters(directory, entry)
+    if errors:
+        raise ContractError("invalid_input", errors[0]["message"], {"errors": errors})
+    declared = {item["name"]: item for item in definitions}
+    try:
+        check_values(definitions, {k: v for k, v in params.items() if k in declared})
+        for axis in axes:
+            name = axis["name"]
+            if name not in declared or declared[name]["type"] not in {"choice", "bool", "int", "float"}:
+                raise ContractError("invalid_input", t("The code has no setting {name}", name=repr(name)))
+            values = axis.get("values") or [axis["start"], axis["stop"]]
+            for value in values:
+                check_values(definitions, {name: value})
+    except ValueError as error:
+        raise ContractError("invalid_input", str(error)) from error
+
+
 def _check_pick(item, value):
     entries = value if item["multiple"] else [value]
     if item["multiple"] and not isinstance(value, list):
         return "a list of picks"
     for entry in entries:
         if entry is None and not item["multiple"]:
+            continue
+        if isinstance(entry, dict) and entry.get("versionId"):
             continue
         if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
             return "a pick: {name, version} of a library item or {name, runId} of an unpublished object's run"
@@ -210,3 +262,42 @@ def check_values(definitions, values):
             raise ValueError(t("Setting {name} needs {need}", name=repr(name), need=need))
         if kind in ("int", "float") and (item["min"] is not None and value < item["min"] or item["max"] is not None and value > item["max"]):
             raise ValueError(t("Setting {name} must be between {min} and {max}", name=repr(name), min=item['min'], max=item['max']))
+
+
+def pick_bindings(directory, entry, settings, library, *, switch=None):
+    """Collect exactly the snapshot parameters declared by this project, including their defaults."""
+    # A stored inactive code draft still owns its selected versions. A run has
+    # only its active settings and must not scan a different mode's entry file.
+    inactive = settings.get("inactiveParams") or {}
+    if "code" not in inactive and settings.get("mode") not in (None, "code"):
+        return [], settings
+    parameters = dict(inactive["code"] if "code" in inactive else settings.get("params") or {})
+    bindings = []
+    definitions, _ = project_parameters(directory, entry)
+    for item in definitions:
+        if item["type"] != "pick":
+            continue
+        name = item["name"]
+        value = parameters.get(name, item["default"])
+        if value is None:
+            continue
+        if (item["multiple"] and not isinstance(value, list)) or (not item["multiple"] and not isinstance(value, dict)):
+            raise ContractError("invalid_input", t("The selected snapshot version does not exist."))
+        chosen = []
+        for selected in value if item["multiple"] else [value]:
+            if not isinstance(selected, dict) or not selected.get("versionId"):
+                raise ContractError("invalid_input", t("The selected snapshot version does not exist."))
+            vid = selected["versionId"]
+            if switch and vid == switch[0]:
+                selected = {"versionId": switch[1]}
+                vid = switch[1]
+            library.require_kind(vid, item["kinds"])
+            bindings.append((vid, "pick:" + name))
+            chosen.append(selected)
+        if switch and (chosen if item["multiple"] else chosen[0]) != value:
+            parameters[name] = chosen if item["multiple"] else chosen[0]
+    if switch is None:
+        return bindings, settings
+    if "code" in inactive:
+        return bindings, {**settings, "inactiveParams": {**inactive, "code": parameters}}
+    return bindings, {**settings, "params": parameters}

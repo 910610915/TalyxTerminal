@@ -1220,5 +1220,7 @@
   "Fugle needs an API key in its settings": "请在设置中填写 Fugle 的 API 密钥",
   "Fugle gives daily and 1/3/5/10/15/30 minute bars (asked {kind} {timeframe})": "Fugle 仅提供日线和 1/3/5/10/15/30 分钟 K 线（请求的是 {kind} {timeframe}）",
   "Fugle's {timeframe} bar at {times} is off the {calendar} bar times": "Fugle 的 {timeframe} K 线（{times}）不在 {calendar} 的 K 线时间网格上",
-  "Taiwan": "台股"
+  "Taiwan": "台股",
+  "The series changed during the read. Retry the request.": "读取期间行情序列发生了变化，请重试。",
+  "The trading terms exceed one page. Select a shorter period.": "该品种的交易条件超出单页容量，请缩短时间范围。"
 }

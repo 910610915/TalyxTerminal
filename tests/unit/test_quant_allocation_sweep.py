@@ -26,10 +26,10 @@ def test_each_cell_averages_over_its_neighbours_along_rows_and_columns():
 def test_a_group_cap_is_swept_as_that_groups_at_most():
     """"Stocks at most 30, 40, 50" is a sweep axis: each cell sets the Stocks row's max, adding a row for a group without one."""
     from modules.quant.backend.allocation_runs import group_caps
-    params = {"group_limits": [{"group": "Stocks", "min": "", "max": "60", "count": ""}, {"group": "Bonds", "min": "20", "max": "", "count": ""}]}
+    params = {"group_limits": [{"group": "Stocks", "min": "", "max": "60"}, {"group": "Bonds", "min": "20", "max": ""}]}
     found = group_caps(params, {"group_max:Stocks": 40, "lookback": 126})
     assert found["lookback"] == 126 and found["group_limits"][0]["max"] == "40" and found["group_limits"][1] == params["group_limits"][1]
     assert params["group_limits"][0]["max"] == "60"   # the object's own settings are untouched
     added = group_caps(params, {"group_max:Gold": 10})["group_limits"]
-    assert added[-1] == {"group": "Gold", "min": "", "max": "10", "count": ""}
+    assert added[-1] == {"group": "Gold", "min": "", "max": "10"}
     assert group_caps(params, {"max_weight": 25}) == {"max_weight": 25}

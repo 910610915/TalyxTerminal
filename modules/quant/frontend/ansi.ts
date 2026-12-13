@@ -2,7 +2,7 @@
 
 export interface AnsiRun { text: string; fg: string | null; bg: string | null; bold: boolean; dim: boolean; italic: boolean; underline: boolean }
 
-/** The 16 terminal colours as CSS classes (`qx-ansi-<n>`), or an rgb() for 256-colour and true-colour codes. */
+/** The 16 terminal colours as CSS token indices (`--qx-ansi-<n>`), or an rgb() for 256-colour and true-colour codes. */
 const CUBE = [0, 95, 135, 175, 215, 255];
 function extended(codes: number[], index: number): {color: string | null; used: number} {
   if (codes[index] === 5 && index + 1 < codes.length) {

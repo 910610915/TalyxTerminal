@@ -15,22 +15,14 @@ Indicator engine
   Distributed in modules/chart/backend/engine_materials/ as a wheel built with TalyxTerminal's
   patches (version suffix "talyx").
 
-Quant runtime (license texts in modules/quant/runtime/licenses/)
-  NautilusTrader — Copyright Nautech Systems Pty Ltd. GNU LGPL v3.0.
-    Used as the backtest engine with TalyxTerminal's patches (modules/quant/runtime/patches/).
-    The patched wheel and its corresponding source archive are published with each release.
-  Qlib — Copyright Microsoft Corporation. MIT License.
-    Distributed as a wheel built with TalyxTerminal's patches; the upstream source is in
-    modules/quant/runtime/upstream/.
+Quant scientific stack (installed from package registries via pyproject.toml and uv.lock)
   skfolio — BSD 3-Clause License.
-  Alphalens (alphalens-reloaded) — Apache License 2.0.
-  arch, linearmodels — Copyright Kevin Sheppard. NCSA / BSD-style licenses.
+  scikit-learn — BSD 3-Clause License.
+  LightGBM — MIT License.
+  XGBoost — Apache License 2.0.
+  CatBoost — Apache License 2.0.
   statsmodels — BSD 3-Clause License.
-  pyhdfe — MIT License.
-  Open Source Risk Engine (ORE) — Copyright Quaternion Risk Management Ltd. Modified BSD License.
-  QuantLib-SWIG — Modified BSD License.
-  PySCIPOpt — MIT License; SCIP Optimization Suite — Apache License 2.0.
-  mypy-extensions — MIT License.
+  CVXPY — Apache License 2.0.
 
 Other Python and JavaScript dependencies are installed from their package registries
 (see pyproject.toml, uv.lock, web/package.json and web/package-lock.json) and are used

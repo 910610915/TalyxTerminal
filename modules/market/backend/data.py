@@ -221,7 +221,7 @@ class Data:
         if source_id is None or source_id not in self.market.registry.entries:
             return 0
         row = self.market.registry.row(source_id, instrument, kind, timeframe)
-        return duration_ns(row["publishDelay"]) if row else 0
+        return duration_ns(row.get("publishDelay")) if row else 0
 
     def published_through(self, plan: Plan, now: int) -> int:
         """The series' one publish cutoff: bars that closed at or before this instant are final at the source. Reads,
@@ -265,7 +265,7 @@ class Data:
         step = timeframe_nanoseconds(plan.base) if plan.base else None
         continuous = calendars.canonical(plan.instrument["calendarId"]) == calendars.CONTINUOUS
         entry = self.market.registry.entries.get(plan.source_id)
-        pieces = entry.coverage["concurrency"] if entry is not None and entry.coverage else 1
+        pieces = (entry.coverage.get("concurrency") or 1) if entry is not None and entry.coverage else 1
         is_tick = plan.kind in ("trades", "quotes")
         tick_scale = 60 if is_tick else 1
         return Layers(plan.period, plan.key.price_basis, now, pieces,
@@ -615,6 +615,7 @@ class Data:
         ``extra``: a live session's unwritten rows of the plan's base; ``sent``: the closed rows a live session built
         from another base's live rows and sent, put in where the store does not hold the bar."""
         target_tf = series.timeframe
+        explicit_start = start is not None
         start, window_end, latest = self.window(instrument, series, start, end, before, limit)
         # Planning lists the instrument's stored series and reads their pointers: in a worker.
         plan = await in_worker(self.plan, instrument, series, start, local_only=(fill_mode == "none"), environment=environment)
@@ -633,7 +634,7 @@ class Data:
                 except MarketError as exc:
                     # A page before a time (scrolling back, a chart's intrabars reaching back) fills what the read
                     # bound allows, newest first, and says there is more before it: the next page asks for the rest.
-                    if exc.code != "fill_too_large" or before is None or window_end - start < 2:
+                    if exc.code != "fill_too_large" or explicit_start or before is None or window_end - start < 2:
                         raise
                     share = request_limit / exc.details["estimatedRequests"]
                     start = window_end - max(1, int((window_end - start) * share * 0.9))
@@ -646,6 +647,7 @@ class Data:
 
         def assemble():  # stored rows, the pointer's files and up to 10,000 rows of text: off the event loop, in one go
             nonlocal result
+            read_revision = self.revision(plan)
             columns = self.local_rows(plan, start, window_end, unwritten, include_forming=True)
             forming = None
             if plan.kind == "bars" and plan.base != series.timeframe and columns and bars.length(columns):
@@ -670,7 +672,10 @@ class Data:
             rows = bars.take(rows, slice(max(bars.length(rows) - limit, 0), None)) if end is None else \
                 bars.take(rows, slice(0, limit))
             first = int(rows["time"][0]) if bars.length(rows) else None
-            return (rows, first, forming, self.store.pointer(plan.key), self.revision(plan),
+            pointer = self.store.pointer(plan.key)
+            if read_revision != self.revision(plan):
+                raise MarketError("conflict", t("The series changed during the read. Retry the request."))
+            return (rows, first, forming, pointer, read_revision,
                     self.has_more_before(plan, first if first is not None else start),
                     self.gaps(plan, start, window_end), bars.to_wire(rows, encoded=encoded))
         rows, first, forming, pointer, revision, has_more, gaps, wire = await in_worker(assemble)
@@ -704,7 +709,7 @@ class Data:
         items = []
         kinds = {"ohlcv": "bars"}
         for entry in self.market.registry.entries.values():
-            for row in (entry.coverage or {}).get("rows", []):
+            for row in ((entry.coverage or {}).get("rows") or ()):
                 if row["kind"] in SERIES_CAPABILITIES:
                     kinds.setdefault(row["kind"], row["kind"])
         for capability, kind in kinds.items():
@@ -714,7 +719,7 @@ class Data:
             intraday = self.market.registry.rank(instrument, kind, "intraday") if kind == "bars" else []
             sources = {}
             for source_id, row in ranked + intraday:
-                row_periods = row.get("periods", [])
+                row_periods = row.get("periods") or []
                 if not row_periods:
                     sources.setdefault(None, (source_id, row, None))
                 for period in row_periods:
@@ -762,8 +767,8 @@ class Data:
                     status = "updating" if lock is not None and lock.locked() else \
                         "behind" if int(pointer["last"]) < newest else "current"
                 revision = pointer["revision"] if pointer else 0
-                available = {"periods": [p["timeframe"] for p in (row or {}).get("periods", [])],
-                             "earliest": earliest, "live": (row or {}).get("live", "none")}
+                available = {"periods": [p["timeframe"] for p in ((row or {}).get("periods") or ())],
+                             "earliest": earliest, "live": (row or {}).get("live") or "none"}
                 if row and row.get("priceBases"):
                     available["priceBases"] = list(row["priceBases"])
                 items.append({

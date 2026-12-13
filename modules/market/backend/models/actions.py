@@ -403,6 +403,9 @@ class StockExecutionMaterial(Model):
     )
     version: str
     currency: str
+    timezone: str | None = None
+    dayStart: str | None = None
+    spreadTable: str | None = None
     orderSize: OrderSize
     settlement: Settlement
     commission: Commission
@@ -472,6 +475,8 @@ class Item(Model):
         extra="forbid",
     )
     instrumentId: str
+    timezone: str | None = None
+    dayStart: str | None = None
     fees: Fees | None
     minQuantity: Decimal | None
     quantityIncrement: Decimal | None

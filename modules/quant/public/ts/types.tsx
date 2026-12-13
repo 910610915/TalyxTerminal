@@ -2,1387 +2,144 @@
 /* eslint-disable */
 import { client, type TypedClient } from "@talyx/sdk";
 
-export type JsonValue = unknown
-export type RunId1 = string
 export type Direction = ("up" | "down" | "none")
+/**
+ * Market instrument spelling accepted by public actions: AAPL, 600519.SH, 0700.HK, US:DASH, USDCNY=X, binance:BTC/USDT, okx:BTC/USDT:USDT, or the instrumentId for a delisted or reassigned code.
+ */
+export type Symbol = string
+export type TaskState = ("running" | "completed" | "failed" | "cancelled" | "interrupted")
 
 export interface ContractTypes {
 "view:result": {
 runId: string
 }
-add_allocation_shock: {
-input: AddAllocationShockInput
-output: Shock
-}
-apply_run: {
-input: ApplyRun
-output: ObjectSummary
-}
-archive_library_version: {
-input: ArchiveLibraryVersionInput
-output: ArchivedVersion
-}
-build_results: {
-input: CellOfRun
-output: RunReceipt
-}
-cancel_library_update: {
-input: CancelLibraryUpdateInput
-output: CancelUpdate
-}
-cancel_run: {
-input: RunId
-output: RunReceipt
-}
-check_model: {
-input: CheckModel
-output: ModelCheck
-}
-check_parameters: {
-input: ParameterSource
-output: {
-[k: string]: JsonValue
-}
-}
-combine_model_runs: {
-input: CombineModelRunsInput
-output: RunReceipt
+analyze_run: {
+input: AnalyzeRun
+output: AnalyzeRunResult
 }
 control_notebook_kernel: {
-input: KernelControl
-output: {
-[k: string]: JsonValue
-}
+input: ControlNotebookKernel
+output: KernelControlResult
 }
 create_object: {
-input: NewObject
+input: CreateObject
 output: ObjectSummary
 }
-create_object_folder: {
-input: CreateObjectFolderInput
-output: Folder
-}
-create_research_list: {
-input: NewResearchList
-output: ResearchList
-}
 delete_object: {
-input: DeleteObjectInput
+input: DeleteObject
 output: ObjectDeleted
 }
-delete_object_folder: {
-input: DeleteObjectFolderInput
-output: FolderDeleted
+freeze_research_bars: {
+input: FreezeResearchBars
+output: FreezeBarsResult
 }
-delete_research_list: {
-input: DeleteResearchListInput
-output: DeletedList
-}
-estimate_sweep: {
-input: (Sweep | EstimateWalk)
-output: {
-[k: string]: JsonValue
-}
-}
-inspect_model_input: {
-input: InspectModelInputInput
-output: InspectedInput
-}
-install_deep_environment: {
-input: InstallDeepEnvironmentInput
-output: DeepEnvironment
-}
-list_common_code: {
-input: Empty
-output: {
-[k: string]: JsonValue
-}
-}
-list_library: {
-input: ListLibrary
-output: LibraryCatalog
+install_packages: {
+input: InstallPackages
+output: PackagesStatusResult
 }
 list_objects: {
 input: ListObjects
 output: Objects
 }
-list_presets: {
-input: Empty
-output: {
-[k: string]: JsonValue
-}
-}
-list_research_lists: {
-input: Page
-output: Page1
-}
 list_runs: {
 input: ListRuns
-output: Page1
+output: RunsPage
 }
-manage_package_install: {
-input: (PackageInstall | CancelInstall)
-output: {
-[k: string]: JsonValue
+manage_folders: {
+input: (ManageFoldersCreate | ManageFoldersRename | ManageFoldersDelete)
+output: ManageFoldersResult
 }
+manage_library: {
+input: (ManageLibrarySwitchRefs | ManageLibraryDeleteVersion)
+output: ManageLibraryResult
 }
-open_run_in_notebook: {
-input: OpenRunInNotebookInput
-output: NotebookFromRun
+manage_run: {
+input: (ManageRunCancel | ManageRunAnnotate | ManageRunApply | ManageRunSaveShock | ManageRunDelete)
+output: ManageRunResult
 }
-plan_held_out: {
-input: RunId
-output: {
-[k: string]: JsonValue
+preview_snapshot_import: {
+input: PreviewSnapshotImport
+output: ImportPreviewResult
 }
+publish_snapshot: {
+input: (PublishFromRun | PublishRerun | PublishFromPreview | PublishFromFile)
+output: PublishSnapshotResult
 }
-plan_publication: {
-input: PlanPublication
-output: PublicationPlan
-}
-preview_notebook_extract: {
-input: ExtractPreview
-output: {
-[k: string]: JsonValue
-}
-}
-promote_model_run: {
-input: RunId
-output: RunReceipt
-}
-publish_library_values: {
-input: PublishValues
-output: PublishedValues
-}
-publish_run: {
-input: PublishRun
-output: RunReceipt
-}
-read_environments: {
-input: ReadDeepEnvironmentInput
-output: (Environments | {
-[k: string]: JsonValue
-})
-}
-read_library_item: {
-input: LibraryItem
-output: LibraryItem1
-}
-read_library_log: {
-input: LibraryLog
-output: TablePage
-}
-read_library_material: {
-input: (LibraryReport | LibrarySource | LibraryFile | LibraryTable)
-output: {
-[k: string]: JsonValue
-}
-}
-read_library_model: {
-input: ReadLibraryModelInput
-output: PublishedModel
+read_library: {
+input: ReadLibrary
+output: LibraryReadResult
 }
 read_library_values: {
-input: LibraryValues
-output: (LibraryPage | LibraryFile1)
-}
-read_model_figures: {
-input: (ModelFigures | ModelOverlay)
-output: {
-[k: string]: JsonValue
-}
-}
-read_notebook_variables: {
-input: ReadNotebookVariablesInput
-output: (NotebookVariables | {
-[k: string]: JsonValue
-})
+input: ReadLibraryValues
+output: (LibraryPage | LibraryFile)
 }
 read_object: {
 input: ReadObject
-output: (ObjectSummary | ObjectOptions | CodePage | {
-[k: string]: JsonValue
-})
+output: (ObjectSummary | ObjectReadResult)
 }
-read_quant_attention: {
-input: Page
-output: Attention
-}
-read_queue: {
-input: Page
-output: Queue
-}
-read_research_bars: {
-input: ResearchBars
-output: ResearchBars1
-}
-read_research_list: {
-input: ReadResearchListInput
-output: ResearchList
+read_resources: {
+input: ReadResources
+output: ResourcesResult
 }
 read_run: {
 input: ReadRun
-output: (RunSummary | RunChartSection | RunSection)
-}
-read_run_materials: {
-input: RunId
-output: Materials
+output: (RunSummary | RunChartSection | RunPartSection)
 }
 read_run_table: {
 input: ReadRunTable
 output: (TablePage | TableFile)
 }
-rename_object_folder: {
-input: RenameObjectFolderInput
-output: Folder
-}
-reset_model: {
-input: ObjectId
-output: ObjectSummary
-}
-resume_run: {
-input: ResumeRun
-output: RunReceipt
-}
-retry_library_version: {
-input: RetryLibraryVersionInput
-output: RetryVersion
-}
-review_allocation_period: {
-input: ReviewAllocationPeriodInput
-output: ReviewedPeriod
-}
 run_cell: {
-input: RunCellInput
-output: CellOutput
-}
-save_notebook: {
-input: SaveNotebook
-output: {
-[k: string]: JsonValue
-}
-}
-select_sweep_cell: {
-input: SweepSelection
-output: {
-[k: string]: JsonValue
-}
-}
-set_model_concurrency: {
-input: SetModelConcurrencyInput
-output: Concurrency
-}
-set_notebook_kernel: {
-input: SetNotebookKernelInput
-output: KernelSelected
-}
-start_notebook_backtest: {
-input: StartNotebookBacktestInput
-output: NotebookBacktest
+input: RunCell
+output: CellRunResult
 }
 start_run: {
-input: ObjectId
-output: RunReceipt
-}
-start_sweep: {
-input: Sweep
-output: RunReceipt
-}
-start_walk_forward: {
-input: StartStrategyWalkForwardInput
-output: RunReceipt
-}
-trial_allocation: {
-input: TrialAllocationInput
-output: (AllocationTrial | SupersededTrial)
-}
-update_library_version: {
-input: EditVersion
-output: StopVersion
+input: (StartSingleRun | StartSweepRun | StartWalkForwardRun | StartNotebookBacktest)
+output: RunSummary
 }
 update_object: {
-input: EditObject
-output: ObjectSummary
+input: UpdateObject
+output: ObjectUpdated
 }
-update_research_list: {
-input: EditResearchList
-output: ResearchList
-}
-update_run: {
-input: AnnotateObjectRunInput
-output: RunAnnotation
-}
-validate_factor_formula: {
-input: ValidateFactorFormulaInput
-output: FormulaCheck
-}
-validate_held_out: {
-input: RunId
-output: RunReceipt
-}
-write_as_code: {
-input: WriteAsCode
-output: ObjectSummary
+validate_object: {
+input: ValidateObject
+output: ValidationResult
 }
 write_cell: {
-input: (CellAdd | CellReplace | CellDelete)
+input: WriteCell
 output: CellWritten
 }
-"stream:library_facts": {
-params: Empty
-item: {
-[k: string]: unknown
-}
+write_research_list: {
+input: (WriteResearchListCreate | WriteResearchListUpdate | WriteResearchListDelete)
+output: ResearchListResult
 }
 "stream:research_facts": {
 params: Empty
-item: {
-[k: string]: unknown
-}
+item: ResearchFact
 }
 "event:library_changed": LibraryChangedEvent
-"event:library_update_failed": LibraryUpdateFailedEvent
-"event:model_check_progress": ModelCheckProgressEvent
 "event:object_changed": ObjectChangedEvent
 "event:object_run_changed": ObjectRunChangedEvent
 "event:packages_changed": PackagesChangedEvent
 "event:research_completed": ResearchCompletedEvent
 "event:research_lists_changed": ResearchListsChangedEvent
 }
-export interface AddAllocationShockInput {
-/**
- * A finished allocation run's id, from start_run or list_runs.
- */
+export interface AnalyzeRun {
 runId: string
-/**
- * An asset's column or a group's name in the pool.
- */
-target: string
-/**
- * The move in percent: -20 is a 20% fall.
- */
-pct: number
-}
-export interface Shock {
-scenario: string
-kind: string
-portfolio?: (number | null)
-worst?: (string | null)
-}
-export interface ApplyRun {
-runId: string
-/**
- * A sweep cell's number (from the sweep's result or read_run_table cells).
- */
+kind: ("lookahead" | "by_year" | "strategy_cost_sensitivity" | "expand_cell")
 cell?: (number | null)
-/**
- * The object's version read_object gave; refused with conflict if it changed since.
- */
-expectedVersion?: (number | null)
+costMultiples?: (number[] | null)
+capitals?: (number[] | null)
 }
-export interface ObjectSummary {
-mode: (string | null)
-objectId: string
-name: string
-kind: string
-version: number
-folder: (string | null)
-workspaceId: (string | null)
-settings: Settings
-effective: {
-[k: string]: JsonValue
-}
-codeErrors: {
-[k: string]: JsonValue
-}[]
-formula?: (string | null)
-libraryInputs?: {
-[k: string]: string
-}
-representative?: ({
-[k: string]: JsonValue
-} | null)
-lastRun?: ({
-[k: string]: JsonValue
-} | null)
-entryUri?: (string | null)
-changed?: Change[]
-notTaken?: string[]
-restore?: {
-[k: string]: JsonValue
-}
-}
-export interface Settings {
-data: {
-[k: string]: JsonValue
-}
-params: {
-[k: string]: JsonValue
-}
-run: {
-[k: string]: JsonValue
-}
-}
-export interface Change {
-path: string
-from: JsonValue
-to: JsonValue
-}
-export interface ArchiveLibraryVersionInput {
-/**
- * Library version id from read_library_item.
- */
-versionId: string
-}
-export interface ArchivedVersion {
-versionId: string
-rows: number
-archived: boolean
-}
-export interface CellOfRun {
+export interface AnalyzeRunResult {
 runId: string
-/**
- * A sweep cell's number (from the sweep's result or read_run_table cells).
- */
+kind: ("lookahead" | "by_year" | "strategy_cost_sensitivity" | "expand_cell")
 cell?: (number | null)
-}
-export interface RunReceipt {
-runId: string
-state: string
-}
-export interface CancelLibraryUpdateInput {
-/**
- * Library version id from read_library_item.
- */
-versionId: string
-}
-export interface CancelUpdate {
-versionId: string
-cancelled: boolean
-}
-export interface RunId {
-runId: string
-}
-export interface CheckModel {
-objectId: string
-/**
- * The axes of a batch to check, as start_sweep takes them.
- */
-vary?: ([]|[Axis]|[Axis, Axis]|[Axis, Axis, Axis]|[Axis, Axis, Axis, Axis] | null)
-}
-export interface Axis {
-/**
- * A declared param, or a run setting the kind sweeps (see start_sweep).
- */
-name: string
-/**
- * @minItems 1
- * @maxItems 200
- */
-values: [unknown, ...(unknown)[]]
-}
-export interface ModelCheck {
-ok: boolean
-checks: {
-[k: string]: JsonValue
-}[]
-blocked: boolean
-seconds: number
-failure?: {
-[k: string]: JsonValue
-}
-axis?: {
-[k: string]: JsonValue
-}
-inputs?: {
-[k: string]: JsonValue
-}[]
-features?: number
-estimates?: {
-[k: string]: JsonValue
-}[]
-windows?: number
-rowsPerWindow?: number
-bars?: number
-names?: number
-label?: {
-[k: string]: JsonValue
-}
-engineParams?: ({
-[k: string]: JsonValue
-} | null)
-batchDefault?: JsonValue
-batch?: {
-[k: string]: JsonValue
-}
-pins?: {
-[k: string]: JsonValue
-}[]
-dataKey?: string
-frozenData?: {
-[k: string]: JsonValue
-}
-blockedBy?: (string | null)
-}
-export interface ParameterSource {
-objectId: string
-code: string
-}
-export interface CombineModelRunsInput {
-/**
- * 2 to 20 completed model runs on the same data and windows.
- * 
- * @minItems 2
- * @maxItems 20
- */
-runIds: [RunId1, RunId1]|[RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]|[RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1, RunId1]
-}
-export interface KernelControl {
-objectId: string
-op: ("status" | "stop" | "interrupt" | "restart")
-}
-export interface NewObject {
-name?: (string | null)
-/**
- * Folder name; null takes the object out of its folder.
- */
-folder?: (string | null)
-/**
- * Data settings. Instruments, one of: symbols (["AAPL", "binance:BTC/USDT"], or {add, remove}), index ({symbol: "^GSPC", at?}: its historical members), list (a research listId), universe ("code": the code picks them; not strategies). timeframe: 1m 5m 15m 30m 1h 4h 1d. start, end: YYYY-MM-DD, both inclusive; no end = latest close. adjustment: raw, split or split_dividend (strategy prices are fixed).
- */
-data?: ({
+data?: {
 [k: string]: unknown
-} | null)
-/**
- * Declared params by name (read_object part options lists names, ranges, units); null resets one, params: null resets all. Standard allocation percentages end in Pct (maxWeightPct: 40 is 40%).
- */
-params?: ({
+}
+summary?: (Summary | null)
 [k: string]: unknown
-} | null)
-/**
- * Run settings (read_object part options): strategy capital, costs {feePct, halfSpreadBps...}, fill, shorting, benchmark; CFD: {currency:"USD", executionMode:"ticks"|"m1"|"bars", exchange:{leverage:100, positionMode:"hedge"|"oneway"}}; factor holding, delay; model costBps, topN; all: heldOutFrom (YYYY-MM-DD, reserved for validate_held_out).
- */
-run?: ({
-[k: string]: unknown
-} | null)
-/**
- * The whole code file, saved as the editor saves it (a formula factor or standard model becomes code); the
- * answer's codeErrors is its check. How: platform.ai.guide quant strategy, research or mql5.
- */
-code?: (string | null)
-/**
- * Formula factors only, e.g. -($close/Ref($close,5)-1).
- */
-formula?: (string | null)
-/**
- * Pin library inputs: {<item name>: <versionId>}.
- */
-libraryInputs?: ({
-[k: string]: string
-} | null)
-kind: ("notebook" | "factor" | "model" | "allocation" | "strategy")
-/**
- * Strategy presets: crossover (params fast, slow, shorts), breakout (lookback, stop_atr, trail_atr, risk,
- * shorts), ranked or signal (trade a library signal), rebalance (an allocation's weights). At most one of preset,
- * copyOf, fromRun, fromVersion, fromNotebook.
- */
-preset?: (("ranked" | "rebalance" | "signal" | "breakout" | "crossover" | "factor:Momentum" | "factor:Reversal" | "factor:Volatility" | "factor:Residual volatility" | "factor:Beta" | "factor:Liquidity" | "factor:Size" | "model:lgb-alpha158" | "model:lstm-alpha360" | "model:ridge-styles") | null)
-/**
- * A strategy's objectId: copies its code and settings.
- */
-copyOf?: (string | null)
-/**
- * A factor run starts a model or strategy; a model run a strategy.
- */
-fromRun?: (string | null)
-/**
- * With fromRun: a factor sweep's cell.
- */
-cell?: (number | null)
-/**
- * A library versionId for a new model, strategy, allocation or notebook.
- */
-fromVersion?: (string | null)
-fromNotebook?: (NotebookSource | null)
-}
-export interface NotebookSource {
-notebookId: string
-/**
- * @minItems 1
- */
-cells: [string, ...(string)[]]
-}
-export interface CreateObjectFolderInput {
-/**
- * The kind of object the folder holds; each kind has its own folders.
- */
-kind: ("notebook" | "factor" | "model" | "allocation" | "strategy" | "library")
-/**
- * The folder's name.
- */
-name: string
-}
-export interface Folder {
-kind: string
-name: string
-}
-export interface NewResearchList {
-name: string
-/**
- * Market symbols, e.g. AAPL, 600519.SH, binance:BTC/USDT.
- */
-symbols: string[]
-}
-export interface ResearchList {
-listId: string
-name: string
-symbols: string[]
-changed?: Change[]
-}
-export interface DeleteObjectInput {
-/**
- * Quant object id from list_objects.
- */
-objectId: string
-}
-export interface ObjectDeleted {
-objectId: string
-deleted: boolean
-}
-export interface DeleteObjectFolderInput {
-/**
- * The kind of object the folder holds; each kind has its own folders.
- */
-kind: ("notebook" | "factor" | "model" | "allocation" | "strategy" | "library")
-/**
- * The folder's name.
- */
-name: string
-}
-export interface FolderDeleted {
-kind: string
-name: string
-deleted: boolean
-}
-export interface DeleteResearchListInput {
-/**
- * Research list id from list_research_lists.
- */
-listId: string
-}
-export interface DeletedList {
-listId: string
-deleted: boolean
-}
-export interface Sweep {
-objectId: string
-/**
- * @minItems 1
- * @maxItems 8
- */
-axes: [Axis]|[Axis, Axis]|[Axis, Axis, Axis]|[Axis, Axis, Axis, Axis]|[Axis, Axis, Axis, Axis, Axis]|[Axis, Axis, Axis, Axis, Axis, Axis]|[Axis, Axis, Axis, Axis, Axis, Axis, Axis]|[Axis, Axis, Axis, Axis, Axis, Axis, Axis, Axis]
-/**
- * Strategy only: the number that ranks the cells; default sharpe.
- */
-metric?: (string | null)
-/**
- * Strategy only: a completed backtest whose code and values the cells start from.
- */
-of?: (string | null)
-}
-export interface EstimateWalk {
-objectId: string
-/**
- * @minItems 1
- * @maxItems 8
- */
-axes: [Axis]|[Axis, Axis]|[Axis, Axis, Axis]|[Axis, Axis, Axis, Axis]|[Axis, Axis, Axis, Axis, Axis]|[Axis, Axis, Axis, Axis, Axis, Axis]|[Axis, Axis, Axis, Axis, Axis, Axis, Axis]|[Axis, Axis, Axis, Axis, Axis, Axis, Axis, Axis]
-/**
- * Strategy only: the number that ranks the cells; default sharpe.
- */
-metric?: (string | null)
-/**
- * Strategy only: a completed backtest whose code and values the cells start from.
- */
-of?: (string | null)
-kind: "walk"
-pickOn?: number
-trade?: number
-pickBy?: ("sharpe" | "cagr" | "calmar")
-}
-export interface InspectModelInputInput {
-/**
- * The model's object id.
- */
-objectId: string
-/**
- * Input id from check_model's inputs (i1, i2, ...).
- */
-input: string
-/**
- * One feature of a built-in set, e.g. KMID of Alpha158.
- */
-feature?: (string | null)
-}
-export interface InspectedInput {
-ok: boolean
-name: string
-input: string
-features: string[]
-before: number[]
-after: number[]
-edges: number[]
-afterEdges: number[]
-missing: number[][]
-stats: {
-[k: string]: JsonValue
-}[]
-note: string
-}
-export interface InstallDeepEnvironmentInput {
-/**
- * The PyTorch build; read_environments says which this machine can use.
- */
-variant: ("cpu" | "cuda")
-}
-export interface DeepEnvironment {
-installed: boolean
-variant: (string | null)
-offer: {
-[k: string]: JsonValue
-}
-installing: ({
-[k: string]: JsonValue
-} | null)
-devices: {
-[k: string]: JsonValue
-}[]
-newCard: JsonValue
-failure: JsonValue
-}
-/**
- * No input.
- */
-export interface Empty {
-
-}
-export interface ListLibrary {
-/**
- * Rows per page.
- */
-limit?: number
-/**
- * The previous page's nextCursor.
- */
-cursor?: (string | null)
-/**
- * Part of the name.
- */
-query?: (string | null)
-kind?: (("factor" | "model" | "allocation" | "data") | null)
-/**
- * An item state, or attention: the items that need a hand.
- */
-state?: (string | null)
-}
-export interface LibraryCatalog {
-items: {
-[k: string]: JsonValue
-}[]
-total: number
-nextCursor: (string | null)
-archivable: JsonValue[]
-needsAttention: number
-nextRound: JsonValue
-production: ({
-[k: string]: JsonValue
-} | null)
-}
-export interface ListObjects {
-/**
- * Rows per page.
- */
-limit?: number
-/**
- * The previous page's nextCursor.
- */
-cursor?: (string | null)
-kind?: (("notebook" | "factor" | "model" | "allocation" | "strategy") | null)
-folder?: (string | null)
-/**
- * Part of the name.
- */
-query?: (string | null)
-scope?: ("workspace" | "all")
-}
-export interface Objects {
-items: {
-[k: string]: JsonValue
-}[]
-total: number
-nextCursor: (string | null)
-folders: {
-[k: string]: JsonValue
-}[]
-counts: {
-[k: string]: JsonValue
-}[]
-}
-export interface Page {
-/**
- * Rows per page.
- */
-limit?: number
-/**
- * The previous page's nextCursor.
- */
-cursor?: (string | null)
-}
-export interface Page1 {
-items: {
-[k: string]: JsonValue
-}[]
-total: number
-nextCursor: (string | null)
-}
-export interface ListRuns {
-objectId: string
-/**
- * Rows per page.
- */
-limit?: number
-/**
- * The previous page's nextCursor.
- */
-cursor?: (string | null)
-runKind?: (("run" | "sweep" | "walkForward" | "heldOut" | "combine" | "publish") | null)
-/**
- * A run state, e.g. completed, failed, cancelled.
- */
-state?: (string | null)
-starred?: (boolean | null)
-/**
- * A batch id: the member runs of one model or allocation batch.
- */
-batch?: (string | null)
-scope?: ("workspace" | "all")
-}
-export interface PackageInstall {
-op: "install"
-environment?: "research"
-}
-export interface CancelInstall {
-op: "cancel"
-environment?: ("research" | "deep")
-}
-export interface OpenRunInNotebookInput {
-/**
- * Run id from start_run or list_runs.
- */
-runId: string
-}
-export interface NotebookFromRun {
-notebookId: string
-created: boolean
-}
-export interface PlanPublication {
-runId: string
-/**
- * The library item's name; default the run's object name.
- */
-name?: (string | null)
-}
-export interface PublicationPlan {
-runId: string
-name: string
-version: number
-alsoPublished?: (JsonValue[] | null)
-autoUpdate?: (boolean | null)
-blocked?: ({
-[k: string]: JsonValue
-} | null)
-checks?: (JsonValue[] | null)
-checksToReview?: (JsonValue[] | null)
-compare?: (JsonValue[] | null)
-firstPeriod?: ({
-[k: string]: JsonValue
-} | null)
-futureDataCheck?: ({
-[k: string]: JsonValue
-} | JsonValue[] | null)
-measures?: ({
-[k: string]: JsonValue
-} | null)
-number?: (number | null)
-paramsDiff?: (JsonValue[] | null)
-pinned?: (JsonValue[] | null)
-previous?: ({
-[k: string]: JsonValue
-} | null)
-produces?: (string | null)
-runNumber?: (number | null)
-schedule?: ({
-[k: string]: JsonValue
-} | null)
-users?: (JsonValue[] | null)
-}
-export interface ExtractPreview {
-notebookId: string
-/**
- * @minItems 1
- */
-cells: [string, ...(string)[]]
-kind: ("strategy" | "factor" | "allocation" | "model")
-}
-export interface PublishValues {
-/**
- * The library data item's name.
- */
-name: string
-kind: "data"
-/**
- * @minItems 1
- */
-rows: [ValueRow, ...(ValueRow)[]]
-}
-export interface ValueRow {
-/**
- * YYYY-MM-DD; or give time.
- */
-date?: (string | null)
-/**
- * An ISO time with timezone.
- */
-time?: (string | null)
-symbol: string
-field: string
-value: number
-}
-export interface PublishedValues {
-itemId: string
-versionId: string
-version: number
-}
-export interface PublishRun {
-runId: string
-/**
- * The library item's name.
- */
-name: string
-/**
- * Add new values each period.
- */
-autoUpdate?: boolean
-}
-export interface ReadDeepEnvironmentInput {
-part?: ("environments" | "packages")
-}
-export interface Environments {
-deep: {
-[k: string]: JsonValue
-}
-kernels: {
-[k: string]: JsonValue
-}[]
-}
-export interface LibraryItem {
-/**
- * Give itemId or name.
- */
-itemId?: (string | null)
-name?: (string | null)
-/**
- * The version to show; default the newest producing one.
- */
-versionId?: (string | null)
-/**
- * Another versionId to compare with.
- */
-compareTo?: (string | null)
-}
-export interface LibraryItem1 {
-compare?: {
-[k: string]: JsonValue
-}
-versionId: (string | null)
-versions: {
-[k: string]: JsonValue
-}[]
-failureCount?: (number | null)
-failures?: (JsonValue[] | null)
-feeds?: (JsonValue[] | null)
-figures?: ({
-[k: string]: JsonValue
-} | null)
-files?: ({
-[k: string]: JsonValue
-} | JsonValue[] | null)
-inputs?: (JsonValue[] | null)
-issue?: ({
-[k: string]: JsonValue
-} | null)
-item?: ({
-[k: string]: JsonValue
-} | null)
-nextDue?: ({
-[k: string]: JsonValue
-} | null)
-oneOff?: (boolean | null)
-origin?: ({
-[k: string]: JsonValue
-} | null)
-overview?: ({
-[k: string]: JsonValue
-} | null)
-periods?: ({
-[k: string]: JsonValue
-} | JsonValue[] | null)
-read?: (string | null)
-summary?: ({
-[k: string]: JsonValue
-} | null)
-users?: (JsonValue[] | null)
-}
-export interface LibraryLog {
-/**
- * Rows per page.
- */
-limit?: number
-/**
- * The previous page's nextCursor.
- */
-cursor?: (string | null)
-versionId: string
-}
-export interface TablePage {
-columns: TableColumn[]
-rows: unknown[][]
-total: number
-nextCursor: (string | null)
-}
-export interface TableColumn {
-name: string
-unit: (string | null)
-}
-export interface LibraryReport {
-versionId: string
-part?: "report"
-}
-export interface LibrarySource {
-versionId: string
-part: "source"
-/**
- * Omit to list the source files.
- */
-name?: (string | null)
-}
-export interface LibraryFile {
-versionId: string
-part: "file"
-name: string
-}
-export interface LibraryTable {
-versionId: string
-part: "table"
-query: TableQuery
-}
-export interface TableQuery {
-name: string
-observation?: (string | null)
-filter?: (TableFilter | null)
-offset?: (number | null)
-limit?: (number | null)
-columns?: (string[] | null)
-filters?: ([]|[TablePredicate]|[TablePredicate, TablePredicate]|[TablePredicate, TablePredicate, TablePredicate]|[TablePredicate, TablePredicate, TablePredicate, TablePredicate]|[TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate]|[TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate]|[TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate]|[TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate]|[TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate]|[TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate]|[TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate]|[TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate, TablePredicate] | null)
-sort?: (TableSort | null)
-}
-export interface TableFilter {
-column: string
-equals: (string | boolean | number | null)
-}
-export interface TablePredicate {
-column: string
-operator: ("eq" | "gte" | "lte" | "in")
-value: (string | boolean | number | number | (string | boolean | number | number | null)[] | null)
-}
-export interface TableSort {
-column: string
-descending?: (boolean | null)
-}
-export interface ReadLibraryModelInput {
-/**
- * Library model name: its newest version unless version is given.
- */
-name: string
-/**
- * The version number.
- */
-version?: (number | null)
-}
-export interface PublishedModel {
-name: string
-versionId: string
-version: number
-trainingCutoff: JsonValue
-model: {
-[k: string]: JsonValue
-}
-}
-export interface LibraryValues {
-/**
- * Rows per page.
- */
-limit?: number
-/**
- * The previous page's nextCursor.
- */
-cursor?: (string | null)
-/**
- * The library item's name; or give versionId.
- */
-name?: (string | null)
-/**
- * With name: the version number; default the newest.
- */
-version?: (number | null)
-versionId?: (string | null)
-/**
- * Only these instruments, e.g. ["AAPL", "MSFT"].
- */
-symbols?: (string[] | null)
-/**
- * Only this field.
- */
-field?: (string | null)
-/**
- * YYYY-MM-DD, inclusive.
- */
-start?: (string | null)
-/**
- * YYYY-MM-DD, inclusive.
- */
-end?: (string | null)
-/**
- * ISO time: values as they were known then; default the end of end.
- */
-asOf?: (string | null)
-/**
- * YYYY-MM-DD: one day's cross section.
- */
-date?: (string | null)
-/**
- * Cross section only; default top.
- */
-order?: (("top" | "bottom" | "missing") | null)
-/**
- * rows: a page; file: every row as a Parquet file.
- */
-format?: ("rows" | "file")
-}
-export interface LibraryPage {
-columns: TableColumn[]
-rows: unknown[][]
-total: number
-nextCursor: (string | null)
-meta: LibraryMetadata
-}
-export interface LibraryMetadata {
-versionId: string
-version: number
-state: string
-publishedAt: string
-producedByRun: (string | null)
-}
-export interface LibraryFile1 {
-file: FileRef
-columns: TableColumn[]
-total: number
-meta: LibraryMetadata
-}
-export interface FileRef {
-path: string
-sha256: string
-bytes: number
-}
-export interface ModelFigures {
-runId: string
-keys?: (string[] | null)
-compareTo?: (string | null)
-}
-export interface ModelOverlay {
-/**
- * @minItems 1
- * @maxItems 4
- */
-runIds: [string]|[string, string]|[string, string, string]|[string, string, string, string]
-}
-export interface ReadNotebookVariablesInput {
-/**
- * A variable to inspect as a table; omit to list the variables.
- */
-name?: (string | null)
-/**
- * The notebook's object id.
- */
-notebookId: string
-}
-export interface NotebookVariables {
-variables: JsonValue[]
-loaded: JsonValue
-}
-export interface ReadObject {
-objectId: string
-part?: ("summary" | "options" | "code" | "dataDefaults" | "notebook")
-/**
- * part code: the previous page's nextCursor.
- */
-cursor?: (string | null)
-}
-export interface ObjectOptions {
-objectId: string
-options: {
-[k: string]: JsonValue
-}
-}
-export interface CodePage {
-entryUri: string
-files: {
-[k: string]: JsonValue
-}[]
-nextCursor: (string | null)
-total: number
-}
-export interface Attention {
-total: number
-nextCursor: (string | null)
-items: {
-[k: string]: JsonValue
-}[]
-watchInLibrary: number
-}
-export interface Queue {
-total: number
-nextCursor: (string | null)
-jobs: {
-[k: string]: JsonValue
-}[]
-production: {
-[k: string]: JsonValue
-}
-}
-export interface ResearchBars {
-/**
- * Give one of symbols, index or list.
- */
-symbols?: (string[] | null)
-index?: (Index | null)
-/**
- * A research list's name.
- */
-list?: (string | null)
-/**
- * 1m, 5m, 15m, 30m, 1h, 4h or 1d.
- */
-timeframe: string
-/**
- * YYYY-MM-DD, inclusive.
- */
-start: string
-/**
- * YYYY-MM-DD, inclusive; default the latest close.
- */
-end?: (string | null)
-adjustment?: ("raw" | "split" | "split_dividend")
-}
-export interface Index {
-/**
- * The index, e.g. ^GSPC.
- */
-symbol: string
-/**
- * YYYY-MM-DD: that day's members over the whole span; default each day's own members.
- */
-at?: (string | null)
-}
-export interface ResearchBars1 {
-bars: FileRef
-info: FileRef
-coverage: {
-[k: string]: JsonValue
-}
-}
-export interface ReadResearchListInput {
-/**
- * Research list id from list_research_lists.
- */
-listId: string
-}
-export interface ReadRun {
-runId: string
-/**
- * chartLayer: select a run instrument.
- */
-instrumentId?: (string | null)
-/**
- * chartLayer: center the price window on this ISO timestamp.
- */
-around?: (string | null)
-/**
- * chartLayer: also return the instrument list and portfolio contributions for a picker.
- */
-includeInstruments?: boolean
-/**
- * summary, or one of the parts the summary lists.
- */
-part?: string
-/**
- * Another run of the same kind. Strategy chartLayer also accepts up to three comparison run IDs.
- */
-compareTo?: (string | [string]|[string, string]|[string, string, string] | null)
-/**
- * part code: the previous page's nextCursor.
- */
-cursor?: (string | null)
-}
-export interface RunSummary {
-runId: string
-state: string
-objectId: string
-objectName: string
-number: number
-kind: string
-runKind: string
-summary: (Summary | null)
-tested: (Tested | null)
-requested: {
-[k: string]: JsonValue
-}
-heldOutFrom: (string | null)
-numbers: {
-[k: string]: (number | null)
-}
-symbols: SymbolCoverage
-createdAt: string
-endedAt: (string | null)
-progress: ({
-[k: string]: JsonValue
-} | null)
-failure: ({
-[k: string]: JsonValue
-} | null)
-settings: Settings
-checks: {
-[k: string]: JsonValue
-}[]
-changed: Change[]
-parts: string[]
-tables: string[]
-batch?: {
-[k: string]: JsonValue
-}
-compare?: {
-[k: string]: JsonValue
-}
 }
 export interface Summary {
 title: string
@@ -1401,45 +158,596 @@ value: string
 unit: string
 direction: Direction
 }
-export interface Tested {
+export interface ControlNotebookKernel {
+sessionId?: (string | null)
+executionId?: (string | null)
+objectId: string
+op: ("interrupt" | "stop" | "restart")
+}
+export interface KernelControlResult {
+objectId: string
+op: ("interrupt" | "stop" | "restart")
+state: string
+[k: string]: unknown
+}
+export interface CreateObject {
+kind: ("signal" | "allocation" | "strategy" | "notebook")
+name?: (string | null)
+folder?: (string | null)
+mode?: (string | null)
+preset?: (string | null)
+copyOf?: (string | null)
+writeAsCode?: boolean
+fromRun?: (FromRunRef | null)
+fromVersion?: (string | null)
+fromNotebook?: (FromNotebookRef | null)
+formula?: (string | null)
+code?: (string | null)
+universeCode?: (string | null)
+data?: ({
+[k: string]: unknown
+} | null)
+params?: ({
+[k: string]: unknown
+} | null)
+run?: ({
+[k: string]: unknown
+} | null)
+libraryInputs?: ({
+[k: string]: string
+} | null)
+}
+export interface FromRunRef {
+runId: string
+cell?: (number | null)
+}
+export interface FromNotebookRef {
+previewDigest: string
+expectedVersion: number
+expectedProjectDigest: string
+objectId: string
+cells?: (string[] | null)
+}
+export interface ObjectSummary {
+objectId: string
+projectDigest?: (string | null)
+kind: ("signal" | "allocation" | "strategy" | "notebook")
+name: string
+folder?: (string | null)
+mode?: (string | null)
+workspaceId: string
+version?: number
+entry?: (string | null)
+settings?: {
+[k: string]: unknown
+}
+libraryInputs?: {
+[k: string]: unknown
+}
+refs?: {
+[k: string]: unknown
+}[]
+codeErrors?: {
+[k: string]: unknown
+}[]
+representativeRun?: (RunBrief | null)
+latestRun?: (RunBrief | null)
+createdAt?: (number | null)
+updatedAt?: (number | null)
+[k: string]: unknown
+}
+export interface RunBrief {
+runId: string
+number: number
+runKind: string
+state: string
+numbers?: {
+[k: string]: unknown
+}
+createdAt?: (number | null)
+starred?: boolean
+lookaheadBadge?: ({
+[k: string]: unknown
+} | null)
+[k: string]: unknown
+}
+export interface DeleteObject {
+objectId: string
+}
+export interface ObjectDeleted {
+objectId: string
+kind: ("signal" | "allocation" | "strategy" | "notebook")
+deleted?: boolean
+[k: string]: unknown
+}
+export interface FreezeResearchBars {
+symbols?: (Symbol[] | null)
+list?: (string | null)
+index?: (IndexSpec | null)
+timeframe?: ("1m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d")
+start: string
+end?: (string | null)
+extras?: (("industry" | "shares" | "corporate_actions" | "st" | "limits" | "funding" | "fx")[] | null)
+}
+export interface IndexSpec {
+symbol: string
+at?: (string | null)
+}
+export interface FreezeBarsResult {
+freezeId: string
+bars: FileRef
+info: FileRef
+extras?: ({
+[k: string]: FileRef
+} | null)
+coverage: FreezeCoverage
+[k: string]: unknown
+}
+export interface FileRef {
+path: string
+sha256: string
+bytes: number
+}
+export interface FreezeCoverage {
+requested: number
+used: number
+droppedTotal: number
+droppedSample?: {
+[k: string]: unknown
+}[]
 start: string
 end: string
-bars: number
-timeframe: string
+[k: string]: unknown
 }
-export interface SymbolCoverage {
-set: number
-used: number
-dropped: {
-[k: string]: string
+export interface InstallPackages {
+mode?: ("from_common_file" | "replace_requirements" | "add_requirements")
+requirements?: (string[] | null)
+}
+export interface PackagesStatusResult {
+pythonVersion: string
+mode: ("host" | "overlay")
+interpreterPath: string
+environmentPath: string
+requirementsPath: string
+requested?: string[]
+installed?: string[]
+installing?: boolean
+[k: string]: unknown
+}
+export interface ListObjects {
+scope?: ("workspace" | "all")
+kind?: (("signal" | "allocation" | "strategy" | "notebook") | null)
+folder?: (string | null)
+query?: (string | null)
+cursor?: (string | null)
+limit?: number
+}
+export interface Objects {
+items: ObjectSummary[]
+folders?: {
+[k: string]: unknown
 }[]
-droppedTotal: number
+counts?: {
+[k: string]: number
+}
+total: number
+nextCursor?: (string | null)
+[k: string]: unknown
+}
+export interface ListRuns {
+objectId: string
+scope?: ("workspace" | "all")
+runKind?: (("single" | "sweep" | "walk_forward" | "notebook_backtest") | null)
+state?: (TaskState | null)
+starred?: (boolean | null)
+batch?: (string | null)
+cursor?: (string | null)
+limit?: number
+}
+export interface RunsPage {
+items: RunListItem[]
+total: number
+nextCursor?: (string | null)
+[k: string]: unknown
+}
+export interface RunListItem {
+runId: string
+number: number
+runKind: string
+state: string
+numbers?: {
+[k: string]: unknown
+}
+tested?: ({
+[k: string]: unknown
+} | null)
+lookaheadBadge?: ({
+[k: string]: unknown
+} | null)
+note?: (string | null)
+starred?: boolean
+publishedVersions?: {
+[k: string]: unknown
+}[]
+[k: string]: unknown
+}
+export interface ManageFoldersCreate {
+op: "create"
+kind: ("signal" | "allocation" | "strategy" | "notebook")
+name: string
+}
+export interface ManageFoldersRename {
+op: "rename"
+kind: ("signal" | "allocation" | "strategy" | "notebook")
+fromName: string
+name: string
+}
+export interface ManageFoldersDelete {
+op: "delete"
+kind: ("signal" | "allocation" | "strategy" | "notebook")
+name: string
+}
+export interface ManageFoldersResult {
+op: ("create" | "rename" | "delete")
+kind: ("signal" | "allocation" | "strategy" | "notebook")
+name: string
+[k: string]: unknown
+}
+export interface ManageLibrarySwitchRefs {
+op: "switch_refs"
+fromVersionId: string
+toVersionId: string
+objectIds?: (string[] | null)
+}
+export interface ManageLibraryDeleteVersion {
+confirmationToken?: (string | null)
+op: "delete_version"
+versionId: string
+}
+export interface ManageLibraryResult {
+op: ("switch_refs" | "delete_version")
+[k: string]: unknown
+}
+export interface ManageRunCancel {
+op: "cancel"
+runId: string
+}
+export interface ManageRunAnnotate {
+op: "annotate"
+runId: string
+starred?: (boolean | null)
+note?: (string | null)
+}
+export interface ManageRunApply {
+op: "apply"
+runId: string
+expectedVersion?: (number | null)
+expectedProjectDigest?: (string | null)
+cell?: (number | null)
+}
+export interface ManageRunSaveShock {
+op: "save_shock"
+runId: string
+shockTarget: string
+shockPct: number
+}
+export interface ManageRunDelete {
+op: "delete"
+runId: string
+}
+export interface ManageRunResult {
+runId: string
+objectId?: (string | null)
+version?: (number | null)
+commonCodeDiff?: (string[] | null)
+extraFiles?: (string[] | null)
+nonTextFiles?: (string[] | null)
+projectDigest?: (string | null)
+op: ("cancel" | "annotate" | "apply" | "save_shock" | "delete")
+[k: string]: unknown
+}
+export interface PreviewSnapshotImport {
+cursor?: (string | null)
+previewId?: (string | null)
+limit?: number
+filePath: string
+kind: ("signal" | "strategy_returns")
+columns: ImportColumns
+marketHint?: (string | null)
+timingRule?: (("closeAt" | "openAt") | null)
+nonTradingDay?: ("previous_close" | "error")
+timezone?: (string | null)
+currency?: (string | null)
+calendarId?: (string | null)
+netOfCost?: (boolean | null)
+}
+export interface ImportColumns {
+date: string
+symbol?: (string | null)
+value: string
+field?: (string | null)
+availableAt?: (string | null)
+validUntil?: (string | null)
+}
+export interface ImportPreviewResult {
+total: number
+nextCursor?: (string | null)
+previewId: string
+kind: ("signal" | "strategy_returns")
+counts: {
+[k: string]: unknown
+}
+matched?: {
+[k: string]: unknown
+}[]
+ambiguous?: {
+[k: string]: unknown
+}[]
+unmatched?: {
+[k: string]: unknown
+}[]
+alignedNonTrading?: {
+[k: string]: unknown
+}[]
+reportFile?: (FileRef | null)
+[k: string]: unknown
+}
+export interface PublishFromRun {
+requestId?: (string | null)
+cell?: (number | null)
+source: "from_run"
+runId: string
+name?: (string | null)
+itemId?: (string | null)
+note?: (string | null)
+}
+export interface PublishRerun {
+requestId?: (string | null)
+source: "rerun"
+itemId: string
+baseVersionId?: (string | null)
+note?: (string | null)
+}
+export interface PublishFromPreview {
+requestId?: (string | null)
+source: "from_import"
+previewId: string
+name?: (string | null)
+itemId?: (string | null)
+resolutions?: ({
+[k: string]: string
+} | null)
+skipUnmatched?: boolean
+note?: (string | null)
+}
+export interface PublishFromFile {
+requestId?: (string | null)
+source: "from_import"
+filePath: string
+kind: ("signal" | "strategy_returns")
+columns: ImportColumns
+marketHint?: (string | null)
+timingRule?: (("closeAt" | "openAt") | null)
+nonTradingDay?: ("previous_close" | "error")
+timezone?: (string | null)
+currency?: (string | null)
+calendarId?: (string | null)
+netOfCost?: (boolean | null)
+name?: (string | null)
+itemId?: (string | null)
+onUnmatched?: ("error" | "skip")
+resolutions?: ({
+[k: string]: string
+} | null)
+note?: (string | null)
+}
+export interface PublishSnapshotResult {
+baseVersionId?: (string | null)
+sourceRunId?: (string | null)
+canRerun: boolean
+rerunReason?: (string | null)
+start?: (string | null)
+end?: (string | null)
+skippedRows?: number
+runId?: (string | null)
+itemId: string
+versionId: string
+name: string
+kind: ("signal" | "strategy_returns" | "allocation")
+version: number
+rowCount: number
+publishedAt: number
+summary?: (Summary | null)
+[k: string]: unknown
+}
+export interface ReadLibrary {
+itemId?: (string | null)
+name?: (string | null)
+versionId?: (string | null)
+kind?: (("signal" | "strategy_returns" | "allocation") | null)
+query?: (string | null)
+compareTo?: (string | null)
+part?: ("summary" | "refs" | "delete_impact" | "source" | "report" | "file" | "table")
+fileName?: (string | null)
+table?: (string | null)
+format?: ("rows" | "file")
+cursor?: (string | null)
+limit?: number
+}
+export interface LibraryReadResult {
+impact?: ({
+[k: string]: unknown
+} | null)
+refCount?: (number | null)
+items?: ({
+[k: string]: unknown
+}[] | null)
+total?: (number | null)
+nextCursor?: (string | null)
+item?: ({
+[k: string]: unknown
+} | null)
+selectedVersion?: ({
+[k: string]: unknown
+} | null)
+versions?: ({
+[k: string]: unknown
+}[] | null)
+refs?: ({
+[k: string]: unknown
+}[] | null)
+[k: string]: unknown
+}
+export interface ReadLibraryValues {
+versionId?: (string | null)
+name?: (string | null)
+version?: (number | null)
+start?: (string | null)
+end?: (string | null)
+asOf?: (string | null)
+date?: (string | null)
+order?: (("top" | "bottom" | "missing") | null)
+symbols?: (string[] | null)
+field?: (string | null)
+format?: ("rows" | "file")
+cursor?: (string | null)
+limit?: number
+}
+export interface LibraryPage {
+columns: TableColumn[]
+rows: unknown[][]
+total: number
+nextCursor: (string | null)
+meta: LibraryValuesMeta
+}
+export interface TableColumn {
+name: string
+unit: (string | null)
+}
+export interface LibraryValuesMeta {
+itemId: string
+versionId: string
+version: number
+kind: ("signal" | "strategy_returns" | "allocation")
+publishedAt: number
+producedByRun: (string | null)
+currency: (string | null)
+calendarId: (string | null)
+netOfCost: (boolean | null)
+}
+export interface LibraryFile {
+file: FileRef
+columns: TableColumn[]
+total: number
+meta: LibraryValuesMeta
+}
+export interface ReadObject {
+objectId: string
+part?: ("summary" | "options" | "code" | "notebook" | "data_defaults" | "kernel")
+variableName?: (string | null)
+cursor?: (string | null)
+limit?: number
+}
+export interface ObjectReadResult {
+objectId: string
+version?: (number | null)
+projectDigest?: (string | null)
+part: string
+[k: string]: unknown
+}
+export interface ReadResources {
+part: ("presets" | "common_code" | "packages" | "research_lists")
+listId?: (string | null)
+cursor?: (string | null)
+limit?: number
+}
+export interface ResourcesResult {
+part: ("presets" | "common_code" | "packages" | "research_lists")
+[k: string]: unknown
+}
+export interface ReadRun {
+runId: string
+part?: string
+cell?: (number | null)
+compareTo?: (string | string[] | null)
+chartAdjustment?: (("raw" | "split" | "split_dividend") | null)
+instrumentId?: (string | null)
+around?: (string | null)
+includeInstruments?: boolean
+simulations?: (number | null)
+seed?: (number | null)
+costMultiples?: (number[] | null)
+shockTarget?: (string | null)
+shockPct?: (number | null)
+cursor?: (string | null)
+}
+export interface RunSummary {
+runId: string
+workspaceId: string
+editableObjectId: (string | null)
+executionId?: (string | null)
+objectVersion?: (number | null)
+startedAt?: (number | null)
+endedAt?: (number | null)
+objectId: string
+objectKind: ("signal" | "allocation" | "strategy" | "notebook")
+number: number
+runKind: string
+state: string
+name?: (string | null)
+freezeId?: (string | null)
+untilLatest?: boolean
+resolvedUntil?: (string | null)
+metrics?: {
+[k: string]: unknown
+}
+tested?: ({
+[k: string]: unknown
+} | null)
+symbols?: ({
+[k: string]: unknown
+} | null)
+warnings?: {
+[k: string]: unknown
+}[]
+lookaheadBadge?: ({
+[k: string]: unknown
+} | null)
+note?: (string | null)
+starred?: boolean
+publishedVersions?: {
+[k: string]: unknown
+}[]
+reportBuilt?: boolean
+summary?: (Summary | null)
+[k: string]: unknown
 }
 export interface RunChartSection {
 runId: string
-part: "chartLayer"
+part?: "chartLayer"
 data: RunChartLayer
+[k: string]: unknown
 }
 export interface RunChartLayer {
-layer: (FileRef | {
-[k: string]: JsonValue
-})
 instrumentId: string
-label: string
-timeframe: string
-adjustment: string
+adjustment: ("raw" | "split" | "split_dividend")
+adjustmentNormalized?: boolean
+adjustmentNote?: (string | null)
+layer: (FileRef | {
+[k: string]: unknown
+})
+instrumentCount?: number
+nextCursor?: (string | null)
 window: LayerWindow
-truncated: boolean
-buys: number
-sells: number
-trades?: number
-openAtEnd?: number
-instruments?: (LayerContributor | LayerSignal | LayerInstrument)[]
-attribution?: LayerAttribution
+truncated?: boolean
+instruments?: (LayerContributor[] | null)
+attribution?: (LayerAttribution | null)
+[k: string]: unknown
 }
 export interface LayerWindow {
 from: string
 to: string
+[k: string]: unknown
 }
 export interface LayerContributor {
 instrumentId: string
@@ -1448,575 +756,300 @@ key: string
 sector: string
 pnl: number
 trades: number
-weight: (number | null)
-}
-export interface LayerSignal {
-instrumentId: string
-symbol: string
-key: string
-latest: (number | null)
-}
-export interface LayerInstrument {
-instrumentId: string
-symbol: string
-key: string
+weight?: (number | null)
+[k: string]: unknown
 }
 export interface LayerAttribution {
+currency: string
 net: number
 remainder: number
-currency: string
+[k: string]: unknown
 }
-export interface RunSection {
+export interface RunPartSection {
 runId: string
 part: string
-data: {
-[k: string]: JsonValue
-}
-compare?: {
-[k: string]: JsonValue
-}
-nextCursor?: (string | null)
-}
-export interface Materials {
-kind: string
-object: string
-runId: string
-number: (number | null)
-state: string
-settings: {
-[k: string]: JsonValue
-}
-metrics: {
-[k: string]: JsonValue
-}
-dataTo: (string | null)
-failure: JsonValue
-paths: {
-[k: string]: JsonValue
-}
-data: ({
-[k: string]: JsonValue
-} | null)
+data?: unknown
+[k: string]: unknown
 }
 export interface ReadRunTable {
 runId: string
-/**
- * Rows per page.
- */
-limit?: number
-/**
- * The previous page's nextCursor.
- */
-cursor?: (string | null)
-/**
- * One of the tables the run's summary lists.
- */
-table: ("trades" | "orders" | "rebalances" | "daily" | "crossSection" | "windows" | "values" | "periods" | "cells" | "log")
-/**
- * YYYY-MM-DD, inclusive.
- */
+table: string
+cell?: (number | null)
 start?: (string | null)
-/**
- * YYYY-MM-DD, inclusive.
- */
 end?: (string | null)
-/**
- * YYYY-MM-DD: one day of crossSection, values or rebalances; values without it is the last test day whose
- * returns every name has realised.
- */
 date?: (string | null)
-/**
- * Keys by table: trades side, exit, losing; orders status; rebalances only; cells state; log stream.
- */
 filter?: ({
 [k: string]: unknown
 } | null)
-/**
- * rows: a page; file: every row as a Parquet file.
- */
 format?: ("rows" | "file")
+cursor?: (string | null)
+limit?: number
+}
+export interface TablePage {
+columns: TableColumn[]
+rows: unknown[][]
+total: number
+nextCursor: (string | null)
 }
 export interface TableFile {
 file: FileRef
 columns: TableColumn[]
 total: number
 }
-export interface RenameObjectFolderInput {
-/**
- * The kind of object the folder holds; each kind has its own folders.
- */
-kind: ("notebook" | "factor" | "model" | "allocation" | "strategy" | "library")
-/**
- * The folder's current name.
- */
-from: string
-/**
- * Its new name.
- */
-name: string
-}
-export interface ObjectId {
+export interface RunCell {
 objectId: string
-}
-export interface ResumeRun {
-runId: string
-/**
- * Model training only: param values for the windows still to train.
- */
-override?: ({
-[k: string]: unknown
-} | null)
-/**
- * Neural network only: the epoch of the saved checkpoint to continue from.
- */
-epoch?: (number | null)
-}
-export interface RetryLibraryVersionInput {
-/**
- * Library version id from read_library_item.
- */
-versionId: string
-}
-export interface RetryVersion {
-versionId: string
-started: boolean
-running: boolean
-}
-export interface ReviewAllocationPeriodInput {
-/**
- * Library version id of the allocation.
- */
-versionId: string
-/**
- * The rebalance date (YYYY-MM-DD).
- */
-period: string
-/**
- * accept the period as computed, or apply a one-off adjustment.
- */
-how: ("accept" | "one_off")
-/**
- * one_off: every asset's weight (a fraction); they add up to the allocation's net.
- */
-weights?: ({
-[k: string]: number
-} | null)
-/**
- * one_off: why this period differs; required.
- */
-reason?: (string | null)
-}
-export interface ReviewedPeriod {
-versionId: string
-period: JsonValue
-review: JsonValue
-}
-export interface RunCellInput {
-/**
- * The notebook's object id.
- */
-objectId: string
-/**
- * The id of a code cell in the saved notebook.
- */
 cellId: string
-/**
- * How long to wait for the cell; the default is 120.
- */
 timeoutSeconds?: (number | null)
 }
-export interface CellOutput {
+export interface CellRunResult {
+executionId: string
+sessionId: string
+taskId?: (string | null)
+saved: boolean
+version?: (number | null)
+projectDigest?: (string | null)
 objectId: string
 cellId: string
-codeIdentity: string
 status: string
-executionCount: (number | null)
-outputs: {
-[k: string]: JsonValue
-}[]
-}
-export interface SaveNotebook {
-objectId: string
-/**
- * Document version from read_object part notebook.
- */
-expectedVersion: (number | string)
-notebook: NotebookModel
-}
-export interface NotebookModel {
-cells: SavedCell[]
-metadata: {
-[k: string]: unknown
-}
-}
-export interface SavedCell {
-id: string
-type: ("code" | "markdown" | "raw")
-source: string
-metadata: {
-[k: string]: unknown
-}
-executionCount?: (number | null)
-outputs: {
+outputs?: {
 [k: string]: unknown
 }[]
-attachments?: ({
-[k: string]: {
 [k: string]: unknown
 }
-} | null)
-}
-export interface SweepSelection {
-runId: string
-cell: number
-}
-export interface SetModelConcurrencyInput {
-/**
- * Model runs that train at once.
- */
-count: number
-}
-export interface Concurrency {
-concurrency: number
-cpus: number
-memoryUsed: number
-memoryTotal: number
-budget: number
-running: number
-waiting: number
-}
-export interface SetNotebookKernelInput {
-/**
- * The notebook's object id.
- */
-notebookId: string
-/**
- * research, or deep (installed with install_deep_environment).
- */
-environment: ("research" | "deep")
-}
-export interface KernelSelected {
+export interface StartSingleRun {
+mode?: "single"
 objectId: string
-environment: string
 }
-export interface StartNotebookBacktestInput {
+export interface StartSweepRun {
+mode: "sweep"
+objectId: string
 /**
- * The strategy's name, as list_objects shows it.
+ * @minItems 1
  */
+axes: [Axis, ...(Axis)[]]
+metric?: (string | null)
+ofRunId?: (string | null)
+}
+export interface Axis {
+name: string
+values?: (unknown[] | null)
+start?: (number | null)
+stop?: (number | null)
+step?: (number | null)
+}
+export interface StartWalkForwardRun {
+mode: "walk_forward"
+objectId: string
+/**
+ * @minItems 1
+ */
+axes: [Axis, ...(Axis)[]]
+windowType: ("anchored" | "rolling")
+trainMonths: number
+testMonths: number
+warmupBars?: (number | null)
+pickBy?: ("sharpe" | "cagr" | "calmar")
+}
+export interface StartNotebookBacktest {
+mode: "notebook_backtest"
 strategy: string
-/**
- * Param values for this run only, over the saved ones; nothing is saved.
- */
 params?: ({
 [k: string]: unknown
 } | null)
-/**
- * Values the strategy reads in place of one library input.
- */
-signal?: (Signal | null)
+tempSignal?: (TempSignalSpec | null)
 }
-/**
- * Values the strategy reads in place of one library input.
- */
-export interface Signal {
-/**
- * Which library input the values replace; left out when the strategy has one.
- */
-param?: (string | null)
-/**
- * A parquet file of datetime, instrument and value rows in the kernel's folder.
- */
+export interface TempSignalSpec {
+param: string
 path: string
+timingRule?: (("closeAt" | "openAt") | null)
+availableAtCol?: (string | null)
 }
-export interface NotebookBacktest {
-runId: string
-number: (number | null)
-}
-export interface StartStrategyWalkForwardInput {
-/**
- * Strategy id from list_objects or create_object.
- */
+export interface UpdateObject {
 objectId: string
-/**
- * The swept axes; the combinations are every mix of their values.
- * 
- * @minItems 1
- * @maxItems 8
- */
-axes: [Axe]|[Axe, Axe]|[Axe, Axe, Axe]|[Axe, Axe, Axe, Axe]|[Axe, Axe, Axe, Axe, Axe]|[Axe, Axe, Axe, Axe, Axe, Axe]|[Axe, Axe, Axe, Axe, Axe, Axe, Axe]|[Axe, Axe, Axe, Axe, Axe, Axe, Axe, Axe]
-/**
- * The completed backtest to start from: its values and settings are the base the axes change (a rerun at other costs or capital).
- */
-of?: (string | null)
-/**
- * Months of each window to pick the values on. Default 12.
- */
-pickOn?: (number | null)
-/**
- * Months after it to trade them. Default 3.
- */
-trade?: (number | null)
-/**
- * What picks the values on a window. Default sharpe.
- */
-pickBy?: (("sharpe" | "cagr" | "calmar") | null)
-}
-export interface Axe {
-/**
- * A declared parameter of the code, or a run setting: @costMultiple (a number 0-10), @fill (nextOpen or nextClose), @capital (a number), @period (an object {start, end} of days).
- */
-name: string
-/**
- * The values this axis takes; a number parameter's values must lie within the min and max the code declares.
- * 
- * @minItems 1
- * @maxItems 200
- */
-values: [(number | string | boolean | {
-[k: string]: string
-}), ...((number | string | boolean | {
-[k: string]: string
-}))[]]
-}
-export interface TrialAllocationInput {
-/**
- * Allocation id from list_objects.
- */
-objectId: string
-/**
- * Param values to try on top of the saved ones (percentages end in Pct, e.g. maxWeightPct: 30); nothing is saved.
- */
-changes?: ({
-[k: string]: unknown
-} | null)
-/**
- * Hold one asset at a weight (0 to 1); the rest are solved again.
- */
-pin?: (Pin | null)
-/**
- * The run the trial is compared with: its newest period is fitted again from what that run held going into it, so only the changed settings differ.
- */
-runId?: (string | null)
-}
-/**
- * Hold one asset at a weight (0 to 1); the rest are solved again.
- */
-export interface Pin {
-asset: string
-weight: number
-}
-export interface AllocationTrial {
-computedAt: number
-fullRun: boolean
-wall: number
-}
-export interface SupersededTrial {
-superseded: boolean
-}
-export interface EditVersion {
-versionId: string
-/**
- * false stops production, true resumes it.
- */
-producing?: (boolean | null)
-/**
- * Add new values each period automatically.
- */
-autoUpdate?: (boolean | null)
-/**
- * With producing false: show what stopping would affect, change nothing.
- */
-dryRun?: boolean
-}
-export interface StopVersion {
-state?: string
-autoUpdate?: boolean
-versionId: string
-consequence?: (string | null)
-lastDatetime?: (number | null)
-producing?: (JsonValue[] | null)
-stopped?: (boolean | null)
-users?: (JsonValue[] | null)
-version?: (number | null)
-}
-export interface EditObject {
+expectedVersion?: (number | null)
+expectedProjectDigest?: (string | null)
 name?: (string | null)
-/**
- * Folder name; null takes the object out of its folder.
- */
 folder?: (string | null)
-/**
- * Data settings. Instruments, one of: symbols (["AAPL", "binance:BTC/USDT"], or {add, remove}), index ({symbol: "^GSPC", at?}: its historical members), list (a research listId), universe ("code": the code picks them; not strategies). timeframe: 1m 5m 15m 30m 1h 4h 1d. start, end: YYYY-MM-DD, both inclusive; no end = latest close. adjustment: raw, split or split_dividend (strategy prices are fixed).
- */
+mode?: (string | null)
+formula?: (string | null)
+code?: (string | null)
+universeCode?: (string | null)
+writeAsCode?: boolean
 data?: ({
 [k: string]: unknown
 } | null)
-/**
- * Declared params by name (read_object part options lists names, ranges, units); null resets one, params: null resets all. Standard allocation percentages end in Pct (maxWeightPct: 40 is 40%).
- */
 params?: ({
 [k: string]: unknown
 } | null)
-/**
- * Run settings (read_object part options): strategy capital, costs {feePct, halfSpreadBps...}, fill, shorting, benchmark; CFD: {currency:"USD", executionMode:"ticks"|"m1"|"bars", exchange:{leverage:100, positionMode:"hedge"|"oneway"}}; factor holding, delay; model costBps, topN; all: heldOutFrom (YYYY-MM-DD, reserved for validate_held_out).
- */
 run?: ({
 [k: string]: unknown
 } | null)
-/**
- * The whole code file, saved as the editor saves it (a formula factor or standard model becomes code); the
- * answer's codeErrors is its check. How: platform.ai.guide quant strategy, research or mql5.
- */
-code?: (string | null)
-/**
- * Formula factors only, e.g. -($close/Ref($close,5)-1).
- */
-formula?: (string | null)
-/**
- * Pin library inputs: {<item name>: <versionId>}.
- */
 libraryInputs?: ({
-[k: string]: string
+[k: string]: (string | null)
 } | null)
+}
+export interface ObjectUpdated {
 objectId: string
-/**
- * The version read_object gave; refused with conflict if the object changed since.
- */
-expectedVersion?: (number | null)
+projectDigest?: (string | null)
+kind: ("signal" | "allocation" | "strategy" | "notebook")
+name: string
+folder?: (string | null)
+mode?: (string | null)
+workspaceId: string
+version?: number
+entry?: (string | null)
+settings?: {
+[k: string]: unknown
 }
-export interface EditResearchList {
-listId: string
-name?: (string | null)
-/**
- * The whole new member list.
- */
-symbols?: (string[] | null)
-add?: (string[] | null)
-remove?: (string[] | null)
+libraryInputs?: {
+[k: string]: unknown
 }
-export interface AnnotateObjectRunInput {
-/**
- * Run id from start_run or list_runs.
- */
-runId: string
-/**
- * The run's note; replaces the old one.
- */
-note?: (string | null)
-starred?: (boolean | null)
+refs?: {
+[k: string]: unknown
+}[]
+codeErrors?: {
+[k: string]: unknown
+}[]
+representativeRun?: (RunBrief | null)
+latestRun?: (RunBrief | null)
+createdAt?: (number | null)
+updatedAt?: (number | null)
+changed?: {
+[k: string]: unknown
+}[]
+[k: string]: unknown
 }
-export interface RunAnnotation {
-id: string
-state: string
-starred: boolean
-note: string
-}
-export interface ValidateFactorFormulaInput {
-/**
- * The formula, e.g. -($close/Ref($close,5)-1).
- */
-formula: string
-/**
- * The factor whose data fields to check against.
- */
+export interface ValidateObject {
+mode: ("formula" | "code" | "universe" | "signal_inputs" | "sweep" | "walk_forward" | "notebook_extract")
 objectId?: (string | null)
-}
-export interface FormulaCheck {
-error: ({
-[k: string]: JsonValue
-} | null)
-}
-export interface WriteAsCode {
-objectId: string
-/**
- * Factor only: the formula to convert instead of the saved one.
- */
 formula?: (string | null)
+code?: (string | null)
+axes?: (Axis[] | null)
+window?: (WalkWindow | null)
+cells?: (string[] | null)
+targetKind?: (("signal" | "allocation" | "strategy") | null)
 }
-export interface CellAdd {
-objectId: string
-op: "add"
-source: string
-type?: ("code" | "markdown")
-/**
- * The cell to put it after; at the end when absent.
- */
-after?: (string | null)
+export interface WalkWindow {
+windowType?: ("anchored" | "rolling")
+trainMonths: number
+testMonths: number
+warmupBars?: (number | null)
 }
-export interface CellReplace {
-objectId: string
-op: "replace"
-cellId: string
-/**
- * The cell's whole new text; its outputs are cleared.
- */
-source: string
+export interface ValidationResult {
+mode: string
+valid: boolean
+[k: string]: unknown
 }
-export interface CellDelete {
+export interface WriteCell {
+expectedVersion: number
+expectedProjectDigest: string
 objectId: string
-op: "delete"
-cellId: string
+op: ("add" | "replace" | "delete" | "move")
+cellId?: (string | null)
+position?: ("end" | "start" | "after")
+afterCellId?: (string | null)
+cellType?: (("code" | "markdown") | null)
+source?: (string | null)
 }
 export interface CellWritten {
+version: number
+projectDigest: string
 objectId: string
+op: ("add" | "replace" | "delete" | "move")
 cellId: string
-version: (number | string)
-cells: CellRef[]
+cells?: {
+[k: string]: unknown
+}[]
+[k: string]: unknown
 }
-export interface CellRef {
-cellId: string
+export interface WriteResearchListCreate {
+op: "create"
+name?: (string | null)
+symbols?: (Symbol[] | null)
+fromWatchlist?: (string | null)
+}
+export interface WriteResearchListUpdate {
+op: "update"
+listId: string
+name?: (string | null)
+symbols?: (Symbol[] | null)
+add?: (Symbol[] | null)
+remove?: (Symbol[] | null)
+fromWatchlist?: (string | null)
+}
+export interface WriteResearchListDelete {
+op: "delete"
+listId: string
+}
+export interface ResearchListResult {
+id?: (string | null)
+listId?: (string | null)
+name?: (string | null)
+deleted?: (boolean | null)
+[k: string]: unknown
+}
+export interface Empty {
+
+}
+export interface ResearchFact {
+eventId: string
+workspaceId: string
 type: string
+occurredAt: string
+observedAt: string
+object: {
+[k: string]: unknown
+}
+payload: {
+[k: string]: unknown
+}
+correlationId?: (string | null)
+[k: string]: unknown
 }
 export interface LibraryChangedEvent {
-itemId: (string | null)
-versionId: (string | null)
-}
-export interface LibraryUpdateFailedEvent {
 itemId: string
-versionId: string
 name: string
-version: number
-message: string
-}
-export interface ModelCheckProgressEvent {
-objectId: string
-workspaceId: (string | null)
-data: (ModelCheckData | null)
-}
-export interface ModelCheckData {
-stage: ("prices" | "facts")
-done: number
-total: number
-waitingFor: (string | null)
+kind: ("signal" | "strategy_returns" | "allocation")
+action: ("published" | "deleted" | "refs_switched")
+versionId?: (string | null)
+version?: (number | null)
+[k: string]: unknown
 }
 export interface ObjectChangedEvent {
 objectId: string
-kind: ("notebook" | "factor" | "model" | "allocation" | "strategy" | "library")
-workspaceId: (string | null)
-version: number
+kind: ("signal" | "allocation" | "strategy" | "notebook" | "folder")
+workspaceId: string
+version?: number
+[k: string]: unknown
 }
 export interface ObjectRunChangedEvent {
 runId: string
 objectId: string
-workspaceId: (string | null)
+workspaceId: string
 state: string
+[k: string]: unknown
 }
 export interface PackagesChangedEvent {
 state: ("completed" | "failed" | "cancelled")
+mode: ("host" | "overlay")
+packages?: string[]
+[k: string]: unknown
 }
 export interface ResearchCompletedEvent {
 runId: string
-state: string
 objectId: string
+state: ("completed" | "failed" | "cancelled" | "interrupted")
+[k: string]: unknown
 }
 export interface ResearchListsChangedEvent {
 listId: string
+[k: string]: unknown
 }
 
 export const MODULE = "quant";
-export const ACTIONS = ["add_allocation_shock", "apply_run", "archive_library_version", "build_results", "cancel_library_update", "cancel_run", "check_model", "check_parameters", "combine_model_runs", "control_notebook_kernel", "create_object", "create_object_folder", "create_research_list", "delete_object", "delete_object_folder", "delete_research_list", "estimate_sweep", "inspect_model_input", "install_deep_environment", "list_common_code", "list_library", "list_objects", "list_presets", "list_research_lists", "list_runs", "manage_package_install", "open_run_in_notebook", "plan_held_out", "plan_publication", "preview_notebook_extract", "promote_model_run", "publish_library_values", "publish_run", "read_environments", "read_library_item", "read_library_log", "read_library_material", "read_library_model", "read_library_values", "read_model_figures", "read_notebook_variables", "read_object", "read_quant_attention", "read_queue", "read_research_bars", "read_research_list", "read_run", "read_run_materials", "read_run_table", "rename_object_folder", "reset_model", "resume_run", "retry_library_version", "review_allocation_period", "run_cell", "save_notebook", "select_sweep_cell", "set_model_concurrency", "set_notebook_kernel", "start_notebook_backtest", "start_run", "start_sweep", "start_walk_forward", "trial_allocation", "update_library_version", "update_object", "update_research_list", "update_run", "validate_factor_formula", "validate_held_out", "write_as_code", "write_cell"] as const;
+export const ACTIONS = ["analyze_run", "control_notebook_kernel", "create_object", "delete_object", "freeze_research_bars", "install_packages", "list_objects", "list_runs", "manage_folders", "manage_library", "manage_run", "preview_snapshot_import", "publish_snapshot", "read_library", "read_library_values", "read_object", "read_resources", "read_run", "read_run_table", "run_cell", "start_run", "update_object", "validate_object", "write_cell", "write_research_list"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
-export const TASKS = ["install_deep_environment", "read_research_bars"] as const;
+export const TASKS = ["analyze_run", "freeze_research_bars", "install_packages", "preview_snapshot_import", "publish_snapshot", "run_cell", "start_run"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };
 export function createClient(ctx: Parameters<typeof client>[0]): TypedClient<Actions, (typeof TASKS)[number]> {
   return client<Actions, (typeof TASKS)[number]>(ctx, "quant");

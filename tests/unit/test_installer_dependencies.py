@@ -25,9 +25,6 @@ FILES = {
     ".venv/Lib/site-packages/talyx-0.2.3.dist-info/entry_points.txt": "[pyne.plugin]",
     "web/dist/index.html": "page",
     "web/src/main.tsx": "main",
-    "modules/quant/runtime/wheels/nautilus_trader.whl": "wheel",
-    "modules/quant/runtime/upstream/nautilus_trader.tar.gz": "source",
-    "modules/quant/runtime/strategy.identity.json": "identity",
     "modules/quant/backend/runs.py": "runs",
     "host/updates.py": "updates",
     "launch.py": "launch",
@@ -56,7 +53,7 @@ def test_the_same_dependencies_have_the_same_fingerprint_whatever_the_program(tm
     same = fingerprint(tmp_path / "base")
     program = {
         "host/updates.py": "updates 2", "launch.py": "launch 2", "pyproject.toml": "version = 0.2.4", "web/dist/index.html": "page 2",
-        "web/src/new.tsx": "new", "modules/quant/backend/runs.py": None, "modules/quant/runtime/strategy.identity.json": "identity",
+        "web/src/new.tsx": "new", "modules/quant/backend/runs.py": None,
         # the project's own copy in the environment is the program's
         ".venv/Lib/site-packages/host/app.py": "host 2", ".venv/Lib/site-packages/host/new.py": "new",
         ".venv/Lib/site-packages/talyx-0.2.4.dist-info/RECORD": "host/app.py,sha256=z,6\n",
@@ -78,8 +75,6 @@ def test_the_same_dependencies_have_the_same_fingerprint_whatever_the_program(tm
     {".venv/Lib/site-packages/uv/__init__.py": "uv, added by the build"},
     {".venv/Lib/site-packages/talyxx/__init__.py": "a library whose name only starts like the project's"},
     {".venv/Scripts/pythonw.exe": "another launcher"},
-    {"modules/quant/runtime/wheels/nautilus_trader.whl": "another wheel"},
-    {"modules/quant/runtime/upstream/nautilus_trader.tar.gz": "another source"},
     {".venv/Lib/site-packages/pandas/__init__.py": None, ".venv/Lib/site-packages/pandas/main.py": "pandas"},   # the same content elsewhere
 ], ids=lambda change: next(iter(change)))
 def test_any_change_in_the_dependencies_changes_the_fingerprint(tmp_path, change):
@@ -93,7 +88,7 @@ def test_the_update_package_holds_the_program_and_the_projects_copy_in_the_envir
     assert held == sorted([
         ".venv/Lib/site-packages/host/app.py", ".venv/Lib/site-packages/talyx-0.2.3.dist-info/RECORD",
         ".venv/Lib/site-packages/talyx-0.2.3.dist-info/entry_points.txt", ".venv/Lib/site-packages/talyx_sdk/__init__.py",
-        "host/updates.py", "launch.py", "modules/quant/backend/runs.py", "modules/quant/runtime/strategy.identity.json",
+        "host/updates.py", "launch.py", "modules/quant/backend/runs.py",
         "pyproject.toml", "web/dist/index.html", "web/src/main.tsx"])
 
 

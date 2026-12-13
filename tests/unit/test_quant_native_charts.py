@@ -84,7 +84,8 @@ def test_svg_bar_and_heatmap_exports_actual_heights_and_cells(tmp_path):
     pytest.importorskip("matplotlib")
     import matplotlib.pyplot as plt
     import pandas as pd
-    from native.chart_publication import svg_figure
+
+    from modules.quant.native.chart_publication import svg_figure
     figure, axes = plt.subplots(1, 2)
     axes[0].bar([1, 2], [2., 5.])
     axes[1].pcolormesh([[.1, .2], [.3, .4]])

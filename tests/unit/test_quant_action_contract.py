@@ -28,39 +28,35 @@ def test_action_examples_match_their_input_models():
             TypeAdapter(spec.input).validate_python(example)
 
 
-@pytest.mark.parametrize("kind,bars", [("strategy", 2520), ("factor", 2520), ("model", 2520)])
-def test_large_run_summary_wire_budget(kind, bars):
-    names = [f"XNYS:S{i:03}" for i in range(500)]
+@pytest.mark.parametrize("kind,bars", [("strategy", 2520), ("signal", 2520), ("allocation", 2520)])
+@pytest.mark.parametrize("editable", ["o", None])
+def test_large_run_summary_wire_budget(kind, bars, editable):
     span = {"start": "2015-01-02", "end": "2024-12-31", "timeframe": "1d"}
     summary = {
         "title": "Completed",
         "subtitle": "10 years",
-        "openTarget": {"module": "quant", "panelType": "quant", "objectId": "o"},
+        "openTarget": {"module": "quant", "panelType": "workspace", "objectId": "run:r"},
         "keyNumbers": [{"label": "Return", "value": "18.2", "unit": "%", "direction": "up"}],
     }
     value = {
         "objectId": "o",
+        "workspaceId": "ws",
+        "editableObjectId": editable,
         "runId": "r",
-        "objectName": "Experiment",
+        "objectKind": kind,
+        "name": "Experiment",
         "number": 2,
-        "kind": kind,
-        "runKind": "run",
+        "runKind": "single",
         "state": "completed",
         "summary": summary,
         "tested": {**span, "bars": bars},
-        "requested": {**span, "untilLatest": False},
-        "heldOutFrom": None,
-        "numbers": {"return": 0.182},
-        "symbols": {"set": 500, "used": 500, "dropped": [], "droppedTotal": 0},
-        "createdAt": "2025-01-02T09:00:00Z",
-        "endedAt": "2025-01-02T09:05:10Z",
-        "progress": None,
-        "failure": None,
-        "settings": {"data": {**span, "symbols": names}, "params": {}, "run": {}},
-        "checks": [],
-        "changed": [],
-        "parts": ["summary", "settings"],
-        "tables": ["daily"],
+        "untilLatest": False,
+        "resolvedUntil": "2024-12-31",
+        "metrics": {"return": 0.182},
+        "symbols": {"requested": 500, "used": 500, "dropped": [], "droppedTotal": 0},
+        "warnings": [],
+        "publishedVersions": [],
+        "reportBuilt": True,
     }
     codec = TypeAdapter(results.RunSummary)
     assert len(codec.dump_json(codec.validate_python(value)).decode()) <= 18_000

@@ -28,13 +28,15 @@ from typing import Any
 from talyx_sdk.i18n import mark, t
 
 from vocabulary.identity import timeframe_nanoseconds
+from vocabulary.instruments import ASSET_CLASSES, MarketInstrument
 
 from . import bars
 from .common import DAY_NS, MarketError, now_ns
 from .identity import ADJUSTMENT_MARKETS
 from .network import localize_problem
-from .routing import JOBS, PRIORITY, depth_start, in_worker, period_start
+from .routing import JOBS, PRIORITY, _in_scope, depth_start, in_worker, period_start
 from .sources.base import MeteredSource, Target
+from .sources.extension import ExtensionSource
 from .store import Spans
 
 PAGE = 40
@@ -47,37 +49,206 @@ SAMPLES = {
     "FX": ("EURUSD=X", "24_7"),
 }
 MARKET_KINDS = ("bars", "actions", "classification", "shares", "financials", "members", "listings")
+_VALID_MARKET_TYPES = frozenset({"spot", "swap", "future", "option", "cfd", "unknown"})
+_MARKET_TYPE_ALIASES = {"perpetual": "swap", "perp": "swap", "futures": "future"}
 
 
-def sample_target(source_entry, sample: str | None = None, identity=None) -> Target | None:
-    """A sample instrument inside a source's declared scope (on a venue, its main BTC pair when its list is in)."""
-    coverage = source_entry.coverage or source_entry.descriptor.get("withKey") or {"rows": []}
-    for item in coverage["rows"]:
-        scope = item["scope"]
-        asset_classes = scope.get("assetClasses") or []
-        for market in scope.get("markets", []):
+def _normalize_market_type(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = _MARKET_TYPE_ALIASES.get(value.strip().lower(), value.strip().lower())
+    return normalized if normalized in _VALID_MARKET_TYPES else None
+
+
+def _scope_market_types(scope: dict) -> list[str]:
+    out: list[str] = []
+    for raw in scope.get("marketTypes") or ():
+        normalized = _normalize_market_type(raw)
+        if normalized is not None and normalized not in out:
+            out.append(normalized)
+    return out
+
+
+def _scope_asset_classes(scope: dict) -> list[str]:
+    out: list[str] = []
+    for raw in scope.get("assetClasses") or ():
+        if isinstance(raw, str) and raw in ASSET_CLASSES and raw not in out:
+            out.append(raw)
+    return out
+
+
+def _synthetic_v2_instrument(
+    venue_id: str,
+    symbol: str,
+    *,
+    asset_class: str,
+    market_type: str,
+    calendar_id: str,
+    adjustment_eligible: bool,
+) -> dict:
+    orientation = "linear" if market_type in ("swap", "future") else "none"
+    return MarketInstrument(
+        instrumentId="vi2_" + "0" * 32,
+        identityVersion=2,
+        venueId=venue_id,
+        symbol=symbol,
+        displaySymbol=symbol,
+        marketType=market_type,
+        assetClass=asset_class,
+        contractOrientation=orientation,
+        calendarId=calendar_id,
+        adjustmentEligible=adjustment_eligible,
+    ).wire_dict()
+
+
+def _synthetic_v1_instrument(venue_id: str, scope: dict, sample: str | None = None) -> dict:
+    market_types = _scope_market_types(scope)
+    market_type = market_types[0] if market_types else "spot"
+    asset_classes = _scope_asset_classes(scope)
+    asset_class = asset_classes[0] if asset_classes else "crypto"
+    orientation = "linear" if market_type in ("swap", "future") else "none"
+    symbol = sample or ("BTC/USDT:USDT" if market_type == "swap" else "BTC/USDT")
+    base = quote = settle = None
+    if "/" in symbol:
+        base_part, rest = symbol.split("/", 1)
+        quote_part, _, settle_part = rest.partition(":")
+        base = base_part or None
+        quote = quote_part or None
+        settle = settle_part or (quote if market_type == "swap" else None)
+    native_id = symbol.split(":", 1)[0].replace("/", "")
+    return MarketInstrument(
+        identityVersion=1,
+        venueId=venue_id,
+        symbol=symbol,
+        displaySymbol=symbol,
+        marketType=market_type,
+        assetClass=asset_class,
+        base=base,
+        quote=quote,
+        settle=settle,
+        contractOrientation=orientation,
+        calendarId="24_7",
+        adjustmentEligible=False,
+        nativeId=native_id,
+    ).wire_dict()
+
+
+def _unknown_target(target: Target) -> Target:
+    """Build a schema-valid test target whose symbol does not exist on the source."""
+    symbol = "699999.SH" if target.market == "CN" else "ZZZZQ.NOSUCH"
+    fields = {
+        **target.instrument,
+        "symbol": symbol,
+        "displaySymbol": "ZZZZQ",
+        "nativeId": None,
+    }
+    if fields.get("identityVersion") == 1:
+        fields["instrumentId"] = None
+        if fields.get("base") is not None:
+            fields["base"] = "ZZZZQ"
+    return Target(MarketInstrument.from_wire(fields).wire_dict(), [])
+
+
+def sample_target(
+    source_entry,
+    sample: str | None = None,
+    identity=None,
+    *,
+    coverage: dict | None = None,
+    kind: str | None = None,
+) -> Target | None:
+    """A sample instrument inside a source's declared scope (on a venue, its main BTC pair or a listed contract when its list is in)."""
+    cov = coverage or source_entry.coverage or source_entry.descriptor.get("withKey") or {"rows": []}
+    rows = cov.get("rows") or []
+    if kind is not None:
+        ordered_rows = (
+            [r for r in rows if r.get("kind") == kind and r.get("periods")]
+            + [r for r in rows if r.get("kind") != kind and r.get("periods")]
+            + [r for r in rows if not r.get("periods")]
+        )
+    else:
+        ordered_rows = [r for r in rows if r.get("periods")] + [r for r in rows if not r.get("periods")]
+    fallback_venue: tuple[str, dict] | None = None
+    for item in ordered_rows:
+        scope = item.get("scope") or {}
+        asset_classes = _scope_asset_classes(scope)
+        market_types = _scope_market_types(scope)
+        for market in scope.get("markets") or ():
             if market == "FX" and "precious_metal" in asset_classes:
                 code = sample or "XAUUSD"
-                return Target({"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": "FX",
-                               "symbol": code, "displaySymbol": code, "assetClass": "precious_metal",
-                               "marketType": "spot", "calendarId": "FX_24_5", "adjustmentEligible": False}, [])
+                return Target(
+                    _synthetic_v2_instrument(
+                        "FX",
+                        code,
+                        asset_class="precious_metal",
+                        market_type="spot",
+                        calendar_id="FX_24_5",
+                        adjustment_eligible=False,
+                    ),
+                    [],
+                )
             if market in SAMPLES:
                 code, calendar = SAMPLES[market]
                 code = sample or code
                 asset_class = asset_classes[0] if asset_classes else ("fx" if market == "FX" else "equity")
-                return Target({"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": market,
-                               "symbol": code, "displaySymbol": code, "assetClass": asset_class, "marketType": "spot",
-                               "calendarId": calendar,
-                               "adjustmentEligible": asset_class == "equity" and market in ADJUSTMENT_MARKETS}, [])
-        for venue in scope.get("venues", []):
-            listed = identity.search(sample or "BTC", venues=[venue], limit=1) if identity is not None else []
+                market_type = market_types[0] if market_types else "spot"
+                return Target(
+                    _synthetic_v2_instrument(
+                        market,
+                        code,
+                        asset_class=asset_class,
+                        market_type=market_type,
+                        calendar_id=calendar,
+                        adjustment_eligible=(
+                            asset_class == "equity" and market_type == "spot" and market in ADJUSTMENT_MARKETS
+                        ),
+                    ),
+                    [],
+                )
+        for venue in scope.get("venues") or ():
+            if identity is not None:
+                listed = identity.search(
+                    sample or "BTC",
+                    venues=[venue],
+                    asset_classes=asset_classes or None,
+                    market_types=market_types or None,
+                    limit=1,
+                )
+                if listed:
+                    return Target(listed[0]["instrument"], [])
+                if sample is None:
+                    catalog = identity.catalog_page(
+                        venue,
+                        kinds=("contract",),
+                        asset_classes=asset_classes or None,
+                        market_types=market_types or None,
+                        include_inactive=False,
+                        after=None,
+                        limit=1,
+                    )
+                    if catalog:
+                        return Target(catalog[0], [])
+            if fallback_venue is None:
+                fallback_venue = (venue, scope)
+    if fallback_venue is not None:
+        venue, scope = fallback_venue
+        if identity is not None:
+            listed = identity.search(sample or "BTC", venues=[venue], limit=1)
             if listed:
                 return Target(listed[0]["instrument"], [])
-            symbol = sample or "BTC/USDT"
-            return Target({"instrumentId": "vi1_sample", "identityVersion": 1, "venueId": venue, "symbol": symbol,
-                           "displaySymbol": symbol, "nativeId": symbol.replace("/", ""), "assetClass": "crypto",
-                           "marketType": "spot", "base": symbol.split("/")[0], "quote": symbol.split("/")[-1],
-                           "calendarId": "24_7"}, [])
+            if sample is None:
+                catalog = identity.catalog_page(
+                    venue,
+                    kinds=("contract",),
+                    asset_classes=None,
+                    market_types=None,
+                    include_inactive=False,
+                    after=None,
+                    limit=1,
+                )
+                if catalog:
+                    return Target(catalog[0], [])
+        return Target(_synthetic_v1_instrument(venue, scope, sample), [])
     return None
 
 
@@ -128,9 +299,11 @@ class SourceAdmin:
             return "off", None
         if entry.rejected == "unsubscribed":
             return "unsubscribed", _localized_problem(entry.problem)
+        if entry.rejected == "unauthorized" or (entry.coverage is None and entry.problem is not None):
+            return "failing", _localized_problem(entry.problem)
         if not self.registry.configured(entry):
             return "not_configured", None
-        if entry.rejected == "unauthorized" or entry.coverage is None:
+        if entry.coverage is None:
             return "failing", _localized_problem(entry.problem)
         if entry.gate.cool_until > now_ns():
             return "rate_limited", {"code": "rate_limited", "message": t("Rate limited"),
@@ -227,7 +400,7 @@ class SourceAdmin:
         now = now_ns()
 
         def earliest(item):
-            return min((period_start(p, "last", now) for p in item.get("periods", [])), default=now)
+            return min((period_start(p, "last", now) for p in (item.get("periods") or ())), default=now)
 
         if earliest(first) < earliest(second):
             return t("Deeper history than {source}", source=self.market.source_ref(second_id)["name"])
@@ -258,7 +431,7 @@ class SourceAdmin:
     def details(self, source_id: str) -> dict:
         entry = self.registry.entry(source_id)
         declared = entry.descriptor.get("settings") or []
-        secret = {item["name"] for item in declared if item["secret"]}
+        secret = {item["name"] for item in declared if item.get("secret")}
         settings = {"schema": declared,
                     "values": {k: v for k, v in entry.source.settings.items() if k not in secret}}
         if isinstance(entry.source, MeteredSource):
@@ -309,11 +482,20 @@ class SourceAdmin:
         if op == "test_all":
             return {"tests": await self.test_all(), "changed": False}
         if op == "reconnect":
-            entry = self.registry.entry(operation["source"])
+            source_id = operation["source"]
+            entry = self.registry.entry(source_id)
             await entry.source.close()
-            self.registry.set_rejected(operation["source"], None)
+            self.registry.set_rejected(source_id, None)
+            entry.problem = None
+            entry.failed = None
             entry.denied_kinds.clear()
-            await self.registry.refresh(operation["source"])
+            if isinstance(entry.source, ExtensionSource):
+                await self.market._init_extension_source(source_id, load_catalogs=True)
+            else:
+                await entry.source.load_secrets(source_id)
+                await self.registry.refresh(source_id)
+                if entry.source.supports("catalog") and self.registry.usable(entry):
+                    self.market.instruments.start_loading()
             return {"tests": [], "changed": True}
         raise MarketError("invalid_input", t("Unknown operation {op}", op=op))
 
@@ -326,16 +508,16 @@ class SourceAdmin:
             spec = declared.get(name)
             if spec is None:
                 raise MarketError("invalid_input", t("{source_id} has no setting {name}", source_id=self.market.source_ref(source_id)["name"], name=name))
-            if spec["secret"] and not allow_secrets:
+            if spec.get("secret") and not allow_secrets:
                 raise MarketError("invalid_input", t("{name} is secret: enter it in the Market panel", name=name))
             kind = spec["type"]
             if item is not None and ((kind == "integer" and type(item) is not int)
                                      or (kind == "boolean" and not isinstance(item, bool))
                                      or (kind in ("string", "choice") and not isinstance(item, str))
-                                     or (kind == "choice" and item not in spec.get("choices", []))):
+                                     or (kind == "choice" and item not in (spec.get("choices") or ()))):
                 raise MarketError("invalid_input", t("{source_id}.{name} must be a {kind}", source_id=self.market.source_ref(source_id)["name"], name=name, kind=kind))
         result = await entry.source.configure(source_id, values)
-        plain = {k: v for k, v in values.items() if not declared[k]["secret"]}
+        plain = {k: v for k, v in values.items() if not declared[k].get("secret")}
         if plain:
             self.registry.set_settings(source_id, plain, call)
         self.registry.set_rejected(source_id, None)
@@ -345,7 +527,7 @@ class SourceAdmin:
         self.last_tests.pop(source_id, None)
         await self.registry.refresh(source_id)
         if not defer_switch:
-            if any(declared[name]["secret"] for name in values) and entry.source.key_configured:
+            if any(declared[name].get("secret") for name in values) and entry.source.key_configured:
                 if entry.source.supports("catalog"):
                     self.market.instruments.start_loading()
                 if hasattr(entry.source, "code_history"):
@@ -411,15 +593,22 @@ class SourceAdmin:
         if custom is not None:
             return await custom(source_id)
         if "history" in entry.descriptor["supports"]:
-            target = sample_target(entry, identity=self.market.identity)
             coverage = entry.coverage or await source.describe(source_id)
-            row = next((r for r in coverage["rows"] if r.get("periods")), None)
+            target = sample_target(entry, identity=self.market.identity, coverage=coverage)
+            period_rows = [r for r in (coverage.get("rows") or ()) if r.get("periods")]
+            row = (
+                next((r for r in period_rows if _in_scope(r.get("scope") or {}, target.instrument)), None)
+                if target is not None
+                else None
+            ) or (period_rows[0] if period_rows else None)
             if target is not None and row is not None:
                 timeframe = row["periods"][-1]["timeframe"]
                 now = now_ns()
                 return await source.history(source_id, target, row["kind"], timeframe, "last", now - 10 * DAY_NS, now)
         if "catalog" in entry.descriptor["supports"]:
-            scope = (entry.coverage or {"rows": [{"scope": {}}]})["rows"][0]["scope"]
+            coverage = entry.coverage or await source.describe(source_id)
+            rows = coverage.get("rows") or []
+            scope = (rows[0].get("scope") or {}) if rows else {}
             return await source.catalog(source_id, scope, "production", None)
         if "research" in entry.descriptor["supports"]:
             coverage = entry.coverage or await source.describe(source_id)
@@ -427,11 +616,29 @@ class SourceAdmin:
             if row is not None:
                 kind = row["kind"]
                 if kind == "members":
-                    target = Target({"identityVersion": 2, "venueId": "US", "symbol": "^GSPC",
-                                     "assetClass": "index", "marketType": "spot", "calendarId": "XNYS"}, [])
+                    target = Target(
+                        _synthetic_v2_instrument(
+                            "US",
+                            "^GSPC",
+                            asset_class="index",
+                            market_type="spot",
+                            calendar_id="XNYS",
+                            adjustment_eligible=False,
+                        ),
+                        [],
+                    )
                 else:
-                    target = Target({"identityVersion": 2, "venueId": "US", "symbol": "AAPL",
-                                     "assetClass": "equity", "marketType": "spot", "calendarId": "XNYS"}, [])
+                    target = Target(
+                        _synthetic_v2_instrument(
+                            "US",
+                            "AAPL",
+                            asset_class="equity",
+                            market_type="spot",
+                            calendar_id="XNYS",
+                            adjustment_eligible=True,
+                        ),
+                        [],
+                    )
                 return await source.research(source_id, target, kind)
         return await source.describe(source_id)
 
@@ -478,10 +685,10 @@ class SourceAdmin:
         rows = coverage.get("rows") or []
         check("describe", bool(rows) and all("scope" in r and "kind" in r and "live" in r for r in rows),
               "describe() must give rows with scope, kind and live")
-        periods = [(r["kind"], p) for r in rows for p in r.get("periods", []) if r["kind"] == "bars"]
+        periods = [(r["kind"], p) for r in rows for p in (r.get("periods") or ()) if r["kind"] == "bars"]
         check("periods", all(timeframe_nanoseconds(p["timeframe"]) for _k, p in periods),
               "every period needs a known timeframe")
-        target = sample_target(entry, sample, self.market.identity)
+        target = sample_target(entry, sample, self.market.identity, coverage=coverage, kind="bars")
         if getattr(source, "usage_billed", False) or target is None or not periods or "history" not in entry.descriptor["supports"]:
             try:
                 started = time.perf_counter()
@@ -499,7 +706,13 @@ class SourceAdmin:
             self.registry.reached(source_id)
             result["latencyMs"] = int(1000 * latencies[-1])
             return result
-        kind, period = min(periods, key=lambda item: timeframe_nanoseconds(item[1]["timeframe"]))
+        matching_periods = [
+            (r["kind"], p)
+            for r in rows
+            if r["kind"] == "bars" and _in_scope(r.get("scope") or {}, target.instrument)
+            for p in (r.get("periods") or ())
+        ]
+        kind, period = min(matching_periods or periods, key=lambda item: timeframe_nanoseconds(item[1]["timeframe"]))
         timeframe = period["timeframe"]
         step = timeframe_nanoseconds(timeframe)
         now = now_ns()
@@ -539,7 +752,8 @@ class SourceAdmin:
             try:
                 second = await asyncio.wait_for(
                     source.history(source_id, target, kind, timeframe, "last", int(first.next), now), TEST_SECONDS)
-                later = [int(t) for t in second.columns.get("time", [])]
+                second_times = second.columns.get("time") if second.columns else None
+                later = [int(t) for t in second_times] if second_times is not None else []
                 earlier = [int(t) for t in times] if has_rows else []
                 overlap = bool(later and earlier and min(later) <= max(earlier))
                 check("paging", not overlap and (not later or min(later) >= int(first.next)),
@@ -547,8 +761,7 @@ class SourceAdmin:
                       else "the next page starts before the continuation point")
             except (TimeoutError, MarketError) as exc:
                 check("paging", False, f"the next page failed: {getattr(exc, 'message', exc)}")
-        unknown = Target({**target.instrument, "symbol": "ZZZZQ.NOSUCH" if target.market != "CN" else "699999.SH",
-                          "displaySymbol": "ZZZZQ"}, [])
+        unknown = _unknown_target(target)
         try:
             empty = await asyncio.wait_for(source.history(source_id, unknown, kind, timeframe, "last", start, now),
                                            TEST_SECONDS)
@@ -589,7 +802,7 @@ class SourceAdmin:
             if record is None:
                 continue
             ranked = self.registry.rank(record, "bars", key.timeframe)
-            best = next(((sid, period) for sid, row in ranked for period in row["periods"]
+            best = next(((sid, period) for sid, row in ranked for period in (row.get("periods") or ())
                          if period["timeframe"] == key.timeframe), None)
             if best is None:
                 continue

@@ -17,6 +17,7 @@ Developer serves module development in TalyxTerminal, and the development featur
 - Unsaved buffers are written to disk and survive a restart; they can be opened or discarded from **Recovery**. Clean documents are not stored; the file is read again next time.
 - The backend checks the size and modification time of open files every second. When a file changes outside: a clean buffer follows the disk; with unsaved input both are kept, marked **Changed on disk**, and the author compares and chooses **Keep mine** or the disk version. A file that fails to read (for example, locked by another program) affects only that file and resyncs automatically once unlocked.
 - When another writer (the Quant parameter panel, checkpoint restore and so on) changes the backend buffer: if this window has no unsent input, the change is adopted; otherwise both are kept, marked **Changed elsewhere**, and compared and resolved in place, so nothing is overwritten.
+- Batch-replacing shared UTF-8 files across modules uses `documents.replace_files`. Each entry passes `documentId`, buffer version `expectedVersion`, and on-disk SHA-256 `expectedSourceVersion`, with `content` set to the new text or `null` to delete. All targets are checked upfront; if any file has unsaved input or a mismatched version, the entire batch is rejected.
 - Ctrl+S saves the current file. Saving checks the disk version and reports a conflict instead of overwriting if the file changed meanwhile. Saving writes source only; it never runs code.
 - The controlled text editor view `developer.text_editor` lets other modules embed an editing box not bound to a document: the module supplies the content and language, each change is sent back as `changed`, and the module keeps the content itself (for example, notebook cells). In `assist` mode, completion and hover are requested from the module.
 - When closing a tab, an embedded editor or the Developer panel with unsaved files that no other view still shows, you are asked to save, discard or cancel.
@@ -43,4 +44,4 @@ This follows how VS Code extensions are written and tried in a development host,
 
 Archives or folders from others are installed under Community → Installed. Building installer packages, starting a separate application instance for trying a module, and online publishing are not supported.
 
-For module structure and the SDK, see [docs/development.md](../../docs/development.md) and [docs/architecture.md](../../docs/architecture.md).
+For module structure, `market.data_source` examples, and the SDK, see [docs/developer-guide.md](../../docs/developer-guide.md), [docs/development.md](../../docs/development.md), and [docs/architecture.md](../../docs/architecture.md).

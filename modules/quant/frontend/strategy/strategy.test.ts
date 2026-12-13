@@ -1,24 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
-import type { RunSettings, RunSettingsView } from "./api";
-import { CHECKS, run, work } from "./fixtures";
+import type { ModuleContext } from "@talyx/sdk";
+import { buildEquityFigure, normalizeRunRow, normalizeRunSummary, normalizeWork, strategyApi, type RunSettings, type RunSettingsView } from "./api";
+import { STATS, work } from "./fixtures";
 import { paramsLine, settingName } from "./names";
 import { dataToText } from "./Results";
+import { runNoteSummary } from "./RunsDock";
+import { exitLabel } from "./TradesTable";
 import { differing } from "./Settings";
-import { mergeRun, noOwnResults, progressText, rowProgress, stored_of } from "./StrategyPage";
-import { checkItems, costsText, keyNumbers, runRows } from "./Work";
-
-const compared = {
-  runId: "run-9", number: 9, label: "#9", stats: null,
-  delta: { cagr: 0.021, maxDrawdown: -0.014, sharpe: 0.1, overBenchmark: 0.02, costsAYear: -0.005, trades: -12, totalReturn: null },
-  whatDiffers: ["periods differ"],
-};
+import { mergeRun, stored_of } from "./StrategyPage";
+import { costsText, keyNumbers, lookaheadText } from "./Work";
 
 describe("Strategy pure logic", () => {
-  it("formats costs, builds key numbers with section jumps, and maps check items", () => {
+  it("formats costs, builds key numbers with section jumps, and formats neutral lookahead status", () => {
     expect([costsText(0.1007), costsText(0.0004), costsText(0.00004), costsText(0)])
       .toEqual(["−10.1%", "−0.04%", "0.00%", "0.0%"]);
 
-    const items = keyNumbers(work({ compared }), () => undefined);
+    const items = keyNumbers(work(), () => undefined, { label: "#9", stats: { ...STATS, cagr: 0.05, sharpe: 0.32 } });
     expect(items.map(item => item.label)).toEqual(["CAGR", "Max drawdown", "Sharpe", "Over BTC hold", "Costs, a year", "Trades"]);
     expect(items[0].title).toContain("Total +14.5%");
     expect(items[2].title).toBe("annualized over 365 days");
@@ -32,55 +29,40 @@ describe("Strategy pure logic", () => {
     clickable[4].onClick?.();
     expect(go.mock.calls.map(call => call[0])).toEqual(["equity", "rolling", "costs"]);
 
-    const checkGo = vi.fn();
-    const checks = checkItems(CHECKS, checkGo);
-    expect(checks.map(item => item.state)).toEqual(["notrun", "ok", "watch"]);
-    expect(checks[0].onClick).toBeUndefined();
-    checks[2].onClick?.();
-    expect(checkGo).toHaveBeenCalledWith("trades");
+    expect(lookaheadText({ status: "clean" })).toBe("Code lookahead: clean");
+    expect(lookaheadText({ status: "mismatch" })).toBe("Code lookahead: mismatch detected");
+    expect(lookaheadText({ status: "inconclusive" })).toBe("Code lookahead: inconclusive");
+    expect(lookaheadText(null)).toBeNull();
+    expect(exitLabel("cross_down")).toBe("Cross down");
+    expect(exitLabel("stop")).toBe("Stop");
   });
 
-  it("marks selected/compared/checked runRows, merges settings, tracks progress, and resolves own results", () => {
-    const rows = runRows([
-      { id: "a", number: 2, kind: "backtest", state: "completed", createdAt: 1, endedAt: 2, changes: [{ what: "lookback", from: 24, to: 48 }], stats: work().stats, failure: null, starred: true, note: "", tags: ["notebook"], heldOut: false },
-      { id: "b", number: 1, kind: "backtest", state: "failed", createdAt: 1, endedAt: 2, changes: [], stats: null, failure: { error: "boom", line: 7 }, starred: false, note: "", tags: [], heldOut: false },
-    ], "a", "b", new Set(["b"]));
-    expect(rows.map(r => [r.selected, r.compared, r.checked])).toEqual([[true, false, false], [false, true, true]]);
-
+  it("merges run settings, builds solid-surface equity figure, and normalizes work payload", () => {
     expect(mergeRun({ exchange: { leverage: 2 }, capital: 5 }, { exchange: { stopTrigger: "mark" } }))
       .toEqual({ exchange: { leverage: 2, stopTrigger: "mark" }, capital: 5 });
     expect(mergeRun({ exchange: { leverage: 2 }, costs: { impact: 1 } }, { exchange: { leverage: null }, capital: null }))
       .toEqual({ costs: { impact: 1 } });
 
-    expect(progressText(run({ state: "running", progress: { simulatedTo: Date.UTC(2024, 5, 1), value: 0.4, tradesSoFar: 17, stage: "backtest" } })))
-      .toEqual({ stage: "Backtesting to Jun 1, 2024", count: "17 trades", value: 0.4 });
-
-    const sweepRow = {
-      id: "run-11", number: 11, kind: "sweep" as const, state: "running" as const, stage: "sweep", createdAt: 0, endedAt: null,
-      changes: [], stats: null, failure: null, starred: false, note: "", tags: [], heldOut: false,
-      sweep: { metric: "sharpe", done: 1, total: 3, completed: 1, failed: 0, best: null },
-    };
-    expect(rowProgress(sweepRow)).toEqual({ stage: "Running the combinations", count: "1 of 3", value: 1 / 3 });
-    expect(rowProgress({ ...sweepRow, stage: "data" })).toEqual({ stage: "Fetching prices", value: null });
-    expect(rowProgress(null).stage).toBe("Starting");
-
-    expect(noOwnResults(run({ id: "run-8", kind: "walk", shownRunId: "run-8" }))).toBe(true);
-    expect(noOwnResults(run({ id: "run-7", kind: "sweep", shownRunId: "run-7c" }))).toBe(false);
-    expect(noOwnResults(run({ id: "run-6", kind: "backtest", shownRunId: "run-6" }))).toBe(false);
-    expect(noOwnResults(null)).toBe(false);
-
-    const fetch = { step: "prices" as const, done: 150, total: 617, leftOut: ["VRSK", "K", "WBD", "HBI"] };
-    expect(progressText(run({ state: "preparing", stage: "data", progress: { stage: "data", fetch } as never })))
-      .toEqual({ stage: "Fetching prices: 150 of 617", count: "4 left out: VRSK, K, WBD, …", value: 150 / 617 });
-    expect(progressText(run({ state: "preparing", stage: "data", progress: { stage: "data", fetch: { ...fetch, step: "terms", leftOut: [] } } as never })).stage)
-      .toBe("Reading trading terms: 150 of 617");
-    expect(progressText(run({ state: "preparing", stage: "data", progress: null })).stage).toBe("Fetching prices");
-    expect(progressText(run({ state: "preparing", stage: "environment", progress: { stage: "environment", fetch } as never })).stage)
-      .toBe("Preparing the environment");
-    expect(progressText(run({ state: "running", stage: "sweep", progress: null })).stage).toBe("Running the combinations");
+    const normalized = normalizeWork({
+      kind: "multi",
+      currency: "USD",
+      capital: 100_000,
+      annualization: 252,
+      benchmarkLabel: "US:SPY hold",
+      stats: STATS,
+      costs: { fees: 10, spread: 5, impact: 0, funding: 0, borrow: 0, total: 15, gross: 100, net: 85, incomplete: [] },
+      equity: [[Date.UTC(2025, 0, 2), 100_000], [Date.UTC(2025, 0, 3), 101_500]],
+      drawdown: [[Date.UTC(2025, 0, 2), 0], [Date.UTC(2025, 0, 3), -0.01]],
+      benchmark: [[Date.UTC(2025, 0, 2), 100_000], [Date.UTC(2025, 0, 3), 100_800]],
+      instruments: [{ symbol: "AAPL", instrumentId: "US:AAPL" }, { symbol: "MSFT", instrumentId: "US:MSFT" }],
+    });
+    expect(normalized.kind).toBe("multi");
+    expect(normalized.instrumentCount).toBe(2);
+    const fig = buildEquityFigure(normalized);
+    expect(fig?.data).toHaveLength(3);
   });
 
-  it("formats data-to dates, human-readable setting names, differing settings, and stored_of CFD overrides", () => {
+  it("formats data-to dates, human-readable setting names, differing settings, and stored_of overrides", () => {
     expect(dataToText("2025-10-31")).toBe("Oct 31, 2025");
     expect(dataToText(Date.UTC(2025, 9, 31))).toBe("Oct 31, 2025");
     expect(dataToText(undefined)).toBe("");
@@ -113,20 +95,136 @@ describe("Strategy pure logic", () => {
     expect([...changed].sort()).toEqual(["capital", "exchange.leverage"]);
 
     const defaults = {
-      capital: 10000, currency: "USD", executionMode: "ticks", maxPosition: 1, fill: "nextOpen",
-      shorting: "allowed", halted: "keep", benchmark: { kind: "hold" }, riskFree: { basis: "zero" },
-      heldOutFrom: null, limitThroughTicks: 0,
-      exchange: { leverage: 100, marginModel: "standard", liquidation: true, maintenancePct: 50, stopTrigger: "last", positionMode: "hedge" },
+      capital: 10000, currency: "USD", maxPosition: 1, fill: "nextOpen",
+      shorting: "allowed", benchmark: { kind: "hold" }, riskFree: { basis: "zero" },
+      limitThroughTicks: 0,
+      exchange: { leverage: 100, maxLeverage: null, marginModel: "standard", liquidation: true, maintenancePct: 50, stopTrigger: "last", positionMode: "hedge" },
       costs: { commissionPerLot: 0, feeSource: "from Market", feePct: 0.04, makerPct: 0.02, halfSpreadBps: 0, impact: 0, volumeCapPct: null },
     } as unknown as RunSettings;
-    const settingsView = { kind: "cfd", defaults, effective: defaults, applicable: { exchange: [], costs: [] } } as unknown as RunSettingsView;
-    const cfdRun = {
-      ...defaults, currency: "JPY", executionMode: "bars",
-      costs: { ...defaults.costs, feeSource: "from Market", feePct: 0.05 },
-    } as unknown as RunSettings;
+    const settingsView = { kind: "cfd", defaults, effective: defaults, applicable: { exchange: [], margin: null, benchmark: [], shorting: true } } as unknown as RunSettingsView;
+    const cfdRun = { ...defaults, currency: "JPY", fill: "nextClose" as const };
     const stored = stored_of(cfdRun, settingsView);
     expect(stored.currency).toBe("JPY");
-    expect(stored.executionMode).toBe("bars");
-    expect(stored.costs?.feePct).toBeUndefined();
+    expect(stored.fill).toBe("nextClose");
+  });
+
+  it("normalizes Work byInstrument, parses JSON rebalances, passes trades filter.id, and preserves compared runs", async () => {
+    const multiWork = normalizeWork({
+      kind: "multi",
+      currency: "USD",
+      capital: 100_000,
+      byInstrument: [
+        { instrument: "SPY", instrumentId: "US:SPY", pnl: 1200, fees: 12, gross: 1212, trades: 4 },
+      ],
+    });
+    expect(multiWork.multi?.byInstrument).toHaveLength(1);
+    expect(multiWork.multi?.byInstrument[0]).toMatchObject({ name: "SPY", pnl: 1200, trades: 4 });
+
+    const calls: { url: string; init?: RequestInit }[] = [];
+    const ctx = {
+      modules: { call: vi.fn() },
+      routes: {
+        fetch: vi.fn(async (url: string, init?: RequestInit) => {
+          calls.push({ url, init });
+          if (url.includes("/runs/r1/table")) {
+            const body = JSON.parse(String(init?.body ?? "{}"));
+            if (body.table === "rebalances") {
+              return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ "content-type": "application/json" }),
+                json: async () => ({
+                  columns: [{ name: "at" }, { name: "targets" }, { name: "orderCount" }],
+                  rows: [[1704153600000, "{\"SPY\":0.6,\"IEF\":0.4}", 2]],
+                  total: 1,
+                }),
+              };
+            }
+            if (body.table === "trades") {
+              return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ "content-type": "application/json" }),
+                json: async () => ({
+                  columns: [{ name: "id" }, { name: "instrument" }, { name: "side" }, { name: "entry" }, { name: "entryPrice" }, { name: "exitBy" }, { name: "qty" }],
+                  rows: [[250, "SPY", "Long", 1704153600000, 470, "cross_down", 10]],
+                  total: 1,
+                }),
+              };
+            }
+          }
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: async () => ({
+              data: {
+                toc: [{ id: "summary", title: "Summary" }],
+                sections: { summary: {} },
+                compared: [{ runId: "r0", number: 1, label: "#1", stats: null, rows: { CAGR: 0.1 } }],
+              },
+            }),
+          };
+        }),
+      },
+    } as unknown as ModuleContext;
+
+    const api = strategyApi(ctx);
+    const reb = await api.rebalances("r1");
+    expect(reb.rows[0].targets).toEqual({ SPY: 0.6, IEF: 0.4 });
+    expect(reb.rows[0].count).toBe(2);
+
+    const tr = await api.trades("r1", { id: 250 });
+    expect(tr.rows).toHaveLength(1);
+    const tradeReq = JSON.parse(String(calls[1].init?.body ?? "{}"));
+    expect(tradeReq.filter).toEqual({ id: 250 });
+
+    const res = await api.results("r1", ["r0"]);
+    expect(res.compared).toHaveLength(1);
+    expect(res.compared?.[0].label).toBe("#1");
+  });
+
+  it("formats RunsDock sweep and walk-forward summaries from real backend fields and normalizes legacy start/end", () => {
+    const sweepRow = normalizeRunRow({
+      runId: "r_sw",
+      number: 4,
+      runKind: "sweep",
+      state: "completed",
+      numbers: { sharpe: 1.85, totalReturn: 0.42 },
+      sweepSummary: {
+        metric: "sharpe",
+        totalCombos: 12,
+        completedCount: 10,
+        failedCount: 2,
+        bestCell: 3,
+      },
+    });
+    expect(runNoteSummary(sweepRow)).toBe("12 combinations · best 1.85 (2 failed)");
+
+    const wfRow = normalizeRunRow({
+      runId: "r_wf",
+      number: 5,
+      runKind: "walk_forward",
+      state: "completed",
+      numbers: { windows: 6, sharpe: 1.2 },
+    });
+    expect(wfRow.windows).toBe(6);
+    expect(runNoteSummary(wfRow)).toBe("6 windows");
+
+    const cellSummary = normalizeRunSummary({
+      runId: "r_sw",
+      objectId: "o1",
+      number: 4,
+      runKind: "sweep",
+      state: "completed",
+      cell: 3,
+      reportBuilt: true,
+      settings: { data: { start: "2024-01-01", end: "2025-01-01" }, params: { fast: 12, slow: 40 } },
+      sweepSummary: { axes: [{ name: "fast", label: "Fast" }, { name: "slow", label: "Slow" }] },
+      cellSummary: { cell: 3, "param.fast": 12, "param.slow": 40, state: "completed" },
+    });
+    expect(cellSummary.settings.data.since).toBe("2024-01-01");
+    expect(cellSummary.settings.data.until).toBe("2025-01-01");
+    expect(cellSummary.cellLabel).toBe("Fast 12 · Slow 40");
   });
 });

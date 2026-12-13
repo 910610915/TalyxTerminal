@@ -4,6 +4,9 @@ import os
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from talyx_sdk import ContractError
+from talyx_sdk.i18n import t
+
 MODULE = Path(__file__).resolve().parents[1]
 REPO_ROOT = next((parent for parent in Path(__file__).resolve().parents if (parent / "vocabulary").is_dir()), MODULE.parents[1])
 EXCLUDED = {".venv", "node_modules", ".git", "__pycache__", "mlruns", "output", "dist"}
@@ -42,4 +45,22 @@ def filesystem_path(path):
 
 def source_identity(root):
     root = filesystem_path(root)
-    return {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in root.rglob("*") if path.is_file() and not any(part in EXCLUDED for part in path.relative_to(root).parts) and path.suffix != ".pyc"}
+
+    def unreadable(error):
+        raise ContractError("unavailable", t("The project directory is unavailable.")) from error
+
+    result = {}
+    for folder, children, files in root.walk(on_error=unreadable):
+        children[:] = [name for name in children if name not in EXCLUDED]
+        for name in (*children, *files):
+            path = folder / name
+            if path.is_symlink() or path.is_junction():
+                raise ContractError("invalid_input", t("Runtime project snapshots do not follow symbolic links"),
+                                    {"path": str(path)})
+        for name in files:
+            if name.endswith(".pyc"):
+                continue
+            path = folder / name
+            with path.open("rb") as stream:
+                result[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return result

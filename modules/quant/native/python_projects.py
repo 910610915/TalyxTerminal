@@ -49,7 +49,7 @@ class NativeCollector:
         name = self.name(title)
         engine = {"model":"qlib", "factor":"alphalens", "portfolio":"skfolio", "statistics":"statsmodels", "strategy":"nautilus"}.get(self.invocation.get("workbench"), "python")
         chapter = {"model":"quality", "factor":"summary", "portfolio":"performance", "statistics":"fit", "strategy":"performance"}.get(self.invocation.get("workbench"), "summary")
-        from native.chart_publication import plotly_figures, svg_figure
+        from .chart_publication import plotly_figures, svg_figure
         if hasattr(value, "to_html"):
             artifacts = plotly_figures(self.publisher, [value], name, title, chapter=chapter, order=self.serial, engine=engine)
         else:

@@ -70,9 +70,9 @@ def _row_columns(row: dict) -> bars.Columns:
 def live_periods(row: dict | None) -> list[str]:
     if not row:
         return []
-    if "livePeriods" in row:
+    if row.get("livePeriods") is not None:
         return list(row["livePeriods"])
-    return [period["timeframe"] for period in row.get("periods", [])]
+    return [period["timeframe"] for period in (row.get("periods") or ())]
 
 
 def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -1018,7 +1018,7 @@ class Sessions:
         if entry is None or "live" not in entry.descriptor["supports"]:
             return None
         row = registry.row(plan.source_id, session.instrument, plan.kind, plan.base)
-        if not row or row.get("live", "none") == "none":
+        if not row or (row.get("live") or "none") == "none":
             return None
         periods = live_periods(row)
         target = session.target

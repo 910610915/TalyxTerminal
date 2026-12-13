@@ -50,6 +50,10 @@ class DeveloperClient:
         """Compare the unsaved buffer (content), its saved baseline and the current external content at the same character Returns the result."""
         return await self.ctx.call("developer.documents.read_versions", input, workspace=workspace)
 
+    async def documents_replace_files(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Replace clean shared UTF-8 files after checking all buffer versions and disk SHA-256 values. Returns the result."""
+        return await self.ctx.call("developer.documents.replace_files", input, workspace=workspace)
+
     async def documents_resolve(self, input: dict, *, workspace: str | None = None) -> Any:
         """Resolve the versions you compared with documents.read_versions. external replaces the buffer with the external Returns the result."""
         return await self.ctx.call("developer.documents.resolve", input, workspace=workspace)

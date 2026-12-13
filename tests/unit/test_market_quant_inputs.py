@@ -101,3 +101,47 @@ def test_a_bar_stored_before_the_rule_is_read_with_high_and_low_widened_and_kept
             await market.close()
 
     run(scenario())
+
+
+def test_mixed_market_classification_uses_each_instruments_own_calendar(tmp_path):
+    async def scenario():
+        market = Market(None, tmp_path, sources=[])
+        try:
+            us = MarketInstrument(
+                instrumentId="vi2_" + "1" * 32, identityVersion=2, venueId="US",
+                symbol="AAPL", displaySymbol="AAPL", assetClass="equity", marketType="spot",
+                calendarId="XNYS", currency="USD", listedFrom="1", adjustmentEligible=True,
+            ).to_dict()
+            cn = MarketInstrument(
+                instrumentId="vi2_" + "2" * 32, identityVersion=2, venueId="CN",
+                symbol="600519.SH", displaySymbol="600519.SH", assetClass="equity", marketType="spot",
+                calendarId="XSHG", currency="CNY", listedFrom="1", adjustmentEligible=True,
+            ).to_dict()
+            market.identity.adopt(us)
+            market.identity.adopt(cn)
+            days = np.array(["2024-01-05", "2024-01-07"], dtype="datetime64[D]")
+            us_times = calendars.local_midnight("XNYS", days)
+            cn_times = calendars.local_midnight("XSHG", days)
+            market.research.documents["classification"].write(us["instrumentId"], {
+                "source": "local", "fetchedAt": now_ns(), "revision": 1,
+                "rows": [{"scheme": "gics", "level": "sector", "code": "45", "name": "Tech",
+                          "from": str(int(us_times[0])), "until": str(int(us_times[1])),
+                          "knownAt": str(int(us_times[0]))}],
+            })
+            market.research.documents["classification"].write(cn["instrumentId"], {
+                "source": "local", "fetchedAt": now_ns(), "revision": 1,
+                "rows": [{"scheme": "csrc", "level": "industry", "code": "C15", "name": "Beverages",
+                          "from": str(int(cn_times[0])), "until": str(int(cn_times[1])),
+                          "knownAt": str(int(cn_times[0]))}],
+            })
+            for batch in ([us["instrumentId"], cn["instrumentId"]], [cn["instrumentId"], us["instrumentId"]]):
+                table = await market.public.research({"data": "classification", "symbols": batch, "fill": "none"})
+                cols = [col["name"] for col in table["columns"]]
+                rows = [dict(zip(cols, row, strict=True)) for row in table["rows"]]
+                by_id = {row["instrumentId"]: (row["start"], row["end"]) for row in rows}
+                assert by_id[us["instrumentId"]] == ("2024-01-05", "2024-01-06"), batch
+                assert by_id[cn["instrumentId"]] == ("2024-01-05", "2024-01-06"), batch
+        finally:
+            await market.close()
+
+    run(scenario())

@@ -1,4 +1,4 @@
-"""The notebook kernel's start: ipykernel in the research environment, with TALYX's code and the Host's interrupt event.
+"""The notebook kernel's start: Python 3.13 ipykernel with TALYX's code and the Host's interrupt event.
 
 Windows delivers no interrupt through the kernel's messages, and ipykernel's ParentPollerWindows only calls
 `_thread.interrupt_main()` without signaling CPython's `_PyOS_SigintEvent()`, leaving blocking calls like `time.sleep()`

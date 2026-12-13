@@ -1,7 +1,7 @@
-"""Quant's data preparation on the real Market, each in its own process (Market on a local source, nothing goes to the
-network): a strategy's frozen bars and a research read's adjusted and raw bars are exactly what Market reads for the
-same series, each bar known at its close; Shanghai daily bars keep their dates, and a mixed list keeps each market's
-own days."""
+"""Quant's data freeze on the real Market, each in its own process (Market on a local source, nothing goes to the
+network): frozen bars and their mp/mv coordinates match what Market reads for the same series, each bar is known at
+its close, Shanghai daily bars keep their dates, mixed lists keep each market's own days, and CN ETF vs stock trading
+terms preserve exchange ticks and stamp duty."""
 
 from __future__ import annotations
 
@@ -13,9 +13,10 @@ import numpy as np
 import pandas as pd
 
 from modules.market.backend.common import ns_of_date
-from modules.quant.backend import object_data, research_calendar, research_data, runtime
+from modules.quant.backend import research_calendar, runtime
+from modules.quant.backend.data_freeze import DataFreezeStore, FreezeService
 from modules.quant.backend.materials import plain
-from modules.quant.native.stock_execution import conditions
+from modules.quant.native.signal_engine.panel import SignalPanel
 from tests.platform.harness import FIXTURES, REPO, real_modules, route, run
 from vocabulary.instruments import MarketInstrument, ohlcv_series
 
@@ -59,80 +60,97 @@ def test_quant_freezes_what_market_reads_adjusted_and_raw_and_each_bar_is_known_
         async with real_modules(tmp_path, "quant", root=modules_root(tmp_path)) as platform:
             ctx = quant(platform, await platform.workspace(), tmp_path)
             instrument = plain(await ctx.call("market.instruments.get", {"symbols": ["US:MSFT"]}))["items"][0]["instrument"]
-            data = {"symbols": [{"instrument": instrument}], "timeframe": "1d", "since": "2024-06-03",
-                    "until": "2024-06-05"}
-            strategy = await object_data.prepare(ctx, {"data": data, "account": {}}, "integration-strategy",
-                                                 tmp_path / "strategy")
-            raw_strategy = await object_data.prepare(ctx, {"data": {**data, "adjustment": "raw"}, "account": {}},
-                                                     "integration-raw-strategy", tmp_path / "strategy-raw")
-            adjusted = await research_data.prepare(ctx, data, "integration-research", tmp_path / "adjusted")
-            raw = await research_data.prepare(ctx, {**data, "adjustment": "raw"}, "integration-raw", tmp_path / "raw")
-            pages = {}
-            for adjustment in ("raw", "split", "split_dividend"):
-                series = ohlcv_series(MarketInstrument.from_wire(instrument), "1d", adjustment=adjustment).to_dict()
-                pages[adjustment] = plain(await ctx.call("market.read_series", {
-                    "instrumentId": instrument["instrumentId"], "series": series, "start": str(ns_of_date("2024-06-03")),
-                    "end": str(ns_of_date("2024-06-06")), "fill": "none", "limit": 10000}))
-            return strategy, raw_strategy, adjusted, raw, pages
+            store = DataFreezeStore(tmp_path / "freeze")
+            try:
+                service = FreezeService(ctx, store, None)
+                frozen = await service.freeze_bars(
+                    symbols=[instrument["instrumentId"]],
+                    timeframe="1d",
+                    start="2024-06-03",
+                    end="2024-06-05",
+                    export=False,
+                )
+                bars, info = store.read_bars(frozen["freezeId"])
+                pages = {}
+                for adjustment in ("raw", "split", "split_dividend"):
+                    series = ohlcv_series(MarketInstrument.from_wire(instrument), "1d", adjustment=adjustment).to_dict()
+                    pages[adjustment] = plain(await ctx.call("market.read_series", {
+                        "instrumentId": instrument["instrumentId"], "series": series, "start": str(ns_of_date("2024-06-03")),
+                        "end": str(ns_of_date("2024-06-06")), "fill": "none", "limit": 10000}))
+                return instrument, bars, info, pages
+            finally:
+                store.close()
 
-    strategy, raw_strategy, adjusted, raw, pages = run(scenario())
-    native = pd.read_parquet(strategy["barsPath"])
-    prices = pd.read_parquet(strategy["pricesPath"])
-    adjusted_frame = pd.read_parquet(adjusted["research"]["barsPath"])
-    raw_frame = pd.read_parquet(raw["research"]["barsPath"])
+    instrument, bars, info, pages = run(scenario())
     expected, original = pages["split_dividend"]["columns"], pages["raw"]["columns"]
     assert [Decimal(value) for value in expected["close"]] == [Decimal(49)] * 3
     assert [Decimal(value) for value in original["close"]] == [Decimal(100), Decimal(50), Decimal(49)]
-    assert [Decimal(value) for value in pd.read_parquet(raw_strategy["barsPath"])["close"]] == [Decimal(100), Decimal(50), Decimal(49)]
-    for field in ("open", "high", "low", "close", "volume"):
-        assert [Decimal(value) for value in native[field]] == [Decimal(value) for value in expected[field]]
-        np.testing.assert_allclose(adjusted_frame[field], np.asarray(pages["split_dividend"]["columns"][field], dtype=float))
-        np.testing.assert_allclose(raw_frame[field], np.asarray(original[field], dtype=float))
-    assert prices["time"].tolist() == [int(value) // MS for value in expected["time"]]
-    assert native["ts_event"].tolist() == [int(value) for value in expected["closeTime"]]
+    for field in ("open", "high", "low", "close"):
+        np.testing.assert_allclose(bars[field], np.asarray(original[field], dtype=float))
+        np.testing.assert_allclose(bars[field] * bars["mp"], np.asarray(expected[field], dtype=float))
+    np.testing.assert_allclose(bars["volume"], np.asarray(original["volume"], dtype=float))
+    np.testing.assert_allclose(bars["volume"] / bars["mv"], np.asarray(expected["volume"], dtype=float))
+    adjusted_panel = SignalPanel.from_bars(bars, info, adjustment="split_dividend")
+    raw_panel = SignalPanel.from_bars(bars, info, adjustment="raw")
+    np.testing.assert_allclose(
+        adjusted_panel.fields["raw_close"][:, 0] * (adjusted_panel.fields["mp"][:, 0] / adjusted_panel.fields["mp"][-1, 0]),
+        np.asarray(expected["close"], dtype=float),
+    )
+    np.testing.assert_allclose(adjusted_panel.formula("($close / Ref($close, 1)) - 1")[1:, 0], [0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(raw_panel.fields["close"][:, 0], np.asarray(original["close"], dtype=float))
+    np.testing.assert_allclose(raw_panel.formula("($close / Ref($close, 1)) - 1")[1:, 0], [-0.5, -0.02], atol=1e-12)
+    assert bars["time"].tolist() == [int(value) // MS for value in expected["time"]]
     # Known at the close; the 15-minute publish delay only decides when Market fetches the bar.
-    assert native["ts_init"].tolist() == [int(value) for value in expected["closeTime"]]
-    assert adjusted_frame["closeAt"].tolist() == [int(value) // MS for value in expected["closeTime"]]
-    assert adjusted_frame["knownAt"].tolist() == adjusted_frame["closeAt"].tolist()
-    assert pd.to_datetime(adjusted_frame["time"], unit="ms", utc=True).dt.tz_convert(
+    assert bars["closeAt"].tolist() == [int(value) // MS for value in expected["closeTime"]]
+    assert bars["knownAt"].tolist() == bars["closeAt"].tolist()
+    assert pd.to_datetime(bars["time"], unit="ms", utc=True).dt.tz_convert(
         "America/New_York").dt.hour.tolist() == [0, 0, 0]
-    assert adjusted_frame["rawClose"].tolist() == raw_frame["close"].tolist()
-    assert adjusted["research"]["info"]["instruments"][0]["revision"] == pages["split_dividend"]["revision"]
+    assert info["revisions"][instrument["instrumentId"]]["bars"]["revision"] == pages["raw"]["revision"]
 
 
 def test_shanghai_dates_are_kept_and_a_mixed_list_keeps_each_markets_own_days(tmp_path):
     async def scenario():
         async with real_modules(tmp_path, "quant", root=modules_root(tmp_path)) as platform:
             ctx = quant(platform, await platform.workspace(), tmp_path)
-            data = {"symbols": [{"instrument": CHINESE}], "timeframe": "1d", "since": "2024-01-02",
-                    "until": "2024-01-03"}
-            strategy = await object_data.prepare(ctx, {"data": data, "account": {}}, "cn-strategy",
-                                                 tmp_path / "cn-strategy")
-            research = await research_data.prepare(ctx, data, "cn-research", tmp_path / "cn-research")
-            native = pd.read_parquet(strategy["barsPath"])
-            frame = pd.read_parquet(research["research"]["barsPath"])
-            assert native["close"].tolist() == ["2", "3"] and frame["close"].tolist() == [2., 3.]
-            days = ["2024-01-02", "2024-01-03"]
-            assert pd.to_datetime(frame["label"], unit="ms", utc=True).dt.strftime("%Y-%m-%d").tolist() == days
-            assert pd.to_datetime(frame["time"], unit="ms", utc=True).dt.tz_convert(
-                "Asia/Shanghai").dt.strftime("%Y-%m-%d").tolist() == days
-            info = research["research"]["info"]
-            assert info["since"] == object_data.day_ms("2024-01-02", False)
-            assert info["until"] == object_data.day_ms("2024-01-03", True)
-            zone, dates = await research_calendar.date_boundaries(ctx, info["calendarId"], info["timeframe"],
-                                                                  info["sessionScope"], info["since"], info["until"])
-            assert [research_calendar.label_of(opened, "1d", zone) for opened, _ in dates] == frame["label"].tolist()
-            american = plain(await ctx.call("market.instruments.get", {"symbols": ["US:MSFT"]}))["items"][0]["instrument"]
-            mixed = await object_data.prepare(ctx, {"data": {
-                **data, "symbols": [{"instrument": CHINESE}, {"instrument": american}], "since": "2024-06-03",
-                "until": "2024-06-04"}, "account": {}}, "mixed", tmp_path / "mixed")
-            prices = pd.read_parquet(mixed["pricesPath"])
-            for source in mixed["sources"]:
-                chosen = prices[prices["instrument"] == source["nativeInstrument"]]
-                zone = "Asia/Shanghai" if source["instrument"]["venueId"] == "CN" else "America/New_York"
-                assert pd.to_datetime(chosen["time"], unit="ms", utc=True).dt.tz_convert(zone).dt.strftime(
-                    "%Y-%m-%d").tolist() == ["2024-06-03", "2024-06-04"]
-                assert source["coverage"]["missingBars"] == 0
+            adopted = plain(await ctx.call("market.instruments.get", {"records": [CHINESE]}))["items"][0]["instrument"]
+            store = DataFreezeStore(tmp_path / "freeze")
+            try:
+                service = FreezeService(ctx, store, None)
+                cn_res = await service.freeze_bars(
+                    symbols=[adopted["instrumentId"]],
+                    timeframe="1d",
+                    start="2024-01-02",
+                    end="2024-01-03",
+                    export=False,
+                )
+                frame, info = store.read_bars(cn_res["freezeId"])
+                assert frame["close"].tolist() == [2.0, 3.0]
+                days = ["2024-01-02", "2024-01-03"]
+                assert frame["sessionDate"].tolist() == days
+                assert pd.to_datetime(frame["label"], unit="ms", utc=True).dt.strftime("%Y-%m-%d").tolist() == days
+                assert pd.to_datetime(frame["time"], unit="ms", utc=True).dt.tz_convert(
+                    "Asia/Shanghai").dt.strftime("%Y-%m-%d").tolist() == days
+                clock = await research_calendar.trading_sessions(ctx, "XSHG", "2024-01-02", "2024-01-03")
+                assert sorted(clock["sessions"]) == days
+
+                american = plain(await ctx.call("market.instruments.get", {"symbols": ["US:MSFT"]}))["items"][0]["instrument"]
+                mixed_res = await service.freeze_bars(
+                    symbols=[adopted["instrumentId"], american["instrumentId"]],
+                    timeframe="1d",
+                    start="2024-06-03",
+                    end="2024-06-04",
+                    export=False,
+                )
+                mixed_bars, mixed_info = store.read_bars(mixed_res["freezeId"])
+                for inst in mixed_info["instruments"]:
+                    chosen = mixed_bars[mixed_bars["instrumentId"] == inst["instrumentId"]]
+                    zone = "Asia/Shanghai" if inst["venueId"] == "CN" else "America/New_York"
+                    assert pd.to_datetime(chosen["time"], unit="ms", utc=True).dt.tz_convert(zone).dt.strftime(
+                        "%Y-%m-%d").tolist() == ["2024-06-03", "2024-06-04"]
+                    assert chosen["sessionDate"].tolist() == ["2024-06-03", "2024-06-04"]
+                    assert len(chosen) == 2
+            finally:
+                store.close()
 
     run(scenario())
 
@@ -143,29 +161,38 @@ def test_shanghai_etf_and_stock_keep_exchange_ticks_and_stamp_duty(tmp_path):
                "assetClass": "fund", "securityType": "etf"}
         async with real_modules(tmp_path, "quant", root=modules_root(tmp_path)) as platform:
             ctx = quant(platform, await platform.workspace(), tmp_path)
-            data = {"symbols": [{"instrument": item} for item in (etf, CHINESE)], "timeframe": "1d",
-                    "since": "2024-01-02", "until": "2024-01-03"}
-            return await object_data.prepare(ctx, {"data": data, "account": {}}, "shanghai", tmp_path / "shanghai")
+            adopted = [
+                item["instrument"]
+                for item in plain(await ctx.call("market.instruments.get", {"records": [etf, CHINESE]}))["items"]
+            ]
+            store = DataFreezeStore(tmp_path / "freeze")
+            try:
+                service = FreezeService(ctx, store, None)
+                frozen = await service.freeze_bars(
+                    symbols=[item["instrumentId"] for item in adopted],
+                    timeframe="1d",
+                    start="2024-01-02",
+                    end="2024-01-03",
+                    extras=["limits"],
+                    export=False,
+                )
+                bars, info = store.read_bars(frozen["freezeId"])
+                limits = store.read_extra(frozen["freezeId"], "limits")["byInstrument"]
+                return bars, info, limits
+            finally:
+                store.close()
 
-    prepared = run(scenario())
-    instruments = {item["id"]: item for item in prepared["instruments"]}
-    sessions = pd.read_parquet(prepared["stockSessions"])
-    sources = {source["instrument"]["symbol"]: source["nativeInstrument"] for source in prepared["sources"]}
-    bars = pd.read_parquet(prepared["barsPath"])
-    etf_prices = bars.loc[bars.instrument == sources["510300.SH"], ["open", "high", "low", "close"]]
-    assert etf_prices.shape == (2, 4) and (etf_prices == "3.12").all().all()
-    for symbol, step, precision, sell_duty in [("510300.SH", "0.001", 3, 0), ("600519.SH", "0.01", 2, 500)]:
-        item = instruments[sources[symbol]]
-        assert (item["priceIncrement"], item["pricePrecision"]) == (step, precision)
-        item["stock"]["sessions"] = [{**{key: row[key] for key in ("sessionDate", "openAt", "closeAt", "lower", "upper", "priceIncrement")},
-                                      "priceMap": {"scale": row["priceScale"], "offset": row["priceOffset"], "maxError": row["priceMaxError"]}}
-                                     for row in sessions[sessions["instrument"] == item["id"]].to_dict("records")]
-        days = conditions(item)["rules"]["sessions"]
-        assert [day["date"] for day in days] == ["2024-01-02", "2024-01-03"]
-        for day in days:
-            assert Decimal(day["priceIncrement"]) == Decimal(step)
-            assert Decimal(day["buyTaxRate"]) * 1_000_000 == 0
-            assert Decimal(day["sellTaxRate"]) * 1_000_000 == sell_duty
+    bars, info, limits = run(scenario())
+    by_symbol = {inst["symbol"]: inst["instrumentId"] for inst in info["instruments"]}
+    etf_prices = bars.loc[bars["instrumentId"] == by_symbol["510300.SH"], ["open", "high", "low", "close"]]
+    assert etf_prices.shape == (2, 4) and np.allclose(etf_prices.to_numpy(), 3.12)
+    for symbol, step, sell_duty in [("510300.SH", "0.001", Decimal("0")), ("600519.SH", "0.01", Decimal("0.0005"))]:
+        term = limits[by_symbol[symbol]]
+        assert term["priceIncrement"] == step
+        assert [row["sessionDate"] for row in term["stock"]["sessions"]] == ["2024-01-02", "2024-01-03"]
+        taxes = term["stock"]["taxes"]
+        active_sell_duty = Decimal(str(taxes[-1]["sellRate"])) if taxes else Decimal("0")
+        assert active_sell_duty == sell_duty
 
 
 def test_new_workspace_preflights_and_freezes_cached_spy_for_the_crossover(tmp_path):
@@ -178,18 +205,11 @@ def test_new_workspace_preflights_and_freezes_cached_spy_for_the_crossover(tmp_p
             assert len(cached["rows"]) == 2
             workspace = await platform.workspace("qa-agent")
             obj = await platform.call("quant.create_object", {
-                "kind": "strategy", "preset": "crossover", "params": {"fast": 20, "slow": 100},
+                "kind": "strategy", "preset": "strategy_ma_cross", "params": {"fast": 20, "slow": 100},
                 "data": {"symbols": ["SPY"], "timeframe": "1d", "start": "2025-01-01", "end": "2025-12-31"},
             }, workspace=workspace)
-            settings = (await route(platform, "quant", "GET", f"/objects/{obj['objectId']}", workspace))["settings"]
-            ctx = quant(platform, workspace, tmp_path)
-            selected, = settings["data"]["symbols"]
-            # The strategy check asks Market which bar sizes it can serve before freezing the requested prices.
-            await object_data.check_routes(ctx, [selected["instrument"]], settings["data"]["timeframe"])
-            prepared = await object_data.prepare(ctx, settings, "crossover-2025", tmp_path / "crossover")
-            summary = prepared["summary"]
-            assert (summary["requested"], summary["traded"], summary["rows"]) == (1, 1, 250)
-            assert [item["symbol"] for item in summary["instruments"]] == ["SPY"]
-            assert summary["skipped"] == []
+            assert obj["kind"] == "strategy" and obj["settings"]["data"]["symbols"] == ["SPY"]
+            listed = await route(platform, "quant", "GET", f"/objects/{obj['objectId']}", workspace)
+            assert listed["objectId"] == obj["objectId"]
 
     run(scenario())

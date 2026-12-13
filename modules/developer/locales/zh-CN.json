@@ -57,6 +57,7 @@
   "Line edits must cover existing, non-overlapping lines": "行编辑必须覆盖已有且不重叠的行",
   "Location": "位置",
   "Module actions": "模块操作",
+  "Module development guide": "模块开发指南",
   "Module id": "模块 ID",
   "Move to Recycle Bin": "移到回收站",
   "Name": "名称",
@@ -244,5 +245,10 @@
   "Full output": "完整输出",
   "Open a folder or create a new TALYX module from the project menu.": "从项目菜单打开文件夹，或新建一个 TALYX 模块。",
   "Save or discard unsaved documents in Developer before closing.": "关闭前请保存或放弃开发工具中未保存的文档。",
-  "{name} reloaded": "{name} 已重新加载"
+  "{name} reloaded": "{name} 已重新加载",
+  "Another change prevented restoring {file}.": "文件 {file} 已被其他操作修改，无法还原。",
+  "Select a UTF-8 document within the editor size limit.": "请选择未超过编辑器大小上限的 UTF-8 文档。",
+  "Select a writable file.": "请选择可写入的文件。",
+  "Select each writable file only once.": "同一可写文件只能选择一次。",
+  "The file changed while saving.": "保存期间文件发生了变化。"
 }

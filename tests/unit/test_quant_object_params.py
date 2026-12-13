@@ -39,9 +39,11 @@ def test_panel_values_must_fit_the_declaration(values, message):
 
 
 def test_run_values_override_the_literal_defaults_and_the_actual_values_are_recorded():
+    from modules.quant.quant_api import research as q_res
+
     q._bind_parameters({"fast": 20.0, "limit": 3})
     assert (q.param("fast", 10, min=2, max=200), q.param("limit", 2.5), q.param("on", True)) == (20, 3.0, True)
-    assert q._used == {"fast": 20, "limit": 3.0, "on": True}
+    assert q_res.used_parameters() == {"fast": 20, "limit": 3.0, "on": True}
     q._bind_parameters({"fast": 500})
     with pytest.raises(ValueError, match="between 2 and 200"):
         q.param("fast", 10, min=2, max=200)
@@ -59,14 +61,16 @@ def test_a_library_parameter_names_a_library_item_and_takes_nothing_but_a_label(
         check_values(definitions, {"signal": 3})
 
 
-def test_a_library_parameter_in_code_is_the_panels_item_name():
-    q._bind_parameters({"signal": "Momentum"})
-    assert q.library_param("signal", "") == "Momentum" and q._used == {"signal": "Momentum"}
+def test_a_pick_parameter_in_code_returns_the_bound_snapshot_pick():
+    from modules.quant.quant_api import research as q_res
+
+    q._bind_parameters({"signal": {"versionId": "sv_1"}})
+    assert q.pick("signal") == {"versionId": "sv_1"} and q_res.used_parameters() == {"signal": {"versionId": "sv_1"}}
     q._bind_parameters({})
-    assert q.library_param("signal", "") == ""
+    assert q.pick("signal") is None
     q._bind_parameters({"signal": 3})
-    with pytest.raises(TypeError, match="name of a library item"):
-        q.library_param("signal", "")
+    with pytest.raises(TypeError, match="one pick"):
+        q.pick("signal")
     q._bind_parameters({})
 
 

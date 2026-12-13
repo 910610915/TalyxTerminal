@@ -26,9 +26,11 @@ def test_what_changed_compares_the_whole_effective_settings():
 
 def test_a_publication_takes_no_run_number(tmp_path):
     records = WorkRecords(tmp_path)
-    records.put("qrun", {"id": "r1", "objectId": "o", "state": "completed", "number": 3})
-    records.put("qrun", {"id": "p1", "objectId": "o", "state": "completed", "runKind": "publish", "number": 9})
-    assert F.next_number(records, "o") == 4 and F.next_number(records, "other") == 1
+    records.put("qrun", {"id": "r1", "objectId": "o", "workspaceId": "A", "state": "completed", "number": 3})
+    records.put("qrun", {"id": "p1", "objectId": "o", "workspaceId": "A", "state": "completed", "runKind": "publish", "number": 9})
+    records.put("qrun", {"id": "r2", "objectId": "o", "workspaceId": "B", "state": "completed", "number": 7})
+    assert F.next_number(records, "o", "A") == 4 and F.next_number(records, "other", "A") == 1
+    assert F.next_number(records, "o", "B") == 8
     records.close()
 
 

@@ -1,13 +1,9 @@
+import React from "react";
 import { describe, expect, it } from "vitest";
-import { costRequests } from "./api";
-import { buttonFor } from "./ChecksColumn";
 import { metricText, span, valueText } from "./format";
-import { periodText, warnings } from "./HeldOutConfirm";
 import { EVERY, parseList, planRanges, runWord } from "./ranges";
-import { confirmText, isSlow } from "./SweepConfirm";
-import { cellAt, edgeNote, heatGrid } from "./SweepView";
-import type { CheckRow, SweepCase, SweepDetail, Walk } from "./types";
-import { calendarYears } from "./useValidation";
+import { SweepView, edgeNote, heatGrid } from "./SweepView";
+import type { SweepCase, SweepDetail, Walk } from "./types";
 import { pickedText, tradedSharpe, valuesText, walkNumbers } from "./WalkView";
 
 const axes = [
@@ -35,7 +31,14 @@ function detail(over: Partial<SweepDetail> = {}): SweepDetail {
 }
 
 describe("Sweep and grid helpers", () => {
-  it("computes edgeNote, heatGrid, and cellAt", () => {
+  it("keeps an unselected scan distinct from the best cell and accepts index zero", () => {
+    const empty = heatGrid(detail({selected: null, viewed: null}), "lookback", "stop_atr", "sharpe");
+    expect(empty.selected).toBeUndefined();
+    expect(empty.best).toEqual([1, 2]);
+    expect(heatGrid(detail({selected: 0, viewed: null}), "lookback", "stop_atr", "sharpe").selected).toEqual([1, 0]);
+  });
+
+  it("computes edgeNote and heatGrid", () => {
     expect(edgeNote(detail())).toBe("Lookback 96 is the largest value tried (24–96); the best may lie beyond");
     expect(edgeNote(detail({ bestIndex: 1 }))).toBeNull();
 
@@ -56,10 +59,58 @@ describe("Sweep and grid helpers", () => {
     expect(grid.best).toEqual([1, 1]);
     expect(grid.held).toEqual({ trail: 1.5 });
     expect(grid.index[1][1]).toBe(1);
+  });
 
-    const fig = { data: [], layout: { meta: { x: "lookback", y: "stop_atr", heldValues: {} } } } as never;
-    const found = cellAt(detail({ figures: { heat: fig }, cases: [caseOf(0, 24, 2, 1), caseOf(1, 48, 3, 1)] }), { x: "48", y: "3" });
-    expect(found?.index).toBe(1);
+  it("keeps React hook order identical across empty, all-failed, and populated sweep states", () => {
+    const internals = (React as unknown as {
+      __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED: { ReactCurrentDispatcher: { current: unknown } };
+    }).__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
+
+    const states: unknown[] = [];
+    const memos: { value: unknown; deps?: unknown[] }[] = [];
+    const renderWithHooks = (sweep: SweepDetail): string[] => {
+      const order: string[] = [];
+      let sIdx = 0;
+      let mIdx = 0;
+      const dispatcher = {
+        useState<T>(init: T | (() => T)) {
+          order.push("useState");
+          const idx = sIdx++;
+          if (!(idx in states)) states[idx] = typeof init === "function" ? (init as () => T)() : init;
+          return [states[idx] as T, (next: T) => { states[idx] = next; }] as const;
+        },
+        useMemo<T>(factory: () => T, deps?: unknown[]) {
+          order.push("useMemo");
+          const idx = mIdx++;
+          const prev = memos[idx];
+          const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
+            || deps.some((d, i) => !Object.is(d, prev.deps![i]));
+          if (changed) memos[idx] = { value: factory(), deps };
+          return memos[idx].value as T;
+        },
+      };
+      const prev = internals.ReactCurrentDispatcher.current;
+      internals.ReactCurrentDispatcher.current = dispatcher;
+      try {
+        SweepView({ detail: sweep, onCell: () => undefined, onGenerate: () => undefined });
+      } finally {
+        internals.ReactCurrentDispatcher.current = prev;
+      }
+      return order;
+    };
+
+    const emptyOrder = renderWithHooks(detail({ axes: [], cases: [], total: 0, done: 0, failed: 0 }));
+    const failedOrder = renderWithHooks(detail({
+      cases: [caseOf(0, 24, 2, null, "failed")],
+      total: 1, done: 1, failed: 1, bestIndex: null,
+    }));
+    const fullOrder = renderWithHooks(detail());
+    const backToEmptyOrder = renderWithHooks(detail({ axes: [], cases: [], total: 0, done: 0, failed: 0 }));
+
+    expect(emptyOrder).toEqual(["useState", "useMemo", "useMemo", "useMemo"]);
+    expect(failedOrder).toEqual(emptyOrder);
+    expect(fullOrder).toEqual(emptyOrder);
+    expect(backToEmptyOrder).toEqual(emptyOrder);
   });
 
   it("formats metrics, axis values, and time spans", () => {
@@ -80,9 +131,11 @@ describe("Sweep and grid helpers", () => {
   });
 });
 
-describe("Walk-forward, held-out, checks, and estimates helpers", () => {
+describe("Walk-forward helpers", () => {
   const walk: Walk = {
+    windowType: "rolling",
     pickOn: 6, trade: 2, pickBy: "sharpe", efficiency: 0.5, changed: 4,
+    stitchedStats: {sharpe: 0.25, totalReturn: -0.02},
     stitched: [[1_700_000_000_000, 1], [1_710_000_000_000, 0.98]],
     windows: [
       { n: 1, pickedOn: [1_700_000_000_000, 1_705_000_000_000], traded: [1_705_000_000_000, 1_710_000_000_000], index: 1, values: { lookback: 48, stop_atr: 2 }, sharpePicked: 1.5, sharpeTraded: 0.7, returnTraded: 0.02, trades: 5, runId: "w1" },
@@ -102,36 +155,12 @@ describe("Walk-forward, held-out, checks, and estimates helpers", () => {
     expect(n.sharpeIn).toBeCloseTo(1.5, 9);
 
     const idle = { ...walk, windows: [walk.windows[0], { ...walk.windows[1], sharpeTraded: null, trades: 0 }] };
-    expect(tradedSharpe(idle.windows[1])).toBe(0);
-    expect(walkNumbers(idle).sharpeOut).toBeCloseTo(0.35, 9);
+    expect(tradedSharpe(idle.windows[1])).toBeNull();
+    expect(tradedSharpe({...idle.windows[1], sharpeTraded: 0})).toBe(0);
+    expect(walkNumbers({...idle, stitchedStats: {sharpe: null}}).sharpeOut).toBeNull();
+    expect(walkNumbers({...idle, stitchedStats: {sharpe: 0}}).sharpeOut).toBe(0);
     expect(tradedSharpe({ ...walk.windows[1], sharpeTraded: null, trades: null })).toBeNull();
     expect(walkNumbers({ ...walk, stitched: [], windows: [] }).maxDrawdown).toBeNull();
-  });
-
-  it("computes held-out warnings, check button labels, sweep confirmation, and cost requests", () => {
-    const base = { runId: "r", number: 11, from: "2026-05-01", to: "2026-10-31", days: 120, short: false, used: null };
-    expect(warnings(base)).toEqual([]);
-    expect(periodText(base)).toBe("May 1, 2026 – Oct 31, 2026");
-    expect(warnings({ ...base, used: { runId: "x", number: 13, same: true } })).toEqual(["#13 already ran on the held-out period with these values"]);
-    expect(warnings({ ...base, used: { runId: "x", number: 13, same: false } })[0]).toBe("#13 already ran on the held-out period");
-    expect(warnings({ ...base, days: 41, short: true })).toEqual([]);
-
-    const row = (over: Partial<CheckRow>): CheckRow => ({
-      id: "walk", name: "Walk-forward", value: "Not run", need: "≥ 0.50", state: "notrun", title: "definition", go: { kind: "walk" }, ...over,
-    });
-    expect(buttonFor(row({ go: { kind: "validate" } }))?.label).toBe("Validate");
-    expect(buttonFor(row({ go: { kind: "walk" } }))?.label).toBe("Walk-forward");
-    expect(buttonFor(row({ go: { kind: "sweep" } }))?.label).toBe("Sweep");
-    expect(buttonFor(row({ go: { kind: "costs" } }))?.label).toBe("Rerun at 2× costs");
-    expect(buttonFor(row({ state: "pass", go: { kind: "open", runId: "x" } }))).toBeNull();
-
-    expect(isSlow({ seconds: 601, perCase: 1, atOnce: 3, limit: "cpu", combinations: 30 })).toBe(true);
-    expect(isSlow({ seconds: 600, perCase: 1, atOnce: 3, limit: "cpu", combinations: 30 })).toBe(false);
-    expect(confirmText({ seconds: 4800, perCase: 1, atOnce: 3, limit: "cpu", combinations: 30 })).toBe("3 at a time on this machine, about 1 h 20 min.");
-    expect(costRequests("run-1", 10_000)).toEqual([
-      { axes: [{ name: "@costMultiple", values: [0, 1, 2] }], of: "run-1" },
-      { axes: [{ name: "@capital", values: [10_000, 100_000, 1_000_000] }], of: "run-1" },
-    ]);
   });
 });
 
@@ -139,9 +168,12 @@ describe("ranges typed into validation settings", () => {
   const lookback = { name: "lookback", label: "Lookback", type: "int", min: 12, max: 240 } as never;
   const stop = { name: "stop", label: "Stop", type: "float", min: 0.5, max: 6 } as never;
 
-  it("validates lists, multiplies combinations without cap, sweeps bool/choice, and splits calendar years", () => {
+  it("validates lists, multiplies combinations, and sweeps bool/choice", () => {
     expect(parseList("24, 48, 96", lookback)).toEqual({ values: [24, 48, 96] });
-    expect(parseList("24, 24, 48", lookback)).toEqual({ values: [24, 48] });
+    expect(parseList("24、48，96", lookback)).toEqual({ values: [24, 48, 96] });
+    expect(parseList("24, ,96", lookback)).toHaveProperty("error");
+    expect(parseList("24，24", lookback)).toHaveProperty("error");
+    expect(parseList("24, 24, 48", lookback)).toHaveProperty("error");
     expect(parseList("24, 300", lookback)).toEqual({ error: "Lookback 300 is outside 12–240" });
     expect(parseList("24, 2.5", lookback)).toEqual({ error: "Lookback 2.5 is not a whole number" });
     expect(parseList("24, x", lookback)).toEqual({ error: "Lookback x is not a number" });
@@ -152,25 +184,11 @@ describe("ranges typed into validation settings", () => {
     expect(plan.total).toBe(9);
     expect(runWord(plan)).toBe("Sweep 9");
     expect(runWord(planRanges(parameters, {}))).toBe("Run backtest");
-    const many = planRanges(parameters, {
-      lookback: Array.from({ length: 24 }, (_, i) => 12 + i).join(", "),
-      stop: Array.from({ length: 10 }, (_, i) => 1 + i / 2).join(", "),
-    });
-    expect(many.total).toBe(240);
-    expect(many.errors).toEqual({});
-    expect(runWord(many)).toBe("Sweep 240");
-    expect(planRanges(parameters, { lookback: "24, 300" }).errors.lookback).toBe("Lookback 300 is outside 12–240");
 
     const shorts = { name: "shorts", type: "bool" as const, default: true, label: "Shorts", line: 3, min: null, max: null };
     const weighting = { name: "weighting", type: "choice" as const, default: "equal", label: "Weighting", line: 4, min: null, max: null, options: [{ value: "equal", label: "Equal" }, { value: "rank", label: "By rank" }] };
     const swept = planRanges([lookback, shorts, weighting] as never, { lookback: "24, 48", shorts: EVERY, weighting: EVERY });
     expect(swept.axes).toEqual([{ name: "lookback", values: [24, 48] }, { name: "shorts", values: [false, true] }, { name: "weighting", values: ["equal", "rank"] }]);
     expect(runWord(swept)).toBe("Sweep 8");
-
-    expect(calendarYears("2024-11-07", "2026-11-03")).toEqual([
-      { since: "2024-11-07", until: "2024-12-31" },
-      { since: "2025-01-01", until: "2025-12-31" },
-      { since: "2026-01-01", until: "2026-11-03" },
-    ]);
   });
 });

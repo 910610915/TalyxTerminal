@@ -54,12 +54,12 @@ class Instruments:
         for source_id, entry in self.market.registry.entries.items():
             if "catalog" not in entry.descriptor["supports"] or not self.market.registry.usable(entry):
                 continue
-            for item in entry.coverage["rows"]:
-                scope = item["scope"]
-                for venue in scope.get("venues", []):
+            for item in ((entry.coverage or {}).get("rows") or ()):
+                scope = item.get("scope") or {}
+                for venue in (scope.get("venues") or ()):
                     found.append((source_id, venue, "contracts"))
                 if item["kind"] == "listings":
-                    for market in scope.get("markets", []):
+                    for market in (scope.get("markets") or ()):
                         family = entry.source.catalog_family
                         found.append((source_id, market, family))
         return sorted(set(found))
@@ -138,7 +138,7 @@ class Instruments:
         query = value["query"].strip()
         limit = value.get("limit", 50)
         offset = _uncursor(value.get("cursor")).get("offset", 0)
-        environment = value.get("environment", "production")
+        environment = value.get("environment") or "production"
         constraint = value.get("constraint")
         if constraint:
             environment = constraint["environment"]
@@ -314,7 +314,7 @@ class Instruments:
     async def resolve(self, value: dict) -> dict:
         text = value["text"].strip()
         at = int(value["at"]) if value.get("at") else None
-        environment = value.get("environment", "production")
+        environment = value.get("environment") or "production"
         if ":" in text and not text.lower().startswith("mt5:") and text.split(":", 1)[0].lower() not in {m.lower() for m in MARKET_CALENDARS}:
             venue, symbol = text.split(":", 1)
             return await self._resolve_contract(venue.lower(), symbol.upper(), environment)
@@ -458,7 +458,7 @@ class Instruments:
     # ── catalog ─────────────────────────────────────────────────────────────
 
     async def catalog(self, value: dict) -> dict:
-        venue, environment = value["venueId"], value.get("environment", "production")
+        venue, environment = value["venueId"], value.get("environment") or "production"
         cursor, limit = _uncursor(value.get("cursor")), value["limit"]
         products = value.get("products")
         if environment != "production":

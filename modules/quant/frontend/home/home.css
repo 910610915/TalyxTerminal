@@ -1,59 +1,330 @@
-/* Quant home (output/quant-design/home.css, the React draft's home.css). Components come from the SDK; this file lays out the three bands. */
-.qv-home-page { display: flex; flex-direction: column; min-height: 0; height: 100%; }
-.qv-scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-width: none; }
-.qv-scroll::-webkit-scrollbar { display: none; }
-.qv-table { width: 100%; border-collapse: collapse; font-size: var(--tx-size-sm); }
-.qv-table th { height: 28px; font-weight: var(--tx-weight); font-size: var(--tx-size-xs); color: var(--tx-text-3); text-align: right; padding: 0 8px; border-bottom: 1px solid var(--tx-line-2); white-space: nowrap; position: sticky; top: 0; background: var(--tx-panel); z-index: 1; }
-.qv-table td { height: 28px; text-align: right; padding: 0 8px; border-bottom: 1px solid var(--tx-line); font-family: var(--tx-font-mono); font-variant-numeric: tabular-nums; letter-spacing: var(--tx-tracking-tight); white-space: nowrap; }
-.qv-table .l { text-align: left; font-family: var(--tx-font); letter-spacing: var(--tx-tracking); }
-.qv-table tbody tr:hover td { background: var(--tx-white-02); }
-.qv-home-attn tbody tr { cursor: pointer; }
-.qv-home-sec { padding: 4px 14px 12px; border-bottom: 1px solid var(--tx-line); min-width: 0; }
-/* On very wide panels the bands stop at a readable width instead of spreading every column apart. */
-@media (min-width: 2000px) {
-  .qv-home-sec { max-width: 1760px; margin-inline: auto; box-sizing: border-box; width: 100%; }
-}
-.qv-home-head { display: flex; align-items: center; gap: 10px; height: 38px; font-size: var(--tx-size-sm); }
-.qv-home-head h3 { margin: 0; font-size: var(--tx-size-sm); font-weight: var(--tx-weight-strong); }
-.qv-home-count { color: var(--tx-ember-text); font-weight: var(--tx-weight-strong); }
-.qv-home-dim { color: var(--tx-text-3); font-family: var(--tx-font); }
-.qv-home-link { background: none; border: 0; padding: 0; color: var(--tx-text-3); font: inherit; font-size: var(--tx-size-xs); cursor: pointer; }
-.qv-home-link:hover { color: var(--tx-text); }
-.qv-home-calm { padding: 10px 0; color: var(--tx-text-2); font-size: var(--tx-size-sm); }
-.qv-home-calm b { color: var(--tx-text); font-family: var(--tx-font-mono); font-weight: var(--tx-weight); }
-.qv-home-name { display: inline-flex; align-items: center; gap: 6px; }
-.qv-home-name b { font-weight: var(--tx-weight-medium); }
-.qv-home-name .qv-home-dim { font-size: var(--tx-size-xs); }
-.qv-home-attn { table-layout: fixed; }
-.qv-home-attn td:nth-child(1) { width: 320px; }
+/* TALYX Quant Home — visual baseline styles.
+   Strictly compliant with web/src/design/moduleUiRules.test.ts:
+   - 100% --tx-* tokens, zero color literals, zero custom scrollbars, zero non-layout overrides on .tx-* */
 
-.qv-home-attn td:nth-child(3) { width: 72px; }
-.qv-home-attn td:nth-child(4) { width: 220px; }
-.qv-home-why { font-family: var(--tx-font) !important; color: var(--tx-text-2); overflow: hidden; text-overflow: ellipsis; }
-.qv-home-act { width: 1px; font-family: var(--tx-font) !important; }
-.qv-home-jobs .tx-live { font-family: var(--tx-font); }
-/* New: a card a kind. A cover with the kind's icon as a glass tile over a warm light (as Community's covers), the blank start under its name,
-   the ready-made ones under that. The page itself sits under a faint warm light from the top, as Community does. */
-.qv-home { background: radial-gradient(ellipse 70% 420px at 50% -160px, var(--tx-ember-backdrop), var(--tx-clear) 100%); }
-.qv-home-kinds { display: grid; grid-template-columns: repeat(var(--qv-kinds, 5), minmax(0, 1fr)); gap: var(--tx-space-3); margin: var(--tx-space-1) 0 var(--tx-space-1-half); }
-.qv-home-kind { min-width: 0; }
-.qv-home-cover { position: relative; width: 100%; aspect-ratio: 16 / 7; overflow: hidden; border-radius: var(--tx-radius); border: var(--tx-hairline) solid var(--tx-line); background: linear-gradient(165deg, var(--tx-white-05), var(--tx-white-02)); }
-.qv-home-cover > button { position: absolute; inset: 0; width: 100%; height: 100%; }
-.qv-home-art { display: block; width: 100%; height: 100%; }
-.qv-home-kind h4 { display: flex; align-items: baseline; gap: var(--tx-space-2); margin: var(--tx-space-3) var(--tx-space-2) var(--tx-space-1); font-size: var(--tx-size); font-weight: var(--tx-weight-strong); }
-.qv-home-kind ul { margin: 0; padding: 0; list-style: none; }
-.qv-home-kind li button { white-space: normal; height: auto; min-height: var(--tx-button-sm); }
-@container (max-width: 860px) { .qv-home-kinds { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@container (max-width: 620px) {
-  .qv-home-sec .qv-table { width: 100%; table-layout: fixed; }
-  .qv-home-sec .qv-table :is(th, td) { white-space: normal; overflow-wrap: anywhere; width: auto; padding-inline: var(--tx-space-1); }
-  .qv-home-sec .qv-home-name { flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.qv2-page {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--tx-bg);
+  color: var(--tx-text);
 }
-.qv-home-recent tbody tr { cursor: pointer; }
-.qv-home-attn .qv-home-name b, .qv-home-jobs .qv-home-name b { display: inline-block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
-.qv-home { container-type: inline-size; }
 
-/* A state as a word in its tone, no dot: what needs a hand now in the attention colour, what to watch in amber. */
-.qv-home-state { margin-right: 12px; color: var(--tx-text-2); }
-.qv-home-state[data-tone="fix"] { color: var(--tx-ember-text); }
-.qv-home-state[data-tone="watch"] { color: var(--tx-watch); }
+.qv2-head {
+  background: var(--tx-panel);
+}
+
+.qv2-home-brand {
+  font-size: var(--tx-size-lg);
+  font-weight: var(--tx-weight-strong);
+  letter-spacing: var(--tx-tracking-heading);
+  padding: 0 var(--tx-space-1-half);
+  color: var(--tx-text);
+  white-space: nowrap;
+}
+
+.qv2-head-links {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--tx-space-1);
+  flex-shrink: 0;
+}
+
+.qv2-home-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  background:
+    radial-gradient(ellipse 76% 320px at 50% -110px, var(--tx-ember-14), var(--tx-clear) 68%),
+    radial-gradient(ellipse 58% 420px at 26% -70px, var(--tx-ember-backdrop), var(--tx-clear) 72%),
+    radial-gradient(ellipse 48% 300px at 80% -30px, var(--tx-home-stone-glow), var(--tx-clear) 70%),
+    var(--tx-bg);
+}
+
+.qv2-home-inner {
+  max-width: 1520px;
+  margin: 0 auto;
+  padding: var(--tx-space-4) var(--tx-space-6) var(--tx-space-8);
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-6);
+}
+
+.qv2-archive-notice {
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-3);
+  padding: var(--tx-space-2-half) var(--tx-space-3);
+  border: var(--tx-hairline) solid var(--tx-line-2);
+  border-radius: var(--tx-radius);
+  background: var(--tx-panel);
+  color: var(--tx-text-2);
+  font-size: var(--tx-size-sm);
+}
+
+.qv2-archive-notice > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.qv2-archive-notice code {
+  font-family: var(--tx-font-mono);
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text);
+}
+
+.qv2-home-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-3);
+  min-width: 0;
+}
+
+.qv2-section-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-3);
+  min-height: var(--tx-button);
+  flex-wrap: wrap;
+}
+
+.qv2-section-bar h2 {
+  margin: 0;
+  font-size: var(--tx-size);
+  font-weight: var(--tx-weight-strong);
+  letter-spacing: var(--tx-tracking-tight);
+  color: var(--tx-text);
+}
+
+.qv2-home-search {
+  width: 210px;
+  min-width: 140px;
+}
+
+/* 4 equal-rank research entry cards */
+.qv2-card-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--tx-space-4);
+}
+
+@container qx (max-width: 1080px) {
+  .qv2-card-grid { gap: var(--tx-space-2); }
+}
+@container qx (max-width: 820px) {
+  .qv2-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .qv2-card-grid .qv2-card-cover { max-height: 78px; }
+}
+
+.qv2-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--tx-panel);
+  border: var(--tx-hairline) solid var(--tx-line);
+  border-radius: var(--tx-radius);
+  box-shadow: inset 0 var(--tx-hairline) 0 var(--tx-glass-card-top);
+  overflow: hidden;
+  transition:
+    border-color var(--tx-fast) var(--tx-ease),
+    box-shadow var(--tx-fast) var(--tx-ease),
+    transform var(--tx-fast) var(--tx-ease);
+}
+
+.qv2-card:hover {
+  border-color: var(--tx-line-3);
+  box-shadow:
+    inset 0 var(--tx-hairline) 0 var(--tx-glass-card-top),
+    0 12px 32px var(--tx-black-40),
+    0 0 0 var(--tx-hairline) var(--tx-ember-14);
+}
+
+.qv2-card-cover {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 8;
+  max-height: 172px;
+  background: linear-gradient(180deg, var(--tx-card) 0%, var(--tx-bg) 100%);
+  border-bottom: var(--tx-hairline) solid var(--tx-line);
+  overflow: hidden;
+}
+
+.qv2-cover-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transition: transform var(--tx-slow) var(--tx-ease);
+}
+
+.qv2-card:hover .qv2-cover-svg {
+  transform: scale(1.018);
+}
+
+.qv2-page .qv2-card-cover .qv2-cover-hit {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  padding: 0;
+}
+
+.qv2-card-body {
+  display: flex;
+  flex-direction: column;
+  padding: var(--tx-space-2-half) var(--tx-space-2) var(--tx-space-2);
+  gap: var(--tx-space-1-half);
+  flex: 1 1 auto;
+}
+
+.qv2-card-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 0 var(--tx-space-2);
+}
+
+.qv2-card-title h3 {
+  margin: 0;
+  font-size: var(--tx-size);
+  font-weight: var(--tx-weight-strong);
+  letter-spacing: var(--tx-tracking-tight);
+  color: var(--tx-text);
+}
+
+.qv2-card-count {
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+}
+
+.qv2-card-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-half);
+}
+
+.qv2-page .qv2-card-body .qv2-card-blank {
+  color: var(--tx-text);
+  font-weight: var(--tx-weight-medium);
+  min-height: var(--tx-button);
+  padding: var(--tx-space-1) var(--tx-space-2);
+}
+
+.qv2-card-presets {
+  display: flex;
+  flex-direction: column;
+  padding-top: var(--tx-space-1);
+  border-top: var(--tx-hairline) solid var(--tx-line);
+  gap: 1px;
+}
+
+.qv2-preset-heading {
+  font-size: var(--tx-size-2xs);
+  color: var(--tx-text-3);
+  padding: var(--tx-space-half) var(--tx-space-2) 0;
+}
+
+.qv2-page .qv2-card-presets .qv2-card-preset {
+  color: var(--tx-text-2);
+  min-height: var(--tx-button-sm);
+  padding: var(--tx-space-1) var(--tx-space-2);
+}
+
+.qv2-page .qv2-card-presets .qv2-card-preset:hover {
+  color: var(--tx-text);
+}
+
+.qv2-home-table-wrap {
+  background: var(--tx-panel);
+  border: var(--tx-hairline) solid var(--tx-line);
+  border-radius: var(--tx-radius);
+  overflow-x: auto;
+}
+
+.qv2-recent-table {
+  width: 100%;
+}
+
+.qv2-obj-cell {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--tx-space-2);
+  min-width: 0;
+}
+
+.qv2-obj-name {
+  color: var(--tx-text);
+  font-weight: var(--tx-weight-medium);
+}
+
+.qv2-obj-meta {
+  font-family: var(--tx-font-mono);
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+  white-space: nowrap;
+}
+
+.qv2-metric-cell {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: var(--tx-space-2);
+  white-space: nowrap;
+}
+
+.qv2-metric-label {
+  font-family: var(--tx-font);
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+  letter-spacing: var(--tx-tracking);
+}
+
+.qv2-clickable-row {
+  cursor: pointer;
+}
+
+.qv2-table-empty {
+  text-align: center;
+  color: var(--tx-text-3);
+  padding: var(--tx-space-6) var(--tx-space-4);
+}
+
+/* Single-column narrow adaptation (<= 450px) */
+@container qx (max-width: 450px) {
+  .qv2-home-inner {
+    padding: var(--tx-space-3) var(--tx-space-3) var(--tx-space-6);
+    gap: var(--tx-space-4);
+  }
+  .qv2-card-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--tx-space-3);
+  }
+  .qv2-home-search {
+    width: 100%;
+    flex: 1 1 100%;
+  }
+  .qv2-col-folder {
+    display: none;
+  }
+}
+
+@media (max-width: 450px) {
+  .qv2-home-inner {
+    padding: var(--tx-space-3) var(--tx-space-3) var(--tx-space-6);
+    gap: var(--tx-space-4);
+  }
+  .qv2-card-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--tx-space-3);
+  }
+  .qv2-home-search {
+    width: 100%;
+    flex: 1 1 100%;
+  }
+  .qv2-col-folder {
+    display: none;
+  }
+}

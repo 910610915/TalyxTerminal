@@ -1,92 +1,140 @@
-"""Market's trading calendar as the research data needs it: bars per year, each bar's label and when its value could be known."""
+"""Market's trading calendar as the research data needs it: verified sessions, annual counts, and bar clocks."""
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
+import numpy as np
+import pandas as pd
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
-from vocabulary.trading_day import trading_day, trading_day_start_utc
+from vocabulary.trading_day import trading_day_start_utc
 
-from .market_inputs import ms, ns
+from ..native.market_facts import trading_segments
 from .materials import plain
 
-YEAR_MS = 365.25 * 86_400_000
-PAGE = 5000
-WINDOW_MS = 366 * 86_400_000
-EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+def require_clocks(info, bars, additional=()):
+    """Execution requires frozen Market sessions. Archived report reads never call this."""
+    ids = {item.get("calendarId") for item in info["instruments"]} | set(additional)
+    clocks = info.get("calendars") or {}
+    required = {"openAt", "closeAt", "knownAt", "sessionDate"}
+    if (not ids or any(not clocks.get(cal, {}).get("sessions") for cal in ids)
+            or (not bars.empty and not required.issubset(bars.columns))
+            or (info["timeframe"] != "1d" and (not info.get("dailyAnnualization")
+                                                or any("breaks" not in clocks[cal] for cal in ids)))):
+        raise ContractError("unavailable", t("This historical freeze lacks the metadata required to rerun."))
+    return clocks
 
 
-async def date_window(ctx, calendar_id, timeframe, start, end):
-    """Explicit date-label bounds become instants only for daily bars; ordinary timestamp windows stay untouched."""
-    if not timeframe.endswith("d"):
-        return start, end
-    first, last = (EPOCH + timedelta(milliseconds=start)).date(), (EPOCH + timedelta(milliseconds=end)).date()  # any instant, whatever the OS allows
-    page = plain(await ctx.call("market.calendar.sessions", {
-        "calendarId": calendar_id, "startDate": first.isoformat(), "endDate": first.isoformat()}))
-    if page["timezone"] is None:
-        raise ContractError("unavailable", t("Market has no timezone for {calendar_id}.", calendar_id=calendar_id))
-    day_start = page.get("dayStart")
-    opened = trading_day_start_utc(first, page["timezone"], day_start)
-    stopped = trading_day_start_utc(last + timedelta(days=1), page["timezone"], day_start)
-    return int(opened.timestamp() * 1000), int(stopped.timestamp() * 1000) - 1
-
-
-async def date_windows(ctx, instruments, timeframe, start, end):
-    """One conversion per calendar; mixed-market strategies keep a window for every instrument."""
-    calendars = {item["calendarId"] for item in instruments}
-    windows = {calendar: await date_window(ctx, calendar, timeframe, start, end) for calendar in sorted(calendars)}
-    return {item["instrumentId"]: windows[item["calendarId"]] for item in instruments}
-
-
-async def date_boundaries(ctx, calendar_id, timeframe, scope, start, end):
-    start, end = await date_window(ctx, calendar_id, timeframe, start, end)
-    return await boundaries(ctx, calendar_id, timeframe, scope, start, end)
-
-
-async def boundaries(ctx, calendar_id, timeframe, scope, start, end):
-    """Market's bar boundaries (open and close, in milliseconds) between two instants, and the calendar's time zone. Market answers at most a year at a time."""
-    found, zone, window = {}, "UTC", start
-    stop = end + 1
-    while window < stop:
-        limit = min(stop, window + WINDOW_MS)
-        after = None
+async def trading_sessions(ctx, calendar_id, start, end, *, listing_days=0, intraday=False, include_next=False):
+    """Freeze verified daily sessions once per calendar, including real opens and half days."""
+    first = date.fromisoformat(start[:10])
+    last = date.fromisoformat(end[:10]) if end else datetime.now(UTC).date()
+    if len(start) != 10:
+        first -= timedelta(days=1)
+    if not end or len(end) != 10:
+        last += timedelta(days=2)
+    if last < first:
+        raise ContractError("invalid_input", t("The end date precedes the start date."))
+    if intraday:
+        # A full preceding year lets short intraday windows use genuine session counts.
+        first -= timedelta(days=365)
+    if listing_days:
+        first = min(first, date.fromisoformat(start[:10]) - timedelta(days=listing_days * 2))
+    # Scheduling evidence for expiry and overnight accrual, never additional price coverage.
+    if include_next:
+        last += timedelta(days=35)
+    sessions = {}
+    breaks = {}
+    clock = None
+    while first <= last:
+        stop = min(first + timedelta(days=3659), last)
+        cursor = None
+        count = 0
         while True:
-            page = plain(await ctx.call("market.calendar.bar_times", {
-                "calendarId": calendar_id, "timeframe": timeframe, "sessionScope": scope,
-                "start": ns(window), "end": str(limit * 1_000_000 - 1), "limit": PAGE,
-                **({"after": after} if after is not None else {})}))
-            if page["evidence"] != "verified":
-                raise ContractError("unavailable", t("Market has no verified trading calendar {calendar_id} for {timeframe} bars: {reason}.", calendar_id=calendar_id, timeframe=timeframe, reason=page['reason']),
-                                    {"calendarId": calendar_id})
-            zone = page["timezone"]
-            found.update((ms(opened), ms(closed)) for opened, closed in zip(page["open"], page["close"], strict=True))
-            after = page["next"]
-            if after is None:
+            args = {"calendarId": calendar_id, "startDate": first.isoformat(), "endDate": stop.isoformat(),
+                    "limit": 4000}
+            if cursor is not None:
+                args["cursor"] = cursor
+            page = plain(await ctx.call("market.calendar.sessions", args))
+            if not page["timezone"] or page["evidence"] != "verified":
+                raise ContractError("unavailable", t("Market has no verified calendar for {calendar_id} in this interval.",
+                                                     calendar_id=calendar_id))
+            current = {"timezone": page["timezone"], "dayStart": page.get("dayStart") or "00:00"}
+            if clock is not None and clock != current:
+                raise ContractError("conflict", t("The trading calendar changed between pages."))
+            clock = current
+            for row in page["sessions"]:
+                day = row["date"]
+                if day in sessions or not first.isoformat() <= day <= stop.isoformat():
+                    raise ContractError("conflict", t("Market returned a duplicate or out-of-range trading day."))
+                sessions[day] = [int(datetime.fromisoformat(row[k]).timestamp() * 1000) for k in ("open", "close")]
+                if row.get("breaks"):
+                    breaks[day] = [[int(datetime.fromisoformat(b[k]).timestamp() * 1000) for k in ("start", "end")]
+                                   for b in row["breaks"]]
+            count += len(page["sessions"])
+            cursor = page["nextCursor"]
+            if cursor is None:
                 break
-        window = limit
-    return zone, sorted(found.items())
+            if not page["sessions"] or cursor != str(count):
+                raise ContractError("conflict", t("Market returned an invalid trading calendar cursor."))
+        first = stop + timedelta(days=1)
+    return {**clock, "sessions": sessions, "breaks": breaks}
 
 
-def annualization(found, start, end):
-    """Bars per year: the boundaries Market counts in the range, scaled to one year."""
-    if not found:
+def annual_counts(clocks, timeframe, last):
+    """Count the annual union of actual trading dates and scheduled bar openings."""
+    since = (date.fromisoformat(last) - timedelta(days=365)).isoformat()
+    step = pd.Timedelta(timeframe).value // 1_000_000
+    days = set()
+    bars = set()
+    count = 0
+    for clock in clocks:
+        for day, start, end in trading_segments(clock):
+            if since < day <= last:
+                days.add(day)
+                openings = range(start, end, step)
+                if len(clocks) == 1:
+                    count += len(openings)
+                else:
+                    bars.update(openings)
+    if not days:
         raise ContractError("unavailable", t("Market's calendar lists no bars in the selected range."))
-    return round(len(found) * YEAR_MS / (end - start))
+    return len(days), count + len(bars)
 
 
-def label_of(time_ms, timeframe, zone, day_start=None):
-    """The bar's place on the research table: its opening time, and for daily bars the midnight (UTC) of its trading date."""
-    if timeframe[-1] != "d":
-        return time_ms
-    local = trading_day(time_ms, zone, day_start, unit="ms")
-    return int(datetime(local.year, local.month, local.day, tzinfo=UTC).timestamp() * 1000)
+def availability_ms(raw, closes):
+    """Both Market's closeTime and an explicit release are lower bounds on availability."""
+    known = np.maximum(closes, -(-raw["closeTime"].astype("int64") // 1_000_000))
+    if "knownAt" in raw:
+        known = np.maximum(known, -(-raw["knownAt"].astype("int64") // 1_000_000))
+    return known
 
 
-def available_at(labels, timeframe, zone, found, day_start=None):
-    """For each label the close of the bar it names: when the value computed from that bar's close could be known."""
-    closes = {label_of(opened, timeframe, zone, day_start): closed for opened, closed in found}
-    missing = [label for label in labels if label not in closes]
+def daily_times(days, clock, instrument_id):
+    sessions = clock["sessions"]
+    missing = set(days) - sessions.keys()
     if missing:
-        raise ContractError("unavailable", t("Market's calendar has no bar at {missing} of the values' times (the first is {missing2}).", missing=len(missing), missing2=missing[0]))
-    return [closes[label] for label in labels]
+        raise ContractError("conflict", t("There is no verified trading session on {day}.", day=min(missing)),
+                            {"instrumentId": instrument_id})
+    return tuple(days.map({key: value[i] for key, value in sessions.items()}) for i in (0, 1))
+
+
+def window_ns(clock, start, end):
+    """Date bounds use trading-day starts. A timestamp must identify an instant."""
+    def bound(value, last):
+        if len(value) == 10:
+            day = date.fromisoformat(value) + timedelta(days=int(last))
+            dt = trading_day_start_utc(day, clock["timezone"], clock["dayStart"])
+            return int(dt.timestamp()) * 1_000_000_000
+        stamp = pd.Timestamp(value)
+        if stamp.tzinfo is None:
+            raise ContractError("invalid_input", t("Provide a trading date or a timestamp with a timezone."))
+        return stamp.value + int(last)
+
+    lower = bound(start, False)
+    upper = bound(end, True) if end else None
+    if upper is not None and lower >= upper:
+        raise ContractError("invalid_input", t("The end date precedes the start date."))
+    return lower, upper

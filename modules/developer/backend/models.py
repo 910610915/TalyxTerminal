@@ -127,6 +127,18 @@ class SaveDocumentInput(Model):
     expectedVersion: int | None = None
 
 
+class FileReplacement(Model):
+    documentId: str
+    expectedVersion: int
+    expectedSourceVersion: str | None
+    content: str | None
+    """Exact UTF-8 input, or null to remove this version of the file."""
+
+
+class ReplaceFilesInput(Model):
+    files: list[FileReplacement] = Field(min_length=1)
+
+
 class SaveResult(Model):
     documentId: str
     version: int

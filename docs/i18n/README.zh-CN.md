@@ -42,7 +42,7 @@ TalyxTerminal 不是一个大而全的应用，而是一层很薄的平台加上
 
 <p align="center"><img src="../../.github/assets/screenshot-community.png" alt="Community"></p>
 
-设计细节见 [docs/architecture.md](../architecture.md)（英文）。
+设计细节见 [docs/architecture.md](../architecture.md)（英文）；开发第三方模块或数据源请看 [模块开发指南](../developer-guide.md)（英文）。
 
 ## 官方模块
 
@@ -51,11 +51,10 @@ TalyxTerminal 不是一个大而全的应用，而是一层很薄的平台加上
 - 指标就是 Python：Pine 能表达的都能写，还能用 scikit-learn、PyTorch 这类库，把机器学习模型直接画到图上
 - 订单流足迹图（Footprint）、流动性热力图和盘口深度（DOM），以及图上财报、宏观与新闻标记；价格、指标和画线警报；K 线回放；按指标条件筛选一组品种
 
-**[Quant](../../modules/quant/README.md)：量化研究和回测。** 从一个想法走到一个信得过的策略，全程都在这里。
-- 因子：写一行公式，几秒内看到 IC、分组收益和换手
-- 模型：用机器学习把因子组合成信号，按滚动前推的方式训练和检验
-- 回测用 Nautilus 引擎，计入手续费、价差、冲击、融券和资金费率，并支持 MetaTrader 5 三档 CFD 合约回测（K 线、1 分钟线、真实 Tick）；结果是一份完整报告：净值和回撤、危机时段、风格归因、成本和容量
-- 组合配置、笔记本，以及一个资料库：发布研究结果并持续更新，供策略使用
+**[Quant](../../modules/quant/README.md)：量化研究和回测。** 从一个想法走到一个信得过的策略，全部运行在统一的 Python 3.13 环境中。
+- 信号研究：支持一行公式、多因子合成、表格机器学习模型（LightGBM、XGBoost、CatBoost、scikit-learn）或自定义 Python，几秒内查看 Rank IC、ICIR、分组收益和模拟多空组合
+- 策略回测：按 K 线模拟下单和账户，计入手续费、印花税、价差、融券与资金费率，支持参数扫描、滚动验证、未来数据检查以及包含净值、回撤、危机时段、风格归因、成本和容量的完整报告
+- 资产配置（14 种内置方法或自定义 Python）、Python 笔记本，以及版本化快照资料库，供下游研究与策略复用
 
 <p align="center"><img src="../../.github/assets/screenshot-quant-results.png" alt="Quant 策略结果"></p>
 
@@ -73,7 +72,15 @@ TalyxTerminal 不是一个大而全的应用，而是一层很薄的平台加上
 
 <p align="center"><img src="../../.github/assets/screenshot-market.png" alt="Market 美股总览与标普 500 热力云图"></p>
 
-**[Developer](../../modules/developer/README.md)：写模块和指标的地方。** 代码、文档和示例放在一起，可以在 VS Code 里打断点调试。
+**[Developer](../../modules/developer/README.md)：写模块和指标的地方。** 代码、文档和示例放在一起，支持免 Node 的 Python 模块热重载和 VS Code 断点调试。详见 [模块开发指南](../developer-guide.md)（英文）。
+
+## 社区模块
+
+社区开发者编写的模块与官方模块使用完全相同的公开契约。在 **Community › Installed › Install from file…** 中直接导入 `.zip` 即可安装：
+
+- **[AssetFeed](https://github.com/assetfeed/talyx-market-data)** — 面向 Market 的加密货币与美股每日提及度与情绪数据源（`ASSETFEED:<SYMBOL>`），需要你自己的 AssetFeed API Key。
+
+> 社区模块由各自作者独立开发与维护，安装前请自行核对第三方代码与数据源条款。
 
 ## 使用指南
 
@@ -89,7 +96,7 @@ npm --prefix web ci
 .\.venv\Scripts\python.exe -m host.desktop
 ```
 
-目前支持 Windows x64。完整的安装步骤（包括 Quant 的运行件）见 [docs/development.md](../development.md)（英文）。
+目前支持 Windows x64。完整的源码环境配置见 [docs/development.md](../development.md)（英文），第三方模块开发见 [docs/developer-guide.md](../developer-guide.md)（英文）。
 
 ## 数据从哪里来
 
@@ -124,6 +131,6 @@ USDT 只能走 TRC20（波场）网络。从其他网络转入无法找回。
 
 ## 许可与致谢
 
-TalyxTerminal 以 [Apache-2.0](../../LICENSE) 许可发布。它建立在许多开源项目之上，包括 TradingView Lightweight Charts、NautilusTrader、Qlib 和 PyneCore，详见 [NOTICE](../../NOTICE)。
+TalyxTerminal 以 [Apache-2.0](../../LICENSE) 许可发布。它建立在许多开源项目之上，包括 TradingView Lightweight Charts、PyneCore、skfolio 和 LightGBM，详见 [NOTICE](../../NOTICE)。
 
 TalyxTerminal 不构成投资建议。

@@ -32,7 +32,7 @@ export function activate(ctx: ModuleContext): void {
     const stateRef = {current: props !== null && typeof props.runId === "string" ? {runId: props.runId} as ShellState : readShellState(panel.initialState)};
     // Only closing the panel itself stops its notebooks' kernels; going to another page of the panel, a workspace being replaced or the
     // window closing leaves them running (closing the workspace stops them with its other work).
-    const host: PanelHost = {module: ctx, leave: {reason: "detach", confirmed: false, guard: null}, detached: new Map()};
+    const host: PanelHost = {module: ctx, flush: {current: null}, leave: {reason: "detach", confirmed: false, guard: null}, detached: new Map()};
     let disposed = false;
     const render = () => root.render(<ModuleContextProvider.Provider value={panel}><TxRoot overlay={panel.overlayRoot} style={{height: "100%", minHeight: 0}}>
       <QuantShell ctx={panel} host={host} stateRef={stateRef} register={() => {}} />
@@ -44,6 +44,10 @@ export function activate(ctx: ModuleContext): void {
     } else render();
     return {captureState: () => stateRef.current as unknown as Json,
       prepareLeave: (reason: string) => {
+        const ready = host.flush.current?.();
+        if (ready !== undefined && ready !== true) {
+          return {decision: "block" as const, message: t("Save changes before leaving this research.")};
+        }
         host.leave.reason = reason === "close" ? "close" : "detach";
         const decision = reason === "close" ? closing(host) : {decision: "allow" as const};
         host.leave.confirmed = decision.decision === "confirm";

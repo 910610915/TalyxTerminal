@@ -324,7 +324,8 @@ class Research:
         coverage.append({"instrumentId": f"market:{market}", "start": str(at) if doc else None,
                          "end": str(at) if doc else None,
                          "source": self.market.source_ref(doc["source"]) if doc else None, "problem": problem,
-                         "revision": doc["revision"] if doc else 0})
+                         "revision": doc["revision"] if doc else 0,
+                         "identityRevision": self.market.identity.identity_revision(market)})
         rows, unmapped = [], 0
         for row in (doc or {}).get("rows", []):
             if as_of is not None and int(row["knownAt"]) > as_of:
@@ -371,7 +372,8 @@ class Research:
         coverage.append({"instrumentId": instrument["instrumentId"], "start": str(have[0]) if have else None,
                          "end": str(have[-1]) if have else None,
                          "source": self.market.source_ref(source) if source else None, "problem": problem,
-                         "revision": sum(doc["revision"] for _day_, doc in docs if doc is not None)})
+                         "revision": sum(doc["revision"] for _day_, doc in docs if doc is not None),
+                         "identityRevision": self.market.identity.identity_revision(market)})
         codes = await in_worker(self.market.identity.codes, instrument["instrumentId"])
         snapshots = [(day, code_at(codes, day), doc) for day, doc in docs if doc is not None]
         rows = classification_history([(_snapshot_known(doc), (_snapshot_index(doc).get(code) if code else None))
@@ -402,7 +404,8 @@ class Research:
                         break
         coverage.append({"instrumentId": instrument["instrumentId"], "start": str(min(times)) if times else None,
                          "end": str(max(times)) if times else None, "source": source, "problem": problem,
-                         "revision": doc["revision"] if doc else 0})
+                         "revision": doc["revision"] if doc else 0,
+                         "identityRevision": self.market.identity.identity_revision(instrument["venueId"])})
         return doc
 
     async def _rows(self, instrument, kind, value, fill, environment, coverage, as_of, start, end, at) -> list[dict]:
@@ -419,7 +422,8 @@ class Research:
                              "start": str(doc["spans"][0][0]) if doc["spans"] else None,
                              "end": str(doc["spans"][-1][1]) if doc["spans"] else None,
                              "source": self.market.source_ref(doc["source"]) if doc["source"] else None,
-                             "problem": None, "revision": revision})
+                             "problem": None, "revision": revision,
+                             "identityRevision": self.market.identity.identity_revision(instrument["venueId"])})
             out = []
             for row in doc["rows"]:
                 ex = int(row["exDate"])
@@ -439,13 +443,18 @@ class Research:
                 times, ratios, dividends = await in_worker(self.market.actions.factors, instrument_id, daily, instrument["calendarId"],
                                                            start - 1 if start is not None else None, end)
                 given = {int(row["exDate"]) for row in doc["rows"] if row["kind"] == "factor"}
+                known_at = {}
+                for row in doc["rows"]:
+                    day = int(row["exDate"])
+                    known_at[day] = max(known_at.get(day, day), int(row.get("knownAt") or day))
                 for ex, ratio, dividend in zip(times.tolist(), ratios.tolist(), dividends.tolist(), strict=True):
                     if (start is not None and ex < start) or (end is not None and ex >= end):
                         continue
-                    if as_of is not None and ex > as_of:
+                    known = known_at[ex]
+                    if as_of is not None and known > as_of:
                         continue
                     out.append({"instrumentId": instrument_id, "exDate": str(ex), "splitFactor": _text(ratio),
-                                "dividendFactor": _text(dividend), "knownAt": str(ex),
+                                "dividendFactor": _text(dividend), "knownAt": str(known),
                                 "basis": "source" if ex in given else "computed"})
             return out
         if kind == "classification" and (start is not None or end is not None or at is not None) \

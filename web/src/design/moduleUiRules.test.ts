@@ -172,7 +172,7 @@ function variableHits(path: string, own: Set<string>): string[] {
 
 /* ── component library classes ───────────────────────────────────────────── */
 
-const libraryCss = read(join(root, "sdk/ui/src/ui/styles.ts")) + read(join(root, "sdk/ui/src/ui/research.css.ts"));
+const libraryCss = read(join(root, "sdk/ui/src/ui/styles.ts"));
 const libraryClasses = new Set([...libraryCss.matchAll(/\.(tx-[\w-]+)/g)].map(match => match[1]));
 const layout = /^(?:display|visibility|position|inset(?:-[\w-]+)?|top|right|bottom|left|z-index|width|height|min-width|min-height|max-width|max-height|aspect-ratio|box-sizing|flex(?:-[\w-]+)?|grid(?:-[\w-]+)?|gap|row-gap|column-gap|order|align-[\w-]+|justify-[\w-]+|place-[\w-]+|margin(?:-[\w-]+)?|padding(?:-[\w-]+)?|overflow(?:-[xy])?|isolation|contain|pointer-events|white-space|overflow-wrap|word-break|text-overflow|text-align)$/;
 const iconContext = /^(?:color|fill|transform|transition)$/;
@@ -278,7 +278,7 @@ describe("one component library", () => {
   });
 
   it("finds the look rules' targets, so a broken scan cannot pass by finding nothing", () => {
-    expect(libraryClasses.has("tx-btn") && libraryClasses.has("tx-params-row")).toBe(true);
+    expect(libraryClasses.has("tx-btn") && libraryClasses.has("tx-keynumbers")).toBe(true);
     expect(tokens.has("--tx-ember")).toBe(true);
     expect(modules.get("agent")!.length).toBeGreaterThan(5);
     expect(iconNamesIn('export type SampleIconName = "plus" | "sample-only";')).toEqual(['"plus" (also a TxIcon name)']);

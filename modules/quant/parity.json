@@ -1,170 +1,158 @@
 {
-  "DELETE /model-runs/{run_id}/queue": {"actions":["quant.cancel_run"]},
-  "DELETE /research-lists/{list_id}": {"actions":["quant.delete_research_list"]},
-  "GET /allocation-runs/{run_id}": {"actions":["quant.read_run"]},
-  "GET /allocation-runs/{run_id}/code": {"actions":["quant.read_run"]},
-  "GET /allocation-runs/{run_id}/periods/{index}": {"actions":["quant.read_run_table"]},
-  "GET /allocation-runs/{run_id}/publish-plan": {"actions":["quant.plan_publication"]},
-  "GET /allocation-runs/{run_id}/results": {"actions":["quant.read_run","quant.read_run_table"]},
-  "GET /common-code": {"actions":["quant.list_common_code"]},
-  "GET /deep-environment": {"actions":["quant.read_environments"]},
-  "GET /factor-runs/{run_id}": {"actions":["quant.read_run"]},
-  "GET /factor-runs/{run_id}/cross-section": {"actions":["quant.read_run_table"]},
-  "GET /factor-runs/{run_id}/fetch": {"actions":["quant.read_run"]},
-  "GET /factor-runs/{run_id}/results": {"actions":["quant.read_run"]},
-  "GET /factor-runs/{run_id}/sweep": {"actions":["quant.read_run","quant.read_run_table"]},
-  "GET /kernel-environments": {"actions":["quant.read_environments"]},
-  "GET /library": {"actions":["quant.list_library"]},
-  "GET /library/items/{item_id}": {"actions":["quant.read_library_item"]},
-  "GET /library/items/{item_id}/updates": {"actions":["quant.read_library_log"]},
-  "GET /library/versions/{version_a}/compare/{version_b}": {"actions":["quant.read_library_item"]},
-  "GET /library/versions/{version_id}": {"actions":["quant.read_library_item"]},
-  "GET /library/versions/{version_id}/files/{name:path}": {"actions":["quant.read_library_material"]},
-  "GET /library/versions/{version_id}/log": {"actions":["quant.read_library_log"]},
-  "GET /library/versions/{version_id}/report": {"actions":["quant.read_library_material"]},
-  "GET /library/versions/{version_id}/rows": {"actions":["quant.read_library_values"]},
-  "GET /library/versions/{version_id}/source": {"actions":["quant.read_library_material"]},
-  "GET /library/versions/{version_id}/updates": {"actions":["quant.read_library_log"]},
-  "GET /library/versions/{version_id}/values": {"actions":["quant.read_library_values"]},
-  "GET /model-publications/{publication_id}": {"actions":["quant.read_run"]},
-  "GET /model-runs/compare-figure": {"actions":["quant.read_model_figures"]},
-  "GET /model-runs/{run_id}": {"actions":["quant.read_run"]},
-  "GET /model-runs/{run_id}/code": {"actions":["quant.read_run"]},
-  "GET /model-runs/{run_id}/figures": {"actions":["quant.read_model_figures"]},
-  "GET /model-runs/{run_id}/held-out-plan": {"actions":["quant.plan_held_out"]},
-  "GET /model-runs/{run_id}/log": {"actions":["quant.read_run_table"]},
-  "GET /model-runs/{run_id}/publish-plan": {"actions":["quant.plan_publication"]},
-  "GET /model-runs/{run_id}/results": {"actions":["quant.read_run"]},
-  "GET /model-runs/{run_id}/values": {"actions":["quant.read_run_table"]},
-  "GET /model-runs/{run_id}/values-progress": {"actions":["quant.read_run"]},
-  "GET /notebooks/{object_id}": {"actions":["quant.read_object"]},
-  "GET /notebooks/{object_id}/kernel": {"actions":["quant.control_notebook_kernel"]},
-  "GET /object-runs/{run_id}": {"actions":["quant.read_run"]},
-  "GET /object-runs/{run_id}/compare/{other_id}": {"actions":["quant.read_run"]},
-  "GET /object-runs/{run_id}/files/{name:path}": {"actions":["quant.read_run_materials"]},
-  "GET /object-runs/{run_id}/logs/{stream}": {"actions":["quant.read_run_table"]},
-  "GET /object-runs/{run_id}/publish-plan": {"actions":["quant.plan_publication"]},
-  "GET /object-runs/{run_id}/source": {"actions":["quant.read_run"]},
-  "GET /object-runs/{run_id}/sweep": {"actions":["quant.read_run","quant.read_run_table"]},
-  "GET /objects": {"actions":["quant.list_objects"]},
-  "GET /objects/{object_id}": {"actions":["quant.read_object"]},
-  "GET /objects/{object_id}/allocation-held-out": {"actions":["quant.plan_held_out"]},
-  "GET /objects/{object_id}/allocation-links": {"actions":["quant.list_objects","quant.list_library","quant.list_runs"]},
-  "GET /objects/{object_id}/allocation-prep": {"actions":["quant.read_object"]},
-  "GET /objects/{object_id}/allocation-published": {"actions":["quant.read_library_item"]},
-  "GET /objects/{object_id}/allocation-runs": {"actions":["quant.list_runs"]},
-  "GET /objects/{object_id}/code": {"actions":["quant.read_object"]},
-  "GET /objects/{object_id}/data-defaults": {"actions":["quant.read_object"]},
-  "GET /objects/{object_id}/factor-fields": {"actions":["quant.read_object"]},
-  "GET /objects/{object_id}/factor-runs": {"actions":["quant.list_runs"]},
-  "GET /objects/{object_id}/files": {"actions":["quant.read_object","developer.projects.open","developer.projects.read_tree"]},
-  "GET /objects/{object_id}/inputs": {"actions":["quant.read_object"]},
-  "GET /objects/{object_id}/model-prep": {"actions":["quant.read_object"]},
-  "GET /objects/{object_id}/model-runs": {"actions":["quant.list_runs"]},
-  "GET /objects/{object_id}/run-settings": {"actions":["quant.read_object"]},
-  "GET /objects/{object_id}/runs": {"actions":["quant.list_runs"]},
-  "GET /objects/{object_id}/strategy-runs": {"actions":["quant.list_runs"]},
-  "GET /packages": {"actions":["quant.read_environments"]},
-  "GET /quant/attention": {"actions":["quant.read_quant_attention"]},
-  "GET /quant/queue": {"actions":["quant.read_queue"]},
-  "GET /research-lists": {"actions":["quant.list_research_lists"]},
-  "GET /research-lists/{list_id}": {"actions":["quant.read_research_list"]},
-  "GET /run-queue": {"actions":["quant.read_queue"]},
-  "GET /strategy-presets": {"actions":["quant.list_presets"]},
-  "GET /strategy-runs/{run_id}": {"actions":["quant.read_run"]},
-  "GET /strategy-runs/{run_id}/held-out": {"actions":["quant.plan_held_out"]},
-  "GET /strategy-runs/{run_id}/log": {"actions":["quant.read_run_table"]},
-  "GET /strategy-runs/{run_id}/orders": {"actions":["quant.read_run_table"]},
-  "GET /strategy-runs/{run_id}/rebalances": {"actions":["quant.read_run_table"]},
-  "GET /strategy-runs/{run_id}/results": {"actions":["quant.read_run"]},
-  "GET /strategy-runs/{run_id}/trades": {"actions":["quant.read_run_table"]},
-  "PATCH /allocation-runs/{run_id}": {"actions":["quant.update_run"]},
-  "PATCH /model-runs/{run_id}": {"actions":["quant.update_run"]},
-  "PATCH /object-runs/{run_id}": {"actions":["quant.update_run"]},
-  "PATCH /objects/{object_id}": {"actions":["quant.update_object"]},
-  "PATCH /research-lists/{list_id}": {"actions":["quant.update_research_list"]},
-  "POST /allocation-runs/{run_id}/apply": {"actions":["quant.apply_run"]},
-  "POST /allocation-runs/{run_id}/publish": {"actions":["quant.publish_run"]},
-  "POST /allocation-runs/{run_id}/shock": {"actions":["quant.add_allocation_shock"]},
-  "POST /allocation-runs/{run_id}/stop": {"actions":["quant.cancel_run"]},
-  "POST /common-code/open": {"actions":["quant.list_common_code"]},
-  "POST /deep-environment/cancel": {"actions":["quant.manage_package_install"]},
-  "POST /deep-environment/install": {"actions":["quant.install_deep_environment"]},
-  "POST /factor-formula/check": {"actions":["quant.validate_factor_formula"]},
-  "POST /factor-runs/{run_id}/apply": {"actions":["quant.apply_run"]},
-  "POST /factor-runs/{run_id}/create": {"actions":["quant.create_object"]},
-  "POST /factor-runs/{run_id}/held-out": {"actions":["quant.validate_held_out"]},
-  "POST /factor-runs/{run_id}/results": {"actions":["quant.build_results"]},
-  "POST /factor-runs/{run_id}/retry": {"actions":["quant.resume_run"]},
-  "POST /library-versions/{version_id}/allocation-review": {"actions":["quant.review_allocation_period"]},
-  "POST /library/notebook": {"actions":["quant.create_object"]},
-  "POST /library/versions/{version_id}/archive": {"actions":["quant.archive_library_version"]},
-  "POST /library/versions/{version_id}/cancel": {"actions":["quant.cancel_library_update"]},
-  "POST /library/versions/{version_id}/resume": {"actions":["quant.update_library_version"]},
-  "POST /library/versions/{version_id}/retry": {"actions":["quant.retry_library_version"]},
-  "POST /library/versions/{version_id}/stop": {"actions":["quant.update_library_version"]},
-  "POST /library/versions/{version_id}/table": {"actions":["quant.read_library_material"]},
-  "POST /model-batches/{batch_id}/stop": {"actions":["quant.cancel_run"]},
-  "POST /model-publications/{publication_id}/stop": {"actions":["quant.cancel_run"]},
-  "POST /model-runs/combine": {"actions":["quant.combine_model_runs"]},
-  "POST /model-runs/compare": {"actions":["quant.read_run"]},
-  "POST /model-runs/{run_id}/apply": {"actions":["quant.apply_run"]},
-  "POST /model-runs/{run_id}/held-out": {"actions":["quant.validate_held_out"]},
-  "POST /model-runs/{run_id}/next": {"actions":["quant.promote_model_run"]},
-  "POST /model-runs/{run_id}/portfolio": {"actions":["quant.build_results"]},
-  "POST /model-runs/{run_id}/publish": {"actions":["quant.publish_run"]},
-  "POST /model-runs/{run_id}/resume": {"actions":["quant.resume_run"]},
-  "POST /model-runs/{run_id}/stop": {"actions":["quant.cancel_run"]},
-  "POST /model-runs/{run_id}/strategy": {"actions":["quant.create_object"]},
-  "POST /notebooks/{object_id}/extract": {"actions":["quant.create_object"]},
-  "POST /notebooks/{object_id}/extract/preview": {"actions":["quant.preview_notebook_extract"]},
-  "POST /notebooks/{object_id}/kernel/environment": {"actions":["quant.set_notebook_kernel"]},
-  "POST /notebooks/{object_id}/kernel/stop": {"actions":["quant.control_notebook_kernel"]},
-  "POST /object-runs/{run_id}/apply": {"actions":["quant.apply_run"]},
-  "POST /object-runs/{run_id}/cancel": {"actions":["quant.cancel_run"]},
-  "POST /object-runs/{run_id}/publish": {"actions":["quant.publish_run"]},
-  "POST /object-runs/{run_id}/sweep/resume": {"actions":["quant.resume_run"]},
-  "POST /object-runs/{run_id}/sweep/select": {"actions":["quant.select_sweep_cell"]},
-  "POST /object-runs/{run_id}/sweep/use": {"actions":["quant.apply_run"]},
-  "POST /object-runs/{run_id}/table": {"actions":["quant.read_run_table"]},
-  "POST /objects": {"actions":["quant.create_object"]},
-  "POST /objects/{object_id}/allocation-code": {"actions":["quant.write_as_code"]},
-  "POST /objects/{object_id}/allocation-runs": {"actions":["quant.start_run"]},
-  "POST /objects/{object_id}/allocation-sweeps": {"actions":["quant.start_sweep"]},
-  "POST /objects/{object_id}/allocation-trial": {"actions":["quant.trial_allocation"]},
-  "POST /objects/{object_id}/copy": {"actions":["quant.create_object"]},
-  "POST /objects/{object_id}/factor-formula/code": {"actions":["quant.write_as_code"]},
-  "POST /objects/{object_id}/inputs/switch": {"actions":["quant.update_object"]},
-  "POST /objects/{object_id}/library-version": {"actions":["quant.update_object"]},
-  "POST /objects/{object_id}/model-check": {"actions":["quant.check_model"]},
-  "POST /objects/{object_id}/model-code": {"actions":["quant.write_as_code"]},
-  "POST /objects/{object_id}/model-inputs/inspect": {"actions":["quant.inspect_model_input"]},
-  "POST /objects/{object_id}/model-reset": {"actions":["quant.reset_model"]},
-  "POST /objects/{object_id}/model-runs": {"actions":["quant.start_run"]},
-  "POST /objects/{object_id}/open": {"actions":["quant.read_object","developer.projects.open"]},
-  "POST /objects/{object_id}/parameters": {"actions":["quant.check_parameters"]},
-  "POST /objects/{object_id}/runs": {"actions":["quant.start_run"]},
-  "POST /objects/{object_id}/sweeps": {"actions":["quant.start_sweep"]},
-  "POST /objects/{object_id}/sweeps/estimate": {"actions":["quant.estimate_sweep"]},
-  "POST /objects/{object_id}/walk-forward": {"actions":["quant.start_walk_forward"]},
-  "POST /objects/{object_id}/walk-forward/estimate": {"actions":["quant.estimate_sweep"]},
-  "POST /packages/cancel": {"actions":["quant.read_environments"]},
-  "POST /packages/install": {"actions":["quant.read_environments"]},
-  "POST /research-lists": {"actions":["quant.create_research_list"]},
-  "POST /runs/{run_id}/notebook": {"actions":["quant.open_run_in_notebook"]},
-  "POST /strategy-runs/{run_id}/held-out": {"actions":["quant.validate_held_out"]},
-  "POST /workspace/adopt": {"userOnly":"After a workspace copy, the panel replaces original object IDs with the IDs assigned to the copies."},
-  "PUT /library/versions/{version_id}/auto": {"actions":["quant.update_library_version"]},
-  "PUT /model-concurrency": {"actions":["quant.set_model_concurrency"]},
-  "PUT /notebooks/{object_id}": {"actions":["quant.save_notebook"]},
-  "PUT /objects/{object_id}/settings": {"actions":["quant.update_object"]},
-  "WS /notebooks/{object_id}/kernel/socket": {"actions":["quant.control_notebook_kernel","quant.run_cell","quant.read_notebook_variables"]},
-  "WS /notebooks/{object_id}/kernel/socket:comm_msg": {"userOnly":"The browser forwards frontend messages from a Jupyter widget instance."},
-  "WS /notebooks/{object_id}/kernel/socket:complete": {"userOnly":"Completion and hover documentation depend on the editor's current text and cursor position."},
-  "WS /notebooks/{object_id}/kernel/socket:execute": {"actions":["quant.run_cell"]},
-  "WS /notebooks/{object_id}/kernel/socket:input_reply": {"userOnly":"The user supplies input when a notebook cell requests it."},
-  "WS /notebooks/{object_id}/kernel/socket:inspect": {"userOnly":"Completion and hover documentation depend on the editor's current text and cursor position."},
-  "WS /notebooks/{object_id}/kernel/socket:interrupt": {"actions":["quant.control_notebook_kernel"]},
-  "WS /notebooks/{object_id}/kernel/socket:restart": {"actions":["quant.control_notebook_kernel"]},
-  "WS /notebooks/{object_id}/kernel/socket:variable": {"actions":["quant.read_notebook_variables"]}
+  "DELETE /library/versions/{version_id}": {
+    "actions": ["quant.manage_library"]
+  },
+  "DELETE /objects/{object_id}": {
+    "actions": ["quant.delete_object"]
+  },
+  "DELETE /research-lists/{list_id}": {
+    "actions": ["quant.write_research_list"]
+  },
+  "GET /common-code": {
+    "actions": ["quant.read_resources"]
+  },
+  "GET /home": {
+    "actions": ["quant.list_objects", "quant.read_library"]
+  },
+  "GET /library": {
+    "actions": ["quant.read_library"]
+  },
+  "GET /library/items/{item_id}": {
+    "actions": ["quant.read_library"]
+  },
+  "GET /library/versions/{version_id}": {
+    "actions": ["quant.read_library"]
+  },
+  "GET /library/versions/{version_id}/values": {
+    "actions": ["quant.read_library_values"]
+  },
+  "GET /notebooks/{object_id}": {
+    "actions": ["quant.read_object"]
+  },
+  "GET /notebooks/{object_id}/kernel": {
+    "actions": ["quant.read_object"]
+  },
+  "GET /objects": {
+    "actions": ["quant.list_objects"]
+  },
+  "GET /objects/{object_id}": {
+    "actions": ["quant.read_object"]
+  },
+  "GET /objects/{object_id}/runs": {
+    "actions": ["quant.list_runs"]
+  },
+  "GET /packages": {
+    "actions": ["quant.read_resources"]
+  },
+  "GET /research-lists": {
+    "actions": ["quant.read_resources"]
+  },
+  "GET /research-lists/{list_id}": {
+    "actions": ["quant.read_resources"]
+  },
+  "GET /resources/{part}": {
+    "actions": ["quant.read_resources"]
+  },
+  "GET /runs/{run_id}": {
+    "actions": ["quant.read_run"]
+  },
+  "PATCH /objects/{object_id}": {
+    "actions": ["quant.update_object"]
+  },
+  "PATCH /research-lists/{list_id}": {
+    "actions": ["quant.write_research_list"]
+  },
+  "POST /folders": {
+    "actions": ["quant.manage_folders"]
+  },
+  "POST /library/import/desktop-file": {
+    "userOnly": "Stage the local CSV or Parquet file the user selected in the desktop file picker. Public imports read workspace files directly."
+  },
+  "POST /library/import/desktop-preview": {
+    "userOnly": "Desktop-session file picker preview for local CSV/Parquet files outside the active workspace directory; workspace-local imports are covered for all callers by quant.preview_snapshot_import."
+  },
+  "POST /library/import/desktop-publish": {
+    "userOnly": "Desktop-session file picker publish for local CSV/Parquet files outside the active workspace directory; workspace-local imports are covered for all callers by quant.publish_snapshot."
+  },
+  "POST /library/import/discard": {
+    "userOnly": "Closing the desktop import dialog discards its temporary preview and any locally selected upload. No published snapshot is changed."
+  },
+  "POST /library/import/preview": {
+    "actions": ["quant.preview_snapshot_import"]
+  },
+  "POST /library/publish": {
+    "actions": ["quant.publish_snapshot"]
+  },
+  "POST /library/switch-refs": {
+    "actions": ["quant.manage_library"]
+  },
+  "POST /notebooks/{object_id}/extract": {
+    "actions": ["quant.create_object"]
+  },
+  "POST /notebooks/{object_id}/extract/preview": {
+    "actions": ["quant.validate_object"]
+  },
+  "POST /notebooks/{object_id}/kernel/control": {
+    "actions": ["quant.control_notebook_kernel"]
+  },
+  "POST /objects": {
+    "actions": ["quant.create_object"]
+  },
+  "POST /objects/{object_id}/runs": {
+    "actions": ["quant.start_run"]
+  },
+  "POST /objects/{object_id}/validate": {
+    "actions": ["quant.validate_object"]
+  },
+  "POST /packages/install": {
+    "actions": ["quant.install_packages"]
+  },
+  "POST /research-lists": {
+    "actions": ["quant.write_research_list"]
+  },
+  "POST /runs/{run_id}/analyze": {
+    "actions": ["quant.analyze_run"]
+  },
+  "POST /runs/{run_id}/manage": {
+    "actions": ["quant.manage_run"]
+  },
+  "POST /runs/{run_id}/sweep/select": {
+    "userOnly": "Temporary UI sweep-grid highlight state that does not mutate any business entity."
+  },
+  "POST /runs/{run_id}/table": {
+    "actions": ["quant.read_run_table"]
+  },
+  "POST /workspace/adopt": {
+    "userOnly": "Translates saved frontend panel selection IDs after a workspace is copied."
+  },
+  "PUT /notebooks/{object_id}": {
+    "actions": ["quant.write_cell"]
+  },
+  "WS /notebooks/{object_id}/kernel/socket": {
+    "actions": ["quant.run_cell", "quant.control_notebook_kernel", "quant.read_object"]
+  },
+  "WS /notebooks/{object_id}/kernel/socket:complete": {
+    "userOnly": "Real-time interactive editor code completion in the notebook cell editor."
+  },
+  "WS /notebooks/{object_id}/kernel/socket:execute": {
+    "actions": ["quant.run_cell"]
+  },
+  "WS /notebooks/{object_id}/kernel/socket:input_reply": {
+    "userOnly": "Interactive stdin reply forwarded to a running notebook cell prompt."
+  },
+  "WS /notebooks/{object_id}/kernel/socket:inspect": {
+    "userOnly": "Real-time interactive editor hover inspection in the notebook cell editor."
+  },
+  "WS /notebooks/{object_id}/kernel/socket:interrupt": {
+    "actions": ["quant.control_notebook_kernel"]
+  },
+  "WS /notebooks/{object_id}/kernel/socket:restart": {
+    "actions": ["quant.control_notebook_kernel"]
+  },
+  "WS /notebooks/{object_id}/kernel/socket:stop": {
+    "actions": ["quant.control_notebook_kernel"]
+  },
+  "WS /notebooks/{object_id}/kernel/socket:variable": {
+    "actions": ["quant.read_object"]
+  }
 }

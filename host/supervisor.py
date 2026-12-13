@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import logging
 import os
 import secrets
@@ -147,7 +148,9 @@ class ModuleProcess:
     def _log_line(self, raw: bytes) -> None:
         line = raw.decode("utf-8", "replace").rstrip()
         self.output.append(line)
-        print(line, file=sys.stderr, flush=True)
+        if sys.stderr is not None:
+            with contextlib.suppress(OSError, ValueError):
+                print(line, file=sys.stderr, flush=True)
 
     def _disconnected(self, *, stopped: bool) -> None:
         """The process's connection is gone: from now on calls wait for the next start (or fail, when stopped)
