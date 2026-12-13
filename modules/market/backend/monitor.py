@@ -9,6 +9,9 @@ from bisect import bisect_right
 from functools import lru_cache
 
 from .monitor_rules import MINUTE, condition, description, midnight, needs_bars, session, validate
+from vocabulary.quality import minute_rows, quote_decision
+from .monitor_smart_service import SmartService
+from .monitor_delivery import Delivery
 from .routing import LIVE
 from .sources.tencent import parse_tencent_quotes, tencent_symbol
 
@@ -62,6 +65,8 @@ class Monitor:
         self.wake = asyncio.Event()
         self.worker = None
         self.slots = asyncio.Semaphore(3)
+        self.smart = SmartService(self)
+        self.delivery = Delivery(self)
 
     def start(self):
         if self.config["stocks"] and (self.worker is None or self.worker.done()):
@@ -107,6 +112,8 @@ class Monitor:
 
     async def request(self, data):
         action = data.get("action", "read")
+        if action == "smart":
+            return self.smart.configure(data.get("mode"))
         if action == "search":
             if data.get("exact"):
                 query = str(data.get("query", "")).strip()
@@ -192,8 +199,17 @@ class Monitor:
                 if stocks[s]["enabled"] and s not in self.bars and s not in self.loading and tick >= self.retry.get(s, 0):
                     self.wake.set()
                 screen[s] = list(self.bars.get(s, {}).values())
-        return {"config": self.config, "layout": self.layout, "quotes": self.quotes.copy(), "events": self.events[:100], "charts": screen,
+        response = {"config": self.config, "layout": self.layout, "quotes": self.quotes.copy(), "smart": self.smart.read(),
+                "events": sorted([*self.events, *self.smart.saved.get("events", [])],
+                                 key=lambda e: (-e["time"], -e.get("level", 0)))[:100], "charts": screen,
                 "error": self.error, "session": session(tick), "time": tick, "missing": list(self.retry)}
+
+        try:
+            if self.smart.notes:
+                response["events"] = self.smart.notes.decorate(response["events"])
+        except Exception:
+            LOG.debug("Alert details unavailable", exc_info=True)
+        return response
 
     def reset(self, s):
         self.previous.pop(s, None)
@@ -203,6 +219,14 @@ class Monitor:
         stock = self.config["stocks"].get(s)
         if not stock or not stock["enabled"]:
             return
+        if not quote_decision(quote.get("price"), quote.get("time"), tick).permits("price"):
+            self.reset(s)
+            return
+        quote = dict(quote)
+        for field in ("prevClose", "open", "high", "low", "limitUp"):
+            value = quote.get(field)
+            if value is not None and (not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0):
+                quote[field] = None
         stamp = quote["time"]
         last = self.quotes.get(s)
         if last and last["time"] > stamp:
@@ -233,7 +257,7 @@ class Monitor:
             bars = self.bars.get(s, {})
             if needs_bars(rule):
                 # The most recent minute may still be forming in an older snapshot.
-                as_of = self.bar_at.get(s, 0)
+                as_of = min(stamp, self.bar_at.get(s, 0))
                 if bars and next(reversed(bars)) + MINUTE > as_of:
                     bars = {t: b for t, b in bars.items() if t + MINUTE <= as_of}
             hit = condition(rule, prev, quote, bars)
@@ -255,7 +279,7 @@ class Monitor:
             self.events = [event, *self.events[:499]]
             self.store.set_meta(KEY + ".events", json.dumps(self.events, ensure_ascii=False))
             self.last_fire[key] = stamp
-            self.market.track_task(asyncio.create_task(self.notify(event, stock["sound"])))
+            self.delivery.manual(event, rule["kind"], stock["sound"], tick)
 
     async def notify(self, event, sound):
         try:
@@ -279,8 +303,14 @@ class Monitor:
                 ms = timestamp // 1_000_000
                 if midnight(ms) != midnight(self.quotes.get(s, {}).get("time", ms)):
                     raise ValueError("Minute snapshot belongs to a different session")
-                self.bars[s] = {int(t) // 1_000_000: [int(t) // 1_000_000, *map(float, values)]
-                                for t, *values in zip(*(columns[k] for k in ("time", "open", "high", "low", "close", "volume")), strict=True)}
+                if ms < self.bar_at.get(s, 0) or ms > now() + 3000:
+                    raise ValueError("Outdated or future snapshot")
+                rows = ([int(t) // 1_000_000, *map(float, values)] for t, *values in
+                        zip(*(columns[k] for k in ("time", "open", "high", "low", "close", "volume")), strict=True))
+                bars = minute_rows(rows, ms)
+                if any(midnight(t) != midnight(ms) for t in bars):
+                    raise ValueError("Mixed sessions")
+                self.bars[s] = bars
                 self.bar_at[s] = ms
                 self.retry.pop(s, None)
         except Exception:
@@ -294,6 +324,10 @@ class Monitor:
         live = session(tick) == "交易中"
         stocks = self.config["stocks"]
         enabled = {s: cfg for s, cfg in stocks.items() if cfg["enabled"]}
+        try:
+            self.smart.tick(tick, enabled)
+        except Exception:
+            LOG.warning("Smart watch scheduling failed", exc_info=True)
         registry = self.market.registry
         if not registry.enabled("tencent"):
             self.error = "腾讯财经已停用，请在数据源中启用"
@@ -322,7 +356,7 @@ class Monitor:
             item = parsed.get(code)
             if self.config["stocks"].get(s) is not enabled[s]:
                 continue
-            if not item or not item.get("asOfNs") or not math.isfinite(item["price"]):
+            if not item or not item.get("asOfNs") or not quote_decision(item.get("price"), item["asOfNs"] // 1_000_000, tick).permits("price"):
                 missing += 1
                 self.reset(s)
                 continue

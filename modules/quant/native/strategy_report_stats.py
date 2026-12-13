@@ -131,6 +131,34 @@ def build_equity_series(report):
         daily = daily[daily.index <= day_of_ns([report.cut_ns])[0]]
     report.currency, report.capital = currency, capital
     report.account_rows = accounts if len({item["account"] for item in accounts}) > 1 else []
+    # Settlement includes the final fill even if no later callback debited its slippage.
+    if getattr(report.ledger, "cn_open", False) and report.ledger.separate and report.cut_ns is None:
+        cash = np.zeros(len(daily))
+        cash[0] = capital
+        flows = {}
+        fills = report.fill_rows()
+        for row, (spread, impact) in zip(fills, report.order_costs(fills), strict=True):
+            name = row["instrument"]
+            idx = daily.index.searchsorted(pd.Timestamp(row["t"], unit="ns", tz="UTC").normalize())
+            if idx >= len(daily) or row["quoteRate"] != 1 or row["commissionCurrency"] != "CNY":
+                raise Missing("Unexpected session or currency during stock settlement")
+            qty = row["last_qty"] * (1 if row["side"].upper().endswith("BUY") else -1)
+            if name not in flows:
+                flows[name] = np.zeros(len(daily))
+            flows[name][idx] += qty
+            cost = spread + impact if str(row["client_order_id"]) in report.ledger.separate else 0
+            cash[idx] -= qty * row["last_px"] + row["commission"] + cost
+        nav = cash.cumsum()
+        if nav.min() < -.01:
+            raise Missing("交易成本结算后可用现金不足，请减少目标仓位")
+        for name, buys in flows.items():
+            bars = report.prices.by[name]
+            qty = buys.cumsum()
+            marks = pd.Series(bars["close"], index=day_of_ns(bars["times"])).reindex(daily.index, method="ffill")
+            if (qty < 0).any() or (marks.isna() & (qty != 0)).any():
+                raise Missing("持仓或收盘估值缺失，无法核对本次回测")
+            nav += qty * marks.fillna(0).to_numpy()
+        daily = pd.Series(nav, index=daily.index)
     return daily
 
 
@@ -229,6 +257,11 @@ def build_risk_free(report, days):
 def build_notes(report, stats):
     """What the page says under the key numbers: no trades, and gaps in the bars."""
     notes = []
+    if getattr(getattr(report, "ledger", None), "cn_open", False):
+        notes.append("数据质量检查 · A 股次日开盘按实际开盘价撮合，滑点另计。开盘涨停不买、跌停不卖，尾部缺价不自动卖出。")
+        if getattr(report.ledger, "stale_positions", None):
+            names = sorted(report.display.get(k, k) for k in report.ledger.stale_positions)
+            notes.append(f"{len(names)} 只持仓在样本末段缺少行情，按最后可知收盘价估值，未确认可变现。包括 " + "、".join(names[:5]))
     if not stats["trades"]:
         rejected = stats["rejected"]
         decisions = report.decisions()

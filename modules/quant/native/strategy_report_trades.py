@@ -157,6 +157,8 @@ def _build_single_trade_row(report, number, record, orders, cost_by_order, fundi
     ids = report.position_orders(record)
     spread = sum(cost_by_order.get(item, (0.0, 0.0))[0] for item in ids)
     impact = sum(cost_by_order.get(item, (0.0, 0.0))[1] for item in ids)
+    if getattr(report.ledger, "cn_open", False):
+        pnl -= sum(sum(cost_by_order[key][:2]) for key in ids if key in report.ledger.separate and key in cost_by_order)
     end_ns = closed or pos_end_ns
     fees = sum(cost_by_order[item][2] for item in ids if item in cost_by_order)
     rate = report.rate(unit, pd.Timestamp(end_ns, unit="ns", tz="UTC"))

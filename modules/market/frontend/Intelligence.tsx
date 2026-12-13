@@ -1,9 +1,11 @@
+import {EventList} from "./Events22";
 import {useEffect, useState} from "react";
-import {TxButton, TxInput, TxTabs, type Json, type ModuleContext} from "@talyx/sdk";
+import {TxButton, TxTabs, type Json, type ModuleContext} from "@talyx/sdk";
 import {createClient, type IntelligenceResult, type IntelligenceSection, type IntelligenceRow} from "../public/ts/types";
 
 import { BuyersBoard, FeedHeading, FlowBoard, NewsBoard, moment, money, tone } from "./IntelligenceBoard";
 import { FundingOverview, Purchases, fundingStyles } from "./FundingOverview";
+import { FundTracker, restoreFunds, type FundPick } from "./FundTracker";
 import { MarketPulse } from "./MarketPulse";
 import { intelligenceBoardStyles } from "./intelligenceBoardStyles";
 
@@ -34,6 +36,7 @@ function useFeed(ctx: ModuleContext, symbol?: string, asOf?: string, marketFunds
     const fetch = async () => {
       try {
         const data = await createClient(ctx).read_intelligence({...(marketFunds && {marketFunds}), ...(symbol && {symbol}), ...(asOf && {asOf})});
+        if (symbol && data.symbol?.toUpperCase()!==symbol.toUpperCase()) throw new Error("返回代码与查询不一致，请重新查询");
         if (live) setState({key,data});
       } catch (e) {
         if (live) setState({key,error:e instanceof Error ? e.message : String(e)});
@@ -61,6 +64,7 @@ function Section({section, onStock, compact=false}: {section:IntelligenceSection
       default: return r.at ? <small>{kind==="filings" ? moment(r.at).split(" ")[0] : moment(r.at)}</small> : null;
     }
   }
+  if (kind==="news" || kind==="filings") return <EventList section={section} heading={kind==="news"?"新闻事件":"公司公告"}/>;
   return <section><h3>{kind==="buyers" && section.source.includes("样本") ? "热门股样本 · 当日主力净流入" : groups[kind]}</h3><small>{section.source}{section.asAt ? " · "+moment(section.asAt) : ""}</small>
     {section.note && <p role="status">{section.note}{rows.length ? " · 显示已缓存记录" : ""}</p>}
     {kind==="intraday" && section.source.includes("估算") && <p className="mi-detail">按新浪公布的主力净流入占比和成交额估算累计金额。五分钟金额取相邻两端之差，缺少端点时显示「—」。</p>}
@@ -82,12 +86,20 @@ function Section({section, onStock, compact=false}: {section:IntelligenceSection
 
 export function StockIntelligence({ctx,symbol,asOf,view="all",stockName}: {ctx:ModuleContext;symbol:string;asOf?:string;view?:"all"|"flows"|"news";stockName?:string}) {
   const {data,error} = useFeed(ctx,symbol,asOf,view!=="news");
-  const sections = data?.sections.filter(s=>view!=="news" || s.kind==="news" || s.kind==="filings");
-  return <div className={view==="news" ? "mi mi-news-detail" : "mi"}>{view==="all" && <style>{css+fundingStyles}</style>}<header className="mi-stock-head"><b>{stockName ? stockName+" · " : ""}{symbol}{view==="all" ? " · 信息差" : ""}</b>
+  const sections = data?.sections.filter(s=>view!=="news" || s.kind==="news" || s.kind==="filings").map(s=>{
+    if (s.kind!=="holder_purchases" && s.kind!=="insider_purchases") return s;
+    const rows=s.rows.filter(r=>r.symbol===symbol && r.increase);
+    return rows.length===s.rows.length ? s : {...s,rows,note:"已忽略与当前股票不匹配的明细"};
+  });
+  return <div key={[symbol,asOf,view].join("|")} className={view==="news" ? "mi mi-news-detail" : "mi"}>{view==="all" && <style>{css+fundingStyles}</style>}<header className="mi-stock-head"><b>{stockName ? stockName+" · " : ""}{symbol}{view==="all" ? " · 信息差" : ""}</b>
     {asOf && <div><small>仅显示截至 {moment(Date.parse(asOf))} 已知的信息</small></div>}</header>
     {error && <div role="alert">{error}</div>}{!error && !data && <div className="mi-hint">正在读取{view==="flows"?"资金数据":view==="news"?"新闻和公告":"公告、新闻和资金"}…</div>}
-    {sections && view!=="news" && <Purchases key={symbol} sections={sections}/>}
-    {sections && (view==="flows" ? <FlowBoard key={symbol} sections={sections}/> : sections.filter(s=>s.kind!=="holder_purchases" && s.kind!=="insider_purchases").map(s=><Section key={symbol+s.kind} section={s} compact/>))}
+    {sections && (view==="flows" ? <FlowBoard key={"flows-"+symbol} sections={sections}/> : sections.filter(s=>s.kind!=="holder_purchases" && s.kind!=="insider_purchases").map(s=><Section key={symbol+s.kind} section={s} compact/>))}
+    {sections && view!=="news" && <details className="mi-ledger" key={"purchases-"+symbol}>
+      <summary style={{padding:"12px 14px",cursor:"pointer"}}>增持明细 · 重要股东 / 董监高及相关人员</summary>
+      <div className="mi-hint">按披露的历史交易逐笔列出。最新价和涨跌幅为该股最近报价，各笔相同，不计入盘中资金流向。</div>
+      <Purchases sections={sections}/>
+    </details>}
   </div>;
 }
 
@@ -96,13 +108,16 @@ export function IntelligencePanel({ctx, initial, onChange}: {ctx:ModuleContext; 
   const [tab,setTab] = useState(typeof saved.tab === "string" && tabs.includes(saved.tab) ? saved.tab : tabs[0]);
   const [symbol,setSymbol] = useState(typeof saved.symbol === "string" ? saved.symbol : "");
   const [detail,setDetail] = useState(typeof saved.detail === "string" && (tab===tabs[1] || tab===tabs[2]) ? saved.detail : "");
-  const [draft,setDraft] = useState(""), [issue,setIssue]=useState("");
-  useEffect(() => { onChange({tab, symbol, detail}); }, [onChange, tab, symbol, detail]);
+  const [picks,setPicks] = useState<FundPick[]>(()=>restoreFunds(saved.fundPicks));
+  const [tracking,setTracking] = useState(saved.tracking===true && picks.length>0);
+  useEffect(() => { onChange({tab, symbol, detail, fundPicks:picks, tracking}); }, [onChange, tab, symbol, detail, picks, tracking]);
   const {data,error} = useFeed(ctx,undefined,undefined,tab===tabs[3]);
-  const [tracking,setTracking] = useState(false);
-  const [stockName,setStockName] = useState("");
-  const selectTab=(next:string)=>{setDetail("");setTracking(false);setDraft("");setIssue("");setTab(next);};
-  const selectTrackedStock=(s:string,name="")=>{setTracking(true);setStockName(name);setSymbol(s);setDraft(s);setIssue("");};
+  const selectTab=(next:string)=>{setDetail("");setTab(next);};
+  const selectTrackedStock=(s:string,name="")=>{
+    setPicks(prev=>prev.some(p=>p.symbol===s)?prev:[...prev,{symbol:s,name}]);
+    setSymbol(s);
+    setTracking(true);
+  };
   const sections=data?.sections ?? [];
   const buyers=sections.find(s=>s.kind==="buyers"), sectors=sections.find(s=>s.kind==="sectors");
   const stocks=[...(buyers?.rows??[]),...(sections.find(s=>s.kind==="hot")?.rows??[])];
@@ -110,14 +125,11 @@ export function IntelligencePanel({ctx, initial, onChange}: {ctx:ModuleContext; 
     <TxTabs label="信息差" value={tab} onChange={selectTab} options={tabs.map(value=>({value,label:value}))}/></div>
     <main className={tab===tabs[0]?"mi-content mp-content":"mi-content mf-content"}>{tab===tabs[3] ? <>
       <FeedHeading title="资金跟踪"/>
-      <form onSubmit={e=>{e.preventDefault();const s=draft.trim().toUpperCase();
-        const code=/^\d{6}$/.test(s) ? s+(/^(92|4|8)/.test(s)?".BJ":/^[569]/.test(s)?".SH":".SZ") : s;
-        if (/^\d{6}\.(SH|SZ|BJ)$/.test(code)) selectTrackedStock(code);else setIssue("请输入六位 A 股代码，如 000425");}}>
-        <label>股票代码 <TxInput value={draft} placeholder="000425.SZ" onChange={e=>setDraft(e.target.value)}/></label><TxButton type="submit" size="sm">查看资金</TxButton></form>
-      {issue && <p role="alert">{issue}</p>}
-      {tracking && symbol ? <><TxButton size="sm" variant="quiet" onClick={()=>{setTracking(false);setDraft("");setIssue("");}}>← 返回资金总览</TxButton>
-        <StockIntelligence ctx={ctx} symbol={symbol} stockName={stockName || stocks.find(r=>r.symbol===symbol)?.title} view="flows"/></>
-        : error ? <p role="alert">{error}</p> : data ? <FundingOverview sections={sections} onStock={selectTrackedStock}/> : <p role="status">正在读取市场资金…</p>}
+      <FundTracker ctx={ctx} picks={picks} selected={symbol} tracking={tracking}
+        choose={selectTrackedStock} toggle={setTracking} update={(list,active)=>{
+          setPicks(list);setSymbol(active);setTracking(list.length>0);
+        }}/>
+      {!tracking && (error ? <p role="alert">{error}</p> : data ? <FundingOverview sections={sections} onStock={selectTrackedStock}/> : <p role="status">正在读取市场资金…</p>)}
     </> : <>
       {detail && <><div className="mi-detail-actions">
         <TxButton size="sm" variant="quiet" onClick={()=>setDetail("")}>← 返回{tab===tabs[1]?"热点列表":"主力净流入榜"}</TxButton>

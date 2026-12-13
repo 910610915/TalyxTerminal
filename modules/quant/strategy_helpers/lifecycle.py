@@ -100,6 +100,11 @@ def close_delisted(qmod, strategy):
         pending = strategy._delisted_closing.get(name)
         if not strategy._ended(name, now) or (pending is not None and not strategy.cache.order(pending).is_closed):
             continue
+        if getattr(getattr(strategy, "_ledger", None), "cn_open", False):
+            # A missing suffix cannot establish a delisting or a realizable price.
+            strategy._ledger.stale_positions = getattr(strategy._ledger, "stale_positions", set())
+            strategy._ledger.stale_positions.add(name)
+            continue
         size = float(str(position.signed_qty))
         order = strategy.order_factory.market(
             position.instrument_id,

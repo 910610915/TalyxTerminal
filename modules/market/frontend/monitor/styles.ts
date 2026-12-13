@@ -75,6 +75,11 @@ export const styles = `
 .mn-center { display:flex; flex-direction:column; align-items:center; justify-content:center; flex:1; gap:14px; text-align:center; padding:12px; color:var(--tx-text-2) }
 .mn-center b { font-size:17px; color:var(--tx-text) }
 .mn-center svg { width:28px; height:28px; color:var(--tx-ember-text) }
+.mn-explain { padding:4px 14px 6px; line-height:1.65; white-space:normal; overflow-wrap:anywhere; color:var(--tx-text-2); border-bottom:1px solid var(--tx-line) }
+.mn-explain summary { cursor:pointer }
+.mn-explain summary:hover,.mn-explain a { color:var(--tx-text) }
+.mn-explain .mn-clue { margin:6px 0; border-left:2px solid var(--tx-line-2); padding-left:10px }
+.mn-log:has(.mn-explain[open]) { height:min(43%,360px) }
 .mn-log { border-top:1px solid var(--tx-line-2); height:clamp(88px,19%,200px) }
 .mn-log .mn-list button { padding:7px 14px; gap:16px; width:100%; justify-content:start; border-bottom:1px solid var(--tx-line); color:inherit; overflow:auto }
 .mn-cover { position:absolute; inset:0; background:rgba(0,0,0,.56); display:grid; place-items:center; z-index:10; padding:12px; grid-template-rows:minmax(0,1fr) }

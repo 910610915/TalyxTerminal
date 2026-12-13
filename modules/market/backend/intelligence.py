@@ -7,14 +7,15 @@ import json
 import re
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from talyx_sdk import ContractError
+from vocabulary.quality import visible_at
 
 CN = timezone(timedelta(hours=8))
-BOARD = ("sectors", "hot", "trends", "headlines", "buyers")
+BOARD = ("sectors", "hot", "trends", "headlines", "buyers","policy")
 INCREASE_FEEDS = ("holder_purchases", "insider_purchases")
 FUND_BOARD = ("buyers", "financing", "buybacks", "increases", *INCREASE_FEEDS)
 STOCK = ("news", "filings", "intraday", "daily")
@@ -45,15 +46,24 @@ def item(title, **fields):
     return {"title": str(title), **{k: v for k, v in fields.items() if v is not None}}
 
 
+from .intel_hub import Hub, Record, clock as now_ms, fingerprint, encode
+from .intel_shared import Page, Shared
+from vocabulary.intel_cards import cards, normalize, headline_key
+from .intel_documents import Documents, NDRC, policies
+SOURCES.update(policy="国家发展改革委",search="东方财富新闻",emAnn="东方财富公告")
+ALIAS={"search":"news","emAnn":"filings"}
+DOCS=("news","filings")
+GROUPS={"news":("news","search"),"filings":("filings","emAnn")}
+
+
 class Intelligence:
     def __init__(self, root, egress):
         self.path = root / "market-intelligence.sqlite"
         self.egress = egress
         self.locks = {}
-        self.gate = asyncio.Semaphore(6)
         self.stock_gate = asyncio.Semaphore(3)
         self.orgs = {}
-        self.retry = {}
+        self.names = {}
         with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -66,57 +76,103 @@ class Intelligence:
                     scope TEXT, feed TEXT, id TEXT, known INTEGER, payload TEXT,
                     PRIMARY KEY(scope,feed,id,known));
                 CREATE INDEX IF NOT EXISTS versions_time ON versions(scope,feed,known);
+                CREATE TABLE IF NOT EXISTS quality_seen(
+                    scope TEXT, feed TEXT, id TEXT, known INTEGER, seen INTEGER NOT NULL,
+                    PRIMARY KEY(scope,feed,id,known));
             """)
 
-    def cached(self, scope, feed, cutoff):
-        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
+            # Legacy disclosures have a publication clock but no observation clock.
+            # Use retained matching snapshots, never assign their historical publication date.
+            if db.execute("SELECT 1 FROM versions LIMIT 1").fetchone() and not db.execute(
+                    "SELECT 1 FROM quality_seen LIMIT 1").fetchone():
+                proof = {}
+                for scope, feed, stamp, raw in db.execute("SELECT scope,feed,observed,data FROM snapshots"):
+                    feed = feed.split("@")[0]
+                    if feed not in STOCK:
+                        continue
+                    for row in json.loads(raw):
+                        key = (scope, feed, json.dumps(row, sort_keys=True))
+                        proof[key] = min(stamp, proof.get(key, stamp))
+                for scope, feed, key, known, raw in db.execute("SELECT scope,feed,id,known,payload FROM versions"):
+                    row = json.loads(raw)
+                    stamp = known if feed in FLOWS else proof.get((scope, feed, json.dumps(row, sort_keys=True)))
+                    if stamp is not None:
+                        seen = visible_at(row, max(known, stamp), require_date=True)
+                        if seen is not None:
+                            db.execute("INSERT OR IGNORE INTO quality_seen VALUES (?,?,?,?,?)",
+                                       (scope, feed, key, known, seen))
+
+        self.hub = Hub(self.path,self._project)
+        self.shared = Shared(self.hub,limit=6)
+        self.documents = Documents(self)
+
+    def cached(self, scope, feed, cutoff, *, db=None):
+        with (nullcontext(db) if db is not None else closing(sqlite3.connect(self.path, timeout=15))) as db:
             row = db.execute("SELECT observed,data FROM snapshots WHERE scope=? AND feed=? AND observed<=? "
                              "ORDER BY observed DESC LIMIT 1", (scope,feed,cutoff)).fetchone()
             check = db.execute("SELECT checked FROM refreshed WHERE scope=? AND feed=?", (scope,feed)).fetchone()
-        return (row[0],json.loads(row[1]),check[0]) if row else (None,[],0)
+        return (row[0],json.loads(row[1]),check[0] if check else row[0]) if row else (None,[],0)
 
     def save(self, scope, feed, stamp, rows, archive_key=None):
+        if rows:
+            with closing(sqlite3.connect(self.path,timeout=15)) as db, db:
+                self._save(db,scope,feed,stamp,rows,archive_key)
+
+    def _save(self,db,scope,feed,stamp,rows,archive_key=None,*,live=False):
         snapshot_key = archive_key or feed
         payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
-        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
-            previous = db.execute("SELECT data FROM snapshots WHERE scope=? AND feed=? ORDER BY observed DESC LIMIT 1",
-                                  (scope,snapshot_key)).fetchone()
-            if not previous or previous[0] != payload:
-                db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?,?)", (scope,snapshot_key,stamp,payload))
-                if feed in STOCK:
-                    db.execute("DELETE FROM snapshots WHERE scope=? AND feed=? AND observed<?", (scope,snapshot_key,stamp))
-                    for row in rows:
-                        key = row.get("url") or row["title"]
-                        encoded = json.dumps(row, ensure_ascii=False)
-                        old = db.execute("SELECT payload FROM versions WHERE scope=? AND feed=? AND id=? "
-                                         "ORDER BY known DESC LIMIT 1", (scope,feed,key)).fetchone()
-                        if not old or old[0] != encoded:
-                            # Dated disclosures/headlines can be backfilled. Corrections and retrospective
-                            # vendor flow classifications are only usable once actually observed.
-                            known = stamp if old or feed in FLOWS else min(stamp, row["availableAt"])
-                            db.execute("INSERT OR REPLACE INTO versions VALUES (?,?,?,?,?)",
-                                       (scope,feed,key,known,encoded))
-            db.execute("INSERT OR REPLACE INTO refreshed VALUES (?,?,?)",(scope,snapshot_key,stamp))
+        previous = db.execute("SELECT data FROM snapshots WHERE scope=? AND feed=? ORDER BY observed DESC LIMIT 1",
+                              (scope,snapshot_key)).fetchone()
+        if not previous or previous[0] != payload:
+            db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?,?)", (scope,snapshot_key,stamp,payload))
+            if feed in STOCK:
+                db.execute("DELETE FROM snapshots WHERE scope=? AND feed=? AND observed<?", (scope,snapshot_key,stamp))
+                for row in rows:
+                    seen = visible_at(row, stamp, require_date=True)
+                    if seen is None:
+                        continue
+                    key = row.get("url") or row["title"]
+                    encoded = json.dumps(row, ensure_ascii=False)
+                    old = db.execute("SELECT payload,known FROM versions WHERE scope=? AND feed=? AND id=? "
+                                     "ORDER BY known DESC LIMIT 1", (scope,feed,key)).fetchone()
+                    if old and "摘录证据" in old[0]:
+                        prior=json.loads(old[0])
+                        prior["detail"]=prior["detail"].split("\n摘录证据\n")[0]
+                        if prior==row:continue
+                    if not old or old[0] != encoded:
+                        # Dated disclosures/headlines can be backfilled. Corrections and retrospective
+                        # vendor flow classifications are only usable once actually observed.
+                        known = stamp if live or old or feed in FLOWS else min(stamp, row.get("availableAt",row["at"]))
+                        db.execute("INSERT OR REPLACE INTO versions VALUES (?,?,?,?,?)",
+                                   (scope,feed,key,known,encoded))
+                    else:
+                        known = old[1]
+                    db.execute("INSERT OR IGNORE INTO quality_seen VALUES (?,?,?,?,?)",
+                               (scope,feed,key,known,seen))
+        db.execute("INSERT OR REPLACE INTO refreshed VALUES (?,?,?)",(scope,snapshot_key,stamp))
 
     def archive(self, symbols, cursor, through):
         with closing(sqlite3.connect(self.path, timeout=15)) as db:
             if through is None:
                 through = db.execute("SELECT coalesce(max(rowid),0) FROM versions").fetchone()[0]
-            batch = db.execute("SELECT rowid,scope,feed,id,known,payload FROM versions "
-                               "WHERE rowid>? AND rowid<=? AND scope IN (SELECT value FROM json_each(?)) "
-                               "ORDER BY rowid LIMIT 501", (cursor, through, json.dumps(symbols))).fetchall()
+            batch = db.execute("SELECT v.rowid,v.scope,v.feed,v.id,q.seen,v.payload FROM versions v JOIN quality_seen q USING(scope,feed,id,known) "
+                               "WHERE v.rowid>? AND v.rowid<=? AND v.scope IN (SELECT value FROM json_each(?)) "
+                               "ORDER BY v.rowid LIMIT 501", (cursor, through, json.dumps(symbols))).fetchall()
         return {"through": through, "nextCursor": batch[499][0] if len(batch)>500 else None,
                 "rows": [{"symbol": s, "kind": f, "key": key, "availableAt": known, "row": json.loads(raw)}
                          for _,s,f,key,known,raw in batch[:500]]}
 
-    def history(self, scope, feed, cutoff):
+    def history(self, scope, feed, cutoff, *, observed=False, db=None):
         if feed in BOARD or feed in FUND_BOARD:
-            observed, rows, _ = self.cached(scope,feed,cutoff)
+            observed, rows, _ = self.cached(scope,feed,cutoff,db=db)
             return observed, rows
-        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
-            rows = db.execute("SELECT known,payload FROM (SELECT known,payload,"
-                              "row_number() OVER(PARTITION BY id ORDER BY known DESC) AS pos "
-                              "FROM versions WHERE scope=? AND feed=? AND known<=?) WHERE pos=1 "
+        with (nullcontext(db) if db is not None else closing(sqlite3.connect(self.path, timeout=15))) as db:
+            source = ("SELECT v.scope,v.feed,v.id,v.known,q.seen AS stamp,v.payload FROM versions v "
+                      "JOIN quality_seen q USING(scope,feed,id,known)" if observed else
+                      "SELECT scope,feed,id,known,known AS stamp,payload FROM versions")
+            rows = db.execute("SELECT stamp,payload FROM (SELECT stamp,payload,"
+                              "row_number() OVER(PARTITION BY id ORDER BY stamp DESC,known DESC) AS pos "
+                              "FROM (" + source + ") WHERE scope=? AND feed=? AND stamp<=?) WHERE pos=1 "
                               "ORDER BY json_extract(payload,'$.at') DESC LIMIT ?",
                               (scope,feed,cutoff,240 if feed=='intraday' else 120)).fetchall()
         values = [dict(json.loads(p),availableAt=k) for k,p in rows]
@@ -141,53 +197,203 @@ class Intelligence:
         feeds = STOCK if symbol else FUND_BOARD if market_funds else BOARD
         if symbol and market_funds:
             feeds = (*STOCK, *INCREASE_FEEDS)
-        async def section(feed):
-            issue = None
-            if cutoff is not None:
-                if feed in {"news", "filings"}:
-                    # Resolve a historical query on a cold installation too. An announcement search spans
-                    # the selected month and its preceding quarter; the PIT filter below still applies.
-                    end = datetime.fromtimestamp(cutoff/1000,CN)
-                    archive_key = feed+"@"+end.strftime("%Y-%m") if feed=="filings" else "news"
-                    async with self.locks.setdefault((scope,archive_key),asyncio.Lock()):
-                        now = int(time.time()*1000)
-                        _,_,checked = await asyncio.to_thread(self.cached,scope,archive_key,now)
-                        if now-checked>3_600_000:
-                            try:
-                                async with self.gate:
-                                    records = await self.fetch(scope,feed,end)
-                                await asyncio.to_thread(self.save,scope,feed,now,records,archive_key)
-                            except Exception:
-                                issue = SOURCES[feed]+" 历史来源暂不可用"
-                stamp,rows = await asyncio.to_thread(self.history,scope,feed,cutoff)
-                if not rows and not issue:
-                    issue = "该时点暂无已公开且已收录的记录"
-            else:
-                key = (scope,feed)
-                async with self.locks.setdefault(key,asyncio.Lock()):
-                    now = int(time.time()*1000)
-                    stamp,rows,checked = await asyncio.to_thread(self.cached,scope,feed,now)
-                    ttl = 300_000 if feed in {"news","filings","daily","headlines","hot"} else 60_000
-                    if feed in {"financing", "buybacks", "increases"}:
-                        ttl = 900_000
-                    retry_at, last_issue = self.retry.get(key,(0,None))
-                    if now < retry_at:
-                        issue = last_issue
-                    elif now-checked >= ttl:
-                        try:
-                            async with self.gate:
-                                fresh = await self.fetch(scope,feed)
-                            seen = int(time.time()*1000)
-                            await asyncio.to_thread(self.save,scope,feed,seen,fresh)
-                            rows,stamp = fresh,seen
-                            self.retry.pop(key,None)
-                        except Exception as exc:
-                            issue = f"{SOURCES[feed]} 暂不可用（{type(exc).__name__}）"
-                            self.retry[key] = (now+60_000,issue)
-                    else:
-                        stamp = checked
-            return {"kind":feed,"source":(rows[0].get("provider") if rows else None) or SOURCES[feed],"asAt":stamp,"note":issue,"rows":rows}
-        return {"symbol":symbol,"asOf":as_of,"sections":list(await asyncio.gather(*(section(f) for f in feeds)))}
+        issues={}
+        if cutoff is None:
+            sources=[s for f in feeds for s in GROUPS.get(f,(f,))]
+            results=await asyncio.gather(*(self._refresh(scope,s) for s in sources))
+            issues=dict(zip(sources,results))
+            if self.egress is not None and not (scope=="market" and market_funds):
+                try:
+                    await self.documents.enrich(scope)
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).warning("Supplementary evidence unavailable for %s",scope,exc_info=True)
+        elif cutoff>now_ms():
+            raise ContractError("invalid_input","历史查询不能晚于当前时间")
+        sections=await asyncio.to_thread(self._result,scope,feeds,cutoff if cutoff is not None else now_ms(),issues,cutoff is not None)
+        return dict(symbol=symbol,asOf=as_of,sections=sections)
+
+    def _project(self, db, scope, source, stamp, records):
+        feed = ALIAS.get(source, source)
+        rows = [r.data["row"] for r in records] if feed in STOCK else records[0].data["row"]
+        self._save(db, scope, feed, stamp, rows, source, live=True)
+
+    async def _page(self, scope, source):
+        if source in ALIAS:
+            raw = await self.secondary(scope, source)
+        else:
+            raw = await self.fetch(scope, source)
+        if not isinstance(raw,list):
+            raise ValueError("invalid response")
+        feed=ALIAS.get(source,source)
+        records={}
+        dropped=0
+        if source=="news" and not self.names.get(scope) and self.egress:
+            try:
+                await self.company(scope)
+            except (ContractError,ValueError,OSError,TimeoutError):
+                pass
+        name=self.names.get(scope,"")
+        for a in raw:
+            try:
+                r=dict(a)
+                title=r["title"].strip()
+                if not title:
+                    raise ValueError("empty title")
+                if feed not in STOCK:
+                    continue
+                at=r["at"]
+                release=visible_at(r,0,require_date=True)
+                if release is None or at<946684800000 or at>now_ms()+86400000:
+                    raise ValueError("invalid timestamp")
+                direct=True
+                if feed in DOCS:
+                    kind="新闻" if feed=="news" else "公告"
+                    if kind=="公告" and name:
+                        title=re.sub(r"^"+re.escape(name)+r"\s*[:：]\s*","",title).strip() or title
+                    if kind=="新闻":
+                        direct=bool((name and normalize(name) in normalize(title)) or
+                                    re.search(r"(?<!\d)"+scope[:6]+r"(?!\d)",title))
+                    r.update(provider=SOURCES[source],title=title,detail=SOURCES[source] if direct else "相关报道 · "+SOURCES[source])
+                    if name:r["detail"]+="\n主体 · "+" ".join(name.split())
+                    key=r["url"]
+                    data=dict(title=title,url=key,titleKey=headline_key(title,name,kind),row=r)
+                else:
+                    key=title
+                    kind="minute" if feed=="intraday" else "daily"
+                    if kind=="minute" and title.endswith("09:35") and not any(
+                            x["title"]==title[:10]+" 09:30" for x in raw):
+                        r.pop("five",None)
+                    data=dict(amount=r["amount"],row=r)
+                rec=Record(key,kind,at,release,data,direct)
+                rec.check()
+                encode(data)
+            except (TypeError,ValueError,KeyError,AttributeError,OverflowError):
+                dropped+=1
+                continue
+            if key in records and records[key]!=rec:
+                raise ValueError("conflicting versions")
+            records[key]=rec
+        if feed not in STOCK and raw:
+            if not all(isinstance(x,dict) and isinstance(x.get("title"),str) and x["title"].strip() for x in raw):
+                raise ValueError("invalid board")
+            # A board without publication times can reuse its last identical revision.
+            stamp=now_ms()
+            prior,rows,_=await asyncio.to_thread(self.cached,scope,source,stamp)
+            if prior and rows==raw:
+                stamp=prior
+            records["snapshot"]=Record("snapshot","board",stamp,stamp,dict(row=raw))
+        return Page(list(records.values()),[dict(source=SOURCES[source],digest=fingerprint(raw))],
+                    partial=f"已忽略 {dropped} 条异常数据" if dropped and records else "")
+
+    async def _refresh(self,scope,source):
+        ttl=300000 if source in ("news","search","filings","emAnn","daily","headlines","hot") else 60000
+        if source in {"policy","financing","buybacks","increases"}:
+            ttl=900000
+        try:
+            state=await self.shared.refresh(scope,source,self._page,ttl=ttl,retry=60000)
+            if state["status"]=="ok":
+                return None
+            if state["status"]=="partial":
+                return SOURCES[source]+" "+state["note"]
+            return SOURCES[source]+(" 未返回记录" if state["status"]=="empty" else " 暂不可用")
+        except (sqlite3.Error,OSError,ValueError):
+            return SOURCES[source]+" 暂不可用"
+
+    def _result(self,scope,feeds,cutoff,issues,historical):
+        sections=[]
+        with closing(sqlite3.connect(self.path,timeout=15)) as db:
+            db.execute("BEGIN")
+            for feed in feeds:
+                sources=GROUPS.get(feed,(feed,))
+                note="；".join(issues[s] for s in sources if issues.get(s)) or None
+                if historical or feed in DOCS:
+                    stamp,rows=self.history(scope,feed,cutoff,observed=True,db=db)
+                    if feed in DOCS:
+                        rows=cards(scope,feed,rows)
+                        if not historical:
+                            refreshed=db.execute("SELECT max(checked) FROM refreshed WHERE scope=? AND feed IN (?,?) AND checked<=?",
+                                (scope,*sources,cutoff)).fetchone()[0]
+                            stamp=refreshed or stamp
+                else:
+                    stamp,rows,checked=self.cached(scope,feed,cutoff,db=db)
+                    if checked and checked<=cutoff:
+                        stamp=checked
+                kept=[]
+                for row in rows:
+                    if feed in INCREASE_FEEDS and scope!="market" and row.get("symbol")!=scope:
+                        note="已忽略与当前股票不匹配的增持明细"
+                        continue
+                    first=visible_at(row,stamp if stamp is not None else cutoff,require_date=feed in STOCK)
+                    if first is not None and first<=cutoff:
+                        kept.append(self.documents.policy(db,row,cutoff) if feed=="policy" and row.get("url") else row)
+                if not kept and not note:
+                    note="该时点暂无已公开且已收录的记录" if historical else "暂无可用记录"
+                if feed in DOCS:
+                    providers=list(dict.fromkeys(p for r in kept for p in (r.get("provider") or SOURCES[feed]).split("、")))
+                    label="、".join(providers or [SOURCES[s] for s in sources])
+                else:
+                    label=(kept[0].get("provider") if kept else None) or SOURCES[feed]
+                sections.append(dict(kind=feed,source=label,asAt=stamp,note=note,rows=kept))
+        return sections
+
+    async def company(self, scope):
+        async with self.locks.setdefault((scope,"company"),asyncio.Lock()):
+            if scope not in self.orgs:
+                number = scope[:6]
+                hits = await self.egress.json("巨潮资讯", "https://www.cninfo.com.cn/new/information/topSearch/query",
+                    method="POST",data={"keyWord":number,"maxNum":"10"},timeout=7)
+                hit = next((h for h in hits if h["code"]==number and h.get("category")=="A股"),None)
+                if not hit:
+                    raise ValueError("no matching company")
+                self.names[scope] = "".join((hit.get("zwjc") or "").split()) or self.names.get(scope,"")
+                self.orgs[scope] = hit["orgId"]
+            return self.orgs[scope]
+
+    async def secondary(self, scope, feed):
+        if feed=="emAnn":
+            from .intel_providers.filings import EASTMONEY_FILINGS_URL, parse_eastmoney_filings
+            raw = await self.egress.json("eastmoney",EASTMONEY_FILINGS_URL,timeout=8,
+                params=dict(page_size="25",page_index="1",ann_type="A",stock_list=scope[:6],sr="-1"))
+            out=[]
+            for x in parse_eastmoney_filings(raw):
+                if x["symbol"]!=scope:
+                    continue
+                name = x["meta"].get("stockName")
+                if name:
+                    self.names[scope] = name
+                at = x["publishedAtNs"]//1000000
+                dt = datetime.fromtimestamp(at/1000,CN)
+                release = at+999 if dt.time()!=datetime.min.time() else at+86400000
+                out.append(item(x["title"],url=x["url"],at=at,availableAt=release))
+            return out
+        if not self.names.get(scope):
+            try:
+                await self.company(scope)
+            except (ContractError,ValueError,OSError,TimeoutError):
+                pass
+        keyword=self.names.get(scope) or scope[:6]
+        config=dict(uid="",keyword=keyword,type=["cmsArticleWebOld"],client="web",clientType="web",
+            clientVersion="curr",param={"cmsArticleWebOld":dict(searchScope="default",sort="date",
+                pageIndex=1,pageSize=30,preTag="<em>",postTag="</em>")})
+        raw=await self.egress.bytes("eastmoney","https://search-api-web.eastmoney.com/search/jsonp",
+            params=dict(cb="callback",param=json.dumps(config,ensure_ascii=False,separators=(",",":"))),
+            headers={"Referer":"https://so.eastmoney.com/"},timeout=8)
+        text=raw.decode("utf8").strip()
+        if text.startswith("callback("):
+            text=text[9:].rstrip(");")
+        result=json.loads(text)["result"]
+        out=[]
+        for a in result.get("cmsArticleWebOld",result.get("cmsArticleWeb",[])):
+            try:
+                title=html.unescape(re.sub("<[^>]*>","",a["title"])).strip()
+                at=clock(a["date"])
+                url=web_link(a["url"])
+                if url and title:
+                    out.append(item(title,url=url,at=at,availableAt=at+999))
+            except (KeyError,ValueError,TypeError):
+                continue
+        return out
 
     async def purchases(self, scope, feed):
         from .sources.tencent import QUOTES_URL, parse_tencent_quotes
@@ -273,6 +479,9 @@ class Intelligence:
         number = scope.split(".")[0]
         if feed in INCREASE_FEEDS:
             return await self.purchases(scope, feed)
+        if feed == "policy":
+            raw=await self.egress.bytes("ndrc",NDRC,timeout=6,public_only=True,allow_redirects=False,max_bytes=2000000)
+            return policies(raw,now_ms())
         if feed == "financing":
             result = await get("https://datacenter-web.eastmoney.com/api/data/v1/get", params={
                 "reportName": "RPTA_WEB_RZRQ_GGMX", "columns": "DATE,SECUCODE,SECNAME,RZJME",
@@ -394,9 +603,7 @@ class Intelligence:
             return rows[:30]
         if feed=="filings":
             base = "https://www.cninfo.com.cn"
-            if scope not in self.orgs:
-                hits = await get(base+"/new/information/topSearch/query",method="POST",data={"keyWord":number,"maxNum":"10"})
-                self.orgs[scope] = next(h["orgId"] for h in hits if h["code"]==number and h.get("category")=="A股")
+            await self.company(scope)
             dates = {}
             if until:
                 from calendar import monthrange

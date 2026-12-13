@@ -1,11 +1,14 @@
+import {EventList} from "./Events22";
 import { useState, type ReactNode } from "react";
-import { TxButton } from "@talyx/sdk";
+import { TxButton, TxInput } from "@talyx/sdk";
 import type { IntelligenceRow as Row, IntelligenceSection as Section } from "../public/ts/types";
 
 export const moment = (ms: number) => new Date(ms).toLocaleString("zh-CN", {timeZone:"Asia/Shanghai", hour12:false});
 export const tone = (n?: number | null) => n == null || n === 0 ? undefined : n > 0 ? "pos" : "neg";
 export const money = (n?: number | null) => n == null ? "—" : (n > 0 ? "+" : "") +
-  (Math.abs(n) >= 1e8 ? (n / 1e8).toFixed(2)+" 亿" : (n / 1e4).toFixed(2)+" 万");
+  (Math.abs(n) < 0.005 ? (n===0?"0 元":n<0?"−不足 0.01 元":"不足 0.01 元") :
+   Math.abs(n) < 10000 ? n.toFixed(2)+" 元" :
+   Math.abs(n) >= 1e8 ? (n / 1e8).toFixed(2)+" 亿" : (n / 1e4).toFixed(2)+" 万");
 const pct = (n?: number | null) => n == null ? "—" : (n > 0 ? "+" : "") + n.toFixed(2) + "%";
 
 function Block({section:s,title,children}: {section:Section;title:string;children:ReactNode}) {
@@ -74,15 +77,27 @@ export function BuyersBoard({section:s,onStock}: {section:Section;onStock:(s:str
 export function NewsBoard({sections,onStock}: {sections:Section[];onStock:(s:string)=>void}) {
   const news=sections.find(s=>s.kind==="headlines"), trends=sections.find(s=>s.kind==="trends"), hot=sections.find(s=>s.kind==="hot");
   const [selected,setSelected]=useState("");
+  const policy=sections.find(s=>s.kind==="policy");
+  const [ticker,setTicker]=useState("");
+  const [invalid,setInvalid]=useState(false);
   const topics=trends?.rows??[];
   const active=topics.find(r=>r.title===selected)??topics[0];
   const stories=[...(news?.rows??[])].sort((a,b)=>(b.at??0)-(a.at??0));
   return <div className="mf-page"><FeedHeading title="全网聊什么" meta={trends && source(trends)}/>
+    <form className="mi-query22" onSubmit={e=>{e.preventDefault();let c=ticker.trim().toUpperCase();
+      if (/^[0-9]{6}$/.test(c)) c+=/^(92|4|8)/.test(c)?".BJ":/^[569]/.test(c)?".SH":".SZ";
+      if(!/^[0-9]{6}\.(SH|SZ|BJ)$/.test(c)){setInvalid(true);return;}
+      setInvalid(false);onStock(c);}}>
+      <label>个股事件 <TxInput placeholder="输入 A 股代码" value={ticker} onChange={e=>setTicker(e.target.value)}/></label>
+      <TxButton type="submit" size="sm">查看新闻和公告</TxButton>
+      {invalid && <small role="alert">请输入六位 A 股代码，如 000425</small>}
+    </form>
     {trends && <section className="mf-card mf-focus mf-topics"><small>{trends.source}</small><h2>热议话题</h2>
       {trends.note && <p className="mi-notice">{trends.note}{topics.length?" · 显示已缓存记录":""}</p>}
       <div className="mf-orbit">{topics.map((r,i)=><button type="button" aria-pressed={active===r} key={r.url??r.title} onClick={()=>setSelected(r.title)}><small>热搜 {i+1}</small><span>{r.title}</span></button>)}</div>
       {active?<div className="mf-topic-detail"><div><small>当前话题</small><h2>{active.title}</h2>{active.detail && <p>{active.detail}</p>}
       {active.url && <a href={active.url} target="_blank" rel="noopener noreferrer">查看话题原文 ↗</a>}</div><div><small>来源热度</small><strong>{active.score?.toLocaleString("zh-CN")??"—"}</strong></div></div>:<p>暂无财经相关热搜</p>}</section>}
+    {policy && <EventList section={policy} heading="政策动态"/>}
     <div className="mf-news-grid">{news && <Block section={news} title="财经快讯时间线"><More rows={stories} limit={8} render={r=>
     <article className="mi-story" key={r.url??r.title}><span className="mi-time">{r.at?moment(r.at):"时间未提供"}</span>
       <strong><Entry r={r}/></strong>{r.detail && <p>{r.detail}</p>}</article>}/></Block>}

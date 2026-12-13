@@ -246,6 +246,8 @@ def engine_bars(selection, exports):
     positive pre-reverse-split volumes to at least 1 share so low-volume bars do not round to zero. Market emits
     crypto perpetual OHLCV volume in base currency; only convert when a selection explicitly declares contracts."""
     found = read_selection(selection, exports)
+    from .materials import check_history
+    check_history(found, selection)
     instrument = selection["instrument"]
     if stock_like(instrument):
         vol = found["volume"]

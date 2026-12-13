@@ -472,6 +472,9 @@ def intelligence(symbol, *, as_of=None):
         if record["availableAt"] > cutoff:
             break
         by_key[record["kind"], record["key"]] = {**record["row"], "kind":record["kind"], "availableAt":record["availableAt"]}
+    if any(k[0] in ("news","filings") and row.get("provider") for k,row in by_key.items()):
+        from vocabulary.intel_cards import frozen_cards
+        return frozen_cards(symbol,list(by_key.values()))
     return sorted(by_key.values(), key=lambda r:r["availableAt"], reverse=True)
 
 

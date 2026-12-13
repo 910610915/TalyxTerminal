@@ -29,7 +29,9 @@ def member_spans(index):
     spans = {}
     for member in index['members']:
         if member['instrumentId'] is not None:
-            span = [member['effectiveTime'], member['effectiveUntil']]
+            span = [max(member['effectiveTime'], member.get('knownAt', member['effectiveTime'])), member['effectiveUntil']]
+            if span[0] > span[1]:
+                continue
             held = spans.setdefault(member['instrumentId'], [])
             if span not in held:
                 held.append(span)
@@ -136,9 +138,17 @@ async def read_member_identities(ctx, selection, since, until, *, fill):
 def freeze_rows(selection, since, until, rows, identities, *, unmapped, note=None):
     """Project half-open ns membership rows into Quant's inclusive ms intervals."""
     members, boundaries, mapped = [], {since, until + 1}, {}
+    from vocabulary.quality import instant
+    cn = selection.get("instrument", {}).get("venueId") == "CN"
+
+    def boundary(text, *, end=False):
+        if cn and isinstance(text, str) and len(text) == 10:
+            return instant(text) + (86_399_999 if end else 0)
+        return milliseconds(text, end=end)
+
     for row in rows:
-        start = max(since, milliseconds(row['start']))
-        end = min(until, milliseconds(row['end'], end=True)) if row['end'] is not None else until
+        start = max(since, boundary(row['start']))
+        end = min(until, boundary(row['end'], end=True)) if row['end'] is not None else until
         if start > end:
             continue
         instrument = identities.get(row['instrumentId']) if row['instrumentId'] is not None else None
@@ -147,7 +157,7 @@ def freeze_rows(selection, since, until, rows, identities, *, unmapped, note=Non
         # record each the frozen index of ten years of the S&P 500 was 72 MB.
         members.append({'assetId': asset, 'code': row['symbol'], 'instrumentId': None if instrument is None else instrument['instrumentId'],
                         'symbol': row['symbol'] if instrument is None else instrument['displaySymbol'],
-                        'effectiveTime': start, 'effectiveUntil': end, 'knownAt': milliseconds(row['knownAt'])})
+                        'effectiveTime': start, 'effectiveUntil': end, 'knownAt': boundary(row['knownAt'])})
         if instrument is not None:
             mapped[instrument['instrumentId']] = instrument
         boundaries.update((start, end + 1))

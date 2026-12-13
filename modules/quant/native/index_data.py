@@ -13,7 +13,10 @@ def _table(index):
             for position in interval['members']:
                 member = index['members'][position]
                 if member['instrumentId'] is not None:
-                    members.setdefault(member['instrumentId'], []).append((interval['since'], interval['until']))
+                    from vocabulary.quality import member_window
+                    span = member_window(member, interval)
+                    if span:
+                        members.setdefault(member['instrumentId'], []).append(span)
         found = _tables[id(index)] = (index, exclusions, members)
     return found
 

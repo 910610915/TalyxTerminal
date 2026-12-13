@@ -114,6 +114,20 @@ class ExportFiles:
         self.close()
 
 
+def check_history(frame, selection):
+    import pandas as pd
+    from vocabulary.quality import frame_issues
+    instrument = selection["instrument"]
+    if instrument.get("assetClass") in {"equity", "fund", "crypto"} and all(
+            key in frame for key in ("open", "high", "low", "close", "volume")):
+        issues = frame_issues(frame, positive=True)
+        if issues:
+            name = instrument.get("displaySymbol", instrument.get("instrumentId", ""))
+            details = "，".join(f"{key} {count} 行（首条 {pd.Timestamp(at, unit='ms', tz='UTC')}）"
+                               for key, (count, at) in issues.items())
+            raise ContractError("conflict", f"{name} 数据质量检查未通过，{details}。请刷新对应行情后重试。")
+
+
 def read_selection(selection, files=None):
     """Read one instrument from long export files; return Quant's millisecond columns. Many names read from the same files share `files`
     (an `ExportFiles`), which opens each file once."""

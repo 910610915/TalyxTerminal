@@ -37,10 +37,16 @@ def column_names(instruments):
 
 def member_mask(index, instrument_id, times):
     from .index_universe import members_at
+    from vocabulary.quality import member_window
     mask = np.zeros(len(times), dtype=bool)
     for interval in index["intervals"]:
-        if members_at(index, instrument_id, interval):
-            mask |= (times >= interval["since"]) & (times <= interval["until"])
+        for member in members_at(index, instrument_id, interval):
+            span = member_window(member, interval)
+            if span:
+                mask |= (times >= span[0]) & (times <= span[1])
+    for item in index.get("exclusions", ()):
+        if item.get("instrumentId") == instrument_id:
+            mask &= (times < item["since"]) | (times > item["until"])
     return mask
 
 
@@ -71,6 +77,9 @@ def write_bars(selections, raw_by_id, columns, path, timeframe, zone, index, fil
             instrument = selection["instrument"]
             frame = read_selection(selection, files)
             original = read_selection(raw_by_id[instrument["instrumentId"]], files)
+            from .materials import check_history
+            check_history(frame, selection)
+            check_history(original, selection)
             if not np.array_equal(frame["time"].to_numpy(), original["time"].to_numpy()):
                 raise ContractError("conflict", t("{displaySymbol}: raw and adjusted price rows differ.", displaySymbol=instrument['displaySymbol']))
             result = frame[["time", "closeAt", "knownAt", *M.FIELDS]].copy()
@@ -78,7 +87,8 @@ def write_bars(selections, raw_by_id, columns, path, timeframe, zone, index, fil
             result["label"] = labels_of(result["time"], timeframe, zone[instrument["instrumentId"]] if isinstance(zone, dict) else zone)
             result["rawClose"], result["rawVolume"] = original["close"].to_numpy(), original["volume"].to_numpy()
             if index is not None:
-                result["isMember"] = member_mask(index, instrument["instrumentId"], result["time"].to_numpy())
+                decision = "closeAt" if timeframe == "1d" and instrument.get("venueId") == "CN" else "time"
+                result["isMember"] = member_mask(index, instrument["instrumentId"], result[decision].to_numpy())
             table = pa.Table.from_pandas(result, preserve_index=False)
             if writer is None:
                 writer = pq.ParquetWriter(path, table.schema)

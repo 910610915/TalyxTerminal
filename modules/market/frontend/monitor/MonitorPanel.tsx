@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { TxIcon, TxPopover, TxSwitch, type LayoutSyncOptions, type ModuleContext } from "@talyx/sdk";
 import { panelCall } from "../panel/data";
 import { Editor } from "./Editor";
@@ -128,6 +128,22 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
         </TxPopover>
       </>}
       <span className="mn-spacer"/>
+      {snap.smart && <>
+        <select aria-label="智能预警" title="独立于自定义条件。智能预警按已收盘分钟计算，使用前 3 个完整交易日作为基准。重要异动合并弹窗，方向提醒可选静默合并弹窗，普通放量只记入面板。开启后为已启用的沪深股票读取腾讯和新浪分钟线。异动解读按需对比沪深 300，同行不足时自动补充行业样本。参照股不触发提醒。临近分钟收盘的同股同向自定义提醒最多等 5 秒合并，原始记录分别保留。"
+          disabled={busy} value={snap.smart.mode} onChange={async e => {
+            const mode=e.target.value;
+            wait(true); warn("");
+            try {
+              const smart=await panelCall<NonNullable<Snapshot["smart"]>>(ctx,"monitor",{action:"smart",mode});
+              show(prev=>prev && {...prev, smart}); reload(n=>n+1);
+            } catch {warn("智能预警设置未保存");} finally {wait(false);}
+          }}>
+          <option value="off">智能预警 · 关</option>
+          <option value="important">智能预警 · 仅重要弹窗</option>
+          <option value="direction">智能预警 · 含方向弹窗</option>
+        </select>
+        {snap.smart.mode!=="off" && <small title="已收盘分钟独立识别。主源腾讯，备用新浪。切换后不混算两家行情。">{snap.smart.status}</small>}
+      </>}
       <button aria-pressed={history} onClick={() => toggleHistory(!history)}>提醒记录 · {events.length}</button>
       {add}
     </header>
@@ -158,6 +174,7 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
           </div>;
         })}</div>
         <small className="mn-hint">交易时段约 3 秒取一次报价。切换页面后继续监控，完全退出 TALYX 后停止。</small>
+        {snap.smart && snap.smart.mode!=="off" && <small className="mn-hint" title="补充样本只用于解读，不加入盯盘。两类触发记录分别保留。">解读参考沪深 300 和同业样本。同股同分钟同向提醒最多等 5 秒合并。</small>}
       </aside>}
       <div className="mn-stage">
         {symbols.length ? <Sheets tree={tree} snap={snap} change={change} edit={s => openEditor([s])}
@@ -170,11 +187,22 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
     {history && <section className="mn-log">
       <div className="mn-tools"><b>提醒记录</b><small>最近 100 条 · 北京时间</small><span className="mn-spacer"/>
         <small>{views.single ? "切换股票时保留各屏周期，提醒按股票共用" : "拖动标签到图表边缘分屏，拖到中央合并"}</small></div>
-      <div className="mn-list">{events.length ? events.map((evt,i) =>
-        <button key={i} onClick={() => focus(evt.symbol)} disabled={!stocks[evt.symbol]}>
+      <div className="mn-list">{events.length ? events.map(evt =>
+        <Fragment key={[evt.time,evt.symbol,evt.rule].join("|")}>
+        <button onClick={() => focus(evt.symbol)} disabled={!stocks[evt.symbol]}>
           <small>{stamp(evt.time)}</small><b>{evt.name}</b><small>{evt.symbol}</small><span>{evt.rule}</span>
           <strong>{evt.price.toFixed(2)}</strong>{evt.failed && <em>系统通知失败</em>}
-        </button>) : <small className="mn-hint">暂无触发记录</small>}</div>
+        </button>
+        {evt.explanation && <details className="mn-explain">
+          <summary>异动解读 · {evt.explanation.verdict}</summary>
+          {evt.explanation.lines.map(line=><div key={line}>{line}</div>)}
+          {evt.explanation.clues.map((x,k)=><div className="mn-clue" key={k}>
+            <small>{x.label}</small><br/>
+            {x.url ? <a href={x.url} target="_blank" rel="noopener noreferrer">{x.title} ↗</a> : x.title}
+            <div>{x.reason}</div></div>)}
+          <small>仅用预警时已收录的线索。关注度不代表涨跌概率，相关性不代表因果。</small>
+        </details>}
+        </Fragment>) : <small className="mn-hint">暂无触发记录</small>}</div>
     </section>}
     {editing && <Editor title={!editing.length ? "添加盯盘股票" : editing.length === 1 ? stocks[editing[0]]?.name + " · 提醒设置" :
         "批量覆盖 " + editing.length + " 只股票的提醒设置"}

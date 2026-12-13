@@ -171,7 +171,7 @@ def _rebalance_to(qmod, strategy, weights, *, tag="rebalance"):
         if hasattr(strategy, "_trade")
         else lambda iid, chg, tgs, *, reduce_only=False: _submit_trade(qmod, strategy, iid, chg, tgs, reduce_only=reduce_only)
     )
-    if reducing and increasing and hasattr(strategy, "_stage_rebalance"):
+    if increasing and (reducing or getattr(getattr(strategy, "_ledger", None), "cn_open", False)) and hasattr(strategy, "_stage_rebalance"):
         for instrument_id, change, reduce_only in reducing:
             orders.extend(trade_fn(instrument_id, change, tags, reduce_only=reduce_only))
         strategy._stage_rebalance(increasing, tags, strategy.clock.timestamp_ns())
@@ -181,7 +181,7 @@ def _rebalance_to(qmod, strategy, weights, *, tag="rebalance"):
     return orders
 
 
-def _cash_venue_scales(qmod, strategy, increasing):
+def _cash_venue_scales(qmod, strategy, increasing, prior=None):
     by_venue = {}
     for idx, (instrument_id, change, _reduce_only) in enumerate(increasing):
         if change <= 0:
@@ -190,7 +190,7 @@ def _cash_venue_scales(qmod, strategy, increasing):
         account = strategy.cache.account_for_venue(instrument.id.venue)
         if not str(account.account_type).endswith("CASH"):
             continue
-        close = strategy.last_close(instrument_id)
+        close = prior.get(instrument_id) if prior is not None else strategy.last_close(instrument_id)
         if close is None or close <= 0:
             continue
         currency = getattr(instrument, "settlement_currency", None) or instrument.quote_currency
@@ -204,8 +204,8 @@ def _cash_venue_scales(qmod, strategy, increasing):
         account = strategy.cache.account_for_venue(venue)
         free = float(account.balance_free(currency).as_double())
         needed = sum(change * close * (1.0 + max(fee_rate, 0.001) + 0.002) for _, _, close, change in items)
-        if needed > free and free > 0:
-            ratio = free / needed
+        if needed > free and needed > 0 and (prior is not None or free > 0):
+            ratio = max(0, free) / needed
             for idx, *_ in items:
                 scales[idx] = ratio
     return scales
@@ -220,7 +220,7 @@ def flush_staged_increasing(qmod, strategy):
     strategy._rebalance_flushing = True
     origin_ns = staged["submitted_at"]
     bar_ts = staged["bar_ts"] if staged["bar_ts"] is not None else strategy.clock.timestamp_ns()
-    scales = _cash_venue_scales(qmod, strategy, staged["increasing"])
+    scales = _cash_venue_scales(qmod, strategy, staged["increasing"], staged.get("prior"))
     for idx, (instrument_id, change, _reduce_only) in enumerate(staged["increasing"]):
         adjusted = change * scales.get(idx, 1.0)
         for order in strategy._trade(instrument_id, adjusted, staged["tags"], reduce_only=False):
@@ -275,6 +275,8 @@ class RebalanceMixin:
         """Stage increasing rebalance legs until D+1 bars run TradingConditions::observe and reducing sells credit cash/margin."""
         self._staged_rebalance = {
             "increasing": list(increasing),
+            "prior": ({iid: self.last_close(iid) for iid, _, _ in increasing}
+                      if getattr(getattr(self, "_ledger", None), "cn_open", False) else None),
             "tags": list(tags),
             "submitted_at": int(submitted_at),
             "bar_ts": None,

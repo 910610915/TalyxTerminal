@@ -88,6 +88,20 @@ class Panel:
     async def _home_gainers(self, value: dict, _ctx) -> dict:
         return await self.home_rankings.read(value.get("market"))
 
+    async def _fund_sections(self, value: dict, _ctx) -> dict:
+        """Use the same source, cache and visibility checks as individual stock details."""
+        from .intelligence import STOCK_RE, A_SHARE, INCREASE_FEEDS, FLOWS, now_ms
+        code = value.get("symbol")
+        if (not isinstance(code, str) or not STOCK_RE.fullmatch(code)
+                or not A_SHARE.fullmatch(code[-2:].lower()+code[:6])):
+            raise MarketError("invalid_input", "请选择有效的 A 股代码")
+        service = self.market.intelligence
+        feeds = INCREASE_FEEDS if value.get("purchases") is True else FLOWS
+        results = await asyncio.gather(*(service._refresh(code, k) for k in feeds), return_exceptions=True)
+        issues = {k: "暂不可用" if isinstance(r, BaseException) else r for k, r in zip(feeds, results)}
+        sections = await asyncio.to_thread(service._result, code, feeds, now_ms(), issues, False)
+        return {"symbol": code, "sections": sections}
+
     async def _monitor(self, value: dict, _ctx) -> dict:
         return await self.market.monitor.request(value)
 

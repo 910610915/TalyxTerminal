@@ -118,6 +118,19 @@ def build_strategy_class(qmod):
             """This strategy's orders that have not finished, those still on their way to the venue included (not the liquidation stop TALYX
             keeps for a leveraged perpetual)."""
             orders = self.cache.orders_inflight(strategy_id=self.strategy_id) + self.cache.orders_open(strategy_id=self.strategy_id)
+            if getattr(getattr(self, "_ledger", None), "cn_open", False):
+                # Expire only prior-session rebalance market orders. Never cancel user limits.
+                now = self.clock.timestamp_ns()
+                active = []
+                for order in orders:
+                    if (order.ts_init // 86_400_000_000_000 < now // 86_400_000_000_000
+                            and "entry:rebalance" in (order.tags or [])
+                            and getattr(order.order_type, "name", "") == "MARKET"):
+                        if order.is_open:
+                            self.cancel_order(order)
+                    else:
+                        active.append(order)
+                orders = active
             return [order for order in orders if not any(str(tag) == "exit:liquidation" or str(tag).startswith("LIQUIDATION_") for tag in order.tags or [])]
 
         def __init_subclass__(cls, **kwargs):

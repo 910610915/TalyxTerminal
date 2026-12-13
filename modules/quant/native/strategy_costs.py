@@ -128,6 +128,9 @@ class Ledger:
     and why an order did not fill."""
 
     def __init__(self):
+        self.cn_open = False
+        self.pending = {}
+        self.separate = set()
         self.orders = {}          # client order id -> {base, spread, impact, side, instrument, time}
         self.entries = []         # funding and borrow: {t, instrument, kind, amount, currency, rate?}
         self.unfilled = {}        # client order id -> reason
@@ -294,6 +297,20 @@ def fill_model(costs, fill, prices, ledger, clock, steps, through_ticks=0, guard
                 base = max(trigger, opened) if buy else min(trigger, opened)
             else:
                 base = float((best_ask if buy else best_bid).as_double()) if (best_ask if buy else best_bid) is not None else float(bars["close"][index])
+            separate = getattr(ledger, "cn_open", False) and kind == "MARKET" and stopped is None and delisted is None
+            if separate:
+                from vocabulary.quality import opening_decision
+                session = steps.sessions[name]
+                opened = bars["opened"][index] // 1_000_000
+                j = int(np.searchsorted(session.open_at, opened))
+                if j == len(session) or session.open_at[j] != opened:
+                    ledger.unfilled[identity] = "行情与交易日历不匹配"
+                    return book
+                edge = session.table.column("upper" if buy else "lower")[j].as_py()
+                decision = opening_decision(base, edge, buy, instrument.price_precision)
+                if not decision.permits("execution"):
+                    ledger.unfilled[identity] = decision.issues[0]
+                    return book
             quantity = float(order.leaves_qty.as_double())
             participation = quantity * base / bars["dailyValue"][index] if bars["dailyValue"][index] > 0 else 0.0
             impact = coefficient * float(bars["volatility"][index]) * math.sqrt(max(participation, 0.0))
@@ -318,6 +335,10 @@ def fill_model(costs, fill, prices, ledger, clock, steps, through_ticks=0, guard
             else:
                 logged_spread, logged_impact = realized, 0.0
             ledger.orders[identity] = {"base": base, "spread": logged_spread, "impact": logged_impact, "instrument": name, "time": now, "side": "BUY" if buy else "SELL"}
+            if separate:
+                ledger.pending[identity] = (order.client_order_id, instrument.quote_currency, abs(price.as_double() - base))
+                ledger.separate.add(identity)
+                price = instrument.make_price(base)
             # A fill's time is the moment of its price: a market order at the close it fills at, any other at the open of the bar it filled in.
             ledger.moments[(identity, now)] = int(bars["times"][index] if kind == "MARKET" and (fill == "nextClose" or delisted is not None) else bars["opened"][index])
             book.add(BookOrder(OrderSide.SELL if buy else OrderSide.BUY, price, Quantity.from_str(str(size)), 1), 0, 0, now)
@@ -344,19 +365,27 @@ def simulation_module(costs, prices, ledger, rates, kinds):
     funding = bool(costs.get("funding", True))
     borrow = float(costs.get("borrowPct") if costs.get("borrowPct") is not None else M.DEFAULT_BORROW_PCT) / 100
 
+    pending = getattr(ledger, "pending", {})
+
     class TalyxCosts(SimulationModule):
         def __init__(self):
             super().__init__()
             self.last = None
+            self.carry_cents = defaultdict(float)
 
         def pre_process(self, data):
             pass
 
         def process(self, ts_now, ctx):
             previous, self.last = self.last, ts_now
-            if previous is None or ts_now <= previous:
+            if previous is None or ts_now < previous or (ts_now == previous and not pending):
                 return None
             totals = defaultdict(float)
+            for identity, (oid, currency, unit) in list(pending.items()):
+                order = ledger.lookup(oid)
+                if order is not None and order.is_closed:
+                    totals[currency] -= unit * float(order.filled_qty.as_double())
+                    del pending[identity]
             for position in ctx.positions:
                 name = str(position.instrument_id)
                 signed = float(position.signed_qty)
@@ -385,6 +414,15 @@ def simulation_module(costs, prices, ledger, rates, kinds):
                             ledger.entries.append({"t": ts_now, "instrument": name, "kind": "borrow", "amount": amount, "currency": str(currency), "days": int(days)})
             if not totals:
                 return None
+            if getattr(ledger, "cn_open", False):
+                debits = []
+                for currency, value in totals.items():
+                    exact = value + self.carry_cents[currency]
+                    rounded = round(exact, 2)
+                    self.carry_cents[currency] = exact - rounded
+                    if rounded:
+                        debits.append(Money(Decimal(str(rounded)), currency))
+                return debits or None
             return [Money(Decimal(str(round(value, 8))), currency) for currency, value in totals.items() if value]
 
         def acknowledge(self, outcomes):
@@ -397,5 +435,7 @@ def simulation_module(costs, prices, ledger, rates, kinds):
 
         def reset(self):
             self.last = None
+            self.carry_cents.clear()
+            pending.clear()
 
     return TalyxCosts()

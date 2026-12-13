@@ -333,6 +333,18 @@ def simulation_for(invocation, config, frame, strategy_box):
     prices = Prices(frame, invocation.get("annualization"), opens)
     steps = PriceSteps({item["id"]: item["stock"]["sessions"] for item in config["instruments"] if item.get("type") == "equity" and "stock" in item})
     ledger = Ledger()
+    ledger.cn_open = (
+        fill == "nextOpen" and settings.get("halted", "keep") == "keep"
+        and settings.get("shorting", "off") == "off" and not invocation.get("fillBars")
+        and not invocation.get("accounts") and not invocation.get("fundingRates")
+        and len(config["venues"]) == 1 and config["venues"][0].get("accountType") == "CASH"
+        and config["instruments"] and all(
+            item.get("type") == "equity" and item.get("currency") == "CNY"
+            and item.get("stock", {}).get("series", {}).get("timeframe") == "1d"
+            and not item.get("executionRaw") and item["id"] in steps.sessions
+            for item in config["instruments"])
+    )
+    ledger.lookup = lambda ident: strategy_box[0].cache.order(ident)
     rates = {}
     funding = invocation.get("fundingRates") or {}
     if funding.get("path"):
