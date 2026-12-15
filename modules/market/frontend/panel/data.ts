@@ -38,6 +38,9 @@ export interface Series {
   priceBasis: string;
   importId: string | null;
   market: string;
+  provider?: string | null;
+  key?: string | null;
+  metricLabel?: string | null;
 }
 
 export interface Group { id: string; label: string }
@@ -52,12 +55,15 @@ const ORDER = ["us", "cn", "hk", "tw", ...Object.keys(VENUES), "imported"];
 
 export function groupOf(venue: string, importId: string | null): Group {
   if (importId) return { id: "imported", label: t("Imported") };
+  if (venue === "global") return { id: "global", label: t("Global") };
+  if (venue === "asset:crypto") return { id: venue, label: t("Crypto assets") };
+  if (venue.startsWith("asset:")) return { id: venue, label: `${t("Assets")} · ${venue.slice(6)}` };
   const id = MARKETS[venue] ? venue.toLowerCase() : venue;
   return { id, label: MARKETS[venue] ?? VENUES[venue] ?? venue };
 }
 
 const CAPABILITIES: Record<string, string> = { funding_rate: t("Funding"), open_interest: t("Open interest"), long_short_account_ratio: t("Long/short ratio"),
-  taker_volume: t("Taker volume"), option_metrics: t("Option metrics") };
+  taker_volume: t("Taker volume"), option_metrics: t("Option metrics"), derived_value: t("Derived series") };
 
 export function kindLabel(capability: string, timeframe: string | null): string {
   if (capability !== "ohlcv") return CAPABILITIES[capability] ?? capability;
@@ -79,6 +85,7 @@ export interface LibraryRow {
   instrumentId: string; symbol: string; venue: string; kind: string; timeframe: string | null; priceBasis: string; rows: number; first: string; last: string;
   gaps: number; bytes: number; source: string | null; status: "current" | "behind" | "delisted"; name: string | null;
   delistedAt: string | null; importId: string | null; former: { code: string; until: string | null }[] | null;
+  provider?: string | null; key?: string | null; metricLabel?: string | null;
 }
 export interface ImportRecord { importId: string; name: string; createdAt: string; rows: number }
 /** One dataset as Market's library counts it: one market or venue × stored kind × period, or one import. `held` is
@@ -88,6 +95,7 @@ export interface DatasetRow {
   id: string; dataset: string; kind: string; timeframe: string | null; importId: string | null; instruments: number; rows: number;
   bytes: number; fillableGaps: number; first: string; last: string; sources: string[]; statuses: Partial<Record<LibraryRow["status"], number>>;
   held: [string, number, number][]; density: number[];
+  provider?: string | null; key?: string | null; metricLabel?: string | null;
 }
 /** The panel's library: one row a dataset. A dataset's series are read when it is opened, a page at a time
     (`SeriesPage`): all series at once passed the bridge's 2 MB frame at about ten thousand. */
@@ -119,15 +127,24 @@ export function seriesOf(rows: LibraryRow[], library: Library, sourceNames: Reco
   return rows.map(row => {
     const capability = row.importId ? "ohlcv" : row.kind;
     const group = groupOf(row.venue, row.importId);
-    const id = `${row.instrumentId}:${row.kind}:${row.timeframe ?? ""}:${row.priceBasis}`;
+    const id = row.kind === "derived_value"
+      ? `${row.instrumentId}:derived_value:${row.provider ?? ""}:${row.key ?? ""}:${row.timeframe ?? ""}`
+      : `${row.instrumentId}:${row.kind}:${row.timeframe ?? ""}:${row.priceBasis}`;
     const status: SeriesStatus = updating.has(row.instrumentId) && row.status !== "delisted" ? "updating" : row.status;
+    const derivedName = row.kind === "derived_value"
+      ? (row.metricLabel || (row.provider && row.key ? `${row.provider}:${row.key}` : kindLabel(capability, row.timeframe)))
+      : null;
+    const kindText = derivedName
+      ? (row.timeframe ? `${derivedName} · ${row.timeframe}` : derivedName)
+      : kindLabel(capability, row.timeframe);
     return {
-      id, group: group.id, code: row.symbol, name: row.name ?? "", kind: kindLabel(capability, row.timeframe), from: day(row.first), to: day(row.last),
+      id, group: group.id, code: row.symbol, name: row.name ?? "", kind: kindText, from: day(row.first), to: day(row.last),
       rows: row.rows, gapCount: row.gaps, gaps: [], bytes: row.bytes, status,
       source: row.importId ? imports.get(row.importId)?.name ?? row.importId : sourceNames[row.source ?? ""] ?? row.source ?? "",
       statusText: row.status === "delisted" && row.delistedAt ? t("Last traded {date}", { date: dateOfNs(row.delistedAt) }) : row.status === "behind" ? t("Newer rows are at the source") : undefined,
       identity: row.former ? row.former.map(item => ({ from: "", to: dateOfNs(item.until), code: item.code, name: "" })) : undefined,
       instrumentId: row.instrumentId, storedKind: row.kind, capability, timeframe: row.timeframe, priceBasis: row.priceBasis, importId: row.importId, market: row.venue,
+      ...(row.kind === "derived_value" ? { provider: row.provider, key: row.key, metricLabel: row.metricLabel } : {}),
     };
   });
 }
@@ -176,7 +193,11 @@ export function datasetsOf(library: Library, sourceNames: Record<string, string>
   const sets = library.datasets.map((row): Dataset => {
     const group = groupOf(row.dataset, row.importId);
     const imported = row.importId ? imports.get(row.importId)?.name ?? row.importId : null;
-    return { id: row.id, group: group.id, market: group.label, kind: imported ?? kindLabel(row.kind, row.timeframe), instruments: row.instruments,
+    const derivedLabel = row.kind === "derived_value"
+      ? (row.metricLabel || (row.provider && row.key ? `${row.provider}:${row.key}` : kindLabel(row.kind, row.timeframe)))
+      : null;
+    const kindText = imported ?? (derivedLabel ? (row.timeframe ? `${derivedLabel} · ${row.timeframe}` : derivedLabel) : kindLabel(row.kind, row.timeframe));
+    return { id: row.id, group: group.id, market: group.label, kind: kindText, instruments: row.instruments,
       from: day(row.first), to: day(row.last), bytes: row.bytes, rows: row.rows, gaps: row.fillableGaps,
       sources: imported !== null ? [imported] : row.sources.map(source => sourceNames[source] ?? source),
       count: { current: 0, behind: 0, updating: 0, failed: 0, delisted: 0, ended: 0, ...row.statuses }, density: row.density };
@@ -192,8 +213,11 @@ export function datasetsOf(library: Library, sourceNames: Record<string, string>
 export function heldBySource(library: Library): Record<string, { label: string; count: number; bytes: number }[]> {
   const held: Record<string, { label: string; count: number; bytes: number }[]> = {};
   for (const row of library.datasets) {
+    const derivedLabel = row.kind === "derived_value"
+      ? (row.metricLabel || (row.provider && row.key ? `${row.provider}:${row.key}` : kindLabel(row.kind, row.timeframe)))
+      : kindLabel(row.kind, row.timeframe);
     for (const [source, count, bytes] of row.held) {
-      (held[source] ??= []).push({ label: `${groupOf(row.dataset, null).label} · ${kindLabel(row.kind, row.timeframe)}`, count, bytes });
+      (held[source] ??= []).push({ label: `${groupOf(row.dataset, null).label} · ${derivedLabel}`, count, bytes });
     }
   }
   return held;
@@ -361,7 +385,15 @@ export function listOf<L extends readonly unknown[]>(items: L[number][], min: nu
 /** The instrument records and series ids of chosen rows, as fetch and export take them. */
 export async function selectionsOf(ctx: ModuleContext, rows: Series[]): Promise<{ instrument: MarketInstrument; series: SeriesRef }[]> {
   const answer = await panelCall<{ selections: { instrument: MarketInstrument; series: SeriesRef }[] }>(ctx, "selections",
-    { series: rows.map(row => ({ instrumentId: row.instrumentId, kind: row.storedKind, timeframe: row.timeframe, priceBasis: row.priceBasis, importId: row.importId })) });
+    { series: rows.map(row => ({
+      instrumentId: row.instrumentId,
+      kind: row.storedKind,
+      timeframe: row.timeframe,
+      priceBasis: row.priceBasis,
+      importId: row.importId,
+      ...(row.provider ? { provider: row.provider } : {}),
+      ...(row.key ? { key: row.key } : {}),
+    })) });
   return answer.selections;
 }
 

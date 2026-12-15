@@ -28,8 +28,9 @@ from typing import Any
 
 from talyx_sdk.i18n import t
 
-from vocabulary.identity import timeframe_nanoseconds
+from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
 
+from . import derived
 from .common import DAY_NS, MarketError, now_ns, ns_of_date
 from .source_settings import SourceSettings
 
@@ -286,9 +287,67 @@ class Registry:
 
     # ── ranking ─────────────────────────────────────────────────────────────
 
+    def resolve_derived(
+        self,
+        instrument: dict,
+        provider: str | None,
+        key: str | None,
+        timeframe: str | None = None,
+        *,
+        include_unusable: bool = False,
+    ) -> derived.ResolvedDerived | None:
+        """Exact ``(provider, key)`` lookup across ``instrument``, ``asset``, and ``global`` bindings."""
+        if not derived.is_valid_derived_id(provider) or not derived.is_valid_derived_id(key):
+            return None
+        entry = self.entries.get(provider)
+        if entry is None:
+            return None
+        usable = self.usable(entry)
+        if not usable and not include_unusable:
+            return None
+        coverage = entry.coverage if entry.coverage is not None else (entry.descriptor.get("withKey") or None)
+        if coverage is None or "derived_value" in entry.denied_kinds:
+            return None
+        tf = normalize_timeframe(timeframe) if timeframe else None
+        for item in (coverage.get("rows") or ()):
+            if item.get("kind") != "derived_value":
+                continue
+            for metric in (item.get("metrics") or ()):
+                if metric.get("key") != key:
+                    continue
+                matched = derived.metric_matches_instrument(provider, item, metric, instrument, _in_scope)
+                if matched is None:
+                    continue
+                periods = derived.metric_periods(item, metric)
+                if tf is not None and periods and not any(p.get("timeframe") == tf for p in periods):
+                    continue
+                binding = metric.get("binding") or "instrument"
+                return derived.ResolvedDerived(
+                    source_id=provider,
+                    provider=provider,
+                    key=key,
+                    binding=binding,
+                    storage_instrument_id=matched[0],
+                    asset_code=matched[1],
+                    metric=metric,
+                    row=item,
+                    periods=periods,
+                    live=derived.metric_live(item, metric),
+                )
+        return None
+
     def rank(self, instrument: dict, kind: str, timeframe: str | None = None, *, history: bool = True,
-             include_unusable: bool = False) -> list[tuple[str, dict]]:
+             include_unusable: bool = False, provider: str | None = None, key: str | None = None) -> list[tuple[str, dict]]:
         """Sources able to serve this instrument and kind, best first, with the matching coverage row."""
+        if kind == "derived_value":
+            if not provider or not key:
+                return []
+            resolved = self.resolve_derived(instrument, provider, key, timeframe, include_unusable=include_unusable)
+            if resolved is None:
+                return []
+            if history and resolved.row.get("historyRole") == "recent_only":
+                return []
+            return [(resolved.source_id, resolved.row)]
         any_intraday = timeframe == "intraday"
         daily = not any_intraday and (timeframe is None or not _intraday(timeframe))
         target_ns = None if (daily or any_intraday or timeframe is None) else timeframe_nanoseconds(timeframe)
@@ -410,7 +469,37 @@ def _divides_intraday(base: str, target_ns: int | None) -> bool:
     return base_ns is not None and base_ns <= target_ns and target_ns % base_ns == 0
 
 
-def _in_scope(scope: dict, instrument: dict) -> bool:
+def _in_scope(
+    scope: dict,
+    instrument: dict,
+    *,
+    binding: str = "instrument",
+    assets: list[str] | None = None,
+    base_aliases: dict[str, str] | None = None,
+) -> bool:
+    if binding == "global":
+        return True
+    if binding == "asset":
+        market_types = scope.get("marketTypes") or ()
+        if market_types and instrument.get("marketType") not in market_types:
+            return False
+        if instrument.get("identityVersion") == 1:
+            venues = scope.get("venues") or ()
+            if venues and instrument.get("venueId") not in venues:
+                return False
+        else:
+            markets = scope.get("markets") or ()
+            if markets and instrument.get("venueId") not in markets:
+                return False
+        return (
+            derived.normalize_asset_code(
+                instrument,
+                asset_classes=scope.get("assetClasses"),
+                assets=assets,
+                base_aliases=base_aliases,
+            )
+            is not None
+        )
     if instrument["identityVersion"] == 2:
         venue = instrument["venueId"]
         markets = scope.get("markets") or ()

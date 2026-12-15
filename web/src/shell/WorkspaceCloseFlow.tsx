@@ -18,7 +18,7 @@ const moduleName = (id: string) => platformRuntime().kernel.definitions.get(id)?
 
 export type WorkspaceCloseAction = (
   id: string,
-  action: "status" | "save" | "flush",
+  action: "status" | "save" | "save-derived" | "flush",
   name?: string,
   options?: { claimIfUnowned?: boolean },
 ) => Promise<boolean>;
@@ -72,6 +72,17 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const activeExitId = useRef<string | null>(null);
+  const pendingResolve = useRef<{ request: Confirmation; resolve: () => void } | null>(null);
+
+  const settlePending = useCallback((request?: Confirmation) => {
+    const entry = pendingResolve.current;
+    if (!entry) return;
+    if (request && entry.request !== request) return;
+    pendingResolve.current = null;
+    entry.resolve();
+  }, []);
+
+  useEffect(() => () => settlePending(), [settlePending]);
 
   const confirm = useCallback(async (request: Confirmation, save = false, names?: string | Record<string, string>) => {
     setBusy(true);
@@ -79,7 +90,11 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
     try {
       if (request.mode === "close") {
         const workspaceId = request.workspaces[0].workspace.workspaceId;
-        if (save) await onWorkspaceAction(workspaceId, "save", typeof names === "string" ? names : undefined);
+        if (save) {
+          await onWorkspaceAction(workspaceId, "save", typeof names === "string" ? names : undefined);
+        } else if (!request.unsaved && request.workspaces[0].workspace.snapshotId !== null) {
+          await onWorkspaceAction(workspaceId, "save-derived").catch(() => false);
+        }
         await onClosing(workspaceId);
         await platformRuntime().platform["workspace.close"]({ workspaceId });
         await onClosed();
@@ -93,11 +108,12 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
         activeExitId.current = null;
       }
       setConfirmation(current => current === request ? null : current);
+      settlePending(request);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
       throw reason;
     } finally { setBusy(false); }
-  }, [onClosing, onClosed, onWorkspaceAction]);
+  }, [onClosing, onClosed, onWorkspaceAction, settlePending]);
 
   const present = useCallback(async (request: Confirmation) => {
     const hasUnsaved = request.mode === "close"
@@ -108,9 +124,13 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
       await confirm(request);
       return;
     }
-    setConfirmation(request);
-    setError(null);
-  }, [confirm]);
+    settlePending();
+    await new Promise<void>(resolve => {
+      pendingResolve.current = { request, resolve };
+      setConfirmation(request);
+      setError(null);
+    });
+  }, [confirm, settlePending]);
 
   useImperativeHandle(ref, () => ({ close: async id => {
     const platform = platformRuntime().platform;
@@ -154,6 +174,7 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
       activeExitId.current = null;
     }
     setConfirmation(current => current === request ? null : current);
+    settlePending(request);
   };
 
   const unsavedWorkspaces = confirmation?.mode === "exit"

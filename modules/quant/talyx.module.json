@@ -68,7 +68,8 @@
         "descriptor": {
           "name": "Quant source environment",
           "capabilities": [
-            "language"
+            "language",
+            "entry"
           ],
           "appliesTo": {
             "sourceKinds": [
@@ -84,7 +85,16 @@
             "projectKinds": [
               "local"
             ]
-          }
+          },
+          "entries": [
+            {
+              "id": "research_code",
+              "title": "Quant Research Code",
+              "help": "Write Signal, Allocation, Strategy, or Notebook Python code in Quant.",
+              "category": "strategy",
+              "icon": "flask"
+            }
+          ]
         }
       }
     ]

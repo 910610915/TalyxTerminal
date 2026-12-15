@@ -14,15 +14,15 @@ export type BotState = "idle" | "running" | "approval" | "paused" | "failed" | "
 
 /** What woke a bot for one run; the stream marks each run with it. */
 export type Wake =
-  | { kind: "you"; routine?: string; test?: boolean }
+  | { kind: "you"; routine?: string; routineId?: string; test?: boolean }
   | { kind: "mention"; name: string; bot: string }
-  | { kind: "schedule"; routine: string }
+  | { kind: "schedule"; routine: string; routineId?: string }
   /** A module event the routine listens for, under the name the module declares ("Chart alert", "Market filing"). */
-  | { kind: "event"; event: string; routine: string }
+  | { kind: "event"; event: string; routine: string; routineId?: string; channelName?: string; source?: string; count?: number; omittedEvents?: number }
   /** A schedule that came due while TALYX was closed or the computer slept, run once on return. */
-  | { kind: "catchup"; routine: string; due: string }
+  | { kind: "catchup"; routine: string; routineId?: string; due: string }
   /** A run cut off by a restart, run again from where it stopped. */
-  | { kind: "resumed"; stopped: string };
+  | { kind: "resumed"; stopped: string; routine?: string; routineId?: string };
 
 export type Outcome = "done" | "quiet" | "running" | "waiting" | "failed" | "stopped" | "skipped";
 /** What a run left behind without saying anything: a change or something remembered, each undoable. */
@@ -36,7 +36,26 @@ export interface Routine {
   /** In words, with its time zone: "Weekdays at 09:00 New York", "Chart alert BTC RSI(14) below 30 · 4h". */
   when: string[];
   active: boolean; instruction: string; next?: string;
+  source?: string; params?: Record<string, unknown>; sourceLabel?: string | null;
+  channelName?: string | null;
+  subscriptionErrorCode?: string | null;
   unavailable?: boolean; unavailableReason?: string | null;
+}
+
+export interface SignalChannelChoice {
+  channelId: string;
+  name: string;
+  kind: "webhook" | "websocket" | "sse";
+  enabled: boolean;
+  state: string;
+  problem?: string | null;
+}
+
+export interface EventSourceChoice {
+  id: string;
+  label: string;
+  description: string;
+  params: Record<string, unknown>;
 }
 
 /** This month's spend by what woke the bot: each routine, your messages, other bots. */

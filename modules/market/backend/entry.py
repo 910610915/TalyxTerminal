@@ -12,7 +12,8 @@ from talyx_sdk import ContractError
 from talyx_sdk.declare import Module
 from talyx_sdk.process import Call, Context
 
-from . import calendars
+from . import dev_support
+from . import migration as market_migration
 from . import models as m
 from . import public_inputs as inputs
 from . import public_results as outputs
@@ -193,6 +194,15 @@ module.data_format(
     },
 )
 
+module.on_migration(
+    inspect_export=market_migration.inspect_export,
+    export_bundle=market_migration.export_bundle,
+    inspect_import=market_migration.inspect_import,
+    post_import=market_migration.post_import,
+    replace_paths=market_migration.REPLACE_PATHS,
+    preserve_paths=market_migration.PRESERVE_PATHS,
+)
+
 
 @module.changes
 class SourceChanges:
@@ -246,15 +256,18 @@ async def delete_workspace(workspace: str, *, preview: bool) -> list[str]:
 @module.on_start
 async def start(ctx: Context) -> None:
     global market
-    # Importing CCXT and Market's own code and building the exchange calendars take most of a second each: a worker
-    # thread does them, so Market's loop never does (the sources describe themselves with CCXT as Market starts); the
-    # imports below then find them loaded. One thread: the work is Python holding the GIL, so a second thread would
-    # not finish sooner, it would only keep the loop waiting longer.
+    # Pre-import talyx_sdk.network on the loop (tiny stdlib module) so _dispatch_frame never blocks on
+    # Python's import lock while _prepare imports Market's runtime modules on a worker thread.
+    from talyx_sdk import network as _sdk_network  # noqa: F401
+    # Import Market's runtime modules off the event loop while asking the host for storage paths.
+    # Heavy optional imports (CCXT, and cold exchange_calendars builds when not yet cached on disk)
+    # warm up in the background after startup returns, so opening a workspace is never stalled.
     prepared = asyncio.ensure_future(asyncio.to_thread(_prepare))
     directories = await ctx.platform.storage()
     await prepared
     from talyx_sdk import rest_profiles
 
+    from . import calendars
     from .app import Market
     from .exchange_limits import ExchangeProfiles
     from .sources import official
@@ -264,6 +277,7 @@ async def start(ctx: Context) -> None:
     # Opening the stores reads the identity database, the sources' settings and every fetch job's record (hundreds
     # of kilobytes each): in a worker too.
     market = await asyncio.to_thread(Market, ctx, Path(directories["dataDir"]))
+    uncached_calendars = await asyncio.to_thread(calendars.prepare_cached)
     profiles.set_route_resolver(market.egress.resolve_route)
     if directories.get("userDir") and hasattr(market, "screens"):
         market.screens.set_user_dir(Path(directories["userDir"]))
@@ -287,6 +301,7 @@ async def start(ctx: Context) -> None:
     init_tasks = market.extensions_changed(await ctx.extensions("data_source"))
     if init_tasks:
         await asyncio.gather(*init_tasks)
+    market.track_task(asyncio.create_task(_warmup_background(uncached_calendars)))
 
 
 async def open_workspaces(ctx: Context, jobs):
@@ -327,12 +342,24 @@ def _workspace_watch_done(task: asyncio.Task) -> None:
 
 
 def _prepare():
-    import ccxt  # noqa: F401
-    import ccxt.async_support  # noqa: F401
-    import ccxt.pro  # noqa: F401
     for name in (".app", ".exchange_limits", ".sources.official"):
         importlib.import_module(name, __package__)
-    calendars.prepare()
+
+
+async def _warmup_background(uncached_calendars: list[str]) -> None:
+    """Warm uncached exchange calendars and CCXT on a background worker thread after workspace open settles."""
+    from . import calendars
+    from .sources import crypto
+
+    try:
+        if uncached_calendars:
+            await asyncio.to_thread(calendars.prepare, tuple(uncached_calendars))
+        await asyncio.sleep(5.0)
+        await crypto.ensure_ccxt()
+    except asyncio.CancelledError:
+        raise
+    except (ImportError, OSError, RuntimeError) as exc:
+        log.debug("Background warmup skipped: %s", exc)
 
 
 @module.private_routes
@@ -466,7 +493,8 @@ async def read_research(input: inputs.Research, call: Call) -> outputs.Research:
     {'index': {'symbol': '^GSPC'}, 'timeframe': '1d', 'start': '2025-01-01', 'end': '2025-06-30', 'format': 'file'},
     {'symbols': ['okx:BTC/USDT:USDT'], 'data': 'funding_rate', 'start': '2025-10-01'}])
 async def read_data(input: inputs.ReadData, call: Call) -> outputs.DataPage | outputs.MarketFile:
-    """Candles (data "bars", the default) or a crypto series of one or many instruments, or of an index's members,
+    """Candles (data "bars", the default), a derived_value metric (with provider and key; symbols optional for global
+    metrics), or a crypto/microstructure series of one or many instruments, or of an index's members,
     as one long table with a symbol column, plus each symbol's meta: instrumentId, name, source, adjustment, units,
     timezone, the first and last dates actually returned, and gaps. start and end are both included; without start,
     each symbol's latest limit rows (default 24). Missing local data is filled from the source within the read.
@@ -476,6 +504,23 @@ async def read_data(input: inputs.ReadData, call: Call) -> outputs.DataPage | ou
     With index and no index.at the file only contains in-index bars. Group by instrumentId and membershipPeriod
     to compute returns for each holding period, including re-entries. fill_too_large: run market.fetch first."""
     return await market.public.read(_value(input))
+
+
+@module.action(
+    "read_derived_catalog",
+    effects=["read"],
+    errors=["invalid_input", "not_found"],
+    examples=[
+        {"instrumentId": SPOT["instrumentId"]},
+        {"symbol": "binance:BTC/USDT:USDT", "query": "sentiment"},
+        {"binding": "global"},
+    ],
+)
+async def read_derived_catalog(input: inputs.ReadDerivedCatalog, call: Call) -> outputs.DerivedCatalog:
+    """List available derived_value (custom external numeric series) metrics from enabled sources. When instrumentId
+    or symbol is given, returns metrics matching that instrument (binding='instrument'), matching its normalized
+    underlying asset (binding='asset'), and all global metrics (binding='global')."""
+    return await market.public.derived_catalog(_value(input))
 
 
 @module.action("calendar.sessions", effects=["read"], errors=['invalid_input', 'unsupported'],
@@ -491,6 +536,8 @@ async def calendar_sessions(input: inputs.Sessions, call: Call) -> outputs.Sessi
 async def calendar_bar_times(input: m.CalendarBarTimesInput, call: Call) -> m.CalendarBarTimesOutput:
     """For modules aligning series: the open and close times, in epoch nanoseconds, of a calendar's bars of one
     timeframe between two instants (end included)."""
+    from . import calendars
+
     value = _value(input)
     limit = value.get("limit", 250)
     return calendars.bar_times(value["calendarId"], value["timeframe"], value["sessionScope"], int(value["start"]),
@@ -770,6 +817,12 @@ async def watchlists(params: m.WatchlistsStreamParams, call: Call) -> AsyncItera
         yield item
 
 
+module.implement(
+    "developer.development_support",
+    "market_dev",
+    actions={"invoke": dev_support.invoke},
+)
+
 # ── the data source extension point ──────────────────────────────────────────
 
 module.extension_point(
@@ -783,6 +836,8 @@ module.extension_point(
         "search": (m.SourceSearchInput, m.SourceSearchOutput, "Candidates for a query."),
         "catalog": (m.SourceCatalogInput, m.SourceCatalogOutput, "The source's instrument list, page by page."),
         "history": (m.SourceHistoryInput, m.SourceHistoryOutput, "One page of history."),
+        "quotes": (m.SourceQuotesInput, m.SourceQuotesOutput, "Current quotes for a batch of targets."),
+        "research": (m.SourceResearchInput, m.SourceResearchOutput, "Research rows for one target and kind."),
         "bulk": (m.SourceBulkInput, m.SourceBulkOutput, "A whole trading day of many instruments as one file."),
         "configure": (m.SourceConfigureInput, m.SourceConfigureOutput, "Store the source's settings."),
     },

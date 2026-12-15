@@ -7342,5 +7342,26 @@
    "type": "object"
   }
  },
- "changes": true
+ "changes": true,
+ "migration": {
+  "formatVersion": 5,
+  "replacePaths": [
+   "data/work-records.sqlite3",
+   "data/objects",
+   "user/common"
+  ],
+  "preservePaths": [
+   "data/factor-data",
+   "data/factor-engine",
+   "data/kernels",
+   "data/handoff",
+   "data/packages"
+  ],
+  "extraReplacePaths": {
+   "library_snapshots": [
+    "data/library",
+    "data/data-freeze"
+   ]
+  }
+ }
 }

@@ -19,14 +19,16 @@ import shutil
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
+import orjson
 import pyarrow as pa
 import pyarrow.parquet as pq
-from talyx_sdk.atomic import read_text_shared, write_json_atomic
+from talyx_sdk.atomic import read_bytes_shared, read_text_shared, write_json_atomic
 from talyx_sdk.i18n import t
 
 _ORIG_OS_REPLACE = os.replace
@@ -64,6 +66,7 @@ _CANONICAL_COLUMNS: dict[str, tuple[str, ...]] = {
     "open_interest": bars.OPEN_INTEREST_COLUMNS,
     "quotes": ("time", "bid", "ask", "flags"),
     "trades": ("time", "price", "size", "side"),
+    "derived_value": bars.DERIVED_VALUE_COLUMNS,
     **{cap: ("time", "ratio") for cap in _RATIO_CAPABILITIES},
 }
 _TICK_CAPABILITIES = frozenset({"quotes", "trades"})
@@ -115,6 +118,16 @@ def _canonical_columns(key: SeriesKey, columns: bars.Columns) -> bars.Columns:
         ratio = np.asarray(columns["ratio"], dtype=np.float64)
         if np.isnan(ratio).any():
             raise MarketError("source_unavailable", t("Illegal NaN in ratio column {name}", name="ratio"))
+    elif key.capability == "derived_value":
+        times = np.asarray(columns["time"], dtype=np.int64)
+        if (times < 0).any():
+            raise MarketError("source_unavailable", t("Illegal negative timestamp in derived_value"))
+        if len(times) > 1 and not bool(np.all(times[1:] > times[:-1])):
+            raise MarketError("source_unavailable", t("Timestamps in derived_value must be strictly increasing"))
+        vals = np.asarray(columns["value"], dtype=np.float64)
+        if np.isnan(vals).any() or np.isinf(vals).any():
+            raise MarketError("source_unavailable", t("Illegal non-finite value in derived_value"))
+        columns = {"time": times, "value": vals}
     return columns
 
 ROW_BYTES = {"1m": 25, "1d": 40}
@@ -144,9 +157,20 @@ class SeriesKey:
     timeframe: str | None
     import_id: str | None = None
     environment: str = "production"
+    provider: str | None = None
+    key: str | None = None
 
     @property
     def name(self) -> str:
+        if self.capability == "derived_value":
+            from .derived import validate_derived_id
+
+            provider = validate_derived_id(self.provider, "provider")
+            derived_key = validate_derived_id(self.key, "key")
+            if ":" in self.instrument_id or "/" in self.instrument_id or "\\" in self.instrument_id:
+                raise MarketError("invalid_input", t("Invalid storage instrument id for derived_value"))
+            base = f"derived_value.{self.timeframe or 'none'}.p-{provider}.k-{derived_key}"
+            return base if self.environment == "production" else f"{base}@{self.environment}"
         text = f"{self.capability}.{self.price_basis}.{self.session_scope}.{self.timeframe or 'none'}"
         name = text + (f".import-{self.import_id}" if self.import_id else "")
         return name if self.environment == "production" else f"{name}@{self.environment}"
@@ -155,6 +179,18 @@ class SeriesKey:
     def parse(cls, instrument_id: str, name: str) -> SeriesKey:
         name, _, environment = name.partition("@")
         parts = name.split(".")
+        if parts[0] == "derived_value" and len(parts) == 4 and parts[2].startswith("p-") and parts[3].startswith("k-"):
+            return cls(
+                instrument_id,
+                "derived_value",
+                "last",
+                "all",
+                None if parts[1] == "none" else parts[1],
+                None,
+                environment or "production",
+                provider=parts[2][2:],
+                key=parts[3][2:],
+            )
         import_id = parts[4][len("import-"):] if len(parts) > 4 else None
         return cls(instrument_id, parts[0], parts[1], parts[2], None if parts[3] == "none" else parts[3], import_id,
                    environment or "production")
@@ -355,6 +391,7 @@ class SeriesStore:
         self._pointers: dict[SeriesKey, dict] = {}
         self._locks: dict[SeriesKey, threading.RLock] = {}
         self._guard = threading.Lock()
+        self.version: int = 0
         self.on_commit = None
         self.on_delete = None
         # Parts never change once written (a write makes a new file), so their decoded tables are kept by name.
@@ -384,11 +421,36 @@ class SeriesStore:
             if cached is not None:
                 return cached
             try:
-                value = json.loads(_patiently(lambda: read_text_shared(path, encoding="utf-8")))
+                value = orjson.loads(_patiently(lambda: read_bytes_shared(path)))
             except FileNotFoundError:
                 return None
             self._pointers[key] = value
         return value
+
+    def pointers_batch(self, keys: list[SeriesKey]) -> dict[SeriesKey, dict | None]:
+        """Load pointers for many keys, reading cold ``pointer.json`` files concurrently in I/O threads."""
+        result: dict[SeriesKey, dict | None] = {}
+        missing: list[SeriesKey] = []
+        for key in keys:
+            cached = self._pointers.get(key)
+            if cached is not None:
+                result[key] = cached
+            else:
+                missing.append(key)
+        if not missing:
+            return result
+        if len(missing) <= 32:
+            for key in missing:
+                result[key] = self.pointer(key)
+            return result
+
+        def _load(key: SeriesKey) -> tuple[SeriesKey, dict | None]:
+            return key, self.pointer(key)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for key, ptr in pool.map(_load, missing):
+                result[key] = ptr
+        return result
 
     def _pinned(self, key: SeriesKey) -> tuple[dict | None, list[Path]]:
         """The current pointer and its part files, held for reading until ``_unpin``."""
@@ -416,16 +478,28 @@ class SeriesStore:
             _patiently(lambda path=path: path.unlink(missing_ok=True))
 
     def keys(self, instrument_id: str | None = None, *, environment: str | None = "production") -> list[SeriesKey]:
-        roots = [self.root / instrument_id] if instrument_id else [p for p in self.root.iterdir() if p.is_dir()]
+        if instrument_id is not None:
+            root_path = str(self.root / instrument_id)
+            if not os.path.isdir(root_path):
+                return []
+            roots = [(instrument_id, root_path)]
+        else:
+            try:
+                with os.scandir(self.root) as it:
+                    roots = [(entry.name, entry.path) for entry in it if entry.is_dir()]
+            except FileNotFoundError:
+                return []
         found = []
-        for root in roots:
-            if not root.is_dir():
+        for inst_name, root_path in roots:
+            try:
+                with os.scandir(root_path) as it:
+                    for child in it:
+                        if child.is_dir() and os.path.isfile(os.path.join(child.path, "pointer.json")):
+                            key = SeriesKey.parse(inst_name, child.name)
+                            if environment is None or key.environment == environment:
+                                found.append(key)
+            except FileNotFoundError:
                 continue
-            for child in root.iterdir():
-                if (child / "pointer.json").is_file():
-                    key = SeriesKey.parse(root.name, child.name)
-                    if environment is None or key.environment == environment:
-                        found.append(key)
         return found
 
     def part_paths(self, key: SeriesKey, start: int | None = None, end: int | None = None) -> list[tuple[str, Path]]:
@@ -579,9 +653,11 @@ class SeriesStore:
                 self.on_commit(key, pointer)
             return pointer
 
-    def clear_region_refusals(self, keys=None) -> None:
+    def clear_region_refusals(self, keys=None) -> int:
         """Forget 451/403 refusals (asked again at once): every series' when the route changes, one series' when it is
-        opened anew (the user's retry after switching the node inside a proxy client, which changes no route)."""
+        opened anew (the user's retry after switching the node inside a proxy client, which changes no route).
+        Returns the number of series whose refusal spans were actually cleared."""
+        cleared = 0
         for key in self.keys(environment=None) if keys is None else keys:
             with self.lock(key):
                 pointer = self.pointer(key)
@@ -591,6 +667,8 @@ class SeriesStore:
                 kept = [span for span in waiting if span[3].get("status") not in (403, 451)]
                 if len(kept) != len(waiting):
                     self._commit(key, self.directory(key), {**pointer, "unavailable": kept}, [])
+                    cleared += 1
+        return cleared
 
     def switch_source(self, key: SeriesKey, columns: bars.Columns, spans: list[list], source: str) -> bool:
         """Keep the current series unless every stored timestamp has a replacement."""
@@ -646,6 +724,8 @@ class SeriesStore:
             old = self.pointer(key)
             self._pointers.pop(key, None)
             shutil.rmtree(self.directory(key), ignore_errors=True)
+            with self._pins:
+                self.version += 1
             if self.on_delete and old is not None:
                 self.on_delete(key, old)
 
@@ -659,6 +739,8 @@ class SeriesStore:
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(self.directory(key), destination)
             moved = self.pointer(target)
+            with self._pins:
+                self.version += 1
             if self.on_delete and old is not None:
                 self.on_delete(key, old)
             if self.on_commit and moved is not None:
@@ -688,6 +770,7 @@ class SeriesStore:
         unused = []
         with self._pins:
             self._pointers[key] = pointer
+            self.version += 1
             for name in stale:
                 if name not in pointer["parts"].values():
                     path = directory / name
@@ -755,6 +838,7 @@ class DocumentStore:
         self._documents: dict[str, dict | None] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
+        self.version: int = 0
 
     # One document's file steps share its lock: on Windows a file being replaced cannot be opened, and a file
     # open for reading cannot be replaced (both fail with PermissionError). A virus scanner or the search
@@ -781,11 +865,15 @@ class DocumentStore:
         with self._lock(instrument_id):
             _write_json_safe(self.root / f"{instrument_id}.json", value)
             self._documents[instrument_id] = value
+            with self._guard:
+                self.version += 1
 
     def delete(self, instrument_id: str) -> None:
         with self._lock(instrument_id):
             (self.root / f"{instrument_id}.json").unlink(missing_ok=True)
             self._documents[instrument_id] = None
+            with self._guard:
+                self.version += 1
 
     def ids(self) -> list[str]:
         return [path.stem for path in self.root.glob("*.json")]

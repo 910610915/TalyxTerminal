@@ -20,6 +20,10 @@ export interface ModuleEntry {
   name: string;
   summary: string;
   version: string;
+  author: string | null;
+  homepage: string | null;
+  repository: string | null;
+  minPlatformVersion: string | null;
   official: boolean;
   readable: boolean;
   enabled: boolean;
@@ -35,6 +39,8 @@ export interface ModuleEntry {
   requires: string[];
   /** Enabled modules that need it, by name: it can't be disabled or uninstalled while they are there. */
   dependents: string[];
+  /** Persisted source & update info for external modules, if recorded. */
+  sourceInfo: Platform.ModuleSourceInfo | null;
 }
 
 function actionSummary(description: string): string {
@@ -57,9 +63,10 @@ function stateOf(row: Listed): { state: ModuleState; reason: string | null } {
   return { state: "running", reason: null };
 }
 
-export function readModules(rows: readonly Listed[]): ModuleEntry[] {
+export function readModules(rows: readonly Listed[], sources: readonly Platform.ModuleSourceInfo[] = []): ModuleEntry[] {
   const kernel = platformRuntime().kernel;
   const nameOf = (id: string) => translator(id)(kernel.definitions.get(id)?.name ?? id);
+  const byId = new Map(sources.map(item => [item.moduleId, item]));
   return rows.filter(row => row.id !== "platform").map(row => {
     const definition = kernel.definitions.get(row.id);
     const manifest = definition?.manifest, contract = definition?.contract;
@@ -69,6 +76,10 @@ export function readModules(rows: readonly Listed[]): ModuleEntry[] {
       name: translator(row.id)(row.name),
       summary: translator(row.id)(row.description),
       version: row.version,
+      author: manifest?.author ?? null,
+      homepage: manifest?.homepage ?? null,
+      repository: manifest?.repository ?? null,
+      minPlatformVersion: manifest?.minPlatformVersion ?? null,
       readable: Boolean(definition),
       official: row.source === "official",
       enabled: row.enabled,
@@ -81,6 +92,7 @@ export function readModules(rows: readonly Listed[]): ModuleEntry[] {
       dependents: [...kernel.definitions.values()]
         .filter(item => item.id !== row.id && item.enabled && item.manifest.requires?.[row.id] && !item.manifest.requires[row.id].optional)
         .map(item => translator(item.id)(item.name)),
+      sourceInfo: byId.get(row.id) ?? null,
     };
   });
 }
@@ -89,6 +101,7 @@ export function readModules(rows: readonly Listed[]): ModuleEntry[] {
 export function useModules() {
   const kernel = platformRuntime().kernel;
   const [rows, setRows] = useState<Listed[] | null>(null);
+  const [sources, setSources] = useState<Platform.ModuleSourceInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   const [changes, setChanges] = useState(kernel.change.get());
@@ -96,12 +109,16 @@ export function useModules() {
   useEffect(() => kernel.change.watch(() => setChanges(kernel.change.get())), [kernel]);
   useEffect(() => {
     let live = true;
-    platformRuntime().platform["modules.list"]({})
-      .then(value => { if (live) { setRows(value); setError(null); } })
+    const platform = platformRuntime().platform;
+    Promise.all([
+      platform["modules.list"]({}),
+      platform["modules.sources"]({}).catch(() => [] as Platform.ModuleSourceInfo[]),
+    ])
+      .then(([listed, sourceList]) => { if (live) { setRows(listed); setSources(sourceList); setError(null); } })
       .catch(reason => { if (live) setError(reason instanceof Error ? reason.message : String(reason)); });
     return () => { live = false; };
   }, [revision, changes]);
-  return { modules: rows ? readModules(rows) : null, error, reload };
+  return { modules: rows ? readModules(rows, sources) : null, error, reload };
 }
 
 /** The saved workspaces, with their layout summaries. */
@@ -126,6 +143,25 @@ const managed = async <T,>(change: Promise<T>): Promise<T> => {
 
 /** Installs a module from a folder holding talyx.module.json, or a zip file of one, and starts it. */
 export const installModule = (path: string) => managed(platformRuntime().platform["modules.install"]({ path }));
+export const inspectModuleSource = (source: string) => platformRuntime().platform["modules.inspect_source"]({ source });
+export const installModuleFromToken = (stagingToken: string, sourceKind: "local" | "remote") =>
+  managed(platformRuntime().platform["modules.install"]({ stagingToken, sourceKind }));
+export const upgradeModuleFromToken = (
+  stagingToken: string,
+  sourceKind: "local" | "remote",
+  options?: { allowDowngrade?: boolean; expectedId?: string },
+) => managed(platformRuntime().platform["modules.upgrade"]({
+  stagingToken,
+  sourceKind,
+  ...(options?.allowDowngrade ? { allowDowngrade: true } : {}),
+  ...(options?.expectedId ? { expectedId: options.expectedId } : {}),
+}));
+export const checkModuleUpdates = (moduleId?: string) =>
+  platformRuntime().platform["modules.check_updates"](moduleId ? { moduleId } : {});
+export const readModuleLogs = (id: string, tail = 300) =>
+  platformRuntime().platform["modules.logs"]({ id, tail });
+export const readTrustState = () => platformRuntime().platform["modules.trust_state"]({});
+export const acceptThirdPartyWarning = () => platformRuntime().platform["modules.accept_third_party_warning"]({});
 export const uninstallModule = (id: string) => managed(platformRuntime().platform["modules.uninstall"]({ id }));
 export const enableModule = (id: string) => managed(platformRuntime().platform["modules.enable"]({ id }));
 export const disableModule = (id: string) => managed(platformRuntime().platform["modules.disable"]({ id }));

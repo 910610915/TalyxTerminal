@@ -12,37 +12,57 @@ import json
 import logging
 import secrets
 import shutil
-import subprocess
 import sys
-import sysconfig
-import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-import aiohttp
 from talyx_sdk import i18n, memory, network, stall, upgrade, wire
 from talyx_sdk.contract import build
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Codec, error_value
-from talyx_sdk.uv import uv_environment
 
 from kernel.router import Endpoint, Route, Router
 
 from . import catalog as catalog_module
+from . import module_lifecycle
 from .ai import AI, MCP
 from .catalog import Catalog, read_docs, read_guide
 from .files import PLATFORM_LOCALES, finish_before_cancel, platform_locale_files
 from .files import default_data_dir as default_data_dir
+from .migration import (
+    JOURNAL_NAME,
+    LAST_REPORT_NAME,
+    PENDING_NAME,
+    MigrationService,
+    make_rollback_report,
+    recover_interrupted_swap,
+    rollback_from_journal,
+)
+from .module_packages import ModuleSourcesStore, StagingStore
 from .notifications import ChannelSecrets, NotificationService, Toasts
 from .platform import declarations as platform
 from .platform import services
+from .proxy import (
+    PROXY_PASSWORD_SECRET as PROXY_PASSWORD_SECRET,
+)
+from .proxy import (
+    PROXY_SETTING_KEYS as PROXY_SETTING_KEYS,
+)
+from .proxy import (
+    PROXY_TEST_PROBES as PROXY_TEST_PROBES,
+)
+from .proxy import (
+    merge_proxy_inputs,
+    probe_proxy_connectivity,
+)
 from .records import CallLog, Runs, Tasks
-from .secrets import Secrets
+from .secrets import Secrets, redact_text
 from .settings import GLOBAL, Settings
+from .signals import SignalSecrets, SignalService, SignalWebhookServer
 from .supervisor import ModuleEndpoint, ModuleProcess, Supervisor
 from .updates import Updates, installed_dependencies, update_folder
 from .workspaces import Workspaces, panel_modules
@@ -66,7 +86,7 @@ def separate_installed_modules(config: HostConfig) -> None:
     if not old.is_dir():
         return
     for folder in sorted(old.iterdir()):
-        if not (folder / catalog_module.MANIFEST).is_file() or (new / folder.name).exists():
+        if folder.name.startswith(".") or not (folder / catalog_module.MANIFEST).is_file() or (new / folder.name).exists():
             continue
         staging = new / f".copy-{folder.name}"
         shutil.rmtree(staging, ignore_errors=True)   # what a copy cut short left
@@ -85,12 +105,6 @@ COPY_SECONDS = 60.0
 WINDOW_CALL_SECONDS = 30.0
 WINDOW_SAVE_SECONDS = 60.0
 FOCUS_WORKSPACE_SECONDS = 15.0
-PROXY_SETTING_KEYS = frozenset({"proxyMode", "proxyProtocol", "proxyHost", "proxyPort", "proxyUsername"})
-PROXY_PASSWORD_SECRET = "network.proxy.password"
-PROXY_TEST_PROBES = (
-    "https://www.gstatic.com/generate_204",
-    "https://cp.cloudflare.com/generate_204",
-)
 
 
 @dataclass
@@ -107,6 +121,7 @@ class HostConfig:
     desktop: bool = False                         # run for the desktop app: apply the machine's General settings
     web_dist: Path | None = None                  # compiled frontend directory served directly in non-dev mode
     register_toast_aumid: bool = False            # register HKCU AppUserModelId for real launches only (never tests/trials)
+    signal_port: int | None = None                # None = signalWebhookPort setting (8752); 0 = ephemeral loopback; -1 = disabled
 
 
 class PlatformEndpoint(Endpoint):
@@ -117,6 +132,7 @@ class PlatformEndpoint(Endpoint):
     def __init__(self, host: Host):
         self.host = host
         self.tasks: dict[str, asyncio.Task] = {}
+        self.long_tasks: dict[str, asyncio.Task] = {}
         self.codecs: dict[int, Codec] = {}
 
     def codec(self, annotation) -> Codec:
@@ -126,6 +142,23 @@ class PlatformEndpoint(Endpoint):
 
     def caller(self, envelope: dict) -> dict:
         raise ContractError("permission_denied", t("The platform does not call itself through the router"))
+
+    def cancel_task(self, task_id: str) -> None:
+        task = self.long_tasks.get(task_id)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def close_tasks(self) -> None:
+        current = asyncio.current_task()
+        pending = [
+            task
+            for task in (*list(self.long_tasks.values()), *list(self.tasks.values()))
+            if task is not current and not task.done()
+        ]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def deliver(self, envelope: dict, body: bytes = b"") -> None:
         kind = envelope["t"]
@@ -144,6 +177,31 @@ class PlatformEndpoint(Endpoint):
         ran = False
         try:
             value = self.codec(spec.input).parse(body)
+            if spec.task:
+                task_id = self.host.tasks.start(envelope["from"], f"platform.{spec.name}", owner="platform")["taskId"]
+                settled = {"sent": False}
+                call = HostCall(
+                    envelope["from"],
+                    task_id=task_id,
+                    on_progress=lambda progress: self.host.tasks.progress("platform", task_id, progress),
+                )
+                task = asyncio.create_task(self._run_long_task(task_id, spec, value, call, settled))
+                self.long_tasks[task_id] = task
+
+                def _finalize_task(_done: asyncio.Task, tid=task_id, flag=settled) -> None:
+                    self.long_tasks.pop(tid, None)
+                    if not flag["sent"]:
+                        flag["sent"] = True
+                        self.host.tasks.end(
+                            "platform",
+                            tid,
+                            None,
+                            ContractError("cancelled", t("Cancelled"), execution="not_started", effects="none").to_dict(),
+                        )
+
+                task.add_done_callback(_finalize_task)
+                self.host.router.answer(self, {"t": "result", "id": envelope["id"]}, wire.encode({"taskId": task_id}))
+                return
             ran = True
             result = await spec.handler(value, HostCall(envelope["from"]))
             try:
@@ -162,6 +220,31 @@ class PlatformEndpoint(Endpoint):
         finally:
             self.tasks.pop(envelope["id"], None)
 
+    async def _run_long_task(self, task_id: str, spec, value, call: HostCall, settled: dict) -> None:
+        try:
+            result = await spec.handler(value, call)
+            try:
+                checked = self.codec(spec.output).check(result)
+            except ContractError as exc:
+                if spec.effects != ("read",):
+                    exc.execution, exc.effects = "unknown", "may_have_occurred"
+                raise
+            settled["sent"] = True
+            self.host.tasks.end("platform", task_id, wire.decode(checked), None)
+        except asyncio.CancelledError:
+            settled["sent"] = True
+            self.host.tasks.end(
+                "platform",
+                task_id,
+                None,
+                ContractError("cancelled", t("Cancelled"), execution="failed", effects="may_have_occurred").to_dict(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            settled["sent"] = True
+            self.host.tasks.end("platform", task_id, None, error_value(exc))
+        finally:
+            self.long_tasks.pop(task_id, None)
+
     async def _stream(self, envelope: dict, body: bytes) -> None:
         name = envelope["cap"].removeprefix("platform.")
         spec = platform.module.streams[name]
@@ -169,8 +252,16 @@ class PlatformEndpoint(Endpoint):
         try:
             params = self.codec(spec.params).parse(body)
             item = self.codec(spec.item)
-            async for value in spec.handler(params, HostCall(envelope["from"])):
-                self.host.router.item(self, {"t": "item", "sub": envelope["sub"]}, item.check(value))
+            call = HostCall(envelope["from"])
+            items = spec.handler(params, call, envelope.get("cursor")) if spec.cursor else spec.handler(params, call)
+            async for value in items:
+                cursor = None
+                if spec.cursor:
+                    value, cursor = value
+                out = {"t": "item", "sub": envelope["sub"]}
+                if cursor is not None:
+                    out["cursor"] = cursor
+                self.host.router.item(self, out, item.check(value))
         except asyncio.CancelledError:
             return
         except Exception as exc:  # noqa: BLE001
@@ -181,8 +272,23 @@ class PlatformEndpoint(Endpoint):
 
 
 class HostCall:
-    def __init__(self, caller: dict):
+    def __init__(self, caller: dict, *, task_id: str | None = None, on_progress=None):
         self.caller = caller
+        self.task_id = task_id
+        self._on_progress = on_progress
+
+    def progress(self, done: Any, total: int | float | None = None, detail: str | None = None) -> None:
+        if self._on_progress is None:
+            return
+        if total is None and detail is None and isinstance(done, dict):
+            self._on_progress(done)
+            return
+        payload: dict[str, Any] = {"done": done}
+        if total is not None:
+            payload["total"] = total
+        if detail is not None:
+            payload["detail"] = detail
+        self._on_progress(payload)
 
 
 class InternalEndpoint(Endpoint):
@@ -232,35 +338,158 @@ class Host:
     def __init__(self, config: HostConfig):
         self.config = config
         data = config.data_dir
+        self._restart_requested = False
+        self._restart_trigger = None
+        self._closing = False
+        recovered_report = recover_interrupted_swap(data)
+        if recovered_report is not None:
+            from talyx_sdk.atomic import write_json_atomic
+            write_json_atomic(data / "platform" / LAST_REPORT_NAME, recovered_report)
         fresh = not (data / "platform").exists()   # no earlier version ran on this data: no release notes to show
+        try:
+            self._init_platform_services(fresh=fresh)
+        except Exception as exc:  # noqa: BLE001
+            pending_file = data / "platform" / PENDING_NAME
+            journal_file = data / "platform" / JOURNAL_NAME
+            if not (pending_file.is_file() and journal_file.is_file()):
+                raise
+            log.error("Platform initialization failed after configuration import (%s); rolling back", exc)
+            self._close_partial_init_handles()
+            backup_path = rollback_from_journal(journal_file)
+            from talyx_sdk.atomic import write_json_atomic
+            write_json_atomic(
+                data / "platform" / LAST_REPORT_NAME,
+                make_rollback_report(
+                    backup_path=backup_path,
+                    error=t("Platform upgrade failed after import: {reason}", reason=str(exc)),
+                ),
+            )
+            self._init_platform_services(fresh=False)
+
+    def _close_partial_init_handles(self) -> None:
+        for attr in ("signals", "notifications"):
+            svc = getattr(self, attr, None)
+            if svc is None:
+                continue
+            with contextlib.suppress(Exception):
+                if attr == "signals":
+                    svc.store.db.close()
+                    svc.store.thread.shutdown(wait=True)
+                else:
+                    svc.db.close()
+                    svc.thread.shutdown(wait=True)
+            setattr(self, attr, None)
+
+    def _bind_platform_stores(self, data: Path) -> None:
+        """Create or re-open all disk-backed platform stores from ``data`` (single source for startup and rollback)."""
+        self.catalog = Catalog(
+            self.config.official_root,
+            self.config.user_dir / INSTALLED_MODULES,
+            data / "platform" / "modules.json",
+            data / "platform" / "environments",
+        )
+        self.staging = StagingStore(self.catalog.installed_root)
+        self.module_sources = ModuleSourcesStore(data / "platform" / "module-sources.json")
+        self.calls = CallLog(data / "platform" / "calls")
+        self.workspaces = Workspaces(
+            data / "platform",
+            self.config.user_dir / "workspaces",
+            (data.resolve(), self.catalog.installed_root.resolve()),
+        )
+        self.settings = Settings(
+            data / "platform" / "settings.json",
+            self.setting_declarations,
+            self.workspaces.knows,
+        )
+        self.settings.validators.append(self._validate_settings_write)
+        self.settings.observers.append(self.settings_changed)
+        i18n.configure(platform_locale_files(), self.language())
+        self.notifications = NotificationService(data / "platform" / "notifications", ChannelSecrets(self.secrets))
+        self.signals = SignalService(
+            data / "platform" / "signals",
+            SignalSecrets(self.secrets),
+            host_port=lambda: self.config.port,
+            signal_port=lambda: self.signal_server.bound_port,
+            listener_status=self._signal_listener_status,
+            redactor=lambda text: redact_text(text, self.secrets.known_values("platform")),
+        )
+        self.signal_server = SignalWebhookServer(self.signals)
+        self._proxy_password = self.secrets.read("platform", PROXY_PASSWORD_SECRET)
+        self._apply_network_policy(broadcast=False)
+
+    def _signal_listener_status(self) -> dict[str, Any]:
+        srv = getattr(self, "signal_server", None)
+        if srv is not None and srv.state != "stopped":
+            return srv.status_dict()
+        configured = self._configured_signal_port()
+        return {
+            "configuredPort": configured,
+            "boundPort": None,
+            "state": srv.state if srv is not None else "stopped",
+            "problem": srv.problem if srv is not None else None,
+        }
+
+    def _configured_signal_port(self) -> int:
+        entry = self.settings.read("platform", GLOBAL, ["signalWebhookPort"])["values"]["signalWebhookPort"]
+        if entry["source"] == "global":
+            return int(entry["value"])
+        if self.config.signal_port is not None and self.config.signal_port > 0:
+            return int(self.config.signal_port)
+        return int(entry["value"])
+
+    def _requested_signal_port(self) -> tuple[int, int]:
+        entry = self.settings.read("platform", GLOBAL, ["signalWebhookPort"])["values"]["signalWebhookPort"]
+        configured = int(entry["value"])
+        if entry["source"] == "global":
+            return configured, configured
+        if self.config.signal_port is not None:
+            return int(self.config.signal_port), (int(self.config.signal_port) if self.config.signal_port > 0 else configured)
+        return configured, configured
+
+    async def _start_signal_server(self) -> bool:
+        async with self._signal_server_lock:
+            requested, configured = self._requested_signal_port()
+            return await self.signal_server.start(
+                requested,
+                configured_port=configured,
+                main_port=self.config.port,
+            )
+
+    async def rebind_signal_server(self) -> dict[str, Any]:
+        await self._start_signal_server()
+        await self.signals.notify_listener_changed()
+        return await self.signals.status()
+
+    def _init_platform_services(self, *, fresh: bool) -> None:
+        config = self.config
+        data = config.data_dir
         steps = {version: functools.partial(step, config) for version, step in PLATFORM_FORMAT_STEPS.items()}
         for version in upgrade.bring_up_to_date_now(data / "platform", PLATFORM_FORMAT, steps):
             log.info("Platform data brought up to format %s", version)
         self.instance = secrets.token_hex(8)
         self.boot_id = uuid4().hex
-        self.catalog = Catalog(config.official_root, config.user_dir / INSTALLED_MODULES,
-                               data / "platform" / "modules.json", data / "platform" / "environments")
+        self._module_locks: dict[str, asyncio.Lock] = {}
+        self._signal_server_lock = asyncio.Lock()
+        self._github_session_factory = None
         self.catalog_version = 0
-        self.calls = CallLog(data / "platform" / "calls")
+        self.platform_contract = build(platform.module)
+        self.secrets = Secrets(data, config.secrets_store)
+        self._bind_platform_stores(data)
         self.router = Router(self.resolve, self.authorize, self.record)
         self.platform = PlatformEndpoint(self)
         self.internal = InternalEndpoint(self)
         self.asked: dict[str, tuple[ModuleProcess, asyncio.Future]] = {}
         self.sessions: dict[str, Endpoint] = {}
         self.shell_sessions: list[str] = []
-        self.workspaces = Workspaces(data / "platform", config.user_dir / "workspaces",
-                                     (data.resolve(), self.catalog.installed_root.resolve()))
-        self.settings = Settings(data / "platform" / "settings.json", self.setting_declarations,
-                                 self.workspaces.knows)
         self.tasks = Tasks(self.cancel_task)
         self.runs = Runs(lambda: f"http://127.0.0.1:{self.config.port}/api/runs/call", self.calls)
-        self.secrets = Secrets(data, config.secrets_store)
-        self.notifications = NotificationService(data / "platform" / "notifications", ChannelSecrets(self.secrets))
+        self.migration = MigrationService(self)
         self.toasts = Toasts(register_aumid=config.register_toast_aumid)
         self.click_listeners: set[asyncio.Queue] = set()
         self.banner_listeners: set[asyncio.Queue] = set()
         self.supervisor = Supervisor(self.router, config.platform_root, self.check_workspace, self.process_changed,
-                                     self.module_frame, on_connected=self.on_module_connected)
+                                     self.module_frame, on_connected=self.on_module_connected,
+                                     redactor=self.redact_log_text)
         # Shared by every module: request-limit domains and cooldowns of remote APIs several modules call.
         self.supervisor.environment["TALYX_SHARED_DIR"] = str(data / "shared")
         self.supervisor.module_data = data / "modules"
@@ -272,16 +501,67 @@ class Host:
         self.change_listeners: set[asyncio.Queue] = set()
         self.activity_listeners: set[asyncio.Queue] = set()
         self.desktop = None
-        self.platform_contract = build(platform.module)
         services.HOST = self
-        i18n.configure(platform_locale_files(), self.language())
-        self._proxy_password: str | None = self.secrets.read("platform", PROXY_PASSWORD_SECRET)
-        self._apply_network_policy(broadcast=False)
         self.updates = Updates(lambda: self.settings.read("platform", GLOBAL, ["checkForUpdates"])["values"]["checkForUpdates"]["value"],
                                update_folder(data), fresh=fresh, dependencies=installed_dependencies())
         self.update_checks: asyncio.Task | None = None
-        self.settings.validators.append(self._validate_settings_write)
-        self.settings.observers.append(self.settings_changed)
+        self.module_update_checks: asyncio.Task | None = None
+
+    def can_restart(self) -> bool:
+        return self._restart_trigger is not None
+
+    def request_restart(self) -> bool:
+        self._restart_requested = True
+        if self._restart_trigger is not None:
+            self._restart_trigger()
+            return True
+        return False
+
+    async def stop_runtime_services(self) -> None:
+        """Stop running module processes, drain signal webhook listener, and close platform SQLite/log stores cleanly."""
+        await self.supervisor.stop_all()
+        self.supervisor.processes.clear()
+        await self.calls.written()
+        async with self._signal_server_lock:
+            await self.signal_server.stop()
+        await self.signals.close()
+        await self.notifications.close()
+
+    async def reload_platform_state_after_rollback(self) -> None:
+        """Re-read restored platform stores and restart original modules after an import rollback."""
+        prev_settings = getattr(self, "settings", None)
+        prev_workspaces = getattr(self, "workspaces", None)
+        settings_listeners = set(prev_settings.listeners) if prev_settings is not None else set()
+        ws_listeners = set(prev_workspaces.listeners) if prev_workspaces is not None else set()
+        ws_change_listeners = set(prev_workspaces.change_listeners) if prev_workspaces is not None else set()
+        if prev_settings is not None:
+            prev_settings.listeners.clear()
+        if prev_workspaces is not None:
+            prev_workspaces.listeners.clear()
+            prev_workspaces.change_listeners.clear()
+        self._bind_platform_stores(self.config.data_dir)
+        self.settings.listeners.update(settings_listeners)
+        self.workspaces.listeners.update(ws_listeners)
+        self.workspaces.change_listeners.update(ws_change_listeners)
+        if ws_listeners:
+            self.workspaces.publish(None)
+        self.runs.log = self.calls
+        await self.notifications.start()
+        await self.signals.start()
+        await self._start_signal_server()
+        self.supervisor.tokens.clear()
+        self.supervisor.log_buffers.clear()
+        self.catalog.recover_incomplete_operations()
+        self.catalog.discover()
+        self.catalog_version += 1
+        self.mcp.refresh_instructions()
+        if self.supervisor.server is not None:
+            with contextlib.suppress(Exception):
+                await self.supervisor.server.wait_closed()
+            self.supervisor.server = None
+        await self.supervisor.listen()
+        await self._start_configured_modules()
+        self.modules_changed()
 
     def language(self) -> str:
         return self.settings.read("platform", GLOBAL, ["language"])["values"]["language"]["value"]
@@ -301,7 +581,14 @@ class Host:
         return {**cfg, "password": self._proxy_password}
 
     def _validate_settings_write(self, module: str, workspace_id: str, values: dict[str, Any]) -> None:
-        if module != "platform" or workspace_id != GLOBAL or not (PROXY_SETTING_KEYS & values.keys()):
+        if module != "platform" or workspace_id != GLOBAL:
+            return
+        if "signalWebhookPort" in values and values["signalWebhookPort"] == self.config.port:
+            raise ContractError(
+                "invalid_input",
+                t("Signal webhook port cannot match the main TALYX port ({port})", port=self.config.port),
+            )
+        if not (PROXY_SETTING_KEYS & values.keys()):
             return
         current = self._raw_proxy_settings()
         merged = {
@@ -326,6 +613,7 @@ class Host:
             network.set_global_proxy_policy_error(str(exc))
         network.retire_network_connections()
         if broadcast:
+            self.signals.notify_network_changed()
             encoded = wire.encode(payload)
             for process in self.supervisor.processes.values():
                 if process.endpoint is not None:
@@ -340,42 +628,21 @@ class Host:
         return {**cfg, "passwordConfigured": bool(self._proxy_password)}
 
     async def configure_proxy(self, values: dict[str, Any]) -> dict[str, Any]:
-        current = self._raw_proxy_settings()
-        mode = values["mode"]
-        raw_protocol = values.get("protocol")
-        protocol = current["protocol"] if raw_protocol is None else raw_protocol
-        raw_host = values.get("host")
-        host = current["host"] if raw_host is None else (raw_host.strip() if isinstance(raw_host, str) else raw_host)
-        raw_port = values.get("port")
-        port = current["port"] if raw_port is None else raw_port
-        raw_username = values.get("username")
-        username = current["username"] if raw_username is None else (
-            raw_username.strip() if isinstance(raw_username, str) else raw_username
-        )
-        clear_password = bool(values.get("clearPassword", False))
-        has_password_update = clear_password or ("password" in values and values["password"] is not None)
-        next_password = None if clear_password else (
-            values["password"] if "password" in values and values["password"] else (
-                None if "password" in values and values["password"] == "" else self._proxy_password
-            )
-        )
         try:
-            validated = network.validate_proxy_policy(network.ProxyPolicy(
-                mode=mode,
-                protocol=protocol,
-                host=host,
-                port=port,
-                username=username,
-                password=next_password,
-            ))
+            validated, next_password, has_password_update, raw = merge_proxy_inputs(
+                self._raw_proxy_settings(),
+                self._proxy_password,
+                values,
+                require_mode=True,
+            )
         except network.NetworkConfigurationError as exc:
             raise ContractError("invalid_input", str(exc)) from exc
         patch = {
             "proxyMode": validated.mode,
             "proxyProtocol": validated.protocol,
-            "proxyHost": validated.host if validated.mode == "custom" else host,
-            "proxyPort": validated.port if validated.mode == "custom" else port,
-            "proxyUsername": validated.username if validated.mode == "custom" else username,
+            "proxyHost": validated.host if validated.mode == "custom" else raw["host"],
+            "proxyPort": validated.port if validated.mode == "custom" else raw["port"],
+            "proxyUsername": validated.username if validated.mode == "custom" else raw["username"],
         }
         # Validate every field against settings schema before touching credential storage.
         self.settings.validate_write("platform", GLOBAL, patch)
@@ -386,176 +653,12 @@ class Host:
         return await self.read_proxy_settings()
 
     async def test_proxy(self, values: dict[str, Any]) -> dict[str, Any]:
-        current = self._raw_proxy_settings()
-        raw_mode = values.get("mode")
-        mode = current["mode"] if raw_mode is None else raw_mode
-        raw_protocol = values.get("protocol")
-        protocol = current["protocol"] if raw_protocol is None else raw_protocol
-        raw_host = values.get("host")
-        host = current["host"] if raw_host is None else (raw_host.strip() if isinstance(raw_host, str) else raw_host)
-        raw_port = values.get("port")
-        port = current["port"] if raw_port is None else raw_port
-        raw_username = values.get("username")
-        username = current["username"] if raw_username is None else (
-            raw_username.strip() if isinstance(raw_username, str) else raw_username
+        return await probe_proxy_connectivity(
+            self._raw_proxy_settings(),
+            self._proxy_password,
+            values,
+            default_probes=PROXY_TEST_PROBES,
         )
-        clear_password = bool(values.get("clearPassword", False))
-        if clear_password:
-            password = None
-        elif "password" in values and values["password"] is not None:
-            password = values["password"] or None
-        else:
-            password = self._proxy_password
-        try:
-            policy = network.validate_proxy_policy(network.ProxyPolicy(
-                mode=mode,
-                protocol=protocol,
-                host=host,
-                port=port,
-                username=username,
-                password=password,
-            ))
-        except network.NetworkConfigurationError as exc:
-            return {
-                "ok": False,
-                "mode": mode if mode in ("system", "custom", "direct") else "system",
-                "route": None,
-                "latencyMs": None,
-                "status": None,
-                "errorCode": "config_error",
-                "message": str(exc),
-            }
-        custom_url = values.get("url")
-        if custom_url:
-            if not isinstance(custom_url, str) or not custom_url.startswith(("http://", "https://")):
-                raise ContractError("invalid_input", t("Probe URL must start with http:// or https://"))
-            probes = (custom_url,)
-        else:
-            probes = PROXY_TEST_PROBES
-
-        def resolver(target_url: str) -> network.ProxyRoute:
-            return network.resolve_proxy_policy(policy, target_url)
-
-        last_error: dict[str, Any] | None = None
-        async with network.system_client_session(
-            timeout=aiohttp.ClientTimeout(total=8),
-            public_only=bool(custom_url),
-            route_resolver=resolver,
-        ) as session:
-            for probe_url in probes:
-                try:
-                    route = await asyncio.to_thread(resolver, probe_url)
-                except network.NetworkConfigurationError as exc:
-                    return {
-                        "ok": False,
-                        "mode": policy.mode,
-                        "route": None,
-                        "latencyMs": None,
-                        "status": None,
-                        "errorCode": "config_error",
-                        "message": str(exc),
-                    }
-                route_label = route.proxy or "direct"
-                started = time.perf_counter()
-                try:
-                    async with session.get(probe_url, allow_redirects=False) as response:
-                        await response.read()
-                        if response.status == 407:
-                            return {
-                                "ok": False,
-                                "mode": policy.mode,
-                                "route": route.proxy,
-                                "latencyMs": None,
-                                "status": 407,
-                                "errorCode": "proxy_auth_failed",
-                                "message": t("Proxy authentication failed. Check username and password."),
-                            }
-                        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
-                        if 200 <= response.status < 400:
-                            return {
-                                "ok": True,
-                                "mode": policy.mode,
-                                "route": route_label,
-                                "latencyMs": latency_ms,
-                                "status": response.status,
-                                "errorCode": None,
-                                "message": t("Connected ({ms} ms)", ms=latency_ms),
-                            }
-                        last_error = {
-                            "ok": False,
-                            "mode": policy.mode,
-                            "route": route_label,
-                            "latencyMs": latency_ms,
-                            "status": response.status,
-                            "errorCode": "network_error",
-                            "message": t(
-                                "Probe returned HTTP {status} via {route}.",
-                                status=response.status,
-                                route=route.proxy or t("direct connection"),
-                            ),
-                        }
-                        continue
-                except (aiohttp.ClientError, TimeoutError, OSError, network.NetworkConfigurationError) as exc:
-                    kind = network.classify_proxy_error(exc)
-                    if kind == "config_error":
-                        return {
-                            "ok": False,
-                            "mode": policy.mode,
-                            "route": route.proxy,
-                            "latencyMs": None,
-                            "status": None,
-                            "errorCode": "config_error",
-                            "message": str(exc),
-                        }
-                    if kind == "proxy_auth_failed":
-                        return {
-                            "ok": False,
-                            "mode": policy.mode,
-                            "route": route.proxy,
-                            "latencyMs": None,
-                            "status": 407,
-                            "errorCode": "proxy_auth_failed",
-                            "message": t("Proxy authentication failed. Check username and password."),
-                        }
-                    if kind == "proxy_unreachable":
-                        return {
-                            "ok": False,
-                            "mode": policy.mode,
-                            "route": route.proxy,
-                            "latencyMs": None,
-                            "status": None,
-                            "errorCode": "proxy_unreachable",
-                            "message": t("Cannot connect to proxy {proxy}. Check that the proxy is running and the port is open.", proxy=route.proxy or ""),
-                        }
-                    if isinstance(exc, TimeoutError):
-                        last_error = {
-                            "ok": False,
-                            "mode": policy.mode,
-                            "route": route_label,
-                            "latencyMs": None,
-                            "status": None,
-                            "errorCode": "timeout",
-                            "message": t("Connection timed out via {route}.", route=route.proxy or t("direct connection")),
-                        }
-                    else:
-                        last_error = {
-                            "ok": False,
-                            "mode": policy.mode,
-                            "route": route_label,
-                            "latencyMs": None,
-                            "status": None,
-                            "errorCode": "network_error",
-                            "message": t("Connection failed via {route}.", route=route.proxy or t("direct connection")),
-                        }
-        return last_error or {
-            "ok": False,
-            "mode": policy.mode,
-            "route": None,
-            "latencyMs": None,
-            "status": None,
-            "errorCode": "network_error",
-            "message": t("Connection failed."),
-        }
 
     def settings_changed(self, module: str, workspace_id: str, keys: list[str]) -> None:
         # Module processes follow the setting themselves; a process started from now on starts in it.
@@ -572,17 +675,29 @@ class Host:
         self.stall = stall.watch("host")
         await asyncio.to_thread(self.calls.sweep)
         await self.notifications.start()
+        await self.signals.start()
+        await self._start_signal_server()
+        self.migration.cleanup_stale_dirs()
+        self.catalog.recover_incomplete_operations()
+        self.catalog.discover()
+        self.mcp.refresh_instructions()
+        for skipped, reason in self.catalog.skipped.items():
+            log.warning("Module %s is not loaded: %s", skipped, reason.problem)
+        await self.supervisor.listen()
+        if self.migration.has_pending_import():
+            await self.migration.finalize_pending_import()
+        else:
+            await self._start_configured_modules()
         if self.config.desktop:
             from .desktop_effects import DesktopEffects
             self.desktop = DesktopEffects(self, self.config.data_dir)
             self.desktop.start()
             # Only the desktop app looks for a newer version by itself (the installed TALYX always runs as it).
             self.update_checks = asyncio.create_task(self.updates.run())
-        self.catalog.discover()
-        self.mcp.refresh_instructions()
-        for skipped, reason in self.catalog.skipped.items():
-            log.warning("Module %s is not loaded: %s", skipped, reason.problem)
-        await self.supervisor.listen()
+            self.module_update_checks = asyncio.create_task(self._startup_module_update_check())
+        self.collector = memory.settle(lambda: bool(self.router.calls))
+
+    async def _start_configured_modules(self) -> None:
         for item in self.catalog.modules.values():
             if item.enabled and (self.config.only is None or item.id in self.config.only):
                 try:
@@ -595,7 +710,6 @@ class Host:
                     log.error("Module %s cannot start: %s", item.id, exc.message)
                     continue
                 await self.start_module(item)
-        self.collector = memory.settle(lambda: bool(self.router.calls))
 
     async def start_module(self, item: catalog_module.Installed) -> ModuleProcess:
         if not item.manifest.get("entries", {}).get("backend"):
@@ -614,43 +728,31 @@ class Host:
     async def prepare_environment(self, item: catalog_module.Installed) -> None:
         """A module needing extra packages gets its own environment on top of TALYX's; when it cannot be built the
         module does not start and says what is missing (it never falls back to another environment)."""
-        folder = self.catalog.environments_root / item.id
-        python = self.catalog.environment_python(item)
-        requirements = item.manifest["python"]["requirements"]
-        item.environment_problem = None
-        if not python.exists():
-            done = await asyncio.to_thread(subprocess.run, ["uv", "venv", "--python", sys.executable, str(folder)],
-                                           env=await asyncio.to_thread(uv_environment), capture_output=True, text=True,
-                                           encoding="utf-8", errors="replace")
-            if done.returncode != 0:
-                item.environment_problem = f"Its Python environment could not be created:\n{done.stderr[-3000:]}"
-                return
-            # TALYX's own packages come after the module's: what it installs wins, the rest is shared.
-            found = await asyncio.to_thread(subprocess.run, [str(python), "-X", "utf8", "-c", "import sysconfig; "
-                                                             "print(sysconfig.get_path('purelib'))"],
-                                            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
-            shared = [sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
-            await asyncio.to_thread((Path(found.stdout.strip()) / "talyx-platform.pth").write_text,
-                                    "".join(f"import site; site.addsitedir({path!r})\n"
-                                            for path in dict.fromkeys(shared)), encoding="utf-8")
-        done = await asyncio.to_thread(subprocess.run, ["uv", "pip", "install", "--python", str(python),
-                                                        *requirements], env=await asyncio.to_thread(uv_environment),
-                                       capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if done.returncode != 0:
-            item.environment_problem = ("Its packages could not be installed (" + ", ".join(requirements) + "):\n"
-                                        + done.stderr[-3000:])
+        requirements = list(item.manifest["python"]["requirements"])
+        python, problem = await module_lifecycle.ensure_environment_for(self, item.id, requirements)
+        item.environment_problem = problem
+        if problem is None:
+            item.python = str(python)
+
+    async def _startup_module_update_check(self) -> None:
+        await asyncio.sleep(15.0)
+        if not self.updates.enabled():
+            return
+        await self.check_module_updates(silent=True)
 
     async def close(self) -> None:
+        self._closing = True
         memory.restore(getattr(self, "collector", None))
-        for task in (self.update_checks, self.updates.checking, self.updates.downloading):
+        for task in (self.update_checks, self.module_update_checks, self.updates.checking, self.updates.downloading):
             if task is not None and not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+        self.staging.clear_all()
+        self.migration.close()
         self.router.end_streams("platform.", ContractError("unavailable", t("TALYX is closing")))
-        await self.supervisor.stop_all()
-        await self.calls.written()
-        await self.notifications.close()
+        await self.platform.close_tasks()
+        await self.stop_runtime_services()
         if self.desktop is not None:
             await self.desktop.close()
 
@@ -761,6 +863,15 @@ class Host:
 
     # ── modules ──────────────────────────────────────────────────────────
 
+    def _module_lock(self, module_id: str) -> asyncio.Lock:
+        lock = self._module_locks.get(module_id)
+        if lock is None:
+            lock = self._module_locks[module_id] = asyncio.Lock()
+        return lock
+
+    def redact_log_text(self, module_id: str, text: str) -> str:
+        return redact_text(text, self.secrets.known_values(module_id, "platform"))
+
     def contracts(self) -> list[tuple[str, dict]]:
         return [("platform", self.platform_contract)] + [(item.id, item.contract)
                                                           for item in self.catalog.modules.values() if item.enabled]
@@ -792,31 +903,33 @@ class Host:
                  "contract": self.platform_contract, "assetBase": "/api/platform/files/"}]
 
     async def enable(self, module_id: str) -> dict:
-        item = self.catalog.get(module_id)
-        self.catalog.check_dependencies(module_id, item.requires, require_enabled=True)
-        if "ai" in item.manifest:
-            guide = await asyncio.to_thread(read_guide, item.directory, item.manifest["ai"]["guide"])
-            item.docs = await asyncio.to_thread(read_docs, item.directory, item.manifest["ai"].get("docs", []))
-            item.guide = guide
-        item.enabled = True
-        self.catalog.disabled.discard(module_id)
-        self.catalog.save_state()
-        if module_id not in self.supervisor.processes or self.supervisor.processes[module_id].state == "stopped":
-            await self.start_module(item)
-        self.modules_changed()
-        return self.module_state(item)
+        async with self._module_lock(module_id):
+            item = self.catalog.get(module_id)
+            self.catalog.check_dependencies(module_id, item.requires, require_enabled=True)
+            if "ai" in item.manifest:
+                guide = await asyncio.to_thread(read_guide, item.directory, item.manifest["ai"]["guide"])
+                item.docs = await asyncio.to_thread(read_docs, item.directory, item.manifest["ai"].get("docs", []))
+                item.guide = guide
+            item.enabled = True
+            self.catalog.disabled.discard(module_id)
+            self.catalog.save_state()
+            if module_id not in self.supervisor.processes or self.supervisor.processes[module_id].state == "stopped":
+                await self.start_module(item)
+            self.modules_changed()
+            return self.module_state(item)
 
     async def disable(self, module_id: str) -> dict:
-        item = self.catalog.get(module_id)
-        dependents = self.catalog.dependents(module_id)
-        if dependents:
-            raise ContractError("conflict", t("{value} cannot work without {module_id}", value=', '.join(dependents), module_id=module_id))
-        await self.stop_module(module_id, "disable")
-        item.enabled = False
-        self.catalog.disabled.add(module_id)
-        self.catalog.save_state()
-        self.modules_changed()
-        return self.module_state(item)
+        async with self._module_lock(module_id):
+            item = self.catalog.get(module_id)
+            dependents = self.catalog.dependents(module_id)
+            if dependents:
+                raise ContractError("conflict", t("{value} cannot work without {module_id}", value=', '.join(dependents), module_id=module_id))
+            await self.stop_module(module_id, "disable")
+            item.enabled = False
+            self.catalog.disabled.add(module_id)
+            self.catalog.save_state()
+            self.modules_changed()
+            return self.module_state(item)
 
     async def stop_module(self, module_id: str, reason: str) -> None:
         # Workspace frames can hold unsaved documents in another module's embedded views too.
@@ -838,61 +951,62 @@ class Host:
         """Regenerate the contract from the code, then restart only this module; other modules keep running. The
         environment its manifest asks for now is prepared first, and the contract is generated in it: the code that
         declares the module imports what the module runs with."""
-        if failed := self.catalog.skipped.get(module_id):
-            try:
-                fresh = self.catalog.load(failed.directory, failed.source)
-                self.catalog.register(fresh)
-            except ContractError as exc:
-                failed.problem = exc.message
+        async with self._module_lock(module_id):
+            if failed := self.catalog.skipped.get(module_id):
+                try:
+                    fresh = self.catalog.load(failed.directory, failed.source)
+                    self.catalog.register(fresh)
+                except ContractError as exc:
+                    failed.problem = exc.message
+                    self.modules_changed()
+                    raise
+                if fresh.enabled:
+                    await self.start_module(fresh)
                 self.modules_changed()
+                return self.module_state(fresh)
+            item = self.catalog.get(module_id)
+            staged = dataclasses.replace(item, manifest=catalog_module.read_manifest(item.directory), python=sys.executable,
+                                         environment_problem=None)
+            self.catalog.check_dependencies(module_id, staged.manifest.get("requires", {}), require_enabled=item.enabled)
+            stopped_early = False
+            try:
+                if staged.manifest.get("python", {}).get("requirements"):
+                    # Stop the running process first so Windows releases any loaded .pyd/.dll locks before uv installs.
+                    await self.stop_module(module_id, "reload")
+                    stopped_early = True
+                    staged.python = str(self.catalog.environment_python(staged))
+                    await self.prepare_environment(staged)
+                    if staged.environment_problem:
+                        raise ContractError("invalid_module", staged.environment_problem)
+                done = await asyncio.create_subprocess_exec(
+                    staged.python, "-B", "-X", "utf8", str(self.config.platform_root / "scripts/contracts/generate.py"), "--module-dir",
+                    str(item.directory), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                    env=self._child_env(item))
+                output, _ = await done.communicate()
+                if done.returncode != 0:
+                    raw = output.decode("utf-8", "replace")[-3000:].strip()
+                    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+                    summary = lines[-1] if lines else "contract generation failed"
+                    raise ContractError("invalid_module", t("Its contract could not be generated: {summary}", summary=summary), {"output": raw})
+                fresh = self.catalog.load(item.directory, item.source)
+            except ContractError as exc:
+                if stopped_early and item.enabled:
+                    backend_entry = item.manifest.get("entries", {}).get("backend")
+                    if backend_entry:
+                        failed_proc = ModuleProcess(
+                            self.supervisor, item.id, item.directory, item.package, backend_entry, item.contract, staged.python
+                        )
+                        failed_proc.state, failed_proc.problem = "failed", exc.message
+                        self.supervisor.add(failed_proc)
+                    self.modules_changed()
                 raise
+            if not stopped_early:
+                await self.stop_module(module_id, "reload")
+            self.catalog.modules[module_id] = fresh
             if fresh.enabled:
                 await self.start_module(fresh)
             self.modules_changed()
             return self.module_state(fresh)
-        item = self.catalog.get(module_id)
-        staged = dataclasses.replace(item, manifest=catalog_module.read_manifest(item.directory), python=sys.executable,
-                                     environment_problem=None)
-        self.catalog.check_dependencies(module_id, staged.manifest.get("requires", {}), require_enabled=item.enabled)
-        stopped_early = False
-        try:
-            if staged.manifest.get("python", {}).get("requirements"):
-                # Stop the running process first so Windows releases any loaded .pyd/.dll locks before uv installs.
-                await self.stop_module(module_id, "reload")
-                stopped_early = True
-                staged.python = str(self.catalog.environment_python(staged))
-                await self.prepare_environment(staged)
-                if staged.environment_problem:
-                    raise ContractError("invalid_module", staged.environment_problem)
-            done = await asyncio.create_subprocess_exec(
-                staged.python, "-B", "-X", "utf8", str(self.config.platform_root / "scripts/contracts/generate.py"), "--module-dir",
-                str(item.directory), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-                env=self._child_env(item))
-            output, _ = await done.communicate()
-            if done.returncode != 0:
-                raw = output.decode("utf-8", "replace")[-3000:].strip()
-                lines = [line.strip() for line in raw.splitlines() if line.strip()]
-                summary = lines[-1] if lines else "contract generation failed"
-                raise ContractError("invalid_module", t("Its contract could not be generated: {summary}", summary=summary), {"output": raw})
-            fresh = self.catalog.load(item.directory, item.source)
-        except ContractError as exc:
-            if stopped_early and item.enabled:
-                backend_entry = item.manifest.get("entries", {}).get("backend")
-                if backend_entry:
-                    failed_proc = ModuleProcess(
-                        self.supervisor, item.id, item.directory, item.package, backend_entry, item.contract, staged.python
-                    )
-                    failed_proc.state, failed_proc.problem = "failed", exc.message
-                    self.supervisor.add(failed_proc)
-                self.modules_changed()
-            raise
-        if not stopped_early:
-            await self.stop_module(module_id, "reload")
-        self.catalog.modules[module_id] = fresh
-        if fresh.enabled:
-            await self.start_module(fresh)
-        self.modules_changed()
-        return self.module_state(fresh)
 
     def _child_env(self, item: catalog_module.Installed) -> dict:
         import os
@@ -900,29 +1014,68 @@ class Host:
         return {**os.environ, "PYTHONPATH": os.pathsep.join([str(root), str(root / "sdk"),
                                                              str(item.directory.parents[item.package.count(".")])])}
 
-    async def install(self, path: str) -> dict:
-        item = await asyncio.to_thread(self.catalog.install, Path(path))
-        await self.start_module(item)
-        self.modules_changed()
-        return self.module_state(item)
+    async def inspect_source(self, source: str) -> dict:
+        return await module_lifecycle.inspect_source(self, source)
+
+    async def install(self, path: str | None = None, *, staging_token: str | None = None, source_kind: str = "local") -> dict:
+        return await module_lifecycle.install_module(self, path=path, staging_token=staging_token, source_kind=source_kind)
+
+    async def upgrade(
+        self,
+        path: str | None = None,
+        *,
+        staging_token: str | None = None,
+        source_kind: str = "local",
+        allow_downgrade: bool = False,
+        expected_id: str | None = None,
+    ) -> dict:
+        return await module_lifecycle.upgrade_module(
+            self,
+            path=path,
+            staging_token=staging_token,
+            source_kind=source_kind,
+            allow_downgrade=allow_downgrade,
+            expected_id=expected_id,
+        )
+
+    def module_sources_list(self) -> list[dict]:
+        return module_lifecycle.list_module_sources(self)
+
+    async def check_module_updates(self, module_id: str | None = None, *, silent: bool = False) -> dict:
+        return await module_lifecycle.check_module_updates(self, module_id=module_id, silent=silent)
+
+    async def generate_contract(self, path: str) -> dict:
+        return await module_lifecycle.generate_contract_for_dir(self, Path(path))
+
+    def module_logs(self, module_id: str, *, tail: int = 200, max_chars: int = 12_000) -> dict:
+        return module_lifecycle.read_module_logs(self, module_id, tail=tail, max_chars=max_chars)
+
+    def trust_state(self) -> dict:
+        return {"thirdPartyWarningAccepted": self.catalog.third_party_warning_accepted}
+
+    def accept_third_party_warning(self) -> dict:
+        self.catalog.accept_third_party_warning()
+        return self.trust_state()
 
     async def uninstall(self, module_id: str) -> None:
-        if failed := self.catalog.skipped.get(module_id):
-            if failed.source != "installed":
-                raise ContractError("permission_denied", t("{name} comes with TALYX and cannot be uninstalled", name=failed.name))
-            await asyncio.to_thread(catalog_module.remove_code, failed.directory, failed.name)
-            del self.catalog.skipped[module_id]
+        async with self._module_lock(module_id):
+            if failed := self.catalog.skipped.get(module_id):
+                if failed.source != "installed":
+                    raise ContractError("permission_denied", t("{name} comes with TALYX and cannot be uninstalled", name=failed.name))
+                await asyncio.to_thread(catalog_module.remove_code, failed.directory, failed.name)
+                del self.catalog.skipped[module_id]
+                self.modules_changed()
+                return
+            item = self.catalog.get(module_id)
+            if item.source != "installed":
+                raise ContractError("permission_denied", t("{module_id} comes with TALYX and cannot be uninstalled", module_id=module_id))
+            dependents = self.catalog.dependents(module_id)
+            if dependents:
+                raise ContractError("conflict", t("{value} cannot work without {module_id}", value=', '.join(dependents), module_id=module_id))
+            await self.stop_module(module_id, "uninstall")
+            await asyncio.to_thread(self.catalog.uninstall, module_id)
+            self.module_sources.remove(module_id)
             self.modules_changed()
-            return
-        item = self.catalog.get(module_id)
-        if item.source != "installed":
-            raise ContractError("permission_denied", t("{module_id} comes with TALYX and cannot be uninstalled", module_id=module_id))
-        dependents = self.catalog.dependents(module_id)
-        if dependents:
-            raise ContractError("conflict", t("{value} cannot work without {module_id}", value=', '.join(dependents), module_id=module_id))
-        await self.stop_module(module_id, "uninstall")
-        await asyncio.to_thread(self.catalog.uninstall, module_id)
-        self.modules_changed()
 
     async def module_changes(self):
         queue: asyncio.Queue = asyncio.Queue()
@@ -981,6 +1134,9 @@ class Host:
             self.tasks.end(process.module_id, envelope["task"], wire.decode(body) if body else None, envelope.get("err"))
 
     def cancel_task(self, module_id: str, task_id: str) -> None:
+        if module_id == "platform":
+            self.platform.cancel_task(task_id)
+            return
         process = self.supervisor.processes.get(module_id)
         if process is not None and process.endpoint is not None:
             process.endpoint.deliver({"t": "cancel", "id": task_id})
@@ -1004,14 +1160,14 @@ class Host:
         finally:
             self.activity_listeners.discard(queue)
 
-    async def _ask_module(self, process: ModuleProcess, envelope: dict, seconds: float):
+    async def _ask_module(self, process: ModuleProcess, envelope: dict, seconds: float, body: bytes = b""):
         """Ask a running module to perform one declared hook or stop its work, and await its reply."""
         if process.endpoint is None:
             raise ContractError("unavailable", t("{module_id} is not running", module_id=process.module_id))
         request_id = f"s{secrets.token_hex(6)}"
         future = asyncio.get_running_loop().create_future()
         self.asked[request_id] = (process, future)
-        process.endpoint.deliver({**envelope, "id": request_id})
+        process.endpoint.deliver({**envelope, "id": request_id}, body)
         try:
             return await asyncio.wait_for(future, seconds)
         finally:

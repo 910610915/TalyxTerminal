@@ -27,10 +27,11 @@ from typing import Any
 
 from talyx_sdk.i18n import mark, t
 
-from vocabulary.identity import timeframe_nanoseconds
+from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
 from vocabulary.instruments import ASSET_CLASSES, MarketInstrument
 
-from . import bars
+from . import bars, derived
+from . import research as research_mod
 from .common import DAY_NS, MarketError, now_ns
 from .identity import ADJUSTMENT_MARKETS
 from .network import localize_problem
@@ -47,6 +48,13 @@ SAMPLES = {
     "CN": ("600519.SH", "XSHG"),
     "TW": ("2330.TW", "XTAI"),
     "FX": ("EURUSD=X", "24_7"),
+    "COIN": ("BTC", "24_7"),
+}
+INDEX_SAMPLES = {
+    "US": ("^GSPC", "XNYS"),
+    "CN": ("000300.SH", "XSHG"),
+    "HK": ("^HSI", "XHKG"),
+    "TW": ("^TWII", "XTAI"),
 }
 MARKET_KINDS = ("bars", "actions", "classification", "shares", "financials", "members", "listings")
 _VALID_MARKET_TYPES = frozenset({"spot", "swap", "future", "option", "cfd", "unknown"})
@@ -190,7 +198,9 @@ def sample_target(
             if market in SAMPLES:
                 code, calendar = SAMPLES[market]
                 code = sample or code
-                asset_class = asset_classes[0] if asset_classes else ("fx" if market == "FX" else "equity")
+                asset_class = asset_classes[0] if asset_classes else (
+                    "fx" if market == "FX" else ("crypto" if market == "COIN" else "equity")
+                )
                 market_type = market_types[0] if market_types else "spot"
                 return Target(
                     _synthetic_v2_instrument(
@@ -250,6 +260,131 @@ def sample_target(
                     return Target(catalog[0], [])
         return Target(_synthetic_v1_instrument(venue, scope, sample), [])
     return None
+
+
+def _derived_sample_target(
+    source_id: str,
+    row: dict,
+    metric: dict,
+    entry,
+    sample: str | None = None,
+    identity=None,
+) -> Target:
+    """Build a valid ``Target`` with ``key`` populated for testing a ``derived_value`` metric."""
+    key = metric["key"]
+    binding = metric.get("binding") or "instrument"
+    scope = row.get("scope") or {}
+    if binding == "global":
+        return Target(derived.global_instrument_wire(source_id, key), [], key=key)
+    if binding == "asset":
+        assets = metric.get("assets") or []
+        code = (sample or (assets[0] if assets else "BTC")).strip().upper()
+        acs = metric.get("assetClasses") or _scope_asset_classes(scope) or ["crypto"]
+        ac = acs[0]
+        if ac == "crypto":
+            venues = scope.get("venues") or []
+            venue = venues[0] if venues else "binance"
+            inst = _synthetic_v1_instrument(venue, {**scope, "assetClasses": ["crypto"]}, f"{code}/USDT")
+            return Target(inst, [], source_key=code, key=key)
+        base_target = sample_target(entry, sample or code, identity, coverage={"rows": [row]}, kind="derived_value")
+        if base_target is not None:
+            return Target(base_target.instrument, base_target.codes, source_key=code, key=key,
+                          environment=base_target.environment)
+        inst = _synthetic_v2_instrument("US", code, asset_class=ac, market_type="spot",
+                                        calendar_id="24_7", adjustment_eligible=False)
+        return Target(inst, [], source_key=code, key=key)
+    base_target = sample_target(entry, sample, identity, coverage={"rows": [row]}, kind="derived_value")
+    if base_target is not None:
+        return Target(base_target.instrument, base_target.codes, source_key=base_target.source_key, key=key,
+                      environment=base_target.environment)
+    acs = _scope_asset_classes(scope)
+    if acs == ["crypto"] or "crypto" in acs:
+        venues = scope.get("venues") or []
+        venue = venues[0] if venues else source_id
+        return Target(_synthetic_v1_instrument(venue, scope, sample), [], key=key)
+    markets = scope.get("markets") or []
+    market = markets[0] if markets else "US"
+    code = sample or SAMPLES.get(market, ("AAPL", "XNYS"))[0]
+    calendar = SAMPLES.get(market, ("AAPL", "XNYS"))[1]
+    ac = acs[0] if acs else "equity"
+    mt = (_scope_market_types(scope) or ["spot"])[0]
+    return Target(
+        _synthetic_v2_instrument(
+            market,
+            code,
+            asset_class=ac,
+            market_type=mt,
+            calendar_id=calendar,
+            adjustment_eligible=(ac == "equity" and mt == "spot" and market in ADJUSTMENT_MARKETS),
+        ),
+        [],
+        key=key,
+    )
+
+
+def _research_sample_target(
+    source_id: str,
+    row: dict,
+    entry,
+    sample: str | None = None,
+    identity=None,
+) -> Target:
+    """Pick a sample target dynamically from a research coverage row's declared scope."""
+    kind = row["kind"]
+    scope = row.get("scope") or {}
+    if kind == "members":
+        if sample is None:
+            declared = getattr(entry.source, "indices", lambda _sid: [])(source_id)
+            if declared and isinstance(declared[0], dict) and isinstance(declared[0].get("index"), dict):
+                return Target(declared[0]["index"], [])
+        markets = list(scope.get("markets") or ())
+        chosen_market = next((m for m in markets if m in INDEX_SAMPLES), markets[0] if markets else "US")
+        default_code, calendar = INDEX_SAMPLES.get(chosen_market, (f"^{chosen_market}", "24_7"))
+        return Target(
+            _synthetic_v2_instrument(
+                chosen_market,
+                sample or default_code,
+                asset_class="index",
+                market_type="spot",
+                calendar_id=calendar,
+                adjustment_eligible=False,
+            ),
+            [],
+        )
+    target = sample_target(entry, sample, identity, coverage={"rows": [row]}, kind=kind)
+    if target is not None:
+        return target
+    markets = list(scope.get("markets") or ())
+    acs = _scope_asset_classes(scope)
+    mts = _scope_market_types(scope)
+    if markets:
+        market = markets[0]
+        ac = acs[0] if acs else "equity"
+        mt = mts[0] if mts else "spot"
+        return Target(
+            _synthetic_v2_instrument(
+                market,
+                sample or "TEST",
+                asset_class=ac,
+                market_type=mt,
+                calendar_id="24_7",
+                adjustment_eligible=False,
+            ),
+            [],
+        )
+    if acs and acs[0] == "crypto":
+        return Target(_synthetic_v1_instrument(source_id, scope, sample), [])
+    return Target(
+        _synthetic_v2_instrument(
+            "US",
+            sample or "AAPL",
+            asset_class=acs[0] if acs else "equity",
+            market_type=mts[0] if mts else "spot",
+            calendar_id="XNYS",
+            adjustment_eligible=(not acs or acs[0] == "equity"),
+        ),
+        [],
+    )
 
 
 def unreachable_of(exc: BaseException) -> tuple[str | None, int | None]:
@@ -467,6 +602,12 @@ class SourceAdmin:
                 entry.problem = None
                 entry.failed = None
                 self.market.board.clear_source_errors(source_id)
+                if self.market.sessions is not None:
+                    self.market.sessions.fail_aux_source(
+                        source_id,
+                        "source_unavailable",
+                        t("Data source {source} was disabled", source=source_id),
+                    )
             else:
                 await self.registry.refresh(source_id)
                 if entry.source.supports("catalog"):
@@ -587,15 +728,81 @@ class SourceAdmin:
         result["passed"] = 1
         return result
 
+    async def _resolve_sample_target(
+        self,
+        source_id: str,
+        entry,
+        coverage: dict,
+        *,
+        kind: str | None = None,
+        sample: str | None = None,
+        catalog_cache: dict[str, list[dict]] | None = None,
+    ) -> Target | None:
+        target = sample_target(entry, sample, self.market.identity, coverage=coverage, kind=kind)
+        if target is None or sample is not None or not entry.source.supports("catalog"):
+            return target
+        inst = target.instrument
+        if inst.get("identityVersion") != 1:
+            return target
+        venue = str(inst.get("venueId") or "")
+        if not venue:
+            return target
+        if self.market.identity.catalog_page(
+            venue, kinds=("contract",), asset_classes=None, market_types=None, include_inactive=False, after=None, limit=1,
+        ):
+            return target
+        cache = catalog_cache if catalog_cache is not None else {}
+        if venue not in cache:
+            try:
+                candidates, _ = await asyncio.wait_for(
+                    entry.source.catalog(source_id, {"venues": [venue]}, "production", None),
+                    TEST_SECONDS,
+                )
+            except (TimeoutError, MarketError):
+                candidates = []
+            cache[venue] = [
+                c["instrument"] for c in (candidates or ())
+                if isinstance(c, dict) and c.get("type") == "contract" and isinstance(c.get("instrument"), dict)
+            ]
+        contracts = cache[venue]
+        if not contracts:
+            return target
+        wanted_ac = inst.get("assetClass")
+        wanted_mt = inst.get("marketType")
+        picked = next(
+            (c for c in contracts if (not wanted_ac or c.get("assetClass") == wanted_ac)
+             and (not wanted_mt or c.get("marketType") == wanted_mt)),
+            contracts[0],
+        )
+        try:
+            real_wire = MarketInstrument(
+                identityVersion=1,
+                **{k: v for k, v in picked.items() if k != "instrumentId"},
+            ).wire_dict()
+        except (TypeError, ValueError):
+            return target
+        return Target(real_wire, [])
+
     async def _sample(self, source_id: str, entry) -> Any:
         source = entry.source
         custom = getattr(source, "probe", None)
         if custom is not None:
             return await custom(source_id)
-        if "history" in entry.descriptor["supports"]:
-            coverage = entry.coverage or await source.describe(source_id)
-            target = sample_target(entry, identity=self.market.identity, coverage=coverage)
-            period_rows = [r for r in (coverage.get("rows") or ()) if r.get("periods")]
+        supports = entry.descriptor["supports"]
+        coverage = None
+        catalog_cache: dict[str, list[dict]] = {}
+
+        async def _cov() -> dict:
+            nonlocal coverage
+            if coverage is None:
+                coverage = entry.coverage or await source.describe(source_id)
+            return coverage
+
+        if "history" in supports:
+            cov = await _cov()
+            rows = cov.get("rows") or []
+            period_rows = [r for r in rows if r.get("kind") != "derived_value" and r.get("periods")]
+            target = await self._resolve_sample_target(source_id, entry, cov, catalog_cache=catalog_cache)
             row = (
                 next((r for r in period_rows if _in_scope(r.get("scope") or {}, target.instrument)), None)
                 if target is not None
@@ -605,41 +812,41 @@ class SourceAdmin:
                 timeframe = row["periods"][-1]["timeframe"]
                 now = now_ns()
                 return await source.history(source_id, target, row["kind"], timeframe, "last", now - 10 * DAY_NS, now)
-        if "catalog" in entry.descriptor["supports"]:
-            coverage = entry.coverage or await source.describe(source_id)
-            rows = coverage.get("rows") or []
+            derived_row = next((r for r in rows if r.get("kind") == "derived_value" and r.get("metrics")), None)
+            if derived_row is not None:
+                metric = derived_row["metrics"][0]
+                d_target = _derived_sample_target(source_id, derived_row, metric, entry, None, self.market.identity)
+                m_periods = derived.metric_periods(derived_row, metric)
+                timeframe = m_periods[-1]["timeframe"] if m_periods else None
+                now = now_ns()
+                span = 365 * DAY_NS if timeframe in ("1mo", "1y") else 10 * DAY_NS
+                return await source.history(source_id, d_target, "derived_value", timeframe, "last", now - span, now)
+        if "quotes" in supports:
+            cov = await _cov()
+            q_target = await self._resolve_sample_target(source_id, entry, cov, kind="quotes", catalog_cache=catalog_cache)
+            if q_target is not None:
+                return await source.quotes(source_id, [q_target], "rolling_24h")
+        if "catalog" in supports:
+            cov = await _cov()
+            rows = cov.get("rows") or []
             scope = (rows[0].get("scope") or {}) if rows else {}
             return await source.catalog(source_id, scope, "production", None)
-        if "research" in entry.descriptor["supports"]:
-            coverage = entry.coverage or await source.describe(source_id)
-            row = next((r for r in coverage.get("rows") or ()), None)
+        if "research" in supports:
+            cov = await _cov()
+            rows = cov.get("rows") or []
+            row = next(
+                (r for r in rows if r.get("kind") in research_mod.STORED or r.get("kind") in research_mod.KINDS),
+                rows[0] if rows else None,
+            )
             if row is not None:
-                kind = row["kind"]
-                if kind == "members":
-                    target = Target(
-                        _synthetic_v2_instrument(
-                            "US",
-                            "^GSPC",
-                            asset_class="index",
-                            market_type="spot",
-                            calendar_id="XNYS",
-                            adjustment_eligible=False,
-                        ),
-                        [],
-                    )
-                else:
-                    target = Target(
-                        _synthetic_v2_instrument(
-                            "US",
-                            "AAPL",
-                            asset_class="equity",
-                            market_type="spot",
-                            calendar_id="XNYS",
-                            adjustment_eligible=True,
-                        ),
-                        [],
-                    )
-                return await source.research(source_id, target, kind)
+                target = _research_sample_target(source_id, row, entry, None, self.market.identity)
+                returned = await source.research(source_id, target, row["kind"])
+                return research_mod.validate_research_rows(
+                    row["kind"],
+                    returned,
+                    source_id=source_id,
+                    strict_columns=isinstance(source, ExtensionSource),
+                )
         return await source.describe(source_id)
 
     async def test_all(self) -> list[dict]:
@@ -685,95 +892,293 @@ class SourceAdmin:
         rows = coverage.get("rows") or []
         check("describe", bool(rows) and all("scope" in r and "kind" in r and "live" in r for r in rows),
               "describe() must give rows with scope, kind and live")
-        periods = [(r["kind"], p) for r in rows for p in (r.get("periods") or ()) if r["kind"] == "bars"]
-        check("periods", all(timeframe_nanoseconds(p["timeframe"]) for _k, p in periods),
-              "every period needs a known timeframe")
-        target = sample_target(entry, sample, self.market.identity, coverage=coverage, kind="bars")
-        if getattr(source, "usage_billed", False) or target is None or not periods or "history" not in entry.descriptor["supports"]:
+        derived_rows = [r for r in rows if r.get("kind") == "derived_value"]
+        if derived_rows:
+            derived_err = ""
+            for d_row in derived_rows:
+                errs = derived.validate_derived_coverage_row(source_id, d_row)
+                if errs:
+                    derived_err = "; ".join(errs)
+                    break
+            check("derived_metrics", not derived_err, derived_err)
+        bar_periods = [(r["kind"], p) for r in rows for p in (r.get("periods") or ()) if r["kind"] == "bars"]
+        derived_tfs: list[str] = []
+        derived_periods_valid = True
+        for r in derived_rows:
+            for m in (r.get("metrics") or ()):
+                try:
+                    for p in derived.metric_periods(r, m):
+                        derived_tfs.append(p["timeframe"])
+                except ValueError:
+                    derived_periods_valid = False
+
+        def _valid_derived_tf(tf: str) -> bool:
+            try:
+                normalize_timeframe(tf)
+                return True
+            except ValueError:
+                return False
+
+        check(
+            "periods",
+            derived_periods_valid
+            and all(timeframe_nanoseconds(p["timeframe"]) for _k, p in bar_periods)
+            and all(_valid_derived_tf(tf) for tf in derived_tfs),
+            "every period needs a known timeframe",
+        )
+        supports = entry.descriptor["supports"]
+        usage_billed = bool(getattr(source, "usage_billed", False))
+        catalog_cache: dict[str, list[dict]] = {}
+        target = await self._resolve_sample_target(
+            source_id, entry, coverage, kind="bars", sample=sample, catalog_cache=catalog_cache,
+        )
+        testable_derived = [r for r in derived_rows if r.get("metrics")]
+        quotes_rows = [r for r in rows if r.get("kind") == "quotes"]
+        research_rows = [
+            r for r in rows if r.get("kind") in research_mod.STORED or r.get("kind") in research_mod.KINDS
+        ]
+
+        ran_any = False
+        if not usage_billed and target is not None and bar_periods and "history" in supports:
+            matching_periods = [
+                (r["kind"], p)
+                for r in rows
+                if r["kind"] == "bars" and _in_scope(r.get("scope") or {}, target.instrument)
+                for p in (r.get("periods") or ())
+            ]
+            kind, period = min(matching_periods or bar_periods, key=lambda item: timeframe_nanoseconds(item[1]["timeframe"]))
+            timeframe = period["timeframe"]
+            step = timeframe_nanoseconds(timeframe)
+            now = now_ns()
+            rows_per_request = int(period.get("requestRows") or 1000)
+            span = min(2 * rows_per_request * step + 3 * DAY_NS, 30 * DAY_NS)
+            start = max(now - span, depth_start(period["depth"], now))
             try:
                 started = time.perf_counter()
-                await asyncio.wait_for(self._sample(source_id, entry), TEST_SECONDS)
+                first = await asyncio.wait_for(source.history(source_id, target, kind, timeframe, "last", start, now),
+                                               TEST_SECONDS)
                 latencies.append(time.perf_counter() - started)
             except (TimeoutError, MarketError) as exc:
                 self._record_probe_error(source_id, entry, exc)
                 reason, status = unreachable_of(exc)
                 result.update(unreachable=reason, httpStatus=status)
                 if reason is None:
-                    check("sample", False, f"sample check failed: {getattr(exc, 'message', exc)}")
+                    check("history", False, f"sample history failed: {getattr(exc, 'message', exc)}")
+                return result
+            entry.rejected = None
+            entry.problem = None
+            self.registry.reached(source_id)
+            ran_any = True
+            columns = first.columns
+            times = columns.get("time") if columns else None
+            has_rows = times is not None and len(times) > 0
+            check("columns", all(name in columns for name in ("time", "close_time", "open", "high", "low", "close",
+                                                              "volume")), "history must give time, close_time, OHLCV")
+            if has_rows:
+                values = [int(t) for t in times]
+                check("order", all(a < b for a, b in zip(values, values[1:], strict=False)),
+                      "times must increase without repeats")
+                nanoseconds = min(values) > 10**17
+                check("time_unit", nanoseconds and int(columns["close_time"][0]) > values[0],
+                      f"times must be UTC nanoseconds (first {values[0]}); closeTime after time")
+                if nanoseconds:  # a window check on misread times would only repeat the unit failure
+                    check("window", min(values) >= start and max(values) < now, "rows must lie inside the asked window")
+            if first.next is not None:
+                try:
+                    second = await asyncio.wait_for(
+                        source.history(source_id, target, kind, timeframe, "last", int(first.next), now), TEST_SECONDS)
+                    second_times = second.columns.get("time") if second.columns else None
+                    later = [int(t) for t in second_times] if second_times is not None else []
+                    earlier = [int(t) for t in times] if has_rows else []
+                    overlap = bool(later and earlier and min(later) <= max(earlier))
+                    check("paging", not overlap and (not later or min(later) >= int(first.next)),
+                          "the next page repeats rows of the previous one" if overlap
+                          else "the next page starts before the continuation point")
+                except (TimeoutError, MarketError) as exc:
+                    check("paging", False, f"the next page failed: {getattr(exc, 'message', exc)}")
+            unknown = _unknown_target(target)
+            try:
+                empty = await asyncio.wait_for(source.history(source_id, unknown, kind, timeframe, "last", start, now),
+                                               TEST_SECONDS)
+                check("errors", not bars.length(empty.columns), "an unknown code must give no rows or not_found")
+            except MarketError:
+                check("errors", True)
+            except TimeoutError:
+                check("errors", False, "an unknown code did not answer in time")
+            except Exception as exc:  # noqa: BLE001 - a source must answer with a Market error code
+                check("errors", False, f"an unknown code raised {type(exc).__name__} instead of a Market error code")
+
+        def fail_probe(check_name: str, label: str, exc: BaseException) -> bool:
+            """Record a probe exception; return True if this was the first probe and _checks should return early."""
+            self._record_probe_error(source_id, entry, exc)
+            reason, status = unreachable_of(exc)
+            if not ran_any:
+                result.update(unreachable=reason, httpStatus=status)
+                if reason is None:
+                    check(check_name, False, f"{label}: {getattr(exc, 'message', exc)}")
+                return True
+            check(check_name, False, f"{label}: {getattr(exc, 'message', exc)}")
+            return False
+
+        if not usage_billed and testable_derived and "history" in supports:
+            abort, ran_any = await self._probe_derived_value(
+                source_id, entry, testable_derived[0], sample, check, latencies, fail_probe, ran_any,
+            )
+            if abort:
+                return result
+
+        if not usage_billed and "quotes" in supports and quotes_rows and (not ran_any or isinstance(source, ExtensionSource)):
+            abort, ran_any = await self._probe_quotes(
+                source_id, entry, quotes_rows, sample, check, latencies, fail_probe, ran_any, catalog_cache,
+            )
+            if abort:
+                return result
+
+        if not usage_billed and "research" in supports and research_rows and (not ran_any or isinstance(source, ExtensionSource)):
+            abort, ran_any = await self._probe_research(
+                source_id, entry, research_rows[0], sample, check, latencies, fail_probe, ran_any,
+            )
+            if abort:
+                return result
+
+        if not ran_any:
+            try:
+                started = time.perf_counter()
+                await asyncio.wait_for(self._sample(source_id, entry), TEST_SECONDS)
+                latencies.append(time.perf_counter() - started)
+            except (TimeoutError, MarketError) as exc:
+                fail_probe("sample", "sample check failed", exc)
                 return result
             entry.rejected = None
             entry.problem = None
             self.registry.reached(source_id)
             result["latencyMs"] = int(1000 * latencies[-1])
             return result
-        matching_periods = [
-            (r["kind"], p)
-            for r in rows
-            if r["kind"] == "bars" and _in_scope(r.get("scope") or {}, target.instrument)
-            for p in (r.get("periods") or ())
-        ]
-        kind, period = min(matching_periods or periods, key=lambda item: timeframe_nanoseconds(item[1]["timeframe"]))
-        timeframe = period["timeframe"]
-        step = timeframe_nanoseconds(timeframe)
+
+        result["latencyMs"] = int(1000 * sorted(latencies)[len(latencies) // 2])
+        return result
+
+    async def _probe_derived_value(
+        self, source_id: str, entry, d_row: dict, sample: str | None,
+        check, latencies: list[float], fail_probe, ran_any: bool,
+    ) -> tuple[bool, bool]:
+        import numpy as np
+
+        metric = d_row["metrics"][0]
+        d_target = _derived_sample_target(source_id, d_row, metric, entry, sample, self.market.identity)
+        try:
+            m_periods = derived.metric_periods(d_row, metric)
+        except ValueError:
+            m_periods = []
+        d_period = m_periods[0] if m_periods else None
+        d_tf = d_period["timeframe"] if d_period is not None else None
+        d_step = timeframe_nanoseconds(d_tf) if d_tf else None
         now = now_ns()
-        rows_per_request = int(period.get("requestRows") or 1000)
-        span = min(2 * rows_per_request * step + 3 * DAY_NS, 30 * DAY_NS)
-        start = max(now - span, depth_start(period["depth"], now))
+        if d_step is not None:
+            rpr = int((d_period or {}).get("requestRows") or 1000)
+            d_span = min(2 * rpr * d_step + 3 * DAY_NS, 30 * DAY_NS)
+        else:
+            d_span = 365 * DAY_NS
+        raw_depth = (d_period or {}).get("depth")
+        depth_floor = 0 if not raw_depth or raw_depth == "all" else depth_start(raw_depth, now)
+        d_start = max(now - d_span, depth_floor)
         try:
             started = time.perf_counter()
-            first = await asyncio.wait_for(source.history(source_id, target, kind, timeframe, "last", start, now),
-                                           TEST_SECONDS)
+            d_first = await asyncio.wait_for(
+                entry.source.history(source_id, d_target, "derived_value", d_tf, "last", d_start, now),
+                TEST_SECONDS,
+            )
             latencies.append(time.perf_counter() - started)
         except (TimeoutError, MarketError) as exc:
-            self._record_probe_error(source_id, entry, exc)
-            reason, status = unreachable_of(exc)
-            result.update(unreachable=reason, httpStatus=status)
-            if reason is None:
-                check("history", False, f"sample history failed: {getattr(exc, 'message', exc)}")
-            return result
+            return fail_probe("derived_history", "sample derived_value failed", exc), ran_any
+
         entry.rejected = None
         entry.problem = None
         self.registry.reached(source_id)
-        columns = first.columns
-        times = columns.get("time") if columns else None
-        has_rows = times is not None and len(times) > 0
-        check("columns", all(name in columns for name in ("time", "close_time", "open", "high", "low", "close",
-                                                          "volume")), "history must give time, close_time, OHLCV")
-        if has_rows:
-            values = [int(t) for t in times]
-            check("order", all(a < b for a, b in zip(values, values[1:], strict=False)),
-                  "times must increase without repeats")
-            nanoseconds = min(values) > 10**17
-            check("time_unit", nanoseconds and int(columns["close_time"][0]) > values[0],
-                  f"times must be UTC nanoseconds (first {values[0]}); closeTime after time")
-            if nanoseconds:  # a window check on misread times would only repeat the unit failure
-                check("window", min(values) >= start and max(values) < now, "rows must lie inside the asked window")
-        if first.next is not None:
+        d_cols = d_first.columns
+        d_times = d_cols.get("time") if d_cols else None
+        d_vals = d_cols.get("value") if d_cols else None
+        check("derived_columns", d_times is not None and d_vals is not None,
+              "derived_value history must give time and value columns")
+        if d_times is not None and d_vals is not None and len(d_times) > 0:
+            t_list = [int(v) for v in d_times]
+            check("derived_order", all(a < b for a, b in zip(t_list, t_list[1:], strict=False)),
+                  "derived_value times must strictly increase without repeats")
+            nanoseconds = min(t_list) > 10**17
+            check("derived_time_unit", nanoseconds,
+                  f"derived_value times must be UTC nanoseconds (first {t_list[0]})")
+            if nanoseconds:
+                check("derived_window", min(t_list) >= d_start and max(t_list) < now,
+                      "derived_value rows must lie inside the asked window")
+            arr = np.asarray(d_vals, dtype=np.float64)
+            check("derived_values", bool(np.isfinite(arr).all()),
+                  "derived_value values must be finite float64 (no NaN or Inf)")
+        if d_first.next is not None:
             try:
-                second = await asyncio.wait_for(
-                    source.history(source_id, target, kind, timeframe, "last", int(first.next), now), TEST_SECONDS)
-                second_times = second.columns.get("time") if second.columns else None
-                later = [int(t) for t in second_times] if second_times is not None else []
-                earlier = [int(t) for t in times] if has_rows else []
+                d_second = await asyncio.wait_for(
+                    entry.source.history(source_id, d_target, "derived_value", d_tf, "last", int(d_first.next), now),
+                    TEST_SECONDS,
+                )
+                s_times = d_second.columns.get("time") if d_second.columns else None
+                later = [int(v) for v in s_times] if s_times is not None else []
+                earlier = [int(v) for v in d_times] if d_times is not None and len(d_times) > 0 else []
                 overlap = bool(later and earlier and min(later) <= max(earlier))
-                check("paging", not overlap and (not later or min(later) >= int(first.next)),
-                      "the next page repeats rows of the previous one" if overlap
-                      else "the next page starts before the continuation point")
+                check("derived_paging", not overlap and (not later or min(later) >= int(d_first.next)),
+                      "the next derived_value page repeats rows" if overlap
+                      else "the next derived_value page starts before continuation point")
             except (TimeoutError, MarketError) as exc:
-                check("paging", False, f"the next page failed: {getattr(exc, 'message', exc)}")
-        unknown = _unknown_target(target)
+                check("derived_paging", False, f"the next derived_value page failed: {getattr(exc, 'message', exc)}")
+        return False, True
+
+    async def _probe_quotes(
+        self, source_id: str, entry, quotes_rows: list[dict], sample: str | None,
+        check, latencies: list[float], fail_probe, ran_any: bool,
+        catalog_cache: dict[str, list[dict]] | None = None,
+    ) -> tuple[bool, bool]:
+        q_target = await self._resolve_sample_target(
+            source_id, entry, {"rows": quotes_rows}, kind="quotes", sample=sample, catalog_cache=catalog_cache,
+        )
+        if q_target is None:
+            return False, ran_any
         try:
-            empty = await asyncio.wait_for(source.history(source_id, unknown, kind, timeframe, "last", start, now),
-                                           TEST_SECONDS)
-            check("errors", not bars.length(empty.columns), "an unknown code must give no rows or not_found")
-        except MarketError:
-            check("errors", True)
-        except TimeoutError:
-            check("errors", False, "an unknown code did not answer in time")
-        except Exception as exc:  # noqa: BLE001 - a source must answer with a Market error code
-            check("errors", False, f"an unknown code raised {type(exc).__name__} instead of a Market error code")
-        result["latencyMs"] = int(1000 * sorted(latencies)[len(latencies) // 2])
-        return result
+            started = time.perf_counter()
+            q_res = await asyncio.wait_for(entry.source.quotes(source_id, [q_target], "rolling_24h"), TEST_SECONDS)
+            latencies.append(time.perf_counter() - started)
+        except (TimeoutError, MarketError) as exc:
+            return fail_probe("quotes", "sample quotes failed", exc), ran_any
+        iid = q_target.instrument["instrumentId"]
+        q_item = q_res.get(iid) if isinstance(q_res, dict) else None
+        ok_quote = isinstance(q_item, dict) and (q_item.get("quote") is not None or q_item.get("problem") is not None)
+        check("quotes", ok_quote, "quotes() must return a quote or problem for the requested instrument")
+        if ok_quote:
+            entry.rejected = None
+            entry.problem = None
+            self.registry.reached(source_id)
+            return False, True
+        return False, ran_any
+
+    async def _probe_research(
+        self, source_id: str, entry, r_row: dict, sample: str | None,
+        check, latencies: list[float], fail_probe, ran_any: bool,
+    ) -> tuple[bool, bool]:
+        r_target = _research_sample_target(source_id, r_row, entry, sample, self.market.identity)
+        try:
+            started = time.perf_counter()
+            r_rows = await asyncio.wait_for(entry.source.research(source_id, r_target, r_row["kind"]), TEST_SECONDS)
+            latencies.append(time.perf_counter() - started)
+            research_mod.validate_research_rows(
+                r_row["kind"],
+                r_rows,
+                source_id=source_id,
+                strict_columns=isinstance(entry.source, ExtensionSource),
+            )
+        except (TimeoutError, MarketError) as exc:
+            return fail_probe("research", "sample research failed", exc), ran_any
+        entry.rejected = None
+        entry.problem = None
+        self.registry.reached(source_id)
+        check("research", True)
+        return False, True
 
     # ── switching ───────────────────────────────────────────────────────────
 

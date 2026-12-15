@@ -11,15 +11,19 @@ from uuid import uuid4
 
 import numpy as np
 import orjson
-import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from talyx_sdk.i18n import t
 
-from vocabulary.instruments import MarketInstrument, market_data_series, ohlcv_series
+from vocabulary.instruments import (
+    MarketInstrument,
+    derived_value_series,
+    market_data_series,
+    ohlcv_series,
+)
 
-from . import calendars
+from . import calendar_cache, calendars, derived
 from .common import MarketError, now_ns
 from .data import READ_REQUEST_LIMIT
 from .public_identity import PublicIdentity, fits, instant
@@ -36,22 +40,13 @@ def page_cursor(request):
 
 
 def iso(value):
-    return (
-        pd.Timestamp(int(value), unit="ns", tz="UTC").isoformat().replace("+00:00", "Z")
-        if value is not None
-        else None
-    )
+    return calendar_cache.utc_iso_ns(int(value)) if value is not None else None
 
 
 def local_day(value, calendar):
     if value is None:
         return None
-    return (
-        pd.Timestamp(int(value), unit="ns", tz="UTC")
-        .tz_convert(calendars.timezone(calendar))
-        .date()
-        .isoformat()
-    )
+    return calendar_cache.trading_day_iso_zoneinfo(calendars.timezone(calendar), int(value))
 
 
 def columns(names, units=None):
@@ -64,6 +59,13 @@ def make_series(record, request):
         invalid = {"adjustment", "anchor", "sessionScope", "priceBasis"}.intersection(request)
         if invalid:
             raise MarketError("invalid_input", t("{invalid} applies only to bars", invalid=', '.join(sorted(invalid))))
+        if request["data"] == "derived_value":
+            return derived_value_series(
+                model,
+                request["provider"],
+                request["key"],
+                timeframe=request.get("timeframe"),
+            )
         return market_data_series(model, request["data"], timeframe=request.get("timeframe"))
     adjustment = request.get("adjustment", "split") if model.adjustmentEligible else None
     if not model.adjustmentEligible and request.get("adjustment") not in (None, "raw"):
@@ -83,6 +85,39 @@ class PublicData(PublicIdentity):
         """(record, inclusive start ns, exclusive end ns); repeat a record if it re-entered the index."""
         index = request.get("index")
         if index is None:
+            if not request.get("symbols") and request.get("data") == "derived_value":
+                provider = derived.validate_derived_id(request.get("provider"), "provider")
+                mkey = derived.validate_derived_id(request.get("key"), "key")
+                global_rec = derived.global_instrument_wire(provider, mkey)
+                env = request.get("environment", "production")
+                resolved = self.market.registry.resolve_derived(
+                    global_rec, provider, mkey, request.get("timeframe")
+                )
+                if resolved is None:
+                    has_local = await in_worker(
+                        lambda: any(
+                            sk.capability == "derived_value" and sk.provider == provider and sk.key == mkey
+                            for sk in self.market.store.keys(derived.global_storage_id(provider), environment=env)
+                        )
+                    )
+                    if not has_local:
+                        declared = derived._lookup_metric(self.market, provider, mkey)
+                        if declared is not None and (declared.get("binding") or "instrument") != "global":
+                            raise MarketError(
+                                "invalid_input",
+                                t("{provider}:{key} requires symbols (binding is not global)", provider=provider, key=mkey),
+                            )
+                        raise MarketError(
+                            "unsupported",
+                            t("No source provides global derived_value {provider}:{key}", provider=provider, key=mkey),
+                        )
+                return [
+                    (
+                        global_rec,
+                        instant(request.get("start"), "24_7"),
+                        instant(request.get("end"), "24_7", inclusive_end=True),
+                    )
+                ]
             result = []
             symbols = list(dict.fromkeys(request["symbols"]))
             identifiers = await in_worker(
@@ -225,7 +260,11 @@ class PublicData(PublicIdentity):
 
     def instrument_table(self, windows, limit, file, membership_periods=False):
         record, series = windows[0][:2]
-        symbol = self.spelling(record)
+        is_derived = series.capability == "derived_value"
+        is_global_derived = is_derived and derived.is_global_instrument(
+            record, series.provider or "", series.key or ""
+        )
+        symbol = f"{series.provider}:{series.key}" if is_global_derived else self.spelling(record)
         zone = calendars.timezone(record["calendarId"])
         daily = series.timeframe and series.timeframe.endswith(("d", "w", "W", "M", "mo", "y"))
         tables, gaps = [], []
@@ -292,10 +331,21 @@ class PublicData(PublicIdentity):
                     else pc.strftime(times, format="%Y-%m-%dT%H:%M:%SZ")
                 )
                 table = table.set_column(table.schema.get_field_index("time"), "time", text)
+        if is_derived:
+            metric_unit = derived.metric_unit_for(self.market, series.provider, series.key)
+            metric_label = derived.metric_label_for(self.market, series.provider, series.key)
+            meta_name = metric_label or record.get("name") if is_global_derived else record.get("name")
+            meta_units = {"value": metric_unit}
+        else:
+            meta_name = record.get("name")
+            meta_units = {
+                "price": record.get("currency") or record.get("quote"),
+                "volume": record.get("base") or "shares",
+            }
         return table, {
             "symbol": symbol,
             "instrumentId": record["instrumentId"],
-            "name": record.get("name"),
+            "name": meta_name,
             "source": plan.source_id,
             "timeframe": series.timeframe,
             "adjustment": series.adjustment,
@@ -304,10 +354,7 @@ class PublicData(PublicIdentity):
             "priceBasis": series.priceBasis,
             "sessionScope": series.sessionScope,
             "timezone": zone,
-            "units": {
-                "price": record.get("currency") or record.get("quote"),
-                "volume": record.get("base") or "shares",
-            },
+            "units": meta_units,
             "first": first,
             "last": last,
             "gaps": gaps,
@@ -321,13 +368,19 @@ class PublicData(PublicIdentity):
         names = ["symbol", "instrumentId", "time"]
         if path is None:
             names.remove("instrumentId")
-        if request.get("data", "bars") == "bars":
+        data_kind = request.get("data", "bars")
+        if data_kind == "bars":
             names += ["open", "high", "low", "close", "volume"]
+        elif data_kind == "derived_value":
+            names += ["value"]
         membership_periods = path is not None and "index" in request and not request["index"].get("at")
         if membership_periods:
             names.append("membershipPeriod")
-        units = {key: "quote currency" for key in ("open", "high", "low", "close")}
-        units["volume"] = "per-symbol volume unit"
+        if data_kind == "derived_value":
+            units = {"value": derived.metric_unit_for(self.market, request.get("provider"), request.get("key"))}
+        else:
+            units = {key: "quote currency" for key in ("open", "high", "low", "close")}
+            units["volume"] = "per-symbol volume unit"
         page = {
             "columns": columns(names, units),
             "rows": [],

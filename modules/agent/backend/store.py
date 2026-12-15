@@ -366,8 +366,15 @@ class ConversationStore:
                                 "ORDER BY created DESC", (conversation_id, conversation_id,
                                 page[-1]["created"] if page else 0, page[0]["created"] if page else 0)).fetchall()
         water = self.db.execute("SELECT MAX(seq) FROM events WHERE conversation=?", (conversation_id,)).fetchone()[0]
+        parsed_turns = []
+        for row in reversed(turns):
+            turn_val = json.loads(row[0])
+            wake = turn_val.get("wake")
+            if isinstance(wake, dict) and "events" in wake:
+                turn_val = {**turn_val, "wake": {k: v for k, v in wake.items() if k != "events"}}
+            parsed_turns.append(turn_val)
         return {"conversation": self.describe(conversation), "cards": [{**self.with_materials(json.loads(row["value"])), "turnId": row["turn_id"]} for row in reversed(page)],
-                "turns": [json.loads(row[0]) for row in reversed(turns)], "watermark": water or 0,
+                "turns": parsed_turns, "watermark": water or 0,
                 "nextBefore": page[-1]["created"] if more else None}
 
     def turn(self, turn_id):

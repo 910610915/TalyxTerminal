@@ -11,6 +11,10 @@
     "name": {"type": "string", "minLength": 1, "maxLength": 80},
     "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$"},
     "description": {"type": "string", "maxLength": 2000},
+    "author": {"type": "string", "minLength": 1, "maxLength": 80},
+    "homepage": {"type": "string", "minLength": 8, "maxLength": 500, "pattern": "^https://"},
+    "repository": {"type": "string", "minLength": 19, "maxLength": 300, "pattern": "^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
+    "minPlatformVersion": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$"},
     "ai": {
       "type": "object", "additionalProperties": false, "required": ["guide"],
       "properties": {

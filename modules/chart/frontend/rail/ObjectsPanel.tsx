@@ -1,4 +1,4 @@
-import { dataWindowRows, indicatorLabel } from "../indicatorText";
+import { dataWindowRows, indicatorDisplayName } from "../indicatorText";
 import { t } from "../i18n";
 /* Object tree and data window (TradingView keeps them in one panel, two tabs), for the active chart.
    Object tree: each pane's series, indicators and drawings, with show/hide, lock and remove. Data window: the values of
@@ -56,7 +56,7 @@ function ObjectTree({ ctx, chartId, entry }: { ctx: ModuleContext; chartId: stri
           </div>)}
         </>}
         {indicators.map(item => <div key={item.id} className="chart-tree-row" role="treeitem" data-hidden={!item.visible || undefined}>
-          <span>{item.name ?? indicatorLabel(item.definition.source, catalog?.find(definition => definition.source === item.definition.source && definition.id === item.definition.id)?.shortTitle ?? item.definition.id)}</span>
+          <span>{indicatorDisplayName(item, catalog?.find(definition => definition.source === item.definition.source && definition.id === item.definition.id))}</span>
           <span className="chart-tree-actions">
             <TxIconButton size="sm" icon={item.visible ? "eye" : "eye-off"} label={item.visible ? t("Hide") : t("Show")} onClick={() => run({ type: "indicator.update", id: item.id, patch: { visible: !item.visible } })} />
             <TxIconButton size="sm" icon="trash" label={t("Remove")} onClick={() => run({ type: "indicator.delete", id: item.id })} />
@@ -78,9 +78,11 @@ function ObjectTree({ ctx, chartId, entry }: { ctx: ModuleContext; chartId: stri
 /** Values follow the pointer: the store's hover index, and the feed read in place. */
 function DataWindow({ entry }: { entry: ChartEntry }) {
   const catalog = useStore(state => state.catalog);
+  const chartId = entry.chart!.chartId;
+  const hoverIndex = useStore(state => state.hoverByChart[chartId] ?? null);
   useFeedVersion(entry);
   const { document } = entry.chart!, feed = entry.feed, bars = feed.bars, count = bars.time.length;
-  const index = entry.hover !== null && entry.hover < count ? entry.hover : count - 1;
+  const index = hoverIndex !== null && hoverIndex < count ? hoverIndex : count - 1;
   if (index < 0) return null;
   const precision = shownFormat(feed.priceFormat, document.display.precision).precision;
   const previous = index > 0 ? bars.close[index - 1] : null, change = previous === null ? null : bars.close[index] - previous;
@@ -102,7 +104,7 @@ function DataWindow({ entry }: { entry: ChartEntry }) {
       const definition = catalog?.find(item => item.source === indicator.definition.source && item.id === indicator.definition.id);
       const outputs = data ? dataWindowRows(indicator.definition.source, data.meta, data.values, index) : [];
       return <div key={indicator.id}>
-        <div className="chart-tree-pane">{indicator.name ?? indicatorLabel(indicator.definition.source, definition?.shortTitle ?? indicator.definition.id)}</div>
+        <div className="chart-tree-pane">{indicatorDisplayName(indicator, definition)}</div>
         {outputs.map(({ key, label, value, meta }) =>
           <div key={key} className="chart-data-row"><span>{label}</span><span>{value === null ? "∅" : formatValue(value, meta.format, meta.precision ?? (definition?.overlay ? precision : 2))}</span></div>)}
       </div>;

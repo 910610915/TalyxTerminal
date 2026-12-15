@@ -359,7 +359,7 @@ class SourceDescriptor(Model):
     credentials: Literal["none", "optional", "required"]
     paid: bool
     supports: Annotated[
-        list[Literal["search", "catalog", "history", "bulk", "live", "research", "configure"]],
+        list[Literal["search", "catalog", "history", "bulk", "live", "quotes", "research", "configure"]],
         Field(min_length=1),
     ]
     localGateway: bool | None = False

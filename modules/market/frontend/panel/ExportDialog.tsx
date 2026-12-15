@@ -1,12 +1,39 @@
 import { t } from "../i18n";
 import { useEffect, useState } from "react";
-import { TxButton, TxDialog, TxField, TxInput, TxSegmented, TxStatus } from "@talyx/sdk";
-import { errorText, formatBytes, formatCount, listOf, marketCall, panelCall, selectionsOf, today, type ExportInput, type Series } from "./data";
+import { Platform, TxButton, TxDialog, TxField, TxInput, TxSegmented, TxStatus } from "@talyx/sdk";
+import { errorText, formatBytes, formatCount, listOf, marketCall, selectionsOf, today, type ExportInput, type Series } from "./data";
 import { usePanelContext } from "./context";
 import type { ContractTypes } from "../../public/ts/types";
 
 type Format = "parquet" | "csv";
 type Adjust = "raw" | "split" | "split_dividend";
+
+/** Sanitize a workspace display name or export title into a safe path segment while preserving Unicode letters/digits. */
+export function sanitizeExportSegment(raw: string | null | undefined): string {
+  return (raw ?? "")
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 64)
+    .replace(/^[-.]+|[-.]+$/g, "");
+}
+
+/** Build a clean relative default export folder using the current workspace display name instead of its on-disk folder id. */
+export function buildDefaultExportFolder(
+  workspaceName: string | null | undefined,
+  title: string,
+  date: string = today(),
+): string {
+  const wsPart = sanitizeExportSegment(workspaceName);
+  const titlePart = sanitizeExportSegment(title).toLowerCase();
+  const parts: string[] = [];
+  if (wsPart) parts.push(wsPart);
+  if (titlePart && titlePart.toLowerCase() !== wsPart.toLowerCase()) parts.push(titlePart);
+  if (parts.length === 0) parts.push("export");
+  return `exports/${parts.join("-")}-${date}`;
+}
 
 
 /** Write a dataset, or the chosen series, to files in a folder: Parquet or CSV, with the adjustment applied on the way out.
@@ -20,8 +47,19 @@ export function ExportDialog({ title, series, adjustable, onClose }: { title: st
   const [problem, setProblem] = useState<string | null>(null);
   const [done, setDone] = useState<ContractTypes["export"]["output"] | null>(null);
   useEffect(() => {
-    const name = `exports/${title.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase()}-${today()}`;
-    void panelCall<{ folder: string }>(ctx, "folder", { folder: name }).then(value => setFolder(current => current || value.folder)).catch(() => undefined);
+    let active = true;
+    const workspaceId = ctx.workspace.identity.get()?.workspaceId;
+    const resolveName = workspaceId
+      ? Platform.createClient(ctx)["workspace.list_open"]({})
+          .then(records => records.find(item => item.workspaceId === workspaceId)?.name ?? null)
+          .catch(() => null)
+      : Promise.resolve(null);
+    void resolveName.then(workspaceName => {
+      if (!active) return;
+      const suggestion = buildDefaultExportFolder(workspaceName, title);
+      setFolder(current => current || suggestion);
+    });
+    return () => { active = false; };
   }, [ctx, title]);
   const rows = series.reduce((sum, item) => sum + item.rows, 0);
   // Stored bytes are compressed columns; Parquet comes out about the same, CSV about three times larger.

@@ -4,6 +4,7 @@ export interface MarketRoute {
   tab: MarketTab;
   watchlistId?: string | null;
   screenId?: string | null;
+  screenMode?: "conditions" | "formula" | "script" | null;
   sourceId?: string | null;
   jobId?: string | null;
 }
@@ -17,6 +18,9 @@ export function parseMarketTarget(objectId?: string | null): MarketRoute | null 
   }
   if (objectId === "screen" || objectId.startsWith("screen:")) {
     const id = objectId.startsWith("screen:") ? objectId.slice("screen:".length).trim() : "";
+    if (id === "script") {
+      return { tab: "screener", screenId: null, screenMode: "script" };
+    }
     return { tab: "screener", screenId: id || null };
   }
   if (objectId === "source" || objectId.startsWith("source:")) {

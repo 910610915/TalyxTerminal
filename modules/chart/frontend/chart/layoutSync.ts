@@ -1,5 +1,5 @@
 /* Multi-chart layout sync dispatch: crosshair, date range (pan/zoom), clicked time (point jump), and jump-to-latest. */
-import type { SyncOptions } from "../store";
+import { batchHoverUpdates, type SyncOptions } from "../store";
 import type { CrosshairSync, VisibleTimeRange } from "./binding";
 
 export interface SyncableBinding {
@@ -14,6 +14,8 @@ export function createLayoutSyncDispatcher(
   getSync: () => SyncOptions,
 ) {
   let syncing = false;
+  let crosshairRaf: number | null = null;
+  let pendingCrosshair: { sourceChartId: string; sync: CrosshairSync | null } | null = null;
   const runGuarded = (fn: () => void) => {
     if (syncing) return;
     syncing = true;
@@ -23,14 +25,40 @@ export function createLayoutSyncDispatcher(
       syncing = false;
     }
   };
-  return {
-    crosshair(sourceChartId: string, sync: CrosshairSync | null): void {
-      if (!getSync().crosshair) return;
-      runGuarded(() => {
+  const cancelPendingCrosshair = () => {
+    if (crosshairRaf !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(crosshairRaf);
+    }
+    crosshairRaf = null;
+    pendingCrosshair = null;
+  };
+  const flushCrosshair = () => {
+    crosshairRaf = null;
+    const next = pendingCrosshair;
+    pendingCrosshair = null;
+    if (!next || !getSync().crosshair) return;
+    runGuarded(() => {
+      batchHoverUpdates(() => {
         for (const [id, binding] of bindings) {
-          if (id !== sourceChartId) binding.syncCrosshair(sync);
+          if (id !== next.sourceChartId) binding.syncCrosshair(next.sync);
         }
       });
+    });
+  };
+  return {
+    crosshair(sourceChartId: string, sync: CrosshairSync | null): void {
+      if (!getSync().crosshair) {
+        cancelPendingCrosshair();
+        return;
+      }
+      pendingCrosshair = { sourceChartId, sync };
+      if (typeof requestAnimationFrame !== "function") {
+        flushCrosshair();
+        return;
+      }
+      if (crosshairRaf === null) {
+        crosshairRaf = requestAnimationFrame(flushCrosshair);
+      }
     },
     visibleRange(sourceChartId: string, range: VisibleTimeRange): void {
       if (!getSync().dateRange) return;
@@ -60,6 +88,9 @@ export function createLayoutSyncDispatcher(
           }
         }
       });
+    },
+    dispose(): void {
+      cancelPendingCrosshair();
     },
   };
 }

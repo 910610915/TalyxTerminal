@@ -58,8 +58,17 @@
         "id": "indicators",
         "descriptor": {
           "name": "Chart indicators",
-          "capabilities": [],
+          "capabilities": ["entry"],
           "appliesTo": {},
+          "entries": [
+            {
+              "id": "indicator_script",
+              "title": "Chart Indicator (Python / Pine-style)",
+              "help": "Write a custom Chart indicator script using the Pine-style Python API.",
+              "category": "indicator",
+              "icon": "chart"
+            }
+          ],
           "documentation": [
             {
               "name": "Writing Chart indicators",
@@ -91,6 +100,14 @@
                 "kind": "contribution",
                 "providerId": "chart:indicator-docs",
                 "sourceKey": "builtin/derivatives_basis"
+              }
+            },
+            {
+              "name": "Example: External Signal Markers",
+              "source": {
+                "kind": "contribution",
+                "providerId": "chart:indicator-docs",
+                "sourceKey": "builtin/external_signals"
               }
             }
           ]

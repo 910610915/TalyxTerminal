@@ -110,10 +110,14 @@ class ReadData(Targets, Window, Page):
     limit: Annotated[int, Field(gt=0, le=10000)] | None = None
     """Rows per symbol without start (default 24); with start, at most this many rows in the page."""
     data: str = "bars"
-    """bars, or a crypto series: funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio,
-    top_trader_position_ratio, taker_volume, option_metrics."""
+    """bars, derived_value (requires provider and key), or a crypto/microstructure series: funding_rate, open_interest,
+    long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics, quotes, trades."""
+    provider: m.DerivedIdentifier | None = None
+    """derived_value only: provider id supplying the custom numeric series (^[a-z][a-z0-9_-]{0,63}$)."""
+    key: m.DerivedIdentifier | None = None
+    """derived_value only: metric key within the provider (^[a-z][a-z0-9_-]{0,63}$)."""
     timeframe: m.Timeframe | None = None
-    """1m, 5m, 1h, 4h, 1d, 1w, 1M ... (bars default 1d)."""
+    """1m, 5m, 1h, 4h, 1d, 1w, 1M ... (bars default 1d; optional for derived_value)."""
     adjustment: Adjustment | None = None
     """Stocks: split (default), split_dividend (total return) or raw (traded prices)."""
     anchor: Literal["earliest", "latest"] | None = None
@@ -124,6 +128,39 @@ class ReadData(Targets, Window, Page):
     format: Literal["rows", "file"] = "rows"
     """file: the whole selection as one Parquet file (for Python)."""
     environment: Environment = "production"
+
+    @model_validator(mode="after")
+    def one_target(self) -> Self:
+        if self.data == "derived_value":
+            if not self.provider or not self.key:
+                raise ValueError(t("derived_value requires provider and key"))
+            if self.symbols is not None and self.index is not None:
+                raise ValueError(t("Supply at most one target: symbols or index"))
+            return self
+        if self.provider is not None or self.key is not None:
+            raise ValueError(t("provider and key apply only to derived_value"))
+        return super().one_target()
+
+
+class ReadDerivedCatalog(Page):
+    limit: Annotated[int, Field(gt=0, le=500)] = 200
+    instrumentId: Annotated[str | None, Field(min_length=1, max_length=256)] = None
+    """Optional instrumentId to list matching instrument, matching asset, and all global derived_value metrics."""
+    symbol: Symbol | None = None
+    """Optional symbol (e.g. AAPL, binance:BTC/USDT:USDT) as an alternative to instrumentId."""
+    provider: m.DerivedIdentifier | None = None
+    """Optional filter to one provider id."""
+    binding: Literal["instrument", "asset", "global"] | None = None
+    """Optional filter by binding tier."""
+    query: Annotated[str | None, Field(max_length=128)] = None
+    """Optional case-insensitive filter across label, key, provider, sourceName, and description."""
+    environment: Environment = "production"
+
+    @model_validator(mode="after")
+    def check_target(self) -> Self:
+        if self.instrumentId is not None and self.symbol is not None:
+            raise ValueError(t("Supply either instrumentId or symbol, not both"))
+        return self
 
 
 class Research(Targets, Window, Page):
@@ -276,7 +313,11 @@ class Export(Targets, Window):
     series: Annotated[list[ExactSeries], Field(min_length=1, max_length=10000)] | None = None
     """For modules: exact Market series instead of symbols."""
     data: str | None = None
-    """bars, a crypto series or a research kind (actions, members, ...)."""
+    """bars, derived_value (with provider and key), a crypto series or a research kind (actions, members, ...)."""
+    provider: m.DerivedIdentifier | None = None
+    """derived_value only: provider id."""
+    key: m.DerivedIdentifier | None = None
+    """derived_value only: metric key."""
     timeframe: m.Timeframe | None = None
     adjustment: Adjustment | None = None
     fill: Literal["none", "missing"] = "missing"
@@ -285,6 +326,19 @@ class Export(Targets, Window):
     allowEmpty: bool = False
     format: Literal["parquet", "csv"] = "parquet"
     destination: m.Destination | None = None
+
+    @model_validator(mode="after")
+    def one_target(self) -> Self:
+        if self.data == "derived_value":
+            if not self.provider or not self.key:
+                raise ValueError(t("derived_value requires provider and key"))
+            count = sum(getattr(self, k) is not None for k in ("symbols", "index", "series"))
+            if count > 1:
+                raise ValueError(t("Supply at most one target: symbols, index, or series"))
+            return self
+        if self.provider is not None or self.key is not None:
+            raise ValueError(t("provider and key apply only to derived_value"))
+        return super().one_target()
 
 
 class ListDownloads(Page):

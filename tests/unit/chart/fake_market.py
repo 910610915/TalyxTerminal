@@ -66,12 +66,13 @@ class Session:
             await asyncio.sleep(0)
 
     # what Market sends
-    def replace(self, rows: list[dict], forming: dict | None = None, has_more_before: bool = False, fill: str = "done"):
+    def replace(self, rows: list[dict], forming: dict | None = None, has_more_before: bool = False,
+                fill: str = "done", fill_problem: dict | None = None):
         self.queue.put_nowait({"type": "replace", "page": {
             "instrumentId": self.params["instrument"]["instrumentId"], "seriesId": self.params["series"]["seriesId"],
             "columns": market_columns(rows), "forming": market_row(forming) if forming else None, "range": None,
             "gaps": [], "hasMoreBefore": has_more_before, "nextBefore": None, "source": None,
-            "fill": {"state": fill, "problem": None}, "revision": 1}})
+            "fill": {"state": fill, "problem": fill_problem}, "revision": 1}})
 
     def append(self, rows: list[dict]):
         self.queue.put_nowait({"type": "append", "columns": market_columns(rows), "revision": 1})
@@ -79,12 +80,13 @@ class Session:
     def update(self, row: dict):
         self.queue.put_nowait({"type": "update", "row": market_row(row), "receivedAt": "0"})
 
-    # a point series (open interest, funding): stored points, then the latest live observation
-    def replace_points(self, columns: dict):
+    # a point series (open interest, funding, derived_value): stored points, then the latest live observation
+    def replace_points(self, columns: dict, *, has_more_before: bool = False,
+                       fill: str = "done", fill_problem: dict | None = None):
         self.queue.put_nowait({"type": "replace", "page": {
             "instrumentId": self.params["instrument"]["instrumentId"], "seriesId": self.params["series"]["seriesId"],
-            "columns": points_columns(columns), "forming": None, "range": None, "gaps": [], "hasMoreBefore": False,
-            "nextBefore": None, "source": None, "fill": {"state": "done", "problem": None}, "revision": 1}})
+            "columns": points_columns(columns), "forming": None, "range": None, "gaps": [], "hasMoreBefore": has_more_before,
+            "nextBefore": None, "source": None, "fill": {"state": fill, "problem": fill_problem}, "revision": 1}})
 
     def append_points(self, columns: dict):
         self.queue.put_nowait({"type": "append", "columns": points_columns(columns), "revision": 1})
@@ -121,6 +123,29 @@ class WatchlistStream:
             self.queue.put_nowait(None)
 
 
+class ModulesStream:
+    def __init__(self, market: FakeMarket):
+        self.market = market
+        self.name = "platform.modules.changes"
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        item = await self.queue.get()
+        if item is None:
+            raise StopAsyncIteration
+        return item
+
+    async def close(self):
+        if not self.closed:
+            self.closed = True
+            self.market._module_subs.discard(self)
+            self.queue.put_nowait(None)
+
+
 class FakeMarket:
     """The ``ctx`` Chart's marketdata.py calls Market through; ``sessions`` lists every subscription made."""
 
@@ -141,6 +166,17 @@ class FakeMarket:
         self.notification_channels: list[dict] = []
         self.watchlists: dict[str, dict[str, dict]] = {}
         self._wl_subs: dict[str, set[WatchlistStream]] = {}
+        self.derived_catalog_items: list[dict] = []
+        self.derived_histories: dict[tuple[str, str], list[dict]] = {}
+        self.sources: list[dict] = []
+        self.module_definitions: list[dict] = []
+        self._module_subs: set[ModulesStream] = set()
+        self._module_version = 0
+
+    def emit_modules_changed(self) -> None:
+        self._module_version += 1
+        for sub in list(self._module_subs):
+            sub.queue.put_nowait({"version": self._module_version})
 
     def add_watchlist(self, workspace: str, name: str, sections: list[dict], *, wl_id: str | None = None) -> dict:
         import uuid
@@ -169,6 +205,10 @@ class FakeMarket:
             sub.queue.put_nowait({"type": "watchlist_removed", "id": wl_id})
 
     async def subscribe(self, name, params=None, *, workspace=None, cursor=None):
+        if name == "platform.modules.changes":
+            sub = ModulesStream(self)
+            self._module_subs.add(sub)
+            return sub
         if name == "market.watchlists":
             ws = workspace or "w1"
             sub = WatchlistStream(self, ws)
@@ -187,6 +227,12 @@ class FakeMarket:
             return {"watchlist": None, "migrated": 0, "skipped": 0}
         if name == "market.write_screen":
             return {"screen": None, "migrated": 0, "skipped": 0}
+        if name == "market.read_derived_catalog":
+            return await self.read_derived_catalog(value)
+        if name == "market.read_source":
+            return {"sources": list(self.sources), "nextCursor": None}
+        if name == "platform.modules.definitions":
+            return list(self.module_definitions)
         if name == "platform.notifications.channels":
             return list(self.notification_channels)
         handler = {"market.instruments.get": self.get, "market.instruments.terms": self.terms,
@@ -194,6 +240,50 @@ class FakeMarket:
                    "market.calendar.sessions": self.calendar_sessions, "market.calendar.bar_times": self.bar_times,
                    "market.read_quotes": self.quotes, "platform.settings.read": self.read_settings}[name]
         return await handler(value)
+
+    async def read_derived_catalog(self, value):
+        inst_id = value.get("instrumentId")
+        symbol = value.get("symbol")
+        inst = None
+        if inst_id:
+            inst = self.known.get(inst_id)
+        elif symbol:
+            inst = self.known.get(symbol) or next(
+                (r for r in self.known.values() if f"{r['venueId']}:{r['symbol']}" == symbol), None
+            )
+        provider_filter = value.get("provider")
+        binding_filter = value.get("binding")
+        query = (value.get("query") or "").strip().lower()
+        items = []
+        for item in self.derived_catalog_items:
+            if provider_filter and item.get("provider") != provider_filter:
+                continue
+            if binding_filter and item.get("binding") != binding_filter:
+                continue
+            if query:
+                hay = " ".join(str(item.get(k) or "") for k in ("label", "key", "provider", "sourceName", "description")).lower()
+                if query not in hay:
+                    continue
+            if inst is not None:
+                binding = item.get("binding") or "instrument"
+                if binding == "global":
+                    pass
+                elif binding == "asset":
+                    asset_classes = item.get("assetClasses")
+                    assets = item.get("assets")
+                    base = inst.get("base") or inst.get("symbol")
+                    if asset_classes and inst.get("assetClass") not in asset_classes:
+                        continue
+                    if assets and base not in assets:
+                        continue
+                else:
+                    covered = item.get("_instruments")
+                    if covered is not None and inst["instrumentId"] not in covered:
+                        continue
+                    if item.get("instrumentId") and item["instrumentId"] != inst["instrumentId"]:
+                        continue
+            items.append({k: v for k, v in item.items() if not k.startswith("_")})
+        return {"instrumentId": inst["instrumentId"] if inst else inst_id, "items": items, "total": len(items), "nextCursor": None}
 
     async def read_watchlist(self, value, *, workspace="w1"):
         lists = self.watchlists.get(workspace, {})
@@ -277,6 +367,23 @@ class FakeMarket:
         if self.read_gate is not None:
             await self.read_gate.wait()
         self.reads.append(value)
+        series = value.get("series") or {}
+        if series.get("capability") == "derived_value":
+            provider = series.get("provider") or ""
+            key = series.get("key") or ""
+            history = self.derived_histories.get((provider, key), [])
+            if value.get("before"):
+                cutoff = int(value["before"]) // 1_000_000
+                rows = [row for row in history if row["time"] < cutoff][-value["limit"]:]
+            else:
+                start, end = int(value["start"]) // 1_000_000, (int(value["end"]) + 1) // 1_000_000
+                rows = [row for row in history if start <= row["time"] < end][:value["limit"]]
+            cols = points_columns({
+                "time": [row["time"] for row in rows],
+                "value": [row["value"] for row in rows],
+            })
+            has_more = bool(rows) and bool(history) and rows[0]["time"] > history[0]["time"]
+            return {"columns": cols, "hasMoreBefore": has_more, "gaps": [], "fill": {"state": "done", "problem": None}}
         history = self.histories.get(value["instrumentId"], self.older)
         now = int(asyncio.get_running_loop().time() * 1000)
         withheld = [(start, end, retry) for start, end, retry in self.unavailable if now < retry]
@@ -299,9 +406,16 @@ class FakeMarket:
         return int(time.time() * 1000) + loop_ms - int(asyncio.get_running_loop().time() * 1000)
 
     async def bar_times(self, value):
-        """A 24/7 calendar of minute bars (1m, 5m, ...), opening from the start asked for."""
-        assert value["timeframe"].endswith("m")
-        step = int(value["timeframe"][:-1]) * 60_000
+        """A 24/7 calendar of minute, hour, or daily bars, opening from the start asked for."""
+        tf = value["timeframe"]
+        if tf.endswith("m"):
+            step = int(tf[:-1]) * 60_000
+        elif tf.endswith("h"):
+            step = int(tf[:-1]) * 3_600_000
+        elif tf.endswith("d"):
+            step = int(tf[:-1]) * 86_400_000
+        else:
+            raise AssertionError(f"Unsupported fake bar_times timeframe: {tf}")
         start, end = int(value["start"]) // 1_000_000, (int(value["end"]) + 1) // 1_000_000
         opens = list(range(start, end, step))  # the stand-in bars sit off the minute grid
         return {"timezone": "UTC", "evidence": "verified", "coveredFrom": None, "coveredUntil": None,
@@ -311,10 +425,27 @@ class FakeMarket:
     async def calendar_sessions(self, value):
         return {"timezone": "UTC"}
 
+    async def derived_session(self, provider: str, key: str, *, instrument_id: str | None = None) -> Session:
+        """The open derived_value subscription for ``provider:key``, once Chart has made it."""
+        for _ in range(500):
+            open_ = [
+                item for item in self.sessions
+                if not item.closed
+                and item.params["series"].get("capability") == "derived_value"
+                and item.params["series"].get("provider") == provider
+                and item.params["series"].get("key") == key
+                and (instrument_id is None or item.params["instrument"]["instrumentId"] == instrument_id)
+            ]
+            if open_:
+                return open_[-1]
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"Chart never subscribed to derived_value {provider}:{key}")
+
     async def session(self, wanted: str) -> Session:
-        """The open subscription of an instrument, once Chart has made it."""
+        """The open OHLCV subscription of an instrument, once Chart has made it."""
         for _ in range(500):
             open_ = [item for item in self.sessions if item.params["instrument"]["instrumentId"] == wanted
+                     and item.params["series"].get("capability", "ohlcv") == "ohlcv"
                      and not item.closed]
             if open_:
                 return open_[-1]

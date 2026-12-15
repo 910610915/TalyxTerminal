@@ -178,6 +178,9 @@ export function marketLabel(venue: string): string {
   if (venue === "TW") return t("Taiwan");
   if (venue === "FX") return t("FX and metals");
   if (venue === "COIN" || venue.toLowerCase() === "coin") return t.c("market", "Crypto");
+  if (venue === "global") return t("Global");
+  if (venue === "asset:crypto") return t("Crypto assets");
+  if (venue.startsWith("asset:")) return `${t("Assets")} · ${venue.slice(6)}`;
   const low = venue.toLowerCase();
   if (low in VENUE_LABELS) return VENUE_LABELS[low]!;
   if (low === "mt5:*") return t("MetaTrader 5");
@@ -193,10 +196,20 @@ export function basisLabel(priceBasis?: string): string {
   return "";
 }
 
-export function datasetKindLabel(kind: string, timeframe: string | null = null, priceBasis?: string): string {
+export function datasetKindLabel(
+  kind: string,
+  timeframe: string | null = null,
+  priceBasis?: string,
+  derivedMeta?: { provider?: string | null; key?: string | null; metricLabel?: string | null },
+): string {
   let base: string;
   if (kind.startsWith("import:")) base = t("Imported");
-  else if (kind === "ohlcv" || kind === "bars") {
+  else if (kind === "derived_value") {
+    const label = derivedMeta?.metricLabel
+      || (derivedMeta?.provider && derivedMeta?.key ? `${derivedMeta.provider}:${derivedMeta.key}` : derivedMeta?.key)
+      || t("Derived series");
+    base = timeframe ? `${label} · ${timeframe}` : label;
+  } else if (kind === "ohlcv" || kind === "bars") {
     if (timeframe === "1d") base = t("Daily bars");
     else if (timeframe === "1m") base = t("1-minute bars");
     else if (timeframe === "5m") base = t("5-minute bars");

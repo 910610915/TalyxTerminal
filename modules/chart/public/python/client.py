@@ -43,7 +43,7 @@ class ChartClient:
         return await self.ctx.call("chart.read_data", input, workspace=workspace)
 
     async def read_indicator(self, input: dict, *, workspace: str | None = None) -> Any:
-        """The indicator library. view=list: built-in and user indicators (name, source, title, shortTitle, category, Returns the result."""
+        """The indicator library. view=list: built-in, user, and external derived indicators (name, source, title, shortTitle, category, Returns the result."""
         return await self.ctx.call("chart.read_indicator", input, workspace=workspace)
 
     async def replay_chart(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -67,11 +67,11 @@ class ChartClient:
         return await self.ctx.call("chart.write_alert", input, workspace=workspace)
 
     async def write_chart(self, input: dict, *, workspace: str | None = None) -> Any:
-        """op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params}]} Returns the result."""
+        """op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params, source?}]} Returns the result."""
         return await self.ctx.call("chart.write_chart", input, workspace=workspace)
 
     async def write_indicator(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Save a user indicator and run static AST pre-check + load check + 80-bar synthetic smoke run (guide: Returns the result."""
+        """Save a user indicator and run static AST pre-check + load check + 260-bar synthetic smoke run (guide: Returns the result."""
         return await self.ctx.call("chart.write_indicator", input, workspace=workspace)
 
     async def write_template(self, input: dict, *, workspace: str | None = None) -> Any:

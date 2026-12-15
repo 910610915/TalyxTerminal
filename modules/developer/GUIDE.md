@@ -14,6 +14,6 @@ Usual calls
 - documents.read_checkpoint lists captured sources (pass sourceKey for text). projects.file_history lists or reads a revisionId; projects.restore_revision restores at the current disk version.
 - developer.help lists SDK/extension docs. projects.module_status reads manifest and runtime status. projects.remove takes rootUri (expectedRootUri) and rootIdentity from projects.list; forget keeps the folder, trash moves it to Recycle Bin.
 - Show a file: platform.panels.open_target {module:"developer", panelType:"main", objectId:"file:" + file URI}; "folder:" + path opens a folder. platform.workspace.folder {workspaceId} returns the workspace folder.
-- For a new TALYX module, read the module doc. After projects.create_module, select the project in Developer and click Use in TALYX to install and start it, Reload after edits, or Enable if disabled. Call platform.modules.install with the returned directory to install for the user.
+- For a new TALYX module, read the module doc or call developer.portal.read to inspect templates and entries. projects.create_module accepts optional templateProvider/templateId/author. projects.package_module validates the module, builds its contract via Host, and exports a clean ZIP. Use platform.modules.logs to inspect redacted logs, and platform.modules.install to install for the user.
 
 A save reporting nothing to write means the file already matched. Use a checkpoint when a research run needs a fixed snapshot.

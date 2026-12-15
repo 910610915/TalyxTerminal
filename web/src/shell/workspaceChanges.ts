@@ -26,16 +26,31 @@ export interface WorkspaceState {
   changes: number;
   /** `changes` as of the last save. */
   savedChanges: number;
+  /** Counts derived changes (browsing position) since the last save. */
+  derivedChanges?: number;
+  /** `derivedChanges` as of the last save. */
+  savedDerivedChanges?: number;
 }
 
 export const unsaved = (workspace: WorkspaceState): boolean => workspace.changes !== workspace.savedChanges;
 
+export const hasDerivedChanges = (workspace: WorkspaceState): boolean =>
+  (workspace.derivedChanges ?? 0) !== (workspace.savedDerivedChanges ?? 0);
+
 export function change(workspace: WorkspaceState, patch: Partial<WorkspaceState>, how?: { derived: boolean }): WorkspaceState {
-  return { ...workspace, ...patch, changes: how?.derived ? workspace.changes : workspace.changes + 1 };
+  if (how?.derived) {
+    return { ...workspace, ...patch, derivedChanges: (workspace.derivedChanges ?? 0) + 1 };
+  }
+  return { ...workspace, ...patch, changes: workspace.changes + 1 };
 }
 
 /** After a save that captured the workspace at `captured` changes: later changes stay unsaved. */
-export function savedAt(workspace: WorkspaceState, captured: number, receipt: { snapshotId: string; revision: string; savedAt?: string; name?: string }): WorkspaceState {
+export function savedAt(
+  workspace: WorkspaceState,
+  captured: number,
+  receipt: { snapshotId: string; revision: string; savedAt?: string; name?: string },
+  capturedDerived?: number,
+): WorkspaceState {
   return {
     ...workspace,
     snapshotId: receipt.snapshotId,
@@ -43,6 +58,7 @@ export function savedAt(workspace: WorkspaceState, captured: number, receipt: { 
     ...(receipt.name !== undefined && workspace.changes === captured ? { name: receipt.name } : {}),
     ...(receipt.savedAt !== undefined ? { lastSavedAt: receipt.savedAt } : {}),
     savedChanges: captured,
+    savedDerivedChanges: capturedDerived ?? (workspace.derivedChanges ?? 0),
   };
 }
 
@@ -65,6 +81,7 @@ export async function saveWorkspace<R extends Receipt>(
   modulesSaved: (receipt: R) => Promise<void>,
   rollback?: (receipt: R) => Promise<RestoredSnapshot>,
   rolledBack?: Set<string>,
+  capturedDerived?: number,
 ): Promise<R> {
   const receipt = await write();
   rolledBack?.delete(rolledBackKey(receipt.snapshotId, receipt.revision));
@@ -87,7 +104,7 @@ export async function saveWorkspace<R extends Receipt>(
     }
     throw error;
   }
-  commit(latest => savedAt(latest, captured, receipt));
+  commit(latest => savedAt(latest, captured, receipt, capturedDerived));
   return receipt;
 }
 
@@ -109,12 +126,13 @@ export function followSaved(
     return workspace;
   }
   if (workspace.snapshotId === saved.snapshotId && workspace.snapshotRevision === saved.revision) return workspace;
-  return change(workspace, {
+  return {
+    ...workspace,
     snapshotId: saved.snapshotId,
     snapshotRevision: saved.revision,
     ...(saved.name != null ? { name: saved.name } : {}),
     ...(saved.savedAt !== undefined ? { lastSavedAt: saved.savedAt } : {}),
-  }, { derived: true });
+  };
 }
 
 /** A panel that never mounted leaves; when nothing else changed meanwhile, so does the change that added it. */

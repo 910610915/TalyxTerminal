@@ -409,3 +409,33 @@ class EventBody(Model):
     body: str
     truncated: bool
     cached: bool
+
+
+class DerivedCatalogItem(Model):
+    id: str
+    provider: str
+    sourceId: str
+    sourceName: str
+    key: str
+    label: str
+    unit: str | None = None
+    description: str | None = None
+    binding: Literal["instrument", "asset", "global"]
+    defaultStyle: Literal["line", "histogram", "area"]
+    periods: list[str]
+    defaultTimeframe: str | None = None
+    live: Literal["none", "realtime", "delayed"]
+    assetClasses: list[str] | None = None
+    assets: list[str] | None = None
+    assetCode: str | None = None
+    instrumentId: str | None = None
+    storageInstrumentId: str | None = None
+    series: m.SeriesId | None = None
+    hasLocalData: bool = False
+
+
+class DerivedCatalog(Model):
+    instrumentId: str | None = None
+    items: list[DerivedCatalogItem]
+    total: int
+    nextCursor: str | None = None

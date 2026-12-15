@@ -193,7 +193,12 @@ def test_a_fetch_job_stores_every_crypto_capability_the_contract_names(tmp_path,
             (btc,) = await contracts(market, "BTC/USDT:USDT", market_type="swap")
             job = SimpleNamespace(record={"start": None, "environment": "production"})
             for capability in SERIES_CAPABILITIES:
-                plan = market.jobs.plan(job, {"instrument": btc, "kind": {"kind": capability}})
+                kind_spec = (
+                    {"kind": capability, "provider": "sample_feed", "key": "sentiment"}
+                    if capability == "derived_value"
+                    else {"kind": capability}
+                )
+                plan = market.jobs.plan(job, {"instrument": btc, "kind": kind_spec})
                 assert plan.series.capability == capability
             result = await market.jobs.fetch({"targets": [{"instrument": btc}], "kinds": [{"kind": "funding_rate"}],
                                               "start": "2024-11-04", "end": "2024-11-04"},

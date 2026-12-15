@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 
@@ -23,12 +24,33 @@ class Bots:
         self.db.executescript(SCHEMA)
         self.visible = {}
         self.sources = {}
+        self.signal_channels = {}
+        self.signal_channels_loaded = False
         self.listeners = {}
 
         self.experience = BotExperience(self)
         self.worker = BotWorker(self)
 
+    def reconcile_budgets(self) -> int:
+        """Ensure every persisted bot has a row in ``usage.sqlite:group_budgets``."""
+        rows = self.db.execute("SELECT id, workspace FROM bot_entries WHERE kind='bot'").fetchall()
+        return self.agent.usage.ensure_group_budgets((row["id"], row["workspace"]) for row in rows)
+
+    async def ensure_signal_channels_for_routine(self, ws, args) -> None:
+        """Refresh cached signal channels before validating a signal routine create or partial update."""
+        source = args.get("source")
+        if source is None and args.get("id"):
+            with contextlib.suppress(ContractError):
+                source = self.routine(ws, args["id"]).get("source")
+        if source != "platform.signals.events":
+            return
+        params = args.get("params") if isinstance(args.get("params"), dict) else {}
+        cid = params.get("channelId")
+        if isinstance(cid, str) and cid.strip() and cid.strip() not in self.signal_channels:
+            await self.refresh_signal_channels()
+
     async def start(self):
+        self.reconcile_budgets()
         await self.worker.start()
 
     def changed(self, ws):
@@ -177,12 +199,27 @@ class Bots:
             (value["id"], ws, value["botId"], value["conversationId"], encode(value)),
         )
 
+    async def refresh_signal_channels(self) -> dict:
+        """Refresh the cached external signal channel map from the platform."""
+        try:
+            channels = await self.agent.ctx.call("platform.signals.channels", {})
+        except ContractError:
+            return self.signal_channels
+        if isinstance(channels, list):
+            self.signal_channels = {
+                ch["channelId"]: ch
+                for ch in channels
+                if isinstance(ch, dict) and ch.get("channelId")
+            }
+            self.signal_channels_loaded = True
+        return self.signal_channels
+
     def save_routine(self, ws, args, *, key=None):
         return service_routines.save_routine(self, ws, args, key=key)
 
-    def test_routine(self, ws, key, *, run=None):
+    async def test_routine(self, ws, key, *, run=None):
         """Run a bot's routine once now (the routine's Test run): the run is in the bot's runs like a scheduled one."""
-        return service_routines.test_routine(self, ws, key, run=run)
+        return await service_routines.test_routine(self, ws, key, run=run)
 
     def resume_routine(self, ws, routine):
         return service_routines.resume_routine(self, ws, routine)
@@ -208,6 +245,8 @@ class Bots:
         if change.get("paused"):
             await self.stop(ws, key, bot_scope=True)
         self.write(ws, key, change)
+        if change.get("paused"):
+            await self.worker.cancel_bot_subscriptions(ws, key)
 
     def edit(self, ws, key, change):
         """Change settings that need nothing stopped first, in the caller's transaction."""

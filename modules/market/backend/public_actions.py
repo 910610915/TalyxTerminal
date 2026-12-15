@@ -8,7 +8,7 @@ from functools import lru_cache
 import orjson
 from talyx_sdk.i18n import t
 
-from . import calendars, library
+from . import calendars, derived, library
 from .common import MarketError
 from .public_data import PublicData, columns, iso, local_day, make_series
 from .public_identity import fits, instant, offset
@@ -110,6 +110,61 @@ class PublicActions(PublicData):
         if params.get("end") is not None:
             params["end"] = str(int(params["end"]) + 1)
         return await self.market.data.read(params, encoded=True)
+
+    async def derived_catalog(self, request):
+        env = request.get("environment", "production")
+        instrument = None
+        if request.get("instrumentId"):
+            iid = request["instrumentId"]
+            instrument = await in_worker(self.by_id, iid)
+            if instrument is None:
+                instrument = await self.record(iid, environment=env)
+        elif request.get("symbol"):
+            instrument = await self.record(request["symbol"], environment=env)
+        all_items = await in_worker(
+            derived.catalog_items,
+            self.market,
+            instrument=instrument,
+            provider=request.get("provider"),
+            binding=request.get("binding"),
+            query=request.get("query"),
+            environment=env,
+        )
+        start = offset(request)
+        limit = request.get("limit", 200)
+        page_items = []
+        inst_id = instrument["instrumentId"] if instrument is not None else None
+        for entry in all_items[start : start + limit]:
+            candidate = {
+                "instrumentId": inst_id,
+                "items": [*page_items, entry],
+                "total": len(all_items),
+                "nextCursor": str(start + len(page_items) + 1),
+            }
+            if not fits(candidate):
+                if not page_items:
+                    raise MarketError("too_large", t("The first row does not fit a page"))
+                break
+            page_items.append(entry)
+        end = start + len(page_items)
+        return {
+            "instrumentId": inst_id,
+            "items": page_items,
+            "total": len(all_items),
+            "nextCursor": str(end) if end < len(all_items) else None,
+        }
+
+    async def _record_for_exact_series(self, entry: dict) -> dict:
+        series = entry["series"]
+        iid = entry["instrumentId"]
+        if (
+            series.get("capability") == "derived_value"
+            and series.get("provider")
+            and series.get("key")
+            and derived.is_global_instrument({"instrumentId": iid}, series["provider"], series["key"])
+        ):
+            return derived.global_instrument_wire(series["provider"], series["key"])
+        return await self.record(iid)
 
     async def terms(self, request):
         entries = request.get("series") or [
@@ -417,13 +472,16 @@ class PublicActions(PublicData):
             targets = []
             data = []
             for entry in request["series"]:
-                record = await self.record(entry["instrumentId"])
+                record = await self._record_for_exact_series(entry)
                 series = entry["series"]
                 kind = {
                     "kind": "bars" if series["capability"] == "ohlcv" else series["capability"],
                     "timeframe": series["timeframe"],
                     "priceBasis": series["priceBasis"],
                 }
+                if series["capability"] == "derived_value":
+                    kind["provider"] = series.get("provider")
+                    kind["key"] = series.get("key")
                 targets.append({"instrument": record, "kinds": [kind]})
                 if kind not in data:
                     data.append(kind)
@@ -501,7 +559,7 @@ class PublicActions(PublicData):
                     "invalid_input", t("Exact series already specify the data and timeframe")
                 )
             for entry in request["series"]:
-                record = await self.record(entry["instrumentId"])
+                record = await self._record_for_exact_series(entry)
                 calendar = record["calendarId"]
                 selections.append(
                     {

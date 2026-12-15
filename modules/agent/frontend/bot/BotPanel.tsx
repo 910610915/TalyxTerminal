@@ -77,9 +77,28 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
     },
     [ctx, fail],
   );
-  const loadLibrary = () => {
+  const loadLibrary = useCallback(() => {
     void botRequest<BotLibrary>(ctx, "library").then(setLibrary).catch(fail);
-  };
+  }, [ctx, fail]);
+  // Live-refresh signalChannels whenever external signal channels are created, updated, renamed, or deleted.
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    const schedule = () => {
+      if (!active) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (active) loadLibrary();
+      }, 60);
+    };
+    const sub = ctx.streams.subscribe("platform.signals.changes", {}, schedule);
+    void sub.catch(() => undefined);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      void sub.then(handle => handle.close()).catch(() => undefined);
+    };
+  }, [ctx, loadLibrary]);
   const mutate = (op: string, value: Record<string, unknown>) => {
     void command(op, value)
       .then(refresh)
@@ -303,6 +322,7 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
             models, library, loadLibrary,
             routine: (op, args) => command(op, args).then(refresh),
             manageModels: () => ctx.platform.settings.open("agent.models"),
+            manageSignalChannels: () => ctx.platform.settings.open("external_signals"),
             undo: (id, direction) => mutate("revert_run", { id, direction }),
             upload: (id, file) => { void readData(file).then(data => command("upload", { id, name: file.name, data: data.split(",")[1] })).then(loadLibrary).catch(fail); },
             memories: id => memories(id).catch(reason => { fail(reason); return null; }),

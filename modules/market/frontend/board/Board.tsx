@@ -132,7 +132,7 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
     market: start.market ?? "a-shares",
     page: start.page ?? "overview",
     list: start.list ?? "mine",
-    mode: start.mode ?? "conditions",
+    mode: initialRoute?.screenMode ?? start.mode ?? "conditions",
     data: mappedInitial?.data ?? start.data ?? "library",
     eventsKind: start.eventsKind ?? "all",
     eventsMarket: start.eventsMarket ?? "all",
@@ -205,7 +205,12 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
       if (route.watchlistId !== undefined) setSelectedWatchlistId(route.watchlistId ?? null);
       if (route.screenId !== undefined) setSelectedScreenId(route.screenId ?? null);
       if (route.sourceId !== undefined) setSelectedSourceId(route.sourceId ?? null);
-      setPlace(p => ({ ...p, area: next.area, data: next.data ?? p.data }));
+      setPlace(p => ({
+        ...p,
+        area: next.area,
+        data: next.data ?? p.data,
+        ...(route.screenMode ? { mode: route.screenMode } : {}),
+      }));
       setOpening(false);
     });
   }, [registerRoute]);

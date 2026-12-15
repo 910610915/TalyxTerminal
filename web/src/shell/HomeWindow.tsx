@@ -4,6 +4,7 @@ import { ExperienceShellStyles } from "./ExperienceShellStyles";
 import { HomeStone } from "./HomeStone";
 import { ModuleIcon } from "./ModuleIcon";
 import { ShellHomeBar, type HomeBarTarget } from "./ShellTopBar";
+import { MigrationReportModal } from "./MigrationReportDialog";
 import { useShellAlerts, type ShellAttention } from "./shellChrome";
 import { SavedWorkspaceDialogs, useSavedWorkspaces, type SavedWorkspace } from "./savedWorkspaces";
 import { workspaceWindowCommand } from "./workspaceWindows";
@@ -229,6 +230,7 @@ export function HomeWindow() {
         onClose={() => { setRenaming(null); setDeleting(null); }}
         onRenamed={() => { say(t("Workspace renamed.")); void catalog.refresh(); }}
         onDeleted={() => { say(t("Workspace deleted.")); void catalog.refresh(); }} />
+      <MigrationReportModal onOpenCommunity={id => openCommunity(id)} />
       <main>
         <section className={`screen${screen === "home" ? " is-active" : ""}`}>
           <HomeScreen recent={catalog.saved[0] ?? null} onOpenLayouts={goManager} onOpenCommunity={goCommunity}

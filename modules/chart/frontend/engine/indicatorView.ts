@@ -13,7 +13,7 @@ import { BrokenLineSeries, type BrokenLineMode } from "./brokenLine";
 import { lastValueLabel } from "./priceLabels";
 import { VOLUME_FORMAT, dynamicVolumeFormat, seriesFormat, unitFormat, type PriceFormat } from "./precision";
 import type { PlotStyle } from "../wire";
-import { BandFill, BarBackground, NA_COLOR, PineDrawings, drawnColor, pineColor, scriptColor, type PineDrawingSet } from "./pinePrimitives";
+import { BandFill, BarBackground, NA_COLOR, PineDrawings, drawnColor, pineColor, scriptColor, type PineDrawingSet, type PineLabelHit } from "./pinePrimitives";
 
 export interface PineMeta {
   id: string; kind: "plot" | "shape" | "char" | "arrow" | "candle" | "bar" | "bgcolor" | "barcolor" | "hline" | "fill";
@@ -140,6 +140,20 @@ export class IndicatorView {
     } else {
       this.rebuild();
     }
+  }
+
+  /** Hit-test Pine labels with tooltips drawn by this indicator on `paneIndex`. */
+  hitLabel(paneIndex: number, x: number, y: number): PineLabelHit | null {
+    if (!this.placement.visible) return null;
+    if (paneIndex === this.view.pricePane && this.overlayDrawings) {
+      const hit = this.overlayDrawings.hitLabel(x, y);
+      if (hit) return hit;
+    }
+    if (paneIndex === this.placement.pane && this.localDrawings) {
+      const hit = this.localDrawings.hitLabel(x, y);
+      if (hit) return hit;
+    }
+    return null;
   }
 
   /** New meta, a replace, or other look: everything again. */

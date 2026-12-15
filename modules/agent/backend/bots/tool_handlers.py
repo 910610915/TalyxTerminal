@@ -132,10 +132,10 @@ def handle_create_or_move_bot(
     return encode(result)
 
 
-def handle_run_routine(ctx: BotToolContext, call_id: str, value: dict[str, Any]) -> str:
+async def handle_run_routine(ctx: BotToolContext, call_id: str, value: dict[str, Any]) -> str:
     bots, ws = ctx.bots, ctx.ws
     if bots.db.execute("SELECT 1 FROM bot_wakes WHERE id=?", (call_id,)).fetchone() is None:
-        bots.test_routine(ws, text_value(value.get("id"), t("Enter the routine ID")), run=call_id)
+        await bots.test_routine(ws, text_value(value.get("id"), t("Enter the routine ID")), run=call_id)
     return "Started. The run shows in the bot's runs; its answer comes in the bot's own chat."
 
 
@@ -213,7 +213,7 @@ async def dispatch_manage(ctx: BotToolContext, operation: str, value: dict[str, 
     if operation in {"create_bot", "move_to_bot"}:
         return handle_create_or_move_bot(ctx, call_id, operation, value)
     if operation == "run_routine":
-        return handle_run_routine(ctx, call_id, value)
+        return await handle_run_routine(ctx, call_id, value)
     existing = ctx.bots.db.execute(
         "SELECT * FROM bot_edits WHERE workspace=? AND id=?", (ctx.ws, call_id)
     ).fetchone()
@@ -226,6 +226,8 @@ async def dispatch_manage(ctx: BotToolContext, operation: str, value: dict[str, 
     if operation == "create_group":
         return handle_create_group(ctx, call_id, value)
     if operation in {"save_routine", "toggle_routine"}:
+        if operation == "save_routine":
+            await ctx.bots.ensure_signal_channels_for_routine(ctx.ws, value)
         return handle_routine_change(ctx, call_id, operation, value)
     raise ContractError("invalid_input", t("Unknown bot management operation"))
 

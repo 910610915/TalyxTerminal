@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 
 from talyx_sdk.i18n import t
@@ -26,6 +27,7 @@ from talyx_sdk.i18n import t
 from .common import DAY_NS, MarketError, now_ns, ns_of_date
 from .data import READ_REQUEST_LIMIT
 from .routing import in_worker
+from .sources.extension import ExtensionSource
 from .store import DocumentStore
 
 KINDS = ("actions", "factors", "members", "classification", "shares", "financials", "earnings_dates", "market_cap",
@@ -51,6 +53,92 @@ COLUMNS = {
                "lendingVolume", "lendingBalance", "lendingSell", "lendingRepay", "lendingNetSell", "totalBalance",
                "knownAt"),
 }
+_WEIGHT_COLUMNS = ("code", "from", "until", "weight", "knownAt")
+_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "actions": ("exDate", "kind", "knownAt"),
+    "factors": ("exDate", "splitFactor", "dividendFactor", "knownAt"),
+    "members": ("code", "from", "knownAt"),
+    "weights": ("code", "from", "until", "weight", "knownAt"),
+    "classification": ("scheme", "level", "knownAt"),
+    "shares": ("date", "shares", "kind", "knownAt"),
+    "financials": ("metric", "periodEnd", "periodKind", "value", "knownAt"),
+    "earnings_dates": ("date", "knownAt"),
+    "market_cap": ("date", "value", "knownAt"),
+    "categories": ("category", "name", "knownAt"),
+    "st": ("date", "isST", "knownAt"),
+    "dragon_tiger": ("date", "code", "knownAt"),
+    "margin": ("date", "code", "knownAt"),
+}
+_NONEMPTY_STR_FIELDS = frozenset({"code", "scheme", "level", "kind", "metric", "periodKind", "category", "name"})
+_TIMESTAMP_FIELDS = frozenset({"knownAt", "exDate", "recordDate", "payDate", "from", "until", "date", "periodEnd"})
+_CANONICAL_NS_RE = re.compile(r"^(0|[1-9][0-9]*)$")
+
+
+def validate_research_rows(
+    kind: str,
+    rows: Any,
+    *,
+    source_id: str | None = None,
+    strict_columns: bool = True,
+) -> list[dict]:
+    """Validate research rows against ``COLUMNS[kind]`` and canonical ``knownAt`` nanosecond strings."""
+    allowed_tuple = _WEIGHT_COLUMNS if kind == "weights" else COLUMNS.get(kind)
+    if allowed_tuple is None:
+        raise MarketError("invalid_input", t("{name} is not a research kind", name=kind), source_id=source_id)
+    if not isinstance(rows, list):
+        raise MarketError("source_unavailable", t("Source returned an invalid research payload"), source_id=source_id)
+    allowed = set(allowed_tuple)
+    required = _REQUIRED_FIELDS.get(kind, ("knownAt",))
+    validated: list[dict] = []
+    for raw in rows:
+        if not isinstance(raw, dict):
+            raise MarketError(
+                "source_unavailable",
+                t("Research {kind} row must be an object", kind=kind),
+                source_id=source_id,
+            )
+        if strict_columns:
+            unknown = [col for col in raw if col not in allowed]
+            if unknown:
+                raise MarketError(
+                    "source_unavailable",
+                    t("Research {kind} row has unexpected columns: {columns}", kind=kind, columns=", ".join(sorted(unknown))),
+                    source_id=source_id,
+                )
+        for field in required:
+            if field not in raw or raw[field] is None:
+                raise MarketError(
+                    "source_unavailable",
+                    t("Research {kind} row is missing required field {field}", kind=kind, field=field),
+                    source_id=source_id,
+                )
+            if field in _NONEMPTY_STR_FIELDS and (not isinstance(raw[field], str) or not raw[field].strip()):
+                raise MarketError(
+                    "source_unavailable",
+                    t("Research {kind} row has invalid field {field}", kind=kind, field=field),
+                    source_id=source_id,
+                )
+        if kind == "st" and not isinstance(raw["isST"], bool):
+            raise MarketError(
+                "source_unavailable",
+                t("Research {kind} row has invalid field {field}", kind=kind, field="isST"),
+                source_id=source_id,
+            )
+        for field in _TIMESTAMP_FIELDS:
+            if field in raw and raw[field] is not None:
+                val = raw[field]
+                if not isinstance(val, str) or not _CANONICAL_NS_RE.fullmatch(val):
+                    raise MarketError(
+                        "source_unavailable",
+                        t("Research {kind} row has invalid timestamp field {field}", kind=kind, field=field),
+                        source_id=source_id,
+                    )
+        clean = dict(raw)
+        if kind in ("classification", "members"):
+            clean.setdefault("from", None)
+            clean.setdefault("until", None)
+        validated.append(clean)
+    return validated
 
 
 class Research:
@@ -112,6 +200,13 @@ class Research:
                     return doc
                 raise MarketError("unsupported", t("No configured source gives {kind} for {symbol}", kind=kind, symbol=instrument['symbol']))
             rows = await self.market.registry.call(source, "research", target, kind)
+            source_obj = self.market.registry.entry(source).source
+            rows = validate_research_rows(
+                kind,
+                rows,
+                source_id=source,
+                strict_columns=isinstance(source_obj, ExtensionSource),
+            )
             if kind == "classification" and doc is not None and doc["source"] == source:
                 rows = merged_classification(doc["rows"], rows)
             same = doc is not None and doc["source"] == source and doc["rows"] == rows

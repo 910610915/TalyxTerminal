@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 
 from talyx_sdk import ContractError
+from talyx_sdk.i18n import t
 
 from .. import bars
 from ..common import SOURCE_CODES, MarketError
@@ -75,12 +76,42 @@ class ExtensionSource(Source):
         if archive is not None:
             value["archive"] = {"unit": archive[0], "start": str(archive[1])}
         result = await self._call(source_id, "history", value)
-        columns = bars.from_wire(result["columns"]) if result["columns"] else bars.empty()
+        columns = bars.from_wire_for_kind(kind, result.get("columns"), source_id=source_id)
         missing = result["emptyReason"] == "missing"
         return History(columns, None if result["next"] is None else int(result["next"]),
                        None if missing else result["emptyReason"],
                        none=[(int(item["start"]), int(item["end"])) for item in (result.get("none") or [])],
                        missing=missing)
+
+    async def quotes(self, source_id: str, targets: list[Target], basis: str) -> dict[str, dict]:
+        result = await self._call(
+            source_id,
+            "quotes",
+            {"sourceId": source_id, "targets": [target.wire() for target in targets], "basis": basis},
+        )
+        items = result.get("items") if isinstance(result, dict) else None
+        if not isinstance(items, list):
+            raise MarketError("source_unavailable", t("Source returned an invalid quotes payload"), source_id=source_id)
+        out: dict[str, dict] = {}
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("instrumentId"), str):
+                raise MarketError("source_unavailable", t("Source returned an invalid quotes item"), source_id=source_id)
+            out[item["instrumentId"]] = {
+                "quote": item.get("quote"),
+                "problem": item.get("problem"),
+            }
+        return out
+
+    async def research(self, source_id: str, target: Target, kind: str) -> list[dict]:
+        from ..research import validate_research_rows
+
+        result = await self._call(
+            source_id,
+            "research",
+            {"sourceId": source_id, "target": target.wire(), "kind": kind},
+        )
+        rows = result.get("rows") if isinstance(result, dict) else None
+        return validate_research_rows(kind, rows, source_id=source_id, strict_columns=True)
 
     def persisted_non_secret_settings(self, source_id: str) -> dict:
         """Persisted non-secret settings declared by this source, excluding secret and undeclared keys."""

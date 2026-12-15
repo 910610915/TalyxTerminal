@@ -58,6 +58,42 @@ class PlatformClient:
         """Restore the objects changed by one of your calls to their state before the call (undo) or after it (redo). Returns the result."""
         return await self.ctx.call("platform.changes.revert", input, workspace=workspace)
 
+    async def migration_acknowledge_report(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Mark the latest post-import checklist report as acknowledged so it does not auto-open again. Returns the result."""
+        return await self.ctx.call("platform.migration.acknowledge_report", input, workspace=workspace)
+
+    async def migration_apply_import(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Automatically back up current configuration, atomically replace files from a staged archive, and restart the Host. Returns a task id."""
+        return await self.ctx.call("platform.migration.apply_import", input, workspace=workspace)
+
+    async def migration_export(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Export platform and module configuration (excluding secrets and caches) to a ZIP archive. Returns a task id."""
+        return await self.ctx.call("platform.migration.export", input, workspace=workspace)
+
+    async def migration_import_readiness(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Refresh live open workspaces and active external AI write operations before applying an import. Returns the result."""
+        return await self.ctx.call("platform.migration.import_readiness", input, workspace=workspace)
+
+    async def migration_inspect_export(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Inspect mandatory lightweight configuration and optional heavy items with estimated sizes before export. Returns the result."""
+        return await self.ctx.call("platform.migration.inspect_export", input, workspace=workspace)
+
+    async def migration_inspect_import(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Validate a configuration archive (ZIP safety, SHA-256, cross-version checks) and return a staged preview. Returns the result."""
+        return await self.ctx.call("platform.migration.inspect_import", input, workspace=workspace)
+
+    async def migration_last_report(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read the latest post-import report (checklist of missing secrets, paused items, unbound paths, or rollback notice). Returns the result."""
+        return await self.ctx.call("platform.migration.last_report", input, workspace=workspace)
+
+    async def modules_accept_third_party_warning(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Record the user's explicit acknowledgement of the first-time third-party module security notice. Returns the result."""
+        return await self.ctx.call("platform.modules.accept_third_party_warning", input, workspace=workspace)
+
+    async def modules_check_updates(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Check GitHub (using ETag) for newer published releases or semantic version tags of external modules. Returns the result."""
+        return await self.ctx.call("platform.modules.check_updates", input, workspace=workspace)
+
     async def modules_definitions(self, input: dict, *, workspace: str | None = None) -> Any:
         """Every installed module's manifest, contract and state, for the window to load module frontends. Returns the result."""
         return await self.ctx.call("platform.modules.definitions", input, workspace=workspace)
@@ -70,21 +106,45 @@ class PlatformClient:
         """Enable a module and start it. Returns the result."""
         return await self.ctx.call("platform.modules.enable", input, workspace=workspace)
 
+    async def modules_generate_contract(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Generate and validate public/contract.json for a module folder inside its own Python environment. Returns the result."""
+        return await self.ctx.call("platform.modules.generate_contract", input, workspace=workspace)
+
+    async def modules_inspect_source(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Inspect a local module folder/zip or GitHub release/tag and stage it safely for confirmation. Returns the result."""
+        return await self.ctx.call("platform.modules.inspect_source", input, workspace=workspace)
+
     async def modules_install(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Install a module from a folder or a zip file, prepare its Python environment if it needs extra packages, Returns the result."""
+        """Install a module from a local folder/zip, GitHub release/tag, or inspected stagingToken, prepare its Python Returns the result."""
         return await self.ctx.call("platform.modules.install", input, workspace=workspace)
 
     async def modules_list(self, input: dict, *, workspace: str | None = None) -> Any:
         """Installed modules, whether each is enabled and running, and why one could not start. Returns the result."""
         return await self.ctx.call("platform.modules.list", input, workspace=workspace)
 
+    async def modules_logs(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read bounded, secret-redacted runtime and startup logs of a module. Returns the result."""
+        return await self.ctx.call("platform.modules.logs", input, workspace=workspace)
+
     async def modules_reload(self, input: dict, *, workspace: str | None = None) -> Any:
         """Regenerate a module's contract from its code and restart only that module. Returns the result."""
         return await self.ctx.call("platform.modules.reload", input, workspace=workspace)
 
+    async def modules_sources(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Recorded source and latest-version metadata for installed external modules. Returns the result."""
+        return await self.ctx.call("platform.modules.sources", input, workspace=workspace)
+
+    async def modules_trust_state(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Whether the user has acknowledged the first-time third-party module security warning. Returns the result."""
+        return await self.ctx.call("platform.modules.trust_state", input, workspace=workspace)
+
     async def modules_uninstall(self, input: dict, *, workspace: str | None = None) -> Any:
         """Stop and remove an installed module and its environment. Returns the result."""
         return await self.ctx.call("platform.modules.uninstall", input, workspace=workspace)
+
+    async def modules_upgrade(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Atomically upgrade an installed external module in place, preparing its new environment and contract before Returns the result."""
+        return await self.ctx.call("platform.modules.upgrade", input, workspace=workspace)
 
     async def network_pac_problem(self, input: dict, *, workspace: str | None = None) -> Any:
         """Whether an observed proxy script error still affects a requested destination. Returns the result."""
@@ -189,6 +249,34 @@ class PlatformClient:
     async def settings_write(self, input: dict, *, workspace: str | None = None) -> Any:
         """Set settings globally or for one workspace only. Global-only settings cannot be set for a workspace. Returns the result."""
         return await self.ctx.call("platform.settings.write", input, workspace=workspace)
+
+    async def signals_channels(self, input: dict, *, workspace: str | None = None) -> Any:
+        """List configured external signal channels and their live connection state without exposing secrets. Returns the result."""
+        return await self.ctx.call("platform.signals.channels", input, workspace=workspace)
+
+    async def signals_configure(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Create, update, rotate credentials for, clear stored records of, or delete an external signal channel (user only). Returns the result."""
+        return await self.ctx.call("platform.signals.configure", input, workspace=workspace)
+
+    async def signals_log(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read redacted external signal ingestion and connection audit logs. Returns the result."""
+        return await self.ctx.call("platform.signals.log", input, workspace=workspace)
+
+    async def signals_read(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read stored external signals with ascending/descending order, time/sequence filters, and single-record character slicing via seq + payloadOffset for payloads larger than 14,000 characters. Returns the result."""
+        return await self.ctx.call("platform.signals.read", input, workspace=workspace)
+
+    async def signals_simulate(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Inject a user-authored simulated signal into a channel, storing it and triggering subscribed charts and active bots (user only). Returns the result."""
+        return await self.ctx.call("platform.signals.simulate", input, workspace=workspace)
+
+    async def signals_status(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Inspect the dedicated loopback webhook listener port and status. Returns the result."""
+        return await self.ctx.call("platform.signals.status", input, workspace=workspace)
+
+    async def signals_test(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Dry-run probe of an inbound webhook (verifies listener, secret, and auth without storing or broadcasting a signal) or remote handshake probe of an outbound WS/SSE channel. Returns the result."""
+        return await self.ctx.call("platform.signals.test", input, workspace=workspace)
 
     async def storage_directories(self, input: dict, *, workspace: str | None = None) -> Any:
         """The calling module's data directory and user folder. Returns the result."""
@@ -308,6 +396,12 @@ class PlatformClient:
 
     async def subscribe_settings_changes(self, params: dict, *, workspace: str | None = None, cursor=None):
         return await self.ctx.subscribe("platform.settings.changes", params, workspace=workspace, cursor=cursor)
+
+    async def subscribe_signals_changes(self, params: dict, *, workspace: str | None = None, cursor=None):
+        return await self.ctx.subscribe("platform.signals.changes", params, workspace=workspace, cursor=cursor)
+
+    async def subscribe_signals_events(self, params: dict, *, workspace: str | None = None, cursor=None):
+        return await self.ctx.subscribe("platform.signals.events", params, workspace=workspace, cursor=cursor)
 
     async def subscribe_updates_changes(self, params: dict, *, workspace: str | None = None, cursor=None):
         return await self.ctx.subscribe("platform.updates.changes", params, workspace=workspace, cursor=cursor)

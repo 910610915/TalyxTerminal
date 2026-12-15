@@ -284,7 +284,12 @@ class BinanceFiles:
         native = record.get("nativeId") or record["symbol"].split(":")[0].replace("/", "")
         onboard = None
         if fam != "spot" and record.get("retiredAt") is None:
-            info = ((await self.source.markets("binance")).get(record["symbol"]) or {}).get("info") or {}
+            try:
+                info = ((await self.source.markets("binance")).get(record["symbol"]) or {}).get("info") or {}
+            except MarketError:
+                if file is None:
+                    raise
+                info = {}
             if info.get("onboardDate"):
                 onboard = int(info["onboardDate"]) * MS
         if fam != "spot" and record.get("retiredAt") is None and onboard is not None and start >= onboard and (

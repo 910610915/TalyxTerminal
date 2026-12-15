@@ -17,6 +17,7 @@ import secrets
 import sys
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 from talyx_sdk import i18n, network_changes, wire
@@ -31,6 +32,29 @@ log = logging.getLogger("talyx.modules")
 FAILURES = 3
 # A process that ran this long before exiting counts as having started fine.
 STABLE_SECONDS = 30.0
+LOG_BUFFER_LINES = 500
+PROBLEM_TAIL_LINES = 40
+
+
+class ModuleLogBuffer:
+    """Bounded per-module log ring buffer with monotonic sequence numbers and UTC timestamps."""
+
+    def __init__(self, maxlen: int = LOG_BUFFER_LINES):
+        self.maxlen = maxlen
+        self.seq = 0
+        self.entries: collections.deque[tuple[int, str, str]] = collections.deque(maxlen=maxlen)
+
+    def append(self, line: str) -> tuple[int, str, str]:
+        self.seq += 1
+        entry = (self.seq, datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"), line)
+        self.entries.append(entry)
+        return entry
+
+    def tail(self, limit: int) -> tuple[int, list[tuple[int, str, str]]]:
+        items = list(self.entries)
+        if limit < len(items):
+            items = items[-limit:]
+        return self.seq, items
 
 
 class ModuleEndpoint(Endpoint):
@@ -69,6 +93,9 @@ class ModuleEndpoint(Endpoint):
 class ModuleProcess:
     """One module's process over its lifetimes: started, ready, restarted, stopped."""
 
+    supervisor: Supervisor | None = None
+    module_id: str = ""
+
     def __init__(self, supervisor: Supervisor, module_id: str, directory: Path, package: str, entry: str,
                  contract: dict, python: str):
         self.supervisor, self.module_id, self.directory = supervisor, module_id, directory
@@ -82,7 +109,7 @@ class ModuleProcess:
         self.ready_info: dict | None = None
         self.started_at = 0.0
         self.failures = 0
-        self.output: collections.deque[str] = collections.deque(maxlen=40)
+        self.output: collections.deque[str] = collections.deque(maxlen=LOG_BUFFER_LINES)
         self.wanted = False
         self.ready_event = asyncio.Event()
         self.watcher: asyncio.Task | None = None
@@ -131,7 +158,9 @@ class ModuleProcess:
         self.failures = 0 if ran > STABLE_SECONDS else self.failures + 1
         if self.failures >= FAILURES:
             self.state = "failed"
-            self.problem = f"Exited with code {code} {self.failures} times in a row:\n" + "\n".join(self.output)
+            tail_lines = list(self.output)[-PROBLEM_TAIL_LINES:]
+            summary = self._redact("\n".join(tail_lines))
+            self.problem = f"Exited with code {code} {self.failures} times in a row:\n" + summary
             log.error("%s could not start: %s", self.module_id, self.problem)
             self.supervisor.router.provider_failed(
                 self.module_id,
@@ -145,8 +174,16 @@ class ModuleProcess:
         if self.wanted and self.process is process:
             await self._launch()
 
+    def _redact(self, text: str) -> str:
+        if self.supervisor is None:
+            return text
+        redacted = self.supervisor.redact_text(self.module_id, text)
+        return redacted if isinstance(redacted, str) else text
+
     def _log_line(self, raw: bytes) -> None:
-        line = raw.decode("utf-8", "replace").rstrip()
+        line = self._redact(raw.decode("utf-8", "replace").rstrip())
+        if self.supervisor is not None:
+            self.supervisor.record_log(self.module_id, line)
         self.output.append(line)
         if sys.stderr is not None:
             with contextlib.suppress(OSError, ValueError):
@@ -269,13 +306,33 @@ class ModuleProcess:
         self.supervisor.changed(self)
 
 
+async def wait_process_ready(process: ModuleProcess, timeout: float = 30.0) -> tuple[bool, str | None]:
+    """Wait until ``process`` reaches ``ready`` or ``failed``, or until ``timeout`` seconds elapse."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if process.state == "ready":
+            return True, None
+        if process.state == "failed":
+            return False, process.problem or t("The module failed to start.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, process.problem or t("The module did not become ready within {seconds} s.", seconds=int(timeout))
+        try:
+            await asyncio.wait_for(process.ready_event.wait(), min(remaining, 0.2))
+        except TimeoutError:
+            continue
+
+
 class Supervisor:
     def __init__(self, router: Router, platform_root: Path, check_workspace: Callable[[str], None],
                  on_change: Callable[[ModuleProcess], None], on_module_frame: Callable,
-                 on_connected: Callable[[ModuleProcess], None] | None = None):
+                 on_connected: Callable[[ModuleProcess], None] | None = None,
+                 redactor: Callable[[str, str], str] | None = None):
         self.router, self.platform_root, self.check_workspace = router, platform_root, check_workspace
         self.changed, self.on_module_frame, self.on_connected = on_change, on_module_frame, on_connected
+        self._redactor = redactor
         self.processes: dict[str, ModuleProcess] = {}
+        self.log_buffers: dict[str, ModuleLogBuffer] = {}
         self.tokens: dict[str, ModuleProcess] = {}
         self.environment: dict[str, str] = {}
         """Set for every module process (the platform's shared folder)."""
@@ -310,6 +367,21 @@ class Supervisor:
             writer.close()
             return
         await process.serve(reader, writer, pid)
+
+    def redact_text(self, module_id: str, text: str) -> str:
+        return self._redactor(module_id, text) if self._redactor is not None else text
+
+    def record_log(self, module_id: str, line: str) -> None:
+        buf = self.log_buffers.get(module_id)
+        if buf is None:
+            buf = self.log_buffers[module_id] = ModuleLogBuffer()
+        buf.append(line)
+
+    def read_logs(self, module_id: str, tail: int = 200) -> tuple[int, list[tuple[int, str, str]]]:
+        buf = self.log_buffers.get(module_id)
+        if buf is None:
+            return 0, []
+        return buf.tail(tail)
 
     def add(self, process: ModuleProcess) -> None:
         self.processes[process.module_id] = process

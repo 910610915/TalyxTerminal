@@ -219,9 +219,17 @@ output: Restored
 input: SaveDocumentInput
 output: SaveResult
 }
+"entries.open": {
+input: OpenEntryInput
+output: OpenedEntry
+}
 help: {
 input: ListProjectsInput
 output: HelpPage
+}
+"portal.read": {
+input: Empty
+output: PortalData
 }
 "projects.create_module": {
 input: CreateModuleInput
@@ -246,6 +254,10 @@ output: ProjectModuleState
 "projects.open": {
 input: OpenProjectInput
 output: Project
+}
+"projects.package_module": {
+input: PackageModuleInput
+output: PackagedModule
 }
 "projects.read_tree": {
 input: ReadTreeInput
@@ -517,6 +529,20 @@ version: number
 status: ("saved" | "clean" | "conflict")
 message: (string | null)
 }
+export interface OpenEntryInput {
+moduleId: string
+supportId: string
+entryId: string
+}
+export interface OpenedEntry {
+openTarget?: (OpenTargetRef | null)
+documentSource?: (FileSource | ContributionSource | null)
+}
+export interface OpenTargetRef {
+module: string
+panelType: string
+objectId: string
+}
 export interface ListProjectsInput {
 cursor?: (string | null)
 limit?: (number | null)
@@ -530,12 +556,83 @@ name: string
 source: (FileSource | ContributionSource)
 support: string
 }
+export interface Empty {
+
+}
+export interface PortalData {
+templates: PortalTemplate[]
+entries: PortalEntry[]
+projects: PortalLocalProject[]
+externalModules: PortalExternalModule[]
+}
+export interface PortalTemplate {
+provider: string
+moduleId: string
+supportId: string
+templateId: string
+title: string
+help: string
+category: ("data_source" | "module" | "other")
+icon?: (string | null)
+}
+export interface PortalEntry {
+provider: string
+moduleId: string
+supportId: string
+entryId: string
+title: string
+help: string
+category: ("indicator" | "strategy" | "screener" | "script" | "other")
+icon?: (string | null)
+}
+export interface PortalLocalProject {
+projectId?: (string | null)
+name: string
+root: string
+rootUri: string
+status: ("available" | "unavailable" | "replaced" | "reference")
+lastOpened?: (string | null)
+moduleId?: (string | null)
+moduleName?: (string | null)
+moduleVersion?: (string | null)
+installedInModulesDir?: boolean
+runtime?: (RuntimeState | null)
+}
+export interface RuntimeState {
+enabled: boolean
+state: string
+problem: (string | null)
+source: string
+}
+export interface PortalExternalModule {
+moduleId: string
+name: string
+version: string
+description: string
+enabled: boolean
+state: string
+problem?: (string | null)
+sourceType?: (("local" | "github") | null)
+repo?: (string | null)
+}
 export interface CreateModuleInput {
 name: string
 /**
  * Defaults to the name in lowercase with underscores.
  */
 moduleId?: (string | null)
+/**
+ * Template provider: 'developer' (default) or '<moduleId>:<supportId>' from developer.portal.read.
+ */
+templateProvider?: (string | null)
+/**
+ * Template identifier (e.g. 'panel_module', 'backend_module', or a module-contributed templateId).
+ */
+templateId?: (string | null)
+/**
+ * Optional author name written into talyx.module.json.
+ */
+author?: (string | null)
 }
 export interface CreatedModule {
 moduleId: string
@@ -543,6 +640,7 @@ projectId: string
 name: string
 rootUri: string
 directory: string
+openFile?: string
 }
 export interface FileRevisionInput {
 projectId: string
@@ -614,18 +712,32 @@ directory: string
  */
 installed: boolean
 }
-export interface RuntimeState {
-enabled: boolean
-state: string
-problem: (string | null)
-source: string
-}
 export interface OpenProjectInput {
 directory: string
 /**
  * Shown instead of the folder's name; opening the folder again updates it.
  */
 name?: (string | null)
+}
+export interface PackageModuleInput {
+projectId: string
+/**
+ * Optional absolute output .zip path; defaults to <project>/dist/<moduleId>-<version>.zip.
+ */
+outputPath?: (string | null)
+}
+export interface PackagedModule {
+moduleId: string
+name: string
+version: string
+file: PackagedFile
+filesCount: number
+warnings: string[]
+}
+export interface PackagedFile {
+path: string
+bytes: number
+sha256: string
 }
 export interface ReadTreeInput {
 projectId: string
@@ -679,18 +791,18 @@ kind: ("opened" | "changed" | "saved" | "resolved")
 origin: string
 externalState: ("present" | "deleted")
 }
-export interface Empty {
-
-}
 /**
- * A module's help for documents it knows: guides and examples listed in Developer's Help, and (``language``) the
- * Python a file is analysed against.
+ * A module's help for documents it knows: guides and examples listed in Developer's Help,
+ * (``language``) the Python a file is analysed against, (``entry``) code/script authoring entries,
+ * and (``template``) standalone TALYX module templates.
  */
 export interface DevelopmentSupport {
 name: string
-capabilities?: ("language")[]
+capabilities?: ("language" | "entry" | "template")[]
 appliesTo?: AppliesTo
 documentation?: Documentation[]
+entries?: CreationEntryDescriptor[]
+templates?: ModuleTemplateDescriptor[]
 }
 export interface AppliesTo {
 sourceKinds?: ("file" | "contribution")[]
@@ -703,6 +815,26 @@ name: string
 source: (FileSource | ContributionSource)
 }
 /**
+ * A code or script authoring entry a module contributes to Developer's entry portal.
+ */
+export interface CreationEntryDescriptor {
+id: string
+title: string
+help: string
+category?: ("indicator" | "strategy" | "screener" | "script" | "other")
+icon?: (string | null)
+}
+/**
+ * A starter TALYX module template a module contributes to Developer's entry portal.
+ */
+export interface ModuleTemplateDescriptor {
+templateId: string
+title: string
+help: string
+category?: ("data_source" | "module" | "other")
+icon?: (string | null)
+}
+/**
  * Documents a module serves itself (read, and written unless ``readOnly``).
  */
 export interface DocumentSourceDescriptor {
@@ -712,7 +844,7 @@ watch?: boolean
 }
 
 export const MODULE = "developer";
-export const ACTIONS = ["documents.create", "documents.create_checkpoint", "documents.edit", "documents.list", "documents.open", "documents.read", "documents.read_checkpoint", "documents.read_source", "documents.read_versions", "documents.replace_files", "documents.resolve", "documents.restore_checkpoint", "documents.save", "help", "projects.create_module", "projects.file_history", "projects.instructions", "projects.list", "projects.module_status", "projects.open", "projects.read_tree", "projects.remove", "projects.restore_revision"] as const;
+export const ACTIONS = ["documents.create", "documents.create_checkpoint", "documents.edit", "documents.list", "documents.open", "documents.read", "documents.read_checkpoint", "documents.read_source", "documents.read_versions", "documents.replace_files", "documents.resolve", "documents.restore_checkpoint", "documents.save", "entries.open", "help", "portal.read", "projects.create_module", "projects.file_history", "projects.instructions", "projects.list", "projects.module_status", "projects.open", "projects.package_module", "projects.read_tree", "projects.remove", "projects.restore_revision"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = [] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

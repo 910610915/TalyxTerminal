@@ -115,3 +115,53 @@ def group_handoff(group, limit):
 
 def decode_rows(rows):
     return [json.loads(row[0]) for row in rows]
+
+
+def humanize_source(
+    source_id: str,
+    source_meta: dict | None = None,
+    *,
+    event: dict | None = None,
+    params: dict | None = None,
+    signal_channels: dict | None = None,
+) -> str:
+    """Human-readable label for a trigger event source or signal channel."""
+    if isinstance(event, dict):
+        channel_name = event.get("channelName")
+        if isinstance(channel_name, str) and channel_name.strip():
+            return channel_name.strip()
+        channel_id = event.get("channelId")
+        if isinstance(channel_id, str) and signal_channels and channel_id in signal_channels:
+            name = signal_channels[channel_id].get("name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    if isinstance(params, dict):
+        channel_id = params.get("channelId")
+        if isinstance(channel_id, str) and signal_channels and channel_id in signal_channels:
+            name = signal_channels[channel_id].get("name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    if source_id == "platform.signals.events" or (
+        isinstance(source_meta, dict) and source_meta.get("name") == "signals.events"
+    ):
+        return t("External signal")
+    if isinstance(source_meta, dict):
+        desc = (source_meta.get("description") or "").split(".", 1)[0].strip()
+        if desc and len(desc) <= 36:
+            return desc
+        raw_name = source_meta.get("name") or source_id.partition(".")[2] or source_id
+        pretty = raw_name.replace(".", " ").replace("_", " ").strip()
+        mod = source_meta.get("moduleName")
+        if (
+            isinstance(mod, str)
+            and mod.strip()
+            and mod.lower() not in {"platform", "talyx"}
+            and pretty
+            and not pretty.lower().startswith(mod.lower())
+        ):
+            return f"{mod} {pretty}"
+        if pretty:
+            return pretty[0].upper() + pretty[1:]
+    stripped = source_id.removeprefix("platform.")
+    pretty = stripped.replace(".", " ").replace("_", " ").strip()
+    return (pretty[0].upper() + pretty[1:]) if pretty else source_id

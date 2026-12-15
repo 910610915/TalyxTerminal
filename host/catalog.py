@@ -7,9 +7,11 @@ small and hand-written; its contract (``public/contract.json``) is generated fro
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
+import logging
 import shutil
 import sys
 import zipfile
@@ -23,6 +25,7 @@ from talyx_sdk.i18n import read_dictionary, t
 
 from .files import write_json
 
+log = logging.getLogger("talyx.catalog")
 MANIFEST = "talyx.module.json"
 MANIFEST_VERSION = 5
 MANIFEST_SCHEMA = Path(__file__).resolve().parents[1] / "contracts" / "manifest_v5.schema.json"
@@ -179,8 +182,43 @@ class Catalog:
         self.state_path, self.environments_root = state_path, environments_root
         self.modules: dict[str, Installed] = {}
         self.skipped: dict[str, UnreadableModule] = {}
-        self.disabled: set[str] = set(json.loads(state_path.read_text(encoding="utf-8"))["disabled"]) \
-            if state_path.exists() else set()
+        raw_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+        self.disabled: set[str] = set(raw_state.get("disabled", []))
+        self.third_party_warning_accepted: bool = bool(raw_state.get("thirdPartyWarningAccepted", False))
+
+    def recover_incomplete_operations(self) -> None:
+        """Clean leftover staging folders and restore interrupted upgrades before module discovery."""
+        from .module_packages import rename_with_retry, rmtree_with_retry
+
+        if not self.installed_root.exists():
+            return
+        for entry in sorted(self.installed_root.iterdir()):
+            name = entry.name
+            if name.startswith((".stage-", ".install-", ".copy-")):
+                if entry.is_dir():
+                    rmtree_with_retry(entry, ignore_errors=True)
+                else:
+                    with contextlib.suppress(OSError):
+                        entry.unlink(missing_ok=True)
+            elif name.startswith(".download-") and entry.is_file():
+                with contextlib.suppress(OSError):
+                    entry.unlink(missing_ok=True)
+        for entry in sorted(self.installed_root.iterdir()):
+            if not entry.is_dir() or not entry.name.startswith(".backup-"):
+                continue
+            rest = entry.name.removeprefix(".backup-")
+            module_id = rest.rsplit("-", 1)[0]
+            if not module_id:
+                continue
+            target = self.installed_root / module_id
+            if not target.exists():
+                try:
+                    rename_with_retry(entry, target)
+                    log.info("Recovered interrupted upgrade for module %s from %s", module_id, entry.name)
+                except OSError as exc:
+                    log.warning("Could not restore backup %s for %s: %s", entry, module_id, exc)
+            else:
+                rmtree_with_retry(entry, ignore_errors=True)
 
     def discover(self) -> None:
         self.modules.clear()
@@ -188,7 +226,10 @@ class Catalog:
         for source, root in (("official", self.official_root), ("installed", self.installed_root)):
             if not root.exists():
                 continue
-            for directory in sorted(path for path in root.iterdir() if (path / MANIFEST).exists()):
+            for directory in sorted(
+                path for path in root.iterdir()
+                if path.is_dir() and not path.name.startswith(".") and (path / MANIFEST).exists()
+            ):
                 manifest = None
                 try:
                     manifest = read_manifest(directory)
@@ -208,6 +249,12 @@ class Catalog:
     def load(self, directory: Path, source: str, *, manifest: dict | None = None) -> Installed:
         if manifest is None:
             manifest = read_manifest(directory)
+        if source == "installed" and not manifest.get("entries", {}).get("backend"):
+            raise ContractError(
+                "invalid_module",
+                t("{id}: external modules must declare entries.backend (frontend-only modules are not supported yet)",
+                  id=manifest["id"]),
+            )
         try:
             contract = json.loads((directory / "public" / "contract.json").read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
@@ -229,12 +276,45 @@ class Catalog:
             item.python = str(self.environment_python(item))
         return item
 
+    def environment_folder(self, module_id: str, requirements: list[str] | None = None) -> Path:
+        from .module_packages import requirements_hash
+
+        if requirements:
+            return self.environments_root / f"{module_id}-{requirements_hash(requirements)}"
+        return self.environments_root / module_id
+
     def environment_python(self, item: Installed) -> Path:
-        folder = self.environments_root / item.id
+        requirements = item.manifest.get("python", {}).get("requirements") or []
+        folder = self.environment_folder(item.id, requirements if requirements else None)
         return folder / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
 
+    def cleanup_old_environments(self, module_id: str, *, keep: Path | None = None) -> None:
+        from .module_packages import rmtree_with_retry
+
+        if not self.environments_root.is_dir():
+            return
+        keep_resolved = keep.resolve() if keep is not None else None
+        for entry in sorted(self.environments_root.iterdir()):
+            if not entry.is_dir():
+                continue
+            if entry.name != module_id and not entry.name.startswith(f"{module_id}-"):
+                continue
+            if keep_resolved is not None and entry.resolve() == keep_resolved:
+                continue
+            rmtree_with_retry(entry, ignore_errors=True)
+
+    def accept_third_party_warning(self) -> None:
+        self.third_party_warning_accepted = True
+        self.save_state()
+
     def save_state(self) -> None:
-        write_json(self.state_path, {"disabled": sorted(self.disabled)})
+        write_json(
+            self.state_path,
+            {
+                "disabled": sorted(self.disabled),
+                "thirdPartyWarningAccepted": self.third_party_warning_accepted,
+            },
+        )
 
     def get(self, module_id: str) -> Installed:
         try:
@@ -303,12 +383,8 @@ class Catalog:
                 shutil.copytree(source, staging, dirs_exist_ok=True,
                                 ignore=shutil.ignore_patterns("__pycache__", "node_modules", ".git"))
             elif zipfile.is_zipfile(source):
-                with zipfile.ZipFile(source) as archive:
-                    for member in archive.namelist():
-                        target = (staging / member).resolve()
-                        if not target.is_relative_to(staging.resolve()):
-                            raise ContractError("invalid_module", t("The archive writes outside its folder: {member}", member=member))
-                    archive.extractall(staging)
+                from .module_packages import extract_safe_zip
+                extract_safe_zip(source, staging)
             else:
                 raise ContractError("invalid_input", t("{source} is neither a folder nor a zip file", source=source))
             roots = [path for path in staging.iterdir() if (path / MANIFEST).exists()]
@@ -339,6 +415,6 @@ class Catalog:
         item = self.get(module_id)
         remove_code(item.directory, item.manifest["name"])
         del self.modules[module_id]
-        shutil.rmtree(self.environments_root / module_id, ignore_errors=True)
+        self.cleanup_old_environments(module_id, keep=None)
         self.disabled.discard(module_id)
         self.save_state()

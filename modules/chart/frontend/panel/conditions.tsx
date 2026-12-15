@@ -1,4 +1,4 @@
-import { indicatorLabel } from "../indicatorText";
+import { indicatorDisplayName, indicatorLabel } from "../indicatorText";
 import { t } from "../i18n";
 /* One condition, as alerts and screens write it (TradingView's alert condition row): a source, the operator, what it is
    compared with (another source or a value, or a channel's two bounds), or an amount within some bars. */
@@ -44,11 +44,14 @@ export function indicatorSources(entry: ChartEntry, catalog: CatalogEntry[] | nu
   const sources: Sources = new Map();
   for (const indicator of entry.chart!.document.indicators) {
     const definition = catalog?.find(item => item.source === indicator.definition.source && item.id === indicator.definition.id);
-    if (definition?.visibleRange) continue;
+    if (definition?.visibleRange || definition?.readsSignals) continue;
     const customName = Boolean(indicator.name);
-    const name = indicator.name ?? indicatorLabel(indicator.definition.source, definition?.shortTitle ?? indicator.definition.id);
+    const name = indicatorDisplayName(indicator, definition);
     const fullTitle = definition ? indicatorLabel(indicator.definition.source, definition.title) : undefined;
-    const plots = (entry.feed.indicators.get(indicator.id)?.meta ?? []).filter(meta => meta.kind === "plot");
+    const rawPlots = (entry.feed.indicators.get(indicator.id)?.meta ?? []).filter(meta => meta.kind === "plot");
+    const plots = rawPlots.length > 0
+      ? rawPlots
+      : (indicator.definition.source === "derived" ? [{ id: "value", kind: "plot" as const, title: name }] : []);
     for (const meta of plots) {
       const plotLabel = indicatorLabel(indicator.definition.source, meta.title ?? meta.id);
       const label = formatConditionSourceLabel(name, plotLabel, {

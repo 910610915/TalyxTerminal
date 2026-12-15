@@ -93,7 +93,7 @@ export function WorkspaceFrame() {
         }
       }
       if (prepFailures.length > 0) throw new Error(prepFailures.join("; "));
-      const current = ref.current!, captured = current.changes;
+      const current = ref.current!, captured = current.changes, capturedDerived = current.derivedChanges ?? 0;
       const effectiveName = (trimmed || current.name.trim() || t("Untitled")).trim();
       const composed = composeWorkspace(current, layoutReader.current?.() ?? current.dockLayout, id => readers.current.get(id)?.());
       const receipt = await saveWorkspace(
@@ -106,9 +106,10 @@ export function WorkspaceFrame() {
         // Restore prior snapshot (or delete unfinished first snapshot) if any module fails to persist.
         saved => rollbackSaved({ snapshotId: saved.snapshotId, revision: saved.revision }),
         rolledBackSaves.current,
+        capturedDerived,
       );
       if (effectiveName !== current.name) {
-        commit(latest => latest.name === current.name ? change(latest, { name: effectiveName }, { derived: true }) : latest);
+        commit(latest => latest.name === current.name ? { ...latest, name: effectiveName } : latest);
       }
       void catalog.refresh();
       if (!options?.silent) {
@@ -125,10 +126,15 @@ export function WorkspaceFrame() {
     return { workspaceId, name: trimmed };
   }, [commit, workspaceId]);
 
+  const goHomeTo = useCallback((event: "talyx:shell-home" | "talyx:shell-community", moduleId: string | null = null) => {
+    void workspaceWindowCommand({ kind: "home" }).then(() => window.parent.dispatchEvent(new CustomEvent(event, { detail: moduleId }))).catch(reason => say(detail(reason), true));
+  }, [say]);
+
   const panels = useFramePanels(ref, commit, workspace !== null, say, {
     dockControllerRef,
     saveWorkspace: name => save(name),
     renameWorkspace: renameInMemory,
+    openCommunity: moduleId => goHomeTo("talyx:shell-community", moduleId ?? null),
   });
   useEffect(() => { if (launcherOpen) void catalog.refresh(); }, [launcherOpen, catalog.refresh]);
 
@@ -264,9 +270,6 @@ export function WorkspaceFrame() {
   }, [saveFromUser]);
 
   const command = useCallback((value: Parameters<typeof workspaceWindowCommand>[0]) => { void workspaceWindowCommand(value).catch(reason => say(detail(reason), true)); }, [say]);
-  const goHomeTo = useCallback((event: "talyx:shell-home" | "talyx:shell-community", moduleId: string | null = null) => {
-    void workspaceWindowCommand({ kind: "home" }).then(() => window.parent.dispatchEvent(new CustomEvent(event, { detail: moduleId }))).catch(reason => say(detail(reason), true));
-  }, [say]);
   const openFault = useCallback((item: ShellAttention) => goHomeTo("talyx:shell-community", item.id), [goHomeTo]);
   const selectTab = useCallback((tab: ShellWorkspaceTab) => command({ kind: "select", id: tab.id }), [command]);
   const openModulePicker = useCallback((anchor?: HTMLElement | null) => {
@@ -331,7 +334,11 @@ export function WorkspaceFrame() {
               style={{ height: "100%", minHeight: 0, minWidth: 0, overflow: "hidden", isolation: "isolate" }}>
               <ExperienceDockview panels={workspace.panels} activePanelId={workspace.activePanelId} initialLayout={workspace.dockLayout}
                   renderModule={panel => <PanelView panel={panel} onActivate={() => panels.activatePanel(panel.id)}
-                    onTitle={title => commit(current => change(current, { panels: current.panels.map(item => item.id === panel.id && item.title !== title ? { ...item, title } : item) }, { derived: true }))}
+                    onTitle={title => commit(current => {
+                      const target = current.panels.find(item => item.id === panel.id);
+                      if (!target || target.title === title) return current;
+                      return change(current, { panels: current.panels.map(item => item.id === panel.id ? { ...item, title } : item) }, { derived: true });
+                    })}
                     onState={(state, how) => commit(current => {
                       const target = current.panels.find(item => item.id === panel.id);
                       if (!target || JSON.stringify(target.state) === JSON.stringify(state)) return current;
@@ -339,7 +346,10 @@ export function WorkspaceFrame() {
                     })}
                     registerState={(id, read) => { if (read) readers.current.set(id, read); else readers.current.delete(id); }} />}
                   onActivatePanel={panels.activatePanel} onRemovePanel={panels.removePanel} onRequestRemovePanel={panels.requestPanelClose}
-                  onLayoutChange={(dockLayout, source) => commit(current => change(current, { dockLayout }, { derived: source === "panel-sync" }))}
+                  onLayoutChange={(dockLayout, source) => commit(current => {
+                    if (source === "panel-sync" && JSON.stringify(current.dockLayout) === JSON.stringify(dockLayout)) return current;
+                    return change(current, { dockLayout }, { derived: source === "panel-sync" });
+                  })}
                   registerLayoutReader={reader => { layoutReader.current = reader; }}
                   registerDockController={controller => { dockControllerRef.current = controller; }}
                   consumePanelPlacement={panels.consumePanelPlacement}

@@ -6,16 +6,23 @@ thing and run the same way, each in its own process.
 
 ## Start and edit
 
-1. `developer.projects.create_module {name}` writes a working module from Developer's template (one
-   action, `greet`, and a panel that calls it) into the user's modules folder and opens it as a
-   project. Its `AGENTS.md` (`developer.projects.instructions {projectId}`) says what each file is.
-2. Read and change its files through Developer's documents: `developer.projects.read_tree`,
+1. `developer.portal.read {}` lists built-in and module-contributed templates (`templateProvider`, `templateId`),
+   code/script creation entries (`developer.entries.open`), local development projects, and installed external modules.
+2. `developer.projects.create_module {name, moduleId?, templateProvider?, templateId?, author?}` writes a working
+   module from the selected template (default: `developer` / `panel_module`; also `backend_module` or any
+   module-contributed template such as `market:market_dev` / `market_data_source`) into `installed-modules/<id>`,
+   delegates contract generation to Host (`platform.modules.generate_contract`), and opens it as a project.
+   Its `AGENTS.md` (`developer.projects.instructions {projectId}`) says what each file is.
+3. Read and change its files through Developer's documents: `developer.projects.read_tree`,
    `developer.documents.open {source: {kind: "file", uri}}`, `documents.read`, `documents.edit`,
    `documents.save` (as in Developer's guide); a new file with `developer.documents.create`.
-3. Ask the user to select the new project in Developer and click **Use in TALYX**. This installs
+4. Ask the user to select the new project in Developer and click **Use in TALYX**. This installs
    and starts it for the first time. After saving a code change, click **Reload** to regenerate
-   the contract and restart this module. **Enable** starts a previously disabled module. For an AI
-   installation request, call platform.modules.install with the directory returned by projects.create_module.
+   the contract and restart this module. **Enable** starts a previously disabled module. Use
+   `platform.modules.logs {id}` to read redacted runtime logs. For an AI installation request, call
+   `platform.modules.install` with the directory returned by `projects.create_module`.
+5. Call `developer.projects.package_module {projectId, outputPath?}` to validate unsaved buffers, manifest, and entry
+   files, regenerate `public/contract.json` via Host in the module's own venv, and export a clean `<moduleId>/...` ZIP.
 
 ## The SDK references
 

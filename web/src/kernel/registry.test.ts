@@ -289,3 +289,28 @@ describe("a module's own routes", () => {
     expect(signals.map(signal => signal.aborted)).toEqual([false, true]);
   });
 });
+
+describe("platform files.pickPath and community.open", () => {
+  it("returns unsupported in browser mode and delegates to talyxDesktop.pickPath in desktop mode", async () => {
+    const { kernel, contexts } = await running(definition("notes"));
+    const communityCalls: Array<string | null | undefined> = [];
+    kernel.shell = {
+      open: async () => ({ sessionId: "s", panelId: "p", mountId: "m" }),
+      activate: () => undefined,
+      close: async () => undefined,
+      settings: () => undefined,
+      community: id => { communityCalls.push(id); },
+    };
+    const ctx = contexts.get("notes")!;
+    ctx.platform.community.open("sample_ext");
+    expect(communityCalls).toEqual(["sample_ext"]);
+
+    vi.stubGlobal("window", { top: {} });
+    await expect(ctx.platform.files.pickPath({ mode: "folder" })).rejects.toMatchObject({ code: "unsupported" });
+    const pickPath = vi.fn(async () => "C:\\Projects\\my_mod");
+    vi.stubGlobal("window", { top: { talyxDesktop: { pickPath } } });
+    await expect(ctx.platform.files.pickPath({ mode: "folder", title: "Choose folder" })).resolves.toBe("C:\\Projects\\my_mod");
+    expect(pickPath).toHaveBeenCalledWith({ mode: "folder", title: "Choose folder" });
+    vi.unstubAllGlobals();
+  });
+});

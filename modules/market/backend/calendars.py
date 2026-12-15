@@ -7,19 +7,19 @@ midnight as UTC and its ``closeTime`` the actual close. Crypto (24_7) uses UTC d
 
 from __future__ import annotations
 
+import threading
 from datetime import date, time, timedelta
 from functools import lru_cache
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import exchange_calendars as xcals
 import numpy as np
-import pandas as pd
-from exchange_calendars.exchange_calendar_xshg import XSHGExchangeCalendar
 from talyx_sdk.i18n import t
 
 from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
 from vocabulary.trading_day import parse_day_start, trading_day_start_utc
 
+from . import calendar_cache
 from .common import DAY_NS, NS, MarketError
 
 CONTINUOUS = "24_7"
@@ -27,6 +27,12 @@ FX_24_5 = "FX_24_5"
 EXCHANGES = ("XNYS", "XSHG", "XHKG")
 _ALIASES = {"XNAS": "XNYS", "XASE": "XNYS", "ARCX": "XNYS", "BATS": "XNYS", "OTCM": "XNYS", "XSHE": "XSHG",
             "XBSE": "XSHG", "ROCO": "XTAI"}
+_KNOWN_TIMEZONES = {
+    "XNYS": "America/New_York",
+    "XSHG": "Asia/Shanghai",
+    "XHKG": "Asia/Hong_Kong",
+    "XTAI": "Asia/Taipei",
+}
 # Rule-driven 24/5 or broker calendars (e.g. FX_24_5 and mt5:<server>).
 _RULE_CALENDARS: dict[str, dict] = {
     FX_24_5: {"timezone": "America/New_York", "day_start": "17:00", "weekdays": (0, 1, 2, 3, 4), "verified": True},
@@ -74,19 +80,28 @@ _EXTENDED = {"XNYS": (4 * 3600, 20 * 3600)}
 # A-share closures published after the bundled exchange_calendars: the weekdays of the State Council's
 # holiday notice for the year (2027: 国办发明电〔2026〕10号, 2026-11-05). The exchanges close on these and
 # on every weekend, make-up working days included.
-_XSHG_PUBLISHED = pd.to_datetime([
+_XSHG_PUBLISHED_DATES: tuple[str, ...] = (
     "2027-01-01", "2027-02-05", "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11", "2027-02-12",
     "2027-04-05", "2027-05-03", "2027-05-04", "2027-05-05", "2027-06-09", "2027-09-15",
     "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07",
-])
+)
+_BUNDLE_LOCKS: dict[str, threading.Lock] = {}
+_BUNDLE_LOCK_GUARD = threading.Lock()
 
 
-class _XSHG(XSHGExchangeCalendar):
-    """XSHG holidays are published lists, so the calendar runs to the end of the last published year."""
+def set_cache_dir(path: Path | None) -> None:
+    """Configure the on-disk directory used to cache built exchange calendars across boots."""
+    calendar_cache.set_cache_dir(path)
 
-    @classmethod
-    def precomputed_holidays(cls):
-        return XSHGExchangeCalendar.precomputed_holidays().union(_XSHG_PUBLISHED)
+
+def _bundle_lock(name: str) -> threading.Lock:
+    with _BUNDLE_LOCK_GUARD:
+        return _BUNDLE_LOCKS.setdefault(name, threading.Lock())
+
+
+def _fingerprint(name: str) -> str:
+    extra = _XSHG_PUBLISHED_DATES if name == "XSHG" else ()
+    return calendar_cache.fingerprint(name, _STARTS.get(name, "1960-01-01"), extra)
 
 
 def canonical(calendar_id: str) -> str:
@@ -103,7 +118,21 @@ def exchange(calendar_id: str):
 
 @lru_cache(maxsize=32)
 def _exchange(name: str):
+    import exchange_calendars as xcals
+
     if name == "XSHG":
+        import pandas as pd
+        from exchange_calendars.exchange_calendar_xshg import XSHGExchangeCalendar
+
+        published = pd.to_datetime(list(_XSHG_PUBLISHED_DATES))
+
+        class _XSHG(XSHGExchangeCalendar):
+            """XSHG holidays are published lists, so the calendar runs to the end of the last published year."""
+
+            @classmethod
+            def precomputed_holidays(cls):
+                return XSHGExchangeCalendar.precomputed_holidays().union(published)
+
         return _XSHG(start=_STARTS[name], end=_XSHG.bound_max())
     try:
         # From 1960: Yahoo's US and Hong Kong histories reach back past 1990, and dividend adjustment needs the
@@ -113,11 +142,58 @@ def _exchange(name: str):
         raise MarketError("unsupported", t("Unknown trading calendar {name}", name=name)) from exc
 
 
-def prepare() -> None:
-    """Build the calendars of the exchanges Market's sources list. Each takes a few hundred milliseconds of pandas;
-    Market builds them on a worker thread while it starts, so its loop never does."""
-    for name in EXCHANGES:
+@lru_cache(maxsize=32)
+def _bundle(name: str) -> calendar_cache.CalendarBundle:
+    fp = _fingerprint(name)
+    with _bundle_lock(name):
+        cached = calendar_cache.load_cached(name, fp)
+        if cached is not None:
+            return cached
+        cal = _exchange(name)
+        frame = cal.schedule
+        days = frame.index.values.astype("datetime64[D]")
+        opens = frame["open"].values.astype("datetime64[ns]").astype(np.int64)
+        closes = frame["close"].values.astype("datetime64[ns]").astype(np.int64)
+        break_start = frame["break_start"].values.astype("datetime64[ns]").astype(np.int64)
+        break_end = frame["break_end"].values.astype("datetime64[ns]").astype(np.int64)
+        tz_name = str(cal.tz)
+        midnights = calendar_cache.local_midnight_zoneinfo(tz_name, days)
+        close_t = cal.close_times[-1][1]
+        close_offset_ns = (close_t.hour * 3600 + close_t.minute * 60) * NS
+        regular_length = int(np.median(closes - opens))
+        bundle = calendar_cache.CalendarBundle(
+            calendar_id=name,
+            timezone=tz_name,
+            days=days,
+            opens=opens,
+            closes=closes,
+            break_start=break_start,
+            break_end=break_end,
+            midnights=midnights,
+            close_offset_ns=close_offset_ns,
+            regular_length=regular_length,
+        )
+        calendar_cache.save_cached(bundle, fp)
+        return bundle
+
+
+def prepare(names: tuple[str, ...] = EXCHANGES) -> None:
+    """Build or load the calendars of the exchanges Market's sources list."""
+    for name in names:
         _schedule(name)
+
+
+def prepare_cached() -> list[str]:
+    """Load any ``EXCHANGES`` calendars already cached on disk (milliseconds, zero pandas/xcals import).
+    Returns the exchange names that are not yet on disk so startup can warm them in the background."""
+    missing: list[str] = []
+    for name in EXCHANGES:
+        cached = calendar_cache.load_cached(name, _fingerprint(name))
+        if cached is not None:
+            _schedule(name)
+        else:
+            missing.append(name)
+    return missing
 
 
 def timezone(calendar_id: str) -> str:
@@ -127,7 +203,10 @@ def timezone(calendar_id: str) -> str:
     spec = _rule_spec(cid)
     if spec is not None:
         return spec["timezone"]
-    return str(exchange(cid).tz)
+    known = _KNOWN_TIMEZONES.get(cid)
+    if known is not None:
+        return known
+    return _bundle(cid).timezone
 
 
 def day_start(calendar_id: str) -> str | None:
@@ -137,18 +216,14 @@ def day_start(calendar_id: str) -> str | None:
 
 @lru_cache(maxsize=32)
 def _schedule(calendar_id: str):
-    cal = exchange(calendar_id)
-    frame = cal.schedule
-    return (frame.index.values.astype("datetime64[D]"), frame["open"].values.astype("datetime64[ns]").astype(np.int64),
-            frame["close"].values.astype("datetime64[ns]").astype(np.int64),
-            frame["break_start"].values.astype("datetime64[ns]").astype(np.int64),
-            frame["break_end"].values.astype("datetime64[ns]").astype(np.int64))
+    bundle = _bundle(canonical(calendar_id))
+    return (bundle.days, bundle.opens, bundle.closes, bundle.break_start, bundle.break_end)
 
 
 @lru_cache(maxsize=32)
 def _session_midnights(calendar_id: str) -> np.ndarray:
-    """Local 00:00 of every session in the schedule: bar grids index it instead of asking pandas each time."""
-    return local_midnight(calendar_id, _schedule(calendar_id)[0])
+    """Local 00:00 of every session in the schedule: bar grids index it instead of converting each time."""
+    return _bundle(canonical(calendar_id)).midnights
 
 
 def _rule_day_starts(spec: dict, days: np.ndarray) -> np.ndarray:
@@ -159,7 +234,7 @@ def _rule_day_starts(spec: dict, days: np.ndarray) -> np.ndarray:
     out = np.empty(len(days), dtype=np.int64)
     for idx, d in enumerate(days.astype(object)):
         dt = trading_day_start_utc(d, tz, cutoff)
-        out[idx] = int(dt.timestamp()) * NS
+        out[idx] = calendar_cache.to_utc_ns(dt)
     return out
 
 
@@ -171,8 +246,20 @@ def local_midnight(calendar_id: str, days: np.ndarray) -> np.ndarray:
     spec = _rule_spec(cid)
     if spec is not None:
         return _rule_day_starts(spec, days)
-    index = pd.DatetimeIndex(days.astype("datetime64[ns]")).tz_localize(timezone(cid))
-    return index.asi8.astype(np.int64)
+    if len(days) == 0:
+        return np.empty(0, dtype=np.int64)
+    bundle = _bundle(cid)
+    days_d = days.astype("datetime64[D]")
+    pos = np.searchsorted(bundle.days, days_d)
+    pos_clipped = np.clip(pos, 0, len(bundle.days) - 1)
+    found = bundle.days[pos_clipped] == days_d
+    if found.all():
+        return bundle.midnights[pos_clipped].copy()
+    result = np.empty(len(days_d), dtype=np.int64)
+    if found.any():
+        result[found] = bundle.midnights[pos_clipped[found]]
+    result[~found] = calendar_cache.local_midnight_zoneinfo(bundle.timezone, days_d[~found])
+    return result
 
 
 def trading_day(calendar_id: str, times: np.ndarray) -> np.ndarray:
@@ -182,18 +269,23 @@ def trading_day(calendar_id: str, times: np.ndarray) -> np.ndarray:
         return times.astype("datetime64[ns]").astype("datetime64[D]")
     spec = _rule_spec(cid)
     if spec is not None:
-        if len(times) == 0:
-            return np.empty(0, dtype="datetime64[D]")
-        local = pd.DatetimeIndex(times.astype("datetime64[ns]")).tz_localize("UTC").tz_convert(spec["timezone"])
-        days = local.tz_localize(None).values.astype("datetime64[D]")
         cutoff = parse_day_start(spec["day_start"])
-        if cutoff != time(0, 0, 0):
-            cutoff_sec = cutoff.hour * 3600 + cutoff.minute * 60 + cutoff.second
-            secs = local.hour * 3600 + local.minute * 60 + local.second
-            days = days + np.where(secs >= cutoff_sec, np.timedelta64(1, "D"), np.timedelta64(0, "D"))
-        return days.astype("datetime64[D]")
-    local = pd.DatetimeIndex(times.astype("datetime64[ns]")).tz_localize("UTC").tz_convert(timezone(cid))
-    return local.tz_localize(None).values.astype("datetime64[D]")
+        cutoff_sec = cutoff.hour * 3600 + cutoff.minute * 60 + cutoff.second if cutoff != time(0, 0, 0) else 0
+        return calendar_cache.trading_day_zoneinfo(spec["timezone"], times, cutoff_sec=cutoff_sec)
+    return calendar_cache.trading_day_zoneinfo(timezone(cid), times)
+
+
+def trading_day_iso(calendar_id: str, value_ns: int) -> str:
+    """Fast scalar ``YYYY-MM-DD`` trading day for one UTC nanosecond instant."""
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS:
+        return calendar_cache.trading_day_iso_zoneinfo("UTC", value_ns)
+    spec = _rule_spec(cid)
+    if spec is not None:
+        cutoff = parse_day_start(spec["day_start"])
+        cutoff_sec = cutoff.hour * 3600 + cutoff.minute * 60 + cutoff.second if cutoff != time(0, 0, 0) else 0
+        return calendar_cache.trading_day_iso_zoneinfo(spec["timezone"], value_ns, cutoff_sec=cutoff_sec)
+    return calendar_cache.trading_day_iso_zoneinfo(timezone(cid), value_ns)
 
 
 def session_closes(calendar_id: str, days: np.ndarray) -> np.ndarray:
@@ -205,17 +297,15 @@ def session_closes(calendar_id: str, days: np.ndarray) -> np.ndarray:
     spec = _rule_spec(cid)
     if spec is not None:
         return _rule_day_starts(spec, days + np.timedelta64(1, "D"))
-    sessions, _opens, closes, _bs, _be = _schedule(cid)
+    bundle = _bundle(cid)
+    sessions, closes = bundle.days, bundle.closes
     position = np.searchsorted(sessions, days)
     position = np.clip(position, 0, len(sessions) - 1)
     found = sessions[position] == days
     result = np.empty(len(days), dtype=np.int64)
     result[found] = closes[position[found]]
     if (~found).any():
-        cal = exchange(cid)
-        seconds = cal.close_times[-1][1]
-        offset = (seconds.hour * 3600 + seconds.minute * 60) * NS
-        result[~found] = local_midnight(cid, days[~found]) + offset
+        result[~found] = local_midnight(cid, days[~found]) + bundle.close_offset_ns
     return result
 
 
@@ -227,8 +317,8 @@ def coverage(calendar_id: str) -> tuple[date | None, date | None]:
     cid = canonical(calendar_id)
     if cid == CONTINUOUS or _rule_spec(cid) is not None:
         return None, None
-    cal = exchange(cid)
-    return cal.first_session.date(), cal.last_session.date()
+    bundle = _bundle(cid)
+    return bundle.days[0].astype(object), bundle.days[-1].astype(object)
 
 
 def sessions(calendar_id: str, start: date, end: date) -> dict:
@@ -278,8 +368,7 @@ def _utc(day: date) -> int:
 
 @lru_cache(maxsize=32)
 def _regular_length(calendar_id: str) -> int:
-    _days, opens, closes, _bs, _be = _schedule(calendar_id)
-    return int(np.median(closes - opens))
+    return _bundle(canonical(calendar_id)).regular_length
 
 
 def bar_times(calendar_id: str, timeframe: str, scope: str, start: int, end: int, after: int | None,

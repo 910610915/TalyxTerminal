@@ -261,8 +261,10 @@ def _launch_trial(
     folder.mkdir(parents=True, exist_ok=True)
     stop_flag.unlink(missing_ok=True)
     backend_port = _free_port()
-    web_port = None if backend_only else _free_port({backend_port})
+    signal_port = _free_port({backend_port})
+    web_port = None if backend_only else _free_port({backend_port, signal_port})
     backend_url = f"http://127.0.0.1:{backend_port}"
+    signal_url = f"http://127.0.0.1:{signal_port}"
     ui_url = backend_url + "/" if backend_only else f"http://127.0.0.1:{web_port}/"
 
     py_exe = str(PYTHON if PYTHON.is_file() else sys.executable)
@@ -270,6 +272,7 @@ def _launch_trial(
         py_exe, "-B", "-m", "scripts.dev_host",
         "--data-dir", str(folder),
         "--port", str(backend_port),
+        "--signal-port", str(signal_port),
         "--ui-url", ui_url,
     ]
     if workspace:
@@ -318,6 +321,8 @@ def _launch_trial(
         "mode": "serve" if foreground else "start",
         "dataDir": str(folder),
         "backendUrl": backend_url,
+        "signalPort": signal_port,
+        "signalUrl": signal_url,
         "uiUrl": ui_url,
         "hostPid": host_proc.pid,
         "webPid": web_proc.pid if web_proc else None,

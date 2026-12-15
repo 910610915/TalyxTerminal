@@ -115,7 +115,29 @@ Market provides one public panel (`main`) with four top-level sections (`Markets
 
 - Chart: `read_series` / `read_footprint` for charts and Volume Footprint, `session` / `footprint_session` / `order_book` for live streams, `quotes` for watchlists, `read_watchlist` / `write_watchlist` for watchlists, `read_events` for bottom-of-chart event markers, and `search_box` for search. Opening `instrument:<id>[/<timeframe>][@YYYY-MM-DD][;basis=mark|index][;import=<import id>]` from Market detail routes via `acceptTarget` to the most recently active unlocked Chart pane.
 - Quant: `read_series`, `read_coverage`, `fetch` and `export` (including monthly immutable MT5 `quotes` Parquet for hard-link freezing) to freeze research data; `read_watchlist` to import watchlists as research lists; `instruments.*` for instruments and trading terms; `calendar.*` for trading days and bar times; `read_research` for research data.
-- The Agent, external AI, scripts and modules all call the same public actions: `read_data`, `read_research`, `read_coverage`, `screen`, `read_screen`, `write_screen`, `read_watchlist`, `write_watchlist`, `estimate_fetch`, `fetch`, `launch_source` (user only) and more. Paged results return `nextCursor`; `format:"file"` returns a Parquet file reference. Historical index constituent files carry `instrumentId` and `membershipPeriod` per row.
+- The Agent, external AI, scripts and modules all call the same public actions: `read_data`, `read_derived_catalog`, `read_research`, `read_coverage`, `screen`, `read_screen`, `write_screen`, `read_watchlist`, `write_watchlist`, `estimate_fetch`, `fetch`, `launch_source` (user only) and more. Paged results return `nextCursor`; `format:"file"` returns a Parquet file reference. Historical index constituent files carry `instrumentId` and `membershipPeriod` per row.
 - Third-party data sources implement `market.data_source` and follow the same path as official sources; see the [Module Development Guide](../../docs/developer-guide.md).
+
+## Third-party data sources (`market.data_source`) and `derived_value`
+
+Third-party modules plug into Market through the `market.data_source` extension point (proxied by `ExtensionSource` and tested via `SourceAdmin`):
+
+| Capability / Action | Third-party support | Notes |
+| --- | --- | --- |
+| `describe` / `configure` / `search` / `catalog` | Open | Declares coverage, settings and instrument directory |
+| `history` (`bars`, `trades`, `quotes`, `order_book`, `funding_rate`, `open_interest`, `derived_value`) | Open | Strict kind-aware deserialization and validation |
+| `quotes` (snapshot batch quotes) | Open | Automatically sampled by `SourceAdmin` when `"quotes"` is declared |
+| `research` (research tables) | Open | Validates strict `COLUMNS[kind]` schema and nanosecond `knownAt` |
+| `live` (`bars`, `trades`, `quotes`, `ticker`, `order_book`, `funding_rate`, `open_interest`, `derived_value`) | Open | Wire frames (`trade`, `book`, `observation`) adapt into Market sessions |
+| `liquidations` / `option_metrics` / `bulk` / `events` | Not yet open | Reserved for built-in sources for now |
+
+### Custom numeric series (`derived_value`)
+
+- **No-lookahead semantics:** Fixed two-column `(time, value)` series with strictly increasing UTC nanosecond int64 `time` and finite float64 `value`. `time` represents the observable publication timestamp (`knownAt`), preventing future leakage in charts and backtests.
+- **Identifiers and three bindings (`binding`):** `provider` and `key` match `^[a-z][a-z0-9_-]{0,63}$`. Metrics declare `binding` (`"instrument"`, `"asset"`, or `"global"`), `assetClasses`, `assets`, `baseAliases`, `defaultStyle` (`"line"`, `"histogram"`, `"area"`), `periods`, and `live` (`"none"`, `"realtime"`, `"delayed"`):
+  - `instrument`: bound to an exact `instrumentId`.
+  - `asset`: bound to a normalized base asset (initially crypto base coins with multiplier-prefix stripping and `baseAliases`; never matches FX pairs or same-ticker equities), sharing one storage path and upstream live stream across exchanges.
+  - `global`: instrument-independent macro or market-wide series with a deterministic synthetic identity from `vocabulary.instruments.derived_value_instrument(provider, key)`.
+- **Storage, live and discovery:** Stored under Windows-safe colon-free paths (`series/<storage_inst_id>/derived_value.<timeframe>.p-<provider>.k-<key>/pointer.json`). Metrics with `live="none"` transition straight to `history_only` after loading history. Chart, Quant, and AI discover metrics via `market.read_derived_catalog` and read, subscribe, export, or delete by `(provider, key)`.
 
 For how modules connect through public contracts, see [docs/architecture.md](../../docs/architecture.md); for platform-wide limits, see [docs/limits.md](../../docs/limits.md).

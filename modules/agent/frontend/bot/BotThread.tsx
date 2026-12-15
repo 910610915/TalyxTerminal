@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { useLayoutEffect, useRef, type ReactNode } from "react";
-import { TxButton, TxIcon, TxIconButton } from "@talyx/sdk";
+import { TxButton, TxIcon, TxIconButton, TxMenu, type TxMenuItem } from "@talyx/sdk";
 import { Composer, type Mention } from "../chat/Composer";
 import { AnswerReference, ItemView, Working, type ItemActions } from "../chat/Items";
 import { Markdown, inline } from "../cards/markdown";
@@ -26,6 +26,17 @@ interface BotHeaderProps {
 
 export function BotHeader({ mode, bot, group, head, byId, rail, onRail, onChangeBot, onStopRun }: BotHeaderProps) {
   const looks = (members: string[]) => members.flatMap(id => { const item = byId.get(id); return item ? [item.look] : []; });
+  const groupRunning = Boolean(group && group.members.some(id => byId.get(id)?.state === "running"));
+  const overflowItems: TxMenuItem[] = [
+    ...(bot ? [
+      bot.state === "paused"
+        ? { id: "resume", label: t("Resume"), icon: "play" as const, onSelect: () => onChangeBot(bot.id, { state: "idle" }) }
+        : { id: "pause", label: t("Pause"), icon: "pause" as const, onSelect: () => onChangeBot(bot.id, { state: "paused" }) },
+      { id: "settings", label: t("Bot settings"), icon: "settings" as const, onSelect: () => onRail({ open: true, page: { kind: "settings", bot: bot.id } }) },
+    ] : []),
+    ...(groupRunning ? [{ id: "stop-all", label: t("Stop all"), icon: "stop" as const, onSelect: onStopRun }] : []),
+    { id: "details", label: rail.open ? t("Hide details") : t("Show details"), icon: "columns" as const, separated: Boolean(bot || groupRunning), onSelect: () => onRail({ open: !rail.open, page: { kind: "overview" } }) },
+  ];
 
   return <>
     <div className="bot-head">
@@ -42,15 +53,19 @@ export function BotHeader({ mode, bot, group, head, byId, rail, onRail, onChange
       {bot?.state === "unavailable" && <span className="bot-head-state" data-tone="unavailable" title={bot.unavailableReason ?? undefined}>{t("Unavailable")}</span>}
       <span className="bot-spacer" />
       {/* Stop lives in the message box, as in Grok Bot and Codex; the head keeps Pause, which also holds the routines */}
-      {bot && (bot.state === "paused"
-        ? <TxButton size="sm" variant="quiet" onClick={() => onChangeBot(bot.id, { state: "idle" })}><TxIcon name="play" />{t("Resume")}</TxButton>
-        : <TxButton size="sm" variant="quiet" onClick={() => onChangeBot(bot.id, { state: "paused" })}><TxIcon name="pause" />{t("Pause")}</TxButton>)}
-      {group && group.members.some(id => byId.get(id)?.state === "running") && <TxButton size="sm" variant="quiet"
-        onClick={onStopRun}>{t("Stop all")}</TxButton>}
-      {bot && <TxIconButton size="sm" icon="settings" label={t("Bot settings")} tone={rail.open && rail.page.kind === "settings" ? "active" : "default"}
-        onClick={() => onRail({ open: true, page: { kind: "settings", bot: bot.id } })} />}
-      <TxIconButton size="sm" icon="columns" label={rail.open ? t("Hide details") : t("Show details")} tone={rail.open ? "active" : "default"}
-        onClick={() => onRail({ open: !rail.open, page: { kind: "overview" } })} />
+      <div className="bot-head-actions">
+        {bot && (bot.state === "paused"
+          ? <TxButton size="sm" variant="quiet" onClick={() => onChangeBot(bot.id, { state: "idle" })}><TxIcon name="play" />{t("Resume")}</TxButton>
+          : <TxButton size="sm" variant="quiet" onClick={() => onChangeBot(bot.id, { state: "paused" })}><TxIcon name="pause" />{t("Pause")}</TxButton>)}
+        {groupRunning && <TxButton size="sm" variant="quiet" onClick={onStopRun}>{t("Stop all")}</TxButton>}
+        {bot && <TxIconButton size="sm" icon="settings" label={t("Bot settings")} tone={rail.open && rail.page.kind === "settings" ? "active" : "default"}
+          onClick={() => onRail({ open: true, page: { kind: "settings", bot: bot.id } })} />}
+        <TxIconButton size="sm" icon="columns" label={rail.open ? t("Hide details") : t("Show details")} tone={rail.open ? "active" : "default"}
+          onClick={() => onRail({ open: !rail.open, page: { kind: "overview" } })} />
+      </div>
+      <span className="bot-head-overflow">
+        <TxMenu label={t("Bot actions")} align="end" items={overflowItems} trigger={<TxIconButton size="sm" icon="more" label={t("Bot actions")} />} />
+      </span>
     </div>
     {bot?.state === "unavailable" && <div className="bot-unavailable-banner" role="status">
       <TxIcon name="alert" />

@@ -8,12 +8,17 @@ import { platformRuntime } from "../kernel/runtime";
 import { DeclaredSettings, declaredSettings } from "./DeclaredSettings";
 import { workspaceFrameId, workspaceWindowCommand } from "./workspaceWindows";
 import { NotificationsSection } from "./NotificationSettings";
+import { copyTextToClipboard } from "./clipboard";
+import { ExternalSignalsSection } from "./ExternalSignalsSettings";
+import { MigrationGroup } from "./MigrationSettings";
+import { hasSignalPortConflictAlert } from "./shellChrome";
 import { t } from "./i18n";
 import { VersionGroup } from "./UpdateNotice";
 import type { TalyxDesktop } from "../../../host/desktop/preload";
 import type { Platform } from "@talyx/sdk";
 import "./PlatformUi.css";
 type ExternalStatus = Platform.ExternalStatus;
+type SignalListenerStatus = Platform.SignalListenerStatus;
 type PlatformTypes = Platform.ContractTypes;
 
 /** Opens or closes settings from platform events (`talyx:settings` / `talyx:settings-close`). */
@@ -106,23 +111,76 @@ function AttentionGroup({ items }: { items: Attention[] }) {
 
 /** General: what needs attention, then the platform's declared settings (up color, sign-in startup,
     keep-awake), in the global layer or one workspace's. */
-function GeneralSection({ attention, workspaceId }: { attention: Attention[]; workspaceId: string }) {
+function GeneralSection({
+  attention,
+  workspaceId,
+  autoOpenImport,
+  onAutoOpenImportHandled,
+}: {
+  attention: Attention[];
+  workspaceId: string;
+  autoOpenImport?: boolean;
+  onAutoOpenImportHandled?: () => void;
+}) {
   const [pacProblem, setPacProblem] = useState(false);
+  const [signalStatus, setSignalStatus] = useState<SignalListenerStatus | null>(null);
   useEffect(() => {
     if (workspaceId !== "global") return;
     let live = true;
-    const read = () => void platformRuntime().platform["network.pac_problem"]({}).then(problem => {
-      if (live) setPacProblem(problem);
-    });
+    let closeSub: (() => Promise<void>) | null = null;
+    const runtime = platformRuntime();
+    const read = () => {
+      const platform = runtime.platform;
+      void platform["network.pac_problem"]({}).then(problem => {
+        if (live) setPacProblem(problem);
+      }).catch(() => undefined);
+      void platform["signals.status"]({}).then(status => {
+        if (live) setSignalStatus(status);
+      }).catch(() => undefined);
+    };
     read();
     window.addEventListener("focus", read);
-    return () => { live = false; window.removeEventListener("focus", read); };
+    void runtime.bridge.subscribe("platform.signals.changes", {}, () => {
+      read();
+    }).then(
+      sub => {
+        if (!live) void sub.close();
+        else closeSub = sub.close;
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+      window.removeEventListener("focus", read);
+      void closeSub?.();
+    };
   }, [workspaceId]);
-  const items = pacProblem ? [{key: "pac", title: "",
-    text: t("TALYX can't use this proxy script. Use a system proxy or TUN instead."), error: true}, ...attention] : attention;
+  const signalAttention: Attention[] = signalStatus && hasSignalPortConflictAlert(signalStatus)
+    ? [{
+      key: "signal-webhook-port",
+      title: "",
+      text: t("External signal webhook port {port} is unavailable", { port: signalStatus.configuredPort }),
+      diagnostic: signalStatus.problem ?? undefined,
+      error: true,
+      action: {
+        label: t("Fix port"),
+        run: async () => { openPlatformSettings("external_signals"); },
+      },
+    }]
+    : [];
+  const items = [
+    ...(pacProblem ? [{ key: "pac", title: "",
+      text: t("TALYX can't use this proxy script. Use a system proxy or TUN instead."), error: true }] : []),
+    ...signalAttention,
+    ...attention,
+  ];
   return <TxSettingsPage>
     {workspaceId === "global" && <AttentionGroup items={items} />}
-    <DeclaredSettings moduleId="platform" workspaceId={workspaceId} excludeGroups={["Notifications"]} />
+    <DeclaredSettings moduleId="platform" workspaceId={workspaceId} excludeGroups={["Notifications", "Signals"]} />
+    {workspaceId === "global" && <MigrationGroup
+      autoOpenImport={autoOpenImport}
+      onAutoOpenImportHandled={onAutoOpenImportHandled}
+    />}
     {workspaceId === "global" && <VersionGroup />}
   </TxSettingsPage>;
 }
@@ -179,21 +237,7 @@ export function ExternalAiSection() {
   }, [refresh]);
 
   const copyText = async (key: string, text: string) => {
-    let ok = false;
-    try {
-      await navigator.clipboard.writeText(text);
-      ok = true;
-    } catch {
-      const fallback = document.createElement("textarea");
-      fallback.value = text;
-      fallback.setAttribute("readonly", "");
-      fallback.style.position = "fixed";
-      fallback.style.opacity = "0";
-      document.body.appendChild(fallback);
-      fallback.select();
-      try { ok = document.execCommand("copy"); } catch { ok = false; }
-      fallback.remove();
-    }
+    const ok = await copyTextToClipboard(text);
     if (!live.current) return;
     if (ok) {
       setCopyError(null);
@@ -303,6 +347,7 @@ type Section = { moduleId: string; key: string; title: string; view: string; wor
 const platformItems = (): Record<string, NavItem> => ({
   general: { key: "general", title: t("General") },
   notifications: { key: "notifications", title: t("Notifications") },
+  external_signals: { key: "external_signals", title: t("External signals") },
   external_ai: { key: "external_ai", title: t("External AI") },
 });
 
@@ -314,8 +359,8 @@ function navigation(sections: Section[], names: Map<string, string>, scope: Scop
   const titles = new Map<string, string>();
   const platform = platformItems();
   const groups: NavGroup[] = [{ key: "platform", label: t("Platform"), items: scope === "global"
-    ? [platform.general, platform.notifications, platform.external_ai]
-    : [platform.general, platform.notifications] }];
+    ? [platform.general, platform.notifications, platform.external_signals, platform.external_ai]
+    : [platform.general, platform.notifications, platform.external_signals] }];
   const owned = new Map<string, Section[]>();
   for (const moduleId of [...names.keys()].sort((a, b) => names.get(a)!.localeCompare(names.get(b)!))) {
     if (moduleId !== "platform" && declaredSettings(moduleId).length) owned.set(moduleId, []);
@@ -359,12 +404,22 @@ function useCurrentWorkspace(open: boolean): { id: string; name: string } | null
   return workspace;
 }
 
-function SettingsDialog({ open, onOpenChange, selection, onSelectionChange, requestId }: {
+function SettingsDialog({
+  open,
+  onOpenChange,
+  selection,
+  onSelectionChange,
+  requestId,
+  autoOpenImport,
+  onAutoOpenImportHandled,
+}: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   selection: string | null;
   onSelectionChange: (selection: string) => void;
   requestId: number;
+  autoOpenImport: boolean;
+  onAutoOpenImportHandled: () => void;
 }) {
   const kernel = useKernelChange();
   const desktop = useDesktop();
@@ -389,7 +444,7 @@ function SettingsDialog({ open, onOpenChange, selection, onSelectionChange, requ
   const ctx = current ? kernel.modules.get(current.moduleId)?.ctx : undefined;
   const activeKey = current?.key ?? (settingsOf ? `settings:${settingsOf}`
     : scope === "global" && selected in platformItems() ? selected
-    : selected === "notifications" ? "notifications" : "general");
+    : selected === "notifications" || selected === "external_signals" ? selected : "general");
   const heading = titles.get(activeKey)!;
   const layer = scope === "global" ? "global" : workspace?.id;
 
@@ -406,8 +461,15 @@ function SettingsDialog({ open, onOpenChange, selection, onSelectionChange, requ
     : current ? ctx && <ModuleView key={layer} id={current.view} props={current.workspace ? {scope} : {} as Json} context={ctx} />
     : settingsOf ? <TxSettingsPage><DeclaredSettings key={layer} moduleId={settingsOf} workspaceId={layer} /></TxSettingsPage>
     : activeKey === "external_ai" ? <ExternalAiSection />
+    : activeKey === "external_signals" ? <ExternalSignalsSection key={layer} workspaceId={layer} onSwitchToGlobal={() => setScope("global")} />
     : activeKey === "notifications" ? <NotificationsSection key={layer} workspaceId={layer} />
-    : <GeneralSection key={layer} attention={attention} workspaceId={layer} />;
+    : <GeneralSection
+      key={layer}
+      attention={attention}
+      workspaceId={layer}
+      autoOpenImport={autoOpenImport}
+      onAutoOpenImportHandled={onAutoOpenImportHandled}
+    />;
 
   return <TxDialog open={open} onOpenChange={onOpenChange} title={t("Settings")} size="wide" className="talyx-settings" footer={<></>}>
     <div className="talyx-settings-layout">
@@ -480,15 +542,34 @@ export function ShellStatusStrip() {
 
 export function PlatformControls() {
   const [open, setOpen] = useState(false);
+  const openRef = useRef(false);
+  openRef.current = open;
   const [selection, setSelection] = useState<string | null>(null);
   const [requestId, setRequestId] = useState(0);
+  const [autoOpenImport, setAutoOpenImport] = useState(false);
   const openSettings = useCallback((section: string | null) => {
     setSelection(section);
     setRequestId(value => value + 1);
+    openRef.current = true;
     setOpen(true);
   }, []);
-  const closeSettings = useCallback(() => setOpen(false), []);
+  const closeSettings = useCallback(() => {
+    setAutoOpenImport(false);
+    const wasOpen = openRef.current;
+    openRef.current = false;
+    setOpen(false);
+    if (wasOpen) window.dispatchEvent(new CustomEvent("talyx:settings-closed"));
+  }, []);
+  const clearAutoOpenImport = useCallback(() => setAutoOpenImport(false), []);
   useSettingsRequest(openSettings, closeSettings);
+  useEffect(() => {
+    const openImport = () => {
+      setAutoOpenImport(true);
+      openSettings("general");
+    };
+    window.addEventListener("talyx:migration-open-import", openImport);
+    return () => window.removeEventListener("talyx:migration-open-import", openImport);
+  }, [openSettings]);
   // The provider lives inside the component so a caller cannot mount the
   // controls without notification support.
   return <TxToastProvider>
@@ -498,7 +579,22 @@ export function PlatformControls() {
           <TxIconButton label={t("Settings")} icon="settings" onClick={() => openSettings(null)} />
         </TxTooltip>
       </TxRoot>
-      <SettingsDialog open={open} onOpenChange={setOpen} selection={selection} onSelectionChange={setSelection} requestId={requestId} />
+      <SettingsDialog
+        open={open}
+        onOpenChange={next => {
+          if (!next) {
+            closeSettings();
+          } else {
+            openRef.current = true;
+            setOpen(true);
+          }
+        }}
+        selection={selection}
+        onSelectionChange={setSelection}
+        requestId={requestId}
+        autoOpenImport={autoOpenImport}
+        onAutoOpenImportHandled={clearAutoOpenImport}
+      />
     </TxTooltipProvider>
   </TxToastProvider>;
 }

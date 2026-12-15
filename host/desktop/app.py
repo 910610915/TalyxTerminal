@@ -273,6 +273,13 @@ class WindowAPI:
             raise ValueError("The folder does not exist")
         os.startfile(path)
 
+    def pick_path(self, options=None):
+        """Opens a modern native file/folder/save dialog on a dedicated STA thread without blocking windows."""
+        from .picker import pick_path
+
+        self._trusted()
+        return pick_path(options or {})
+
     def listen_exit(self, listening):
         self._trusted()
         with self._desktop.lock:

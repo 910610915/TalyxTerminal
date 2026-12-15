@@ -1,6 +1,6 @@
 /* Built-in indicator metadata is also executable Pine source. Localize its labels for the chart
    without changing script digests, user indicators, or the ids used in commands and plot settings. */
-import type { CatalogEntry } from "./wire";
+import type { CatalogEntry, Indicator, IndicatorRef, Scalar } from "./wire";
 import { t } from "./i18n";
 
 const builtins: Record<string, { title: string; description: string }> = {
@@ -18,6 +18,7 @@ const builtins: Record<string, { title: string; description: string }> = {
   "dmi_adx": { title: t("Directional Movement Index"), description: t("Directional movement lines and Wilder average directional index.") },
   "donchian": { title: t("Donchian Channels"), description: t("Trailing highest-high and lowest-low channel.") },
   "ema": { title: t("Moving Average Exponential"), description: t("Exponential Moving Average (EMA).") },
+  "external_signals": { title: t("External Signal Markers"), description: t("Plot external webhook, WebSocket, and SSE signals as chart labels with hover tooltips.") },
   "fixed_range_volume_profile": { title: t("Fixed Range Volume Profile"), description: t("Fixed Range Volume Profile: volume by price between two times from intrabars, up and down volume, the value area and the point of control, drawn from the start of the range. Without a start it begins with the chart's data; without an end it follows the latest bar.") },
   "footprint": { title: t("Volume footprint"), description: t("Volume footprint stacked imbalance alert source.") },
   "funding_rate": { title: t("Funding Rate"), description: t("Settled funding rate of the chart's perpetual contract in percent, from each settlement on.") },
@@ -172,6 +173,16 @@ const labels: Record<string, string> = {
   "Vol": t("Vol"),
   "Volatility": t("Volatility"),
   "Volume": t("Volume"),
+  "Bearish color": t("Bearish color"),
+  "Bullish color": t("Bullish color"),
+  "External Signal Markers": t("External Signal Markers"),
+  "Neutral color": t("Neutral color"),
+  "Show labels": t("Show labels"),
+  "Signal channel": t("Signal channel"),
+  "Signals": t("Signals"),
+  "Symbol match": t("Symbol match"),
+  "loose": t("Loose"),
+  "strict": t("Strict"),
   "Zero": t("Zero"),
   "Zero Line": t("Zero Line"),
   "accumulation_distribution": t("accumulation_distribution"),
@@ -238,6 +249,28 @@ const labels: Record<string, string> = {
 
 export function indicatorLabel(source: string, label: string): string {
   return source === "builtin" ? labels[label] ?? label : label;
+}
+
+export function derivedOperandLabel(definition: IndicatorRef, params?: Record<string, Scalar>): string {
+  const label = params?.label;
+  return typeof label === "string" && label.trim() ? label : definition.id;
+}
+
+export function indicatorDisplayName(indicator: Indicator, definition?: CatalogEntry): string {
+  if (indicator.name) return indicator.name;
+  if (indicator.definition.source === "derived") {
+    const label = indicator.params.label;
+    if (typeof label === "string" && label.trim()) return label;
+    return definition?.shortTitle ?? indicator.definition.id;
+  }
+  return indicatorLabel(indicator.definition.source, definition?.shortTitle ?? indicator.definition.id);
+}
+
+export function derivedStyleLabel(style: string): string {
+  if (style === "line") return t("Line");
+  if (style === "histogram") return t("Histogram");
+  if (style === "area") return t("Area");
+  return style;
 }
 
 export function displayIndicator(entry: CatalogEntry): CatalogEntry {

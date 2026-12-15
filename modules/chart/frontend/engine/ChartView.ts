@@ -85,6 +85,7 @@ export class ChartView implements DrawingSurface {
   private mainPriceLineColor = "";
   private paneIds: string[] = ["price"];
   get pricePane(): number { return this.paneIds.indexOf("price"); }
+  paneIdAt(index: number): string | null { return this.paneIds[index] ?? null; }
   private readonly paneLayout: PaneLayout;
   private readonly priceScale: ChartScaleController;
   private readonly overlays: ChartOverlayManager;

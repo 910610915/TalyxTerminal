@@ -4,7 +4,7 @@ import { createContext, useContext } from "react";
 import { agentRequest } from "../data/client";
 import type { AgentMemory, ConversationSnapshot } from "../data/types";
 import type { ModelChoice } from "../chat/model";
-import type { Block, Bot, Group, KnowledgeChoice, SkillChoice, WritableFolderChoice } from "./model";
+import type { Block, Bot, EventSourceChoice, Group, KnowledgeChoice, SignalChannelChoice, SkillChoice, WritableFolderChoice } from "./model";
 
 export function botRequest<T>(ctx: ModuleContext, operation: string, value: Record<string, unknown> = {}): Promise<T> {
   return agentRequest<T>(ctx, "bots", operation, value);
@@ -28,11 +28,14 @@ export interface BotLibrary {
   knowledge: KnowledgeChoice[];
   writableFolders?: WritableFolderChoice[];
   channels: { id: string; name: string }[];
+  signalChannels?: SignalChannelChoice[];
+  eventSources?: EventSourceChoice[];
 }
 interface RailActions {
   models: ModelChoice[];
   library: BotLibrary;
   manageModels(): void;
+  manageSignalChannels(): void;
   undo(id: string, direction: "undo" | "redo"): void;
   routine(op: "save_routine" | "test_routine", value: Record<string, unknown>): Promise<unknown>;
   upload(id: string, file: File): void;

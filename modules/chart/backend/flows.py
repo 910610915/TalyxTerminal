@@ -24,19 +24,23 @@ from .marketdata import now_ms
 from .pine import visible
 from .pine.indicators import ALERT_CONDITION, Indicators
 from .replay import Replay
+from .signals import SignalHub, degraded_message
 from .streams import Outbox
 
 PROJECTED = ("heikin_ashi", *BRICK_TYPES)
 DEFAULT_VIEW = {"bars": 200}  # a chart opens on about its newest 200 bars; it sends its own range at once
 VIEW_GRACE_SECONDS = 0.15     # wait briefly for the frontend's initial /charts/view before running visible-range indicators
+LATE_SIGNAL_DEBOUNCE_SECONDS = 0.12
+_STATUS_SEVERITY = {"deleted": 4, "not_found": 4, "disabled": 3, "error": 2, "reconnecting": 1}
 LOG = logging.getLogger(__name__)
 
 
 def series_spec(document: ChartDocument) -> tuple:
     """What the chart's feed is: its series, projected chart type (if any) and projection."""
     projected = document.chartType in PROJECTED
+    uses_projection = document.chartType in BRICK_TYPES
     return (document.series["seriesId"], document.chartType if projected else "standard",
-            document.projection.model_dump_json() if projected else None)
+            document.projection.model_dump_json() if uses_projection else None)
 
 
 def bars_item(feed, op: str, start: int, end: int | None = None, replay: bool = False) -> dict:
@@ -65,6 +69,16 @@ class IndicatorBinding:
         self.feed = None
         self.digest: str | None = None
         self.view: dict | None = None  # the visible range it runs on, for a script that reads it
+        self.reads_signals: bool = False
+        self.signal_channels: list[str] = []
+        self._signal_unsubs: list = []
+        self._signal_debounce: asyncio.TimerHandle | None = None
+        self._pending_full_signal_refresh: bool = False
+        self._degraded_sent: str | None = None
+        self._signals_since: int | None = None
+        self._resolved_ids: dict[str, str | None] = {}
+        self._replay_signal_cache: dict[str, list[dict]] | None = None
+        self._replay_meta: dict[str, dict] | None = None
 
     def __call__(self, message: dict) -> None:
         if not self.replay and self.flow.replay is not None:
@@ -103,9 +117,284 @@ class IndicatorBinding:
         self.view = self.flow.view if indicators.catalog.reads_view(definition) else None
         if self.view is not None:
             params = {**params, visible.VIEW: self.view}
-        self.instance = await indicators.attach(feed, self.ref, params, self, definition=definition)
+        self.reads_signals = indicators.catalog.reads_signals(definition)
+        initial_signals = None
+        try:
+            if self.reads_signals:
+                self.signal_channels = await indicators.catalog.signal_channels(self.ref, definition, self.params)
+                times = feed.columns["time"]
+                since_ms = times[0] if times else None
+                self._signals_since = since_ms
+                if self.flow.signals is not None and self.signal_channels:
+                    if self.replay:
+                        all_times = feed.raw.all["time"]
+                        all_closes = feed.raw.all["closeTime"]
+                        full_since = all_times[0] if all_times else since_ms
+                        full_until = (
+                            (all_closes[-1] - 1) if (all_closes and all_closes[-1] > all_times[-1]) else all_times[-1]
+                        ) if all_times else feed.raw.at
+                        full_snap = await self.flow.signals.prepare_snapshot(
+                            self.signal_channels, full_since, full_until, update_feed_cache=False,
+                        )
+                        self._replay_signal_cache = {
+                            ch: list(items) for ch, items in (full_snap.get("events") or {}).items()
+                        }
+                        self._replay_meta = {
+                            "status": dict(full_snap.get("status") or {}),
+                            "channelNames": dict(full_snap.get("channelNames") or {}),
+                            "aliases": dict(full_snap.get("aliases") or {}),
+                        }
+                        initial_signals = self._slice_replay_snapshot(None, feed.raw.at)
+                    else:
+                        for ch in self.signal_channels:
+                            self._signal_unsubs.append(
+                                await self.flow.signals.subscribe_channel(
+                                    ch, lambda ev, st, nm, ref=ch: self._on_signal_event(ref, ev, st, nm),
+                                )
+                            )
+                            self._resolved_ids[ch] = self.flow.signals.resolve_channel_ref(ch)
+                        initial_signals = await self.flow.signals.prepare_snapshot(
+                            self.signal_channels, since_ms, None,
+                        )
+                else:
+                    initial_signals = {"events": {}, "status": {}, "channelNames": {}, "aliases": {}}
+            self.instance = await indicators.attach(
+                feed, self.ref, params, self, definition=definition, signals=initial_signals,
+            )
+        except BaseException:
+            self._cancel_signal_debounce()
+            self._pending_full_signal_refresh = False
+            self._resolved_ids.clear()
+            self._replay_signal_cache = None
+            self._replay_meta = None
+            for unsub in self._signal_unsubs:
+                unsub()
+            self._signal_unsubs.clear()
+            raise
+        if self.reads_signals and not self.replay and self.signal_channels:
+            self._emit_degraded_if_needed()
+
+    def _slice_replay_snapshot(self, after_ms: int | None, until_ms: int) -> dict:
+        cache = self._replay_signal_cache or {}
+        meta = self._replay_meta or {"status": {}, "channelNames": {}, "aliases": {}}
+        since_ms = self._signals_since
+        events: dict[str, list[dict]] = {}
+        for ch, items in cache.items():
+            events[ch] = [
+                ev for ev in items
+                if (after_ms is None or ev["time"] > after_ms)
+                and ev["time"] <= until_ms
+                and (since_ms is None or ev["time"] >= since_ms)
+            ]
+        return {
+            "events": events,
+            "status": dict(meta.get("status") or {}),
+            "channelNames": dict(meta.get("channelNames") or {}),
+            "aliases": dict(meta.get("aliases") or {}),
+        }
+
+    def stage_replay_signals(
+        self,
+        prev_at: int,
+        stepped_at: int,
+        *,
+        next_open: int | None = None,
+    ) -> dict | None:
+        """Push incremental replay signals in ``(prev_at, stepped_at]`` into the worker BEFORE stepping bars.
+
+        Returns the full snapshot to trigger a post-step recompute when any newly revealed signal has
+        ``time < next_open`` (off-hours / overnight / lunch / weekend gap signal attributing to an
+        already-executed historical bar); otherwise returns ``None`` for zero-restart incremental stepping.
+        """
+        if (
+            not self.reads_signals
+            or not self.signal_channels
+            or self.instance is None
+            or not self.live()
+            or self._replay_signal_cache is None
+        ):
+            return None
+        delta = self._slice_replay_snapshot(prev_at, stepped_at)
+        full = self._slice_replay_snapshot(None, stepped_at)
+        has_new_events = any(bool(items) for items in delta["events"].values())
+        if not has_new_events:
+            self.instance.signals = full
+            return None
+        if next_open is not None and any(
+            ev["time"] < next_open
+            for items in delta["events"].values()
+            for ev in items
+        ):
+            return full
+        self.flow.indicators.engine.stage_signals(self.instance, delta, full_signals=full)
+        return None
+
+    def _worst_degraded_message(self) -> str | None:
+        hub = self.flow.signals
+        if hub is None or not self.signal_channels:
+            return None
+        worst_status: str | None = None
+        worst_rank = 0
+        for ch in self.signal_channels:
+            st = hub.status_of(ch)
+            rank = _STATUS_SEVERITY.get(st, 0)
+            if rank > worst_rank:
+                worst_rank = rank
+                worst_status = st
+        return degraded_message(worst_status) if worst_status is not None else None
+
+    def _emit_degraded_if_needed(self) -> None:
+        if not self.live() or self.replay:
+            return
+        if self.flow.replay is not None:
+            return
+        msg = self._worst_degraded_message()
+        if msg == self._degraded_sent:
+            return
+        self._degraded_sent = msg
+        if msg is not None:
+            self.flow.out.put({
+                "type": "indicator_error",
+                "instanceId": self.id,
+                "code": "signal_channel_degraded",
+                "message": msg,
+            })
+        else:
+            self.flow.out.put({
+                "type": "indicator_error",
+                "instanceId": self.id,
+                "code": "signal_channel_ok",
+                "message": "",
+            })
+
+    def _push_signal_update(self, event_time: int | None, *, delta: dict | None = None) -> None:
+        self._signal_debounce = None
+        if self._pending_full_signal_refresh:
+            event_time = None
+            delta = None
+            self._pending_full_signal_refresh = False
+        if not self.live() or self.instance is None or self.flow.signals is None:
+            return
+        times = self.feed.columns["time"] if self.feed is not None else []
+        since_ms = times[0] if times else None
+        snapshot = self.flow.signals.current_snapshot(self.signal_channels, since_ms, None)
+        self.flow.indicators.engine.update_signals(
+            self.instance, snapshot, event_time=event_time, delta=delta,
+        )
+
+    def _on_signal_event(self, ref: str, event: dict | None, status: str, _name: str) -> None:
+        if not self.live() or self.instance is None or self.replay:
+            return
+        prev_degraded = self._degraded_sent
+        self._emit_degraded_if_needed()
+        hub = self.flow.signals
+        if event is None:
+            prev_resolved = self._resolved_ids.get(ref)
+            next_resolved = hub.resolve_channel_ref(ref) if hub is not None else None
+            self._resolved_ids[ref] = next_resolved
+            if next_resolved != prev_resolved:
+                if next_resolved is not None:
+                    self.flow.spawn(self.refresh_window_signals())
+                else:
+                    self._schedule_signal_debounce()
+                return
+            if prev_degraded is not None and self._degraded_sent is None:
+                self.flow.spawn(self.refresh_window_signals())
+                return
+            # Propagate degraded status, renames, or record clears to SignalContext (coalesced).
+            self._schedule_signal_debounce()
+            return
+        event_time = int(event["time"])
+        forming = None if (self.feed is None or self.feed.projected) else self.feed.forming
+        if forming is not None and event_time >= forming["time"]:
+            if self._pending_full_signal_refresh:
+                self._cancel_signal_debounce()
+                self._push_signal_update(None)
+            else:
+                delta = hub.delta_snapshot(self.signal_channels, ref, event) if hub is not None else None
+                self._push_signal_update(event_time, delta=delta)
+        else:
+            # Closed market (forming is None), projected chart, or historical late arrival:
+            # coalesce bursts over a fixed 120ms window so 50 off-hours signals trigger 1 recompute.
+            self._schedule_signal_debounce()
+
+    def _cancel_signal_debounce(self) -> None:
+        if self._signal_debounce is not None:
+            self._signal_debounce.cancel()
+            self._signal_debounce = None
+
+    def _schedule_signal_debounce(self) -> None:
+        self._pending_full_signal_refresh = True
+        if self._signal_debounce is not None:
+            return
+        loop = asyncio.get_running_loop()
+        self._signal_debounce = loop.call_later(
+            LATE_SIGNAL_DEBOUNCE_SECONDS, self._push_signal_update, None,
+        )
+
+    async def reload_signals_for_retry(self) -> None:
+        """Refresh window signals into ``instance.signals`` right before an explicit indicator retry."""
+        if not self.reads_signals or not self.signal_channels or self.instance is None or self.flow.signals is None:
+            return
+        if not self.live() or self.feed is None:
+            return
+        times = self.feed.columns["time"]
+        since_ms = times[0] if times else None
+        self._signals_since = since_ms
+        if self.replay:
+            all_times = self.feed.raw.all["time"]
+            all_closes = self.feed.raw.all["closeTime"]
+            full_since = all_times[0] if all_times else since_ms
+            full_until = (
+                (all_closes[-1] - 1) if (all_closes and all_closes[-1] > all_times[-1]) else all_times[-1]
+            ) if all_times else self.feed.raw.at
+            full_snap = await self.flow.signals.prepare_snapshot(
+                self.signal_channels, full_since, full_until, update_feed_cache=False,
+            )
+            self._replay_signal_cache = {
+                ch: list(items) for ch, items in (full_snap.get("events") or {}).items()
+            }
+            self._replay_meta = {
+                "status": dict(full_snap.get("status") or {}),
+                "channelNames": dict(full_snap.get("channelNames") or {}),
+                "aliases": dict(full_snap.get("aliases") or {}),
+            }
+            snapshot = self._slice_replay_snapshot(None, self.feed.raw.at)
+        else:
+            snapshot = await self.flow.signals.prepare_snapshot(self.signal_channels, since_ms, None)
+        if self.live() and self.instance is not None:
+            self._cancel_signal_debounce()
+            self._pending_full_signal_refresh = False
+            self.instance.signals = snapshot
+
+    async def refresh_window_signals(self) -> None:
+        """Reload historical signals after a backfill, channel recovery, or name rebind."""
+        if not self.reads_signals or not self.signal_channels or self.instance is None or self.flow.signals is None:
+            return
+        if not self.live() or self.feed is None:
+            return
+        times = self.feed.columns["time"]
+        since_ms = times[0] if times else None
+        until_ms = self.feed.raw.at if self.replay else None
+        self._signals_since = since_ms
+        snapshot = await self.flow.signals.prepare_snapshot(
+            self.signal_channels, since_ms, until_ms, update_feed_cache=not self.replay,
+        )
+        if self.live() and self.instance is not None:
+            self._cancel_signal_debounce()
+            self._pending_full_signal_refresh = False
+            self.flow.indicators.engine.update_signals(self.instance, snapshot, event_time=None)
 
     def unbind(self) -> None:
+        self._cancel_signal_debounce()
+        self._pending_full_signal_refresh = False
+        self._resolved_ids.clear()
+        self._replay_signal_cache = None
+        self._replay_meta = None
+        for unsub in self._signal_unsubs:
+            unsub()
+        self._signal_unsubs.clear()
+        self._degraded_sent = None
         if self.instance is not None:
             self.flow.indicators.detach(self.feed, self.instance, self)
             self.instance = None
@@ -122,6 +411,9 @@ class IndicatorBinding:
                 self(forming)
         elif instance.error is not None:
             self(instance.error)
+        if self.reads_signals and not self.replay and self.signal_channels:
+            self._degraded_sent = None
+            self._emit_degraded_if_needed()
 
 
 class ComparisonBinding:
@@ -208,8 +500,9 @@ class ComparisonBinding:
 class ChartFlow:
     _view_grace: asyncio.Task | None = None
 
-    def __init__(self, charts: Charts, hub: Hub, indicators: Indicators, workspace: str, chart_id: str):
-        self.charts, self.hub, self.indicators = charts, hub, indicators
+    def __init__(self, charts: Charts, hub: Hub, indicators: Indicators, workspace: str, chart_id: str, *,
+                 signals: SignalHub | None = None):
+        self.charts, self.hub, self.indicators, self.signals = charts, hub, indicators, signals
         self.workspace, self.chart_id = workspace, chart_id
         self.out = Outbox()
         self.feed: Feed | ProjectedFeed | None = None
@@ -348,16 +641,14 @@ class ChartFlow:
                         self.end_replay(announce=True)
                         self.feed_revision = wanted_revision
                         self.replaced_sent = False
-                        if self.feed is not None and self.feed.ready.is_set():
+                        if self.current and self.feed is not None:
+                            await self.feed.raw.retry()
+                        if self.current and self.feed is not None and self.feed.ready.is_set() and not self.replaced_sent:
                             self.on_replaced(self.feed)
                             for binding in self.bindings.values():
                                 binding.resend()
-                            for binding in self.comparisons.values():
-                                binding.replace()
-                        if self.feed is not None and self.feed.status is not None:
+                        if self.current and self.feed is not None and self.feed.status is not None:
                             self.on_status(self.feed)
-                        if self.current and self.feed is not None:
-                            await self.feed.raw.retry()
                     # Only attach indicators once the feed has its first replace so ChartFlow.lock never blocks
                     # on feed.ready.wait(); on_replaced schedules follow_latest() as soon as the feed is ready.
                     if self.feed is not None and self.feed.ready.is_set() and self.current:
@@ -428,13 +719,13 @@ class ChartFlow:
         self.feed = new_feed
         self.feed_spec, self.feed_revision, self.failure = spec, wanted_revision, None
         self.feed.listeners.append(self)
-        if self.feed.ready.is_set():
-            self.on_replaced(self.feed)
-        if self.feed.status is not None:
-            self.on_status(self.feed)
         if self.current:
             base = self.feed.raw
             await base.retry()  # opening a chart on a failed series is the user's retry
+        if self.current and self.feed.ready.is_set() and not self.replaced_sent:
+            self.on_replaced(self.feed)
+        if self.current and self.feed.status is not None:
+            self.on_status(self.feed)
         return True
 
     def _current_digest(self, ref: dict) -> str | None:
@@ -466,7 +757,9 @@ class ChartFlow:
                 try:
                     await binding.bind(feed)
                     err = getattr(binding.instance, "error", None)
-                    if err is not None and err.get("code") != "worker_restarted":
+                    if err is not None and err.get("code") not in (
+                        "worker_restarted", "symbol_not_covered", "source_disabled", "source_uninstalled"
+                    ):
                         await self.indicators.retry(feed, binding.instance)
                 except ContractError as error:  # a definition that is gone fails only itself
                     self.out.put({"type": "indicator_error", "instanceId": indicator_id, "code": error.code,
@@ -485,7 +778,7 @@ class ChartFlow:
             bindings = self.replay_bindings if replay else self.bindings
             if feed is None:
                 raise self.no_feed()
-            if not feed.ready.is_set():
+            if not feed.ready.is_set() or (not replay and not feed.raw.columns["time"] and feed.raw.fill_problem is not None):
                 if not replay:
                     await feed.raw.retry()
                 return
@@ -502,7 +795,12 @@ class ChartFlow:
                     and (ref.get("source") != "user" or binding.digest == current_digest)
                 )
                 if same:
+                    if binding.reads_signals and binding.signal_channels and self.signals is not None:
+                        await binding.reload_signals_for_retry()
                     await self.indicators.retry(feed, binding.instance)
+                    if binding.reads_signals and not replay and binding.signal_channels:
+                        binding._degraded_sent = None
+                        binding._emit_degraded_if_needed()
                     continue
                 if binding is not None:
                     bindings.pop(item.id, None)
@@ -511,7 +809,9 @@ class ChartFlow:
                 try:
                     await fresh.bind(feed)
                     err = getattr(fresh.instance, "error", None)
-                    if err is not None and err.get("code") != "worker_restarted":
+                    if err is not None and err.get("code") not in (
+                        "worker_restarted", "symbol_not_covered", "source_disabled", "source_uninstalled"
+                    ):
                         await self.indicators.retry(feed, fresh.instance)
                 except ContractError as error:
                     self.out.put({"type": "indicator_error", "instanceId": item.id, "code": error.code,
@@ -570,7 +870,20 @@ class ChartFlow:
         async with self.lock:
             if self.replay is None:
                 raise ContractError("conflict", t("The chart is not replaying"))
+            prev_at = self.replay.raw.at
+            next_open = self.replay.raw.peek_next_open()
+            stepped_at = self.replay.raw.peek_step_at(count)
+            recompute_after_step: list[tuple[IndicatorBinding, dict]] = []
+            if stepped_at is not None and stepped_at > prev_at:
+                for binding in list(self.replay_bindings.values()):
+                    if binding.reads_signals:
+                        deferred_full = binding.stage_replay_signals(prev_at, stepped_at, next_open=next_open)
+                        if deferred_full is not None:
+                            recompute_after_step.append((binding, deferred_full))
             self.replay.raw.step(count)
+            for binding, full_snap in recompute_after_step:
+                if binding.live() and binding.instance is not None:
+                    self.indicators.engine.update_signals(binding.instance, full_snap, event_time=None)
             self.out.put(self.replay_item())
 
     async def stop_replay(self) -> None:
@@ -711,6 +1024,12 @@ class ChartFlow:
                 and any(item.id not in self.bindings for item in self.latest_document.indicators)):
             self.reload_requested = True
             self.schedule_follow()
+        times = feed.columns["time"]
+        first_time = times[0] if times else None
+        if first_time is not None and not self._closed:
+            for binding in list(self.bindings.values()):
+                if binding.reads_signals and (binding._signals_since is None or first_time < binding._signals_since):
+                    self.spawn(binding.refresh_window_signals())
 
     def on_appended(self, feed, count: int) -> None:
         if self.replay is not None or not self.current or not self.replaced_sent:

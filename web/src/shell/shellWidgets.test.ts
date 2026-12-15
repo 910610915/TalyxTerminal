@@ -396,6 +396,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
       faults: new Map(),
       platform: {
         "network.pac_problem": async () => false,
+        "signals.status": async () => ({ configuredPort: 8752, boundPort: 8752, state: "listening", problem: null, hasEnabledWebhooks: false }),
         "updates.read": async () => ({ current: "0.3.3", latest: null, checkedAt: null, problem: null, download: null, notes: null }),
         "settings.read": async () => ({ module: "platform", workspaceId: "global", values: {} }),
         "ai.external_status": async () => ({
@@ -451,6 +452,220 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
     );
   </script>`;
 
+  const externalSignalsFixture = `<div id="root"></div><script type="module">
+    import React from "react";
+    import { createRoot } from "react-dom/client";
+    import { TxRoot } from "@talyx/sdk";
+    import { ExternalSignalsSection } from "/src/shell/ExternalSignalsSettings.tsx";
+    import { PlatformControls, openPlatformSettings } from "/src/shell/PlatformControls.tsx";
+
+    let seqCounter = 41;
+    let secretVersion = 1;
+    let channels = [
+      {
+        channelId: "sig_out001",
+        name: "Remote SSE",
+        kind: "sse",
+        enabled: true,
+        state: "connected",
+        problem: null,
+        lastReceivedAt: Date.now() - 120_000,
+        configured: true,
+        hasSecret: true,
+        webhookUrl: null,
+        authMode: "bearer",
+        headerName: "Authorization",
+        rateLimitPerMin: null,
+        url: "https://feed.example.com/events",
+        headers: { "X-Client": "talyx" },
+        lastEventId: "10",
+        createdAt: "2026-12-14T00:00:00Z",
+        updatedAt: "2026-12-14T00:00:00Z",
+        revision: 1,
+      },
+    ];
+    const auditPages = {
+      initial: [
+        { id: 102, timestamp: Date.now() - 30_000, channelId: "sig_out001", channelName: "Remote SSE", direction: "outbound", outcome: "connected", code: "connected", detail: "Connected to stream", statusCode: 200 },
+        { id: 101, timestamp: Date.now() - 60_000, channelId: "sig_out001", channelName: "Remote SSE", direction: "outbound", outcome: "rejected", code: "invalid_payload", detail: "Malformed JSON", statusCode: 400 },
+      ],
+      more: [
+        { id: 100, timestamp: Date.now() - 90_000, channelId: "sig_out001", channelName: "Remote SSE", direction: "system", outcome: "info", code: "channel_created", detail: "Created sse channel", statusCode: null },
+      ],
+    };
+    const changeListeners = new Set();
+    window.__emitSignalChange = change => {
+      for (const fn of changeListeners) fn(change);
+    };
+    window.__configureCalls = [];
+    window.__logCalls = [];
+    window.__copied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async text => { window.__copied.push(text); },
+      },
+    });
+    let webhookPort = 8752;
+    window.__shellTestRuntime = {
+      kernel: {
+        definitions: new Map(),
+        contributions: () => [],
+        statusValues: new Map(),
+        modules: new Map(),
+        change: { watch: () => () => undefined },
+      },
+      unreadable: [],
+      faults: new Map(),
+      bridge: {
+        subscribe(stream, _params, onItem) {
+          if (stream === "platform.signals.changes") {
+            changeListeners.add(onItem);
+            return Promise.resolve({ close: async () => { changeListeners.delete(onItem); } });
+          }
+          return Promise.resolve({ close: async () => undefined });
+        },
+      },
+      platform: {
+        "network.pac_problem": async () => false,
+        "updates.read": async () => ({ current: "0.3.6", latest: null, checkedAt: null, problem: null, download: null, notes: null }),
+        "settings.read": async () => ({ module: "platform", workspaceId: "global", values: { signalWebhookPort: { value: webhookPort, source: "default", globalOnly: true } } }),
+        "settings.write": async ({ values }) => {
+          if (typeof values?.signalWebhookPort === "number") webhookPort = values.signalWebhookPort;
+          return { module: "platform", workspaceId: "global", values: { signalWebhookPort: { value: webhookPort, source: "global", globalOnly: true } } };
+        },
+        "signals.status": async () => ({
+          configuredPort: webhookPort,
+          boundPort: webhookPort,
+          state: "listening",
+          problem: null,
+          hasEnabledWebhooks: channels.some(item => item.kind === "webhook" && item.enabled),
+        }),
+        "signals.channels": async () => channels.map(item => ({ ...item })),
+        "signals.configure": async input => {
+          window.__configureCalls.push(input);
+          if (input.operation === "create") {
+            const id = input.kind === "webhook" ? "sig_hook01" : "sig_new01";
+            const authMode = input.authMode || (input.kind === "webhook" ? "body_secret" : "none");
+            const created = {
+              channelId: id,
+              name: input.name,
+              kind: input.kind,
+              enabled: true,
+              state: input.kind === "webhook" ? "listening" : "connecting",
+              problem: null,
+              lastReceivedAt: null,
+              configured: true,
+              hasSecret: input.kind === "webhook" || authMode !== "none",
+              webhookUrl: input.kind === "webhook"
+                ? "http://127.0.0.1:" + webhookPort + "/hooks/signals/" + id + (authMode === "query_token" ? "?token=<secret>" : "")
+                : null,
+              authMode,
+              headerName: input.headerName ?? null,
+              secretField: authMode === "body_secret" ? (input.secretField || "secret") : null,
+              dedupMode: input.dedupMode || "header_only",
+              rateLimitPerMin: input.kind === "webhook" ? (input.rateLimitPerMin ?? 60) : null,
+              url: input.url ?? null,
+              headers: input.headers ?? {},
+              subscribeMessage: input.subscribeMessage ?? null,
+              lastEventId: null,
+              createdAt: "2026-12-14T00:00:00Z",
+              updatedAt: "2026-12-14T00:00:00Z",
+              revision: 1,
+            };
+            channels = [...channels, created];
+            return {
+              channel: created,
+              channels: channels.map(item => ({ ...item })),
+              secret: input.kind === "webhook" ? (input.secret || "sec_initial_" + secretVersion) : null,
+            };
+          }
+          if (input.operation === "rotate_secret") {
+            secretVersion += 1;
+            const target = channels.find(item => item.channelId === input.channelId);
+            return {
+              channel: target,
+              channels: channels.map(item => ({ ...item })),
+              secret: "sec_rotated_" + secretVersion,
+            };
+          }
+          if (input.operation === "clear_records") {
+            const target = channels.find(item => item.channelId === input.channelId);
+            return { channel: target, channels: channels.map(item => ({ ...item })), secret: null, clearedCount: 3 };
+          }
+          if (input.operation === "update") {
+            channels = channels.map(item => item.channelId === input.channelId
+              ? {
+                ...item,
+                name: input.name ?? item.name,
+                enabled: input.enabled ?? item.enabled,
+                state: (input.enabled ?? item.enabled) ? (item.kind === "webhook" ? "listening" : "connected") : "disabled",
+                hasSecret: input.clearSecret ? false : item.hasSecret,
+                headers: input.headers ?? item.headers,
+              }
+              : item);
+            const target = channels.find(item => item.channelId === input.channelId);
+            return { channel: target, channels: channels.map(item => ({ ...item })), secret: null };
+          }
+          if (input.operation === "delete") {
+            channels = channels.filter(item => item.channelId !== input.channelId);
+            return { channel: null, channels: channels.map(item => ({ ...item })), secret: null };
+          }
+          return { channel: null, channels: channels.map(item => ({ ...item })), secret: null };
+        },
+        "signals.test": async ({ channelId }) => {
+          const target = channels.find(item => item.channelId === channelId);
+          return {
+            ok: true,
+            channelId,
+            kind: target?.kind ?? "webhook",
+            latencyMs: 3,
+            status: 200,
+            signalId: null,
+            seq: null,
+            message: target?.kind === "webhook" ? "Webhook endpoint and credentials verified (3 ms)" : "Connected (3 ms)",
+          };
+        },
+        "signals.simulate": async ({ channelId }) => {
+          seqCounter += 1;
+          return {
+            ok: true,
+            channelId,
+            accepted: 1,
+            duplicates: 0,
+            ids: ["sig-sim-" + seqCounter],
+            seqs: [seqCounter],
+            message: "Simulated signal recorded (seq " + seqCounter + ")",
+          };
+        },
+        "signals.log": async input => {
+          window.__logCalls.push(input);
+          const pool = input.cursor === "101" ? auditPages.more : auditPages.initial;
+          const filtered = pool.filter(entry =>
+            (!input.channelId || entry.channelId === input.channelId)
+            && (!input.outcome || entry.outcome === input.outcome),
+          );
+          return {
+            entries: filtered,
+            nextCursor: !input.cursor && !input.outcome ? "101" : null,
+          };
+        },
+      },
+    };
+    window.__openPlatformSettings = openPlatformSettings;
+    function Harness() {
+      const [scope, setScope] = React.useState("global");
+      window.__setSignalScope = setScope;
+      return React.createElement(
+        TxRoot,
+        null,
+        React.createElement(ExternalSignalsSection, { workspaceId: scope, onSwitchToGlobal: () => setScope("global") }),
+        React.createElement(PlatformControls),
+      );
+    }
+    createRoot(document.getElementById("root")).render(React.createElement(Harness));
+  </script>`;
+
   beforeAll(async () => {
     server = await createServer({
       root: fileURLToPath(new URL("../../", import.meta.url)),
@@ -465,6 +680,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
           if (source === "./runtime" && importer?.includes("RegisteredPanelHost.tsx")) return "\0shell-test-runtime";
           if (source === "../kernel/runtime" && importer?.includes("DeclaredSettings.tsx")) return "\0shell-test-runtime";
           if (source === "../kernel/runtime" && importer?.includes("PlatformControls.tsx")) return "\0shell-test-runtime";
+          if (source === "../kernel/runtime" && importer?.includes("ExternalSignalsSettings.tsx")) return "\0shell-test-runtime";
         },
         load(id) {
           if (id === "\0shell-test-runtime") return "export const platformRuntime=()=>window.__shellTestRuntime;";
@@ -482,6 +698,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
             "/__sw_dialog_head_ctrl__": dialogHeadControlFixture,
             "/__sw_slider__": sliderFixture,
             "/__sw_external_ai__": externalAiFixture,
+            "/__sw_external_signals__": externalSignalsFixture,
           };
           for (const [path, html] of Object.entries(routes)) {
             dev.middlewares.use(path, async (request, response) => {
@@ -932,6 +1149,119 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
     await page.locator('[data-settings-scope="workspace"]').waitFor({ timeout: 5_000 });
     await page.evaluate(() => (window as unknown as { __openPlatformSettings: (s?: string) => void }).__openPlatformSettings("external_ai"));
     await page.locator('[data-settings-section="external_ai"][data-settings-scope="global"]').waitFor({ timeout: 5_000 });
+    await page.close();
+  }, 30_000);
+
+  it("manages External Signals channels, one-time webhook secret reveal/rotation, live state updates, audit log, and workspace scope", async () => {
+    const page = await context.newPage();
+    await page.goto(`${origin}/__sw_external_signals__`);
+
+    // Initial channel list & webhook listener port render; audit log starts collapsed.
+    await page.locator('[data-signal-channel="sig_out001"]').waitFor({ timeout: 30_000 });
+    await page.locator("[data-signal-listener]").waitFor({ timeout: 5_000 });
+
+    // Create an Inbound Webhook -> one-time secret reveal box appears with URL, secret, PowerShell/Python/cURL examples, and copy buttons.
+    await page.getByRole("button", { name: "Add channel" }).click();
+    const createDialog = page.locator(".tx-dialog").last();
+    await createDialog.getByPlaceholder("e.g. Primary signal feed").fill("Inbound Hook");
+    await createDialog.getByRole("button", { name: "Save" }).click();
+
+    const reveal = page.locator("[data-signal-secret-reveal]");
+    await reveal.waitFor({ timeout: 5_000 });
+    expect(await reveal.locator("[data-signal-reveal-url]").textContent()).toBe("http://127.0.0.1:8752/hooks/signals/sig_hook01");
+    expect(await reveal.locator("[data-signal-reveal-secret]").textContent()).toBe("sec_initial_1");
+    await reveal.getByText("Example request").click();
+    expect(await reveal.locator("[data-signal-reveal-example]").textContent()).toContain('"secret":"sec_initial_1"');
+
+    await reveal.getByRole("button", { name: "Copy URL" }).click();
+    await reveal.getByRole("button", { name: "Copy Secret" }).click();
+    expect(await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied)).toEqual([
+      "http://127.0.0.1:8752/hooks/signals/sig_hook01",
+      "sec_initial_1",
+    ]);
+
+    // Test button performs dry-run probe; Simulate button sends a simulated signal with warning.
+    const hookRow = page.locator('[data-signal-channel="sig_hook01"]');
+    await hookRow.getByRole("button", { name: "Test" }).click();
+    await hookRow.locator("[data-signal-test-result]").waitFor({ timeout: 5_000 });
+    expect(await hookRow.locator("[data-signal-test-result]").textContent()).toBe("Webhook endpoint and credentials verified (3 ms)");
+
+    await hookRow.getByRole("button", { name: "Inbound Hook actions" }).click();
+    await page.getByRole("menuitem", { name: "Simulate signal…" }).click();
+    const simDialog = page.locator(".tx-dialog").last();
+    await simDialog.getByRole("button", { name: "Send simulated signal" }).click();
+    await page.waitForFunction(() => document.querySelector('[data-signal-channel="sig_hook01"] [data-signal-test-result]')?.textContent === "Simulated signal recorded (seq 42)");
+
+    // Edit webhook -> kind is immutable read-only; Rotate secret requires confirmation and updates reveal box.
+    await hookRow.getByRole("button", { name: "Inbound Hook actions" }).click();
+    await page.getByRole("menuitem", { name: "Edit…" }).click();
+    const editDialog = page.locator(".tx-dialog").last();
+    expect(await editDialog.locator("[data-signal-kind-readonly]").textContent()).toBe("Inbound Webhook");
+    await editDialog.getByRole("button", { name: "Rotate secret" }).click();
+    const rotateConfirm = page.locator(".tx-dialog").last();
+    await rotateConfirm.getByRole("button", { name: "Rotate secret" }).click();
+    await page.waitForFunction(() => document.querySelector("[data-signal-reveal-secret]")?.textContent === "sec_rotated_2");
+
+    // Live platform.signals.changes state update reflects problem text in place.
+    await page.evaluate(() => {
+      (window as unknown as { __emitSignalChange: (c: unknown) => void }).__emitSignalChange({
+        kind: "state",
+        channelId: "sig_out001",
+        channel: {
+          channelId: "sig_out001",
+          name: "Remote SSE",
+          kind: "sse",
+          enabled: true,
+          state: "error",
+          problem: "Remote endpoint returned HTTP 503",
+          lastReceivedAt: Date.now() - 120_000,
+          configured: true,
+          hasSecret: true,
+          webhookUrl: null,
+          authMode: "bearer",
+          headerName: "Authorization",
+          rateLimitPerMin: null,
+          url: "https://feed.example.com/events",
+          headers: { "X-Client": "talyx" },
+          lastEventId: "10",
+          createdAt: "2026-12-14T00:00:00Z",
+          updatedAt: "2026-12-14T00:00:00Z",
+          revision: 2,
+        },
+      });
+    });
+    const sseRow = page.locator('[data-signal-channel="sig_out001"]');
+    await sseRow.locator("[data-signal-problem]").waitFor({ timeout: 5_000 });
+    expect(await sseRow.locator("[data-signal-problem]").textContent()).toBe("Remote endpoint returned HTTP 503");
+
+    // Expand audit log, paginate (Load more), and filter by outcome.
+    await page.getByRole("button", { name: "Show" }).click();
+    await page.locator('[data-audit-id="102"]').waitFor({ timeout: 5_000 });
+    await page.getByRole("button", { name: "Load more" }).click();
+    await page.locator('[data-audit-id="100"]').waitFor({ timeout: 5_000 });
+    await page.getByRole("button", { name: "All outcomes" }).click();
+    await page.getByRole("menuitemcheckbox", { name: "Rejected" }).click();
+    await page.waitForFunction(() => document.querySelectorAll("[data-audit-id]").length === 1);
+    expect(await page.locator('[data-audit-id="101"]').count()).toBe(1);
+
+    // Delete channel with confirmation dialog.
+    await hookRow.getByRole("button", { name: "Inbound Hook actions" }).click();
+    await page.getByRole("menuitem", { name: "Delete channel" }).click();
+    const deleteDialog = page.locator(".tx-dialog").last();
+    await deleteDialog.getByRole("button", { name: "Delete" }).click();
+    await page.waitForFunction(() => document.querySelector('[data-signal-channel="sig_hook01"]') === null);
+
+    // Workspace scope shows global-only guidance and Switch to Global restores channels.
+    await page.evaluate(() => (window as unknown as { __setSignalScope: (s: string) => void }).__setSignalScope("ws-demo"));
+    await page.getByRole("button", { name: "Switch to Global" }).waitFor({ timeout: 5_000 });
+    await page.getByRole("button", { name: "Switch to Global" }).click();
+    await page.locator('[data-signal-channel="sig_out001"]').waitFor({ timeout: 5_000 });
+
+    // Programmatic openPlatformSettings("external_signals") opens Global > External signals between Notifications and External AI.
+    await page.evaluate(() => (window as unknown as { __openPlatformSettings: (s?: string) => void }).__openPlatformSettings("external_signals"));
+    await page.locator('[data-settings-section="external_signals"][data-settings-scope="global"]').waitFor({ timeout: 5_000 });
+    const navTexts = await page.locator(".talyx-settings-nav .talyx-settings-link").allTextContents();
+    expect(navTexts.slice(0, 4)).toEqual(["General", "Notifications", "External signals", "External AI"]);
     await page.close();
   }, 30_000);
 });

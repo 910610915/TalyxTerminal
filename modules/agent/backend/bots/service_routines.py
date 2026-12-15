@@ -70,13 +70,61 @@ def build_directory(bots, ws, owner=None, id=None):
     }
 
 
+def _resolve_signal_channel_param(bots, original: dict, params: dict) -> dict:
+    raw_cid = params.get("channelId")
+    if raw_cid is None:
+        return params
+    if not isinstance(raw_cid, str):
+        return params
+    trimmed = raw_cid.strip()
+    if not trimmed:
+        return {k: v for k, v in params.items() if k != "channelId"}
+    if not (bots.signal_channels_loaded or bots.signal_channels):
+        return {**params, "channelId": trimmed}
+    if trimmed in bots.signal_channels:
+        return {**params, "channelId": trimmed}
+    # Allow editing unrelated fields (name/instruction) on an existing routine whose channel was deleted.
+    if (
+        bool(original)
+        and original.get("source") == "platform.signals.events"
+        and (original.get("params") or {}).get("channelId") == trimmed
+    ):
+        return {**params, "channelId": trimmed}
+    matches = [
+        cid
+        for cid, ch in bots.signal_channels.items()
+        if isinstance(ch, dict)
+        and isinstance(ch.get("name"), str)
+        and ch["name"].strip().casefold() == trimmed.casefold()
+    ]
+    if len(matches) == 1:
+        return {**params, "channelId": matches[0]}
+    if len(matches) > 1:
+        raise ContractError(
+            "invalid_input",
+            t("Multiple signal channels match '{name}'. Specify the channelId instead.", name=trimmed),
+        )
+    raise ContractError(
+        "not_found",
+        t(
+            "Signal channel '{channel}' was not found. Call platform.signals.channels to list available channel IDs.",
+            channel=trimmed,
+        ),
+    )
+
+
 def _apply_routine_trigger(bots, original, value, rule, bot, now):
     if value.get("source"):
         if not bot or value["source"] not in bots.sources:
             raise ContractError(
                 "invalid_input", t("Choose an available trigger source for this bot")
             )
-        params = value.get("params", {})
+        raw_params = value.get("params")
+        params = {} if raw_params is None else raw_params
+        if not isinstance(params, dict):
+            raise ContractError("invalid_input", t("Trigger parameters must be an object"))
+        if value["source"] == "platform.signals.events":
+            params = _resolve_signal_channel_param(bots, original, params)
         errors = list(
             Draft202012Validator(bots.sources[value["source"]]["params"]).iter_errors(params)
         )
@@ -90,7 +138,17 @@ def _apply_routine_trigger(bots, original, value, rule, bot, now):
             source=value["source"],
             params=params,
             cursor=None if changed_source else original.get("cursor"),
+            subscriptionVersion=(
+                original.get("subscriptionVersion", 0) + 1
+                if changed_source
+                else original.get("subscriptionVersion", 0)
+            ),
         )
+        if not changed_source:
+            if original.get("subscriptionError"):
+                rule["subscriptionError"] = original["subscriptionError"]
+            if original.get("subscriptionErrorCode"):
+                rule["subscriptionErrorCode"] = original["subscriptionErrorCode"]
         return
     rule.update(
         kind="schedule",
@@ -128,16 +186,74 @@ def save_routine(bots, ws, args, *, key=None):
     if type(rule["active"]) is not bool:
         raise ContractError("invalid_input", t("Active must be boolean"))
     _apply_routine_trigger(bots, original, value, rule, bot, now)
+    reactivating = bool(original) and not original.get("active", True) and rule["active"]
     with bots.store.transaction():
+        if reactivating:
+            rule = bots.resume_routine(ws, rule)
         bots.write_routine(ws, rule)
+    if rule["kind"] == "event":
+        if not rule["active"]:
+            bots.worker.cancel_routine_subscription(ws, rule["id"])
+        else:
+            bots.worker.clear_routine_backoff(ws, rule["id"])
     bots.worker.ensure(ws)
     return {"id": rule["id"]}
 
 
-def test_routine(bots, ws, key, *, run=None):
+_MANUAL_TEST_DRY_RUN_HEADER = (
+    "[Manual Test Run — dry-run with latest sample; describe your response and avoid duplicate "
+    "external notifications/writes]"
+)
+
+
+async def test_routine(bots, ws, key, *, run=None):
+    from .worker import format_observed_events
+
     rule = bots.routine(ws, key)
     if not rule["botId"] or bots.entry(ws, rule["botId"])["paused"]:
         raise ContractError("conflict", t("Resume this bot before testing its routine"))
+
+    instruction = rule["instruction"]
+    if rule.get("kind") == "event":
+        sample_events: list = []
+        channel_id: str | None = None
+        if rule.get("source") == "platform.signals.events":
+            raw_cid = (rule.get("params") or {}).get("channelId")
+            if isinstance(raw_cid, str) and raw_cid.strip():
+                channel_id = raw_cid.strip()
+                try:
+                    res = await bots.agent.ctx.call(
+                        "platform.signals.read",
+                        {"channelId": channel_id, "order": "desc", "limit": 1},
+                    )
+                    items = res.get("items") if isinstance(res, dict) else None
+                    if isinstance(items, list) and items:
+                        sample_events = [items[0]]
+                except ContractError:
+                    sample_events = []
+        if sample_events:
+            sample_block = format_observed_events(
+                {
+                    "kind": "event",
+                    "source": rule.get("source"),
+                    **({"channelId": channel_id} if channel_id else {}),
+                    "events": sample_events,
+                }
+            )
+            instruction = f"{_MANUAL_TEST_DRY_RUN_HEADER}\n{instruction}\n{sample_block}"
+        elif channel_id:
+            instruction = (
+                f"{_MANUAL_TEST_DRY_RUN_HEADER}\n"
+                f"(No historical sample signal recorded yet for channelId={channel_id}.)\n"
+                f"{instruction}"
+            )
+        else:
+            instruction = (
+                f"{_MANUAL_TEST_DRY_RUN_HEADER}\n"
+                "(No sample signal attached for this test run.)\n"
+                f"{instruction}"
+            )
+
     cause = {"kind": "you", "routine": rule["name"], "routineId": rule["id"], "test": True}
     with bots.store.transaction():
         result = bots.worker.queue(
@@ -146,7 +262,7 @@ def test_routine(bots, ws, key, *, run=None):
             rule["botId"],
             rule["conversationId"],
             cause,
-            rule["instruction"],
+            instruction,
             time.time(),
             key=run,
         )
@@ -157,8 +273,13 @@ def test_routine(bots, ws, key, *, run=None):
 def resume_routine(bots, ws, routine):
     now = time.time()
     if routine["kind"] == "event":
+        cleaned = {
+            k: v
+            for k, v in routine.items()
+            if k not in {"subscriptionError", "subscriptionErrorCode"}
+        }
         return {
-            **routine,
+            **cleaned,
             "cursor": None,
             "subscriptionVersion": routine.get("subscriptionVersion", 0) + 1,
         }
@@ -187,6 +308,11 @@ def toggle_routine(bots, ws, key, active):
         if active and not value["active"]:
             value = bots.resume_routine(ws, value)
         bots.write_routine(ws, {**value, "active": active})
+    if value.get("kind") == "event":
+        if not active:
+            bots.worker.cancel_routine_subscription(ws, key)
+        else:
+            bots.worker.clear_routine_backoff(ws, key)
     bots.worker.ensure(ws)
 
 

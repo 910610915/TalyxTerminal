@@ -390,7 +390,7 @@ def test_routes_validate_bodies_and_responses(tmp_path):
         rsi = next(entry for entry in entries if entry["id"] == "rsi")
         assert (rsi["title"], rsi["shortTitle"], rsi["category"]) == ("Relative Strength Index", "RSI", "Oscillators")
         assert {entry["category"] for entry in entries if entry["source"] == "builtin"} == {"Trend", "Oscillators", "Volume", "Volatility",
-                                                            "Moving Averages", "Order flow"}
+                                                            "Moving Averages", "Order flow", "Signals"}
 
         # Alert defaults: Chart's settings as they apply in each open workspace, in its snapshot; a change is sent.
         client.portal.call(composed["app"].read_alert_defaults, "w2")
@@ -1024,5 +1024,116 @@ def test_fast_roundtrip_switch_emits_replace_before_update_and_replays_indicator
         first_bars = next(i for i, item in enumerate(after_rev4)
                           if item["type"] == "bars" and item["op"] == "replace")
         assert all(item["type"] != "update" for item in after_rev4[:first_bars]), after_rev4[:first_bars + 1]
+        await app.close()
+    asyncio.run(main())
+
+
+def test_chart_type_switch_does_not_emit_duplicate_replace_even_when_retrying_failed_base(tmp_path):
+    """Switching standard chart types emits zero replaces; switching to/from projected types emits at most one
+    replace; switching onto a failed feed with cached bars waits for retry's fresh replace without double-sending."""
+    async def main():
+        market = FakeMarket()
+        app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
+        chart_id = (await app.create_chart("w1", ChartCreate(instrumentId=BTC["instrumentId"], timeframe="1h")))["chartId"]
+        reader = Reader(await app.chart_stream("w1", chart_id))
+
+        rows = bars(80, 5)
+        session1 = await market.session(BTC["instrumentId"])
+        session1.replace(rows[:60])
+        await reader.until(lambda item: item["type"] == "bars" and item["op"] == "replace")
+
+        # 1) Standard chart type transitions emit zero bars replace.
+        before = len(reader.items)
+        await app.commit("w1", commit(chart_id, 1, {"type": "chart_type.set", "chartType": "line"}))
+        await reader.until(lambda item: item["type"] == "document" and item["revision"] == 2)
+        await asyncio.sleep(0.05)
+        assert [i for i in reader.items[before:] if i["type"] == "bars" and i["op"] == "replace"] == []
+
+        # 2) Switching to Heikin Ashi emits exactly one bars replace; changing unused projection emits zero.
+        before = len(reader.items)
+        await app.commit("w1", commit(chart_id, 2, {"type": "chart_type.set", "chartType": "heikin_ashi"}))
+        await reader.until(lambda item: item["type"] == "bars" and item["op"] == "replace" and len(reader.items) > before + 1)
+        await asyncio.sleep(0.05)
+        ha_replaces = [i for i in reader.items[before:] if i["type"] == "bars" and i["op"] == "replace"]
+        assert len(ha_replaces) == 1
+
+        before = len(reader.items)
+        await app.commit("w1", commit(chart_id, 3, {
+            "type": "chart_type.set",
+            "chartType": "heikin_ashi",
+            "projection": {"source": "close", "boxSize": 5.0, "reversalBoxes": 3, "lineCount": 3, "rangeTicks": None},
+        }))
+        await reader.until(lambda item: item["type"] == "document" and item["revision"] == 4)
+        await asyncio.sleep(0.05)
+        assert [i for i in reader.items[before:] if i["type"] == "bars" and i["op"] == "replace"] == []
+
+        # 3) If the underlying raw feed failed after delivering cached bars, switching back to candles retries
+        #    without emitting a stale pre-retry replace followed by a second fresh replace.
+        session1.status("failed", {"code": "upstream", "message": "temporary drop"})
+        await reader.until(lambda item: item["type"] == "status" and item["state"] == "failed")
+        before = len(reader.items)
+        await app.commit("w1", commit(chart_id, 4, {"type": "chart_type.set", "chartType": "candles"}))
+        for _ in range(200):
+            if len(market.sessions) >= 2 and not market.sessions[-1].closed:
+                break
+            await asyncio.sleep(0.01)
+        session2 = market.sessions[-1]
+        assert session2 is not session1 and not session2.closed
+        session2.replace(rows[:65])
+        await reader.until(lambda item: item["type"] == "bars" and item["op"] == "append" and item["time"][-1] == rows[64]["time"])
+        await asyncio.sleep(0.05)
+        retry_replaces = [i for i in reader.items[before:] if i["type"] == "bars" and i["op"] == "replace"]
+        retry_appends = [i for i in reader.items[before:] if i["type"] == "bars" and i["op"] == "append"]
+        assert len(retry_replaces) == 1
+        assert len(retry_replaces[0]["time"]) == 60
+        assert sum(len(a["time"]) for a in retry_appends) == 5
+        await app.close()
+    asyncio.run(main())
+
+
+def test_empty_failed_fill_surfaces_problem_and_allows_retry(tmp_path):
+    """When Market delivers an empty replace whose fill failed (e.g. Binance 451), Chart preserves
+    the fill problem on status even under live/history_only and lets Retry open a fresh subscription."""
+    async def main():
+        market = FakeMarket()
+        app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
+        chart_id = (await app.create_chart("w1", ChartCreate(instrumentId=BTC["instrumentId"], timeframe="1M")))["chartId"]
+        reader = Reader(await app.chart_stream("w1", chart_id))
+
+        session1 = await market.session(BTC["instrumentId"])
+        session1.status("history_only")
+        await reader.until(lambda item: item["type"] == "status" and item["state"] == "history_only")
+
+        problem = {"code": "unavailable", "message": "Binance blocked this region (HTTP 451)"}
+        session1.replace([], fill="failed", fill_problem=problem)
+        status_with_problem = await reader.until(
+            lambda item: item["type"] == "status" and (item.get("problem") or {}).get("message") == problem["message"]
+        )
+        assert status_with_problem["state"] == "history_only"
+
+        # A subsequent live status with problem=None while still empty keeps the fill problem visible.
+        session1.status("live")
+        live_status = await reader.until(lambda item: item["type"] == "status" and item["state"] == "live")
+        assert live_status["problem"]["message"] == problem["message"]
+
+        # Clicking Retry on the empty failed chart opens a fresh chart stream, which re-subscribes
+        # even though state is live (not failed), does NOT flash a stale empty replace before Market answers,
+        # and recovers once bars arrive.
+        reader2 = Reader(await app.chart_stream("w1", chart_id))
+        for _ in range(200):
+            if len(market.sessions) >= 2 and not market.sessions[-1].closed:
+                break
+            await asyncio.sleep(0.01)
+        session2 = market.sessions[-1]
+        assert session2 is not session1 and not session2.closed
+        await asyncio.sleep(0.03)
+        assert not any(item["type"] == "bars" and item["op"] == "replace" and item["time"] == [] for item in reader2.items)
+        rows = bars(20, 5)
+        session2.replace(rows)
+        session2.status("live")
+        recovered = await reader2.until(lambda item: item["type"] == "bars" and item["op"] == "replace" and len(item["time"]) == 20)
+        assert len(recovered["time"]) == 20
+        cleared = await reader2.until(lambda item: item["type"] == "status" and item["state"] == "live" and item["problem"] is None)
+        assert cleared["problem"] is None
         await app.close()
     asyncio.run(main())

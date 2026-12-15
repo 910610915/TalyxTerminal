@@ -149,8 +149,11 @@ export function LiveDataPanel({
       const rows = await readSeries(ctx, { dataset: ds.id });
       const names = Object.fromEntries(sources.map(s => [s.source.sourceId, t(s.source.name)]));
       const built = seriesOf(rows, library, names, new Set());
+      const titlePart = ds.kind === "derived_value" && ds.provider && ds.key
+        ? `${ds.provider}-${ds.key}-${ds.timeframe || ""}`
+        : `${ds.dataset}-${ds.kind}-${ds.timeframe || ""}`;
       setExportTarget({
-        title: `${ds.dataset}-${ds.kind}-${ds.timeframe || ""}`,
+        title: titlePart,
         series: built,
         adjustable: ds.kind === "ohlcv" && ["CN", "US", "HK"].includes(ds.dataset),
       });

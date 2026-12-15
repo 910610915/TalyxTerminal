@@ -12,6 +12,7 @@ local rows with ``fill.problem``.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import math
 from dataclasses import dataclass
 
@@ -21,7 +22,7 @@ from talyx_sdk.i18n import t
 from vocabulary.identity import timeframe_nanoseconds
 from vocabulary.instruments import MarketInstrument, MarketSeries, ohlcv_series
 
-from . import bars, calendars
+from . import bar_gaps, bars, calendars, derived, fill_coord
 from .common import DAY_NS, MarketError, now_ns, problem_of, time_range
 from .planner import RETRY_REFUSED, Layers, Unit
 from .routing import duration_ns, in_worker, period_start
@@ -34,10 +35,13 @@ READ_REQUEST_LIMIT = 50
 WINDOW_FILL_LIMIT = 400
 FIRST_PAGE_MAX_ROWS = 1_000
 MAX_PAGE = 10_000
+_SKIP_UNAVAIL_ON_API_REFUSAL: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "market_skip_unavail_on_api_refusal", default=False
+)
 PRICE_KINDS = {"ohlcv": "bars"}
 SERIES_CAPABILITIES = {"funding_rate", "open_interest", "long_short_account_ratio", "top_trader_account_ratio",
                        "top_trader_position_ratio", "taker_volume", "option_metrics",
-                       "quotes", "trades", "order_book"}
+                       "quotes", "trades", "order_book", "derived_value"}
 
 
 @dataclass
@@ -49,6 +53,9 @@ class Plan:
     base: str | None
     source_id: str | None
     period: dict | None
+    derived_asset: str | None = None
+    derived_binding: str | None = None
+    publish_delay_text: str | None = None
 
 
 @dataclass
@@ -87,6 +94,52 @@ class Data:
         self.market = market
         self.store = market.store
         self._locks: dict[SeriesKey, asyncio.Lock] = {}
+        self._partial_gaps = bar_gaps.PartialGapTracker()
+        self._coord = fill_coord.FillCoordinator()
+        # Scope-level HTTP 451/403 API refusal cooldowns: (source_id, api_scope) -> (retry_at, problem).
+        # Skips hitting region-blocked API endpoints before retry cooldown expires so archive files answer immediately.
+        self._api_refusals: dict[tuple[str, str], tuple[int, dict]] = {}
+
+    @staticmethod
+    def api_scope(plan: Plan) -> tuple[str, str]:
+        """Distinguish Binance spot/um/cm endpoints so an fapi 451 never blocks spot data-api."""
+        source_id = plan.source_id or ""
+        if source_id == "binance":
+            inst = plan.instrument
+            mtype = inst.get("marketType")
+            if mtype == "spot" or inst.get("contractOrientation") == "none":
+                return ("binance", "spot")
+            if inst.get("contractOrientation") == "inverse":
+                return ("binance", "futures/cm")
+            return ("binance", "futures/um")
+        return (source_id, "default")
+
+    def active_api_refusal(self, plan: Plan, now: int | None = None) -> tuple[int, dict] | None:
+        if not plan.source_id:
+            return None
+        key = self.api_scope(plan)
+        entry = self._api_refusals.get(key)
+        if entry is None:
+            return None
+        retry_at, problem = entry
+        if retry_at <= (now_ns() if now is None else now):
+            self._api_refusals.pop(key, None)
+            return None
+        return retry_at, problem
+
+    def record_api_refusal(self, plan: Plan, retry_at: int, problem: dict) -> None:
+        if plan.source_id:
+            self._api_refusals[self.api_scope(plan)] = (retry_at, problem)
+
+    def clear_api_refusals(self, *, source_id: str | None = None, scope: tuple[str, str] | None = None) -> None:
+        if scope is not None:
+            self._api_refusals.pop(scope, None)
+            return
+        if source_id is None:
+            self._api_refusals.clear()
+            return
+        for key in [k for k in self._api_refusals if k[0] == source_id]:
+            self._api_refusals.pop(key, None)
 
     # ── planning ────────────────────────────────────────────────────────────
 
@@ -110,6 +163,102 @@ class Data:
                 return pointer["source"]
         return best
 
+    def _resolve_instrument(self, value_inst: dict, series: MarketSeries) -> dict:
+        if series.capability == "derived_value" and series.provider and series.key:
+            if derived.is_global_instrument(value_inst, series.provider, series.key):
+                return derived.global_instrument_wire(series.provider, series.key)
+            if derived.is_synthetic_asset_instrument(value_inst):
+                return value_inst
+        return self.market.instrument_record(value_inst)
+
+    def _plan_derived(self, instrument: dict, series: MarketSeries, environment: str) -> Plan:
+        provider = derived.validate_derived_id(series.provider, "provider")
+        mkey = derived.validate_derived_id(series.key, "key")
+        target_tf = series.timeframe
+        resolved = self.market.registry.resolve_derived(instrument, provider, mkey, target_tf)
+        if resolved is not None:
+            if target_tf is not None:
+                period = next((p for p in resolved.periods if p.get("timeframe") == target_tf), None)
+            else:
+                period = resolved.periods[0] if resolved.periods else None
+                target_tf = period["timeframe"] if period is not None else None
+            key = SeriesKey(
+                resolved.storage_instrument_id,
+                "derived_value",
+                "last",
+                "all",
+                target_tf,
+                None,
+                environment,
+                provider=provider,
+                key=mkey,
+            )
+            entry = self.market.registry.entries.get(resolved.source_id)
+            supports_history = entry is not None and "history" in entry.descriptor.get("supports", ())
+            plan_inst = (
+                derived.global_instrument_wire(provider, mkey)
+                if resolved.binding == "global"
+                else instrument
+            )
+            return Plan(
+                plan_inst,
+                series,
+                "derived_value",
+                key,
+                target_tf,
+                resolved.source_id if supports_history else None,
+                period if supports_history else None,
+                derived_asset=resolved.asset_code,
+                derived_binding=resolved.binding,
+                publish_delay_text=resolved.row.get("publishDelay"),
+            )
+
+        # Offline / disabled-source fallback: locate cached series by candidate storage ids.
+        for candidate_id in derived.candidate_storage_ids(instrument, provider, mkey):
+            for stored_key in self.store.keys(candidate_id, environment=environment):
+                if (
+                    stored_key.capability == "derived_value"
+                    and stored_key.provider == provider
+                    and stored_key.key == mkey
+                    and (target_tf is None or stored_key.timeframe == target_tf)
+                ):
+                    binding = (
+                        "global"
+                        if derived.is_global_storage_id(candidate_id)
+                        else ("asset" if derived.is_asset_storage_id(candidate_id) else "instrument")
+                    )
+                    plan_inst = (
+                        derived.global_instrument_wire(provider, mkey) if binding == "global" else instrument
+                    )
+                    return Plan(
+                        plan_inst,
+                        series,
+                        "derived_value",
+                        stored_key,
+                        stored_key.timeframe,
+                        None,
+                        None,
+                        derived_binding=binding,
+                    )
+
+        fallback_id = (
+            derived.global_storage_id(provider)
+            if derived.is_global_instrument(instrument, provider, mkey)
+            else instrument["instrumentId"]
+        )
+        fallback_key = SeriesKey(
+            fallback_id,
+            "derived_value",
+            "last",
+            "all",
+            target_tf,
+            None,
+            environment,
+            provider=provider,
+            key=mkey,
+        )
+        return Plan(instrument, series, "derived_value", fallback_key, target_tf, None, None)
+
     def plan(self, instrument: dict, series: MarketSeries, start: int | None, *, local_only: bool = False,
              environment: str = "production") -> Plan:
         kind = kind_of(series.capability)
@@ -118,6 +267,8 @@ class Data:
             key = SeriesKey(instrument["instrumentId"], series.capability, series.priceBasis, series.sessionScope,
                             target_tf, series.importId, environment)
             return Plan(instrument, series, kind, key, target_tf, f"import:{series.importId}", None)
+        if kind == "derived_value":
+            return self._plan_derived(instrument, series, environment)
         if kind != "bars":
             if kind in ("trades", "quotes"):
                 target_tf = None
@@ -226,6 +377,8 @@ class Data:
     def published_through(self, plan: Plan, now: int) -> int:
         """The series' one publish cutoff: bars that closed at or before this instant are final at the source. Reads,
         fetches, live rows, coverage and exports (and Quant's "Latest close", through coverage) all go by it."""
+        if plan.kind == "derived_value":
+            return now - duration_ns(plan.publish_delay_text)
         return now - self.publish_delay(plan.source_id, plan.instrument, plan.kind, plan.base)
 
     def closed_until(self, instrument: dict, timeframe: str, moment: int) -> int:
@@ -315,10 +468,21 @@ class Data:
 
     # ── filling ─────────────────────────────────────────────────────────────
 
-    def target(self, instrument: dict, environment: str, source_id: str) -> Target:
+    def target(
+        self,
+        instrument: dict,
+        environment: str,
+        source_id: str,
+        *,
+        key: str | None = None,
+        source_key: str | None = None,
+    ) -> Target:
+        if derived.is_any_global_instrument(instrument):
+            return Target(instrument, [], source_key, key=key, environment=environment)
         codes = self.market.identity.codes(instrument["instrumentId"]) if instrument["identityVersion"] == 2 else []
         keys = self.market.identity.external_ids(instrument["instrumentId"])
-        return Target(instrument, codes, keys.get(source_id), environment=environment)
+        chosen_source_key = source_key if source_key is not None else keys.get(source_id)
+        return Target(instrument, codes, chosen_source_key, key=key, environment=environment)
 
     def lock(self, key: SeriesKey) -> asyncio.Lock:
         return self._locks.setdefault(key, asyncio.Lock())
@@ -331,7 +495,7 @@ class Data:
         is the fill's problem and asked for again by the next fill."""
         if plan.source_id is None or plan.source_id.startswith("import:"):
             return Fill("not_needed")
-        from .routing import BILLING
+        from .routing import BILLING, PRIORITY
         entry = self.market.registry.entries.get(plan.source_id)
         if entry is not None and getattr(entry.source, "usage_billed", False) and BILLING.get() != "paid":
             raise MarketError(
@@ -341,11 +505,13 @@ class Data:
                 source_id=plan.source_id,
                 status=402,
             )
-        async with self.lock(plan.key):
-            pointer = self.store.pointer(plan.key)
+        caller_priority = PRIORITY.get()
+        skip_unavail_on_api_refusal = _SKIP_UNAVAIL_ON_API_REFUSAL.get()
+        async with self._coord.track(plan.key):
+            pointer = await in_worker(self.store.pointer, plan.key)
             if plan.kind == "bars" and pointer and pointer["parts"] and pointer["source"] != plan.source_id:
                 if not (self._legacy_yfinance_precious(plan.instrument, pointer) and plan.source_id == "dukascopy"):
-                    # A switch may have finished while this fill waited for the series lock.
+                    # A switch may have finished before this fill planned its gaps.
                     plan.source_id = pointer["source"]
                     plan.period = self._period(plan.source_id, plan.instrument, plan.base)
             # Pointer, actions and identity reads are files and SQLite: in a worker, never on the event loop.
@@ -354,13 +520,58 @@ class Data:
             if not gaps:
                 return Fill("not_needed")
             layers = self.layers(plan, now)
-            units = layers.units(gaps) if layers is not None else [Unit(a, b) for a, b in gaps]
+            has_archives = bool(layers is not None and layers.archives)
+            api_refusal = self.active_api_refusal(plan, now) if has_archives else None
+            use_api = api_refusal is None
+
+            def _source_matches_and_unheld(a: int | None = None, b: int | None = None) -> tuple[bool, list[tuple[int, int]]]:
+                ptr = self.store.pointer(plan.key)
+                if plan.kind == "bars" and ptr and ptr["parts"] and ptr["source"] != plan.source_id:
+                    if not (self._legacy_yfinance_precious(plan.instrument, ptr) and plan.source_id == "dukascopy"):
+                        return False, []
+                if a is None or b is None:
+                    return True, []
+                if b <= a:
+                    return True, []
+                have_spans = [span for span in (ptr["spans"] if ptr else ()) if span[2] == "have"]
+                return True, Spans.missing(have_spans, a, b)
+
+            async def _commit_locked(history, commit_start: int, commit_end: int) -> None:
+                async with self.lock(plan.key):
+                    ok, _ = await in_worker(_source_matches_and_unheld)
+                    if not ok:
+                        return
+                    await self.commit(plan, history, commit_start, commit_end)
+
+            async def _unavailable_locked(a: int, b: int, retry_at: int, problem: dict) -> None:
+                async with self.lock(plan.key):
+                    ok, spans = await in_worker(_source_matches_and_unheld, a, b)
+                    if not ok or not spans:
+                        return
+                    unavail = [(lo, hi, retry_at, problem) for lo, hi in spans]
+                    await in_worker(self.store.write, plan.key, None, unavailable=unavail, source=plan.source_id)
+
+            async def _none_locked(a: int, b: int) -> None:
+                async with self.lock(plan.key):
+                    ok, spans = await in_worker(_source_matches_and_unheld, a, b)
+                    if not ok or not spans:
+                        return
+                    await in_worker(self.store.write, plan.key, None, none=spans, source=plan.source_id)
+
+            units = layers.units(gaps, api=use_api) if layers is not None else [Unit(a, b) for a, b in gaps]
             estimate = layers.requests(units) if layers is not None else len(units)
             if limit is not None and estimate > limit:
                 raise MarketError("fill_too_large",
                                   t("Filling this read takes about {estimate} requests to {source_id}; download it with the fetch action first", estimate=estimate, source_id=plan.source_id),
                                   source_id=plan.source_id, details={"estimatedRequests": estimate})
-            target = await in_worker(self.target, plan.instrument, plan.key.environment, plan.source_id)
+            target = await in_worker(
+                self.target,
+                plan.instrument,
+                plan.key.environment,
+                plan.source_id,
+                key=plan.series.key if plan.kind == "derived_value" else None,
+                source_key=plan.derived_asset,
+            )
             requests, problems = [0], []
 
             async def ask(cursor: int, stop: int, archive):
@@ -377,23 +588,53 @@ class Data:
                     progress(requests[0])
                 return history
 
-            async def failed(a: int, b: int, exc: MarketError) -> None:
+            async def failed(a: int, b: int, exc: MarketError, *, is_api: bool = False) -> dict:
+                prob = exc.problem()
                 if exc.code == "forbidden":  # a refusal (HTTP 451, 403): not asked again for a while
-                    await self.unavailable(plan, a, b, now_ns() + RETRY_REFUSED, exc.problem())
-                problems.append(exc.problem())
+                    retry_at = now_ns() + RETRY_REFUSED
+                    if is_api and has_archives and exc.status in (403, 451):
+                        self.record_api_refusal(plan, retry_at, prob)
+                    if not (is_api and skip_unavail_on_api_refusal):
+                        await _unavailable_locked(a, b, retry_at, prob)
+                problems.append(prob)
+                return prob
 
-            async def run(unit: Unit, cause: MarketError | None = None) -> None:
-                """``cause``: why the file above this unit could not be had; a part no layer below reaches fails
-                with it (it is not a file still to come)."""
+            async def _run_unit_body(unit: Unit, cause: MarketError | None = None) -> dict | None:
+                if unit.none:
+                    if cause is not None:
+                        return await failed(unit.start, unit.end, cause)
+                    if api_refusal is not None and layers is not None and unit.end > layers.api_from:
+                        # API layer was skipped solely due to active 451/403 cooldown: never mark the API-reachable
+                        # portion permanently "none". Only the prefix strictly outside API reach can be confirmed none.
+                        if unit.start < layers.api_from:
+                            await _none_locked(unit.start, layers.api_from)
+                        refusal_start = max(unit.start, layers.api_from)
+                        refusal_retry, refusal_problem = api_refusal
+                        await _unavailable_locked(refusal_start, unit.end, refusal_retry, refusal_problem)
+                        problems.append(refusal_problem)
+                        return refusal_problem
+                    await _none_locked(unit.start, unit.end)
+                    return None
                 if unit.retry_at is not None:
                     if cause is not None:
-                        await failed(unit.start, unit.end, cause)
-                        return
+                        return await failed(unit.start, unit.end, cause)
+                    if api_refusal is not None and layers is not None and unit.end > layers.api_from:
+                        if unit.start < layers.api_from:
+                            late_prob = MarketError(
+                                "no_data", t("Fills in later"), source_id=plan.source_id, retry_at=unit.retry_at
+                            ).problem()
+                            await _unavailable_locked(unit.start, layers.api_from, unit.retry_at, late_prob)
+                        refusal_start = max(unit.start, layers.api_from)
+                        refusal_retry, refusal_problem = api_refusal
+                        await _unavailable_locked(refusal_start, unit.end, refusal_retry, refusal_problem)
+                        problems.append(refusal_problem)
+                        return refusal_problem
                     problem = MarketError("no_data", t("Fills in later"), source_id=plan.source_id, retry_at=unit.retry_at).problem()
-                    await self.unavailable(plan, unit.start, unit.end, unit.retry_at, problem)
+                    await _unavailable_locked(unit.start, unit.end, unit.retry_at, problem)
                     problems.append(problem)
-                    return
+                    return problem
                 cursor, end_cursor = unit.start, unit.end
+                unit_problem: dict | None = None
                 try:
                     while cursor is not None and cursor < end_cursor:
                         try:
@@ -405,28 +646,50 @@ class Data:
                             # falls to the layers below it, as a missing one does.
                             history, lost = None, exc
                         if lost is not None or history.missing:
-                            await asyncio.gather(*(run(item, lost) for item in layers.below(Unit(cursor, end_cursor,
-                                                                                                 unit.archive))))
-                            return
+                            child_probs = await asyncio.gather(*(run(item, lost) for item in layers.below(
+                                Unit(cursor, end_cursor, unit.archive), api=use_api
+                            )))
+                            first_child = next((p for p in child_probs if p is not None), None)
+                            return unit_problem or first_child
                         action, commit_start, commit_end, next_cursor = resolve_history_step(
                             history, cursor, end_cursor
                         )
                         if action == "stop_unfetched":
                             if history.unavailable or history.none or bars.length(history.columns):
-                                await self.commit(plan, history, end_cursor, end_cursor)
+                                await _commit_locked(history, end_cursor, end_cursor)
                             break
                         if action == "backward":
-                            await self.commit(plan, history, commit_start, commit_end)
+                            await _commit_locked(history, commit_start, commit_end)
                             end_cursor = commit_start
                             continue
-                        await self.commit(plan, history, commit_start, commit_end)
+                        await _commit_locked(history, commit_start, commit_end)
                         if unit.archive is not None and history.empty_reason is None:
-                            await asyncio.gather(*(run(item) for item in layers.unanswered(
+                            child_probs = await asyncio.gather(*(run(item) for item in layers.unanswered(
                                 Unit(cursor, min(commit_end, end_cursor), unit.archive),
-                                history.columns["time"] if bars.length(history.columns) else [], history.none)))
+                                history.columns["time"] if bars.length(history.columns) else [], history.none,
+                                api=use_api,
+                            )))
+                            if unit_problem is None:
+                                unit_problem = next((p for p in child_probs if p is not None), None)
                         cursor = next_cursor
                 except MarketError as exc:
-                    await failed(cursor, end_cursor, exc)
+                    return await failed(cursor, end_cursor, exc, is_api=(unit.archive is None))
+                return unit_problem
+
+            async def run(unit: Unit, cause: MarketError | None = None) -> dict | None:
+                """``cause``: why the file above this unit could not be had; a part no layer below reaches fails
+                with it (it is not a file still to come)."""
+                if unit.retry_at is not None or unit.none:
+                    return await _run_unit_body(unit, cause)
+                deduped, peer_problem = await self._coord.execute_unit(
+                    plan.key, unit.start, unit.end, unit.archive, caller_priority,
+                    lambda: _run_unit_body(unit, cause),
+                    source_id=plan.source_id,
+                    persist_refusal=not (unit.archive is None and skip_unavail_on_api_refusal),
+                )
+                if deduped and peer_problem is not None:
+                    problems.append(peer_problem)
+                return peer_problem
 
             await asyncio.gather(*(run(unit) for unit in units))
             if problems:
@@ -459,11 +722,21 @@ class Data:
         if not gaps or gaps[-1][1] < self.reach_end(plan, end, now):
             return Fill("not_needed")
         layers = self.layers(plan, now)
+        if layers is not None and layers.archives:
+            refusal = self.active_api_refusal(plan, now)
+            if refusal is not None:
+                # API endpoint is in 451/403 cooldown: skip straight to WindowFill's archive-file pass (0 network delay).
+                return Fill("failed", refusal[1], 0)
         gap_start = gaps[-1][0] if layers is None else max(gaps[-1][0], min(layers.api_from, gaps[-1][1] - 1))
         page_rows = min(layers.rows, FIRST_PAGE_MAX_ROWS) if layers is not None and layers.rows is not None else None
         page_start = gap_start if page_rows is None else \
             max(gap_start, self.window_start(plan.instrument, plan.base or "1d", gaps[-1][1], page_rows))
-        result = await self.fill(plan, page_start, end, limit=None)
+        skip_unavail = bool(layers is not None and layers.archives)
+        token = _SKIP_UNAVAIL_ON_API_REFUSAL.set(skip_unavail)
+        try:
+            result = await self.fill(plan, page_start, end, limit=None)
+        finally:
+            _SKIP_UNAVAIL_ON_API_REFUSAL.reset(token)
         if plan.series.adjustment in ("split", "split_dividend") and plan.kind == "bars":
             await self.fill_actions(plan, page_start, end, READ_REQUEST_LIMIT, environment)
         return result
@@ -471,7 +744,7 @@ class Data:
     async def commit(self, plan: Plan, history, start: int, end: int) -> None:
         identity = self.market.identity
         instrument_id = plan.instrument["instrumentId"]
-        revision = await in_worker(self.market.next_revision, instrument_id)
+        revision = await in_worker(self.market.next_revision, plan.key.instrument_id)
         actions = history.extra.get("actions")
         if actions is not None:
             # Actions are known for the span fetched, like the rows.
@@ -527,8 +800,48 @@ class Data:
             if existing_ptr and existing_ptr.get("source") == "yfinance":
                 self.store.delete(plan.key)
         unavailable = list(getattr(history, "unavailable", ()) or ())
-        if unavailable and not bars.length(columns):
-            fetched = []
+        raw_holes = getattr(history, "partial_holes", ()) or ()
+        eff_end = late if late is not None else end
+        if raw_holes and not history.empty_reason and not unavailable:
+            clipped_holes = [
+                (max(a, start, 0), min(b, eff_end))
+                for a, b in raw_holes
+                if min(b, eff_end) > max(a, start, 0)
+            ]
+            if clipped_holes:
+                fetched = bar_gaps.split_covered_spans(start, eff_end, clipped_holes)
+                if bars.length(columns) and fetched:
+                    self._partial_gaps.resolve(plan.key, fetched)
+                hole_unavail, hole_none = self._partial_gaps.classify(
+                    plan.key, clipped_holes, now_ns(), plan.source_id
+                )
+                unavailable.extend(hole_unavail)
+                none.extend(hole_none)
+                if not bars.length(columns) and not hole_unavail and fetched:
+                    # All trading holes confirmed none with zero rows returned: mark the full span none.
+                    none.extend(fetched)
+                    fetched = []
+            elif bars.length(columns) and fetched:
+                self._partial_gaps.resolve(plan.key, fetched)
+        else:
+            if unavailable and not bars.length(columns):
+                fetched = []
+            elif bars.length(columns) and fetched:
+                self._partial_gaps.resolve(plan.key, fetched)
+        # Never let a lagging concurrent fill overwrite already-held spans with stale none/unavailable entries.
+        if none or unavailable:
+            existing_ptr = self.store.pointer(plan.key)
+            if existing_ptr and existing_ptr.get("spans"):
+                have_spans = [span for span in existing_ptr["spans"] if span[2] == "have"]
+                if have_spans:
+                    if none:
+                        none = [span for a, b in none for span in Spans.missing(have_spans, a, b)]
+                    if unavailable:
+                        unavailable = [
+                            (lo, hi, retry, prob)
+                            for a, b, retry, prob in unavailable
+                            for lo, hi in Spans.missing(have_spans, a, b)
+                        ]
         self.store.write(plan.key, columns, fetched=fetched, none=none, unavailable=unavailable,
                          source=plan.source_id, revision=revision, repaired=repaired)
         return columns
@@ -560,12 +873,14 @@ class Data:
         return max(held, default=None)
 
     def late_point_from(self, plan: Plan, columns: bars.Columns, start: int, end: int) -> int | None:
-        """``late_from`` for points (funding, open interest): when an answer reaching the publish cutoff ends less
-        than two periods after the series' newest point, the source may not have put the next one out yet, so the
-        span after that point stays unfetched and is asked for again. Older silence is a real gap."""
+        """``late_from`` for points (funding, open interest, derived_value): when an answer reaching the publish cutoff
+        ends less than two periods after the series' newest point, the source may not have put the next one out yet, so
+        the span after that point stays unfetched and is asked for again. Older silence is a real gap."""
         if not plan.base:
             return None
         step = timeframe_nanoseconds(plan.base)
+        if step is None:
+            return None
         if end + step <= self.published_through(plan, now_ns()):
             return None
         last = self.last_held(plan, columns)
@@ -577,10 +892,10 @@ class Data:
 
     async def read(self, value: dict, *, encoded: bool = False) -> dict:
         """One page; ``encoded``: its columns as ``TextColumn`` (the public answer), else lists."""
-        instrument = await in_worker(self.market.instrument_record, value["instrument"])
         series = MarketSeries.from_wire(value["series"])
         if series.instrumentId != value["instrument"]["instrumentId"]:
             raise MarketError("invalid_input", t("series.instrumentId does not name the instrument"))
+        instrument = await in_worker(self._resolve_instrument, value["instrument"], series)
         if instrument["instrumentId"] != series.instrumentId:
             series = _rebase(series, instrument)
         limit = min(int(value.get("limit", 1000)), MAX_PAGE)
@@ -595,9 +910,9 @@ class Data:
 
     async def page(self, instrument: dict, series: MarketSeries, *, start=None, end=None, before=None, limit=1000,
                    fill="await", environment="production", request_limit=READ_REQUEST_LIMIT, extra=None,
-                   sent=None, encoded=False) -> dict:
+                   sent=None, encoded=False, raise_on_problem: bool = True) -> dict:
         return await self._page(instrument, series, start, end, before, limit, fill, environment, request_limit,
-                                extra, sent, encoded)
+                                extra, sent, encoded, raise_on_problem)
 
     def window(self, instrument: dict, series: MarketSeries, start, end, before, limit) -> tuple[int, int, bool]:
         """[start, end) a page reads and whether it is the latest page (no start given)."""
@@ -608,7 +923,7 @@ class Data:
         return self.window_start(instrument, _default_timeframe(series), min(window_end, now), limit), window_end, True
 
     async def _page(self, instrument, series, start, end, before, limit, fill_mode, environment, request_limit,
-                    extra=None, sent=None, encoded=False):
+                    extra=None, sent=None, encoded=False, raise_on_problem: bool = True):
         """``fill_mode``: "await" fills the window first; "none" reads what is stored; "filling" (a live session's
         replaces until its window is filled) answers the newest rows held without a break without asking the source,
         with ``fill.state`` "filling" when anything of the window is missing (the session fills it in the background).
@@ -619,11 +934,14 @@ class Data:
         start, window_end, latest = self.window(instrument, series, start, end, before, limit)
         # Planning lists the instrument's stored series and reads their pointers: in a worker.
         plan = await in_worker(self.plan, instrument, series, start, local_only=(fill_mode == "none"), environment=environment)
+        if not explicit_start and series.capability == "derived_value" and target_tf is None and plan.base:
+            start = self.window_start(instrument, plan.base, min(window_end, now_ns()), limit)
+        effective_tf = target_tf or plan.base or "1d"
         if latest and fill_mode == "none":
             # Without filling, the latest page is the latest stored rows, however old.
             pointer = await in_worker(self.store.pointer, plan.key)
             if pointer and pointer.get("last") is not None and int(pointer["last"]) < start:
-                start = self.window_start(instrument, target_tf or "1d", min(window_end, int(pointer["last"]) + 1),
+                start = self.window_start(instrument, effective_tf, min(window_end, int(pointer["last"]) + 1),
                                           limit)
         result = Fill("skipped" if fill_mode == "none" else "not_needed")
         if fill_mode == "await" and plan.source_id is not None:
@@ -646,7 +964,7 @@ class Data:
         unwritten = extra(plan) if callable(extra) else None
 
         def assemble():  # stored rows, the pointer's files and up to 10,000 rows of text: off the event loop, in one go
-            nonlocal result
+            page_result = result
             read_revision = self.revision(plan)
             columns = self.local_rows(plan, start, window_end, unwritten, include_forming=True)
             forming = None
@@ -659,15 +977,15 @@ class Data:
             if sent is not None and bars.length(sent):
                 columns = bars.merge(bars.window(sent, start, window_end), columns)
             has_rows = bool(columns) and bars.length(columns) > 0
-            if result.problem is None and result.state != "filling" and \
+            if page_result.problem is None and page_result.state != "filling" and \
                     (waiting := self.waiting_problem(plan, start, window_end)) is not None:
-                result = Fill("partial" if has_rows else "failed", waiting)  # not asked again yet: say why it is missing
+                page_result = Fill("partial" if has_rows else "failed", waiting)  # not asked again yet: say why it is missing
             # Reaching back, a span that only waits (no file yet, a rate limit) comes as an empty page with its retryAt
             # and Chart reads it again then; any other problem is raised, so the chart says why it can't go back.
-            waits = before is not None and result.problem is not None and result.problem.get("retryAt") is not None \
-                and result.problem["code"] in ("no_data", "rate_limited")
-            if not has_rows and result.problem is not None and result.state != "filling" and not waits:
-                raise _problem_error(result.problem)
+            waits = before is not None and page_result.problem is not None and page_result.problem.get("retryAt") is not None \
+                and page_result.problem["code"] in ("no_data", "rate_limited")
+            if raise_on_problem and not has_rows and page_result.problem is not None and page_result.state != "filling" and not waits:
+                raise _problem_error(page_result.problem)
             rows = columns if columns else bars.empty(_columns_for(series))
             rows = bars.take(rows, slice(max(bars.length(rows) - limit, 0), None)) if end is None else \
                 bars.take(rows, slice(0, limit))
@@ -677,8 +995,14 @@ class Data:
                 raise MarketError("conflict", t("The series changed during the read. Retry the request."))
             return (rows, first, forming, pointer, read_revision,
                     self.has_more_before(plan, first if first is not None else start),
-                    self.gaps(plan, start, window_end), bars.to_wire(rows, encoded=encoded))
-        rows, first, forming, pointer, revision, has_more, gaps, wire = await in_worker(assemble)
+                    self.gaps(plan, start, window_end), bars.to_wire(rows, encoded=encoded), page_result)
+        for attempt in range(3):
+            try:
+                rows, first, forming, pointer, revision, has_more, gaps, wire, result = await in_worker(assemble)
+                break
+            except MarketError as exc:
+                if exc.code != "conflict" or attempt == 2:
+                    raise
         page = {
             "instrumentId": instrument["instrumentId"], "seriesId": series.seriesId,
             "columns": wire,
@@ -704,13 +1028,13 @@ class Data:
         now = now_ns()
         stored: dict[str, dict[tuple[str | None, str], SeriesKey]] = {}
         for key in self.store.keys(instrument["instrumentId"], environment=environment):
-            if key.import_id is None:
+            if key.import_id is None and key.capability != "derived_value":
                 stored.setdefault(key.capability, {})[(key.timeframe, key.price_basis)] = key
         items = []
         kinds = {"ohlcv": "bars"}
         for entry in self.market.registry.entries.values():
             for row in ((entry.coverage or {}).get("rows") or ()):
-                if row["kind"] in SERIES_CAPABILITIES:
+                if row["kind"] in SERIES_CAPABILITIES and row["kind"] != "derived_value":
                     kinds.setdefault(row["kind"], row["kind"])
         for capability, kind in kinds.items():
             if wanted and capability not in wanted:
@@ -764,7 +1088,8 @@ class Data:
                 else:
                     lock = self._locks.get(key)
                     newest = self.last_closed_open(instrument["calendarId"], timeframe, cutoff) if timeframe is not None else cutoff - DAY_NS
-                    status = "updating" if lock is not None and lock.locked() else \
+                    updating = self._coord.is_active(key) or (lock is not None and lock.locked())
+                    status = "updating" if updating else \
                         "behind" if int(pointer["last"]) < newest else "current"
                 revision = pointer["revision"] if pointer else 0
                 available = {"periods": [p["timeframe"] for p in ((row or {}).get("periods") or ())],
@@ -1016,6 +1341,8 @@ def _default_timeframe(series: MarketSeries) -> str:
 def _columns_for(series: MarketSeries) -> tuple[str, ...]:
     if series.capability == "ohlcv":
         return bars.BAR_COLUMNS
+    if series.capability == "derived_value":
+        return bars.DERIVED_VALUE_COLUMNS
     return ("time",)
 
 

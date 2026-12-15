@@ -18,6 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import orjson
 from talyx_sdk.i18n import t
 
 from vocabulary.instruments import MarketInstrument
@@ -69,7 +70,11 @@ class IdentityStore:
         self._write = threading.RLock()
         with self.db() as db:
             db.executescript(SCHEMA)
-        self.revision = now_ns()
+        self.revision: int = now_ns()
+
+    def _bump_revision(self) -> None:
+        with self._write:
+            self.revision = max(self.revision + 1, now_ns())
 
     def db(self) -> sqlite3.Connection:
         connection = getattr(self._local, "connection", None)
@@ -117,7 +122,32 @@ class IdentityStore:
             return None
         if row[1]:
             return self.record(row[1])
-        return presented(json.loads(row[0]))
+        return presented(orjson.loads(row[0]))
+
+    def records(self, instrument_ids: list[str]) -> dict[str, dict]:
+        """Batch-load records for many instrument IDs in 500-item SQLite queries (following ``merged_into``)."""
+        unique = list(dict.fromkeys(iid for iid in instrument_ids if iid))
+        if not unique:
+            return {}
+        db = self.db()
+        out: dict[str, dict] = {}
+        merged: list[tuple[str, str]] = []
+        for i in range(0, len(unique), 500):
+            chunk = unique[i:i + 500]
+            qs = ",".join("?" for _ in chunk)
+            rows = db.execute(f"select id, record, merged_into from instruments where id in ({qs})", chunk).fetchall()
+            for iid, raw, target in rows:
+                if target:
+                    merged.append((iid, target))
+                else:
+                    out[iid] = presented(orjson.loads(raw))
+        for iid, target in merged:
+            rec = out.get(target)
+            if rec is None:
+                rec = self.record(target)
+            if rec is not None:
+                out[iid] = rec
+        return out
 
     def survivor(self, instrument_id: str) -> str | None:
         row = self.db().execute("select merged_into from instruments where id=?", (instrument_id,)).fetchone()
@@ -136,6 +166,29 @@ class IdentityStore:
                                  (instrument_id,)).fetchall()
         return [{"code": code, "name": name, "from": str(start) if start > -FAR else None,
                  "until": None if end is None else str(end)} for code, name, start, end in rows]
+
+    def codes_map(self, instrument_ids: list[str]) -> dict[str, list[dict]]:
+        """Batch-load code history for many instrument IDs in 500-item SQLite queries."""
+        unique = list(dict.fromkeys(iid for iid in instrument_ids if iid))
+        if not unique:
+            return {}
+        db = self.db()
+        out: dict[str, list[dict]] = {}
+        for i in range(0, len(unique), 500):
+            chunk = unique[i:i + 500]
+            qs = ",".join("?" for _ in chunk)
+            rows = db.execute(
+                f"select id, code, name, start, end from codes where id in ({qs}) order by id, start",
+                chunk,
+            ).fetchall()
+            for iid, code, name, start, end in rows:
+                out.setdefault(iid, []).append({
+                    "code": code,
+                    "name": name,
+                    "from": str(start) if start > -FAR else None,
+                    "until": None if end is None else str(end),
+                })
+        return out
 
     def external_ids(self, instrument_id: str) -> dict[str, str]:
         rows = self.db().execute("select source, key from source_keys where id=?", (instrument_id,)).fetchall()
@@ -186,7 +239,7 @@ class IdentityStore:
             except BaseException:
                 db.execute("rollback")
                 raise
-        self.revision = now_ns()
+        self._bump_revision()
         return len(pairs)
 
     # ── writes ──────────────────────────────────────────────────────────────
@@ -371,7 +424,7 @@ class IdentityStore:
             except BaseException:
                 db.execute("rollback")
                 raise
-        self.revision = now_ns()
+        self._bump_revision()
         return ids
 
     def _listing_record(self, instrument_id: str, market: str, calendar: str, row: dict, previous: dict | None,
@@ -538,7 +591,7 @@ class IdentityStore:
                 old_dir = store.root / old_id
                 if old_dir.is_dir() and not any(old_dir.iterdir()):
                     old_dir.rmdir()
-        self.revision = now_ns()
+        self._bump_revision()
         return ids
 
     def seed_builtin_benchmarks(self) -> list[str]:
@@ -597,7 +650,7 @@ class IdentityStore:
                 db.execute("rollback")
                 raise
         if inserted:
-            self.revision = now_ns()
+            self._bump_revision()
         return ids
 
     def _add_code(self, db, instrument_id: str, market: str, code: str, start: int | None, until: int | None,
@@ -636,7 +689,7 @@ class IdentityStore:
             except BaseException:
                 db.execute("rollback")
                 raise
-        self.revision = now_ns()
+        self._bump_revision()
         return ids
 
     def segments(self, venue: str, family: str, native: str) -> dict | None:
@@ -667,7 +720,7 @@ class IdentityStore:
                 except BaseException:
                     db.execute("rollback")
                     raise
-            self.revision = now_ns()
+            self._bump_revision()
         elif retired or cuts:
             with self._write:
                 db = self.db()
@@ -678,7 +731,7 @@ class IdentityStore:
                 except BaseException:
                     db.execute("rollback")
                     raise
-            self.revision = now_ns()
+            self._bump_revision()
 
     def segments_of(self, venue: str, family: str) -> dict[str, dict]:
         rows = self.db().execute("select native, value from segments where venue=? and family=?",
@@ -759,7 +812,7 @@ class IdentityStore:
             except BaseException:
                 db.execute("rollback")
                 raise
-        self.revision = now_ns()
+        self._bump_revision()
         return {"state": "applied", "instrumentId": instrument_id, "merged": merged}
 
     def adopt(self, record: dict) -> None:
@@ -777,7 +830,7 @@ class IdentityStore:
             except BaseException:
                 db.execute("rollback")
                 raise
-        self.revision = now_ns()
+        self._bump_revision()
 
     def alias(self, alias_id: str, survivor_id: str, record: dict) -> None:
         with self._write:
@@ -792,7 +845,7 @@ class IdentityStore:
             except BaseException:
                 db.execute("rollback")
                 raise
-        self.revision = now_ns()
+        self._bump_revision()
 
     def observe_first_bar(self, instrument_id: str, first_time: int) -> bool:
         """A source returned a bar at ``first_time``: listedFrom and the first code period
@@ -821,7 +874,7 @@ class IdentityStore:
                 db.execute("rollback")
                 raise
         if changed:
-            self.revision = now_ns()
+            self._bump_revision()
         return changed
 
     def set_code_periods(self, instrument_id: str, market: str, periods: list[tuple[str, int, int | None]]) -> None:
@@ -846,7 +899,7 @@ class IdentityStore:
             except BaseException:
                 db.execute("rollback")
                 raise
-        self.revision = now_ns()
+        self._bump_revision()
 
     def merge(self, survivor_id: str, merged_id: str) -> None:
         """``merged_id`` was the same listing all along: its codes and keys move to the survivor."""
@@ -881,7 +934,7 @@ class IdentityStore:
             except BaseException:
                 db.execute("rollback")
                 raise
-        self.revision = now_ns()
+        self._bump_revision()
 
     def add_conflict(self, instrument_id: str, code: str, start: int | None, end: int | None, other: str,
                      claimed_by: str, reason: str) -> None:

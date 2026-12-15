@@ -33,6 +33,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
   const current = useRef(layout);
   current.current = layout;
   const syncDispatch = useMemo(() => createLayoutSyncDispatcher(bindings, () => current.current.sync), [bindings]);
+  useEffect(() => () => syncDispatch.dispose(), [syncDispatch]);
   const shape = layout ? arrangement(layout.arrangement) : arrangement("1");
   const [menu, setMenu] = useState<ChartMenuAt | null>(null);
   // Bindings keep the events they were made with, so these read the layout through a ref.

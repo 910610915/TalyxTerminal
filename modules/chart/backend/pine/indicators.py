@@ -18,7 +18,15 @@ from pathlib import Path
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
-from ..derived import PRICE_SUFFIXES, PointsFeed, derived_of
+from vocabulary.instruments import derived_value_instrument
+
+from ..derived import PRICE_SUFFIXES, PointsFeed, derived_of, parse_derived_suffix
+from ..derived_native import (
+    NativeDerivedInstance,
+    NativeDerivedManager,
+    derived_definition,
+    is_derived_indicator,
+)
 from ..feeds import Feed, Hub, ProjectedFeed
 from ..marketdata import market_timeframe
 from ..orderflow import (
@@ -29,6 +37,7 @@ from ..orderflow import (
     native_definition,
     native_refs,
 )
+from . import signals as pine_signals
 from . import visible
 from .engine import Definition, Instance, PineEngine, series_unavailable
 from .history import FIELDS as PINE_FIELDS
@@ -72,6 +81,8 @@ class Catalog:
     def definition(self, ref: dict) -> Definition:
         if is_native_builtin(ref):
             return native_definition(ref)
+        if is_derived_indicator(ref):
+            return derived_definition(ref)
         if ref["source"] == "builtin":
             path = BUILTIN / f"{ref['id']}.py"
             if not path.is_file() or path.parent != BUILTIN:
@@ -90,9 +101,43 @@ class Catalog:
     @staticmethod
     def reads_view(definition: Definition) -> bool:
         """Whether the code reads the chart's visible range: it runs on charts only."""
-        if definition.digest.startswith("native:"):
+        if definition.digest.startswith(("native:", "derived:")):
             return False
         return visible.uses(definition.digest, definition.path, definition.root)
+
+    @staticmethod
+    def reads_signals(definition: Definition) -> bool:
+        """Whether the code reads external signals: it runs on charts and read_data, not alerts."""
+        if definition.digest.startswith(("native:", "derived:")):
+            return False
+        return pine_signals.uses(definition.digest, definition.path, definition.root)
+
+    async def signal_channels(self, ref: dict, definition: Definition, params: dict) -> list[str]:
+        """Return every unique non-empty external signal channel ref configured or referenced by this indicator."""
+        channels: list[str] = []
+        seen: set[str] = set()
+        if not definition.digest.startswith(("native:", "derived:")):
+            entry = await self.describe(ref)
+            for item in entry.get("inputs") or ():
+                if item.get("type") == "signal_channel":
+                    item_id = item["id"]
+                    raw = params[item_id] if item_id in params else item.get("default")
+                    if isinstance(raw, str):
+                        ch = raw.strip()
+                        if ch and ch not in seen:
+                            seen.add(ch)
+                            channels.append(ch)
+            include_defaults = bool(entry.get("error"))
+            for ch in pine_signals.extract_channel_literals(
+                definition.digest,
+                definition.path,
+                definition.root,
+                include_input_defaults=include_defaults,
+            ):
+                if ch not in seen:
+                    seen.add(ch)
+                    channels.append(ch)
+        return channels
 
     # Built-in Pine scripts superseded by native backend implementations stay resolvable by id
     # for saved charts, but are hidden from catalog listings to avoid duplicate entries (e.g. CVD).
@@ -122,12 +167,23 @@ class Catalog:
                     constants = constants_of(definition.path)
                 except (SyntaxError, UnicodeDecodeError, ValueError):
                     constants = {"description": "", "category": "Other", "alertConditions": []}
-                cached = {**base, "visibleRange": self.reads_view(definition), **constants,
+                code_channels = list(
+                    pine_signals.extract_channel_literals(
+                        definition.digest,
+                        definition.path,
+                        definition.root,
+                        include_input_defaults=False,
+                    )
+                )
+                cached = {**base, "visibleRange": self.reads_view(definition),
+                          "readsSignals": self.reads_signals(definition),
+                          "codeSignalChannels": code_channels, **constants,
                           **reply["ok"], "error": None, "line": None}
             else:
-                cached = {**base, "visibleRange": False, "description": "", "category": "Other", "alertConditions": [],
-                          "title": ref["id"], "shortTitle": ref["id"], "overlay": False, "inputs": [],
-                          "error": reply["error"], "line": reply["line"]}
+                cached = {**base, "visibleRange": False, "readsSignals": False, "codeSignalChannels": [],
+                          "description": "", "category": "Other",
+                          "alertConditions": [], "title": ref["id"], "shortTitle": ref["id"], "overlay": False,
+                          "inputs": [], "error": reply["error"], "line": reply["line"]}
             self.described[key] = cached
         return cached
 
@@ -269,11 +325,15 @@ class Pins:
         return Definition(digest=copy.name, path=copy / (ref["id"] if ref["source"] == "user" else f"{ref['id']}.py"))
 
     def pin(self, ref: dict) -> str:
+        if is_derived_indicator(ref):
+            return derived_definition(ref).digest
         definition = self.catalog.definition(ref)
-        if definition.digest.startswith("native:"):
+        if definition.digest.startswith(("native:", "derived:")):
             return definition.digest
         if self.catalog.reads_view(definition):
             raise ContractError("unsupported", t("{id} reads the chart's visible range, so it runs on charts only", id=ref['id']))
+        if self.catalog.reads_signals(definition):
+            raise ContractError("unsupported", t("{id} reads external signals, so it runs on charts only", id=ref['id']))
         copy = self.directory / definition.digest
         expected = self._pinned_entry(ref, copy)
         if not copy.exists():
@@ -312,6 +372,8 @@ class Pins:
         """The immutable pinned code to run for this alert, and whether the indicator changed since."""
         if is_native_builtin(ref):
             return native_definition(ref), False
+        if is_derived_indicator(ref):
+            return derived_definition(ref), False
         try:
             current = self.catalog.definition(ref)
         except ContractError:  # the indicator is gone; its copy still runs
@@ -336,6 +398,7 @@ class Indicators:
         self.engine, self.catalog, self.hub = engine, catalog, hub
         self.links: dict[str, PineLink] = {}
         self.native = NativeOrderFlowManager()
+        self.derived = NativeDerivedManager(hub.market)
         engine.supply = self.supply
 
     def supply(self, symbol: str, timeframe: str, start: int | None) -> Callable[[], None]:
@@ -352,26 +415,60 @@ class Indicators:
 
         def failed(message: str) -> None:
             self.engine.secondary_failed(need, series_unavailable(clean_symbol, timeframe, message))
+        parsed_derived = parse_derived_suffix(derived[1]) if derived else None
         points = derived is not None and derived[1] not in PRICE_SUFFIXES
         feed = None
         try:
             try:
                 base = derived[0] if derived else clean_symbol
-                venue, code = split_symbol(base)
-                lookup = f"{venue.lower()}:{code}" if venue else code
-                instrument, = await market.records([lookup])
                 series_timeframe = market_timeframe(timeframe)
-                if derived and derived[1] in PRICE_SUFFIXES and instrument["marketType"] not in ("swap", "future"):
-                    raise ContractError("unsupported", t("Market has mark and index prices for futures and perpetual contracts only"))
-                if points:  # Market's open interest or funding as bars (derived.py); it fails through ``failed``
-                    feed = PointsFeed(market, instrument, derived[1], series_timeframe, failed)
+                if parsed_derived is not None:
+                    provider, key = parsed_derived
+                    if not base:
+                        instrument = derived_value_instrument(provider, key).wire_dict()
+                    else:
+                        venue, code = split_symbol(base)
+                        lookup = f"{venue.lower()}:{code}" if venue else code
+                        instrument, = await market.records([lookup])
+                    derived_tf: str | None = series_timeframe
+                    try:
+                        catalog_items = (
+                            await market.derived_catalog(provider=provider, binding="global")
+                            if not base
+                            else await market.derived_catalog(
+                                instrument_id=instrument["instrumentId"],
+                                provider=provider,
+                            )
+                        )
+                    except ContractError:
+                        catalog_items = []
+                    matched = next(
+                        (item for item in catalog_items if item.get("provider") == provider and item.get("key") == key),
+                        None,
+                    )
+                    if matched is not None:
+                        periods = matched.get("periods") or []
+                        if periods and series_timeframe not in periods:
+                            derived_tf = matched.get("defaultTimeframe") or periods[0]
+                    feed = PointsFeed(market, instrument, derived[1], series_timeframe, failed,
+                                      derived_timeframe=derived_tf)
                     await feed.open()
-                    await feed.ready.wait()  # start with the first points; the completed window replaces them
-                else:  # bars: last price, or the contract's mark or index price
-                    basis = PRICE_SUFFIXES[derived[1]] if derived else None
-                    feed = await self.hub.acquire(instrument, market.default_series(instrument, series_timeframe,
-                                                                                    price_basis=basis),
-                                                  start=start, cap=INTRABARS)
+                    await feed.ready.wait()
+                else:
+                    venue, code = split_symbol(base)
+                    lookup = f"{venue.lower()}:{code}" if venue else code
+                    instrument, = await market.records([lookup])
+                    if derived and derived[1] in PRICE_SUFFIXES and instrument["marketType"] not in ("swap", "future"):
+                        raise ContractError("unsupported", t("Market has mark and index prices for futures and perpetual contracts only"))
+                    if points:  # Market's open interest or funding as bars (derived.py); it fails through ``failed``
+                        feed = PointsFeed(market, instrument, derived[1], series_timeframe, failed)
+                        await feed.open()
+                        await feed.ready.wait()  # start with the first points; the completed window replaces them
+                    else:  # bars: last price, or the contract's mark or index price
+                        basis = PRICE_SUFFIXES[derived[1]] if derived else None
+                        feed = await self.hub.acquire(instrument, market.default_series(instrument, series_timeframe,
+                                                                                        price_basis=basis),
+                                                      start=start, cap=INTRABARS)
             except ContractError as error:
                 failed(error.message)
                 return
@@ -395,8 +492,9 @@ class Indicators:
                 await (feed.close() if points else self.hub.release(feed))
 
     async def attach(self, feed: Feed | ProjectedFeed, ref: dict, params: dict,
-                     listener: Callable[[dict], None], definition: Definition | None = None
-                     ) -> Instance | NativeInstance:
+                     listener: Callable[[dict], None], definition: Definition | None = None,
+                     signals: dict | None = None, *, isolated: bool = False
+                     ) -> Instance | NativeInstance | NativeDerivedInstance:
         """``definition``: exact code to run instead of the catalog's current one (an alert's pin)."""
         if is_native_builtin(ref):
             if not await feed.wait_ready():
@@ -404,6 +502,12 @@ class Indicators:
                 raise ContractError(problem.get("code", "unavailable"),
                                     problem.get("message") or t("That didn't go through"), execution="failed")
             return await self.native.attach(feed, ref, params, listener)
+        if is_derived_indicator(ref):
+            if not await feed.wait_ready():
+                problem = (feed.status or {}).get("problem") or {}
+                raise ContractError(problem.get("code", "unavailable"),
+                                    problem.get("message") or t("That didn't go through"), execution="failed")
+            return await self.derived.attach(feed, ref, params, listener)
         definition = definition or self.catalog.definition(ref)
         link = self.links.get(feed.key)
         if link is None:
@@ -415,7 +519,7 @@ class Indicators:
             self.links[feed.key] = link
         link.users += 1
         try:
-            return await self.engine.attach(feed.key, definition, params, listener)
+            return await self.engine.attach(feed.key, definition, params, listener, signals=signals, isolated=isolated)
         except BaseException:
             link.users -= 1
             if link.users == 0 and self.links.get(feed.key) is link:
@@ -423,16 +527,19 @@ class Indicators:
                 link.close()
             raise
 
-    async def retry(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance) -> None:
+    async def retry(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance | NativeDerivedInstance) -> None:
         """Restart one indicator instance on ``feed`` (clears stuck/error state and recomputes)."""
-        if isinstance(instance, NativeInstance):
+        if isinstance(instance, (NativeInstance, NativeDerivedInstance)):
             instance.restart()
             return
         await self.engine.retry_instance(instance)
 
-    def detach(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance, listener: Callable[[dict], None]) -> None:
+    def detach(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance | NativeDerivedInstance, listener: Callable[[dict], None]) -> None:
         if isinstance(instance, NativeInstance):
             self.native.detach(instance, listener)
+            return
+        if isinstance(instance, NativeDerivedInstance):
+            self.derived.detach(instance, listener)
             return
         self.engine.detach(instance, listener)
         link = self.links[feed.key]

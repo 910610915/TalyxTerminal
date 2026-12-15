@@ -285,12 +285,12 @@ params?: ({
 [k: string]: unknown
 } | null)
 id?: (string | null)
-source?: (("builtin" | "user") | null)
+source?: (("builtin" | "user" | "derived") | null)
 }
 export interface ReadIndicatorInput {
 view: ("list" | "one")
 name?: (string | null)
-source?: (("builtin" | "user") | null)
+source?: (("builtin" | "user" | "derived") | null)
 query?: (string | null)
 category?: (string | null)
 includeSource?: boolean
@@ -465,7 +465,7 @@ layers?: (ResearchLayer | FileRef)[]
 }
 export interface CreateIndicator {
 name: string
-source?: ("builtin" | "user")
+source?: ("builtin" | "user" | "derived")
 params?: {
 [k: string]: unknown
 }
@@ -498,6 +498,7 @@ projection?: ({
 [k: string]: unknown
 } | null)
 name?: (string | null)
+source?: (("builtin" | "user" | "derived") | null)
 params?: ({
 [k: string]: unknown
 } | null)

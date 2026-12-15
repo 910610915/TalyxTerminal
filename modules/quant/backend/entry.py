@@ -17,7 +17,7 @@ from talyx_sdk.declare import Module
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Call, Context
 
-from . import changes, data_formats
+from . import changes, data_formats, migration
 from . import models as m
 from . import public_inputs as i
 from . import public_results as r
@@ -33,6 +33,15 @@ module.data_format(
         4: data_formats.upgrade_research_records,
         5: data_formats.snapshot_sequences,
     },
+)
+module.on_migration(
+    inspect_export=migration.inspect_export,
+    export_bundle=migration.export_bundle,
+    inspect_import=migration.inspect_import,
+    post_import=migration.post_import,
+    replace_paths=migration.QUANT_REPLACE_PATHS,
+    preserve_paths=migration.QUANT_PRESERVE_PATHS,
+    extra_replace_paths=migration.QUANT_EXTRA_REPLACE_PATHS,
 )
 
 BACKGROUND: set[asyncio.Task] = set()

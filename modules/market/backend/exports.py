@@ -28,7 +28,7 @@ from talyx_sdk.i18n import t
 
 from vocabulary.instruments import MarketSeries
 
-from . import bars
+from . import bars, derived
 from .common import DAY_NS, MarketError, now_ns, time_range
 from .data import SERIES_CAPABILITIES
 from .jobs import canonical
@@ -51,10 +51,13 @@ def _export_filename(content: str, file_format: str) -> str:
 
 def content_of(series: MarketSeries) -> str:
     """The file a series goes to: trade-price bars are ``ohlcv:<timeframe>:<adjustment>``, other price bases add theirs
-    (``ohlcv:1m:mark:not_applicable``), an imported series adds ``@<importId>``."""
+    (``ohlcv:1m:mark:not_applicable``), ``derived_value`` includes ``<provider>:<key>``, an imported series adds ``@<importId>``."""
     if series.capability == "ohlcv":
         basis = "" if series.priceBasis == "last" else f"{series.priceBasis}:"
         name = f"ohlcv:{series.timeframe}:{basis}{series.adjustment}"
+    elif series.capability == "derived_value":
+        tf_part = f":{series.timeframe}" if series.timeframe else ""
+        name = f"derived_value:{series.provider}:{series.key}{tf_part}"
     else:
         name = f"{series.capability}:{series.timeframe}" if series.timeframe else series.capability
     return f"{name}@{series.importId}" if series.importId else name
@@ -66,6 +69,11 @@ def fetch_kind(series: MarketSeries) -> dict | None:
         return None
     if series.capability == "ohlcv":
         return {"kind": "bars", "timeframe": series.timeframe, "priceBasis": series.priceBasis}
+    if series.capability == "derived_value":
+        kind: dict = {"kind": "derived_value", "provider": series.provider, "key": series.key}
+        if series.timeframe:
+            kind["timeframe"] = series.timeframe
+        return kind
     if series.capability in SERIES_CAPABILITIES:
         return {"kind": series.capability, "timeframe": series.timeframe} if series.timeframe else {"kind": series.capability}
     return None
@@ -174,8 +182,14 @@ class Exports:
         series_items, research_items = [], []
         for selection in value["selections"]:
             if "instrument" in selection:
-                instrument = self.market.instrument_record(selection["instrument"])
                 series = MarketSeries.from_wire(selection["series"])
+                raw_inst = selection["instrument"]
+                if series.capability == "derived_value" and derived.is_derived_storage_id(
+                    raw_inst.get("instrumentId", "")
+                ):
+                    instrument = raw_inst
+                else:
+                    instrument = self.market.data._resolve_instrument(raw_inst, series)
                 if series.capability == "ohlcv" and override and series.adjustment != override \
                         and instrument.get("adjustmentEligible", False):
                     series = MarketSeries.from_wire(_with_adjustment(series, override))
@@ -419,7 +433,13 @@ class Exports:
         times = columns["time"]
         count = len(times)
         close_times = columns.get("close_time", times)
-        codes = self.market.identity.codes(instrument["instrumentId"]) if instrument["identityVersion"] == 2 else []
+        codes = (
+            self.market.identity.codes(instrument["instrumentId"])
+            if instrument["identityVersion"] == 2
+            and not derived.is_derived_storage_id(instrument["instrumentId"])
+            and not derived.is_any_global_instrument(instrument)
+            else []
+        )
         arrays = {
             "instrumentId": pa.array([instrument["instrumentId"]] * count, pa.string()),
             "market": pa.array([instrument["venueId"]] * count, pa.string()),

@@ -4,7 +4,7 @@ import { failure, type Json, type PanelRef } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
 import type { FrontendKernel, PanelPosition } from "../kernel/registry";
 import type { DockController } from "./ExperienceDockview";
-import { change, undoFailedOpen, unsaved, type ShellPanel, type WorkspaceState } from "./workspaceChanges";
+import { change, hasDerivedChanges, undoFailedOpen, unsaved, type ShellPanel, type WorkspaceState } from "./workspaceChanges";
 import { freshPanel } from "./workspacePersistence";
 import { reloading } from "./workspaceFrameState";
 import { workspaceWindowChannel, type FrameRequest, type PanelNavigation } from "./workspaceWindows";
@@ -16,6 +16,7 @@ export interface FramePanelControls {
   dockControllerRef?: MutableRefObject<DockController | null>;
   saveWorkspace?: (name?: string) => Promise<{ snapshotId: string; workspaceId: string; name: string; savedAt: string; revision: string }>;
   renameWorkspace?: (name: string) => Promise<{ workspaceId: string; name: string }>;
+  openCommunity?: (moduleId?: string | null) => void;
 }
 
 /** A frame's panels: adding, closing (asking the module first), activating; and the kernel's way to do the same for
@@ -75,6 +76,7 @@ export function useFramePanels(
   const dockControllerRef = controls?.dockControllerRef;
   const saveWorkspaceFn = controls?.saveWorkspace;
   const renameWorkspaceFn = controls?.renameWorkspace;
+  const openCommunityFn = controls?.openCommunity;
 
   useEffect(() => {
     if (!ready) return;
@@ -114,6 +116,7 @@ export function useFramePanels(
         if (denied) throw denied;
       },
       settings: section => window.dispatchEvent(new CustomEvent("talyx:settings", { detail: section })),
+      community: moduleId => { openCommunityFn?.(moduleId ?? null); },
       panelLayout: panelId => dockControllerRef?.current?.panelLayout(panelId) ?? null,
       arrange: input => {
         if (!dockControllerRef?.current) throw failure("unavailable", t("Workspace dock is not ready"));
@@ -129,7 +132,7 @@ export function useFramePanels(
       },
     };
     return () => { kernel.shell = undefined; };
-  }, [ready, activatePanel, addPanel, commit, kernel, ref, removePanel, dockControllerRef, saveWorkspaceFn, renameWorkspaceFn]);
+  }, [ready, activatePanel, addPanel, commit, kernel, ref, removePanel, dockControllerRef, saveWorkspaceFn, renameWorkspaceFn, openCommunityFn]);
 
   return { addModule, removePanel, requestPanelClose, activatePanel, consumePanelPlacement, panelConfirm, setPanelConfirm };
 }
@@ -162,32 +165,59 @@ export async function navigateNotificationPanel(
   kernel.shell!.activate(ref);
 }
 
+/** Handle one frame request from the home window (`status`, `save`, `save-derived`, `flush`, or notification navigation). */
+export async function answerFrameRequest(
+  request: FrameRequest,
+  deps: {
+    workspaceId: string;
+    current: () => WorkspaceState | null;
+    prepareLeave: () => readonly { decision: "allow" | "confirm" | "block"; message?: string }[];
+    navigate: (target: PanelNavigation) => Promise<void>;
+    save: (nameOverride?: string, options?: { silent?: boolean }) => Promise<unknown>;
+    flush?: () => Promise<void>;
+  },
+): Promise<boolean> {
+  if (request.flush) {
+    await deps.flush?.();
+    return false;
+  }
+  if (request.notificationNavigation) {
+    await deps.navigate(request.notificationNavigation);
+    return false;
+  }
+  if (request.workspaceAction === "save") {
+    await deps.save(request.name);
+    if (unsaved(deps.current()!)) throw new Error(t("The workspace has newer unsaved changes. Save again before closing."));
+    return false;
+  }
+  if (request.workspaceAction === "save-derived") {
+    const current = deps.current();
+    if (!current || current.snapshotId === null || unsaved(current) || !hasDerivedChanges(current)) return false;
+    if (deps.prepareLeave().some(decision => decision.decision !== "allow")) return false;
+    await deps.save(undefined, { silent: true });
+    return true;
+  }
+  const decisions = deps.prepareLeave();
+  const blocked = decisions.find(decision => decision.decision === "block");
+  if (blocked) throw new Error(blocked.message ?? t("A module is busy"));
+  return unsaved(deps.current()!) || decisions.some(decision => decision.decision === "confirm");
+}
+
 /** What the home window asks of this frame: whether it has unsaved changes, to save before closing, to go to a
     notification's panel, or to keep its unsaved changes in the tab before the page reloads for a restarted Host. */
 export function useFrameRequests(workspaceId: string, ref: MutableRefObject<WorkspaceState | null>, ready: boolean,
-  live: (current: WorkspaceState) => WorkspaceState, save: (nameOverride?: string) => Promise<unknown>, flush?: () => Promise<void>) {
+  live: (current: WorkspaceState) => WorkspaceState, save: (nameOverride?: string, options?: { silent?: boolean }) => Promise<unknown>, flush?: () => Promise<void>) {
   useEffect(() => {
     if (!ready) return;
     const kernel = platformRuntime().kernel;
-    const answer = async (request: FrameRequest): Promise<boolean> => {
-      if (request.flush) {
-        await flush?.();
-        return false;
-      }
-      if (request.notificationNavigation) {
-        await navigateNotificationPanel(kernel, request.notificationNavigation, workspaceId);
-        return false;
-      }
-      if (request.workspaceAction === "save") {
-        await save(request.name);
-        if (unsaved(ref.current!)) throw new Error(t("The workspace has newer unsaved changes. Save again before closing."));
-        return false;
-      }
-      const decisions = kernel.prepareLeave("close");
-      const blocked = decisions.find(decision => decision.decision === "block");
-      if (blocked) throw new Error(blocked.message ?? t("A module is busy"));
-      return unsaved(ref.current!) || decisions.some(decision => decision.decision === "confirm");
-    };
+    const answer = (request: FrameRequest): Promise<boolean> => answerFrameRequest(request, {
+      workspaceId,
+      current: () => ref.current,
+      prepareLeave: () => kernel.prepareLeave("close"),
+      navigate: target => navigateNotificationPanel(kernel, target, workspaceId),
+      save,
+      flush,
+    });
     const receive = (event: MessageEvent) => {
       if (event.origin !== location.origin || event.source !== window.parent || event.data?.channel !== workspaceWindowChannel || !event.data.requestId || event.data.command) return;
       const { requestId, ...request } = event.data as FrameRequest & { requestId: string };

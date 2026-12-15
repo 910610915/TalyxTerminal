@@ -2,6 +2,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { Json, Manifest, ModuleDefinition, PanelRef } from "@talyx/sdk";
 import { FrontendKernel, type PanelShell } from "../kernel/registry";
 
+import { change, type WorkspaceState } from "./workspaceChanges";
+
+let answerFrameRequest: typeof import("./workspaceFramePanels").answerFrameRequest;
 let extractOpenTarget: typeof import("./workspaceFramePanels").extractOpenTarget;
 let navigateNotificationPanel: typeof import("./workspaceFramePanels").navigateNotificationPanel;
 
@@ -11,6 +14,7 @@ beforeAll(async () => {
   vi.stubGlobal("location", new URL("http://127.0.0.1/?workspaceFrame=1&workspaceId=w1"));
   try {
     const mod = await import("./workspaceFramePanels");
+    answerFrameRequest = mod.answerFrameRequest;
     extractOpenTarget = mod.extractOpenTarget;
     navigateNotificationPanel = mod.navigateNotificationPanel;
   } finally {
@@ -196,5 +200,50 @@ describe("notification panel navigation reuse", () => {
       if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
       else (globalThis as { window?: unknown }).window = originalWindow;
     }
+  });
+
+  it("silently saves derived-only changes on close for saved workspaces without prompting, and skips when clean or unsaved", async () => {
+    const base: WorkspaceState = {
+      workspaceId: "w1",
+      snapshotId: "snap-1",
+      snapshotRevision: "r1",
+      name: "Research",
+      panels: [{ id: "p1", kind: "module:quant", title: "Quant" }],
+      activePanelId: "p1",
+      dockLayout: null,
+      changes: 0,
+      savedChanges: 0,
+    };
+    const save = vi.fn(async () => undefined);
+    const makeDeps = (state: WorkspaceState, decisions: { decision: "allow" | "confirm" | "block" }[] = []) => ({
+      workspaceId: "w1",
+      current: () => state,
+      prepareLeave: () => decisions,
+      navigate: vi.fn(async () => undefined),
+      save,
+    });
+
+    // Clean saved workspace -> no-op.
+    await expect(answerFrameRequest({ workspaceAction: "save-derived" }, makeDeps(base))).resolves.toBe(false);
+    expect(save).not.toHaveBeenCalled();
+
+    // Derived-only change (browsing position) on saved workspace -> status=false (no prompt), save-derived saves silently.
+    const derivedOnly = change(base, { activePanelId: "p1", panels: [{ id: "p1", kind: "module:quant", title: "Quant", state: { tab: "runs" } }] }, { derived: true });
+    await expect(answerFrameRequest({ workspaceAction: "status" }, makeDeps(derivedOnly))).resolves.toBe(false);
+    await expect(answerFrameRequest({ workspaceAction: "save-derived" }, makeDeps(derivedOnly))).resolves.toBe(true);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith(undefined, { silent: true });
+
+    // Unsaved new workspace (snapshotId === null) -> never silently creates a snapshot.
+    save.mockClear();
+    const unsavedNew = change({ ...base, snapshotId: null, snapshotRevision: null }, { activePanelId: "p1" }, { derived: true });
+    await expect(answerFrameRequest({ workspaceAction: "save-derived" }, makeDeps(unsavedNew))).resolves.toBe(false);
+    expect(save).not.toHaveBeenCalled();
+
+    // Workspace with real user edits or module confirm -> save-derived declines (respects explicit user decision).
+    const userEdited = change(derivedOnly, { name: "Edited" });
+    await expect(answerFrameRequest({ workspaceAction: "save-derived" }, makeDeps(userEdited))).resolves.toBe(false);
+    await expect(answerFrameRequest({ workspaceAction: "save-derived" }, makeDeps(derivedOnly, [{ decision: "confirm" }]))).resolves.toBe(false);
+    expect(save).not.toHaveBeenCalled();
   });
 });

@@ -9,7 +9,7 @@ from pydantic import ConfigDict, Field
 from talyx_sdk.declare import Model
 from typing_extensions import TypeAliasType
 
-from .core import Decimal, Instrument, Problem, Timeframe, TimeRange, TimestampNs
+from .core import Decimal, Instrument, Problem, Quote, Timeframe, TimeRange, TimestampNs
 from .operations import Artifact, SourceScope
 
 
@@ -167,13 +167,78 @@ class SourceBulkOutput(Model):
     next: TimestampNs | None
 
 
+class SourceQuoteItem(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    instrumentId: str
+    quote: Quote | None = None
+    problem: Problem | None = None
+
+
+class SourceQuotesInput(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    sourceId: str
+    targets: Annotated[list[SourceTarget], Field(min_length=1, max_length=200)]
+    basis: Literal["rolling_24h", "last"] = "rolling_24h"
+
+
+class SourceQuotesOutput(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    items: list[SourceQuoteItem]
+
+
+class SourceResearchInput(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    sourceId: str
+    target: SourceTarget
+    kind: Literal[
+        "actions",
+        "factors",
+        "members",
+        "classification",
+        "shares",
+        "financials",
+        "earnings_dates",
+        "market_cap",
+        "categories",
+        "st",
+        "dragon_tiger",
+        "margin",
+        "weights",
+    ]
+
+
+class SourceResearchOutput(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    rows: list[dict[str, Any]]
+
+
 class SourceLiveParams(Model):
     model_config = ConfigDict(
         extra="forbid",
     )
     sourceId: str
     target: SourceTarget
-    kind: Literal["bars", "trades", "quotes", "order_book", "observations"]
+    kind: Literal[
+        "bars",
+        "trades",
+        "quotes",
+        "ticker",
+        "order_book",
+        "funding_rate",
+        "open_interest",
+        "derived_value",
+        "observations",
+    ]
     timeframe: Timeframe | None = None
     depth: Annotated[int | None, Field(ge=1, le=500)] = None
     priceBasis: Literal["last", "mark", "index", "premium"] | None = "last"
@@ -236,6 +301,7 @@ class SourceLiveItem5(Model):
     )
     type: Literal["observation"]
     row: dict[str, Any]
+    closed: bool | None = None
 
 
 class SourceLiveItem6(Model):

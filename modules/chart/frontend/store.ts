@@ -2,7 +2,7 @@
    state (layouts, the pointer, open menus). Chart data streams live in each chart's feed; the store holds the feed. */
 import { createStore } from "zustand/vanilla";
 import { useStore as useZustand } from "zustand";
-import type { ErrorValue, ModuleContext, Subscription } from "@talyx/sdk";
+import { Platform, type ErrorValue, type ModuleContext, type Subscription } from "@talyx/sdk";
 import { t } from "./i18n";
 import { onPageVisible, post, reconnectDelay, subscribeChart, subscribeWorkspace } from "./api";
 import { ARRANGEMENTS } from "./chart/layouts";
@@ -44,10 +44,6 @@ export interface ChartEntry {
   error: string | null;
   retryOperation?: () => void;
   feed: ChartFeed;
-  /** Bar index under the pointer (null: the newest bar). */
-  hover: number | null;
-  /** The crosshair's place and price in the price pane (the "+" by the price scale follows it). */
-  pricePointer: PricePointer | null;
   selectedDrawing: string | null;
   /** What to bring into view once the bars reach it: a time to centre (go to date, a dated open target) or a range
       (the bottom bar's 1D…All); cleared when shown. */
@@ -189,6 +185,10 @@ export type Overlay =
 
 export interface State {
   charts: Record<string, ChartEntry>;
+  /** Bar index under the pointer per chart (null/absent: newest bar), decoupled from ChartEntry to avoid tree re-renders on mousemove. */
+  hoverByChart: Record<string, number | null>;
+  /** Crosshair position and price in the price pane per chart for PricePlus, decoupled from ChartEntry. */
+  pricePointerByChart: Record<string, PricePointer | null>;
   overlays: Record<string, Overlay | null>;
   layouts: Record<string, Layout>;
   ui: Record<string, PanelUi>;
@@ -209,9 +209,12 @@ export interface State {
   unsaved: Record<string, boolean>;
   /** Cached real per-instrument data capabilities from market.read_coverage. */
   capabilities: Record<string, InstrumentCapabilities>;
+  /** Platform external signal channels keyed by channelId (for display names in legend and settings). */
+  signalChannels: Record<string, Platform.SignalChannel>;
+  signalChannelsLoaded: boolean;
 }
 
-export const store = createStore<State>(() => ({ charts: {}, overlays: {}, layouts: {}, ui: {}, alerts: {}, watchlists: {}, templates: {}, fired: [], firedClearedAll: 0, clearedFiringIds: {}, alertDefaults: null, catalog: null, indicatorsFolder: null, health: null, workspaceError: null, unsaved: {}, capabilities: {} }));
+export const store = createStore<State>(() => ({ charts: {}, hoverByChart: {}, pricePointerByChart: {}, overlays: {}, layouts: {}, ui: {}, alerts: {}, watchlists: {}, templates: {}, fired: [], firedClearedAll: 0, clearedFiringIds: {}, alertDefaults: null, catalog: null, indicatorsFolder: null, health: null, workspaceError: null, unsaved: {}, capabilities: {}, signalChannels: {}, signalChannelsLoaded: false }));
 export const useStore = <T,>(select: (state: State) => T): T => useZustand(store, select);
 
 export function newPanelUi(layout?: Layout): PanelUi {
@@ -257,10 +260,11 @@ function takeChart(chartId: string, chart: ChartState): void {
   // Another series: the old one's bars, rows, order-flow caches and data state go at once; the new series' items follow on the stream.
   if (entry.chart && entry.chart.document.series.seriesId !== chart.document.series.seriesId) {
     const instrumentChanged = entry.chart.document.instrument.instrumentId !== chart.document.instrument.instrumentId;
+    setHover(chartId, null);
+    setPricePointer(chartId, null);
     setChart(chartId, () => ({
       status: null,
       indicatorErrors: {},
-      hover: null,
       footprintDegraded: null,
       footprintLoading: false,
       heatmapState: null,
@@ -268,6 +272,21 @@ function takeChart(chartId: string, chart: ChartState): void {
       ...(instrumentChanged ? { domBook: null, exchangeZone: null } : {}),
     }));
     entry.feed.reset(chart.revision);
+  } else if (entry.chart && entry.indicatorErrors && Object.keys(entry.indicatorErrors).length > 0) {
+    // Clear non-fatal signal_channel_degraded when an indicator is removed or its params change (e.g. channel switched).
+    const prevById = new Map((entry.chart.document.indicators ?? []).map(ind => [ind.id, ind]));
+    const nextById = new Map((chart.document.indicators ?? []).map(ind => [ind.id, ind]));
+    let pruned: Record<string, { code: string; message: string; line?: number }> | null = null;
+    for (const [id, err] of Object.entries(entry.indicatorErrors)) {
+      if (err.code !== "signal_channel_degraded") continue;
+      const before = prevById.get(id);
+      const after = nextById.get(id);
+      if (!after || JSON.stringify(before?.params ?? null) !== JSON.stringify(after.params)) {
+        if (!pruned) pruned = { ...entry.indicatorErrors };
+        delete pruned[id];
+      }
+    }
+    if (pruned) setChart(chartId, () => ({ indicatorErrors: pruned! }));
   }
   setChart(chartId, () => ({ chart, error: null, retryOperation: undefined }));
 }
@@ -544,7 +563,7 @@ export function openChart(ctx: ModuleContext, chartId: string): void {
   }
   lastSyncErrors.delete(chartId);
   const feed = new ChartFeed();
-  store.setState(state => ({ charts: { ...state.charts, [chartId]: { chart: null, status: null, indicatorErrors: {}, replay: null, error: null, feed, hover: null, selectedDrawing: null, focus: null, exchangeZone: null, atStart: false, autoScale: true, pricePointer: null, footprintDegraded: null, footprintLoading: false, dataLoading: null, heatmapState: null, domBook: null } } }));
+  store.setState(state => ({ charts: { ...state.charts, [chartId]: { chart: null, status: null, indicatorErrors: {}, replay: null, error: null, feed, selectedDrawing: null, focus: null, exchangeZone: null, atStart: false, autoScale: true, footprintDegraded: null, footprintLoading: false, dataLoading: null, heatmapState: null, domBook: null } } }));
   const opened = Promise.resolve().then(async () => {
     try {
       const chart = await post(ctx, "/charts/open", { chartId });
@@ -620,7 +639,22 @@ export function closeChart(chartId: string): void {
   commitQueues.delete(chartId);
   lastSyncErrors.delete(chartId);
   for (const key of waitingCommits.keys()) if (key.startsWith(`${chartId}\n`)) waitingCommits.delete(key);
-  store.setState(state => { const charts = { ...state.charts }; delete charts[chartId]; return { charts }; });
+  store.setState(state => {
+    const charts = { ...state.charts };
+    delete charts[chartId];
+    const next: Partial<State> = { charts };
+    if (chartId in state.hoverByChart) {
+      const hoverByChart = { ...state.hoverByChart };
+      delete hoverByChart[chartId];
+      next.hoverByChart = hoverByChart;
+    }
+    if (chartId in state.pricePointerByChart) {
+      const pricePointerByChart = { ...state.pricePointerByChart };
+      delete pricePointerByChart[chartId];
+      next.pricePointerByChart = pricePointerByChart;
+    }
+    return next;
+  });
 }
 
 function receive(ctx: ModuleContext, chartId: string, item: ChartItem): void {
@@ -653,10 +687,26 @@ function receive(ctx: ModuleContext, chartId: string, item: ChartItem): void {
     }
     case "indicator":
       entry.feed.takeIndicator(item);
-      if (entry.indicatorErrors[item.instanceId]) setChart(chartId, current => { const errors = { ...current.indicatorErrors }; delete errors[item.instanceId]; return { indicatorErrors: errors }; });
+      if (entry.indicatorErrors[item.instanceId] && entry.indicatorErrors[item.instanceId].code !== "signal_channel_degraded") {
+        setChart(chartId, current => {
+          const errors = { ...current.indicatorErrors };
+          if (errors[item.instanceId]?.code !== "signal_channel_degraded") delete errors[item.instanceId];
+          return { indicatorErrors: errors };
+        });
+      }
       break;
     case "indicator_error":
-      if (item.code !== "worker_restarted") entry.feed.clearIndicator(item.instanceId);
+      if (item.code === "signal_channel_ok") {
+        if (entry.indicatorErrors[item.instanceId]?.code === "signal_channel_degraded") {
+          setChart(chartId, current => {
+            const errors = { ...current.indicatorErrors };
+            if (errors[item.instanceId]?.code === "signal_channel_degraded") delete errors[item.instanceId];
+            return { indicatorErrors: errors };
+          });
+        }
+        break;
+      }
+      if (item.code !== "worker_restarted" && item.code !== "signal_channel_degraded") entry.feed.clearIndicator(item.instanceId);
       setChart(chartId, current => ({ indicatorErrors: { ...current.indicatorErrors, [item.instanceId]: { code: item.code, message: item.message, line: item.line } } }));
       break;
     case "comparison": entry.feed.takeComparison(item); break;
@@ -756,14 +806,59 @@ export async function createChart(ctx: ModuleContext, input: { instrumentId?: st
   return chart.chartId;
 }
 
+let pendingHoverBatch: Record<string, number | null> | null = null;
+
+/** Coalesce multiple `setHover` calls (e.g. synced multi-chart crosshair fan-out) into one store notification. */
+export function batchHoverUpdates(fn: () => void): void {
+  if (pendingHoverBatch !== null) {
+    fn();
+    return;
+  }
+  const batch: Record<string, number | null> = {};
+  pendingHoverBatch = batch;
+  try {
+    fn();
+  } finally {
+    pendingHoverBatch = null;
+    const keys = Object.keys(batch);
+    if (keys.length > 0) {
+      store.setState(state => {
+        let changed = false;
+        const next = { ...state.hoverByChart };
+        for (const id of keys) {
+          if (!(id in state.charts)) continue;
+          const prev = next[id] ?? null;
+          if (prev !== batch[id]) {
+            next[id] = batch[id];
+            changed = true;
+          }
+        }
+        return changed ? { hoverByChart: next } : state;
+      });
+    }
+  }
+}
+
 export function setHover(chartId: string, hover: number | null): void {
-  if (chartEntry(chartId)?.hover !== hover) setChart(chartId, () => ({ hover }));
+  if (pendingHoverBatch !== null) {
+    const current = chartId in pendingHoverBatch ? pendingHoverBatch[chartId] : (store.getState().hoverByChart[chartId] ?? null);
+    if (current !== hover) pendingHoverBatch[chartId] = hover;
+    return;
+  }
+  const state = store.getState();
+  if (!(chartId in state.charts)) return;
+  const current = state.hoverByChart[chartId] ?? null;
+  if (current === hover) return;
+  store.setState(s => (chartId in s.charts ? { hoverByChart: { ...s.hoverByChart, [chartId]: hover } } : s));
 }
 
 export interface PricePointer { y: number; price: number }
 export function setPricePointer(chartId: string, pointer: PricePointer | null): void {
-  const current = chartEntry(chartId)?.pricePointer ?? null;
-  if (current?.y !== pointer?.y || current?.price !== pointer?.price) setChart(chartId, () => ({ pricePointer: pointer }));
+  const state = store.getState();
+  if (!(chartId in state.charts)) return;
+  const current = state.pricePointerByChart[chartId] ?? null;
+  if (current?.y === pointer?.y && current?.price === pointer?.price) return;
+  store.setState(s => (chartId in s.charts ? { pricePointerByChart: { ...s.pricePointerByChart, [chartId]: pointer } } : s));
 }
 
 export function selectDrawing(chartId: string, id: string | null): void { setChart(chartId, () => ({ selectedDrawing: id })); }
@@ -893,6 +988,7 @@ export function setUi(panelId: string, change: Partial<PanelUi>): void {
 
 /** TradingView's Source code: the indicator's code in the editor tab of the bottom panel. */
 export function openSource(panelId: string, script: IndicatorRef): void {
+  if (script.source === "derived") return;
   setUi(panelId, { bottomPanel: "editor", script });
 }
 
@@ -911,9 +1007,43 @@ let workspace: {
   watchlistTimer: ReturnType<typeof setTimeout> | null;
   watchlistAttempt: number;
   watchlistDisconnected: boolean;
+  signalChanges: Promise<Subscription | null>;
+  signalTimer: ReturnType<typeof setTimeout> | null;
+  signalAttempt: number;
+  signalDisconnected: boolean;
   stopVisibility: (() => void) | null;
   closed: boolean;
 } | null = null;
+
+/** Refresh the cached platform external signal channels list (for legend display names and settings dropdowns). */
+export async function refreshSignalChannels(ctx: ModuleContext): Promise<Platform.SignalChannel[]> {
+  try {
+    const list = await Platform.createClient(ctx)["signals.channels"]({});
+    const map: Record<string, Platform.SignalChannel> = {};
+    for (const item of list) map[item.channelId] = item;
+    store.setState({ signalChannels: map, signalChannelsLoaded: true });
+    return list;
+  } catch {
+    return Object.values(store.getState().signalChannels);
+  }
+}
+
+function takeSignalChannelChange(item: Platform.SignalChannelChange): void {
+  if (item.kind === "deleted") {
+    store.setState(state => {
+      if (!(item.channelId in state.signalChannels)) return { signalChannelsLoaded: true };
+      const next = { ...state.signalChannels };
+      delete next[item.channelId];
+      return { signalChannels: next, signalChannelsLoaded: true };
+    });
+  } else if (item.channel) {
+    const channel = item.channel;
+    store.setState(state => ({
+      signalChannels: { ...state.signalChannels, [channel.channelId]: channel },
+      signalChannelsLoaded: true,
+    }));
+  }
+}
 
 /** The workspace stream runs while any Chart panel of this activation is open; a restarted Chart opens its own. */
 export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged): () => void {
@@ -932,6 +1062,10 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
       watchlistTimer: null as ReturnType<typeof setTimeout> | null,
       watchlistAttempt: 0,
       watchlistDisconnected: false,
+      signalChanges: Promise.resolve<Subscription | null>(null),
+      signalTimer: null as ReturnType<typeof setTimeout> | null,
+      signalAttempt: 0,
+      signalDisconnected: false,
       stopVisibility: null as (() => void) | null,
       closed: false,
     };
@@ -1026,15 +1160,58 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
         return null;
       });
     };
+    const connectSignals = (reconnecting = false): void => {
+      if (holder.closed) return;
+      if (holder.signalTimer !== null) {
+        clearTimeout(holder.signalTimer);
+        holder.signalTimer = null;
+      }
+      holder.signalDisconnected = false;
+      const scheduleRetry = () => {
+        if (holder.closed) return;
+        holder.signalDisconnected = true;
+        if (holder.signalTimer !== null) return;
+        const delay = reconnectDelay(holder.signalAttempt++);
+        holder.signalTimer = setTimeout(() => {
+          holder.signalTimer = null;
+          connectSignals(true);
+        }, delay);
+      };
+      holder.signalChanges = ctx.streams.subscribe("platform.signals.changes", {}, item => {
+        if (holder.closed) return;
+        holder.signalAttempt = 0;
+        takeSignalChannelChange(item as unknown as Platform.SignalChannelChange);
+      }, {
+        onEnd: error => {
+          if (!holder.closed && error && !TERMINAL_STREAM_CODES.has(error.code)) scheduleRetry();
+        },
+      }).then(value => {
+        if (holder.closed) {
+          void value.close();
+          return null;
+        }
+        holder.signalAttempt = 0;
+        if (reconnecting) void refreshSignalChannels(ctx);
+        return value;
+      }, error => {
+        const rawCode = (error as { code?: string })?.code;
+        if (rawCode && TERMINAL_STREAM_CODES.has(rawCode)) return null;
+        scheduleRetry();
+        return null;
+      });
+    };
     holder.stopVisibility = onPageVisible(() => {
       if (holder.closed) return;
       if (holder.streamDisconnected || holder.streamTimer !== null) connectWorkspace();
       if (holder.watchlistDisconnected || holder.watchlistTimer !== null) connectWatchlists();
+      if (holder.signalDisconnected || holder.signalTimer !== null) connectSignals(true);
     });
     connectWorkspace();
     connectWatchlists();
+    connectSignals();
     workspace = holder;
     void refreshCatalog(ctx).catch(failed);
+    void refreshSignalChannels(ctx);
   }
   const mine = workspace;
   mine.listeners.add(onChartChanged);
@@ -1050,10 +1227,15 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
       clearTimeout(mine.watchlistTimer);
       mine.watchlistTimer = null;
     }
+    if (mine.signalTimer !== null) {
+      clearTimeout(mine.signalTimer);
+      mine.signalTimer = null;
+    }
     mine.stopVisibility?.();
     mine.stopVisibility = null;
     void mine.stream.then(subscription => subscription?.close());
     void mine.watchlists.then(subscription => subscription?.close());
+    void mine.signalChanges.then(subscription => subscription?.close());
     if (workspace === mine) workspace = null;
   };
 }

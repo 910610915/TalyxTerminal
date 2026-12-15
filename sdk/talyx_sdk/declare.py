@@ -113,6 +113,18 @@ class SettingSpec:
     options: dict[str, str] | None = None
 
 
+@dataclass
+class MigrationSpec:
+    inspect_export: Callable | None = None
+    export_bundle: Callable | None = None
+    inspect_import: Callable | None = None
+    post_import: Callable | None = None
+    replace_paths: tuple[str, ...] = ()
+    preserve_paths: tuple[str, ...] = ()
+    extra_replace_paths: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    workspace_light_paths: tuple[str, ...] = ()
+
+
 def _hints(function: Callable) -> tuple[Any, Any, str]:
     hints = typing.get_type_hints(function, include_extras=True)
     parameters = list(inspect.signature(function).parameters)
@@ -148,6 +160,7 @@ class Module:
         self.copiers: list[Callable] = []
         self.change_handlers: type | None = None
         self.workspace_deleter: Callable | None = None
+        self.migration: MigrationSpec | None = None
         self.routes: Callable | None = None
         self.format_version = 1
         self.format_steps: dict[int, Callable] = {}
@@ -260,3 +273,56 @@ class Module:
             raise TypeError("changes needs async list and revert handlers")
         self.change_handlers = handlers
         return handlers
+
+    def on_migration(
+        self,
+        *,
+        inspect_export: Callable | None = None,
+        export_bundle: Callable | None = None,
+        inspect_import: Callable | None = None,
+        post_import: Callable | None = None,
+        replace_paths: list[str] | tuple[str, ...] = (),
+        preserve_paths: list[str] | tuple[str, ...] = (),
+        extra_replace_paths: dict[str, list[str] | tuple[str, ...]] | None = None,
+        workspace_light_paths: list[str] | tuple[str, ...] = (),
+    ) -> MigrationSpec:
+        """Declare how this module's configuration is exported, inspected, swapped, and finalized across machines."""
+        from .migration import paths_overlap, validate_migration_path, validate_workspace_light_path
+
+        for label, fn in (
+            ("inspect_export", inspect_export),
+            ("export_bundle", export_bundle),
+            ("inspect_import", inspect_import),
+            ("post_import", post_import),
+        ):
+            if fn is not None and not inspect.iscoroutinefunction(fn):
+                raise TypeError(f"on_migration {label} handler must be an async function")
+        clean_replace = tuple(dict.fromkeys(validate_migration_path(p) for p in replace_paths))
+        clean_preserve = tuple(dict.fromkeys(validate_migration_path(p) for p in preserve_paths))
+        clean_extra: dict[str, tuple[str, ...]] = {}
+        for extra_id, paths in (extra_replace_paths or {}).items():
+            if not isinstance(extra_id, str) or not extra_id.strip():
+                raise ValueError("extra_replace_paths keys must be non-empty strings")
+            clean_extra[extra_id] = tuple(dict.fromkeys(validate_migration_path(p) for p in paths))
+        all_replace = (*clean_replace, *(p for ps in clean_extra.values() for p in ps))
+        for i, first in enumerate(all_replace):
+            for second in all_replace[i + 1 :]:
+                if paths_overlap(first, second):
+                    raise ValueError(f"Migration replace paths overlap: {first!r} and {second!r}")
+        for r_path in all_replace:
+            for p_path in clean_preserve:
+                if paths_overlap(r_path, p_path):
+                    raise ValueError(f"Migration replace path {r_path!r} overlaps preserve path {p_path!r}")
+        clean_ws_light = tuple(dict.fromkeys(validate_workspace_light_path(p) for p in workspace_light_paths))
+        spec = MigrationSpec(
+            inspect_export=inspect_export,
+            export_bundle=export_bundle,
+            inspect_import=inspect_import,
+            post_import=post_import,
+            replace_paths=clean_replace,
+            preserve_paths=clean_preserve,
+            extra_replace_paths=clean_extra,
+            workspace_light_paths=clean_ws_light,
+        )
+        self.migration = spec
+        return spec

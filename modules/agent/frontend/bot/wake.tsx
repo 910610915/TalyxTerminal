@@ -10,6 +10,20 @@ const ICON: Record<Wake["kind"], Parameters<typeof TxIcon>[0]["name"]> = {
   you: "user", mention: "message", schedule: "clock", event: "bolt", catchup: "history", resumed: "restore",
 };
 
+function eventLabel(wake: Extract<Wake, { kind: "event" }>): string {
+  if (wake.channelName?.trim()) return wake.channelName.trim();
+  const raw = wake.event.trim();
+  if (!raw || raw === "signals.events" || raw === "platform.signals.events") {
+    return t("External signal");
+  }
+  if (/^[a-z0-9_]+(?:\.[a-z0-9_]+)*$/i.test(raw) && /[._]/.test(raw)) {
+    const stripped = raw.startsWith("platform.") ? raw.slice("platform.".length) : raw;
+    const words = stripped.replace(/[._]+/g, " ").trim();
+    return words ? words[0].toUpperCase() + words.slice(1) : raw;
+  }
+  return raw;
+}
+
 export function wakeText(wake: Wake): string {
   switch (wake.kind) {
     case "you":
@@ -17,7 +31,10 @@ export function wakeText(wake: Wake): string {
       return t("You");
     case "mention": return t("Mentioned by {name}", { name: wake.name });
     case "schedule": return wake.routine;
-    case "event": return `${wake.event} · ${wake.routine}`;
+    case "event": {
+      const base = `${eventLabel(wake)} · ${wake.routine}`;
+      return wake.count && wake.count > 1 ? `${base} (${wake.count})` : base;
+    }
     case "catchup": return t("Catch-up: {routine}, due {due}", { routine: wake.routine, due: wake.due });
     case "resumed": return t("Resumed: stopped at {time}", { time: wake.stopped });
   }

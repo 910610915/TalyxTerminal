@@ -14,26 +14,55 @@ You can read the companion SDK references right alongside this guide in **Develo
 
 ## 1. Developing and Hot-Reloading Inside TALYX
 
-You can create, edit, reload, and debug a module directly inside an installed TALYX desktop app without cloning the TALYX repository or installing Node.js.
+You can create, edit, reload, inspect logs, debug, and package a module directly inside an installed TALYX desktop app without cloning the TALYX repository or installing Node.js.
 
-1. Open the **Developer** panel and choose **New TALYX module** from the project menu.
-   - Enter a module name (and optional lowercase `id` matching `^[a-z][a-z0-9_]{0,63}$`).
-   - TALYX creates the module directly inside your user data's `installed-modules/<id>` folder with a starter `talyx.module.json`, `backend/entry.py`, optional `frontend/module.js`, and generated `public/` files.
-2. Select the project in **Developer** and click **Use in TALYX**.
-   - TALYX installs the folder in place (no copy; the folder name must match `manifest.id`) and starts the module process.
-3. Edit your code, save, and click **Reload**.
-   - If `python.requirements` is declared in `talyx.module.json`, TALYX updates the module's isolated virtual environment first.
+1. Open the **Developer** panel. A new blank Developer panel opens on the **Developer Entry Home**, showing:
+   - **Build a TALYX module**: built-in templates (**Module with UI panel**, **Backend-only service module**) plus templates contributed by enabled modules (such as Market's **Market Data Source Module**).
+   - **Write code & scripts for enabled modules**: authoring entries contributed dynamically by enabled modules (Chart indicators, Quant research code, Market screener scripts, and any third-party module declaring `developer.development_support`).
+   - **My development projects**: local projects and `installed-modules/` development folders with quick actions (**Edit**, **VS Code**, **Reload**, **Logs**, **Package ZIP**).
+2. Click a template card (or choose **New TALYX module** from the editor project menu), enter a name (and optional `id` matching `^[a-z][a-z0-9_]{0,63}$` and `author`), and create the module inside `installed-modules/<id>`.
+   - **Requirement:** External modules must declare `entries.backend` (frontend-only modules without a Python backend are not supported yet).
+3. Select the project and click **Use in TALYX**.
+   - TALYX installs the folder in place (the folder name must match `manifest.id`) and starts the module process.
+4. Edit your code, save, and click **Reload**.
+   - If `python.requirements` is declared in `talyx.module.json`, TALYX prepares a versioned isolated virtual environment first.
    - TALYX regenerates `public/contract.json` and `public/python/client.py` purely in Python — **Node.js and `web/node_modules` are not required** for third-party modules.
    - Only your module restarts; every other module keeps running.
-4. Click **Debug in VS Code** while the module is running.
-   - TALYX writes a `debugpy` attach configuration for your module's running process ID into `.vscode/launch.json` and opens the folder in VS Code (requires VS Code's `code` command on `PATH`).
-   - After reloading or restarting the module, click **Debug in VS Code** again to refresh the process ID.
+5. Inspect runtime output with **Logs** (`platform.modules.logs` — bounded, secret-redacted stdout/stderr) or click **Debug in VS Code** to write a `debugpy` attach configuration into `.vscode/launch.json`.
+6. Export a distributable archive with **Package ZIP** (`developer.projects.package_module`): Developer validates unsaved buffers, manifest fields, and entry files, delegates contract generation to Host inside the module's own Python environment, excludes `__pycache__`/`.git`/`node_modules`/`.venv`/`dist`, and writes a clean `<moduleId>/...` ZIP.
 
 ---
 
-## 2. Standalone Repository / `.zip` Packaging and Installation
+## 2. Standalone Repository, `.zip` Packaging, and GitHub Distribution
 
-External modules can live in their own Git repositories and be installed via **Community > Installed > Install from file...** from either a local folder or a `.zip` archive (including a GitHub "Download ZIP" archive where `talyx.module.json` sits either at the archive root or inside a single top-level directory).
+External modules can live in their own Git repositories and be installed or upgraded in place via **Community > Installed** from:
+
+- A **local folder** or **local `.zip` archive** (native file/folder picker in desktop mode, or manual path input);
+- A **GitHub repository / Release / SemVer Tag** (`owner/repo`, `https://github.com/owner/repo`, or a Release/Tag URL).
+
+### Optional Publishing Metadata (`talyx.module.json`)
+
+Keep `"manifestVersion": 5` and optionally declare:
+
+```json
+{
+  "author": "Your Name or Org",
+  "homepage": "https://example.com/my-module",
+  "repository": "https://github.com/owner/repo",
+  "minPlatformVersion": "0.3.6"
+}
+```
+
+- `repository`: enables Community **Check for updates** (using HTTP `ETag` / `If-None-Match`).
+- `minPlatformVersion`: compared against TALYX's actual application version before installation or upgrade.
+
+### GitHub Versioning & Safe In-Place Upgrades
+
+- Community looks for the latest non-draft, non-prerelease **GitHub Release** (preferring a `.zip` release asset, falling back to the Release tag source archive).
+- If a repository has no Releases yet, Community falls back to the latest strict **SemVer Tag** (`v?X.Y.Z`, downloaded via `codeload.github.com` and labeled `tag`). **Unversioned default-branch `HEAD` commits are never pulled.**
+- All GitHub requests enforce HTTPS, official GitHub host allowlists across every redirect hop, system proxy routing, and public-IP-only checks.
+- **Missing `public/contract.json`**: while committing `public/contract.json` (or packaging via **Package ZIP**) is recommended, Community automatically generates and validates a missing contract inside the module's own Python environment before activating the module.
+- **Zero-network rollback**: upgrades prepare the new content-addressed virtual environment (`<id>-<req_hash>`) and contract while the old version is still running. If the new version fails to start within 30 seconds, TALYX restores the previous folder and untouched old environment offline without touching module data.
 
 ### Recommended Layout (Backend-Only Module)
 
@@ -52,7 +81,6 @@ assetfeed/
 ```
 
 - Omit `entries.frontend` in `talyx.module.json` if your module provides only backend capabilities (such as a `market.data_source`).
-- **Include `public/contract.json` in your repository and `.zip` archive.** TALYX validates `public/contract.json` before starting any module code during **Install from file...**.
 - For a module that only implements an extension point and declares no public actions, streams, events, or settings of its own, the valid `public/contract.json` is:
 
 ```json
@@ -68,7 +96,7 @@ assetfeed/
 }
 ```
 
-- Whenever you add or change declared actions, streams, events, or settings, regenerate `public/contract.json` and `public/python/client.py` either by clicking **Reload** in **Developer** or by running TALYX's bundled Python directly (no Node required):
+- Regenerate `public/contract.json` and `public/python/client.py` via **Reload** / **Package ZIP** in **Developer**, or directly with TALYX's bundled Python (no Node required):
 
 ```bash
 python -B scripts/contracts/generate.py --module-dir <path-to-your-module>
@@ -84,7 +112,7 @@ Declare third-party dependencies in `talyx.module.json`:
 }
 ```
 
-When `python.requirements` is non-empty, TALYX uses its bundled `uv` to create a dedicated virtual environment for your module, installs your packages there, and adds TALYX's shared platform site-packages after yours (so `talyx_sdk` remains importable while your module's packages take precedence). Both contract generation on **Reload** and the module runtime execute inside that environment.
+When `python.requirements` is non-empty, TALYX uses its bundled `uv` to create a dedicated content-addressed virtual environment for your module, installs your packages there, and adds TALYX's shared platform site-packages after yours (so `talyx_sdk` remains importable while your module's packages take precedence). Contract generation, packaging, and runtime execution all run inside that environment.
 
 ---
 
@@ -148,7 +176,7 @@ Key `SourceDescriptor` fields (`extra="forbid"` — unknown keys are rejected):
 | `assetClasses` | Yes | Covered asset classes: `"crypto"`, `"equity"`, `"tokenized_equity"`, `"fund"`, `"index"`, `"fixed_income"`, `"warrant"`, `"fx"`, `"precious_metal"`, `"commodity"`, `"rate"`, or `"unknown"`. |
 | `credentials` | Yes | `"none"`, `"optional"`, or `"required"`. With `"required"`, Market marks the source unconfigured until `configure` reports `keyConfigured: true`. |
 | `paid` | Yes | Whether the source requires a paid plan or usage billing (`true` / `false`). |
-| `supports` | Yes | Non-empty subset of `["search", "catalog", "history", "bulk", "live", "research", "configure"]`. |
+| `supports` | Yes | Non-empty subset of `["search", "catalog", "history", "quotes", "live", "research", "configure"]`. |
 | `settings` | No | Up to 20 fields shown in Market's source panel. Each item requires `name` (`^[a-z][a-zA-Z0-9_]*$`), `label`, `type` (`"string"`, `"integer"`, `"boolean"`, or `"choice"`), `secret` (`bool`), and `required` (`bool`), plus optional `choices` for `"choice"`. Fields with `secret: true` can only be entered by the user in Market's UI. |
 | `attribution` | No | Attribution text shown alongside the source (max 200 chars). |
 | `withKey` | No | Optional static `SourceCoverage` object shown in Market's UI before a key is configured. |
@@ -313,6 +341,20 @@ module.implement(
   - Bar columns are `time`, `closeTime`, `open`, `high`, `low`, `close`, and `volume` — timestamps as nanosecond strings, prices and volume as decimal strings (or `None` for missing volume; never `NaN` or `Infinity`).
 - **Errors**: raise `ContractError(code, message, details)` using codes Market understands: `"unauthorized"`, `"forbidden"`, `"rate_limited"` (optionally include `"retryAt": str(epoch_ns)` in `details`), `"not_found"`, `"no_data"`, `"unsupported"`, `"source_unavailable"`, `"network_unreachable"`, `"local_program_off"`, or `"payment_required"`.
 
+### 3.3 `market.data_source` Implementation Status
+
+| Capability / Extension Surface | Third-Party Status | Notes |
+|---|---|---|
+| `bars` (OHLCV) | **Supported** | History (`history`), live stream (`live`), aggregation, storage, Chart, Screener, Quant. |
+| `quotes` (live/snapshot quotes) | **Supported** | Implement `quotes` action (`supports: ["quotes"]`) returning `{"items": [{"instrumentId", "quote", "problem"}]}`. Each `quote` must include all `Quote` fields (`price`, `last`, `bid`, `ask`, `mark`, `index`, `change`, `changePercent`, `changeBasis`, `asOf`, `fieldAsOf`, `delayed`; use `None` / `{}` when unavailable). |
+| `derived_value` (custom numeric series) | **Supported** | End-to-end across Market storage/routing/live/Library/export, Chart subcharts/alerts/PyneCore, and AI. See Section 7. |
+| `trades`, `order_book`, `funding_rate`, `open_interest`, `long_short_account_ratio`, `top_trader_account_ratio`, `top_trader_position_ratio`, `taker_volume` | **Supported** | History deserialization dispatches by `kind`; live stream supports `bars`, `trades`, `quotes`, `ticker`, `order_book`, `funding_rate`, `open_interest`, `derived_value`, `observations`. |
+| `research` (`actions`, `factors`, `members`, `classification`, `shares`, `financials`, `earnings_dates`, `market_cap`, `categories`, `st`, `dragon_tiger`, `margin`, `weights`) | **Supported** | Implement `research` action (`supports: ["research"]`); rows are strictly validated against `COLUMNS[kind]` and `knownAt`. |
+| `liquidations` | **Not yet open** | Reserved in schema only; not wired for third-party ingestion yet. |
+| `option_metrics` | **Not yet open** | Reserved in schema only; not wired for third-party ingestion yet. |
+| `bulk` | **Not yet open** | Bulk daily file ingestion is not exposed to third-party sources yet. |
+| Market `Events` (economic calendar, announcements, news) | **Not yet open** | No third-party extension point yet. |
+
 ---
 
 ## 4. Custom Venues (`VENUE:SYMBOL`) via `catalog`
@@ -458,11 +500,209 @@ def test_catalog_and_describe_shapes():
 
 ---
 
-## 7. Status of `derived_value` (Non-OHLCV Time Series)
+## 7. Publishing Custom Numeric Series (`derived_value`)
 
-You may see `"derived_value"` listed in Market's contract schemas (`SeriesId.capability`, `SourceDescriptor.kinds`, `SourceTarget.key`, and `"derived"` catalog candidates).
+`derived_value` is wired end-to-end across Market (storage, routing, live sessions, Library, export, `read_data`, `read_derived_catalog`), Chart (zero-code subchart overlays, alerts, PyneCore scripts), and AI tools.
 
-**Current status:** `derived_value` is declared in Market's contract types only; it is **not yet wired end-to-end** through Market storage, reads, or Chart rendering.
+### 7.1 Data Model & No-Lookahead Time Semantics
 
-- **Recommended workaround today:** if your module delivers custom time-series indicators, signals, macro scores, or sentiment indices, publish them as custom-venue **`bars`** (OHLCV) — for example, register a contract such as `MYFEED:BTC_SENTIMENT` via `catalog`, set `open = high = low = close = value` (or use `high`/`low`/`close` if your metric has a range) and `volume = None`, and serve it through `history` with `kind: "bars"`. These series work immediately across Market `read_data`, `fetch`, Chart, and Quant.
-- Native end-to-end `derived_value` support across Market and Chart is planned for an upcoming release.
+- Each metric is a single-value numeric series with two columns: `time` (strictly increasing Unix epoch nanoseconds as decimal strings) and `value` (finite decimal strings; `NaN` and `Infinity` are rejected). Split multi-metric feeds into separate keys `(provider, key)`.
+- Both `provider` (your `sourceId`) and `key` must match `^[a-z][a-z0-9_-]{0,63}$`.
+- **`time` means observation / `knownAt` time**: Chart and PyneCore align each K-line strictly backward (`point.time <= bar.closeTime`, step-hold without lookahead). Never stamp a point with an earlier timestamp than when the value was actually observable.
+
+### 7.2 Three Attachment Tiers (`binding`)
+
+Declare your metrics inside a `derived_value` coverage row in `describe()`:
+
+```python
+{
+    "scope": {"assetClasses": ["crypto"]},
+    "kind": "derived_value",
+    "periods": [{"timeframe": "1d", "depth": "P365D", "requestRows": 365}],
+    "live": "none",  # "none" (history-only stable state), "realtime", or "delayed"
+    "metrics": [
+        {
+            "key": "sentiment",
+            "label": "Social Sentiment",
+            "unit": "score",
+            "binding": "asset",  # "instrument" | "asset" | "global"
+            "assetClasses": ["crypto"],
+            "assets": ["BTC", "ETH"],
+            "baseAliases": {"XBT": "BTC"},  # optional override; 1000/10000/1000000/1M prefixes normalize automatically
+            "defaultStyle": "line",  # "line" | "histogram" | "area"
+            "live": "none",
+            "description": "Daily normalized sentiment score (0-100).",
+        },
+        {
+            "key": "fear_greed",
+            "label": "Crypto Fear & Greed",
+            "unit": "index",
+            "binding": "global",
+            "defaultStyle": "histogram",
+            "live": "none",
+        },
+    ],
+}
+```
+
+- **`"instrument"`**: matches exact `instrumentId` (default for equities, ETFs, indices, or single-venue contracts).
+- **`"asset"`**: attaches to normalized underlying assets across venues (focused on `crypto`; never matches FX currency pairs or same-code equities). All contracts sharing the underlying (e.g. `binance:BTC/USDT:USDT` and `okx:BTC/USDT`) share one local storage series and one upstream subscription.
+- **`"global"`**: market-wide or macro series not tied to any single instrument; selectable on any Chart.
+
+### 7.3 Consuming `derived_value` in Chart, PyneCore, and Code
+
+- **Zero-code in Chart**: open the Indicators dialog -> **External Data** tab to add any metric matching the current chart's instrument (plus global metrics) as a line/histogram/area subchart, or attach Chart alerts directly to it.
+- **PyneCore indicator scripts**:
+  - Instrument / asset-bound metric: `request.security(syminfo.tickerid + "@<provider>/<key>", "1D", close)`
+  - Global metric: `request.security("@<provider>/<key>", "1D", close)`
+- **Public Market actions (Quant notebooks, Screener scripts, AI)**:
+  - Discover available metrics: `market.read_derived_catalog {symbol?, instrumentId?, query?, binding?}`
+  - Read points: `market.read_data {data: "derived_value", provider: "<provider>", key: "<key>", symbols: [...], timeframe: "1d"}` (`symbols` is optional for `"global"` metrics).
+
+---
+
+## 8. Building a Module with a Frontend Panel (`@talyx/sdk`)
+
+Add `"frontend": "frontend/module.js"` under `entries` and declare one or more panels under `"panels"` in `talyx.module.json`. TALYX loads `frontend/module.js` directly as a plain browser ES module — **no bundler or Node.js required** (`react`, `react-dom/client`, and `@talyx/sdk` are provided by the host window).
+
+### 8.1 Manifest (`talyx.module.json`)
+
+```json
+{
+  "manifestVersion": 5,
+  "id": "my_panel",
+  "name": "My Panel",
+  "version": "0.1.0",
+  "entries": {
+    "backend": "backend.entry",
+    "frontend": "frontend/module.js"
+  },
+  "panels": {
+    "main": {
+      "title": "My Panel",
+      "icon": "blocks",
+      "launcher": true,
+      "description": "Custom interactive panel."
+    }
+  }
+}
+```
+
+### 8.2 Plain JS Panel Entry (`frontend/module.js`)
+
+```javascript
+import React, { useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { TxAlert, TxButton, TxField, TxIcon, TxInput, TxRoot, TxRow } from "@talyx/sdk";
+
+const h = React.createElement;
+
+function MainPanel({ ctx }) {
+  const [name, setName] = useState("World");
+  const [reply, setReply] = useState("");
+  const [error, setError] = useState("");
+
+  const runGreet = async () => {
+    setError("");
+    try {
+      const res = await ctx.actions.call("my_panel.greet", { name });
+      setReply(res.message);
+    } catch (err) {
+      setError(err?.message || String(err));
+    }
+  };
+
+  const pickExportFolder = async () => {
+    try {
+      const folder = await ctx.platform.files.pickPath({ mode: "folder", title: "Choose export folder" });
+      if (folder) setReply(`Selected: ${folder}`);
+    } catch (err) {
+      if (err?.code === "unsupported") setError("Native folder picker requires the desktop app.");
+      else setError(err?.message || String(err));
+    }
+  };
+
+  return h(
+    "div",
+    { style: { padding: "var(--tx-space-4)", display: "flex", flexDirection: "column", gap: "var(--tx-space-3)" } },
+    error ? h(TxAlert, { title: "Action failed" }, error) : null,
+    h(TxField, { label: "Name" }, h(TxInput, { value: name, onChange: e => setName(e.target.value) })),
+    h(
+      "div",
+      { style: { display: "flex", gap: "var(--tx-space-2)" } },
+      h(TxButton, { variant: "primary", onClick: () => void runGreet() }, h(TxIcon, { name: "play" }), "Run"),
+      h(TxButton, { onClick: () => void pickExportFolder() }, h(TxIcon, { name: "folder" }), "Pick folder"),
+    ),
+    reply ? h(TxRow, { title: reply }) : null,
+  );
+}
+
+export function activate(ctx) {
+  ctx.panels.provide("main", (element, panel) => {
+    element.style.height = "100%";
+    const root = createRoot(element);
+    root.render(h(TxRoot, { overlay: panel.overlayRoot, style: { height: "100%" } }, h(MainPanel, { ctx: panel })));
+    return {
+      captureState: () => ({}),
+      dispose: () => root.unmount(),
+    };
+  });
+}
+```
+
+- Always wrap panel content in `<TxRoot overlay={panel.overlayRoot}>` so dialogs, menus, tooltips, and popovers render inside the proper portal.
+- Style using TALYX CSS tokens (`--tx-bg`, `--tx-panel`, `--tx-card`, `--tx-raised`, `--tx-line`, `--tx-line-2`, `--tx-text`, `--tx-text-2`, `--tx-text-3`, `--tx-ember`, `--tx-space-1`..`--tx-space-6`, `--tx-radius-sm`, `--tx-radius`, `--tx-size-xs`, `--tx-size-sm`, `--tx-size`) so your panel adapts seamlessly to dark/light themes.
+
+### 8.3 `@talyx/sdk` UI Component Quick Reference
+
+| Group | Exported Components / Helpers |
+|---|---|
+| **Root & Layout** | `TxRoot`, `TxPanel`, `TxToolbar`, `TxToolbarDivider`, `TxSplit`, `TxInspector`, `TxSection`, `TxRow`, `TxField`, `TxFieldLayout` |
+| **Overlays & Navigation** | `TxDialog`, `TxSheet`, `TxPopover`, `TxMenu`, `TxContextMenu`, `TxTooltip`, `TxTooltipProvider`, `TxTabs`, `TxSegmented`, `TxDisclosure`, `TxDetails` |
+| **Buttons & Inputs** | `TxButton` (`variant`: `"default" \| "primary" \| "quiet" \| "danger"`), `TxIconButton`, `TxInput`, `TxTextarea`, `TxSearch`, `TxSelect`, `TxCheckbox`, `TxSwitch`, `TxSlider`, `TxColorInput` |
+| **Data & Feedback** | `TxTable`, `TxTh`, `TxTd`, `TxKeyNumbers`, `txDelta`, `TxAlert`, `TxEmpty`, `TxFailure`, `TxStatus`, `TxStateWord`, `TxTag`, `TxProgress`, `TxSkeleton`, `TxToastProvider`, `useTxToast` |
+| **Platform & Theme** | `TxIcon`, `txIconNames`, `ModuleContextProvider`, `Platform`, `ContractError`, `failure`, `translator`, `language`, `tokenValue`, `watchTheme`, `useThemeVersion` |
+
+### 8.4 `TxIcon` Name Quick Reference
+
+Common verified icon names accepted by `<TxIcon name="..." />`:
+
+- **Navigation & UI**: `search`, `plus`, `minus`, `close`, `more`, `chevron`, `chevron-down`, `arrow-left`, `arrow-right`, `arrow-up`, `arrow-down`, `arrow-up-right`, `external`, `sidebar`, `columns`, `grid`, `maximize`, `restore`, `settings`, `sliders`, `filter`, `sort`, `refresh`, `undo`, `redo`
+- **Development & Files**: `code`, `code-slash`, `terminal`, `file`, `file-search`, `folder`, `package`, `box`, `blocks`, `plug`, `wrench`, `workflow`, `book`, `copy`, `edit`, `compose`, `trash`, `archive`, `download`, `download-box`, `paperclip`, `history`, `clock`
+- **Market & Chart**: `chart`, `line-chart`, `bars`, `layers`, `flask`, `sigma`, `function`, `trend`, `crosshair`, `pointer`, `ruler`, `magnet`, `text`, `calendar`, `bell`, `bolt`, `globe`, `list`, `star`, `bookmark`, `fork`, `routes`, `camera`
+- **Status & Security**: `play`, `pause`, `stop`, `loader`, `check`, `check-circle`, `x-circle`, `alert`, `info`, `eye`, `eye-off`, `lock`, `keyhole`, `shield`, `shield-check`, `verified`, `cloud-off`, `user`, `message`, `messages`, `send`
+
+---
+
+## 9. Contributing Entries or Templates to Developer (`developer.development_support`)
+
+Any module (official or third-party) can add cards to **Developer's Entry Home** without modifying Developer itself:
+
+1. Declare `"developer": {"optional": true}` under `requires` in `talyx.module.json`.
+2. Add a `developer.development_support` entry under `provides` with `"capabilities": ["entry"]` and/or `"template"`:
+   - `entries`: list of `{ id, title, help, category, icon? }` — Developer invokes `invoke({ capability: "entry", command: "open", target: { entryId } })` and opens the returned `{ openTarget }` or `{ documentSource }`.
+   - `templates`: list of `{ templateId, title, help, category, icon? }` — Developer invokes `invoke({ capability: "template", command: "render", target: { templateId, moduleId, name, author? } })` and writes the returned `{ files, openFile? }` into `installed-modules/<moduleId>`, then delegates contract generation to Host.
+3. Always put user-facing descriptor strings in `title` and `help` (the keys tracked by TALYX's localization checker).
+
+---
+
+## 10. Participating in Whole-Profile Configuration Migration (`module.on_migration`)
+
+Official and third-party modules participate in **Settings > General > Configuration migration** through the same declarative hook in `talyx_sdk`:
+
+```python
+module.on_migration(
+    inspect_export=...,      # Return included items, optional extras, and byte estimates
+    export_bundle=...,       # Write sanitized config files (zero secrets!) into staging_dir
+    inspect_import=...,      # Validate archive metadata and report warnings / data_too_new
+    post_import=...,         # Rebind IDs/paths after Host swaps files & restarts (requires-ordered)
+    replace_paths=[...],     # Module-data paths replaced on import (relative to modules/<id>/)
+    preserve_paths=[...],    # Local cache subpaths preserved on target machine
+    extra_replace_paths={...}, # Additional paths replaced only when an optional extra is selected
+    workspace_light_paths=[...], # Lightweight workspace subpaths included even without full workspace files
+)
+```
+
+- Never export Credential Manager secrets; instead, report keys that need re-entry via `PostImportReportPart.missingSecrets` in `post_import`.
+- Host validates `contract["migration"]` at startup, swaps declared paths atomically before an in-process Host reboot, and invokes `post_import` strictly in manifest `requires` topological order.
+- A failing third-party module during `post_import` is disabled with a warning rather than rolling back core modules.

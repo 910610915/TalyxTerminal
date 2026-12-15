@@ -2787,5 +2787,34 @@
    "title": "WriteInstructions",
    "type": "object"
   }
+ },
+ "migration": {
+  "formatVersion": 1,
+  "replacePaths": [
+   "data/models.sqlite",
+   "data/search.json",
+   "data/conversations.sqlite",
+   "data/engine.sqlite",
+   "data/experience_state",
+   "user/AGENTS.md",
+   "user/skills"
+  ],
+  "preservePaths": [
+   "data/usage.sqlite",
+   "data/.agent",
+   "data/files",
+   "data/result-files"
+  ],
+  "extraReplacePaths": {
+   "chat_history": [
+    "data/attachments"
+   ]
+  },
+  "workspaceLightPaths": [
+   "AGENTS.md",
+   "skills",
+   "experience/lessons.md",
+   "experience/**/lessons.md"
+  ]
  }
 }

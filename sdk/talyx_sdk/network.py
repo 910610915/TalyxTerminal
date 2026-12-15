@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import re
 import socket
 import sys
@@ -495,6 +496,7 @@ async def network_route_events(
 # Keep weak references only; aiohttp still owns and releases each connection.
 _transports = WeakKeyDictionary()
 _route_generations: WeakKeyDictionary = WeakKeyDictionary()
+_RESOLVING_PROXY: contextvars.ContextVar[bool] = contextvars.ContextVar("_talyx_resolving_proxy", default=False)
 _BENCHMARK_NET = ip_network("198.18.0.0/15")
 _NAT64_NET = ip_network("64:ff9b::/96")
 _RESERVED_LOCAL_HOSTS = frozenset({"localhost", "local", "lan", "internal", "home.arpa"})
@@ -613,9 +615,25 @@ class SystemConnector(aiohttp.TCPConnector):
         self.proxy_remote_dns = proxy_remote_dns
         self._route_resolver = route_resolver
         self._checked_targets: dict[int, tuple[str, int, str]] = {}
+        self._proxy_resolver = aiohttp.ThreadedResolver()
         if public_only and "resolver" not in kwargs:
             kwargs["resolver"] = _PublicOnlyResolver()
         super().__init__(*args, **kwargs)
+
+    async def close(self, *, abort_ssl: bool = False) -> None:
+        try:
+            await super().close(abort_ssl=abort_ssl)
+        finally:
+            await self._proxy_resolver.close()
+
+    async def _resolve_host(self, host: str, port: int, traces=None):
+        if _RESOLVING_PROXY.get():
+            if aiohttp.helpers.is_ip_address(host):
+                return await super()._resolve_host(host, port, traces)
+            if self._closed:
+                raise aiohttp.ClientConnectionError("Connector is closed")
+            return await self._proxy_resolver.resolve(host, port, family=self._family)
+        return await super()._resolve_host(host, port, traces)
 
     async def _check_public_target(self, host: str, port: int) -> str:
         if _check_public_host_literal(host):
@@ -666,47 +684,54 @@ class SystemConnector(aiohttp.TCPConnector):
             req.proxy_auth = None
         return connection
 
+    async def _pin_proxy_target(self, req, target_port: int) -> str | None:
+        """Resolve and pin a proxied destination IP when proxy-side DNS cannot be trusted."""
+        if not self.public_only:
+            return None
+        if self.proxy_remote_dns:
+            _check_public_host_literal(req.host)
+            return None
+        cached = self._checked_targets.get(id(req))
+        if cached is not None and cached[0] == req.host and cached[1] == target_port:
+            return cached[2]
+        return await self._check_public_target(req.host, target_port)
+
     async def _create_proxy_connection(self, req, traces, timeout):
-        checked_ip = None
         target_port = req.port or (443 if req.is_ssl() else 80)
-        if self.public_only:
-            if self.proxy_remote_dns:
-                _check_public_host_literal(req.host)
-            else:
-                cached = self._checked_targets.get(id(req))
-                if cached is not None and cached[0] == req.host and cached[1] == target_port:
-                    checked_ip = cached[2]
-                else:
-                    checked_ip = await self._check_public_target(req.host, target_port)
+        checked_ip = await self._pin_proxy_target(req, target_port)
         if req.proxy.scheme != "socks5":
-            if self.public_only and checked_ip and checked_ip != req.host:
-                orig_url = req.url
-                orig_host = req.host
-                default_port = 443 if req.is_ssl() else 80
-                host_header = orig_host if orig_url.port in (None, default_port) else f"{orig_host}:{orig_url.port}"
-                req.headers.setdefault("Host", host_header)
-                if not req.server_hostname:
-                    req.server_hostname = orig_host
-                # Pin the validated public IP so the HTTP proxy cannot perform a second unvalidated DNS lookup.
-                req.url = orig_url.with_host(checked_ip)
-                try:
-                    return await super()._create_proxy_connection(req, traces, timeout)
-                finally:
-                    if req.is_ssl():
-                        req.url = orig_url
-            return await super()._create_proxy_connection(req, traces, timeout)
+            proxy_token = _RESOLVING_PROXY.set(True)
+            try:
+                if checked_ip and checked_ip != req.host:
+                    orig_url = req.url
+                    orig_host = req.host
+                    default_port = 443 if req.is_ssl() else 80
+                    host_header = orig_host if orig_url.port in (None, default_port) else f"{orig_host}:{orig_url.port}"
+                    req.headers.setdefault("Host", host_header)
+                    if not req.server_hostname:
+                        req.server_hostname = orig_host
+                    # Pin the validated IP so the HTTP proxy cannot perform a second unvalidated DNS lookup.
+                    req.url = orig_url.with_host(checked_ip)
+                    try:
+                        return await super()._create_proxy_connection(req, traces, timeout)
+                    finally:
+                        if req.is_ssl():
+                            req.url = orig_url
+                return await super()._create_proxy_connection(req, traces, timeout)
+            finally:
+                _RESOLVING_PROXY.reset(proxy_token)
         is_literal_ip = False
         try:
             ip_address(req.host)
             is_literal_ip = True
         except ValueError:
             pass
-        dial_host = checked_ip if (self.public_only and checked_ip) else req.host
+        dial_host = checked_ip or req.host
         proxy_auth = getattr(req, "proxy_auth", None)
         proxy_url = req.proxy
         if proxy_auth and (proxy_auth.login or proxy_auth.password):
             proxy_url = proxy_url.with_user(proxy_auth.login or "").with_password(proxy_auth.password or "")
-        use_rdns = (not is_literal_ip) if (not self.public_only or self.proxy_remote_dns) else False
+        use_rdns = False if (checked_ip or is_literal_ip) else (not self.public_only or self.proxy_remote_dns)
         proxy = Proxy.from_url(
             str(proxy_url),
             rdns=use_rdns,

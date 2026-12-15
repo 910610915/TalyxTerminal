@@ -20,6 +20,7 @@ from talyx_sdk.network import (
 
 from vocabulary.instruments import MarketInstrument
 
+from . import calendars
 from .actions import Actions
 from .admin import SourceAdmin
 from .board_data import BoardService
@@ -57,6 +58,7 @@ class Market:
         self.ctx, self.root = ctx, root
         self.user_dir = Path(user_dir) if user_dir is not None else (root / "user")
         root.mkdir(parents=True, exist_ok=True)
+        calendars.set_cache_dir(root / "calendar-cache")
         self.egress = egress or Egress()
         self.identity = IdentityStore(root / "identity.sqlite")
         self.workspace_store = WorkspaceStore(root / "workspace.sqlite")
@@ -120,17 +122,33 @@ class Market:
 
         official_ids: list[str] = []
         ext_ids: list[str] = []
+        secret_tasks: list = []
+
+        async def _load_source_secret(sid: str, entry) -> None:
+            await entry.source.load_secrets(sid)
+            self.registry.restore_rejected(sid)
+
+        async def _load_proxy_password(sid: str) -> None:
+            pwd = await self.secret_get(f"source:{sid}:proxyPassword")
+            if pwd:
+                self._source_proxy_passwords[sid] = pwd
+
         for source_id, entry in list(self.registry.entries.items()):
             if isinstance(entry.source, ExtensionSource):
                 ext_ids.append(source_id)
             else:
-                await entry.source.load_secrets(source_id)
-                self.registry.restore_rejected(source_id)
+                if entry.source.secret_settings:
+                    secret_tasks.append(_load_source_secret(source_id, entry))
+                else:
+                    self.registry.restore_rejected(source_id)
                 official_ids.append(source_id)
-            if not entry.descriptor.get("localGateway"):
-                pwd = await self.secret_get(f"source:{source_id}:proxyPassword")
-                if pwd:
-                    self._source_proxy_passwords[source_id] = pwd
+            if not entry.descriptor.get("localGateway") and isinstance(
+                self.registry.saved.get(source_id, {}).get("network"), dict
+            ):
+                secret_tasks.append(_load_proxy_password(source_id))
+        if secret_tasks:
+            await asyncio.gather(*secret_tasks)
+        for source_id in list(self.registry.entries):
             self._apply_source_network(source_id)
         await asyncio.gather(
             *(self.registry.refresh(sid) for sid in official_ids),
@@ -340,6 +358,7 @@ class Market:
         if entry.failed is not None:
             entry.failed = None
         self.admin.last_tests.pop(source_id, None)
+        self.data.clear_api_refusals(source_id=source_id)
         self.sessions.retry_region_refusals(source_id)
         self.quotes.retry_region_refusals(source_id)
         return self.source_network_view(source_id)
@@ -348,6 +367,7 @@ class Market:
         retire_network_connections()
         await self.egress.reset_global()
         await in_worker(self.store.clear_region_refusals)
+        self.data.clear_api_refusals()
         for source_id, entry in self.registry.entries.items():
             if not entry.descriptor.get("localGateway") and self.source_network_view(source_id)["mode"] == "global":
                 await entry.source.reset_network(source_id)
@@ -551,6 +571,12 @@ class Market:
             if isinstance(entry.source, ExtensionSource) and source_id not in live:
                 self._extension_init_gen.pop(source_id, None)
                 del self.registry.entries[source_id]
+                if self.sessions is not None:
+                    self.sessions.fail_aux_source(
+                        source_id,
+                        "source_unavailable",
+                        t("Data source {source} is no longer available", source=source_id),
+                    )
         return tasks
 
     async def after_catalog(self, source_id: str, venue: str, family: str) -> None:

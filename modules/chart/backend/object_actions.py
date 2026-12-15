@@ -22,6 +22,7 @@ from .actions import (
     symbol_of,
     workspace_of,
 )
+from .derived_native import is_derived_indicator
 from .wire import AlertSpec
 
 
@@ -54,6 +55,16 @@ def operand_in(app, operand: dict | None, chart_id: str | None) -> dict | None:
             raise ContractError("invalid_input", t("A drawing operand names its drawingId"))
         return {"kind": "drawing", "chartId": chart, "drawingId": operand["drawingId"]}
     ref = indicator_ref(operand, app.catalog)
+    if is_derived_indicator(ref):
+        if kind == "alertcondition":
+            raise ContractError("invalid_input", t("External data indicators support numeric conditions, not alertcondition"))
+        output = operand.get("output") or "value"
+        if output != "value":
+            raise ContractError(
+                "invalid_input",
+                t("External data indicator {name} produces output 'value', not '{output}'", name=ref["id"], output=output),
+            )
+        return {"kind": "indicator", "definition": ref, "params": operand.get("params", {}), "output": output}
     if kind == "alertcondition":
         if not operand.get("condition"):
             raise ContractError("invalid_input", t("An alertcondition operand names its condition"))

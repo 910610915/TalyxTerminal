@@ -302,6 +302,12 @@ class CreateModuleInput(Model):
     name: str = Field(min_length=1, max_length=80)
     moduleId: str | None = Field(None, pattern=r"^[a-z][a-z0-9_]{0,63}$")
     """Defaults to the name in lowercase with underscores."""
+    templateProvider: str | None = Field(None, min_length=1, max_length=140)
+    """Template provider: 'developer' (default) or '<moduleId>:<supportId>' from developer.portal.read."""
+    templateId: str | None = Field(None, min_length=1, max_length=64)
+    """Template identifier (e.g. 'panel_module', 'backend_module', or a module-contributed templateId)."""
+    author: str | None = Field(None, min_length=1, max_length=80)
+    """Optional author name written into talyx.module.json."""
 
 
 class CreatedModule(Model):
@@ -310,6 +316,28 @@ class CreatedModule(Model):
     name: str
     rootUri: str
     directory: str
+    openFile: str = "backend/entry.py"
+
+
+class PackageModuleInput(Model):
+    projectId: str
+    outputPath: str | None = Field(None, min_length=1, max_length=1000)
+    """Optional absolute output .zip path; defaults to <project>/dist/<moduleId>-<version>.zip."""
+
+
+class PackagedFile(Model):
+    path: str
+    bytes: int
+    sha256: str
+
+
+class PackagedModule(Model):
+    moduleId: str
+    name: str
+    version: str
+    file: PackagedFile
+    filesCount: int
+    warnings: list[str]
 
 
 class DocumentChanged(Model):
@@ -335,13 +363,34 @@ class Documentation(Model):
     source: Source
 
 
+class CreationEntryDescriptor(Model):
+    """A code or script authoring entry a module contributes to Developer's entry portal."""
+    id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]{0,63}$")
+    title: str = Field(min_length=1, max_length=120)
+    help: str = Field(min_length=1, max_length=300)
+    category: Literal["indicator", "strategy", "screener", "script", "other"] = "script"
+    icon: str | None = None
+
+
+class ModuleTemplateDescriptor(Model):
+    """A starter TALYX module template a module contributes to Developer's entry portal."""
+    templateId: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]{0,63}$")
+    title: str = Field(min_length=1, max_length=120)
+    help: str = Field(min_length=1, max_length=300)
+    category: Literal["data_source", "module", "other"] = "module"
+    icon: str | None = None
+
+
 class DevelopmentSupport(Model):
-    """A module's help for documents it knows: guides and examples listed in Developer's Help, and (``language``) the
-    Python a file is analysed against."""
+    """A module's help for documents it knows: guides and examples listed in Developer's Help,
+    (``language``) the Python a file is analysed against, (``entry``) code/script authoring entries,
+    and (``template``) standalone TALYX module templates."""
     name: str
-    capabilities: list[Literal["language"]] = []
+    capabilities: list[Literal["language", "entry", "template"]] = []
     appliesTo: AppliesTo = AppliesTo()
     documentation: list[Documentation] = []
+    entries: list[CreationEntryDescriptor] = []
+    templates: list[ModuleTemplateDescriptor] = []
 
 
 class DocumentSourceDescriptor(Model):
@@ -488,3 +537,75 @@ class RemoveProjectInput(ProjectId):
 class RemovedProject(ProjectId):
     mode: Literal["forget", "trash"]
     removed: bool
+
+
+class PortalTemplate(Model):
+    provider: str
+    moduleId: str
+    supportId: str
+    templateId: str
+    title: str
+    help: str
+    category: Literal["data_source", "module", "other"]
+    icon: str | None = None
+
+
+class PortalEntry(Model):
+    provider: str
+    moduleId: str
+    supportId: str
+    entryId: str
+    title: str
+    help: str
+    category: Literal["indicator", "strategy", "screener", "script", "other"]
+    icon: str | None = None
+
+
+class PortalLocalProject(Model):
+    projectId: str | None = None
+    name: str
+    root: str
+    rootUri: str
+    status: Literal["available", "unavailable", "replaced", "reference"]
+    lastOpened: str | None = None
+    moduleId: str | None = None
+    moduleName: str | None = None
+    moduleVersion: str | None = None
+    installedInModulesDir: bool = False
+    runtime: RuntimeState | None = None
+
+
+class PortalExternalModule(Model):
+    moduleId: str
+    name: str
+    version: str
+    description: str
+    enabled: bool
+    state: str
+    problem: str | None = None
+    sourceType: Literal["local", "github"] | None = None
+    repo: str | None = None
+
+
+class PortalData(Model):
+    templates: list[PortalTemplate]
+    entries: list[PortalEntry]
+    projects: list[PortalLocalProject]
+    externalModules: list[PortalExternalModule]
+
+
+class OpenEntryInput(Model):
+    moduleId: str = Field(min_length=1, max_length=64)
+    supportId: str = Field(min_length=1, max_length=64)
+    entryId: str = Field(min_length=1, max_length=64)
+
+
+class OpenTargetRef(Model):
+    module: str
+    panelType: str
+    objectId: str
+
+
+class OpenedEntry(Model):
+    openTarget: OpenTargetRef | None = None
+    documentSource: Source | None = None

@@ -29,7 +29,15 @@ class SourceLanguage:
         return False
 
     async def invoke(self, request, call):
-        if request["capability"] != "language":
+        capability = request.get("capability")
+        if capability == "entry":
+            if request.get("command") != "open":
+                raise ContractError("invalid_input", t("Unsupported Quant development support command."))
+            entry_id = (request.get("target") or {}).get("entryId")
+            if entry_id != "research_code":
+                raise ContractError("not_found", t("Unknown Quant creation entry."))
+            return {"openTarget": {"module": "quant", "panelType": "workspace", "objectId": "objects"}}
+        if capability != "language":
             raise ContractError("unknown_capability", t("Quant provides only editing language for its own code folders."))
         project, document = request.get("project") or {}, request.get("document") or {}
         root = project.get("root") or project.get("rootPath") or project.get("rootUri") or (document.get("context") or {}).get("rootUri")

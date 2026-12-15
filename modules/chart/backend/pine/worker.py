@@ -47,6 +47,7 @@ from pynecore.types.ohlcv import OHLCV  # noqa: E402
 from talyx_sdk.atomic import write_text_atomic  # noqa: E402
 
 from modules.chart.backend.pine import intrabars, visible  # noqa: E402
+from modules.chart.backend.pine import signals as pine_signals  # noqa: E402
 from modules.chart.backend.pine.feed import (  # noqa: E402
     TalyxFeed,
     TalyxFeedConfig,
@@ -89,9 +90,23 @@ def install_inputs() -> None:
         script.inputs[_id].input_type = "time"
         return value
 
+    def signal_channel(cls, defval: str = "", title: str | None = None,
+                       tooltip: str | None = None, inline: str | None = None,
+                       group: str | None = None, confirm: bool | None = False,
+                       display=None, active: bool | None = None, *, _id: str = "", **__) -> str:
+        raw_default = "" if defval is None else str(defval)
+        if _id in script._old_input_values:
+            raw_override = script._old_input_values[_id]
+            script._old_input_values[_id] = "" if raw_override is None else str(raw_override)
+        value = cls.string(raw_default, title, tooltip=tooltip, inline=inline, group=group,
+                           confirm=confirm, display=display, _id=_id)
+        script.inputs[_id].input_type = "signal_channel"
+        return value
+
     script._Input.__call__ = call_
     script._Input.color = classmethod(color)
     script._Input.time = classmethod(time_)
+    script._Input.signal_channel = classmethod(signal_channel)
 
 
 def install_pynecore_fixes() -> None:
@@ -112,11 +127,12 @@ def install_pynecore_fixes() -> None:
 
 install_inputs()  # at import too: the security children run the script's inputs as well
 install_pynecore_fixes()
+pine_signals.install()
 
 _out = threading.Lock()
 _imports = threading.Lock()
 _owner_lock = threading.Lock()
-_active_owner: tuple[str, int] | None = None
+_active_owner: tuple[str, int, int] | None = None
 _forming_lock = threading.Lock()
 _forming_io_locks: dict[str, threading.Lock] = {}
 # key -> (path, row_or_none, dirty, monotonic_version)
@@ -177,7 +193,7 @@ def emit(message: dict, instance: Instance | None = None) -> None:
 
 def _clear_active_owner(instance: Instance) -> None:
     global _active_owner
-    owner = (instance.instance_id, instance.generation)
+    owner = (instance.instance_id, instance.generation, id(instance))
     with _owner_lock:
         if _active_owner == owner:
             _active_owner = None
@@ -194,7 +210,7 @@ def _install_running_tracker() -> None:
         if len(runner_context._stack) == 1:
             thread = threading.current_thread()
             if isinstance(thread, Instance) and not thread.stopped:
-                owner = (thread.instance_id, thread.generation)
+                owner = (thread.instance_id, thread.generation, id(thread))
                 changed = False
                 with _owner_lock:
                     if _active_owner != owner:
@@ -477,6 +493,35 @@ def _format_script_error(error: BaseException, path: Path, root: Path | None) ->
     return msg[:2000], line_no, rel_file
 
 
+def _merge_signal_payloads(
+    prev_data: dict | None,
+    prev_delta: bool,
+    next_data: dict | None,
+    next_delta: bool,
+) -> tuple[dict | None, bool]:
+    """Coalesce two queued ``signal_forming`` payloads without dropping delta events or metadata."""
+    if not next_delta:
+        return next_data, False
+    if prev_data is None:
+        return next_data, next_delta
+    if next_data is None:
+        return prev_data, prev_delta
+    merged_events: dict[str, list] = {}
+    for ch, items in (prev_data.get("events") or {}).items():
+        if isinstance(items, list):
+            merged_events[str(ch)] = list(items)
+    for ch, items in (next_data.get("events") or {}).items():
+        if isinstance(items, list):
+            merged_events.setdefault(str(ch), []).extend(items)
+    merged: dict = {"events": merged_events}
+    for key in ("status", "channelNames", "aliases"):
+        prev_map = prev_data.get(key)
+        next_map = next_data.get(key)
+        if isinstance(prev_map, dict) or isinstance(next_map, dict):
+            merged[key] = {**(prev_map or {}), **(next_map or {})}
+    return merged, prev_delta
+
+
 class Series:
     def __init__(self, syminfo: dict, bars: dict, replay: bool = False):
         self.syminfo = syminfo
@@ -490,8 +535,9 @@ class Series:
 
 class Instance(threading.Thread):
     def __init__(self, instance_id: str, generation: int, series: Series, path: Path, root: Path | None,
-                 params: dict):
+                 params: dict, *, signals_data: dict | None = None):
         super().__init__(daemon=True, name=instance_id)
+        self.raw_params = dict(params)
         params = dict(params)
         view = params.pop(visible.VIEW, None)  # the chart's visible range, for a script that reads it
         self.instance_id, self.generation, self.series, self.path, self.root, self.params = \
@@ -501,12 +547,15 @@ class Instance(threading.Thread):
         self.history = list(series.bars)
         self.forming = series.forming  # the real-time bar the run starts with, if the market is open
         self.forming_seq = series.forming_seq
-        self.range = None if view is None else visible.Range(
-            view, [bar["time"] for bar in [*self.history, *([self.forming] if self.forming else [])]])
+        bar_opens = [bar["time"] for bar in [*self.history, *([self.forming] if self.forming else [])]]
+        self.range = None if view is None else visible.Range(view, bar_opens)
+        self.signals_data = signals_data
+        self.signal_ctx = pine_signals.SignalContext(signals_data, bar_opens)
         self.rows: list[dict] = []
         self.colors: list[dict] = []
         self.times: list[int] = []
         self.drawings = None
+        self.overlay = False
         self.behind_chart = True  # Pine's default for indicator() and strategy()
         self.no_scale = False  # indicator(scale=scale.none): its own scale, not shown
         self.format = "inherit"  # the script's indicator(format=...), which plots without their own take
@@ -535,6 +584,7 @@ class Instance(threading.Thread):
             record["format"] = self.format
         if record.get("precision") is None and self.precision is not None:
             record["precision"] = self.precision
+        record["overlay"] = bool(self.overlay or record.get("force_overlay"))
         return record
 
     def columns(self, op: str) -> dict:
@@ -544,6 +594,7 @@ class Instance(threading.Thread):
                    "values": {key: [row.get(key) for row in self.rows] for key in keys},
                    "colors": {key: [row.get(key) for row in self.colors] for key in channels}}
         if op == "replace":
+            message["overlay"] = self.overlay
             message["behindChart"] = self.behind_chart
             message["noScale"] = self.no_scale
         if op == "replace" or lib._plot_meta_new:
@@ -566,6 +617,7 @@ class Instance(threading.Thread):
         (no run-state swap per bar), then lets the other instances take a turn, so a new window
         delays live rows elsewhere by one slice at most. Live bars release it after each bar."""
         held, until = False, 0.0
+        last_history_time = self.history[-1]["time"] if self.history else None
         try:
             for bar in self.history:
                 if self.stopped:
@@ -582,6 +634,8 @@ class Instance(threading.Thread):
         finally:
             if held:
                 runner_context.release()
+        if last_history_time is not None:
+            self.signal_ctx.mark_closed(last_history_time)
         self.history = None
         LIVE.add(self)
         yield LIVE_TRANSITION
@@ -613,8 +667,18 @@ class Instance(threading.Thread):
             item = self._pop()
             if item is _STOP:
                 return
+            if item[0] == "signal_stage":
+                self.signal_ctx.merge_delta(item[1])
+                continue
             if item[0] == "batch":
                 rows = item[1]
+                if rows:
+                    if self.signal_ctx.append_bar(rows[0]["time"]):
+                        emit({"id": self.instance_id, "op": "needs_restart", "reason": "signal_reattribution"}, self)
+                        _clear_active_owner(self)
+                        return
+                    for row in rows[1:]:
+                        self.signal_ctx.append_bar(row["time"])
                 _flush_forming(self.needs)
                 held, until = False, 0.0
                 try:
@@ -635,8 +699,38 @@ class Instance(threading.Thread):
                 finally:
                     if held:
                         runner_context.release()
+                if rows:
+                    self.signal_ctx.mark_closed(rows[-1]["time"])
                 with runner_context.inside(self.context):
                     message = self.columns("append")
+                emit(message, self)
+                _clear_active_owner(self)
+                self.done += 1
+                continue
+            if item[0] == "signal_forming":
+                _, bar, seq, updated_signals, is_delta, skipped = item
+                if is_delta:
+                    self.signal_ctx.merge_delta(updated_signals)
+                else:
+                    self.signals_data = updated_signals
+                    self.signal_ctx.update(updated_signals)
+                _flush_forming(self.needs)
+                if self.range is not None:
+                    self.range.bar(bar["time"])
+                if self.signal_ctx.append_bar(bar["time"]):
+                    emit({"id": self.instance_id, "op": "needs_restart", "reason": "signal_reattribution"}, self)
+                    _clear_active_owner(self)
+                    return
+                intrabars.closing(bar["time"], bar["closeTime"])
+                yield candle(bar, False)
+                with runner_context.inside(self.context):
+                    self.times.append(bar["time"])
+                    self.read_row(lib._plot_data)
+                    message = self.columns("update")
+                    if seq is not None:
+                        message["seq"] = seq
+                    if skipped:
+                        message["skipped"] = skipped
                 emit(message, self)
                 _clear_active_owner(self)
                 self.done += 1
@@ -645,8 +739,14 @@ class Instance(threading.Thread):
             _flush_forming(self.needs)
             if self.range is not None:
                 self.range.bar(bar["time"])
+            if self.signal_ctx.append_bar(bar["time"]):
+                emit({"id": self.instance_id, "op": "needs_restart", "reason": "signal_reattribution"}, self)
+                _clear_active_owner(self)
+                return
             intrabars.closing(bar["time"], bar["closeTime"])
             yield candle(bar, closed)
+            if closed:
+                self.signal_ctx.mark_closed(bar["time"])
             with runner_context.inside(self.context):
                 if not closed:
                     self.times.append(bar["time"])
@@ -663,13 +763,51 @@ class Instance(threading.Thread):
     def push(self, bar: dict, closed: bool, seq: int | None) -> None:
         """Enqueue a live bar or forming tick, coalescing consecutive pending forming ticks in O(1)."""
         with self._q_cond:
-            if not closed and self._q and self._q[-1] is not _STOP and self._q[-1][0] != "batch" and not self._q[-1][1]:
+            if (
+                not closed
+                and self._q
+                and self._q[-1] is not _STOP
+                and self._q[-1][0] not in ("batch", "signal_forming", "signal_stage")
+                and not self._q[-1][1]
+            ):
                 _, _, prev_seq, prev_skipped = self._q[-1]
                 next_seq = seq if seq is not None else prev_seq
                 self._q[-1] = (bar, False, next_seq, prev_skipped + 1)
             else:
                 self._q.append((bar, closed, seq, 0))
                 self.queued += 1
+            self._q_cond.notify()
+
+    def push_signal_forming(
+        self,
+        bar: dict,
+        seq: int | None,
+        updated_signals: dict | None,
+        *,
+        delta: bool = False,
+    ) -> None:
+        """Enqueue a targeted forming-bar recompute, coalescing consecutive pending signal updates."""
+        with self._q_cond:
+            if (
+                self._q
+                and self._q[-1] is not _STOP
+                and self._q[-1][0] == "signal_forming"
+            ):
+                _, _, prev_seq, prev_signals, prev_delta, prev_skipped = self._q[-1]
+                merged_signals, merged_delta = _merge_signal_payloads(
+                    prev_signals, prev_delta, updated_signals, delta,
+                )
+                next_seq = seq if seq is not None else prev_seq
+                self._q[-1] = ("signal_forming", bar, next_seq, merged_signals, merged_delta, prev_skipped + 1)
+            else:
+                self._q.append(("signal_forming", bar, seq, updated_signals, delta, 0))
+                self.queued += 1
+            self._q_cond.notify()
+
+    def push_signal_stage(self, delta_signals: dict | None) -> None:
+        """Stage incremental signals before upcoming replay bar(s) without running a bar step."""
+        with self._q_cond:
+            self._q.append(("signal_stage", delta_signals))
             self._q_cond.notify()
 
     def push_batch(self, bars: list[dict]) -> None:
@@ -714,6 +852,7 @@ class Instance(threading.Thread):
                         "last_bar_index": len(self.history) - (0 if self.forming else 1)}
             intrabars.serve(provider)
             visible.use(self.range)
+            pine_signals.use(self.signal_ctx)
             with isolated(self.root):
                 # Children warm up over the chart's whole window, not PyneCore's default 500 bars.
                 start = datetime.fromtimestamp(self.history[0]["time"] / 1000, UTC).replace(tzinfo=None) \
@@ -721,6 +860,7 @@ class Instance(threading.Thread):
                 runner = ScriptRunner(self.path, bars, syminfo, inputs=self.params, live=True,
                                       lossless_prices=True, lossless_volume=True, chart_provider_name="talyx",
                                       chart_provider_instance=provider, time_from=start, **last)
+                self.overlay = bool(runner.script.overlay)
                 self.behind_chart = bool(runner.script.behind_chart)
                 self.no_scale = runner.script.scale is lib.scale.none
                 self.format = str(runner.script.format)
@@ -753,6 +893,7 @@ class Instance(threading.Thread):
                   **({"series": error.series} if isinstance(error, MissingData) and error.series else {})}, self)
         finally:
             bars.close()  # here, not when the collector gets to it in another thread: a run that stopped holds no lock
+            pine_signals.use(None)
             _clear_active_owner(self)
             LIVE.discard(self)
 
@@ -985,6 +1126,7 @@ def smoke(path: Path, root: Path | None) -> dict:
     )
     bars_gen = synth_bars()
     visible.use(visible.Range({"bars": SMOKE_BARS + 1}, [*times, forming_ts]))
+    pine_signals.use(pine_signals.SignalContext({}, [*times, forming_ts]))
     thread = threading.current_thread()
     previous_need = getattr(thread, "need", None)
     try:
@@ -1070,6 +1212,7 @@ def smoke(path: Path, root: Path | None) -> dict:
         bars_gen.close()
         intrabars.serve(None)
         visible.use(None)
+        pine_signals.use(None)
 
 
 def main() -> None:
@@ -1083,6 +1226,7 @@ def main() -> None:
     lib.alertcondition = alertcondition  # before any script imports it
     visible.install()
     intrabars.install()
+    pine_signals.install()
     _install_running_tracker()
     FEEDS = Path(sys.argv[1])
     shutil.rmtree(FEEDS, ignore_errors=True)  # an earlier process's feeds: this one is handed each again
@@ -1118,9 +1262,36 @@ def main() -> None:
                 old.stop()
             root = Path(message["root"]).resolve() if message["root"] else None
             target = series[message["series"]]
-            instance = Instance(message["id"], message["run"], target, Path(message["path"]), root, message["params"])
+            instance = Instance(
+                message["id"], message["run"], target, Path(message["path"]), root, message["params"],
+                signals_data=message.get("signals"),
+            )
             target.instances[instance.instance_id] = instances[instance.instance_id] = instance
             instance.start()
+        elif op == "signal_update":
+            instance = instances.get(message["id"])
+            if instance is not None and not instance.stopped:
+                updated_signals = message.get("signals")
+                if message.get("stage"):
+                    instance.push_signal_stage(updated_signals)
+                else:
+                    event_time = message.get("eventTime")
+                    target = instance.series
+                    can_forming = (
+                        target.forming is not None
+                        and event_time is not None
+                        and event_time >= target.forming["time"]
+                    )
+                    if can_forming:
+                        instance.push_signal_forming(
+                            target.forming,
+                            target.forming_seq,
+                            updated_signals,
+                            delta=bool(message.get("delta")),
+                        )
+                    else:
+                        emit({"id": instance.instance_id, "op": "needs_restart", "reason": "forming_gone"}, instance)
+                        instance.stop()
         elif op == "bar":
             target = series[message["series"]]
             bar, closed, seq = message["bar"], message["closed"], message.get("seq")

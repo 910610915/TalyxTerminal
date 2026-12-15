@@ -36,12 +36,18 @@ class Tasks:
         self.tasks: dict[str, dict] = {}
         self.ended: dict[str, float] = {}       # task id -> when it ended, oldest first
 
-    def start(self, caller: dict, action: str) -> dict:
-        if caller["origin"] != "module" or not action.startswith(caller["module"] + "."):
-            raise ContractError("permission_denied", t("Only a module's SDK records its own tasks"))
+    def start(self, caller: dict, action: str, *, owner: str | None = None) -> dict:
+        if owner == "platform":
+            if not action.startswith("platform."):
+                raise ContractError("permission_denied", t("Platform tasks must start with platform."))
+            module_owner = "platform"
+        else:
+            if caller["origin"] != "module" or not action.startswith(caller["module"] + "."):
+                raise ContractError("permission_denied", t("Only a module's SDK records its own tasks"))
+            module_owner = caller["module"]
         self._forget()
         task_id = "t_" + secrets.token_hex(8)
-        self.tasks[task_id] = {"taskId": task_id, "action": action, "module": caller["module"],
+        self.tasks[task_id] = {"taskId": task_id, "action": action, "module": module_owner,
                                "workspaceId": caller.get("workspaceId"), "state": "running", "progress": None,
                                "result": None, "error": None}
         return {"taskId": task_id}

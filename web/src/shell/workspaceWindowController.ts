@@ -214,8 +214,8 @@ export class WorkspaceWindowController {
   }
 
   private broadcastRequest(id: string, request: FrameRequest): Promise<boolean> {
-    const nonBlocking = request.workspaceAction === "status" || request.flush === true;
-    const timeoutMs = request.workspaceAction === "save" ? this.timeouts.saveMs : this.timeouts.remoteMs;
+    const nonBlocking = request.workspaceAction === "status" || request.workspaceAction === "save-derived" || request.flush === true;
+    const timeoutMs = request.workspaceAction === "save" || request.workspaceAction === "save-derived" ? this.timeouts.saveMs : this.timeouts.remoteMs;
     return new Promise<boolean>((resolve, reject) => {
       const requestId = crypto.randomUUID();
       const finish = () => {
@@ -239,7 +239,7 @@ export class WorkspaceWindowController {
 
   /** Asks the frame of a workspace this window holds; answers whether it has unsaved changes. */
   private async reveal(id: string, request: FrameRequest): Promise<boolean> {
-    const nonBlocking = request.workspaceAction === "status" || request.flush === true;
+    const nonBlocking = request.workspaceAction === "status" || request.workspaceAction === "save-derived" || request.flush === true;
     const fallbackStatus = () => (request.workspaceAction === "status" ? this.knownUnsaved(id) : false);
     if (!this.readyFrames.has(id)) {
       try {
@@ -255,7 +255,7 @@ export class WorkspaceWindowController {
       throw new Error(t("Workspace frame is unavailable."));
     }
     const requestId = crypto.randomUUID();
-    const timeoutMs = request.workspaceAction === "save" ? this.timeouts.saveMs : this.timeouts.replyMs;
+    const timeoutMs = request.workspaceAction === "save" || request.workspaceAction === "save-derived" ? this.timeouts.saveMs : this.timeouts.replyMs;
     return new Promise<boolean>((resolve, reject) => {
       const finish = () => {
         clearTimeout(timer);
@@ -285,7 +285,7 @@ export class WorkspaceWindowController {
     const claimIfUnowned = options?.claimIfUnowned ?? true;
     if (!claimIfUnowned) {
       if (request.workspaceAction === "status") return this.knownUnsaved(id);
-      if (request.flush) return false;
+      if (request.flush || request.workspaceAction === "save-derived") return false;
     }
     await this.claim(id);
     if (this.releases.has(id)) return this.reveal(id, request);
@@ -436,6 +436,13 @@ export class WorkspaceWindowController {
       if (command.kind === "ready" || command.kind === "failed" || command.kind === "dirty") {
         try { this.post(event.source as Window, { requestId, opened: this.handleNotification(command) }); }
         catch (reason) { this.fail(reason); this.post(event.source as Window, { requestId, error: reason instanceof Error ? reason.message : String(reason) }); }
+        return;
+      }
+      if (command.kind === "list") {
+        void this.refresh().then(
+          opened => this.post(event.source as Window, { requestId, opened }),
+          reason => { this.fail(reason); this.post(event.source as Window, { requestId, error: reason instanceof Error ? reason.message : String(reason) }); },
+        );
         return;
       }
       this.tail = this.tail.then(async () => {

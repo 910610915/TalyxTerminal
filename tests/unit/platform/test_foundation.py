@@ -275,10 +275,10 @@ def test_platform_endpoint_effects_on_output_error_and_cancel(tmp_path):
             return {}
 
         platform_decl.module.actions["__test_bad_output"] = SimpleNamespace(
-            input=dict, output=dict[str, int], handler=bad_output_handler
+            input=dict, output=dict[str, int], handler=bad_output_handler, task=False
         )
         platform_decl.module.actions["__test_cancel_me"] = SimpleNamespace(
-            input=dict, output=dict, handler=slow_handler
+            input=dict, output=dict, handler=slow_handler, task=False
         )
         try:
             await endpoint._call(

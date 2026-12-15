@@ -41,6 +41,9 @@ class History:
     # ``fetched_start`` is the earliest instant completely covered so callers commit ``[fetched_start, end)``
     # and continue backward up to ``fetched_start``.
     fetched_start: int | None = None
+    # Trading spans absent from a lazy-syncing source's answer (e.g. MT5 copy_rates_range): not marked
+    # "have" immediately; rechecked with short cooldown up to a strict cap, then confirmed "none".
+    partial_holes: list[tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -249,7 +252,7 @@ def coverage(rows: list[dict], *, concurrency: int, rpm: int | None, plan: str |
 def row(scope: dict, kind: str, periods: list[tuple] = (), *, live: str = "none",
         live_limit: int | None = None, publish_delay: str | None = None, history_role: str = "bulk",
         delisted: bool = False, point_in_time: bool = False, live_periods: list[str] | None = None,
-        price_bases: list[str] | None = None) -> dict:
+        price_bases: list[str] | None = None, metrics: list[dict] | None = None) -> dict:
     """A coverage row; each period is (timeframe, depth, request rows[, more period fields: archives, basisRows])."""
     value = {"scope": scope, "kind": kind,
              "periods": [{"timeframe": tf, "depth": depth, **({"requestRows": rows} if rows else {}), **dict(*more)}
@@ -260,6 +263,8 @@ def row(scope: dict, kind: str, periods: list[tuple] = (), *, live: str = "none"
         value["livePeriods"] = list(live_periods)
     if price_bases is not None:
         value["priceBases"] = list(price_bases)
+    if metrics is not None:
+        value["metrics"] = list(metrics)
     return value
 
 

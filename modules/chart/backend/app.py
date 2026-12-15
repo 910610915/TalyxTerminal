@@ -26,6 +26,7 @@ from .flows import ChartFlow
 from .marketdata import Market
 from .pine.engine import PineEngine
 from .pine.indicators import Catalog, Indicators, Pins
+from .signals import SignalHub
 from .store import Store
 from .watchlists import Watchlists
 from .wire import AlertDefaults
@@ -43,6 +44,7 @@ class ChartApp:
         self.market = Market(ctx)
         self.hub = Hub(self.market)
         self.engine = PineEngine(data / "logs")
+        self.signals = SignalHub(ctx)
         self.catalog = Catalog(self.engine, user_indicators)
         self.indicators = Indicators(self.engine, self.catalog, self.hub)
         self.workspaces = Workspaces(self.snapshot)
@@ -179,7 +181,7 @@ class ChartApp:
         return flows[-1]
 
     async def chart_stream(self, workspace: str, chart_id: str):
-        flow = ChartFlow(self.charts, self.hub, self.indicators, workspace, chart_id)
+        flow = ChartFlow(self.charts, self.hub, self.indicators, workspace, chart_id, signals=self.signals)
         flow.start()
         self.flows.setdefault((workspace, chart_id), []).append(flow)
 
@@ -450,6 +452,10 @@ class ChartApp:
         self.notify_indicators_changed()
         return {}
 
+    async def modules_changed(self) -> None:
+        """Re-evaluate active native derived-value streams when modules change."""
+        await self.indicators.derived.on_modules_changed()
+
     def handlers(self) -> dict:
         return {"/layers/history": self.layer_history, "/layers/stored": self.stored_layer, "/layers/file": self.file_layer,
                 "/charts/open": self.open_chart, "/charts/adopt": self.adopt, "/charts/create": self.create_chart, "/charts/commit": self.commit,
@@ -539,6 +545,8 @@ class ChartApp:
             self.migration_task.cancel()
             await asyncio.gather(self.migration_task, return_exceptions=True)
         await self.alerts.close()
+        await self.indicators.derived.close()
+        await self.signals.close()
         self.sound_player.close()
         await self.watchlists.close()
         await self.hub.close()

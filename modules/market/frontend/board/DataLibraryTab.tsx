@@ -86,7 +86,11 @@ export function DataLibraryTab({
       list.push({
         id: ds.id,
         venue: ds.dataset,
-        kindLabel: datasetKindLabel(ds.kind, ds.timeframe, dsAny.priceBasis),
+        kindLabel: datasetKindLabel(ds.kind, ds.timeframe, dsAny.priceBasis, {
+          provider: ds.provider,
+          key: ds.key,
+          metricLabel: ds.metricLabel,
+        }),
         instruments: ds.instruments,
         rows: ds.rows,
         bytes: ds.bytes,

@@ -13,7 +13,75 @@ import { Avatar } from "./Avatar";
 import { BotPicker, LookPicker } from "./Create";
 import { WakeIcon, wakeText } from "./wake";
 import { displayTime } from "./model";
-import type { Bot, Effect, ExperienceMode, Group, Outcome, Routine } from "./model";
+import type { Bot, Effect, EventSourceChoice, ExperienceMode, Group, Outcome, Routine, Run, SignalChannelChoice } from "./model";
+
+function schemaHasProperty(schema: Record<string, unknown> | undefined, prop: string): boolean {
+  if (!schema) return false;
+  const direct = schema.properties as Record<string, unknown> | undefined;
+  if (direct && prop in direct) return true;
+  const ref = typeof schema.$ref === "string" ? schema.$ref : null;
+  const defs = schema.$defs as Record<string, Record<string, unknown>> | undefined;
+  if (ref && ref.startsWith("#/$defs/") && defs) {
+    const target = defs[ref.slice("#/$defs/".length)];
+    const refProps = target?.properties as Record<string, unknown> | undefined;
+    if (refProps && prop in refProps) return true;
+  }
+  return false;
+}
+
+function usesSignalChannel(sourceId: string, sourceMeta?: EventSourceChoice, params?: Record<string, unknown>): boolean {
+  return sourceId === "platform.signals.events"
+    || Boolean(params && "channelId" in params)
+    || schemaHasProperty(sourceMeta?.params, "channelId");
+}
+
+function formatEventWhen(sourceId: string, sourceMeta: EventSourceChoice | undefined, channelId: string, channels: SignalChannelChoice[]): string {
+  const base = sourceMeta?.label || (sourceId === "platform.signals.events" ? t("External signal") : sourceId);
+  if (!usesSignalChannel(sourceId, sourceMeta)) return base;
+  if (!channelId) return `${base} · ${t("All enabled channels")}`;
+  const found = channels.find(ch => ch.channelId === channelId);
+  return found ? `${base} · ${found.name}` : base;
+}
+
+export function signalChannelOptionLabel(ch: SignalChannelChoice): string {
+  if (!ch.enabled) return t("{name} (disabled)", { name: ch.name });
+  if (ch.state === "error") return t("{name} (error)", { name: ch.name });
+  if (ch.state === "reconnecting") return t("{name} (reconnecting)", { name: ch.name });
+  return ch.name;
+}
+
+/** Filter a bot's runs for a single routine: match by stable routineId first, falling back to routine name only for legacy wakes lacking routineId. */
+export function routineRuns(runs: Run[], routine: Pick<Routine, "id" | "name">): Run[] {
+  return runs.filter(run => {
+    const wake = run.wake;
+    if ("routineId" in wake && wake.routineId) return wake.routineId === routine.id;
+    return "routine" in wake && wake.routine === routine.name;
+  });
+}
+
+/** Resolve live channel display name for signal-triggered routines so renames reflect immediately everywhere. */
+export function displayRoutineWhen(
+  routine: Routine,
+  sources: EventSourceChoice[],
+  signalChannels: SignalChannelChoice[],
+): string[] {
+  if (routine.kind !== "event") return routine.when;
+  const sourceId = routine.source ?? "";
+  const sourceMeta = sources.find(item => item.id === sourceId);
+  if (!usesSignalChannel(sourceId, sourceMeta, routine.params)) return routine.when;
+  const cid = typeof routine.params?.channelId === "string" ? routine.params.channelId : "";
+  if (!cid) return routine.when;
+  const live = signalChannels.find(ch => ch.channelId === cid);
+  const liveName = live?.name
+    || routine.channelName
+    || (routine.sourceLabel && routine.sourceLabel !== t("External signal") && routine.sourceLabel !== "External signal"
+      ? routine.sourceLabel
+      : "");
+  if (!liveName) return routine.when;
+  const base = sourceMeta?.label || t("External signal");
+  const suffix = routine.when[0]?.includes(t("Trigger unavailable")) ? ` · ${t("Trigger unavailable")}` : "";
+  return [`${base} · ${liveName}${suffix}`];
+}
 
 /* The rail beside a bot's chat, copied from Grok Bot's: a stack of quiet
    sections (Routines with "+") and pages with a back arrow (Settings, a
@@ -58,7 +126,7 @@ export function Rail({ page, bot, group, bots, onPage, onBot, onGroup, onPrefill
   const title = { overview: "", settings: t("Settings"), routine: t("Routine"), allowed: t("Always allowed"), runs: t("Runs") }[page.kind];
   const drag = useDragWidth("bot-rail", 260, 560);
   const routineItem = page.kind === "routine" && subject ? subject.routines.find(item => item.id === page.routine) ?? null : null;
-  return <aside className="bot-rail" aria-label={t("Details")} style={{width:drag.width ?? undefined}}>
+  return <aside className="bot-rail" aria-label={t("Details")} style={drag.style("--bot-rail-width")}>
     <DragEdge side="left" label={t("Resize the details")} drag={drag} />
     {back && <div className="bot-rail-head">
       <TxIconButton size="sm" icon="arrow-left" label={t("Back")} onClick={() => onPage(page.kind === "runs" || page.kind === "routine" || (page.kind === "settings" && group) ? { kind: "overview" } : back)} />
@@ -86,6 +154,10 @@ function Section({ title, action, children }: { title: string; action?: ReactNod
 }
 
 function Overview({ bot, onPage, onBot, onPrefill }: { bot: Bot; onPage: (page: RailPage) => void; onBot: (change: Partial<Bot>) => void; onPrefill: (text: string) => void }) {
+  const [creating, setCreating] = useState(false);
+  const { library } = useRailActions();
+  const sources = library.eventSources ?? [];
+  const signalChannels = library.signalChannels ?? [];
   return <>
     {bot.state === "unavailable" && <div className="bot-unavailable-banner" role="status">
       <TxIcon name="alert" />
@@ -95,20 +167,29 @@ function Overview({ bot, onPage, onBot, onPrefill }: { bot: Bot; onPage: (page: 
     <TxButton variant="row" className="bot-line bot-settings-link" onClick={() => onPage({ kind: "settings", bot: bot.id })}>
       <TxIcon name="settings" /><span className="bot-line-copy"><span className="bot-line-title">{t("Settings")}</span>
         <span className="bot-line-sub">{bot.duty || t("No duty yet")}</span></span><TxIcon name="chevron" /></TxButton>
-    <Section title={t("Routines")} action={<TxIconButton size="sm" icon="plus" label={t("New routine")} onClick={() => onPrefill(t("Set up a routine to "))} />}>
+    <Section title={t("Routines")} action={<TxIconButton size="sm" icon="plus" label={t("New routine")} onClick={() => setCreating(true)} />}>
       {bot.routines.length === 0 && <p className="bot-rail-none">{t("No routines")}</p>}
       {/* Grok Bot's routine rows: a switch on each, "Paused" when off */}
-      {bot.routines.map(routine => <div key={routine.id} className="bot-routine-row" data-off={!routine.active || bot.state === "paused" || undefined}>
-        <TxButton variant="row" className="bot-line" onClick={() => onPage({ kind: "routine", bot: bot.id, routine: routine.id })}>
-          <TxIcon name={routine.kind === "schedule" ? "clock" : "bolt"} />
-          <span className="bot-line-copy"><span className="bot-line-title">{routine.name}</span>
-            <span className="bot-line-sub">{!routine.active ? t("Paused") : bot.state === "paused" ? t("Paused with the bot") : routine.when[0]}</span></span>
-        </TxButton>
-        {/* While the bot is paused its routines are held too: the switch shows them off and waits for Resume */}
-        <TxSwitch hideLabel label={t("{name} on", { name: routine.name })} checked={routine.active && bot.state !== "paused"} disabled={bot.state === "paused"}
-          onCheckedChange={active => onBot({ routines: bot.routines.map(item => item.id === routine.id ? { ...item, active } : item) })} />
-      </div>)}
+      {bot.routines.map(routine => {
+        const liveWhen = displayRoutineWhen(routine, sources, signalChannels);
+        return <div key={routine.id} className="bot-routine-row" data-off={!routine.active || bot.state === "paused" || undefined}>
+          <TxButton variant="row" className="bot-line" onClick={() => onPage({ kind: "routine", bot: bot.id, routine: routine.id })}>
+            <TxIcon name={routine.kind === "schedule" ? "clock" : "bolt"} />
+            <span className="bot-line-copy">
+              <span className="bot-line-title">{routine.name}</span>
+              <span className="bot-line-sub">{!routine.active ? t("Paused") : bot.state === "paused" ? t("Paused with the bot") : liveWhen[0]}</span>
+              {routine.unavailable && <span className="bot-line-sub bot-routine-problem" title={routine.unavailableReason ?? undefined}>
+                {routine.unavailableReason || t("Unavailable")}
+              </span>}
+            </span>
+          </TxButton>
+          {/* While the bot is paused its routines are held too: the switch shows them off and waits for Resume */}
+          <TxSwitch hideLabel label={t("{name} on", { name: routine.name })} checked={routine.active && bot.state !== "paused"} disabled={bot.state === "paused"}
+            onCheckedChange={active => onBot({ routines: bot.routines.map(item => item.id === routine.id ? { ...item, active } : item) })} />
+        </div>;
+      })}
     </Section>
+    {creating && <NewRoutineDialog bot={bot} onClose={() => setCreating(false)} onPrefill={text => { setCreating(false); onPrefill(text); }} />}
     <Section title={t("Runs")} action={bot.runs.length > 4 ? <TxButton size="sm" variant="quiet" onClick={() => onPage({ kind: "runs", bot: bot.id })}>{t("Show all")}</TxButton> : undefined}>
       <RunList bot={bot} />
     </Section>
@@ -387,12 +468,148 @@ function Drill({ title, value, onClick }: { title: string; value: string; onClic
   </TxButton>;
 }
 
+function NewRoutineDialog({ bot, onClose, onPrefill }: { bot: Bot; onClose: () => void; onPrefill: (text: string) => void }) {
+  const api = useRailActions();
+  const sources = api.library.eventSources ?? [];
+  const signalChannelsLoaded = api.library.signalChannels !== undefined;
+  const signalChannels = api.library.signalChannels ?? [];
+  const [kind, setKind] = useState<"event" | "schedule">("event");
+  const [name, setName] = useState("");
+  const [instruction, setInstruction] = useState("");
+  const [source, setSource] = useState("");
+  const [channelId, setChannelId] = useState("");
+  const [when, setWhen] = useState("");
+  const [rrule, setRrule] = useState("FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0");
+  const [zone, setZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    api.loadLibrary();
+    const onFocus = () => api.loadLibrary();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [api.loadLibrary]);
+  useEffect(() => {
+    if (!source && sources.length) {
+      const preferred = sources.find(item => item.id === "platform.signals.events") ?? sources[0];
+      setSource(preferred.id);
+    }
+  }, [source, sources]);
+
+  const selectedMeta = sources.find(item => item.id === source);
+  const showChannelPicker = Boolean(source) && usesSignalChannel(source, selectedMeta);
+  const autoWhen = kind === "event"
+    ? formatEventWhen(source, selectedMeta, channelId, signalChannels)
+    : when.trim();
+  const canSubmit = Boolean(name.trim() && instruction.trim()) && (
+    kind === "event" ? Boolean(source) : Boolean(rrule.trim() && zone.trim() && when.trim())
+  );
+
+  const submit = () => {
+    if (!canSubmit || saving) return;
+    setSaving(true);
+    const payload: Record<string, unknown> = {
+      botId: bot.id,
+      name: name.trim(),
+      instruction: instruction.trim(),
+      when: (when.trim() || autoWhen),
+    };
+    if (kind === "event") {
+      payload.source = source;
+      payload.params = showChannelPicker && channelId ? { channelId } : {};
+    } else {
+      payload.rrule = rrule.trim();
+      payload.zone = zone.trim();
+    }
+    void api.routine("save_routine", payload)
+      .then(onClose)
+      .catch(() => undefined)
+      .finally(() => setSaving(false));
+  };
+
+  return <TxDialog open onOpenChange={open => { if (!open) onClose(); }} title={t("New routine")} size="standard"
+    footer={<>
+      <TxButton variant="quiet" onClick={() => onPrefill(t("Set up a routine to "))}>{t("Describe in chat")}</TxButton>
+      <span className="bot-spacer" />
+      <TxButton onClick={onClose}>{t("Cancel")}</TxButton>
+      <TxButton variant="primary" disabled={!canSubmit || saving} onClick={submit}>{t("Create")}</TxButton>
+    </>}>
+    <div className="bot-settings">
+      <TxSegmented value={kind} onChange={next => setKind(next as "event" | "schedule")}
+        options={[{ value: "event", label: t("Event trigger") }, { value: "schedule", label: t("Schedule") }]} />
+      <label className="bot-field"><span>{t("Name")}</span><TxInput value={name} onChange={event => setName(event.target.value)} placeholder={t("Routine name")} autoFocus /></label>
+      <label className="bot-field"><span>{t("Instruction")}</span><TxTextarea rows={3} value={instruction} onChange={event => setInstruction(event.target.value)} placeholder={t("What should this bot do when triggered?")} /></label>
+      {kind === "event" ? <>
+        <label className="bot-field"><span>{t("Trigger source")}</span>
+          <TxSelect aria-label={t("Trigger source")} value={source} onChange={event => { setSource(event.target.value); setChannelId(""); }}>
+            {sources.length === 0 && <option value="">{t("No event sources available")}</option>}
+            {sources.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+          </TxSelect>
+        </label>
+        {showChannelPicker && <div className="bot-field">
+          <div className="bot-field-head">
+            <span>{t("Signal channel")}</span>
+            <TxButton size="sm" variant="quiet" onClick={api.manageSignalChannels}>{t("Manage signal channels")}</TxButton>
+          </div>
+          <TxSelect aria-label={t("Signal channel")} value={channelId} onChange={event => setChannelId(event.target.value)}>
+            <option value="">{t("All enabled channels")}</option>
+            {signalChannels.map(ch => <option key={ch.channelId} value={ch.channelId}>
+              {signalChannelOptionLabel(ch)}
+            </option>)}
+          </TxSelect>
+          {signalChannelsLoaded && signalChannels.length === 0 && <div className="bot-channel-empty">
+            <span className="bot-line-sub">{t("No external signal channels configured yet.")}</span>
+          </div>}
+        </div>}
+        <label className="bot-field"><span>{t("When it fires")}</span><TxInput value={when} onChange={event => setWhen(event.target.value)} placeholder={autoWhen} /></label>
+      </> : <>
+        <label className="bot-field"><span>{t("When to run")}</span><TxInput value={when} onChange={event => setWhen(event.target.value)} placeholder={t("Weekdays at 09:00")} /></label>
+        <label className="bot-field"><span>{t("Recurrence (RRULE)")}</span><TxInput value={rrule} onChange={event => setRrule(event.target.value)} /></label>
+        <label className="bot-field"><span>{t("Time zone")}</span><TxInput value={zone} onChange={event => setZone(event.target.value)} /></label>
+      </>}
+    </div>
+  </TxDialog>;
+}
+
 /** Grok Bot's Routine page: Active, Delete (asks first), Edit (by talking) and Test on top, then name, instruction, when, history. */
 function RoutinePage({ bot, routine, onBot, onPrefill, onDeleted }: { bot: Bot; routine: Routine; onBot: (change: Partial<Bot>) => void; onPrefill: (text: string) => void; onDeleted: () => void }) {
   const [deleting, setDeleting] = useState(false);
-  const api=useRailActions();
+  const api = useRailActions();
   const [testing, setTesting] = useState(false);
-  const runs = bot.runs.filter(run => "routine" in run.wake && run.wake.routine === routine.name);
+  const [nameDraft, setNameDraft] = useState(routine.name);
+  const [instructionDraft, setInstructionDraft] = useState(routine.instruction);
+  useEffect(() => { setNameDraft(routine.name); }, [routine.id, routine.name]);
+  useEffect(() => { setInstructionDraft(routine.instruction); }, [routine.id, routine.instruction]);
+  useEffect(() => {
+    api.loadLibrary();
+    const onFocus = () => api.loadLibrary();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [api.loadLibrary]);
+  const runs = routineRuns(bot.runs, routine);
+  const sources = api.library.eventSources ?? [];
+  const signalChannelsLoaded = api.library.signalChannels !== undefined;
+  const signalChannels = api.library.signalChannels ?? [];
+  const currentSource = routine.source ?? "";
+  const selectedSourceMeta = sources.find(item => item.id === currentSource);
+  const currentChannelId = typeof routine.params?.channelId === "string" ? routine.params.channelId : "";
+  const showChannelPicker = routine.kind === "event" && usesSignalChannel(currentSource, selectedSourceMeta, routine.params);
+  const channelMissing = signalChannelsLoaded && Boolean(currentChannelId) && !signalChannels.some(ch => ch.channelId === currentChannelId);
+  const liveWhen = displayRoutineWhen(routine, sources, signalChannels);
+
+  const saveEventTrigger = (nextSource: string, nextChannelId: string) => {
+    const nextMeta = sources.find(item => item.id === nextSource);
+    const hasChan = usesSignalChannel(nextSource, nextMeta);
+    const nextParams = hasChan ? (nextChannelId ? { channelId: nextChannelId } : {}) : {};
+    const nextWhen = formatEventWhen(nextSource, nextMeta, nextChannelId, signalChannels);
+    void api.routine("save_routine", {
+      id: routine.id,
+      source: nextSource,
+      params: nextParams,
+      when: nextWhen,
+    }).catch(() => undefined);
+  };
+
   return <div className="bot-settings">
     <div className="bot-routine-top">
       <TxSwitch label={t("Active")} checked={routine.active} onCheckedChange={active => onBot({ routines: bot.routines.map(item => item.id === routine.id ? { ...item, active } : item) })} />
@@ -401,16 +618,49 @@ function RoutinePage({ bot, routine, onBot, onPrefill, onDeleted }: { bot: Bot; 
       <TxButton size="sm" onClick={() => setDeleting(true)}>{t("Delete")}</TxButton>
       <TxButton size="sm" variant="primary" disabled={testing} onClick={() => { setTesting(true); void api.routine("test_routine",{id:routine.id}).finally(()=>setTesting(false)).catch(()=>undefined); }}>{testing ? t("Running…") : t("Test run")}</TxButton>
     </div>
+    {routine.unavailable && <div className="bot-routine-unavailable" role="status">
+      <span>{routine.unavailableReason || t("Trigger source is unavailable.")}</span>
+    </div>}
     <TxDialog open={deleting} onOpenChange={setDeleting} title={t("Delete {name}?", { name: routine.name })}
       footer={<><TxButton onClick={() => setDeleting(false)}>{t("Cancel")}</TxButton>
         <TxButton variant="primary" onClick={() => { onBot({ routines: bot.routines.filter(item => item.id !== routine.id) }); setDeleting(false); onDeleted(); }}>{t("Delete")}</TxButton></>}>
       <p className="bot-dialog-text">{t("{name} stops running it. Its past runs stay in the history.", { name: bot.name })}</p>
     </TxDialog>
-    <label className="bot-field"><span>{t("Name")}</span><TxInput defaultValue={routine.name} onBlur={event=>{if(event.target.value!==routine.name)void api.routine("save_routine",{id:routine.id,name:event.target.value}).catch(()=>undefined);}} /></label>
-    <label className="bot-field"><span>{t("Instruction")}</span><TxTextarea rows={4} defaultValue={routine.instruction} onBlur={event=>{if(event.target.value!==routine.instruction)void api.routine("save_routine",{id:routine.id,instruction:event.target.value}).catch(()=>undefined);}} /></label>
+    <label className="bot-field"><span>{t("Name")}</span><TxInput value={nameDraft} onChange={event => setNameDraft(event.target.value)}
+      onBlur={() => { const next = nameDraft.trim(); if (next && next !== routine.name) void api.routine("save_routine", { id: routine.id, name: next }).catch(() => undefined); else setNameDraft(routine.name); }}
+      onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label>
+    <label className="bot-field"><span>{t("Instruction")}</span><TxTextarea rows={4} value={instructionDraft} onChange={event => setInstructionDraft(event.target.value)}
+      onBlur={() => { const next = instructionDraft.trim(); if (next && next !== routine.instruction) void api.routine("save_routine", { id: routine.id, instruction: next }).catch(() => undefined); else setInstructionDraft(routine.instruction); }} /></label>
+    {routine.kind === "event" && <>
+      <label className="bot-field"><span>{t("Trigger source")}</span>
+        <TxSelect aria-label={t("Trigger source")} value={currentSource}
+          onChange={event => saveEventTrigger(event.target.value, "")}>
+          {currentSource && !selectedSourceMeta && <option value={currentSource}>{routine.sourceLabel || currentSource}</option>}
+          {sources.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+        </TxSelect>
+      </label>
+      {showChannelPicker && <div className="bot-field">
+        <div className="bot-field-head">
+          <span>{t("Signal channel")}</span>
+          <TxButton size="sm" variant="quiet" onClick={api.manageSignalChannels}>{t("Manage signal channels")}</TxButton>
+        </div>
+        <TxSelect aria-label={t("Signal channel")} value={currentChannelId}
+          onChange={event => saveEventTrigger(currentSource, event.target.value)}>
+          <option value="">{t("All enabled channels")}</option>
+          {!signalChannelsLoaded && currentChannelId && <option value={currentChannelId}>{routine.channelName || routine.sourceLabel || t("External signal")}</option>}
+          {channelMissing && <option value={currentChannelId}>{t("Deleted channel")}</option>}
+          {signalChannels.map(ch => <option key={ch.channelId} value={ch.channelId}>
+            {signalChannelOptionLabel(ch)}
+          </option>)}
+        </TxSelect>
+        {signalChannelsLoaded && signalChannels.length === 0 && <div className="bot-channel-empty">
+          <span className="bot-line-sub">{t("No external signal channels configured yet.")}</span>
+        </div>}
+      </div>}
+    </>}
     <div className="bot-field"><span>{routine.kind === "schedule" ? t("When to run") : t("When it fires")}</span>
       <div className="bot-when">
-        {routine.when.map(when => <div key={when} className="bot-when-row"><TxIcon name={routine.kind === "schedule" ? "clock" : "bolt"} /><span>{when}</span></div>)}
+        {liveWhen.map(when => <div key={when} className="bot-when-row"><TxIcon name={routine.kind === "schedule" ? "clock" : "bolt"} /><span>{when}</span></div>)}
         <TxButton variant="row" size="sm" className="bot-when-add" onClick={()=>onPrefill(t("Add another trigger for {name}: ", { name: routine.name }))}><TxIcon name="plus" />{t("Add another")}</TxButton>
       </div>
     </div>

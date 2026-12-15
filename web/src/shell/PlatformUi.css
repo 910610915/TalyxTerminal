@@ -161,6 +161,166 @@ body:has([data-platform-controls]) { background: var(--tx-bg); }
 .talyx-secret-field-row > :first-child { flex: 1; min-width: 0; }
 .talyx-code-textarea { font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); line-height: var(--tx-leading-code); }
 
+/* External signals settings: webhook listener port, channel list, one-time secret reveal, snippets, and audit log. */
+.talyx-signal-port-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--tx-space-2);
+  flex: none;
+}
+.talyx-signal-port-input {
+  width: 88px;
+}
+.talyx-signal-row-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--tx-space-2);
+  flex-wrap: wrap;
+}
+.talyx-signal-row-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-half);
+  min-width: 0;
+}
+.talyx-signal-row-meta {
+  color: var(--tx-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.talyx-signal-row-endpoint {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--tx-text-3);
+  font-family: var(--tx-font-mono);
+  font-size: var(--tx-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+.talyx-signal-row-actions {
+  gap: var(--tx-space-2);
+  align-items: center;
+  flex: none;
+}
+.talyx-signal-mono {
+  font-family: var(--tx-font-mono);
+  font-size: var(--tx-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+.talyx-signal-readonly {
+  color: var(--tx-text);
+  font-size: var(--tx-size-sm);
+  line-height: var(--tx-leading);
+}
+.talyx-signal-reveal .tx-settings-card {
+  border-color: var(--tx-line-2);
+  border-left: 2px solid var(--tx-ember);
+}
+.talyx-signal-reveal-row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--tx-space-2);
+  padding: var(--tx-space-2) var(--tx-pad);
+}
+.talyx-signal-reveal-row + .talyx-signal-reveal-row,
+.talyx-signal-reveal-example {
+  border-top: var(--tx-hairline) solid var(--tx-line);
+}
+.talyx-signal-reveal-label {
+  padding-top: var(--tx-space-half);
+  color: var(--tx-text-3);
+  font-size: var(--tx-size-xs);
+  font-weight: var(--tx-weight-medium);
+}
+.talyx-signal-reveal-value {
+  min-width: 0;
+  padding-top: var(--tx-space-half);
+  white-space: normal;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  color: var(--tx-text);
+  font-family: var(--tx-font-mono);
+  font-size: var(--tx-size-xs);
+  line-height: var(--tx-leading-code);
+  user-select: all;
+}
+.talyx-signal-reveal-example {
+  padding: var(--tx-space-1-half) var(--tx-pad);
+}
+.talyx-signal-snippet-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2);
+  padding-top: var(--tx-space-2);
+}
+.talyx-signal-snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--tx-space-2);
+  flex-wrap: wrap;
+}
+.talyx-signal-snippet-inline {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--tx-space-2);
+}
+.talyx-signal-snippet-inline > pre {
+  flex: 1;
+  min-width: 0;
+}
+.talyx-signal-dialog-foot-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--tx-space-2);
+  padding-top: var(--tx-space-2);
+  border-top: var(--tx-hairline) solid var(--tx-line);
+}
+.talyx-signal-headers-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2);
+}
+.talyx-signal-header-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  gap: var(--tx-space-1-half);
+  align-items: center;
+}
+.talyx-signal-audit-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-1);
+  flex-wrap: nowrap;
+}
+.talyx-signal-filter-btn {
+  max-width: 160px;
+}
+.talyx-signal-audit-wrap {
+  width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.talyx-signal-audit-wrap::-webkit-scrollbar { display: none; }
+.talyx-signal-audit-table {
+  width: 100%;
+}
+.talyx-signal-audit-detail {
+  min-width: 180px;
+  overflow-wrap: anywhere;
+}
+.talyx-signal-audit-foot {
+  display: flex;
+  justify-content: center;
+  padding: var(--tx-space-2) var(--tx-pad);
+  border-top: var(--tx-hairline) solid var(--tx-line);
+}
+
 /* In-app notification banner stack: floating top-right glass cards below the top bar. */
 .talyx-banner-stack {
   position: fixed;
@@ -419,6 +579,99 @@ button.talyx-banner-body:focus-visible {
 .talyx-update-notes :is(ul, ol) { padding-left: var(--tx-space-5); }
 .talyx-update-notes code { font-family: var(--tx-font-mono); }
 .talyx-update-progress { margin-top: var(--tx-space-3); }
+
+/* Configuration migration dialogs & post-import checklist. */
+.talyx-migration-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-4);
+}
+.talyx-migration-summary,
+.talyx-migration-extras,
+.talyx-migration-section,
+.talyx-migration-done,
+.talyx-migration-3m-guard,
+.talyx-migration-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2);
+}
+.talyx-migration-section-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--tx-space-2);
+  margin: 0;
+  color: var(--tx-text);
+  font-size: var(--tx-size-sm);
+  font-weight: var(--tx-weight-medium);
+}
+.talyx-migration-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--tx-space-3);
+  color: var(--tx-text-3);
+  font-size: var(--tx-size-xs);
+}
+.talyx-migration-mod-list {
+  display: flex;
+  flex-direction: column;
+  border: var(--tx-hairline) solid var(--tx-line);
+  border-radius: var(--tx-radius-sm);
+  background: var(--tx-panel);
+}
+.talyx-migration-mod-row {
+  display: grid;
+  grid-template-columns: minmax(110px, auto) minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: var(--tx-space-3);
+  padding: var(--tx-space-2) var(--tx-pad);
+}
+.talyx-migration-mod-row + .talyx-migration-mod-row {
+  border-top: var(--tx-hairline) solid var(--tx-line);
+}
+.talyx-migration-mod-name {
+  color: var(--tx-text);
+  font-size: var(--tx-size-sm);
+  font-weight: var(--tx-weight-medium);
+}
+.talyx-migration-mod-detail {
+  min-width: 0;
+  color: var(--tx-text-3);
+  font-size: var(--tx-size-xs);
+  overflow-wrap: anywhere;
+}
+.talyx-migration-extra-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--tx-space-half) var(--tx-space-3);
+  padding: var(--tx-space-2) var(--tx-pad);
+  border: var(--tx-hairline) solid var(--tx-line);
+  border-radius: var(--tx-radius-sm);
+  background: var(--tx-panel);
+}
+.talyx-migration-extra-desc {
+  grid-column: 1 / -1;
+  padding-left: calc(var(--tx-space-4) + var(--tx-space-2));
+  color: var(--tx-text-3);
+  font-size: var(--tx-size-xs);
+  line-height: var(--tx-leading);
+}
+.talyx-migration-path-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--tx-space-3);
+  padding: var(--tx-space-2) var(--tx-pad);
+  border: var(--tx-hairline) solid var(--tx-line);
+  border-radius: var(--tx-radius-sm);
+  background: var(--tx-panel);
+}
+.talyx-migration-path-row > code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 
 @media (max-width: 760px) {
   .tx-dialog.talyx-settings {

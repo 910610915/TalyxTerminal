@@ -66,12 +66,20 @@ class DeveloperClient:
         """Write a shared document's buffer to its source. status saved, clean (nothing to write) or conflict (the file Returns the result."""
         return await self.ctx.call("developer.documents.save", input, workspace=workspace)
 
+    async def entries_open(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Invoke an enabled module's declared creation entry and return its openTarget or documentSource. Returns the result."""
+        return await self.ctx.call("developer.entries.open", input, workspace=workspace)
+
     async def help(self, input: dict, *, workspace: str | None = None) -> Any:
         """List the SDK and development support references shown in Help. Read an entry with documents.read_source. Returns the result."""
         return await self.ctx.call("developer.help", input, workspace=workspace)
 
+    async def portal_read(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Aggregate Developer's entry portal: built-in and module-contributed module templates, code/script creation Returns the result."""
+        return await self.ctx.call("developer.portal.read", input, workspace=workspace)
+
     async def projects_create_module(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Create a new TALYX module from Developer's template (one action, greet, and a panel that calls it) in the folder Returns the result."""
+        """Create a new TALYX module from Developer's built-in templates (panel_module or backend_module) or any Returns the result."""
         return await self.ctx.call("developer.projects.create_module", input, workspace=workspace)
 
     async def projects_file_history(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -93,6 +101,10 @@ class DeveloperClient:
     async def projects_open(self, input: dict, *, workspace: str | None = None) -> Any:
         """Open a folder as a project (a folder inside an open project gives that project). Example: Returns the result."""
         return await self.ctx.call("developer.projects.open", input, workspace=workspace)
+
+    async def projects_package_module(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Validate a module project (no unsaved buffers, valid manifest and entry files), regenerate public/contract.json Returns the result."""
+        return await self.ctx.call("developer.projects.package_module", input, workspace=workspace)
 
     async def projects_read_tree(self, input: dict, *, workspace: str | None = None) -> Any:
         """The files and folders in one folder of a project (path relative to its root, "" for the root); nextCursor Returns the result."""

@@ -8,6 +8,7 @@ and keeps through renames and code changes. No identity names a data source.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -401,16 +402,49 @@ def reference_series(instrument: MarketInstrument, timeframe: str, *, reference_
                         referenceKind=reference_kind, valueUnit=value_unit)
 
 
-def derived_value_series(instrument: MarketInstrument, provider: str, key: str) -> MarketSeries:
-    """One source-owned value per observation time, attached to an exact instrument."""
-    return MarketSeries(instrumentId=instrument.instrumentId, capability="derived_value", priceBasis="last",
-                        sessionScope="all", adjustment="not_applicable", provider=provider, key=key)
+DERIVED_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+
+
+def _derived_identifier(value: str, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"market {field_name} must be a string")
+    normalized = value.strip()
+    if not DERIVED_IDENTIFIER.fullmatch(normalized):
+        raise ValueError(f"market {field_name} must match ^[a-z][a-z0-9_-]{{0,63}}$")
+    return normalized
+
+
+def derived_value_series(
+    instrument: MarketInstrument,
+    provider: str,
+    key: str,
+    timeframe: str | None = None,
+) -> MarketSeries:
+    """One source-owned value per observation time, attached to an instrument (or global synthetic instrument)."""
+    return MarketSeries(
+        instrumentId=instrument.instrumentId,
+        capability="derived_value",
+        timeframe=timeframe,
+        priceBasis="last",
+        sessionScope="all",
+        adjustment="not_applicable",
+        provider=_derived_identifier(provider, "provider"),
+        key=_derived_identifier(key, "key"),
+    )
 
 
 def derived_value_instrument(provider: str, key: str) -> MarketInstrument:
-    """The contract-style instrument a scope=single derived value lives on."""
-    return MarketInstrument(venueId=provider, symbol=key, displaySymbol=key, marketType="unknown",
-                            assetClass="unknown", calendarId="24_7")
+    """The contract-style instrument a global (binding='global') derived value lives on."""
+    p = _derived_identifier(provider, "provider")
+    k = _derived_identifier(key, "key")
+    return MarketInstrument(
+        venueId=p,
+        symbol=k,
+        displaySymbol=k,
+        marketType="unknown",
+        assetClass="unknown",
+        calendarId="24_7",
+    )
 
 
 def market_data_series(
@@ -419,6 +453,8 @@ def market_data_series(
     *,
     timeframe: str | None = None,
     price_basis: PriceBasis = "last",
+    provider: str | None = None,
+    key: str | None = None,
 ) -> MarketSeries:
     """Canonical series of one capability for an exact instrument."""
     if capability == "ohlcv":
@@ -427,6 +463,10 @@ def market_data_series(
         return ohlcv_series(instrument, timeframe, price_basis=price_basis)
     if capability == "reference":
         raise ValueError("reference market data requires reference_series semantics")
+    if capability == "derived_value":
+        if provider is None or key is None:
+            raise ValueError("derived_value market data series requires provider and key")
+        return derived_value_series(instrument, provider, key, timeframe=timeframe)
     if capability in RATIO_CAPABILITIES:
         timeframe = timeframe or "5m"
     return MarketSeries(

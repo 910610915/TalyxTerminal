@@ -27,6 +27,12 @@ from vocabulary.python.types import FileRef
 
 from . import authoring, exports, wire
 from .charts import MAX_CHARTS_PER_WORKSPACE
+from .derived import parse_derived_id
+from .derived_native import (
+    derived_catalog_entry,
+    is_derived_indicator,
+    parse_derived_ref,
+)
 from .document import COMMANDS, PRICE_PANE, Indicator, drawing_group
 from .flows import PROJECTED
 from .models import ResearchLayer
@@ -150,10 +156,47 @@ def indicator_ref(item: dict, catalog) -> dict:
     name = item.get("name")
     if not name:
         raise ContractError("invalid_input", t("Indicator operand needs its name"))
+    if item.get("source") == "derived":
+        provider, key = parse_derived_ref({"source": "derived", "id": name})
+        return {"source": "derived", "id": f"{provider}:{key}"}
+    if not item.get("source") and isinstance(name, str) and parse_derived_id(name) is not None:
+        return {"source": "derived", "id": name}
     for ref in catalog.refs():  # built-ins come first when the caller only gives a name
         if ref["id"] == name and (not item.get("source") or ref["source"] == item["source"]):
             return ref
     raise ContractError("not_found", t("No indicator {name} with that source; read_indicator lists them", name=name))
+
+
+async def _describe_indicator(app, ref: dict, *, instrument_id: str | None = None) -> dict:
+    """Describe built-in, user, or external derived indicator definitions."""
+    if is_derived_indicator(ref):
+        provider, key = parse_derived_ref(ref)
+        items: list[dict] = []
+        if instrument_id is not None:
+            try:
+                items = await app.market.derived_catalog(instrument_id=instrument_id, provider=provider)
+            except ContractError:
+                items = []
+        match = next((item for item in items if item.get("provider") == provider and item.get("key") == key), None)
+        if match is None:
+            try:
+                all_items = await app.market.derived_catalog(provider=provider)
+            except ContractError:
+                all_items = []
+            match = next((item for item in all_items if item.get("provider") == provider and item.get("key") == key), None)
+        if match is None:
+            raise ContractError("not_found", t("No external data metric {name}", name=ref["id"]))
+        return derived_catalog_entry(match)
+    return await app.catalog.describe(ref)
+
+
+def _with_derived_defaults(definition: dict, params: dict | None) -> dict:
+    merged = _with_default_params(definition.get("inputs") or [], params)
+    for field, meta_key in (("label", "title"), ("unit", "unit"), ("binding", "binding")):
+        val = definition.get(meta_key)
+        if field not in merged and isinstance(val, str) and val:
+            merged[field] = val
+    return merged
 
 
 # ── read_chart ──
@@ -260,9 +303,39 @@ async def first_output(app, feed, ref: dict, params: dict) -> dict:
     done = asyncio.get_running_loop().create_future()
 
     def listener(message: dict) -> None:
-        if not done.done() and message["op"] in ("replace", "error"):
+        if not done.done() and (
+            message["op"] == "replace"
+            or (message["op"] == "error" and message.get("code") != "worker_restarted")
+        ):
             done.set_result(message)
-    instance = await app.indicators.attach(feed, ref, params, listener)
+    initial_signals = None
+    isolated = False
+    definition = app.catalog.definition(ref)
+    if app.catalog.reads_signals(definition):
+        signals_hub = getattr(app, "signals", None)
+        if signals_hub is not None:
+            channel_ids = await app.catalog.signal_channels(ref, definition, params)
+            times = feed.columns["time"]
+            since_ms = times[0] if times else None
+            until_ms = getattr(feed.raw, "at", None) if getattr(feed.raw, "replay", False) else None
+            initial_signals = await signals_hub.prepare_snapshot(
+                channel_ids, since_ms, until_ms, update_feed_cache=False,
+            )
+        else:
+            initial_signals = {"events": {}, "status": {}, "channelNames": {}, "aliases": {}}
+        share = (feed.key, definition, json.dumps(params, sort_keys=True))
+        existing = app.engine.instances.get(share)
+        if (
+            existing is not None
+            and existing.output is not None
+            and existing.error is None
+            and existing.signals == initial_signals
+        ):
+            return existing.replace()
+        isolated = True
+    instance = await app.indicators.attach(
+        feed, ref, params, listener, definition=definition, signals=initial_signals, isolated=isolated,
+    )
     try:
         return await asyncio.wait_for(asyncio.shield(done), COMPUTE_SECONDS)
     except TimeoutError:
@@ -440,8 +513,12 @@ async def edit_commands(app, document, changes: list[dict]) -> tuple[list[dict],
                 raise ContractError("invalid_input", t("A new indicator needs its name"))
             ref = indicator_ref(change, app.catalog)
             indicator_id = change.get("id") or new_id("indicator")
-            definition = await app.catalog.describe(ref)
-            patch["params"] = _with_default_params(definition.get("inputs") or [], patch.get("params"))
+            definition = await _describe_indicator(app, ref, instrument_id=document.instrument["instrumentId"])
+            patch["params"] = (
+                _with_derived_defaults(definition, patch.get("params"))
+                if is_derived_indicator(ref)
+                else _with_default_params(definition.get("inputs") or [], patch.get("params"))
+            )
             if "paneId" not in patch:
                 patch["paneId"] = PRICE_PANE if definition["overlay"] else f"pane-{indicator_id}"
             commands.append({"type": "indicator.add", "value": {"id": indicator_id, "definition": ref, **patch}})
@@ -501,13 +578,18 @@ async def write_chart(app, value: dict, call_ctx) -> dict:
         indicators = []
         for item in operation.get("indicators", []):
             ref = indicator_ref(item, app.catalog)
-            definition = await app.catalog.describe(ref)
+            definition = await _describe_indicator(app, ref, instrument_id=record["instrumentId"] if record else None)
             identity = new_id("indicator")
+            merged_params = (
+                _with_derived_defaults(definition, item.get("params"))
+                if is_derived_indicator(ref)
+                else _with_default_params(definition.get("inputs") or [], item.get("params"))
+            )
             try:
                 indicators.append(Indicator(
                     id=identity,
                     definition=ref,
-                    params=_with_default_params(definition.get("inputs") or [], item.get("params")),
+                    params=merged_params,
                     paneId=PRICE_PANE if definition["overlay"] else f"pane-{identity}",
                 ))
             except ValidationError as error:
@@ -688,6 +770,8 @@ async def retry_indicator(app, value: dict, call_ctx) -> dict:
 def _known_indicator_outputs(app, ref: dict, definition) -> list[str]:
     if is_native_builtin(ref):
         return list(_NATIVE_OUTPUTS.get(ref["id"], ()))
+    if is_derived_indicator(ref):
+        return ["value"]
     for instance in app.engine.instances.values():
         if instance.definition.digest == definition.digest and instance.output is not None:
             return [key for key in instance.output["values"] if not key.startswith(ALERT_CONDITION)]
@@ -696,34 +780,56 @@ def _known_indicator_outputs(app, ref: dict, definition) -> list[str]:
 
 async def read_indicator(app, value: dict, call_ctx) -> dict:
     if value["view"] == "list":
-        entries = await app.catalog.entries()
+        wanted_source = value.get("source")
+        entries = [] if wanted_source == "derived" else list(await app.catalog.entries())
+        if wanted_source in (None, "derived"):
+            market = getattr(app, "market", None)
+            if market is not None:
+                try:
+                    derived_items = await market.derived_catalog()
+                except ContractError:
+                    derived_items = []
+                entries.extend(derived_catalog_entry(item) for item in derived_items)
         query = value.get("query", "").lower()
         listed = [{"name": item["id"], "source": item["source"], "title": item["title"],
                    "shortTitle": item["shortTitle"], "category": item["category"], "overlay": item["overlay"],
+                   **({"unit": item["unit"]} if item.get("unit") else {}),
+                   **({"binding": item["binding"]} if item.get("binding") else {}),
+                   **({"provider": item["provider"]} if item.get("provider") else {}),
+                   **({"sourceName": item["sourceName"]} if item.get("sourceName") else {}),
                    **({"error": item["error"]} if item.get("error") else {})}
                   for item in entries
                   if not (item["source"] == "builtin" and item["id"] == "cumulative_volume_delta")
                   and (not query or query in item["title"].lower() or query in item["shortTitle"].lower()
-                       or query in item["id"].lower())
+                       or query in item["id"].lower()
+                       or query in str(item.get("sourceName") or "").lower())
                   and (not value.get("category") or item["category"].lower() == value["category"].lower())
-                  and (not value.get("source") or item["source"] == value["source"])]
+                  and (not wanted_source or item["source"] == wanted_source)]
         return paged(listed, value, 100, 300,
                      lambda page, cursor: {"view": "list", "indicators": page, "nextCursor": cursor})
     if "name" not in value:
         raise ContractError("invalid_input", t("view=one needs the indicator's name"))
     ref = indicator_ref(value, app.catalog)
     definition = app.catalog.definition(ref)
-    entry = await app.catalog.describe(ref)
+    entry = await _describe_indicator(app, ref)
     answer = {"view": "one", "name": entry["id"], "source": entry["source"], "title": entry["title"],
               "shortTitle": entry["shortTitle"], "description": entry["description"], "category": entry["category"],
               "overlay": entry["overlay"], "visibleRange": bool(entry.get("visibleRange", False)),
+              "readsSignals": bool(entry.get("readsSignals", False)),
               "inputs": entry["inputs"], "outputs": _known_indicator_outputs(app, ref, definition),
               "alertConditions": entry["alertConditions"], "digest": entry["digest"],
               "error": entry["error"], "line": entry["line"]}
+    if is_derived_indicator(ref):
+        for extra in ("provider", "sourceId", "sourceName", "key", "unit", "binding",
+                      "defaultStyle", "periods", "defaultTimeframe", "live"):
+            if extra in entry:
+                answer[extra] = entry[extra]
     if ref["source"] == "user":  # its code, to read before changing it with write_indicator
         answer["uri"] = definition.path.as_uri()
     if value.get("includeSource") or value.get("file"):
         req_file = value.get("file")
+        if is_derived_indicator(ref):
+            raise ContractError("unsupported", t("External data indicators have no editable Pine source"))
         if is_native_builtin(ref):
             default_name = f"{ref['id']}.py"
             if req_file and req_file != default_name:

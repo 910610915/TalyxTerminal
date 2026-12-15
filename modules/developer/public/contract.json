@@ -371,6 +371,31 @@
     "permission_denied"
    ]
   },
+  "entries.open": {
+   "description": "Invoke an enabled module's declared creation entry and return its openTarget or documentSource.",
+   "effects": [
+    "write"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/OpenEntryInput"
+   },
+   "output": {
+    "$ref": "#/$defs/OpenedEntry"
+   },
+   "examples": [
+    {
+     "moduleId": "market",
+     "supportId": "market_dev",
+     "entryId": "screener_script"
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found",
+    "unavailable"
+   ]
+  },
   "help": {
    "description": "List the SDK and development support references shown in Help. Read an entry with documents.read_source.",
    "effects": [
@@ -387,10 +412,27 @@
     {}
    ]
   },
-  "projects.create_module": {
-   "description": "Create a new TALYX module from Developer's template (one action, greet, and a panel that calls it) in the folder\nof the user's installed modules, and open it as a project. First select its project in Developer and click\nUse in TALYX to install and start it. After a\nchange, reloading it regenerates its contract and restarts only it. Example: {\"name\":\"Signals\"}.",
+  "portal.read": {
+   "description": "Aggregate Developer's entry portal: built-in and module-contributed module templates, code/script creation\nentries from enabled modules, local development projects, and installed external modules.",
    "effects": [
-    "write"
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/PortalData"
+   },
+   "examples": [
+    {}
+   ]
+  },
+  "projects.create_module": {
+   "description": "Create a new TALYX module from Developer's built-in templates (panel_module or backend_module) or any\nmodule-contributed template from developer.portal.read, generate its contract via the platform, and open it\nas a project. Select it in Developer and click Use in TALYX to install and start it.",
+   "effects": [
+    "write",
+    "code"
    ],
    "task": false,
    "input": {
@@ -402,12 +444,18 @@
    "examples": [
     {
      "name": "Signals"
+    },
+    {
+     "name": "My Feed",
+     "templateProvider": "market:market_dev",
+     "templateId": "market_data_source"
     }
    ],
    "errors": [
     "conflict",
     "invalid_input",
-    "invalid_module"
+    "invalid_module",
+    "not_found"
    ]
   },
   "projects.file_history": {
@@ -520,6 +568,37 @@
     "source_unavailable"
    ]
   },
+  "projects.package_module": {
+   "description": "Validate a module project (no unsaved buffers, valid manifest and entry files), regenerate public/contract.json\nvia the platform in the module's own Python environment, and package a clean <moduleId>/... ZIP archive.",
+   "effects": [
+    "write",
+    "code"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/PackageModuleInput"
+   },
+   "output": {
+    "$ref": "#/$defs/PackagedModule"
+   },
+   "examples": [
+    {
+     "projectId": "<id>"
+    },
+    {
+     "projectId": "<id>",
+     "outputPath": "D:/exports/my_module-0.1.0.zip"
+    }
+   ],
+   "errors": [
+    "conflict",
+    "invalid_input",
+    "invalid_module",
+    "permission_denied",
+    "source_replaced",
+    "source_unavailable"
+   ]
+  },
   "projects.read_tree": {
    "description": "The files and folders in one folder of a project (path relative to its root, \"\" for the root); nextCursor\npages on. Example: {\"projectId\":\"<id>\",\"path\":\"backend\"}.",
    "effects": [
@@ -616,13 +695,13 @@
  },
  "extensionPoints": {
   "development_support": {
-   "description": "Help for documents a module knows: guides and examples listed in Developer's Help, and with the language capability the Python a matching file is analysed against.",
+   "description": "Help for documents a module knows: guides and examples listed in Developer's Help, (language) the Python a matching file is analysed against, (entry) code/script authoring entries, and (template) standalone TALYX module starter templates.",
    "descriptor": {
     "$ref": "#/$defs/DevelopmentSupport"
    },
    "actions": {
     "invoke": {
-     "description": "{capability, command, document, project}: for language, command environment answers {environment: {python: {interpreterPath, environmentPath}}, languageMaterials}.",
+     "description": "{capability, command, target, document, project}: language/environment answers {environment, languageMaterials}; entry/open answers {openTarget} or {documentSource}; template/render answers {files: {relativePath: text}, openFile?}.",
      "input": {
       "type": "object",
       "additionalProperties": true
@@ -1017,6 +1096,51 @@
      "default": null,
      "description": "Defaults to the name in lowercase with underscores.",
      "title": "Moduleid"
+    },
+    "templateProvider": {
+     "anyOf": [
+      {
+       "maxLength": 140,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Template provider: 'developer' (default) or '<moduleId>:<supportId>' from developer.portal.read.",
+     "title": "Templateprovider"
+    },
+    "templateId": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Template identifier (e.g. 'panel_module', 'backend_module', or a module-contributed templateId).",
+     "title": "Templateid"
+    },
+    "author": {
+     "anyOf": [
+      {
+       "maxLength": 80,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional author name written into talyx.module.json.",
+     "title": "Author"
     }
    },
    "required": [
@@ -1047,6 +1171,11 @@
     "directory": {
      "title": "Directory",
      "type": "string"
+    },
+    "openFile": {
+     "default": "backend/entry.py",
+     "title": "Openfile",
+     "type": "string"
     }
    },
    "required": [
@@ -1059,9 +1188,65 @@
    "title": "CreatedModule",
    "type": "object"
   },
+  "CreationEntryDescriptor": {
+   "additionalProperties": false,
+   "description": "A code or script authoring entry a module contributes to Developer's entry portal.",
+   "properties": {
+    "id": {
+     "maxLength": 64,
+     "minLength": 1,
+     "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+     "title": "Id",
+     "type": "string"
+    },
+    "title": {
+     "maxLength": 120,
+     "minLength": 1,
+     "title": "Title",
+     "type": "string"
+    },
+    "help": {
+     "maxLength": 300,
+     "minLength": 1,
+     "title": "Help",
+     "type": "string"
+    },
+    "category": {
+     "default": "script",
+     "enum": [
+      "indicator",
+      "strategy",
+      "screener",
+      "script",
+      "other"
+     ],
+     "title": "Category",
+     "type": "string"
+    },
+    "icon": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Icon"
+    }
+   },
+   "required": [
+    "id",
+    "title",
+    "help"
+   ],
+   "title": "CreationEntryDescriptor",
+   "type": "object"
+  },
   "DevelopmentSupport": {
    "additionalProperties": false,
-   "description": "A module's help for documents it knows: guides and examples listed in Developer's Help, and (``language``) the\nPython a file is analysed against.",
+   "description": "A module's help for documents it knows: guides and examples listed in Developer's Help,\n(``language``) the Python a file is analysed against, (``entry``) code/script authoring entries,\nand (``template``) standalone TALYX module templates.",
    "properties": {
     "name": {
      "title": "Name",
@@ -1070,7 +1255,11 @@
     "capabilities": {
      "default": [],
      "items": {
-      "const": "language",
+      "enum": [
+       "language",
+       "entry",
+       "template"
+      ],
       "type": "string"
      },
      "title": "Capabilities",
@@ -1091,6 +1280,22 @@
       "$ref": "#/$defs/Documentation"
      },
      "title": "Documentation",
+     "type": "array"
+    },
+    "entries": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/CreationEntryDescriptor"
+     },
+     "title": "Entries",
+     "type": "array"
+    },
+    "templates": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/ModuleTemplateDescriptor"
+     },
+     "title": "Templates",
      "type": "array"
     }
    },
@@ -2000,6 +2205,60 @@
    "title": "ListedDocument",
    "type": "object"
   },
+  "ModuleTemplateDescriptor": {
+   "additionalProperties": false,
+   "description": "A starter TALYX module template a module contributes to Developer's entry portal.",
+   "properties": {
+    "templateId": {
+     "maxLength": 64,
+     "minLength": 1,
+     "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+     "title": "Templateid",
+     "type": "string"
+    },
+    "title": {
+     "maxLength": 120,
+     "minLength": 1,
+     "title": "Title",
+     "type": "string"
+    },
+    "help": {
+     "maxLength": 300,
+     "minLength": 1,
+     "title": "Help",
+     "type": "string"
+    },
+    "category": {
+     "default": "module",
+     "enum": [
+      "data_source",
+      "module",
+      "other"
+     ],
+     "title": "Category",
+     "type": "string"
+    },
+    "icon": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Icon"
+    }
+   },
+   "required": [
+    "templateId",
+    "title",
+    "help"
+   ],
+   "title": "ModuleTemplateDescriptor",
+   "type": "object"
+  },
   "OpenDocumentInput": {
    "additionalProperties": false,
    "properties": {
@@ -2027,6 +2286,36 @@
    "title": "OpenDocumentInput",
    "type": "object"
   },
+  "OpenEntryInput": {
+   "additionalProperties": false,
+   "properties": {
+    "moduleId": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Moduleid",
+     "type": "string"
+    },
+    "supportId": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Supportid",
+     "type": "string"
+    },
+    "entryId": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Entryid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "moduleId",
+    "supportId",
+    "entryId"
+   ],
+   "title": "OpenEntryInput",
+   "type": "object"
+  },
   "OpenProjectInput": {
    "additionalProperties": false,
    "properties": {
@@ -2052,6 +2341,512 @@
     "directory"
    ],
    "title": "OpenProjectInput",
+   "type": "object"
+  },
+  "OpenTargetRef": {
+   "additionalProperties": false,
+   "properties": {
+    "module": {
+     "title": "Module",
+     "type": "string"
+    },
+    "panelType": {
+     "title": "Paneltype",
+     "type": "string"
+    },
+    "objectId": {
+     "title": "Objectid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "module",
+    "panelType",
+    "objectId"
+   ],
+   "title": "OpenTargetRef",
+   "type": "object"
+  },
+  "OpenedEntry": {
+   "additionalProperties": false,
+   "properties": {
+    "openTarget": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/OpenTargetRef"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "documentSource": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/FileSource"
+      },
+      {
+       "$ref": "#/$defs/ContributionSource"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Documentsource"
+    }
+   },
+   "title": "OpenedEntry",
+   "type": "object"
+  },
+  "PackageModuleInput": {
+   "additionalProperties": false,
+   "properties": {
+    "projectId": {
+     "title": "Projectid",
+     "type": "string"
+    },
+    "outputPath": {
+     "anyOf": [
+      {
+       "maxLength": 1000,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional absolute output .zip path; defaults to <project>/dist/<moduleId>-<version>.zip.",
+     "title": "Outputpath"
+    }
+   },
+   "required": [
+    "projectId"
+   ],
+   "title": "PackageModuleInput",
+   "type": "object"
+  },
+  "PackagedFile": {
+   "additionalProperties": false,
+   "properties": {
+    "path": {
+     "title": "Path",
+     "type": "string"
+    },
+    "bytes": {
+     "title": "Bytes",
+     "type": "integer"
+    },
+    "sha256": {
+     "title": "Sha256",
+     "type": "string"
+    }
+   },
+   "required": [
+    "path",
+    "bytes",
+    "sha256"
+   ],
+   "title": "PackagedFile",
+   "type": "object"
+  },
+  "PackagedModule": {
+   "additionalProperties": false,
+   "properties": {
+    "moduleId": {
+     "title": "Moduleid",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "version": {
+     "title": "Version",
+     "type": "string"
+    },
+    "file": {
+     "$ref": "#/$defs/PackagedFile"
+    },
+    "filesCount": {
+     "title": "Filescount",
+     "type": "integer"
+    },
+    "warnings": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Warnings",
+     "type": "array"
+    }
+   },
+   "required": [
+    "moduleId",
+    "name",
+    "version",
+    "file",
+    "filesCount",
+    "warnings"
+   ],
+   "title": "PackagedModule",
+   "type": "object"
+  },
+  "PortalData": {
+   "additionalProperties": false,
+   "properties": {
+    "templates": {
+     "items": {
+      "$ref": "#/$defs/PortalTemplate"
+     },
+     "title": "Templates",
+     "type": "array"
+    },
+    "entries": {
+     "items": {
+      "$ref": "#/$defs/PortalEntry"
+     },
+     "title": "Entries",
+     "type": "array"
+    },
+    "projects": {
+     "items": {
+      "$ref": "#/$defs/PortalLocalProject"
+     },
+     "title": "Projects",
+     "type": "array"
+    },
+    "externalModules": {
+     "items": {
+      "$ref": "#/$defs/PortalExternalModule"
+     },
+     "title": "Externalmodules",
+     "type": "array"
+    }
+   },
+   "required": [
+    "templates",
+    "entries",
+    "projects",
+    "externalModules"
+   ],
+   "title": "PortalData",
+   "type": "object"
+  },
+  "PortalEntry": {
+   "additionalProperties": false,
+   "properties": {
+    "provider": {
+     "title": "Provider",
+     "type": "string"
+    },
+    "moduleId": {
+     "title": "Moduleid",
+     "type": "string"
+    },
+    "supportId": {
+     "title": "Supportid",
+     "type": "string"
+    },
+    "entryId": {
+     "title": "Entryid",
+     "type": "string"
+    },
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
+    "help": {
+     "title": "Help",
+     "type": "string"
+    },
+    "category": {
+     "enum": [
+      "indicator",
+      "strategy",
+      "screener",
+      "script",
+      "other"
+     ],
+     "title": "Category",
+     "type": "string"
+    },
+    "icon": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Icon"
+    }
+   },
+   "required": [
+    "provider",
+    "moduleId",
+    "supportId",
+    "entryId",
+    "title",
+    "help",
+    "category"
+   ],
+   "title": "PortalEntry",
+   "type": "object"
+  },
+  "PortalExternalModule": {
+   "additionalProperties": false,
+   "properties": {
+    "moduleId": {
+     "title": "Moduleid",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "version": {
+     "title": "Version",
+     "type": "string"
+    },
+    "description": {
+     "title": "Description",
+     "type": "string"
+    },
+    "enabled": {
+     "title": "Enabled",
+     "type": "boolean"
+    },
+    "state": {
+     "title": "State",
+     "type": "string"
+    },
+    "problem": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Problem"
+    },
+    "sourceType": {
+     "anyOf": [
+      {
+       "enum": [
+        "local",
+        "github"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sourcetype"
+    },
+    "repo": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Repo"
+    }
+   },
+   "required": [
+    "moduleId",
+    "name",
+    "version",
+    "description",
+    "enabled",
+    "state"
+   ],
+   "title": "PortalExternalModule",
+   "type": "object"
+  },
+  "PortalLocalProject": {
+   "additionalProperties": false,
+   "properties": {
+    "projectId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Projectid"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "root": {
+     "title": "Root",
+     "type": "string"
+    },
+    "rootUri": {
+     "title": "Rooturi",
+     "type": "string"
+    },
+    "status": {
+     "enum": [
+      "available",
+      "unavailable",
+      "replaced",
+      "reference"
+     ],
+     "title": "Status",
+     "type": "string"
+    },
+    "lastOpened": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Lastopened"
+    },
+    "moduleId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Moduleid"
+    },
+    "moduleName": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Modulename"
+    },
+    "moduleVersion": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Moduleversion"
+    },
+    "installedInModulesDir": {
+     "default": false,
+     "title": "Installedinmodulesdir",
+     "type": "boolean"
+    },
+    "runtime": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/RuntimeState"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "name",
+    "root",
+    "rootUri",
+    "status"
+   ],
+   "title": "PortalLocalProject",
+   "type": "object"
+  },
+  "PortalTemplate": {
+   "additionalProperties": false,
+   "properties": {
+    "provider": {
+     "title": "Provider",
+     "type": "string"
+    },
+    "moduleId": {
+     "title": "Moduleid",
+     "type": "string"
+    },
+    "supportId": {
+     "title": "Supportid",
+     "type": "string"
+    },
+    "templateId": {
+     "title": "Templateid",
+     "type": "string"
+    },
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
+    "help": {
+     "title": "Help",
+     "type": "string"
+    },
+    "category": {
+     "enum": [
+      "data_source",
+      "module",
+      "other"
+     ],
+     "title": "Category",
+     "type": "string"
+    },
+    "icon": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Icon"
+    }
+   },
+   "required": [
+    "provider",
+    "moduleId",
+    "supportId",
+    "templateId",
+    "title",
+    "help",
+    "category"
+   ],
+   "title": "PortalTemplate",
    "type": "object"
   },
   "Project": {
@@ -3213,5 +4008,10 @@
    "type": "object"
   }
  },
- "changes": true
+ "changes": true,
+ "migration": {
+  "formatVersion": 2,
+  "replacePaths": [],
+  "preservePaths": []
+ }
 }

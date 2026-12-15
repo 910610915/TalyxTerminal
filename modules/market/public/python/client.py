@@ -59,8 +59,12 @@ class MarketClient:
         return await self.ctx.call("market.read_coverage", input, workspace=workspace)
 
     async def read_data(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Candles (data "bars", the default) or a crypto series of one or many instruments, or of an index's members, Returns the result."""
+        """Candles (data "bars", the default), a derived_value metric (with provider and key; symbols optional for global Returns the result."""
         return await self.ctx.call("market.read_data", input, workspace=workspace)
+
+    async def read_derived_catalog(self, input: dict, *, workspace: str | None = None) -> Any:
+        """List available derived_value (custom external numeric series) metrics from enabled sources. When instrumentId Returns the result."""
+        return await self.ctx.call("market.read_derived_catalog", input, workspace=workspace)
 
     async def read_event_body(self, input: dict, *, workspace: str | None = None) -> Any:
         """Fetch full text of an announcement, filing, or news item on demand (bounded local LRU cache). Returns the result."""
