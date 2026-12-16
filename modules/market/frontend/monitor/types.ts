@@ -28,7 +28,7 @@ export type Config = {revision: number; stocks: Record<string, Stock>};
 export type Quote = {price: number; prevClose: number; high: number; low: number; changePct: number; time: number};
 export type Bar = [number, number, number, number, number, number];
 export type Snapshot = {smart?: {mode:"off"|"important"|"direction"; status:string}; config: Config; quotes: Record<string, Quote>; events: {
-  time: number; name: string; symbol: string; rule: string; price: number; failed?: boolean; explanation?: {
+  time: number; name: string; symbol: string; rule: string; price: number; level?: 0 | 1 | 2; failed?: boolean; explanation?: {
     verdict:string; lines:string[]; clues:{title:string;label:string;url?:string;reason:string}[];
   };
 }[]; charts: Record<string, Bar[]>; session: string; time: number; error: string; missing: string[]; layout?: SavedLayout};

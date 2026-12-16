@@ -182,7 +182,8 @@ export class BarBackground implements ISeriesPrimitive<number> {
 // ── line / label / box / polyline / linefill / table ─────────────────────
 
 export interface PineLine { id: number; x1: number | null; y1: number | null; x2: number | null; y2: number | null; xloc: string; extend: string; color: string | null; style: string; width: number; force_overlay?: boolean }
-export interface PineLabel { id: number; x: number | null; y: number | null; text: string; xloc: string; yloc: string; color: string | null; style: string; textcolor: string | null; size: string; textalign: string; force_overlay?: boolean }
+export interface PineLabel { id: number; x: number | null; y: number | null; text: string; xloc: string; yloc: string; color: string | null; style: string; textcolor: string | null; size: string; textalign: string; tooltip?: string | null; force_overlay?: boolean }
+export interface PineLabelHit { label: PineLabel; tooltip: string; x: number; y: number; left: number; top: number; right: number; bottom: number }
 export interface PineBox { id: number; left: number | null; top: number | null; right: number | null; bottom: number | null; xloc: string; extend: string; border_color: string | null; border_width: number; border_style: string; bgcolor: string | null; text: string; text_color: string | null; text_halign: string; text_valign: string; force_overlay?: boolean }
 export interface PinePolyline { id: number; points: { index: number | null; time: number | null; price: number | null }[]; closed: boolean; xloc: string; line_color: string | null; fill_color: string | null; line_style: string; line_width: number; force_overlay?: boolean }
 export interface PineLinefill { id: number; color: string | null; line1_state: PineLine; line2_state: PineLine }
@@ -210,6 +211,7 @@ const DASH: Record<string, number[]> = { dashed: [6, 4], dotted: [1, 3] };
 export class PineDrawings implements ISeriesPrimitive<number> {
   private chart!: IChartApiBase<number>;
   private series!: ISeriesApi<SeriesType, number>;
+  private labelHits: PineLabelHit[] = [];
   requestUpdate: () => void = () => undefined;
   /** `behind`: Pine's `behind_chart` on the price pane, the drawings under the bars (tables stay on top). */
   constructor(
@@ -221,7 +223,16 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     private readonly barIndexOffset: () => number = () => 0,
   ) {}
   attached(param: SeriesAttachedParameter<number>) { this.chart = param.chart; this.series = param.series as ISeriesApi<SeriesType, number>; this.requestUpdate = param.requestUpdate; }
-  replace(set: PineDrawingSet) { this.set = set; this.requestUpdate(); }
+  replace(set: PineDrawingSet) { this.set = set; this.labelHits = []; this.requestUpdate(); }
+
+  /** Hit-test rendered Pine labels with non-empty tooltips in reverse z-order (topmost label first). */
+  hitLabel(x: number, y: number): PineLabelHit | null {
+    for (let index = this.labelHits.length - 1; index >= 0; index--) {
+      const box = this.labelHits[index];
+      if (x >= box.left && x <= box.right && y >= box.top && y <= box.bottom) return box;
+    }
+    return null;
+  }
 
   private isLineTrimmed(line: PineLine): boolean {
     if (line.xloc === "bar_time" || line.extend === "right" || line.extend === "both") return false;
@@ -285,6 +296,7 @@ export class PineDrawings implements ISeriesPrimitive<number> {
 
   private draw(target: CanvasRenderingTarget2D) {
     target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+      this.labelHits = [];
       if (!this.measure(mediaSize.height)) return;
       context.save();
       context.textBaseline = "middle";
@@ -434,6 +446,22 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     context.fillStyle = text; context.textAlign = label.textalign === "left" ? "left" : label.textalign === "right" ? "right" : "center";
     const textX = context.textAlign === "left" ? left + 6 : context.textAlign === "right" ? left + boxWidth - 6 : left + boxWidth / 2;
     lines.forEach((line, row) => context.fillText(line, textX, top + 3 + (size + 3) * row + (size + 3) / 2));
+    const tip = typeof label.tooltip === "string" ? label.tooltip.trim() : "";
+    if (tip) {
+      const hasPointer = hasBg && Boolean(background) && direction !== 0 && style !== "center";
+      const hitTop = hasPointer ? Math.min(top, y) : top;
+      const hitBottom = hasPointer ? Math.max(top + boxHeight, y) : top + boxHeight;
+      this.labelHits.push({
+        label,
+        tooltip: tip,
+        x,
+        y,
+        left,
+        top: hitTop,
+        right: left + boxWidth,
+        bottom: hitBottom,
+      });
+    }
   }
 
   private barPrice(index: number, field: "high" | "low"): number | null {

@@ -21,6 +21,8 @@ import {
   openChart,
   removeComparison,
   retryChart,
+  setHover,
+  setPricePointer,
   setViewReady,
   settleCharts,
   store,
@@ -753,5 +755,38 @@ describe("Chart store streaming, reconnect, layouts, and workspace caps", () => 
     expect(acceptChartTarget(ctx, "p1", `instrument:vi2_eth/${doc2.series.timeframe}`)).toBe(true);
     expect(store.getState().layouts.p1.active).toBe("c2");
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps state.charts[chartId] reference stable when hover or pricePointer changes", () => {
+    const doc = makeDoc({ id: "c1" });
+    store.setState({
+      charts: {
+        c1: { chart: { chartId: "c1", revision: 1, document: doc, drawingGroup: "g", canUndo: false, canRedo: false }, feed: new ChartFeed() } as ChartEntry,
+      },
+      hoverByChart: {},
+      pricePointerByChart: {},
+    });
+    const chartsBefore = store.getState().charts;
+    const entryBefore = chartsBefore.c1;
+
+    setHover("c1", 42);
+    expect(store.getState().hoverByChart.c1).toBe(42);
+    expect(store.getState().charts).toBe(chartsBefore);
+    expect(store.getState().charts.c1).toBe(entryBefore);
+
+    setPricePointer("c1", { y: 120, price: 99.5 });
+    expect(store.getState().pricePointerByChart.c1).toEqual({ y: 120, price: 99.5 });
+    expect(store.getState().charts).toBe(chartsBefore);
+    expect(store.getState().charts.c1).toBe(entryBefore);
+
+    closeChart("c1");
+    expect("c1" in store.getState().hoverByChart).toBe(false);
+    expect("c1" in store.getState().pricePointerByChart).toBe(false);
+
+    // Late hover/pointer callbacks after closeChart must not resurrect closed chart entries.
+    setHover("c1", 7);
+    setPricePointer("c1", { y: 10, price: 1 });
+    expect("c1" in store.getState().hoverByChart).toBe(false);
+    expect("c1" in store.getState().pricePointerByChart).toBe(false);
   });
 });

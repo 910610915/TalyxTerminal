@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { alignedMarkers, alignedPoints, layerPanes, lookupResearchValue, matchesLayer } from "./researchLayer";
+import { alignedMarkers, alignedPoints, layerPanes, lookupResearchValue, matchesLayer, tradeGlyphs } from "./researchLayer";
 
 const day = (d: number, hour = "13:30") => `2025-06-0${d}T${hour}:00Z`;
 const open = (d: number) => Date.parse(day(d, "04:00")); // Market's US daily bar opens at local midnight.
@@ -11,6 +11,30 @@ it("aligns fills to actual bar opens, including every fill within a coarser cand
   expect(alignedMarkers([open(2), open(3)], markers, open(2), open(4)).map(row => row.open)).toEqual([open(2), open(3)]);
   expect(alignedMarkers([open(2)], markers, open(2), open(4)).map(row => [row.open, row.marker.price]))
     .toEqual([[open(2), 104.25], [open(2), 107]]);
+});
+
+const colors = { up: "#0c9", down: "#e34" };
+const buy = { time: open(2), index: 0, side: "buy" as const };
+const sell = { time: open(3), index: 1, side: "sell" as const };
+it("defaults to enlarged Buy and Sell arrows on the correct side using the chart colors", () => {
+  expect(tradeGlyphs([buy, sell], colors, undefined, 10)).toEqual([
+    { time: buy.time, position: "belowBar", shape: "arrowUp", color: colors.up, size: 1.6, text: "Buy" },
+    { time: sell.time, position: "aboveBar", shape: "arrowDown", color: colors.down, size: 1.6, text: "Sell" },
+  ]);
+});
+it("respects localized, hidden and resized trade labels without shifting the markers", () => {
+  const zh = tradeGlyphs([buy, sell], colors, { labels: "zh", size: 2 }, 1);
+  expect(zh.map(m => [m.text, m.size])).toEqual([["买入", 2], ["卖出", 2]]);
+  const arrows = tradeGlyphs([buy, sell], colors, { labels: "off", size: 1 }, 1);
+  expect(arrows.map(m => [m.time, m.text, m.size])).toEqual([[buy.time, undefined, 1], [sell.time, undefined, 1]]);
+});
+it("combines same-side fills per candle while preserving opposite sides and restores labels on zoom", () => {
+  const points = [buy, buy, { ...buy, side: sell.side }, { ...sell, side: buy.side }, sell];
+  const sparse = tradeGlyphs(points, colors, undefined, 5);
+  expect(sparse.map(m => m.text)).toEqual(["Buy", "Sell", undefined, undefined]);
+  expect(tradeGlyphs(points, colors, undefined, 1).map(m => m.text)).toEqual(["Buy", "Sell", "Buy", "Sell"]);
+  expect(points).toHaveLength(5);
+  expect(tradeGlyphs([], colors, undefined, 1)).toEqual([]);
 });
 
 it("uses the last available value in each coarse candle, including a null, without moving the daily close to tomorrow", () => {

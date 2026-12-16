@@ -69,7 +69,7 @@ export function showChartFocus(host: HistoryHost): void {
   }
   focusChart(host.chartId, null);
   if ("at" in focus) view.centerOn(Math.max(focus.at, feed.bars.time[0] ?? focus.at));
-  else view.showTimes(Math.max(focus.from, feed.bars.time[0] ?? focus.from), focus.to ?? feed.bars.time[feed.bars.time.length - 1]);
+  else view.showTimes(Math.max(focus.from, feed.bars.time[0] ?? focus.from), focus.to ?? feed.bars.time[feed.bars.time.length - 1], focus.research);
 }
 
 /** Scrolled near the oldest bar: Market's older bars come back as a replace of a longer window. */

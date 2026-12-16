@@ -26,7 +26,7 @@ const fixture = `<div id="root"></div><script type="module">
   window.closeFlow = React.createRef();
   createRoot(document.getElementById("root")).render(React.createElement(WorkspaceCloseFlow, {
     ref: window.closeFlow, onClosing: async id => { window.order.push("frame gone " + id); },
-    onClosed: async () => { window.order.push("closed"); }, onWorkspaceAction: async () => false, onError: reason => { throw reason; },
+    onClosed: async () => { window.order.push("closed"); }, onWorkspaceAction: async (id, action) => { if (action === "save-derived") window.order.push("save-derived " + id); return action === "status" && id === "U"; }, onError: reason => { throw reason; },
   }));
 </script>`;
 
@@ -56,7 +56,11 @@ describe("Exiting TALYX", () => {
         load(id) {
           if (id === "\0close-runtime") return `export const platformRuntime = () => ({ kernel: { definitions: new Map([["probe", { name: "Probe module" }]]) },
             platform: {
-              "workspace.list_open": async () => [{ workspaceId: "A", name: "Quiet A", snapshotId: null }],
+              "workspace.list_open": async () => [
+                { workspaceId: "A", name: "Quiet A", snapshotId: null },
+                { workspaceId: "S", name: "Saved S", snapshotId: "snap-s" },
+                { workspaceId: "U", name: "Unsaved U", snapshotId: null },
+              ],
               "activity.list": async () => ({ activities: [] }),
               "workspace.delete_preview": async () => [],
               "workspace.close": async ({ workspaceId }) => { window.order.push("host closes " + workspaceId); },
@@ -110,5 +114,43 @@ describe("Exiting TALYX", () => {
     await page.waitForFunction(() => Boolean((window as unknown as { closeFlow?: { current: unknown } }).closeFlow?.current), null, { timeout: 120_000 });
     await page.evaluate(() => (window as unknown as { closeFlow: { current: { close(id: string): Promise<void> } } }).closeFlow.current.close("A"));
     expect(await page.evaluate(() => (window as unknown as { order: string[] }).order)).toEqual(["frame gone A", "host closes A", "closed"]);
+    await page.evaluate(() => { (window as unknown as { order: string[] }).order = []; });
+    await page.evaluate(() => (window as unknown as { closeFlow: { current: { close(id: string): Promise<void> } } }).closeFlow.current.close("S"));
+    expect(await page.evaluate(() => (window as unknown as { order: string[] }).order)).toEqual(["save-derived S", "frame gone S", "host closes S", "closed"]);
+  }, 180_000);
+
+  it("keeps close() pending until an unsaved workspace confirmation dialog is cancelled or confirmed", async () => {
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    await page.goto(`${origin}${fixturePath}`, { waitUntil: "commit" });
+    await page.waitForFunction(() => Boolean((window as unknown as { closeFlow?: { current: unknown } }).closeFlow?.current), null, { timeout: 120_000 });
+
+    // 1. Cancel settles the close() promise without closing the workspace
+    await page.evaluate(() => {
+      const w = window as unknown as { order: string[]; closeDone: boolean; closeFlow: { current: { close(id: string): Promise<void> } } };
+      w.order = [];
+      w.closeDone = false;
+      void w.closeFlow.current.close("U").then(() => { w.closeDone = true; });
+    });
+    const dialog = page.getByRole("dialog", { name: "Close workspace?", exact: true });
+    await dialog.waitFor({ state: "visible", timeout: 5_000 });
+    expect(await page.evaluate(() => (window as unknown as { closeDone: boolean }).closeDone)).toBe(false);
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await dialog.waitFor({ state: "hidden", timeout: 3_000 });
+    await page.waitForFunction(() => (window as unknown as { closeDone: boolean }).closeDone === true);
+    expect(await page.evaluate(() => (window as unknown as { order: string[] }).order)).toEqual([]);
+
+    // 2. Confirm ("Don't save") completes the close sequence before settling close()
+    await page.evaluate(() => {
+      const w = window as unknown as { closeDone: boolean; closeFlow: { current: { close(id: string): Promise<void> } } };
+      w.closeDone = false;
+      void w.closeFlow.current.close("U").then(() => { w.closeDone = true; });
+    });
+    await dialog.waitFor({ state: "visible", timeout: 5_000 });
+    expect(await page.evaluate(() => (window as unknown as { closeDone: boolean }).closeDone)).toBe(false);
+    await dialog.getByRole("button", { name: "Don't save", exact: true }).click();
+    await dialog.waitFor({ state: "hidden", timeout: 3_000 });
+    await page.waitForFunction(() => (window as unknown as { closeDone: boolean }).closeDone === true);
+    expect(await page.evaluate(() => (window as unknown as { order: string[] }).order)).toEqual(["frame gone U", "host closes U", "closed"]);
   }, 180_000);
 });

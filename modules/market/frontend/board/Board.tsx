@@ -2,7 +2,7 @@
    Watchlists, Screener, Events, and Data (Library/Sources/Get data & recording). */
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
-  ModuleContextProvider, TxButton, TxIcon, TxIconButton, TxSearch, TxSegmented, TxTabs, type Json,
+  requestPanelBack, ModuleContextProvider, TxButton, TxIcon, TxIconButton, TxSearch, TxSegmented, TxTabs, type Json,
 } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
 import { createClient } from "../../public/ts/types";
@@ -12,6 +12,7 @@ import { marketPanelStyles } from "../panel/styles";
 import { routeToBoardPlace, type MarketRoute } from "../panel/targets";
 import { hasBrokenEnabledSource, type SourceHealthRow } from "./sourceHealth";
 import { boardStyles } from "./styles";
+import { usePageBack } from "../usePageBack";
 import { CnLhb } from "./CnLhb";
 import { CnSectors } from "./CnSectors";
 import { CryptoPage, type CryptoStart } from "./CryptoPage";
@@ -132,7 +133,7 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
     market: start.market ?? "a-shares",
     page: start.page ?? "overview",
     list: start.list ?? "mine",
-    mode: start.mode ?? "conditions",
+    mode: initialRoute?.screenMode ?? start.mode ?? "conditions",
     data: mappedInitial?.data ?? start.data ?? "library",
     eventsKind: start.eventsKind ?? "all",
     eventsMarket: start.eventsMarket ?? "all",
@@ -141,7 +142,6 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
   const [selectedScreenId, setSelectedScreenId] = useState<string | null>(initialRoute?.screenId ?? start.screenId ?? null);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(initialRoute?.sourceId ?? start.sourceId ?? null);
   const [sourceFailed, setSourceFailed] = useState(false);
-  const [before, setBefore] = useState<Area>(place.area !== "data" ? place.area : "markets");
   const [opening, setOpening] = useState(true);
   const [query, setQuery] = useState(start.search ?? "");
   const [found, setFound] = useState(!!start.search);
@@ -170,7 +170,6 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
   }, [onStateChange, place, selectedWatchlistId, selectedScreenId, selectedSourceId]);
 
   const go = (to: Partial<Place>) => {
-    if (to.area === "data" && place.area !== "data") setBefore(place.area);
     setSelectedScreenId(null);
     setPlace(p => ({
       ...p,
@@ -187,6 +186,25 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
     go({ area: "screener" });
     setSelectedScreenId(id);
   };
+
+  const pageKey = place.area === "markets" ? [place.area, place.market, place.market === "a-shares" ? place.page : ""]
+    : place.area === "data" ? [place.area, place.data] : place.area === "screener" ? [place.area, place.list, place.mode, selectedScreenId] : [place.area];
+  const goBack = usePageBack(ctx, JSON.stringify(pageKey), {place, selectedWatchlistId, selectedScreenId, selectedSourceId},
+    previous => {
+      setPlace(previous.place);
+      setSelectedWatchlistId(previous.selectedWatchlistId);
+      setSelectedScreenId(previous.selectedScreenId);
+      setSelectedSourceId(previous.selectedSourceId);
+      setOpening(false);
+      setFound(false);
+    }, () => {
+      if (place.area === "markets") {
+        if (place.market === "a-shares" && place.page !== "overview") { go({page:"overview"}); return true; }
+        return false;
+      }
+      go({area: "markets"});
+      return true;
+    });
 
   const goRef = useRef(go);
   goRef.current = go;
@@ -205,7 +223,12 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
       if (route.watchlistId !== undefined) setSelectedWatchlistId(route.watchlistId ?? null);
       if (route.screenId !== undefined) setSelectedScreenId(route.screenId ?? null);
       if (route.sourceId !== undefined) setSelectedSourceId(route.sourceId ?? null);
-      setPlace(p => ({ ...p, area: next.area, data: next.data ?? p.data }));
+      setPlace(p => ({
+        ...p,
+        area: next.area,
+        data: next.data ?? p.data,
+        ...(route.screenMode ? { mode: route.screenMode } : {}),
+      }));
       setOpening(false);
     });
   }, [registerRoute]);
@@ -309,9 +332,12 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
       {area === "data" ? (
         <LiveDataPanel view={place.data} go={go} keys={keys} initialSourceId={selectedSourceId}
           initialDownloadSymbol={downloadTarget} onConsumeInitialDownloadSymbol={clearDownloadTarget}
-          onBack={() => go({ area: before })} onFailedChange={setSourceFailed} />
+          onBack={goBack} onFailedChange={setSourceFailed} />
       ) : <>
         <header className="mkb-top">
+          {(area !== "markets" || (market === "a-shares" && page !== "overview")) &&
+            <TxIconButton size="sm" icon="arrow-left" label={t("Back")}
+              onClick={() => requestPanelBack(ctx)} />}
           <div className="mkb-areas"><TxTabs value={area} onChange={next => go({ area: next })} options={[
             { value: "markets", label: t("Markets") },
             { value: "watchlists", label: t("Watchlists") },

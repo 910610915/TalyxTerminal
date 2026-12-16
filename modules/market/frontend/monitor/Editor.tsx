@@ -1,3 +1,4 @@
+import { TxButton, TxSelect, TxInput } from "@talyx/sdk";
 import { useState } from "react";
 import { TxIcon, TxPopover, type ModuleContext } from "@talyx/sdk";
 import { StockPicker } from "./StockPicker";
@@ -24,9 +25,9 @@ function Picker<T extends string>({value, onChange, label, options, examplesByKe
   const help = (key: T) => options[key][examplesByKey ? 2 : 1];
   return <TxPopover label={"选择" + label} open={open} onOpenChange={next => {show(value); setOpen(next);}}
     className="mn-condition-picker" side="right"
-    trigger={<button className="mn-condition-trigger" type="button" aria-label={label + " · " + options[value][0]} title={help(value)}>
+    trigger={<TxButton variant="quiet" className="mn-condition-trigger" type="button" aria-label={label + " · " + options[value][0]} title={help(value)}>
       {options[value][0]}<TxIcon name="chevron-down"/>
-    </button>}>
+    </TxButton>}>
     <div className="mn-condition-options" onKeyDown={e => {
       if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
       e.preventDefault();
@@ -34,14 +35,14 @@ function Picker<T extends string>({value, onChange, label, options, examplesByKe
       const index = buttons.indexOf(e.target as HTMLButtonElement);
       buttons[(index + (e.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length].focus();
     }}>
-      {(Object.keys(options) as T[]).map(key => <button type="button" key={key}
+      {(Object.keys(options) as T[]).map(key => <TxButton variant="quiet" type="button" key={key}
         aria-pressed={value === key} data-autofocus={value === key ? "" : undefined}
         aria-description={help(key)} data-preview={preview === key}
         onMouseEnter={() => show(key)} onFocus={e => {
           show(key); e.currentTarget.scrollIntoView({block:"nearest"});
         }} onClick={() => {if (key !== value) onChange(key); setOpen(false);}}>
         {options[key][0]}{value === key && <TxIcon name="check"/>}
-      </button>)}
+      </TxButton>)}
     </div>
     <div className="mn-condition-help" aria-live="polite">
       <b>{options[preview][0]}</b>
@@ -89,14 +90,14 @@ export function Editor({ctx, stocks, ids, title, close, submit, busy, error}: {
     <form className="mn-dialog" role="dialog" aria-label={title} onSubmit={e => {
       e.preventDefault(); if (!disabled) submit(symbols.join(" "), settings, usingStart && resetStart);
     }}>
-      <header><b>{title}</b><span className="mn-spacer"/><button type="button" disabled={busy} onClick={close} aria-label="关闭">×</button></header>
+      <header><b>{title}</b><span className="mn-spacer"/><TxButton variant="quiet" type="button" disabled={busy} onClick={close} aria-label="关闭">×</TxButton></header>
       <div className="mn-fields">
         {!editing && <StockPicker ctx={ctx} existing={Object.keys(stocks)} candidates={candidates} choose={choose}
           disabled={busy || importing} setImporting={setImporting}/>}
         {ids.length > 1 && <small>以{stocks[ids[0]].name}的条件为模板，保存后替换所选股票的提醒。自定义基准价逐股填写。</small>}
         <div className="mn-line"><b>提醒条件</b><small>任一满足时触发</small><span className="mn-spacer"/>
-          <button type="button" disabled={rules.length >= 12} onClick={() => set({...settings, rules: [...rules,
-            {kind: "gain", value: 3, minutes: 5, basis: "prevClose", cooldown: settings.cooldown}]})}>＋ 添加条件</button>
+          <TxButton variant="quiet" type="button" disabled={rules.length >= 12} onClick={() => set({...settings, rules: [...rules,
+            {kind: "gain", value: 3, minutes: 5, basis: "prevClose", cooldown: settings.cooldown}]})}>＋ 添加条件</TxButton>
         </div>
         {!rules.length && <small>当前仅看行情，不发送提醒。可添加价格、涨跌幅、放量等条件。</small>}
         {rules.map((r, i) => {
@@ -110,28 +111,28 @@ export function Editor({ctx, stocks, ids, title, close, submit, busy, error}: {
                 patch(i, {kind, basis: percent ? (invalid ? "prevClose" : ref) : undefined,
                   value: relative && percent ? r.value : kinds[kind][1] === "元" ? 0 : 3});
               }}/>
-              {r.kind !== "unseal" && <><input required aria-label="阈值" type="number" step="any" min="0.0001" max="10000000"
+              {r.kind !== "unseal" && <><TxInput required aria-label="阈值" type="number" step="any" min="0.0001" max="10000000"
                 value={r.value || ""} onChange={e => patch(i, {value: +e.target.value})}/>{kinds[r.kind][1]}</>}
               <span className="mn-spacer"/>
               <label title="同一只股票的同一条件触发后，冷却期间不再重复提醒。其他条件独立计时。">冷却
-                <select aria-label="冷却时间" value={r.cooldown} onChange={e => patch(i, {cooldown: +e.target.value})}>
+                <TxSelect aria-label="冷却时间" value={r.cooldown} onChange={e => patch(i, {cooldown: +e.target.value})}>
                   {[0,1,3,5,10,30,60].map(n => <option key={n} value={n}>{n ? n + " 分钟" : "不冷却"}</option>)}
-                </select>
+                </TxSelect>
               </label>
-              <button type="button" aria-label="删除条件" onClick={() => set({...settings, rules: rules.filter((_,j) => j !== i)})}>×</button>
+              <TxButton variant="quiet" type="button" aria-label="删除条件" onClick={() => set({...settings, rules: rules.filter((_,j) => j !== i)})}>×</TxButton>
             </div>
             {relative && <div className="mn-line mn-basis">比较基准
               <Picker<Basis> label="比较基准" options={bases} value={ref} onChange={basis => patch(i, {
                 basis, kind: basis === "high" ? "loss" : basis === "low" ? "gain" : r.kind,
               })}/>
-              {ref === "minutes" && <select aria-label="时间窗口" value={r.minutes} onChange={e => patch(i, {minutes: +e.target.value})}>
-                {[1,3,5,10,15,30].map(n => <option key={n} value={n}>{n} 分钟前</option>)}</select>}
+              {ref === "minutes" && <TxSelect aria-label="时间窗口" value={r.minutes} onChange={e => patch(i, {minutes: +e.target.value})}>
+                {[1,3,5,10,15,30].map(n => <option key={n} value={n}>{n} 分钟前</option>)}</TxSelect>}
             </div>}
             <small>{relative ? bases[ref][1] : kinds[r.kind][2]}</small>
             {relative && ref === "custom" && <div className="mn-prices">
               {!symbols.length && <small>先选股票，再填写每只股票的基准价。</small>}
               {symbols.map(s => <label key={s}>{candidates[s] ?? stocks[s]?.name} <small>{s}</small><span className="mn-spacer"/>
-                <input required aria-label={s + " 基准价"} type="number" min="0.0001" step="any" max="10000000"
+                <TxInput required aria-label={s + " 基准价"} type="number" min="0.0001" step="any" max="10000000"
                   value={r.prices?.[s] || ""} placeholder="基准价"
                   onChange={e => patch(i, {prices: {...r.prices, [s]: +e.target.value}})}/>元</label>)}
             </div>}
@@ -143,17 +144,17 @@ export function Editor({ctx, stocks, ids, title, close, submit, busy, error}: {
             <span className="mn-spacer"/>{!resetStart && stocks[s]?.startTime ?
               <>{stocks[s].startPrice} 元 <small>{stamp(stocks[s].startTime!)}</small></> : "等待下一份有效报价"}
           </div>)}</div>
-          <label><input type="checkbox" checked={resetStart} onChange={e => reset(e.target.checked)}/>
+          <label><TxInput type="checkbox" checked={resetStart} onChange={e => reset(e.target.checked)}/>
             保存时重新锁定所选股票的启动价</label>
         </> : <small>开启后按每只股票的首份有效报价锁定。休市时使用最近报价，可在个股提醒中重设。</small>)}
         {!!rules.length && <>
-          <label><input type="checkbox" checked={settings.sound} onChange={e => set({...settings, sound: e.target.checked})}/> 系统通知声音</label>
+          <label><TxInput type="checkbox" checked={settings.sound} onChange={e => set({...settings, sound: e.target.checked})}/> 系统通知声音</label>
           <small>启动后从下一次满足条件开始提醒。图表周期不会改变提醒的比较基准或时间窗口。</small>
         </>}
       </div>
       <footer>{error && <em role="alert">{error}</em>}<span className="mn-spacer"/>
-        <button type="button" disabled={busy} onClick={close}>取消</button>
-        <button className="primary" disabled={disabled}>{editing ? "保存设置" : "添加并开启" + (symbols.length ? " · " + symbols.length + " 只" : "")}</button>
+        <TxButton variant="quiet" type="button" disabled={busy} onClick={close}>取消</TxButton>
+        <TxButton variant="quiet" type="submit" className="primary" disabled={disabled}>{editing ? "保存设置" : "添加并开启" + (symbols.length ? " · " + symbols.length + " 只" : "")}</TxButton>
       </footer>
     </form>
   </div>;

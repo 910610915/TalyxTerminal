@@ -1,9 +1,9 @@
-"""Measures, costs and check thresholds, defined once for Quant.
+"""Measures and statistical metrics defined once for Quant.
 
-Every Quant environment imports this file: the research, strategy and advanced environments (as `native.metrics`) and the Host
-(as `modules.quant.native.metrics`). It uses only the standard library, numpy and pandas: ranks are computed here, so an
-environment without scipy (the strategy one) gets the same numbers. Annualizing takes the bars a year of the instruments'
-trading calendar from Market (stocks about 252 a year, crypto 365); nothing here assumes either.
+Every Quant environment imports this file: worker processes (as ``native.metrics``)
+and the Host (as ``modules.quant.native.metrics``). Uses only the standard library,
+numpy, and optional bottleneck/pandas. Annualization takes the bars-per-year of the
+instruments' trading calendar from Market (never hardcoded).
 """
 from __future__ import annotations
 
@@ -11,83 +11,31 @@ import math
 
 import numpy as np
 
-from .i18n import mark
-
-try:  # the research environment has bottleneck; the others fall back to pandas, with the same ranks
+try:
     import bottleneck as _bn
 except ImportError:  # pragma: no cover - depends on the environment
     _bn = None
 
-# ---------------------------------------------------------------------------------------------------------------- thresholds
-# The site-wide thresholds for signals (factors, models, strategies). A check that fails is listed and never blocks publishing.
-# Checks use in-sample numbers only: the held-out end of the period never enters a check. Allocation has its own set.
-THRESHOLDS = {
-    "significance": {"name": mark("Significance"), "op": ">=", "value": 3.0, "need": "≥ 3.00",
-                     "meaning": "t of the mean daily rank IC, Newey–West for overlapping returns"},
-    "library": {"name": mark("Like the library"), "op": "<", "value": 0.7, "need": "< 0.70",
-                "meaning": "the highest mean daily rank correlation with a library item"},
-    "group_size": {"name": mark("Group size"), "op": ">=", "value": 30, "need": "≥ 30", "meaning": "names in each group on the median day"},
-    "every_year": {"name": mark("Every year"), "op": ">=", "value": 0.75, "need": "≥ 75%",
-                   "meaning": "share of whole years whose rank IC has the sign of the whole period"},
-    "cost_room": {"name": mark("Cost room"), "op": ">=", "value": 2.0, "need": "≥ 2× cost",
-                  "meaning": "break-even cost a trade, against twice the cost assumed"},
-}
-
-# A strategy's seven checks (and the edge of the grid). The three from the approved draft (deflated Sharpe, shuffled drawdown, best five) and
-# the others set with the user on 11-05: the held-out stretch keeps at least half the Sharpe of the rest; walk-forward is at least half as good
-# out of sample as where the values were picked; the neighbouring cells of a sweep keep 80% of this cell's Sharpe and the cell is not on the
-# grid's edge; doubled costs keep half the Sharpe. A value here is a ratio to the number it is judged against (Sharpe over Sharpe), except
-# for the three that are ratios or shares already. "watch" is a failed check; nothing blocks.
-STRATEGY_CHECKS = {
-    "heldout": {"name": "Held-out Sharpe", "op": ">=", "value": 0.5, "need": "≥ 50% of in-sample", "meaning": "Sharpe on the held-out end over the Sharpe before it"},
-    "walk": {"name": "Walk-forward", "op": ">=", "value": 0.5, "need": "≥ 0.50", "meaning": "out-of-sample Sharpe over the Sharpe the values were picked on"},
-    "neighbours": {"name": "Neighbours", "op": ">=", "value": 0.8, "need": "≥ 80% of this", "meaning": "mean Sharpe of the adjacent sweep cells over this cell's"},
-    "edge": {"name": "Edge of the grid", "op": "<=", "value": 0.0, "need": "inside the ranges", "meaning": "whether a value is the smallest or largest the sweep tried"},
-    "costs": {"name": "Costs doubled", "op": ">=", "value": 0.5, "need": "≥ 50% of Sharpe", "meaning": "Sharpe with every cost counted twice over the Sharpe as set"},
-    "shuffle": {"name": "Shuffled trades", "op": "<=", "value": 2.0, "need": "≤ 2× actual", "meaning": "95th-percentile drawdown of the trades in random order, over the actual drawdown"},
-    "top": {"name": "Best five", "op": "<=", "value": 0.5, "need": "≤ 50% of net", "meaning": "the five best trades' (or names') share of the net profit"},
-    "tries": {"name": "Deflated Sharpe", "op": ">=", "value": 0.95, "need": "≥ 95%", "meaning": "probability the Sharpe is above zero after discounting for the runs tried"},
-}
 SHUFFLES = 1000
 SHUFFLE_SEED = 7
-NEIGHBOUR_SHARE = STRATEGY_CHECKS["neighbours"]["value"]
-
-
-def strategy_check(check, value):
-    """"ok" when `value` meets the strategy check, "watch" when not, "notrun" when there is no value."""
-    if value is None or not math.isfinite(value):
-        return "notrun"
-    rule = STRATEGY_CHECKS[check]
-    need = rule["value"]
-    good = {">=": value >= need, ">": value > need, "<=": value <= need, "<": value < need}[rule["op"]]
-    return "ok" if good else "watch"
-
-# Defaults of the one cost model. A trade of a factor or a model costs 5 bps unless set; borrowing the short leg 0.3% a year.
 DEFAULT_TRADE_BPS = 5.0
 DEFAULT_BORROW_PCT = 0.3
 IMPACT_COEFFICIENT = 0.3
-
-
-def passes(check, value, scale=1.0):
-    """Whether `value` meets the threshold `check` (a THRESHOLDS key); `scale` multiplies the threshold (cost room: the cost assumed)."""
-    if value is None or not math.isfinite(value):
-        return False
-    rule = THRESHOLDS[check]
-    need = rule["value"] * scale
-    return value >= need if rule["op"] == ">=" else value < need
+RUN_MINIMUM = 60  # daily returns a run needs before anything is annualized from it
+HIGH_DIM_RATIO = 0.8  # N / T threshold above which DSR flags a high-dimensional estimate notice
 
 
 # ---------------------------------------------------------------------------------------------------------------- numbers
 def finite(value):
-    """A float, or None for missing, infinite and NaN values."""
+    """Return a float, or None for missing, infinite, and NaN values."""
     if value is None:
         return None
-    value = float(value)
-    return value if math.isfinite(value) else None
+    number = float(value)
+    return number if math.isfinite(number) else None
 
 
 def rank_rows(values):
-    """Average ranks (1 = lowest) along each row of a 2-D array; NaN stays NaN. Ties share their mean rank, as Spearman's correlation needs."""
+    """Average ranks (1 = lowest) along each row of a 2-D array; NaN stays NaN."""
     values = np.asarray(values, dtype=float)
     if _bn is not None:
         return _bn.nanrankdata(values, axis=1)
@@ -96,7 +44,7 @@ def rank_rows(values):
 
 
 def row_correlation(left, right, minimum=3):
-    """Pearson correlation of two 2-D arrays row by row, over the cells where both have a value; rows with fewer than `minimum` pairs are NaN."""
+    """Pearson correlation of two 2-D arrays row by row over finite pairs; rows with fewer than ``minimum`` pairs are NaN."""
     left, right = np.asarray(left, dtype=float), np.asarray(right, dtype=float)
     both = ~np.isnan(left) & ~np.isnan(right)
     count = both.sum(axis=1).astype(float)
@@ -112,26 +60,22 @@ def row_correlation(left, right, minimum=3):
 
 
 def rank_correlation(left, right, minimum=3):
-    """Spearman correlation row by row: ranks are taken among the names where both rows have a value, then correlated."""
+    """Spearman correlation row by row among the names where both rows are finite."""
     left, right = np.asarray(left, dtype=float), np.asarray(right, dtype=float)
     both = ~np.isnan(left) & ~np.isnan(right)
     return row_correlation(rank_rows(np.where(both, left, np.nan)), rank_rows(np.where(both, right, np.nan)), minimum)
 
 
 class RankBasis:
-    """What ranking one 2-D array within any subset of its cells needs, sorted once: each row's sort order and its runs of equal values.
-
-    `ranks(mask)` gives the same average ranks as `rank_rows(np.where(mask, values, nan))` without sorting again, so an array compared with
-    many others (a factor with each price style and each holding's returns) is sorted once; kept with the data, it serves every later run.
-    Flat positions are 32-bit, and the runs of equal values are kept only when the array has any."""
+    """Pre-sorted row orders and tie runs for fast repeated subset ranking of a 2-D array."""
 
     def __init__(self, values):
         values = np.asarray(values, dtype=float)
         rows, n = values.shape
-        order = np.argsort(values, axis=1, kind="stable")  # missing values last
+        order = np.argsort(values, axis=1, kind="stable")
         ordered = np.take_along_axis(values, order, axis=1)
         first = np.ones(values.shape, dtype=bool)
-        first[:, 1:] = ordered[:, 1:] != ordered[:, :-1]  # a missing value is never equal to another: each is its own run
+        first[:, 1:] = ordered[:, 1:] != ordered[:, :-1]
         offset = (np.arange(rows, dtype=np.int64) * n)[:, None]
         self.shape = values.shape
         self.order = (order + offset).astype(np.int32).ravel()
@@ -142,39 +86,34 @@ class RankBasis:
             last[:, :-1] = first[:, 1:]
             start = np.maximum.accumulate(np.where(first, index, 0), axis=1)
             end = np.minimum.accumulate(np.where(last, index, n - 1)[:, ::-1], axis=1)[:, ::-1]
-            # For each sorted place: the place before its run of equal values (-1 at a row's start) and the end of the run.
             self.before = np.where(start > 0, start - 1 + offset, -1).astype(np.int32).ravel()
             self.end = (end + offset).astype(np.int32).ravel()
 
     def ranks(self, mask):
-        """Average ranks (1 = lowest) among the cells of each row where `mask` is true (they must hold values); NaN elsewhere."""
+        """Average ranks (1 = lowest) among cells of each row where ``mask`` is True; NaN elsewhere."""
         member = np.asarray(mask, dtype=bool).ravel()[self.order]
         count = np.cumsum(member.reshape(self.shape), axis=1, dtype=np.float64).ravel()
-        if self.before is not None:  # ties share the mean of the places they take
-            count = (np.where(self.before >= 0, count[self.before], 0.0) + 1 + count[self.end]) * .5
+        if self.before is not None:
+            count = (np.where(self.before >= 0, count[self.before], 0.0) + 1 + count[self.end]) * 0.5
         out = np.empty(member.size)
         out[self.order] = np.where(member, count, np.nan)
         return out.reshape(self.shape)
 
 
 def rank_correlation_on(left, left_basis, right, right_basis, minimum=3):
-    """`rank_correlation(left, right)` with each side's ranks from its kept `RankBasis`."""
+    """Spearman correlation row by row using precomputed ``RankBasis`` objects."""
     both = ~np.isnan(left) & ~np.isnan(right)
     return row_correlation(left_basis.ranks(both), right_basis.ranks(both), minimum)
 
 
 def held(close):
-    """Prices as positions see them: a halted name keeps its last price until it trades again, and a name whose prices stop (delisted,
-    or the source has none after) keeps its last close from then on: it is out at that price and earns nothing after. Before its first
-    price a name has none."""
+    """Forward-fill prices along time axis so halted/delisted positions hold their last price."""
     import pandas as pd
     return pd.DataFrame(np.asarray(close, dtype=float)).ffill().to_numpy()
 
 
 def forward_returns(close, holding, delay=0):
-    """The return of each row's names over `holding` bars, starting `delay` bars later: close[t + delay + holding] / close[t + delay] - 1,
-    on `held` prices: a name that stops trading inside the window is out at its last close (the move to it counts, nothing after), so it
-    neither drops out of the day nor earns more."""
+    """Forward return over ``holding`` bars starting ``delay`` bars ahead on held prices."""
     close = held(close)
     out = np.full_like(close, np.nan)
     start, end = delay, delay + holding
@@ -192,7 +131,7 @@ def mean(series):
 
 
 def newey_west_t(series, lags):
-    """t of the mean of a series whose neighbours overlap (an h-day return seen every day overlaps h - 1 neighbours): Newey–West with Bartlett weights."""
+    """Newey-West t-statistic with Bartlett weights for overlapping returns."""
     series = np.asarray(series, dtype=float)
     series = series[~np.isnan(series)]
     n = len(series)
@@ -208,15 +147,12 @@ def newey_west_t(series, lags):
 
 
 def annual_mean(per_bar, annualization):
-    """The mean of a per-bar series times the bars in a year."""
     value = mean(per_bar)
     return None if value is None else value * annualization
 
 
 def signal_years(dates, ic, net, annualization, holding):
-    """A signal's calendar years, the one "by year" of factors and models: each year's mean daily rank IC, its t (Newey–West for overlapping
-    `holding`-day returns) and its long–short return net of cost a year (the mean net return a bar times the bars in a year). A year is whole when the
-    days cover January through December; the "Every year" check counts whole years only."""
+    """Calendar-year breakdown of a signal's daily rank IC, Newey-West t, and annualized net long-short return."""
     ic, net = np.asarray(ic, dtype=float), np.asarray(net, dtype=float)
     years = np.asarray(dates.year)
     first, last = dates[0], dates[-1]
@@ -224,15 +160,22 @@ def signal_years(dates, ic, net, annualization, holding):
     for year in sorted(set(years[np.isfinite(ic)].tolist())):
         inside = years == year
         values = ic[inside & np.isfinite(ic)]
-        whole = not (year == first.year and (first.month > 1 or first.day > 7)) and not (year == last.year and (last.month < 12 or last.day < 24))
-        out.append({"year": int(year), "whole": bool(whole), "days": int(len(values)), "rankIc": float(values.mean()),
-                    "t": newey_west_t(ic[inside], max(holding - 1, 0)), "longShortNet": annual_mean(net[inside], annualization)})
+        whole = not (year == first.year and (first.month > 1 or first.day > 7)) and not (
+            year == last.year and (last.month < 12 or last.day < 24)
+        )
+        out.append({
+            "year": int(year),
+            "whole": bool(whole),
+            "days": int(len(values)),
+            "rankIc": float(values.mean()),
+            "t": newey_west_t(ic[inside], max(holding - 1, 0)),
+            "longShortNet": annual_mean(net[inside], annualization),
+        })
     return out
 
 
 def sharpe(per_bar, annualization, risk_free_per_bar=0.0):
-    """Annualized Sharpe ratio of per-bar returns above the risk-free rate: one per-bar rate, or one for each bar (the 13-week T-bill
-    of that day). Which rate a run used is written beside its Sharpe."""
+    """Annualized Sharpe ratio of per-bar returns above the risk-free rate."""
     series = np.asarray(per_bar, dtype=float)
     rate = np.broadcast_to(np.asarray(risk_free_per_bar, dtype=float), series.shape)
     if not np.isfinite(rate).all():
@@ -245,30 +188,40 @@ def sharpe(per_bar, annualization, risk_free_per_bar=0.0):
     return finite(series.mean() / deviation * math.sqrt(annualization)) if deviation > 0 else None
 
 
+def _equity_path(per_bar):
+    """Compounded equity curve starting from 1.0 with bankruptcy floor at 0.0."""
+    factors = 1.0 + np.nan_to_num(np.asarray(per_bar, dtype=float))
+    bankrupt = np.where(factors <= 0.0)[0]
+    if len(bankrupt):
+        factors = factors.copy()
+        factors[bankrupt[0]:] = 0.0
+    return np.cumprod(factors)
+
+
 def drawdown_path(equity, initial):
-    """Drawdown at each observed equity, including the unobserved opening capital in every high."""
-    values = np.asarray(equity, dtype=float)
-    peaks = np.fmax.accumulate(np.r_[float(initial), values])[1:]
+    """Drawdown at each observed equity, floored at 0.0, including initial capital in peak."""
+    values = np.maximum(np.asarray(equity, dtype=float), 0.0)
+    peaks = np.fmax.accumulate(np.r_[max(float(initial), 0.0), values])[1:]
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.where(peaks > 0, values / peaks - 1, 0.0)
 
 
 def max_drawdown(per_bar):
-    """The deepest fall from a high of the compounded path of per-bar returns, as a negative share."""
-    series = np.nan_to_num(np.asarray(per_bar, dtype=float))
+    """Deepest fall from peak of the compounded equity path, as a negative share."""
+    series = np.asarray(per_bar, dtype=float)
     if not len(series):
         return None
-    path = np.cumprod(1 + series)
+    path = _equity_path(series)
     return finite(drawdown_path(path, 1.0).min())
 
 
 def compounded(per_bar):
-    """Cumulative compounded return of per-bar returns; missing bars count as flat."""
-    return np.cumprod(1 + np.nan_to_num(np.asarray(per_bar, dtype=float))) - 1
+    """Cumulative compounded return of per-bar returns with bankruptcy floor at -1.0."""
+    return _equity_path(per_bar) - 1.0
 
 
 def replaced_share(members, holding):
-    """Share of each row's members that were not members `holding` rows earlier (the turnover of a group at a rebalance)."""
+    """Share of each row's members not present ``holding`` rows earlier."""
     members = np.asarray(members, dtype=bool)
     before = np.zeros_like(members)
     before[holding:] = members[:-holding] if holding else members
@@ -281,26 +234,24 @@ def replaced_share(members, holding):
 
 # ---------------------------------------------------------------------------------------------------------------- costs
 def borrow_per_bar(borrow_pct, annualization):
-    """The yearly borrow fee on a short position, per bar."""
     return borrow_pct / 100 / annualization
 
 
 def break_even_bps(gross_per_bar, traded_per_bar):
-    """The cost a trade at which the gross return is used up: mean gross return over mean traded share, in bps."""
     gross, traded = mean(gross_per_bar), mean(traded_per_bar)
     if gross is None or not traded:
         return None
     return gross / traded * 1e4
 
 
-# ---------------------------------------------------------------------------------------------------------------- strategy measures
+# ---------------------------------------------------------------------------------------------------------------- strategy measures & C10 DSR
 def _normal_cdf(value):
-    return 0.5 * (1 + math.erf(value / math.sqrt(2)))
+    return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
 
 
 def _normal_ppf(p):
-    """Inverse of the standard normal distribution (Acklam's approximation, |error| < 1.2e-9), without scipy."""
-    if not 0 < p < 1:
+    """Inverse standard normal CDF (Acklam's approximation, |error| < 1.2e-9)."""
+    if not 0.0 < p < 1.0:
         return math.copysign(math.inf, p - 0.5)
     a = (-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02, 1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00)
     b = (-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02, 6.680131188771972e+01, -1.328068155288572e+01)
@@ -308,49 +259,247 @@ def _normal_ppf(p):
     d = (7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00)
     low = 0.02425
     if p < low:
-        q = math.sqrt(-2 * math.log(p))
-        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
-    if p > 1 - low:
-        q = math.sqrt(-2 * math.log(1 - p))
-        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+    if p > 1.0 - low:
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
     q = p - 0.5
     r = q * q
-    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
+    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
 
 
 def probabilistic_sharpe(per_period, observations, skew, kurtosis, benchmark=0.0):
-    """Probability the true per-period Sharpe is above `benchmark` (Bailey and López de Prado): `kurtosis` is the plain (not excess) one."""
+    """Probability the true per-period Sharpe exceeds ``benchmark`` (Bailey & Lopez de Prado)."""
     if per_period is None or skew is None or kurtosis is None or observations is None or observations < 3:
         return None
-    variance = 1 - skew * per_period + (kurtosis - 1) / 4 * per_period ** 2
-    if variance <= 0:
+    variance = 1.0 - skew * per_period + (kurtosis - 1.0) / 4.0 * per_period ** 2
+    if variance <= 0.0:
         return None
     return _normal_cdf((per_period - benchmark) * math.sqrt(observations - 1) / math.sqrt(variance))
 
 
+def expected_max_sharpe(tries, observations, variance=None):
+    """Expected maximum per-period Sharpe under the null among ``tries`` (float, no int truncation) effective trials.
+
+    Clamps to ``>= 0.0`` when ``1 < tries < 2`` (or whenever the asymptotic formula produces a negative threshold).
+    """
+    if observations is None or observations < 3:
+        return None
+    n_eff = float(tries) if tries is not None else 1.0
+    if not math.isfinite(n_eff) or n_eff <= 1.0:
+        return 0.0
+    gamma = 0.5772156649015329
+    spread = math.sqrt(variance if variance is not None and variance > 0.0 else 1.0 / observations)
+    expected = spread * ((1.0 - gamma) * _normal_ppf(1.0 - 1.0 / n_eff) + gamma * _normal_ppf(1.0 - 1.0 / (n_eff * math.e)))
+    return max(0.0, expected)
+
+
 def deflated_sharpe(per_period, observations, skew, kurtosis, tries, variance=None):
-    """The probabilistic Sharpe against the best Sharpe expected by luck among `tries` runs (the deflated Sharpe ratio). `variance` is the
-    variance of the per-period Sharpe across the runs; left out, that of one estimate (1 / observations)."""
+    """Probabilistic Sharpe against ``sr_star = expected_max_sharpe(tries, observations, variance)``.
+
+    Preserves fractional ``tries`` (no ``int()`` truncation) and enforces ``sr_star >= 0.0`` when ``1 < tries < 2``.
+    """
     if per_period is None or observations is None or observations < 3:
         return None
-    tries = max(int(tries or 1), 1)
-    if tries == 1:
-        return probabilistic_sharpe(per_period, observations, skew, kurtosis)
-    gamma = 0.5772156649015329
-    spread = math.sqrt(variance if variance else 1 / observations)
-    expected = spread * ((1 - gamma) * _normal_ppf(1 - 1 / tries) + gamma * _normal_ppf(1 - 1 / (tries * math.e)))
-    return probabilistic_sharpe(per_period, observations, skew, kurtosis, expected)
+    sr_star = expected_max_sharpe(tries, observations, variance)
+    if sr_star is None:
+        return None
+    return probabilistic_sharpe(per_period, observations, skew, kurtosis, sr_star)
+
+
+def effective_trials(returns_matrix, *, trade_counts=None):
+    """Approximate Frobenius-based effective independent trials for a sweep return matrix ``(T, N_raw)``.
+
+    Drops zero-trade and zero-variance cells, standardizes with ``ddof=0`` so sample correlation
+    ``C = (Z^T Z) / T`` has exact unit diagonal, and computes:
+        ``F_hat_sq = max(N, ||C||_F^2 - N * (N - 1) / (T - 1))``
+        ``n_eff = min(N, N^2 / F_hat_sq)`` (float, never truncated to int).
+
+    Flags ``highDimNotice = True`` when ``N >= 0.8 * T``.
+    """
+    arr = np.asarray(returns_matrix, dtype=float)
+    if arr.ndim != 2:
+        raise ValueError("returns_matrix must be a 2-D array of shape (observations, trials)")
+    t_raw, n_raw = arr.shape
+    if n_raw == 0 or t_raw < 3:
+        return {
+            "nRaw": int(n_raw),
+            "nValid": 0,
+            "nDropped": int(n_raw),
+            "observations": int(t_raw),
+            "frobeniusSq": None,
+            "debiasedFrobeniusSq": None,
+            "nEffective": 0.0,
+            "highDimNotice": False,
+            "validMask": np.zeros(n_raw, dtype=bool),
+        }
+
+    if trade_counts is not None:
+        counts = np.asarray(trade_counts)
+        if counts.shape != (n_raw,):
+            raise ValueError("trade_counts length must match number of columns in returns_matrix")
+        has_trades = counts > 0
+    else:
+        has_trades = np.ones(n_raw, dtype=bool)
+
+    finite_counts = np.isfinite(arr).sum(axis=0)
+    candidate_mask = has_trades & (finite_counts >= 3)
+    if not np.any(candidate_mask):
+        return {
+            "nRaw": int(n_raw),
+            "nValid": 0,
+            "nDropped": int(n_raw),
+            "observations": 0,
+            "frobeniusSq": None,
+            "debiasedFrobeniusSq": None,
+            "nEffective": 0.0,
+            "highDimNotice": False,
+            "validMask": np.zeros(n_raw, dtype=bool),
+        }
+
+    # Align on rows where every candidate column is finite.
+    cand_cols = arr[:, candidate_mask]
+    common_rows = np.isfinite(cand_cols).all(axis=1)
+    aligned = cand_cols[common_rows]
+    t_obs = int(aligned.shape[0])
+    if t_obs < 3:
+        return {
+            "nRaw": int(n_raw),
+            "nValid": 0,
+            "nDropped": int(n_raw),
+            "observations": t_obs,
+            "frobeniusSq": None,
+            "debiasedFrobeniusSq": None,
+            "nEffective": 0.0,
+            "highDimNotice": False,
+            "validMask": np.zeros(n_raw, dtype=bool),
+        }
+
+    stds = aligned.std(axis=0, ddof=0)
+    nonzero_sub = np.isfinite(stds) & (np.ptp(aligned, axis=0) > 0.0) & (stds > 0.0)
+    # Identical paths are one experiment. Hash their exact bytes before the
+    # finite-sample correction (a repeated column has no null-correlation bias).
+    seen = set()
+    for i in np.flatnonzero(nonzero_sub):
+        key = aligned[:, i].tobytes()
+        if key in seen:
+            nonzero_sub[i] = False
+        seen.add(key)
+    valid_mask = np.zeros(n_raw, dtype=bool)
+    valid_mask[np.flatnonzero(candidate_mask)[nonzero_sub]] = True
+    n_valid = int(valid_mask.sum())
+    n_dropped = int(n_raw - n_valid)
+
+    if n_valid == 0:
+        return {
+            "nRaw": int(n_raw),
+            "nValid": 0,
+            "nDropped": n_dropped,
+            "observations": t_obs,
+            "frobeniusSq": None,
+            "debiasedFrobeniusSq": None,
+            "nEffective": 0.0,
+            "highDimNotice": False,
+            "validMask": valid_mask,
+        }
+    if n_valid == 1:
+        return {
+            "nRaw": int(n_raw),
+            "nValid": 1,
+            "nDropped": n_dropped,
+            "observations": t_obs,
+            "frobeniusSq": 1.0,
+            "debiasedFrobeniusSq": 1.0,
+            "nEffective": 1.0,
+            "highDimNotice": False,
+            "validMask": valid_mask,
+        }
+
+    valid_data = aligned[:, nonzero_sub]
+    means = valid_data.mean(axis=0, keepdims=True)
+    z = (valid_data - means) / stds[nonzero_sub][None, :]
+    # Exact ||C||_F^2 where C = (Z^T Z) / T. Use the smaller Gram matrix for speed.
+    if n_valid <= t_obs:
+        corr = (z.T @ z) / float(t_obs)
+        frob_sq = float(np.sum(corr * corr))
+    else:
+        gram = (z @ z.T) / float(t_obs)
+        frob_sq = float(np.sum(gram * gram))
+
+    bias = float(n_valid * (n_valid - 1)) / float(t_obs - 1)
+    debiased = max(float(n_valid), frob_sq - bias)
+    n_eff = min(float(n_valid), float(n_valid * n_valid) / debiased)
+    high_dim = n_valid >= HIGH_DIM_RATIO * t_obs
+    return {
+        "nRaw": int(n_raw),
+        "nValid": n_valid,
+        "nDropped": n_dropped,
+        "observations": t_obs,
+        "frobeniusSq": frob_sq,
+        "debiasedFrobeniusSq": debiased,
+        "nEffective": n_eff,
+        "highDimNotice": bool(high_dim),
+        "validMask": valid_mask,
+    }
+
+
+def sweep_deflated_sharpe(returns_matrix, selected_index, *, trade_counts=None, risk_free_per_bar=0.0):
+    """Compute estimated Frobenius DSR summary for one cell ``selected_index`` inside a sweep return matrix."""
+    arr = np.asarray(returns_matrix, dtype=float)
+    rf = np.broadcast_to(np.asarray(risk_free_per_bar, dtype=float), (arr.shape[0],))
+    constant = np.ptp(arr, axis=0) == 0
+    arr = arr - rf[:, None]
+    arr[:, constant] = np.nan
+    if 0 <= selected_index < arr.shape[1] and selected_index:
+        # Keep the selected representative even when another candidate has
+        # exactly the same returns.
+        arr[:, [0, selected_index]] = arr[:, [selected_index, 0]]
+        if trade_counts is not None:
+            trade_counts = np.array(trade_counts, copy=True)
+            trade_counts[[0, selected_index]] = trade_counts[[selected_index, 0]]
+        selected_index = 0
+    eff = effective_trials(arr, trade_counts=trade_counts)
+    valid_mask = eff["validMask"]
+    if selected_index < 0 or selected_index >= arr.shape[1] or not valid_mask[selected_index]:
+        return {
+            "dsr": None,
+            "srStar": None,
+            "nEffective": eff["nEffective"],
+            "nValid": eff["nValid"],
+            "nDropped": eff["nDropped"],
+            "observations": eff["observations"],
+            "highDimNotice": eff["highDimNotice"],
+        }
+
+    valid_arr = arr[:, valid_mask]
+    common_rows = np.isfinite(valid_arr).all(axis=1)
+    aligned_all = arr[common_rows]
+    shape = moments(aligned_all[:, selected_index])
+    valid_excess = aligned_all[:, valid_mask]
+    per_period_all = valid_excess.mean(axis=0) / valid_excess.std(axis=0, ddof=1)
+    finite_sr = per_period_all[np.isfinite(per_period_all)]
+    sr_variance = float(np.var(finite_sr, ddof=1)) if len(finite_sr) >= 2 else None
+
+    sr_star = expected_max_sharpe(eff["nEffective"], shape["observations"], variance=sr_variance)
+    dsr = probabilistic_sharpe(shape["perPeriod"], shape["observations"], shape["skew"], shape["kurtosis"], sr_star) if sr_star is not None else None
+    return {
+        "dsr": dsr,
+        "srStar": sr_star,
+        "nEffective": eff["nEffective"],
+        "nValid": eff["nValid"],
+        "nDropped": eff["nDropped"],
+        "observations": eff["observations"],
+        "highDimNotice": eff["highDimNotice"],
+    }
 
 
 def path_drawdown(pnls, capital):
-    """The deepest fall from a high of capital plus the running sum of trade profits, as a negative share of that high."""
     path = capital + np.cumsum(np.asarray(pnls, dtype=float))
     return float(drawdown_path(path, capital).min(initial=0.0))
 
 
 def shuffled_drawdown(pnls, capital, shuffles=SHUFFLES, seed=SHUFFLE_SEED):
-    """The drawdown of the trades as they happened, and the one that 95% of random orders of the same trades stay above (the 5% quantile of
-    their drawdowns, a negative share): the profits are shuffled trade by trade, with a fixed seed so the same trades give the same answer."""
     pnls = np.asarray(pnls, dtype=float)
     rng = np.random.default_rng(seed)
     drawdowns = np.array([path_drawdown(rng.permutation(pnls), capital) for _ in range(shuffles)])
@@ -358,8 +507,7 @@ def shuffled_drawdown(pnls, capital, shuffles=SHUFFLES, seed=SHUFFLE_SEED):
 
 
 def drawdown_episodes(equity, limit=10):
-    """The deepest falls of an equity series (a pandas Series by date): depth, the high before, the low, when it was made back, and days."""
-    values = equity.to_numpy(dtype=float)
+    values = np.maximum(equity.to_numpy(dtype=float), 0.0)
     falls = drawdown_path(values, values[0]) if len(values) else []
     dates = equity.index
     episodes, peak_at, trough_at, depth = [], 0, 0, 0.0
@@ -375,25 +523,35 @@ def drawdown_episodes(equity, limit=10):
     if depth < 0:
         episodes.append((depth, peak_at, trough_at, None))
     episodes.sort()
-    day = lambda at: dates[at].strftime("%Y-%m-%d")
-    return [{"depth": finite(depth), "peak": day(peak), "trough": day(trough), "recovered": day(back) if back is not None else None,
-             "days": int((dates[back if back is not None else len(dates) - 1] - dates[peak]).days)} for depth, peak, trough, back in episodes[:limit]]
+
+    def day(at):
+        return dates[at].strftime("%Y-%m-%d")
+
+    return [{
+        "depth": finite(depth),
+        "peak": day(peak),
+        "trough": day(trough),
+        "recovered": day(back) if back is not None else None,
+        "days": int((dates[back if back is not None else len(dates) - 1] - dates[peak]).days),
+    } for depth, peak, trough, back in episodes[:limit]]
 
 
 # ---------------------------------------------------------------------------------------------------------------- a run's statistics
-# One definition each: a strategy's (and an allocation's) numbers come from the equity at the end of each day, led by
-# the starting capital, and are computed once when the run ends; every place that shows them reads the stored numbers.
-RUN_MINIMUM = 60  # daily returns a run needs before anything is annualized from it
-
-
 def returns_of(equity):
-    """Daily returns of an equity series whose first value is the starting capital."""
+    """Daily returns of an equity series led by starting capital, floored at 0.0 to prevent bankruptcy sign flips."""
     equity = np.asarray(equity, dtype=float)
-    return equity[1:] / equity[:-1] - 1 if len(equity) > 1 else np.array([], dtype=float)
+    if len(equity) <= 1:
+        return np.array([], dtype=float)
+    floored = np.maximum(equity, 0.0)
+    prev = floored[:-1]
+    curr = floored[1:]
+    out = np.zeros(len(prev), dtype=float)
+    alive = prev > 0.0
+    out[alive] = curr[alive] / prev[alive] - 1.0
+    return out
 
 
 def excess_of(per_bar, risk_free_per_bar):
-    """Returns above the risk-free rate; None when the rate is unavailable (a statistic that uses it is then empty, not computed against zero)."""
     if risk_free_per_bar is None or not np.isfinite(risk_free_per_bar).all():
         return None
     series = np.asarray(per_bar, dtype=float)
@@ -401,7 +559,6 @@ def excess_of(per_bar, risk_free_per_bar):
 
 
 def sortino(per_bar, annualization, risk_free_per_bar=0.0):
-    """mean(r − rf) over the root mean square of the shortfalls below the rate, taken over every day (a day above the rate counts as zero), × √A."""
     excess = excess_of(per_bar, risk_free_per_bar)
     if excess is None:
         return None
@@ -413,24 +570,28 @@ def sortino(per_bar, annualization, risk_free_per_bar=0.0):
 
 
 def volatility(per_bar, annualization):
-    """Sample standard deviation of the returns × √A."""
     series = np.asarray(per_bar, dtype=float)
     series = series[~np.isnan(series)]
     return finite(series.std(ddof=1) * math.sqrt(annualization)) if len(series) > 1 else None
 
 
 def cagr(per_bar, annualization):
-    """(final ÷ initial)^(A ÷ number of returns) − 1."""
+    """``(final / initial)^(A / n) - 1`` with bankruptcy floor at equity 0.0 (returning -1.0 when wiped out)."""
     series = np.asarray(per_bar, dtype=float)
     series = series[~np.isnan(series)]
     if len(series) < 2:
         return None
-    growth = float(np.prod(1 + series))
-    return finite(growth ** (annualization / len(series)) - 1) if growth > 0 else None
+    if np.any(series <= -1.0):
+        return -1.0
+    growth = float(np.prod(1.0 + series))
+    if not math.isfinite(growth):
+        return None
+    if growth <= 0.0:
+        return -1.0
+    return finite(growth ** (annualization / len(series)) - 1.0)
 
 
 def equity_drawdown(equity):
-    """The deepest fall of the equity from its highest point so far (the starting capital included), a negative share."""
     equity = np.asarray(equity, dtype=float)
     if not len(equity):
         return None
@@ -438,25 +599,25 @@ def equity_drawdown(equity):
 
 
 def calmar(cagr_value, drawdown):
-    """CAGR over the absolute maximum drawdown, both as defined here."""
     return finite(cagr_value / abs(drawdown)) if cagr_value is not None and drawdown is not None and drawdown < 0 else None
 
 
 def moments(per_bar):
-    """Skew and plain kurtosis: the third and fourth central moments (over n) divided by the sample standard deviation cubed and to the fourth;
-    the per-period Sharpe (mean over sample standard deviation) the probabilistic and deflated Sharpe take with them."""
     series = np.asarray(per_bar, dtype=float)
     series = series[~np.isnan(series)]
     if len(series) < 3 or series.std(ddof=1) == 0:
         return {"observations": len(series), "perPeriod": None, "skew": None, "kurtosis": None}
     deviation = series.std(ddof=1)
     centred = series - series.mean()
-    return {"observations": len(series), "perPeriod": finite(series.mean() / deviation), "skew": finite((centred ** 3).mean() / deviation ** 3),
-            "kurtosis": finite((centred ** 4).mean() / deviation ** 4)}
+    return {
+        "observations": len(series),
+        "perPeriod": finite(series.mean() / deviation),
+        "skew": finite((centred ** 3).mean() / deviation ** 3),
+        "kurtosis": finite((centred ** 4).mean() / deviation ** 4),
+    }
 
 
 def value_at_risk(per_bar, level=0.95):
-    """Historical value at risk and expected shortfall of one period: the (1 − level) quantile of the returns and the mean of the returns at or below it."""
     series = np.asarray(per_bar, dtype=float)
     series = series[~np.isnan(series)]
     if not len(series):
@@ -466,44 +627,53 @@ def value_at_risk(per_bar, level=0.95):
 
 
 def closed_trades(pnls):
-    """What the closed trades made, in money: profit factor (gains over losses), win rate, the longest run of losses, the average win and loss.
-    A loss is a trade whose profit is below zero; a trade at exactly zero is neither and ends a run of losses."""
     pnls = np.asarray(pnls, dtype=float)
     wins, losses = pnls[pnls > 0], pnls[pnls < 0]
     longest = run = 0
     for value in pnls:
         run = run + 1 if value < 0 else 0
         longest = max(longest, run)
-    return {"closed": len(pnls), "winRate": finite(len(wins) / len(pnls)) if len(pnls) else None,
-            "profitFactor": finite(wins.sum() / -losses.sum()) if len(losses) else None, "longestLosing": longest,
-            "averageWin": finite(wins.mean()) if len(wins) else None, "averageLoss": finite(losses.mean()) if len(losses) else None}
+    return {
+        "closed": len(pnls),
+        "winRate": finite(len(wins) / len(pnls)) if len(pnls) else None,
+        "profitFactor": finite(wins.sum() / -losses.sum()) if len(losses) else None,
+        "longestLosing": longest,
+        "averageWin": finite(wins.mean()) if len(wins) else None,
+        "averageLoss": finite(losses.mean()) if len(losses) else None,
+    }
 
 
 def run_statistics(equity, annualization, risk_free_per_bar, *, pnls, trades, traded=0.0, costs=None, benchmark=None):
-    """A run's key numbers from its daily equity (led by the starting capital). `risk_free_per_bar` is a rate a day for each return, or None when
-    it is unavailable; `pnls` the profits of the closed trades and `trades` how many there were in all; `traded` the value bought and sold;
-    `costs` every cost item added up; `benchmark` the benchmark's daily returns over the same days, its first day included. Under RUN_MINIMUM
-    daily returns nothing is annualized, and without trades there is no Sharpe."""
     equity = np.asarray(equity, dtype=float)
-    returns = returns_of(equity)
+    floored = np.maximum(equity, 0.0)
+    returns = returns_of(floored)
     days = len(returns)
     years = days / annualization if days else None
     short, idle = days < RUN_MINIMUM, not trades
     excess = excess_of(returns, risk_free_per_bar)
     grow = cagr(returns, annualization)
-    drawdown = equity_drawdown(equity)
+    drawdown = equity_drawdown(floored)
     bench = cagr(benchmark, annualization) if benchmark is not None else None
-    mean_equity = float(equity[1:].mean()) if days else None
+    mean_equity = float(floored[1:].mean()) if days else None
     shape = moments(excess) if excess is not None else moments(returns)
-    out = {"days": days, "totalReturn": finite(equity[-1] / equity[0] - 1) if len(equity) > 1 and equity[0] else None,
-           "cagr": grow, "volatility": volatility(returns, annualization), "maxDrawdown": drawdown, "calmar": calmar(grow, drawdown),
-           "sharpe": sharpe(returns, annualization, risk_free_per_bar) if excess is not None else None,
-           "sortino": sortino(returns, annualization, risk_free_per_bar) if excess is not None else None,
-           "probabilisticSharpe": probabilistic_sharpe(shape["perPeriod"], shape["observations"], shape["skew"], shape["kurtosis"]) if excess is not None else None,
-           "benchmarkCagr": bench, "overBenchmark": finite(grow - bench) if grow is not None and bench is not None else None,
-           "turnover": finite(traded / 2 / mean_equity / years) if mean_equity and years else None,
-           "costsAYear": finite(costs / mean_equity / years) if costs is not None and mean_equity and years else None,
-           "trades": trades, "openAtEnd": trades - len(pnls), **{key: value for key, value in closed_trades(pnls).items() if key != "closed"}}
+    out = {
+        "days": days,
+        "totalReturn": finite(floored[-1] / floored[0] - 1) if len(floored) > 1 and floored[0] else None,
+        "cagr": grow,
+        "volatility": volatility(returns, annualization),
+        "maxDrawdown": drawdown,
+        "calmar": calmar(grow, drawdown),
+        "sharpe": sharpe(returns, annualization, risk_free_per_bar) if excess is not None else None,
+        "sortino": sortino(returns, annualization, risk_free_per_bar) if excess is not None else None,
+        "probabilisticSharpe": probabilistic_sharpe(shape["perPeriod"], shape["observations"], shape["skew"], shape["kurtosis"]) if excess is not None else None,
+        "benchmarkCagr": bench,
+        "overBenchmark": finite(grow - bench) if grow is not None and bench is not None else None,
+        "turnover": finite(traded / 2 / mean_equity / years) if mean_equity and years else None,
+        "costsAYear": finite(costs / mean_equity / years) if costs is not None and mean_equity and years else None,
+        "trades": trades,
+        "openAtEnd": trades - len(pnls),
+        **{key: value for key, value in closed_trades(pnls).items() if key != "closed"},
+    }
     if not np.isfinite(equity).all():
         for key in ("volatility", "maxDrawdown", "calmar", "sharpe", "sortino", "probabilisticSharpe", "turnover", "costsAYear", "overBenchmark", "cagr"):
             out[key] = None

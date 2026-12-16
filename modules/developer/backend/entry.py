@@ -1,11 +1,20 @@
 """Developer's declarations: shared documents and projects other modules and AI use, the points modules provide
 documents and editing help at, a new module from the template, and the panel's own routes. The contract is generated
 from this file."""
+from pathlib import Path
 from typing import Any
 
 from talyx_sdk import ContractError
 from talyx_sdk.declare import Module
 from talyx_sdk.i18n import t
+from talyx_sdk.migration import (
+    ExportBundleMeta,
+    ExportInspect,
+    ImportInspect,
+    PostImportContext,
+    PostImportReportPart,
+    inspect_import_version,
+)
 from talyx_sdk.process import Call, Context
 
 from . import data_formats, sdk_sources
@@ -53,15 +62,56 @@ async def delete_workspace(workspace: str, *, preview: bool) -> list[str]:
         await _running().documents.forget_workspace(workspace)
     return []
 
+
+async def _migration_inspect_export(ctx: Context) -> ExportInspect:
+    return ExportInspect(
+        summary=t("Local project paths and editor history are specific to this computer and are skipped."),
+        estimatedBytes=0,
+        extras=[],
+        formatVersion=module.format_version,
+    )
+
+
+async def _migration_export_bundle(ctx: Context, dest_dir: Path, selected_extras: list[str]) -> ExportBundleMeta:
+    return ExportBundleMeta(
+        formatVersion=module.format_version,
+        summary=t("Skipped local project paths and editor history."),
+        includedExtras=[],
+    )
+
+
+async def _migration_inspect_import(ctx: Context, src_dir: Path, meta: dict[str, Any]) -> ImportInspect:
+    return inspect_import_version(
+        meta,
+        module.format_version,
+        summary_override=t("Local project paths and editor history are skipped; target computer projects stay unchanged."),
+    )
+
+
+async def _migration_post_import(ctx: Context, context: PostImportContext) -> PostImportReportPart:
+    return PostImportReportPart()
+
+
+module.on_migration(
+    inspect_export=_migration_inspect_export,
+    export_bundle=_migration_export_bundle,
+    inspect_import=_migration_inspect_import,
+    post_import=_migration_post_import,
+    replace_paths=[],
+    preserve_paths=[],
+)
+
 module.event("projects_changed", m.Empty, "The registered project list or a project in it changed.")
 module.event("document_changed", m.DocumentChanged, "A shared document's buffer, saved text or state changed.")
 module.extension_point(
     "development_support", descriptor=m.DevelopmentSupport,
-    description="Help for documents a module knows: guides and examples listed in Developer's Help, and with the "
-                "language capability the Python a matching file is analysed against.",
-    actions={"invoke": (Answer, Answer, "{capability, command, document, project}: for language, command "
-                                        "environment answers {environment: {python: {interpreterPath, "
-                                        "environmentPath}}, languageMaterials}.")})
+    description="Help for documents a module knows: guides and examples listed in Developer's Help, (language) the "
+                "Python a matching file is analysed against, (entry) code/script authoring entries, and (template) "
+                "standalone TALYX module starter templates.",
+    actions={"invoke": (Answer, Answer, "{capability, command, target, document, project}: "
+                                        "language/environment answers {environment, languageMaterials}; "
+                                        "entry/open answers {openTarget} or {documentSource}; "
+                                        "template/render answers {files: {relativePath: text}, openFile?}.")})
 module.extension_point(
     "document_source", descriptor=m.DocumentSourceDescriptor,
     description="Documents a module serves itself, opened in Developer's editor by {kind: contribution, providerId: "
@@ -147,6 +197,16 @@ async def save_document(input: m.SaveDocumentInput, call: Call) -> m.SaveResult:
     return await _running().documents.save(_value(input), call)
 
 
+@module.action("documents.replace_files", effects=["write", "delete"],
+               errors=["conflict", "not_found", "permission_denied", "source_replaced", "source_unavailable", "invalid_input"],
+               examples=[{"files": [{"documentId": "document:1a2b", "expectedVersion": 2,
+                                     "expectedSourceVersion": "0" * 64, "content": "print(2)"}]}])
+async def replace_files(input: m.ReplaceFilesInput, call: Call) -> list[m.DocumentReceipt]:
+    """Replace clean shared UTF-8 files after checking all buffer versions and disk SHA-256 values.
+    Null content removes the selected file. A dirty buffer or changed file rejects the entire batch."""
+    return [documents.receipt(value) for value in await _running().documents.replace_files(_value(input)["files"], call)]
+
+
 @module.action("documents.create", effects=["write"], errors=['conflict', 'permission_denied', 'source_replaced', 'source_unavailable'],
                examples=[{'projectId': '<id>', 'relativePath': 'backend/tools.py', 'content': '...'}])
 async def create_document(input: m.CreateDocumentInput, call: Call) -> m.DocumentReceipt:
@@ -225,14 +285,42 @@ async def instructions(input: m.InstructionsInput, call: Call) -> m.Instructions
     return _running().instructions(input.projectId, input.startLine, input.lineCount, input.expectedDigest, input.startChar)
 
 
-@module.action("projects.create_module", effects=["write"], errors=['conflict', 'invalid_input', 'invalid_module'],
-               examples=[{'name': 'Signals'}])
+@module.action("projects.create_module", effects=["write", "code"], errors=['conflict', 'invalid_input', 'invalid_module', 'not_found'],
+               examples=[{'name': 'Signals'}, {'name': 'My Feed', 'templateProvider': 'market:market_dev', 'templateId': 'market_data_source'}])
 async def create_module(input: m.CreateModuleInput, call: Call) -> m.CreatedModule:
-    """Create a new TALYX module from Developer's template (one action, greet, and a panel that calls it) in the folder
-    of the user's installed modules, and open it as a project. First select its project in Developer and click
-    Use in TALYX to install and start it. After a
-    change, reloading it regenerates its contract and restarts only it. Example: {"name":"Signals"}."""
-    return await _running().create_module(input.name, input.moduleId)
+    """Create a new TALYX module from Developer's built-in templates (panel_module or backend_module) or any
+    module-contributed template from developer.portal.read, generate its contract via the platform, and open it
+    as a project. Select it in Developer and click Use in TALYX to install and start it."""
+    return await _running().create_module(
+        input.name,
+        input.moduleId,
+        template_provider=input.templateProvider,
+        template_id=input.templateId,
+        author=input.author,
+    )
+
+
+@module.action("projects.package_module", effects=["write", "code"],
+               errors=['conflict', 'invalid_input', 'invalid_module', 'permission_denied', 'source_replaced', 'source_unavailable'],
+               examples=[{'projectId': '<id>'}, {'projectId': '<id>', 'outputPath': 'D:/exports/my_module-0.1.0.zip'}])
+async def package_module(input: m.PackageModuleInput, call: Call) -> m.PackagedModule:
+    """Validate a module project (no unsaved buffers, valid manifest and entry files), regenerate public/contract.json
+    via the platform in the module's own Python environment, and package a clean <moduleId>/... ZIP archive."""
+    return await _running().package_module(input.projectId, input.outputPath)
+
+
+@module.action("portal.read", effects=["read"], examples=[{}])
+async def read_portal(input: m.Empty, call: Call) -> m.PortalData:
+    """Aggregate Developer's entry portal: built-in and module-contributed module templates, code/script creation
+    entries from enabled modules, local development projects, and installed external modules."""
+    return await _running().portal(call.workspace_id)
+
+
+@module.action("entries.open", effects=["write"], errors=['invalid_input', 'not_found', 'unavailable'],
+               examples=[{'moduleId': 'market', 'supportId': 'market_dev', 'entryId': 'screener_script'}])
+async def open_entry(input: m.OpenEntryInput, call: Call) -> m.OpenedEntry:
+    """Invoke an enabled module's declared creation entry and return its openTarget or documentSource."""
+    return await _running().supports.open_entry(input.moduleId, input.supportId, input.entryId)
 
 
 @module.action("documents.read_checkpoint", effects=["read"], errors=["checkpoint_damaged", "source_unavailable", "invalid_input"],

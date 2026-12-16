@@ -14,9 +14,10 @@ Interface labels are in **bold**; menus are written **Menu › Item**.
 4. [Chart](#4-chart)
 5. [Quant](#5-quant)
 6. [Agent](#6-agent)
-7. [Developer: writing your own modules](#7-developer-writing-your-own-modules)
-8. [Data and privacy](#8-data-and-privacy)
-9. [Getting help](#9-getting-help)
+7. [External signals](#7-external-signals)
+8. [Developer: writing your own modules](#8-developer-writing-your-own-modules)
+9. [Data and privacy](#9-data-and-privacy)
+10. [Getting help](#10-getting-help)
 
 ## 1. Install and start
 
@@ -32,7 +33,7 @@ Interface labels are in **bold**; menus are written **Menu › Item**.
 
 **Updates.** With **Settings › General › Tell me when a new version is out** on (the default), TALYX asks GitHub for the latest release at start and once a day; nothing about you is sent. A newer version shows a mark in the top bar. **Update** downloads the installer, verifies its SHA-256 checksum, closes TALYX, installs and reopens it, keeping your workspaces, data and settings. The first start of a new version shows its release notes once.
 
-**Uninstall** from **Installed apps** in Windows Settings. Your data stays (see [Data and privacy](#8-data-and-privacy)).
+**Uninstall** from **Installed apps** in Windows Settings. Your data stays (see [Data and privacy](#9-data-and-privacy)).
 
 ## 2. Workspaces, panels and settings
 
@@ -57,8 +58,9 @@ Each module opens as a panel. Drag a panel's tab to dock it beside another, spli
 
 The gear in the top bar opens **Settings**. **Scope** switches between **Global** and **This workspace**: a workspace follows the global value until you change it there, and **Reset to global** undoes that. Settings tied to the machine or shared data (language, start-up, data sources and keys, notification channels) are global only.
 
-- **General**: **Language** (English or 简体中文; the window reloads and keeps unsaved work), **Up color** (**Green up** or **Red up**, for prices, P&L, buy and sell everywhere), **Start TALYX when you sign in**, **Keep the computer awake while work is running**, version and updates.
+- **General**: **Language** (English or 简体中文; the window reloads and keeps unsaved work), **Up color** (**Green up** or **Red up**, for prices, P&L, buy and sell everywhere), **Start TALYX when you sign in**, **Keep the computer awake while work is running**, **Configuration migration** (export or import a portable ZIP archive without API keys or caches), version and updates.
 - **Notifications**: **Notification channels** (global) for Telegram, Feishu, DingTalk, Discord, or **Custom webhook**, with **Send test**. Custom webhooks support an optional JSON object template (`{{title}}`, `{{body}}`, `{{text}}`, `{{producer}}`, `{{timestamp}}`), custom request headers, and HMAC-SHA256 signing headers (`X-TALYX-Timestamp` and `X-TALYX-Signature`). **In-app notifications** controls the floating top-right notification banner globally or per workspace, including per-module toggles. Chart alerts, Quant, and Agent can notify through them.
+- **External signals**: configure the dedicated local webhook port, inbound webhooks, outbound WebSocket/SSE subscriptions, and view the redacted audit log ([External signals](#7-external-signals)).
 - **External AI**: copy generic MCP connection config (**HTTP**, **JSON**, or **Stdio**) and manage active external AI sessions.
 - Below these, each module's own pages, such as **Market data › Sources** or **Chart › General**.
 
@@ -137,7 +139,7 @@ Chart follows TradingView. A Chart panel is one layout of 1 to 8 charts, and a w
 
 Chart types include candles, bars, lines, areas, baseline, Heikin Ashi, and Renko, Kagi, Point & figure, Line break and Range. A chart loads the latest 10,000 bars and up to 30,000 as you scroll back. The legend shows the feed state (live, delayed, history only, market closed, recovering, or failed with **Retry**).
 
-**Indicators.** **Built-in** has 43; there are also **Favorites** and **My indicators**. Volume is an indicator on every new chart. A failing indicator shows the reason in its own legend; the rest keep working. Indicators can read other symbols and timeframes (`request.security`) and Market's derived series by suffix: `_OI`, `_FR` (funding rate), `_MARK`, `_INDEX`.
+**Indicators.** **Built-in** has 48 indicators (44 PyneCore scripts, including **External Signal Markers**, plus 4 native order-flow indicators: **CVD**, **Delta**, **Liquidity heatmap**, and **Volume footprint**); there are also **Favorites** and **My indicators**. Volume is an indicator on every new chart. A failing indicator shows the reason in its own legend; the rest keep working. Indicators can read other symbols and timeframes (`request.security`), Market's derived series by suffix (`_OI`, `_FR` funding rate, `_MARK`, `_INDEX`), and external signal channels ([External signals](#7-external-signals)).
 
 **Your own indicators.** In the **Editor** tab, **New indicator…**, write it, **Add to chart**. Indicators are Python scripts run by PyneCore: Pine semantics, but not Pine, so TradingView Pine scripts cannot be pasted in. Developer's help has "Writing Chart indicators".
 
@@ -242,13 +244,58 @@ Agent is an AI assistant that works through TALYX: it sees what you are looking 
 
 **Plan mode** makes it propose a plan for you to approve first. Approvals appear as cards; the side pane shows subagents, tasks and changes. A turn's changes to files and objects can be undone (**Undo**) and redone. **Edit from here** rewrites one of your messages, optionally undoing later changes; **Fork from here** branches a conversation. Agent's Python runs as your Windows user with your permissions and is not sandboxed.
 
-**Bots** have their own role, model, permissions, budget and history. They run on schedules (presets include **Pre-market brief** and **Weekly review**), wake on events such as Chart alerts, and can work in groups. Chats can be scheduled too (**Scheduled**). Schedules run while the workspace is open; those missed while it was closed run once when it reopens. Unanswered background approvals expire as not done.
+**Bots** have their own role, model, permissions, budget and history. They run on schedules (presets include **Pre-market brief** and **Weekly review**), wake on events such as Chart alerts and [External signals](#7-external-signals), and can work in groups. Chats can be scheduled too (**Scheduled**). Schedules run while the workspace is open; those missed while it was closed run once when it reopens. Unanswered background approvals expire as not done.
 
 **Settings › Agent** also has **General**, **Chats**, **Bots**, **Personalization** (instructions, memory, knowledge folders with read-only or read-write access), **Search** (the model's own, Exa, or Tavily with a key), **Skills**, **Knowledge**, **Usage** and **Spending limit** (a monthly cap that stops new paid requests).
 
 **AI apps outside TALYX** that support MCP (for example Claude Code via `claude mcp add --transport http talyx http://127.0.0.1:<port>/mcp`, Codex, or any MCP-compatible client) use the same actions. Open **Settings › External AI** to copy the generic **HTTP** endpoint (`/mcp`), **JSON** (`mcpServers` HTTP config), or **Stdio** (`python -m host.mcp_bridge`, which discovers TALYX's active port automatically) configuration. A new `/mcp` session asks you to confirm which workspace to bind before acting (scripts that need a workspace-locked endpoint can still target `/mcp/workspaces/<workspaceId>`). The outside app's own approvals apply. **Settings › External AI** also lists active sessions with **Disconnect**.
 
-## 7. Developer: writing your own modules
+## 7. External signals
+
+External signals let TALYX receive structured or plain-text events from outside tools (such as TradingView alerts, custom Python scripts, or live WebSocket/SSE feeds) and pass them to Chart indicators and Agent Bots. Channels are global across all workspaces and managed in **Settings › External signals**.
+
+### Dedicated webhook port and public tunnel safety
+
+Inbound webhooks run on a **dedicated local loopback port** (`8752` by default, configurable from `1024` to `65535` at the top of **Settings › External signals**), bound strictly to `127.0.0.1` and physically isolated from the main TALYX port:
+
+- The dedicated webhook port serves **only** `POST /hooks/signals/{channel_id}`; every other path returns `404`.
+- **Never expose the main TALYX port to the internet.** If you use a public tunnel (such as Cloudflare Tunnel or ngrok) to receive webhooks from cloud services like TradingView, **forward only the dedicated webhook port (`127.0.0.1:8752` by default)**. As defense-in-depth, the main TALYX port also rejects reverse-proxy forwarding headers and non-local `Host` headers.
+- If the configured webhook port is already used by another program, TALYX still starts normally, shows a port-conflict error in **Settings › External signals** (and in **Needs attention** when at least one inbound webhook channel is enabled), and rebinds immediately when you save a different port.
+
+### Inbound webhooks and TradingView setup
+
+Each inbound webhook channel has a unique URL (`http://127.0.0.1:<port>/hooks/signals/<channel_id>`), a per-minute rate limit (1–600 req/min), and one of five authentication modes:
+
+1. **JSON body field (`body_secret`, recommended for TradingView JSON alerts)**: TradingView alert webhooks do not support custom HTTP headers and often send `Content-Type: text/plain`. Put the secret inside your JSON alert body (default field name `secret`, configurable). TALYX verifies it in constant time and **strips the secret field before storing**, so the secret never appears in signal history, charts, or AI context.
+2. **Custom HTTP header (`header`)**: sends the secret in `X-Talyx-Secret` (or a custom header name). Best for scripts and backend services.
+3. **Authorization: Bearer (`bearer`)**: sends `Authorization: Bearer <secret>`.
+4. **HMAC-SHA256 signature (`hmac_sha256`)**: signs the raw request body with HMAC-SHA256 hex digest in `X-Talyx-Signature-256: sha256=<hex>`.
+5. **URL query token (`query_token`, `?token=`)**: plain-text fallback only when neither HTTP headers nor JSON body fields can be configured. The full URL containing `?token=<secret>` is shown **only once** upon channel creation or secret rotation; treat it like a password and never share or commit it.
+
+Both the one-time secret card and the channel **Edit** dialog provide copyable **PowerShell**, **Python**, and **cURL** request examples.
+
+### Outbound WebSocket and SSE channels
+
+TALYX can also subscribe directly to remote **WebSocket** (`ws://`, `wss://`) or **Server-Sent Events (SSE)** (`http://`, `https://`) streams:
+
+- Authentication supports **None**, **Authorization: Bearer**, or **Custom HTTP header** (stored in Windows Credential Manager). Keep secrets in the **Secret** field rather than **Custom headers**, because custom headers are exported with configuration backups.
+- Outbound **WebSocket** channels support an optional **Initial subscribe message** (up to 8 KB, sent once after each connection opens, for example `{"op":"subscribe","channel":"signals"}`). Standard WebSocket protocol ping/pong heartbeats are handled automatically; custom application-level JSON ping/pong heartbeats are not yet supported.
+- Outbound **SSE** channels require a `200` response with `Content-Type: text/event-stream` and automatically resume using `Last-Event-ID`.
+
+### Using signals in Chart and Agent Bots
+
+- **Chart (generic built-in indicator)**: add **External Signal Markers** from **Indicators** and choose a channel in its settings. Symbol matching supports **Loose** (default) and **Strict** modes across US, A-share, Hong Kong, Taiwan, FX, and crypto symbol formats.
+- **Chart (dedicated 1-to-1 indicator)**: write a custom `@pyne` indicator bound directly to a channel by **Channel ID** (use **Copy ID** in the channel's **Edit** dialog) or channel name, for example `channel: str = input.signal_channel("sig_xxxxxxxx", "Signal channel")` or `signals.events(...)`. External signal indicators cannot be attached to Chart alerts; use an Agent Bot for automated reactions.
+- **Agent Bots**: add an event-triggered routine on **External signals** for one specific channel or all enabled channels. External payloads are clearly delimited as untrusted external data. TALYX does not place real broker or exchange orders automatically.
+
+### Testing, simulation, history cleanup, and deduplication
+
+- **Test** performs a **dry-run probe** with zero side effects: for webhooks it verifies the local listener, secret, and authentication without storing a record, drawing on charts, or waking Bots; for outbound WS/SSE it tests the remote handshake.
+- **Simulate** opens a dialog with an editable JSON payload that **stores a signal in the channel and triggers subscribed charts and active Bots** so you can verify your end-to-end setup deliberately.
+- **Clear signal history** (inside the channel **Edit** dialog) removes stored signal records and resets deduplication for that channel while keeping its Channel ID, URL, secret, and subscriptions intact.
+- **Deduplication and retention**: TALYX retains up to **90 days** or **50,000 records** per channel (max 256 KB per record, 1 MiB per HTTP request). Deduplication defaults to **Header / SSE ID only** (deduplicating only HTTP `Idempotency-Key` headers or SSE `id:` frames so payloads reusing a top-level `"id"` such as a strategy number are never silently ignored). If your sender assigns a unique top-level `"id"` to each event, you can optionally switch the channel to **Also deduplicate by JSON top-level id** (applied across the 90-day retention window).
+
+## 8. Developer: writing your own modules
 
 Developer is TALYX's editor: a project file tree and a Monaco editor; Python files of Quant objects get completion, go to definition and error marks. The project switcher has **New TALYX module**, **Open folder**, **Remove from list** and **Move to Recycle Bin**. For cross-file search, a terminal and breakpoints, **Open in VS Code** (needs VS Code with `code` on PATH and its Python extension); saves in VS Code show up within a second. Unsaved edits survive restarts (**Recovery**), **File history** keeps earlier versions, and a file changed on disk while you have edits is marked **Changed on disk** for you to choose.
 
@@ -261,7 +308,7 @@ Developer is TALYX's editor: a project file tree and a Monaco editor; Python fil
 
 A module declares its actions, data streams, settings and panels in Python; TALYX reads these declarations before running the code, and they are what other modules and AI see. Developer's help lists the SDK references. An installed module runs in its own process, which isolates crashes but is not a security sandbox: install only modules you trust.
 
-## 8. Data and privacy
+## 9. Data and privacy
 
 There is no TALYX account. The installed application keeps everything in `%LOCALAPPDATA%\TALYX\Data`:
 
@@ -274,13 +321,13 @@ There is no TALYX account. The installed application keeps everything in `%LOCAL
 | Agent skills | `module-files\agent\skills\` |
 | Modules you installed or wrote (their code; their data is in `modules\<module>\` above, and uninstalling a module removes only its code) | `installed-modules\` |
 
-**Keys** for data sources, AI providers, search and notification channels are kept in Windows Credential Manager, not in files; TALYX only shows whether one is set.
+**Keys** for data sources, AI providers, search, notification channels, and external signal channels are kept in Windows Credential Manager, not in files or configuration migration archives; TALYX only shows whether one is set.
 
-**What leaves your computer**: requests to the data sources you enable (through your Windows proxy settings); the update check to GitHub, if on; your messages and what Agent reads to answer them, to the model provider you chose, and searches to the search service; outbound notification channel deliveries; the contact e-mail sent to the SEC.
+**What leaves your computer**: requests to the data sources you enable (through your Windows proxy settings); the update check to GitHub, if on; your messages and what Agent reads to answer them, to the model provider you chose, and searches to the search service; outbound notification channel deliveries; outbound WebSocket and SSE external signal connections you configure; the contact e-mail sent to the SEC. Inbound external signal webhooks listen only on `127.0.0.1` unless you separately run your own tunnel.
 
-**Upgrades** convert your data to the new format and keep it. An older version does not open data written by a newer one; it says so and leaves the data untouched. Uninstalling keeps `Data`; to remove everything, delete that folder and TALYX's entries in Credential Manager.
+**Configuration migration and upgrades**: **Settings › General › Configuration migration** exports and imports workspaces, settings, channel skeletons, and module configurations as a portable ZIP archive without exporting credentials or caches, backing up your existing configuration automatically before importing. Upgrades convert your data to the new format and keep it. An older version does not open data written by a newer one; it says so and leaves the data untouched. Uninstalling keeps `Data`; to remove everything, delete that folder and TALYX's entries in Credential Manager.
 
-## 9. Getting help
+## 10. Getting help
 
 - Errors say what failed and why. Where a dialog has **Copy technical details**, include that text in reports.
 - Modules that could not start are under **Needs attention** in Settings and **Installed** in Community, with the reason and **Retry**.

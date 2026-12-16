@@ -37,7 +37,7 @@ from talyx_sdk.jobs import spawn
 
 from vocabulary.identity import timeframe_nanoseconds
 
-from .. import bars, calendars
+from .. import bar_gaps, bars, calendars
 from ..common import DAY_NS, NS, MarketError, iso_of_ns, now_ns
 from ..routing import in_worker
 from ..store import DocumentStore
@@ -1273,6 +1273,7 @@ class Mt5Source(Source):
             raise
 
         # Detect MT5's maxbars silent out-of-range behavior (empty or 1 boundary bar outside requested span).
+        cal_id = target.instrument.get("calendarId") or f"mt5:{server}"
         skip_weekends = (target.instrument.get("assetClass") or "") != "crypto"
         maxbars_horizon = _maxbars_horizon_ns(now_ns(), maxbars, step, rule, skip_weekends=skip_weekends)
         is_weekend = skip_weekends and _is_weekend_window(start, stop, rule)
@@ -1284,7 +1285,13 @@ class Mt5Source(Source):
                     source_id=self.id,
                 ).problem()
                 return History(bars.empty(), next=nxt, unavailable=[(start, stop, now_ns() + DAY_NS, prob)])
-            return History(bars.empty(), next=nxt, empty_reason=None if nxt else "source_has_none")
+            holes = [] if is_weekend else await in_worker(
+                bar_gaps.find_missing_bar_spans,
+                cal_id, tf, "regular", start, stop, np.empty(0, dtype=np.int64),
+            )
+            if holes:
+                return History(bars.empty(), next=nxt, partial_holes=holes)
+            return History(bars.empty(), next=nxt, empty_reason="source_has_none")
 
         arr = np.asarray(raw_rows, dtype=np.float64)
         server_ms = arr[:, 0].astype(np.int64) * 1000
@@ -1293,7 +1300,6 @@ class Mt5Source(Source):
         real_vol = arr[:, 6]
         tick_vol = arr[:, 5]
         vol = np.where(real_vol > 0, real_vol, tick_vol)
-        cal_id = target.instrument.get("calendarId") or f"mt5:{server}"
         if tf == "1d" and calendars.canonical(cal_id) != calendars.CONTINUOUS:
             _, close_times = calendars.daily_times(cal_id, calendars.trading_day(cal_id, times + 12 * 3600 * NS))
         else:
@@ -1318,7 +1324,13 @@ class Mt5Source(Source):
                 source_id=self.id,
             ).problem()
             return History(bars.empty(), next=nxt, unavailable=[(start, stop, now_ns() + DAY_NS, prob)])
-        return History(cols, next=nxt)
+        holes = [] if is_weekend else await in_worker(
+            bar_gaps.find_missing_bar_spans,
+            cal_id, tf, "regular", start, stop, cols["time"] if bars.length(cols) else np.empty(0, dtype=np.int64),
+        )
+        if not bars.length(cols) and not holes:
+            return History(bars.empty(), next=nxt, empty_reason="source_has_none")
+        return History(cols, next=nxt, partial_holes=holes)
 
     async def _ticks_history(self, path: str, native: str, rule: str, start: int, end: int) -> History:
         # Page ticks one day at a time to keep IPC frames bounded.
@@ -1547,12 +1559,17 @@ class Mt5Source(Source):
                         }
 
                     latest_open = int(times[-1])
-                    if current_open is not None and latest_open > current_open and len(raw_rows) >= 2:
+                    poll_kind, closed_idx = bar_gaps.classify_mt5_poll(current_open, times)
+                    if poll_kind == "closed" and closed_idx is not None:
                         # Emit finalized previous bar with authoritative MT5 tick/real volume.
-                        for idx in range(len(raw_rows) - 1):
-                            if int(times[idx]) == current_open:
-                                yield {"type": "bar", "row": _bar_dict(idx), "closed": True}
-                                break
+                        yield {"type": "bar", "row": _bar_dict(closed_idx), "closed": True}
+                    elif poll_kind == "gap":
+                        # Sleep/stall/sync lag skipped past current_open: let Upstream.catch_up backfill
+                        # the skipped closed bars before advancing current_open.
+                        yield {"type": "gap", "problem": None}
+                        yield {"type": "subscribed", "mode": "live"}
+                        if closed_idx is not None:
+                            yield {"type": "bar", "row": _bar_dict(closed_idx), "closed": True}
                     current_open = latest_open
                     latest = _bar_dict(-1)
                     sig = (latest["time"], latest["open"], latest["high"], latest["low"], latest["close"], latest["volume"])

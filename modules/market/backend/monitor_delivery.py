@@ -1,5 +1,6 @@
 """Merge only pending manual toasts. Neither engine's event log is modified."""
 import asyncio
+
 from .monitor_rules import MINUTE
 from .monitor_smart import GRID
 

@@ -11,6 +11,7 @@ from .projects.service import canonical_uri
 
 _ROOT = Path(__file__).resolve().parents[3]
 SOURCES = {
+    "guide": ("docs/developer-guide.md", "markdown", mark("Module development guide")),
     "declare": ("sdk/talyx_sdk/declare.py", "python", mark("Declaring a module (Python)")),
     "process": ("sdk/talyx_sdk/process.py", "python", mark("A module's process: Context and Call (Python)")),
     "typescript": ("sdk/ui/src/linkage.tsx", "typescript", mark("Frontend context and components (TypeScript)")),

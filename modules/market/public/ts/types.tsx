@@ -28,6 +28,7 @@ export type Symbol = string
  * Market instrument spelling accepted by public actions: AAPL, 600519.SH, 0700.HK, US:DASH, USDCNY=X, binance:BTC/USDT, okx:BTC/USDT:USDT, or the instrumentId for a delisted or reassigned code.
  */
 export type Symbol1 = string
+export type DerivedIdentifier = string
 export type FailureCountsAdditionalProperty = number
 export type Venue = string
 export type AssetClass = string
@@ -163,6 +164,10 @@ read_data: {
 input: ReadData
 output: (DataPage | MarketFile)
 }
+read_derived_catalog: {
+input: ReadDerivedCatalog
+output: DerivedCatalog
+}
 read_event_body: {
 input: ReadEventBody
 output: EventBody
@@ -175,6 +180,14 @@ read_footprint: {
 input: ReadFootprint
 output: FootprintResult
 }
+read_fundamentals: {
+input: FundamentalsQuery
+output: FundamentalsResult
+}
+read_fundamentals_archive: {
+input: IntelligenceArchive
+output: FundamentalsArchivePage
+}
 read_intelligence: {
 input: IntelligenceQuery
 output: IntelligenceResult
@@ -182,6 +195,14 @@ output: IntelligenceResult
 read_intelligence_archive: {
 input: IntelligenceArchive
 output: IntelligenceArchivePage
+}
+read_intelligence_page: {
+input: IntelligencePageQuery
+output: IntelligencePageResult
+}
+read_monitor_snapshot: {
+input: MonitorQuery
+output: MonitorSnapshot
 }
 read_option_chain: {
 input: OptionChain
@@ -490,7 +511,7 @@ series: SeriesId
 }
 export interface DataKindRef {
 /**
- * bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), a research kind, or professional.
+ * bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), derived_value (with provider and key), a research kind, or professional.
  */
 kind: string
 /**
@@ -498,6 +519,14 @@ kind: string
  */
 timeframe?: (string | null)
 priceBasis?: (("last" | "mark" | "index" | "premium") | null)
+/**
+ * derived_value only: data source provider id.
+ */
+provider?: (DerivedIdentifier | null)
+/**
+ * derived_value only: metric key within the provider.
+ */
+key?: (DerivedIdentifier | null)
 /**
  * professional only: the source-specific acquisition request (IB contract fields, Databento symbols/schema, option chain underlying/expiry).
  */
@@ -561,9 +590,17 @@ index?: (Index | null)
  */
 series?: ([ExactSeries, ...(ExactSeries)[]] | null)
 /**
- * bars, a crypto series or a research kind (actions, members, ...).
+ * bars, derived_value (with provider and key), a crypto series or a research kind (actions, members, ...).
  */
 data?: (string | null)
+/**
+ * derived_value only: provider id.
+ */
+provider?: (DerivedIdentifier | null)
+/**
+ * derived_value only: metric key.
+ */
+key?: (DerivedIdentifier | null)
 timeframe?: (Timeframe | null)
 adjustment?: (("raw" | "split" | "split_dividend") | null)
 /**
@@ -817,6 +854,8 @@ nextCursor: (string | null)
 }
 export interface InstrumentTerms {
 instrumentId: string
+timezone?: (string | null)
+dayStart?: (string | null)
 fees: (Fees | null)
 minQuantity: (Decimal | null)
 quantityIncrement: (Decimal | null)
@@ -847,6 +886,9 @@ basis: ("venue_metadata" | "market_fee_table")
 export interface StockExecutionMaterial {
 version: string
 currency: string
+timezone?: (string | null)
+dayStart?: (string | null)
+spreadTable?: (string | null)
 orderSize: OrderSize
 settlement: Settlement
 commission: Commission
@@ -886,6 +928,8 @@ effectiveFrom: string
 effectiveUntil: (string | null)
 buyRate: string
 sellRate: string
+roundUpTo: (string | null)
+taxCurrency: string
 evidence: string
 }
 export interface TradingSession {
@@ -1036,12 +1080,20 @@ end?: (string | null)
 symbols?: ([Symbol, ...(Symbol)[]] | null)
 index?: (Index | null)
 /**
- * bars, or a crypto series: funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio,
- * top_trader_position_ratio, taker_volume, option_metrics.
+ * bars, derived_value (requires provider and key), or a crypto/microstructure series: funding_rate, open_interest,
+ * long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics, quotes, trades.
  */
 data?: string
 /**
- * 1m, 5m, 1h, 4h, 1d, 1w, 1M ... (bars default 1d).
+ * derived_value only: provider id supplying the custom numeric series (^[a-z][a-z0-9_-]{0,63}$).
+ */
+provider?: (DerivedIdentifier | null)
+/**
+ * derived_value only: metric key within the provider (^[a-z][a-z0-9_-]{0,63}$).
+ */
+key?: (DerivedIdentifier | null)
+/**
+ * 1m, 5m, 1h, 4h, 1d, 1w, 1M ... (bars default 1d; optional for derived_value).
  */
 timeframe?: (Timeframe | null)
 /**
@@ -1108,6 +1160,62 @@ export interface FileRef {
 path: string
 sha256: string
 bytes: number
+}
+export interface ReadDerivedCatalog {
+limit?: number
+/**
+ * nextCursor of the previous page.
+ */
+cursor?: (string | null)
+/**
+ * Optional instrumentId to list matching instrument, matching asset, and all global derived_value metrics.
+ */
+instrumentId?: (string | null)
+/**
+ * Optional symbol (e.g. AAPL, binance:BTC/USDT:USDT) as an alternative to instrumentId.
+ */
+symbol?: (Symbol | null)
+/**
+ * Optional filter to one provider id.
+ */
+provider?: (DerivedIdentifier | null)
+/**
+ * Optional filter by binding tier.
+ */
+binding?: (("instrument" | "asset" | "global") | null)
+/**
+ * Optional case-insensitive filter across label, key, provider, sourceName, and description.
+ */
+query?: (string | null)
+environment?: ("production" | "testnet" | "demo")
+}
+export interface DerivedCatalog {
+instrumentId?: (string | null)
+items: DerivedCatalogItem[]
+total: number
+nextCursor?: (string | null)
+}
+export interface DerivedCatalogItem {
+id: string
+provider: string
+sourceId: string
+sourceName: string
+key: string
+label: string
+unit?: (string | null)
+description?: (string | null)
+binding: ("instrument" | "asset" | "global")
+defaultStyle: ("line" | "histogram" | "area")
+periods: string[]
+defaultTimeframe?: (string | null)
+live: ("none" | "realtime" | "delayed")
+assetClasses?: (string[] | null)
+assets?: (string[] | null)
+assetCode?: (string | null)
+instrumentId?: (string | null)
+storageInstrumentId?: (string | null)
+series?: (SeriesId | null)
+hasLocalData?: boolean
 }
 export interface ReadEventBody {
 eventId: string
@@ -1240,6 +1348,73 @@ delta: number
 buyImbalance: boolean
 sellImbalance: boolean
 }
+export interface FundamentalsQuery {
+symbol: string
+asOf?: (string | null)
+}
+export interface FundamentalsResult {
+symbol: string
+asOf: (string | null)
+checkedAt: (number | null)
+status: ("ok" | "partial" | "stale" | "missing" | "historical")
+issues: string[]
+rows: FundamentalStatement[]
+}
+export interface FundamentalStatement {
+periodEnd: string
+periodLabel: string
+periodScope: "cumulative"
+reportedDate: string
+updatedDate: (string | null)
+availableAt: number
+source: string
+currency: "CNY"
+revenue: (number | null)
+revenueYoY: (number | null)
+netIncome: (number | null)
+netIncomeYoY: (number | null)
+coreIncome: (number | null)
+coreIncomeYoY: (number | null)
+comparisonPeriod: (string | null)
+priorRevenue: (number | null)
+priorNetIncome: (number | null)
+priorCoreIncome: (number | null)
+vendorRevenueYoY: (number | null)
+vendorNetIncomeYoY: (number | null)
+vendorCoreIncomeYoY: (number | null)
+operatingCashFlow: (number | null)
+assets: (number | null)
+liabilities: (number | null)
+equity: (number | null)
+debtRatio: (number | null)
+currentRatio: (number | null)
+grossMargin: (number | null)
+roe: (number | null)
+eps: (number | null)
+bookValuePerShare: (number | null)
+operatingCashFlowPerShare: (number | null)
+}
+export interface IntelligenceArchive {
+/**
+ * @minItems 1
+ * @maxItems 10000
+ */
+symbols: [Symbol, ...(Symbol)[]]
+cursor?: number
+through?: (number | null)
+}
+export interface FundamentalsArchivePage {
+through: number
+nextCursor: (number | null)
+rows: FundamentalVersion[]
+}
+export interface FundamentalVersion {
+symbol: string
+kind: "fundamentals"
+key: string
+availableAt: number
+row: FundamentalStatement
+}
 export interface IntelligenceQuery {
 marketFunds?: boolean
 symbol?: (string | null)
@@ -1283,15 +1458,6 @@ quoteAt?: (number | null)
 noticeDate?: (string | null)
 relationship?: (string | null)
 }
-export interface IntelligenceArchive {
-/**
- * @minItems 1
- * @maxItems 10000
- */
-symbols: [Symbol, ...(Symbol)[]]
-cursor?: number
-through?: (number | null)
-}
 export interface IntelligenceArchivePage {
 through: number
 nextCursor: (number | null)
@@ -1303,6 +1469,57 @@ kind: string
 key: string
 availableAt: number
 row: IntelligenceRow
+}
+export interface IntelligencePageQuery {
+symbol: string
+kind: ("news" | "filings" | "daily" | "intraday")
+asOf?: (string | null)
+limit?: number
+cursor?: (string | null)
+}
+export interface IntelligencePageResult {
+symbol: string
+kind: string
+asOf: (string | null)
+asAt: (number | null)
+source: string
+note: (string | null)
+rows: IntelligencePageRow[]
+total: number
+nextCursor: (string | null)
+}
+export interface IntelligencePageRow {
+title: string
+at: number
+availableAt: (number | null)
+provider: (string | null)
+amount: (number | null)
+url: (string | null)
+}
+export interface MonitorQuery {
+symbol: string
+minutes?: boolean
+}
+export interface MonitorSnapshot {
+symbol: string
+name: (string | null)
+tracked: boolean
+asOf: (number | null)
+price: (number | null)
+prevClose: (number | null)
+source: string
+alertTimes: number[]
+window: (WatchWindow | null)
+gaps: string[]
+}
+export interface WatchWindow {
+start: string
+end: string
+prices: number[]
+percent: number
+shares: number
+referenceDays: string[]
+referenceShares: number[]
 }
 export interface OptionChain {
 limit?: number
@@ -1686,6 +1903,10 @@ livePeriods?: (Timeframe[] | null)
  * Price bases supported by this coverage row (default: ["last"]).
  */
 priceBases?: (("last" | "mark" | "index" | "premium")[] | null)
+/**
+ * derived_value only: metrics offered by this provider under this coverage row.
+ */
+metrics?: (DerivedMetric[] | null)
 }
 export interface SourceScope {
 markets?: (string[] | null)
@@ -1742,6 +1963,54 @@ dayZone: string
  * @minItems 1
  */
 priceBases: [("last" | "mark" | "index" | "premium"), ...(("last" | "mark" | "index" | "premium"))[]]
+}
+export interface DerivedMetric {
+/**
+ * Unique metric key within this provider (^[a-z][a-z0-9_-]{0,63}$).
+ */
+key: string
+/**
+ * Human-readable metric label.
+ */
+label: string
+/**
+ * Optional display unit (e.g. %, USD, score, count).
+ */
+unit?: (string | null)
+/**
+ * Attachment tier: exact instrument, normalized underlying asset (crypto default), or global.
+ */
+binding?: ("instrument" | "asset" | "global")
+/**
+ * Eligible assetClasses for asset (or instrument) binding; FX is never matched for asset binding.
+ */
+assetClasses?: (string[] | null)
+/**
+ * Supported normalized underlying asset codes (e.g. ['BTC', 'ETH']); null/empty matches any asset in assetClasses.
+ */
+assets?: (string[] | null)
+/**
+ * Optional source override mapping raw uppercase contract base (e.g. '1000SHIB', 'XBT') to normalized asset code.
+ */
+baseAliases?: ({
+[k: string]: string
+} | null)
+/**
+ * Suggested default plot style.
+ */
+defaultStyle?: ("line" | "histogram" | "area")
+/**
+ * Optional metric-specific periods; falls back to the enclosing coverage row's periods when omitted.
+ */
+periods?: ((Period | Timeframe)[] | null)
+/**
+ * Optional metric-specific live mode; falls back to the enclosing coverage row's live mode when omitted.
+ */
+live?: (("none" | "realtime" | "delayed") | null)
+/**
+ * Optional short description of what this metric measures.
+ */
+description?: (string | null)
 }
 export interface WriteSourceResult {
 /**
@@ -2378,7 +2647,7 @@ paid: boolean
 /**
  * @minItems 1
  */
-supports: [("search" | "catalog" | "history" | "bulk" | "live" | "research" | "configure"), ...(("search" | "catalog" | "history" | "bulk" | "live" | "research" | "configure"))[]]
+supports: [("search" | "catalog" | "history" | "bulk" | "live" | "quotes" | "research" | "configure"), ...(("search" | "catalog" | "history" | "bulk" | "live" | "quotes" | "research" | "configure"))[]]
 /**
  * Connects to a program on this computer (IB Gateway, Futu OpenD) instead of the internet.
  */
@@ -2406,7 +2675,7 @@ required: boolean
 }
 
 export const MODULE = "market";
-export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "launch_source", "read_coverage", "read_data", "read_event_body", "read_events", "read_footprint", "read_intelligence", "read_intelligence_archive", "read_option_chain", "read_quotes", "read_research", "read_screen", "read_series", "read_source", "read_watchlist", "scan_import", "screen", "write_data", "write_screen", "write_source", "write_watchlist"] as const;
+export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "launch_source", "read_coverage", "read_data", "read_derived_catalog", "read_event_body", "read_events", "read_footprint", "read_fundamentals", "read_fundamentals_archive", "read_intelligence", "read_intelligence_archive", "read_intelligence_page", "read_monitor_snapshot", "read_option_chain", "read_quotes", "read_research", "read_screen", "read_series", "read_source", "read_watchlist", "scan_import", "screen", "write_data", "write_screen", "write_source", "write_watchlist"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = ["export", "fetch", "write_data", "write_source"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

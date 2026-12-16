@@ -62,7 +62,7 @@ def test_quant_declares_no_trading_account_or_lp_surface():
     assert not (root / "backend/private-contract.json").exists() and "privateContracts" not in manifest
     assert not {"list_accounts", "read_account", "read_account_fills", "read_account_strategies", "read_lp"} & public["actions"].keys()
     assert not {"account_filled", "account_order_rejected", "strategy_state_changed"} & public["events"].keys()
-    assert {name for name, stream in public["streams"].items() if stream.get("trigger")} == {"research_facts", "library_facts"}
+    assert {name for name, stream in public["streams"].items() if stream.get("trigger")} == {"research_facts"}
 
 
 def test_market_identity_delegates_to_vocabulary_without_decimal_or_time_loss():

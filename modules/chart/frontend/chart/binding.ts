@@ -38,6 +38,16 @@ export interface CrosshairSync {
   priceKey: string;
 }
 
+export interface PaneLabelHoverHit {
+  key: string;
+  paneId: string;
+  x: number;
+  top: number;
+  bottom: number;
+  text: string;
+  tooltip: string;
+}
+
 /** Identity key for comparable price scales across synced charts (same instrument, price basis, adjustment, import). */
 export function crosshairPriceKey(document: Pick<ChartDocument, "instrument" | "series">): string {
   const { series } = document;
@@ -138,6 +148,7 @@ export class ChartBinding {
     private readonly onAwayFromLatest?: (away: boolean) => void,
     private readonly onNotice?: (title: string, detail: string) => void,
     initialWheelZoom = DEFAULT_WHEEL_ZOOM,
+    private readonly onLabelHover?: (hit: PaneLabelHoverHit | null) => void,
   ) {
     this.activePane = active;
     this.wheelZoom = initialWheelZoom;
@@ -167,6 +178,7 @@ export class ChartBinding {
     const enter = () => { this.pointerInside = true; };
     const leave = (event: PointerEvent) => {
       this.pointerInside = false;
+      this.onLabelHover?.(null);
       if (!(event.relatedTarget instanceof Element && event.relatedTarget.closest(".chart-price-plus"))) setPricePointer(chartId, null);
     };
     // Dragging the price scale turns Auto off and a double click on it turns it on again; the engine says neither.
@@ -187,6 +199,7 @@ export class ChartBinding {
       element.removeEventListener("pointerup", scaled); element.removeEventListener("dblclick", scaled);
     });
     this.stops.push(store.subscribe((state, previous) => {
+      if (state.charts === previous.charts && state.alerts === previous.alerts) return;
       const now = state.charts[chartId]?.chart, before = previous.charts[chartId]?.chart;
       if (now && now !== before) { this.pendingDocument = now; this.queueFlush(); }
       if (state.charts[chartId]?.focus && state.charts[chartId]?.focus !== previous.charts[chartId]?.focus) {
@@ -226,6 +239,7 @@ export class ChartBinding {
     this.controller?.arm(ui.tool);
     this.controller?.setOptions(this.drawingOptions());
     this.view?.setAlertEditing(ui.tool === null);
+    if (ui.tool !== null) this.onLabelHover?.(null);
     if (this.document) this.orderFlow?.sync(this.document, ui.dom && this.activePane);
     this.showDrawings();
   }
@@ -295,6 +309,7 @@ export class ChartBinding {
     const arrestingKinetic = this.dragCoasting && this.lastCoastRangeAt > 0
       && (Date.now() - this.lastCoastRangeAt) <= KINETIC_COAST_WINDOW_MS;
     this.pointerPressed = true;
+    this.onLabelHover?.(null);
     this.dragCoasting = false;
     this.lastCoastRangeAt = 0;
     this.clickGesture = {
@@ -387,6 +402,7 @@ export class ChartBinding {
     this.lastCoastRangeAt = 0;
     this.clickGesture = null;
     this.syncedCrosshair = false;
+    this.onLabelHover?.(null);
     if (this.pointerCrosshairActive) {
       this.pointerCrosshairActive = false;
       this.events.crosshair(null);
@@ -552,10 +568,41 @@ export class ChartBinding {
       if (this.pointerInside) {
         setPricePointer(this.chartId, at && price !== null ? { y: at.y, price } : null);
       }
+      let badgeHit = false;
       if (this.eventCallbacks) {
         const badge = at && this.pointerInside && at.paneIndex === view.pricePane ? this.eventMarks.badgeAt(at.x, at.y) : null;
+        badgeHit = Boolean(badge);
         if (!view.alertLineOwnsCursor()) this.element.style.cursor = badge ? "pointer" : "";
         this.eventCallbacks.onHover(badge);
+      }
+      if (this.onLabelHover) {
+        if (
+          !badgeHit
+          && at
+          && this.pointerInside
+          && !this.pointerPressed
+          && this.ui.tool === null
+          && !this.controller?.isInteracting()
+        ) {
+          const paneId = view.paneIdAt(at.paneIndex);
+          const matched = paneId ? this.series.hitLabel(at.paneIndex, at.x, at.y) : null;
+          if (paneId && matched) {
+            const leftScaleWidth = view.chart.priceScale("left").width();
+            this.onLabelHover({
+              key: `${paneId}:${matched.indicatorId}:${matched.hit.label.id}:${matched.hit.tooltip}`,
+              paneId,
+              x: (matched.hit.left + matched.hit.right) / 2 + leftScaleWidth,
+              top: matched.hit.top,
+              bottom: matched.hit.bottom,
+              text: matched.hit.label.text,
+              tooltip: matched.hit.tooltip,
+            });
+          } else {
+            this.onLabelHover(null);
+          }
+        } else {
+          this.onLabelHover(null);
+        }
       }
       if (at?.fromPointer) {
         this.syncedCrosshair = false;
@@ -573,6 +620,7 @@ export class ChartBinding {
       }
     });
     view.onVisibleRange((range, interactive) => {
+      this.onLabelHover?.(null);
       if (interactive) {
         this.keepCenterAt = null;
         if (this.clickGesture) this.clickGesture.moved = true;
@@ -654,6 +702,14 @@ export class ChartBinding {
     this.document = document;
     this.research.load(document, () => this.view);
     const seriesChanged = !previous || previous.series.seriesId !== document.series.seriesId;
+    if (
+      seriesChanged
+      || document.chartType !== previous?.chartType
+      || document.indicators !== previous?.indicators
+      || document.panes !== previous?.panes
+    ) {
+      this.onLabelHover?.(null);
+    }
     if (seriesChanged) {
       this.keepCenterAt = keepsCenterOnTimeframe(document, {
         instrumentId: this.barsInstrument,
@@ -681,7 +737,8 @@ export class ChartBinding {
     const eventsFilterChanged = JSON.stringify(document.display.events) !== JSON.stringify(previous?.display.events);
     if (seriesChanged) this.eventMarks.clearCallbacks();
     if (seriesChanged || eventsFilterChanged || restyled) this.eventMarks.sync(document, seriesChanged || eventsFilterChanged, this.future);
-    if (restyled || document.chartType !== previous?.chartType) this.research.sync(this.view, document, true);
+    const markersChanged = JSON.stringify(previous?.display.tradeMarkers) !== JSON.stringify(document.display.tradeMarkers);
+    if (restyled || markersChanged || document.chartType !== previous?.chartType) this.research.sync(this.view, document, true);
   }
 
   private async loadCalendar(document: ChartDocument, anchorMs?: number): Promise<void> {
@@ -754,6 +811,7 @@ export class ChartBinding {
       showFocus: () => this.showFocus(),
       resendView: () => this.viewSync.resend(this.view),
       onBarsReplaced: () => this.orderFlow?.onBarsReplaced(),
+      clearLabelHover: () => this.onLabelHover?.(null),
     };
   }
 

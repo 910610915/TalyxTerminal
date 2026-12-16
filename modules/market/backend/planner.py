@@ -21,6 +21,7 @@ from .common import DAY_NS, NS
 from .routing import depth_start, local_date, zone_offset
 
 RETRY_LATE = 6 * 3600 * NS      # a file that should be out but is not
+PUBLISH_GRACE = 14 * DAY_NS     # window after publish deadline where a missing archive may still arrive late
 RETRY_REFUSED = 300 * NS        # the source refused (HTTP 451, 403): the user may change the network or node
 END = 2**62
 
@@ -31,6 +32,7 @@ class Unit:
     end: int
     archive: tuple[str, int] | None = None   # ("month" | "day", the file's start); None asks the API
     retry_at: int | None = None              # no layer can give it yet: unavailable until then
+    none: bool = False                       # older than publish grace across all layers: confirmed no data
 
 
 class Layers:
@@ -39,9 +41,11 @@ class Layers:
     def __init__(self, period: dict, price_basis: str, now: int, pieces: int, count, step: int | None):
         """``count(a, b)``: bars in [a, b) on the instrument's calendar; ``step``: the bar length when the calendar
         runs around the clock (API pieces are cut on page boundaries), else None (one piece)."""
-        self.archives = sorted((item for item in period.get("archives", []) if price_basis in item["priceBases"]),
-                               key=lambda item: item["unit"] != "month")
-        self.rows = period.get("basisRows", {}).get(price_basis, period.get("requestRows"))
+        self.archives = sorted(
+            (item for item in (period.get("archives") or ()) if price_basis in (item.get("priceBases") or ())),
+            key=lambda item: item["unit"] != "month",
+        )
+        self.rows = (period.get("basisRows") or {}).get(price_basis, period.get("requestRows"))
         self.api_from = depth_start(period["depth"], now)
         self.count, self.step, self.now, self.pieces = count, step, now, max(1, pieces)
 
@@ -58,17 +62,17 @@ class Layers:
                 merged.append((a, b))
         return merged
 
-    def units(self, gaps: list[tuple[int, int]]) -> list[Unit]:
-        return [unit for a, b in gaps for unit in self._cover(a, b, 0, None)]
+    def units(self, gaps: list[tuple[int, int]], *, api: bool = True) -> list[Unit]:
+        return [unit for a, b in gaps for unit in self._cover(a, b, 0, None, api=api)]
 
-    def below(self, unit: Unit) -> list[Unit]:
+    def below(self, unit: Unit, *, api: bool = True) -> list[Unit]:
         """What answers a unit the source says is missing or a file that cannot be had: for a file, the next layer
         down; for the API (it no longer serves this contract: a delisted one), every published file holding it."""
         if unit.archive is None:
             return self._cover(unit.start, unit.end, 0, None, api=False)
-        return self._cover(unit.start, unit.end, self._level(unit.archive[0]) + 1, None)
+        return self._cover(unit.start, unit.end, self._level(unit.archive[0]) + 1, None, api=api)
 
-    def unanswered(self, unit: Unit, times, none: list[tuple[int, int]]) -> list[Unit]:
+    def unanswered(self, unit: Unit, times, none: list[tuple[int, int]], *, api: bool = True) -> list[Unit]:
         """Days of a month file holding neither rows nor a span the source says is empty, asked from the day files
         (and below) when the source keeps day files."""
         if unit.archive[0] != "month" or not any(item["unit"] == "day" for item in self.archives):
@@ -85,11 +89,33 @@ class Layers:
                 else:
                     out.append((day, stop))
             day = stop
-        return [item for a, b in out for item in self._cover(a, b, level, None)]
+        return [item for a, b in out for item in self._cover(a, b, level, None, api=api)]
 
     def requests(self, units: list[Unit]) -> int:
         return sum(1 if unit.archive else self._pages(unit.start, unit.end) for unit in units
-                   if unit.retry_at is None)
+                   if unit.retry_at is None and not unit.none)
+
+    def _within_publish_grace(self, a: int, b: int) -> bool:
+        """True when any covering archive file's publish deadline is still within ``PUBLISH_GRACE`` of ``now``."""
+        if b <= a or not self.archives:
+            return False
+        probe = b - 1
+        for archive in self.archives:
+            offset = zone_offset(archive["dayZone"])
+            lo = local_date(archive["from"], archive["dayZone"])
+            hi = local_date(archive["until"], archive["dayZone"]) if archive.get("until") else END
+            delay = self.now - depth_start(archive["publishDelay"], self.now)
+            first, last = _bounds(archive["unit"], probe, offset)
+            if lo <= first and last <= hi and last + delay + PUBLISH_GRACE >= self.now:
+                return True
+        return False
+
+    def _terminal(self, a: int, b: int, due: int | None) -> Unit:
+        if due is not None:
+            return Unit(a, b, retry_at=due)
+        if self._within_publish_grace(a, b):
+            return Unit(a, b, retry_at=self.now + RETRY_LATE)
+        return Unit(a, b, none=True)
 
     def _level(self, name: str) -> int:
         return next(index for index, item in enumerate(self.archives) if item["unit"] == name)
@@ -103,8 +129,7 @@ class Layers:
         """Units for [a, b) from archive ``level`` down; ``due`` is when a file above that holds it comes out;
         without ``api`` only files answer."""
         if level == len(self.archives):
-            return self._api(a, b, due) if api else [Unit(a, b, retry_at=due if due is not None
-                                                             else self.now + RETRY_LATE)]
+            return self._api(a, b, due) if api else [self._terminal(a, b, due)]
         archive = self.archives[level]
         offset = zone_offset(archive["dayZone"])
         lo = local_date(archive["from"], archive["dayZone"])
@@ -135,7 +160,7 @@ class Layers:
         out = []
         if a < self.api_from:
             stop = min(b, self.api_from)
-            out.append(Unit(a, stop, retry_at=due if due is not None else self.now + RETRY_LATE))
+            out.append(self._terminal(a, stop, due))
             a = stop
         if a >= b:
             return out

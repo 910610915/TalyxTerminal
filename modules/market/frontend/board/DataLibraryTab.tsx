@@ -68,6 +68,7 @@ export function DataLibraryTab({
 
   useEffect(() => {
     onEscapeRef.current = () => {
+      if (manage) { setManage(false); return true; }
       if (narrow && drawerOpen) {
         setDrawerOpen(false);
         return true;
@@ -75,7 +76,7 @@ export function DataLibraryTab({
       return false;
     };
     return () => { onEscapeRef.current = null; };
-  }, [narrow, drawerOpen, onEscapeRef]);
+  }, [manage, narrow, drawerOpen, onEscapeRef]);
 
   const sourceNames = useMemo(
     () => Object.fromEntries(sources.map(s => [s.source.sourceId, t(s.source.name)])),
@@ -89,7 +90,11 @@ export function DataLibraryTab({
       list.push({
         id: ds.id,
         venue: ds.dataset,
-        kindLabel: datasetKindLabel(ds.kind, ds.timeframe, dsAny.priceBasis),
+        kindLabel: datasetKindLabel(ds.kind, ds.timeframe, dsAny.priceBasis, {
+          provider: ds.provider,
+          key: ds.key,
+          metricLabel: ds.metricLabel,
+        }),
         instruments: ds.instruments,
         rows: ds.rows,
         bytes: ds.bytes,
@@ -269,7 +274,7 @@ export function DataLibraryTab({
           {chosen.sampleInstrumentId && <TxButton size="sm" variant="quiet" onClick={() => openInChart(chosen)}>
             <TxIcon name="line-chart" /><span>{t("Open in Chart")}</span>
           </TxButton>}
-          {narrow && <TxIconButton size="sm" icon="close" label={t("Close detail")} onClick={() => setDrawerOpen(false)} />}
+          {narrow && <TxIconButton size="sm" icon="arrow-left" label={t("Back")} onClick={() => setDrawerOpen(false)} />}
         </div>
         <div className="mkb-f-body">
           <div className="mkb-f-stats mkb-dp-stats">

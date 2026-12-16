@@ -97,15 +97,128 @@ Drawings follow `bar_index`: `line.new(x1, y1, x2, y2, color=..., width=2)` and 
 
 ### Market's derived data
 
+Built-in crypto derivative suffixes and external `derived_value` metrics (provided by installed data-source modules) are both read via `request.security`:
+
 | Suffix | Series |
 |---|---|
 | `_OI` | Open interest |
 | `_FR` | Funding rate (settled rates only) |
 | `_MARK` | Mark price (futures/perpetuals only) |
 | `_INDEX` | Index price (futures/perpetuals only) |
+| `@<provider>/<key>` | External `derived_value` metric: `syminfo.tickerid + "@<provider>/<key>"` for instrument/asset-bound metrics (colon-free, safe on `BINANCE:BTC/USDT:USDT`), or `"@<provider>/<key>"` alone for global metrics |
 
 ```python
 oi = request.security(syminfo.tickerid + "_OI", timeframe.period, close)
+sentiment = request.security(syminfo.tickerid + "@assetfeed/sentiment", "1D", close)
+fear_greed = request.security("@assetfeed/fear_greed", "1D", close)
+```
+
+External `derived_value` points align to chart bars with strict no-lookahead backward step-hold (`point.time <= bar.closeTime`). When a metric has `live: "none"`, Market serves historical points stably (`history_only`) without error. To plot an external metric directly in a subpane without writing any script, attach it as a chart indicator with `source: "derived"` and `id: "<provider>:<key>"`.
+
+### External signals (`pynecore.lib.signals`)
+
+Platform external signal channels (configured in **Settings → External Signals** as inbound HTTP webhooks or outbound WebSocket/SSE subscriptions) can be consumed in any Chart indicator script:
+
+- **Channel binding**:
+  - **Recommended dedicated 1-to-1 pattern**: pass the channel's `channelId` as the default of `input.signal_channel("sig_xxxxxxxx", "Signal channel")` in `def main(...)`. The indicator binds immediately when added to a chart (no manual picking), survives channel renames, and remains switchable in Indicator Settings.
+  - **Generic channel picker**: declare `channel: str = input.signal_channel("", "Signal channel")` to pick a channel per chart instance.
+  - **Display name or constant binding**: `signals.events(...)`, `signals.status(...)`, `signals.channel_name(...)`, and `input.signal_channel(...)` also accept a channel display name (case-insensitive) or a module/function string constant (`CHANNEL = "sig_xxxxxxxx"`). Note: static subscription extracts string literals, simple module/function string constants, and `input.signal_channel` defaults — dynamically assembled strings at runtime are not auto-subscribed.
+- **Runtime API** (`from pynecore.lib import signals`):
+  - `signals.events(channel) -> list[dict]`: signals attributed to the current bar. Each dict has `id`, `seq`, `time` (original event UTC ms), `receivedAt`, `channelId`, `channelName`, `contentType` (`"json"` or `"text"`), and `payload`.
+    - **Bar attribution**: signals inside `[bar_open, bar_close)` belong to that bar. Signals arriving during market gaps or after the last closed bar (when no forming bar covers them) attach to the immediately preceding closed bar while keeping their original `time` intact for display in `label.new(..., tooltip=...)`.
+  - `signals.field(event, *keys, default="")`: non-`@pyne` helper that reads the first non-empty key from `event["payload"]` (when it is a `dict`), avoiding `@pyne`'s `a or b` → `bool` and `== None` subtraction traps.
+  - `signals.num(event, *keys)`: parses a finite float from candidate keys, or returns `na(float)` when missing/invalid.
+  - `signals.matches_symbol(raw_symbol, loose=True)`: matches US/CN/HK/TW equities (with exchange-prefix disambiguation such as `SSE:000001` vs `SZSE:000001`, HK 5-digit normalization, share classes `BRK-B`/`BRK.B`), FX (Yahoo `=X`, USD-base pairs, loose MT5 suffixes), and Crypto (`spot` vs `perp` vs dated `delivery` contracts, `XBT`/`BTC`, multiplier protection so `1000PEPEUSDT` never matches `PEPEUSDT`). Bare codes match across exchanges when `loose=True` and are skipped when `loose=False`.
+  - `signals.status(channel)`: returns `"ok" | "disabled" | "deleted" | "not_found" | "reconnecting" | "error" | "empty"`.
+  - `signals.channel_name(channel)`: returns the channel's live display name (or `""`).
+- **Live & replay semantics**: new signals trigger targeted single-instance refreshes (coalesced during closed-market bursts) without disturbing other indicators; bar replay injects only historical signals with `eventTime <= replay.at` and steps incrementally without live pushes.
+- **Caveats**:
+  - **Alerts**: indicators that read external signals run on charts and `chart.read_data` only (not Chart alerts; use Agent Bots subscribed to `platform.signals.events` for automated signal workflows).
+  - **`@script.strategy`**: real-time forming-bar signal reactions require `calc_on_every_tick=True` in `@script.strategy(...)`; otherwise strategies evaluate on bar close only.
+  - **`chart.read_data`**: returns numeric `plot(...)` columns only (not `label.new` drawings). Emit a `display=display.data_window` plot (for example, signal count or direction) when agents or scripts inspect your indicator via `read_data`.
+  - **Label hover tooltips**: set `behind_chart=False` and raise `max_labels_count` (e.g. `500`) in `@script.indicator(...)`, and pass `tooltip="..."` to `label.new(...)` to show multi-line detail cards on hover across main and sub panes.
+
+Dedicated 1-to-1 signal indicator template (copy-pasteable):
+
+```python
+"""@pyne"""
+from pynecore.lib import (
+    bar_index, color, display, high, input, label, low, na, plot, script, signals, yloc,
+)
+
+DESCRIPTION = "Dedicated external signal markers bound to a specific signal channel."
+CATEGORY = "Signals"
+
+@script.indicator(
+    "My Strategy Signals",
+    shorttitle="MySig",
+    overlay=True,
+    behind_chart=False,
+    max_labels_count=500,
+)
+def main(
+    channel: str = input.signal_channel("sig_xxxxxxxx", "Signal channel"),
+    bull_color: color.Color = input.color(color.teal, "Bullish color"),
+    bear_color: color.Color = input.color(color.red, "Bearish color"),
+):
+    matched = []
+    for ev in signals.events(channel):
+        sym = str(signals.field(ev, "symbol", "ticker", default="")).strip()
+        if sym and not signals.matches_symbol(sym, loose=True):
+            continue
+        matched.append(ev)
+
+    plot(len(matched) if len(matched) > 0 else na(float), "Signals", display=display.data_window)
+    if len(matched) == 0:
+        return
+
+    first = matched[0]
+    action = str(signals.field(first, "action", "side", default="info")).strip().lower()
+    is_bull = action in ("buy", "long")
+    tag = str(signals.field(first, "label", "text", default=action.upper()))
+    note = str(signals.field(first, "note", "message", default=""))
+    price_val = signals.num(first, "price")
+    lines = [tag]
+    if not na(price_val):
+        lines.append(f"Price: {price_val:g}")
+    if note:
+        lines.append(f"Note: {note}")
+
+    label.new(
+        bar_index,
+        low if is_bull else high,
+        text=tag if len(matched) == 1 else f"{tag} (+{len(matched) - 1})",
+        yloc=yloc.belowbar if is_bull else yloc.abovebar,
+        color=bull_color if is_bull else bear_color,
+        style=label.style_label_up if is_bull else label.style_label_down,
+        textcolor=color.white,
+        tooltip="\n".join(lines),
+    )
+```
+
+Example JSON payloads (TradingView Webhook alert or Python script):
+
+```json
+{
+  "symbol": "BINANCE:BTCUSDT.P",
+  "action": "buy",
+  "price": 95200,
+  "tp": 98500,
+  "sl": 93800,
+  "label": "Breakout",
+  "note": "4H structure break with volume expansion"
+}
+```
+
+```python
+import requests
+
+requests.post(
+    "http://127.0.0.1:<port>/hooks/signals/<channel_id>",
+    headers={"X-Talyx-Secret": "<channel_secret>"},
+    json={"symbol": "BTCUSDT", "action": "sell", "price": 97400, "note": "Take profit"},
+    timeout=5,
+)
 ```
 
 ## Examples
@@ -115,6 +228,7 @@ Inspect any built-in directly via `chart.read_indicator {"view":"one","name":"<i
 - `open_interest`: `_OI` candles
 - `derivatives_basis`: `_MARK` and `_INDEX`
 - `fixed_range_volume_profile`: boxes and lines kept in `Persistent` lists
+- `external_signals`: `input.signal_channel`, `signals.events`/`field`/`num`/`matches_symbol`, and `label.new(..., tooltip=...)`
 
 ## Limits
 

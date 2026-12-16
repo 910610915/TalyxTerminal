@@ -1,12 +1,17 @@
 """TALYX Information V2.1. SQLite journal shared by readers, no networking on reads."""
 
-from contextlib import contextmanager, closing
-from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
-from pathlib import Path
-import sqlite3, hashlib, json, re, unicodedata, math, time
-from urllib.parse import urlsplit
+import hashlib
+import json
+import math
+import re
+import sqlite3
+import time
 from collections import defaultdict
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
 
 CN = timezone(timedelta(hours=8))
 DAY = 86400000
@@ -54,7 +59,10 @@ def fingerprint(x):
     return digest(encode(x).encode())
 
 
-from vocabulary.intel_cards import headline_key, normalize, cluster
+from vocabulary.intel_cards import cluster
+from vocabulary.intel_cards import headline_key as headline_key
+from vocabulary.intel_cards import normalize as normalize
+
 
 @dataclass(frozen=True)
 class Record:

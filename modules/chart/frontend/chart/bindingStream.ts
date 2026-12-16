@@ -1,6 +1,7 @@
 /* Per-frame feed event coalescing, indicator/comparison/drawing sync, and feed-flush dispatch for ChartBinding. */
 import type { ChartView } from "../engine/ChartView";
 import { IndicatorView } from "../engine/indicatorView";
+import type { PineLabelHit } from "../engine/pinePrimitives";
 import { ComparisonView } from "../engine/comparisonView";
 import { BRICK_CHART_TYPES } from "../engine/mainSeries";
 import { layerPanes } from "../engine/researchLayer";
@@ -81,6 +82,17 @@ export class BindingSeriesManager {
 
   getIndicator(id: string) { return this.indicators.get(id); }
   getComparison(id: string) { return this.comparisons.get(id); }
+
+  /** Reverse z-order label hit test across all visible indicators on `paneIndex`. */
+  hitLabel(paneIndex: number, x: number, y: number): { indicatorId: string; hit: PineLabelHit } | null {
+    const entries = [...this.indicators.entries()];
+    for (let index = entries.length - 1; index >= 0; index--) {
+      const [indicatorId, entry] = entries[index];
+      const hit = entry.view.hitLabel(paneIndex, x, y);
+      if (hit) return { indicatorId, hit };
+    }
+    return null;
+  }
 
   /** Indicator views follow the document: panes laid out, then each instance kept, rebuilt when its look changed, or dropped. */
   syncIndicators(params: {
@@ -231,11 +243,14 @@ export interface FeedFlushHost {
   showFocus(): void;
   resendView(): void;
   onBarsReplaced(): void;
+  clearLabelHover?(): void;
 }
 
 /** Apply one coalesced frame of document + feed events to ChartView, indicators, comparisons, overlays, and order flow. */
 export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, document: ChartState | null): void {
   const { replace, bars, format, indicators, comparisons } = pending;
+  const drawingsChanged = [...indicators.values()].some(change => change.rebuild || change.drawings);
+  if (replace || drawingsChanged) host.clearLabelHover?.();
   const viewBefore = host.view;
   if (document) host.documentChanged(document);
   const feed = chartEntry(host.chartId).feed;

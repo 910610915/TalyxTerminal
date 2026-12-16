@@ -232,6 +232,7 @@ export class BindingResearchManager {
     added.forEach(layer => this.shownLayers.add(layer.version));
     if (added.length) {
       focusChart(this.chartId, {
+        research: true,
         from: Math.min(...added.map(layer => Date.parse(layer.window.from))),
         to: Math.max(...added.map(layer => Date.parse(layer.window.to))),
         seriesId: document.series.seriesId,
@@ -265,7 +266,7 @@ export class BindingResearchManager {
     if (loaded.length && chartEntry(this.chartId).feed.completeWindow) {
       this.clearResearch = drawResearch(
         view, loaded, layerPanes(document.panes, visible),
-        bars.time, bars.closeTime, chartColorsWith(document.display.appearance),
+        bars.time, bars.closeTime, chartColorsWith(document.display.appearance), document.display.tradeMarkers,
       );
     }
   }

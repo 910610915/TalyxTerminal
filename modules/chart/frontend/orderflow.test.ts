@@ -878,7 +878,8 @@ describe("Chart order flow & v0.3.0 rework frontend", () => {
           websocket: vi.fn(() => ({ binaryType: "", addEventListener: vi.fn(), close: vi.fn() })),
         },
         streams: {
-          subscribe: vi.fn(async (_name: string, _params: unknown, onItem: (item: unknown) => void) => {
+          subscribe: vi.fn(async (name: string, _params: unknown, onItem: (item: unknown) => void) => {
+            if (name !== "market.watchlists") return { close: vi.fn(async () => undefined) };
             attempts += 1;
             if (attempts === 1) throw new Error("Market unavailable");
             onItem({ type: "snapshot", watchlists: [fakeWatchlist("wl-ok", 2)] });

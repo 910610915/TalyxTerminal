@@ -85,6 +85,7 @@ export class ChartView implements DrawingSurface {
   private mainPriceLineColor = "";
   private paneIds: string[] = ["price"];
   get pricePane(): number { return this.paneIds.indexOf("price"); }
+  paneIdAt(index: number): string | null { return this.paneIds[index] ?? null; }
   private readonly paneLayout: PaneLayout;
   private readonly priceScale: ChartScaleController;
   private readonly overlays: ChartOverlayManager;
@@ -238,7 +239,7 @@ export class ChartView implements DrawingSurface {
     this.extendFuture();
   }
 
-  fitSnapshot(): void { this.nav.fitSnapshot(); }
+  fitSnapshot(hasFills = false): void { this.nav.fitSnapshot(hasFills); }
 
   private barColorAt(index: number): string | null {
     let chosen: string | null = null;
@@ -609,7 +610,7 @@ export class ChartView implements DrawingSurface {
   visibleRange(): LogicalRange | null { return this.nav.visibleRange(); }
   visibleBars(): { from: number; to: number; following: boolean; rightMargin: number } | null { return this.nav.visibleBars(); }
   barTimes(): readonly number[] { return this.bars.time; }
-  showTimes(from: number, to: number): void { this.nav.showTimes(from, to); }
+  showTimes(from: number, to: number, research = false): void { this.nav.showTimes(from, to, research); }
   syncDateRange(from: number, to: number): void { this.nav.syncDateRange(from, to); }
   centerOn(time: number, interactive = true): boolean { return this.nav.centerOn(time, interactive); }
   syncCenterOn(time: number): boolean { return this.nav.syncCenterOn(time); }

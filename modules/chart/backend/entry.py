@@ -13,7 +13,16 @@ from talyx_sdk.declare import Module
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Call, Context
 
-from . import actions, authoring, changes, exports, migration, object_actions, research
+from . import (
+    actions,
+    authoring,
+    changes,
+    exports,
+    migration,
+    object_actions,
+    profile_migration,
+    research,
+)
 from . import models as m
 from . import wire as w
 from .app import ChartApp
@@ -30,6 +39,16 @@ async def _upgrade_v2_research_layers(ctx: Context) -> None:
 
 
 module.data_format(2, {2: _upgrade_v2_research_layers})
+
+module.on_migration(
+    inspect_export=profile_migration.inspect_export,
+    export_bundle=profile_migration.export_bundle,
+    inspect_import=profile_migration.inspect_import,
+    post_import=profile_migration.post_import,
+    replace_paths=profile_migration.CHART_REPLACE_PATHS,
+    extra_replace_paths=profile_migration.CHART_EXTRA_REPLACE_PATHS,
+    preserve_paths=profile_migration.CHART_PRESERVE_PATHS,
+)
 
 module.setting("alertPopup", bool, True, title="Show popup", group="New alerts",
                description="Whether a new alert starts with a desktop popup; each alert can change it.")
@@ -102,6 +121,13 @@ async def start(ctx: Context) -> None:
         app.workspace_opened(workspace)
     app.watch_platform(changes, _follow_workspaces)
     app.watch_platform(await ctx.subscribe("platform.settings.changes"), _follow_settings)
+    app.watch_platform(await ctx.subscribe("platform.modules.changes"), _follow_modules)
+
+
+async def _follow_modules(changes) -> None:
+    """Derived-value indicators and alerts react immediately when provider modules enable, disable, reload, or uninstall."""
+    async for _change in changes:
+        await app.modules_changed()
 
 
 async def _follow_workspaces(changes) -> None:
@@ -155,7 +181,7 @@ async def read_chart(input: m.ReadChartInput, call: Call) -> Answer:
 async def read_data(input: m.ReadDataInput, call: Call) -> Answer:
     """Bars and indicator values, as columns: of a chart (chartId: its series and every indicator on it, the values
     it shows), or of a symbol and timeframe with indicators computed without a chart (indicators: [{name,
-    params}], names from read_indicator). Rows are closed bars, oldest first, the latest `limit` (default 100, max
+    params, source?}], names from read_indicator, including source="derived" with "<provider>:<key>" metrics). Rows are closed bars, oldest first, the latest `limit` (default 100, max
     500) of the window Chart computes on (the latest 10,000 bars, the same window charts and alerts use, so the values
     are the chart's; for a series Market has not stored yet, a read with indicators answers once Market has filled
     that window, which can take a minute or more, and bars alone as soon as the asked rows are in); nextCursor pages
@@ -180,8 +206,8 @@ async def read_data(input: m.ReadDataInput, call: Call) -> Answer:
                examples=[{"operation": {"op": "create", "symbol": "AAPL", "timeframe": "1d", "indicators": [{"name": "sma", "params": {"period": 200}}, {"name": "rsi", "params": {"period": 14}}]}},
                          {"operation": {"op": "edit", "chartId": "chart-1a2b", "baseRevision": 7, "changes": [{"kind": "indicator", "name": "ema", "params": {"period": 50}}]}}])
 async def write_chart(input: m.WriteChartInput, call: Call) -> m.ChartChangeResult:
-    """op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params}]}
-    (oscillators get their own pane) and returns chartId, revision and openTarget; show it with platform.panels.open_target.
+    """op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params, source?}]}
+    (oscillators and external derived metrics get their own pane; external metrics use source="derived" and name="<provider>:<key>") and returns chartId, revision and openTarget; show it with platform.panels.open_target.
     op=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer).
     op=remove deletes indicators, drawings, comparisons or layers by id at baseRevision.
     op=delete deletes a chart document and closes its slot in mounted panels.
@@ -270,10 +296,10 @@ async def write_template(input: m.WriteTemplate, call: Call) -> Answer:
 @module.action(effects=["read"], errors=["not_found", "invalid_input", "too_large"],
                examples=[{"view": "one", "name": "rsi"}])
 async def read_indicator(input: m.ReadIndicatorInput, call: Call) -> Answer:
-    """The indicator library. view=list: built-in and user indicators (name, source, title, shortTitle, category,
-    overlay), filter by query, category or source, 100 per page. view=one: description, visibleRange, inputs, outputs,
+    """The indicator library. view=list: built-in, user, and external derived indicators (name, source, title, shortTitle, category,
+    overlay), filter by query, category or source ("builtin", "user", "derived"), 100 per page. view=one: description, visibleRange, inputs, outputs,
     alertConditions, load error/line, and user file uri. Pass includeSource=true (and optional file for multi-file
-    folders) to read sourceCode and list folder files directly for both built-in and user indicators."""
+    folders) to read sourceCode and list folder files directly for built-in and user indicators."""
     return await actions.read_indicator(app, _value(input), call)
 
 
@@ -285,7 +311,7 @@ async def read_indicator(input: m.ReadIndicatorInput, call: Call) -> Answer:
 }}, errors=["not_found", "invalid_input", "conflict"],
                examples=[{"operation": {"op": "create", "name": "distance.py", "content": "\"\"\"@pyne\"\"\"\nfrom pynecore.lib import close, plot, script, ta\n\n@script.indicator(\"Distance from MA\", overlay=False)\ndef main():\n    plot(close - ta.sma(close, 50), \"Distance\")\n"}}])
 async def write_indicator(input: m.WriteIndicatorInput, call: Call) -> m.IndicatorWritten:
-    """Save a user indicator and run static AST pre-check + load check + 80-bar synthetic smoke run (guide:
+    """Save a user indicator and run static AST pre-check + load check + 260-bar synthetic smoke run (guide:
     platform.ai.guide {module:"chart", topic:"indicators"}). op=create writes a new file, op=update replaces a file,
     op=delete removes an indicator, op=reload hot-reloads the catalog and open charts. Works even without Developer.
     Returns check with title, overlay, inputs, outputs, allNaOutputs, warnings, smokeRun, and error/line."""
@@ -318,7 +344,7 @@ async def write_alert(input: m.WriteAlertInput, call: Call) -> Answer:
     """Create and manage alerts. They watch while the workspace is open, on realtime bars only. op=create {target,
     conditions, frequency, expiresAt, message, name, channels}: target {chartId} (that chart's series), {symbol,
     timeframe} or {watchlistId, timeframe}; up to 5 conditions that must all hold: {left, op, right} with operands
-    price, indicator, drawing (a chart's drawing; not on watchlists), value; channel ops take a
+    price, indicator (builtin, user, or external source="derived" with name="<provider>:<key>" and output="value"), drawing (a chart's drawing; not on watchlists), value; channel ops take a
     channel drawing or right and right2; moving ops take left, amount and bars; triggered takes an alertcondition.
     frequency once (default), once_per_bar, once_per_bar_close, once_per_minute. op=update at its revision merges:
     the fields given replace, null clears an optional one, the rest stay; op=update_latest switches an outdated alert

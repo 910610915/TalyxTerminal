@@ -1,3 +1,4 @@
+import { usePanelBack } from "@talyx/sdk";
 /* Shared Detail pane across all Market board pages: intraday/daily K toggle, category-specific stats & lower half
    (stocks: single-quarter/cumulative financials + filings; perp: 8h/annualized funding + OI + exchange notices;
    index/FX: both intraday and daily K). Selecting a row NEVER auto-switches Chart; clicking Chart or pressing Enter
@@ -232,6 +233,10 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
   const lowPx = item.low ?? latestCandle?.l ?? (intraPrices.length ? Math.min(...intraPrices) : null);
   const prevPx = item.prev ?? (daily.length >= 2 ? daily[daily.length - 2].c : null);
 
+  const closeFiling = () => {
+    ++filingReqId.current;
+    setBodyModal(null);
+  };
   const openFiling = async (f: FilingLinkRow) => {
     if (!ctx) return;
     const seq = ++filingReqId.current;
@@ -327,11 +332,18 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
 
   const supportsBasis = k === "perp" || /=F$|\bperp\b|swap/i.test(item.symbol || item.code || "");
   const showDetailSkeleton = loadingDetail && !loaded && daily.length === 0 && intraday.length === 0;
+  usePanelBack(ctx, () => {
+    if (bodyModal) closeFiling();
+    else if (onClose) onClose();
+    else return false;
+    return true;
+  }, "detail");
   const finScope = financials[0]?.periodScope === "cumulative" ? t("cumulative") : t("single quarter");
   const pickMode = (next: "1D" | "D") => { lastMode = next; setMode(next); };
 
   return <aside className="mkb-focus" data-place={place}>
     <div className="mkb-f-head">
+      {onClose && <TxIconButton size="sm" icon="arrow-left" label={t("Back")} onClick={() => bodyModal ? closeFiling() : onClose()} />}
       <h2>{title}</h2>{code && <span className="code mkb-num">{code}</span>}<span className="where">{where}</span>
       {triggerDownload && (persistentInstrumentId(item.instrumentId) || item.symbol || item.code) && (
         <TxIconButton size="sm" icon="download" label={t("Download history")} onClick={() => triggerDownload(buildDownloadTarget(item, k))} />
@@ -342,7 +354,6 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
       {nav && <><span className="mkb-vsep" />
         <TxIconButton size="sm" icon="arrow-up" label="↑" onClick={() => onMove?.(-1)} />
         <TxIconButton size="sm" icon="arrow-down" label="↓" onClick={() => onMove?.(1)} /></>}
-      {onClose && <TxIconButton size="sm" icon="close" label="Esc" onClick={onClose} /* i18n-ignore */ />}
     </div>
     <div className="mkb-f-body">
       <div className="mkb-f-px">
@@ -455,7 +466,7 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
                 {t("Original link")}
               </a>
             )}
-            <TxIconButton size="sm" icon="close" label={t("Close")} onClick={() => setBodyModal(null)} />
+            <TxIconButton size="sm" icon="arrow-left" label={t("Back")} onClick={closeFiling} />
           </h3>
           {bodyModal.contentType === "application/pdf" ? (
             <p className="mkb-asof" style={{ lineHeight: "18px" }}>{t("PDF document — click Original link to open full filing")}</p>

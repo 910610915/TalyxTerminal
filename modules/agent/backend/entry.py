@@ -15,8 +15,15 @@ from talyx_sdk.declare import Model, Module
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Call, Context
 
-from .quant_reviews import PROMPT, STOCK_RESEARCH_GUIDE
 from .action_inputs import BotInput, ChatInput, OperationResult, ResultFile, SettingsInput
+from .migration import (
+    EXTRA_REPLACE_PATHS,
+    PRESERVE_PATHS,
+    REPLACE_PATHS,
+    WORKSPACE_LIGHT_PATHS,
+    make_migration_handlers,
+)
+from .quant_reviews import PROMPT, STOCK_RESEARCH_GUIDE
 
 module = Module("agent")
 service = None   # the running AgentService, set when the process starts
@@ -103,6 +110,15 @@ async def copy_workspace(source: str, copy: str) -> None:
 @module.on_delete_workspace
 async def delete_workspace(workspace_id: str, *, preview: bool) -> list[str]:
     return await service.delete_workspace(workspace_id, preview=preview)
+
+
+module.on_migration(
+    **make_migration_handlers(format_version=module.format_version, get_service=lambda: service),
+    replace_paths=REPLACE_PATHS,
+    preserve_paths=PRESERVE_PATHS,
+    extra_replace_paths=EXTRA_REPLACE_PATHS,
+    workspace_light_paths=WORKSPACE_LIGHT_PATHS,
+)
 
 
 async def _bounded_search_result(value: dict[str, Any]) -> dict[str, Any]:
@@ -314,9 +330,25 @@ async def settings(operation: str, args: dict, workspace: str | None):
         return service.search.configure(provider=args["provider"], secret_ref=args.get("secretRef"), mode=args["mode"],
                                         connection_id=args.get("connectionId"), prices=args.get("prices"))
     if operation == "usage":
+        from .bots.service_config import reset_bot_routines_on_resume
+
+        paused_before = service.usage.paused_groups()
         result = service.usage.configure(timezone_name=args["timezone"], monthly_limit=args["monthlyLimit"],
                                          currency=args.get("currency", "USD"))
-        for ws in list(service.bots.worker.open):
+        paused_after = service.usage.paused_groups()
+        unpaused = paused_before - paused_after
+        touched_ws = set(service.bots.worker.open)
+        if unpaused:
+            with service.store.transaction():
+                for ws, bot_id in unpaused:
+                    try:
+                        bot_entry = service.bots.entry(ws, bot_id, "bot")
+                    except ContractError:
+                        continue
+                    if not bot_entry.get("paused"):
+                        reset_bot_routines_on_resume(service.bots, ws, bot_id)
+                        touched_ws.add(ws)
+        for ws in touched_ws:
             service.bots.worker.ensure(ws)
             service.bots.changed(ws)
         return result

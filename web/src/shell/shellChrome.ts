@@ -45,16 +45,27 @@ export function useWorkspaceTabs(open: readonly { id: string; name: string | nul
 export interface ShellModuleState { id: string; name: string; failed: boolean }
 export interface ShellStatusItem { level: string; visible?: boolean }
 
+/** True when the dedicated webhook listener has a port conflict affecting at least one enabled webhook channel. */
+export function hasSignalPortConflictAlert(
+  status: { state?: string; hasEnabledWebhooks?: boolean } | null | undefined,
+): boolean {
+  return status?.state === "port_conflict" && Boolean(status.hasEnabledWebhooks);
+}
+
 /** The TALYX mark lights only for modules that couldn't start; the settings gear lights for an error a module
-    reports (its status items, listed in Settings under "Needs attention"). */
-export function shellAlerts(modules: readonly ShellModuleState[], status: readonly ShellStatusItem[]): { faults: ShellAttention[]; settings: boolean } {
+    reports (its status items, listed in Settings under "Needs attention") or an active signal port conflict. */
+export function shellAlerts(
+  modules: readonly ShellModuleState[],
+  status: readonly ShellStatusItem[],
+  signalPortConflict = false,
+): { faults: ShellAttention[]; settings: boolean } {
   return {
     faults: modules.filter(item => item.failed).map(item => ({ id: item.id, title: item.name })),
-    settings: status.some(item => item.visible !== false && item.level === "error"),
+    settings: signalPortConflict || status.some(item => item.visible !== false && item.level === "error"),
   };
 }
 
-export function readShellAlerts() {
+export function readShellAlerts(signalPortConflict = false) {
   const runtime = platformRuntime(), kernel = runtime.kernel;
   const modules = [...kernel.definitions.values()].filter(item => item.id !== "platform").map(item => ({
     id: item.id, name: translator(item.id)(item.name), failed: item.enabled && (item.state === "failed" || runtime.faults.has(item.id) && !kernel.modules.get(item.id)?.ready),
@@ -64,14 +75,43 @@ export function readShellAlerts() {
     const value = kernel.statusValues.get(`${item.moduleId}.${item.id}`);
     return value ? [value] : [];
   });
-  return shellAlerts(modules, status);
+  return shellAlerts(modules, status, signalPortConflict);
 }
 
 export function useShellAlerts() {
-  const kernel = platformRuntime().kernel;
+  const runtime = platformRuntime();
+  const kernel = runtime.kernel;
   const [, redraw] = useState(0);
+  const [signalPortConflict, setSignalPortConflict] = useState(false);
   useEffect(() => kernel.change.watch(() => redraw(value => value + 1)), [kernel]);
-  return readShellAlerts();
+  useEffect(() => {
+    let alive = true;
+    let closeSub: (() => Promise<void>) | null = null;
+    const readSignalStatus = () => {
+      void runtime.platform["signals.status"]({})
+        .then(status => {
+          if (alive) setSignalPortConflict(hasSignalPortConflictAlert(status));
+        })
+        .catch(() => undefined);
+    };
+    readSignalStatus();
+    window.addEventListener("focus", readSignalStatus);
+    void runtime.bridge.subscribe("platform.signals.changes", {}, () => {
+      readSignalStatus();
+    }).then(
+      sub => {
+        if (!alive) void sub.close();
+        else closeSub = sub.close;
+      },
+      () => undefined,
+    );
+    return () => {
+      alive = false;
+      window.removeEventListener("focus", readSignalStatus);
+      void closeSub?.();
+    };
+  }, [runtime]);
+  return readShellAlerts(signalPortConflict);
 }
 
 /** Every enabled module that offers a panel for opening (`launcher`); one that couldn't start is listed but can't be picked. */

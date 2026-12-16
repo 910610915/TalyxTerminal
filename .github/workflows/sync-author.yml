@@ -39,13 +39,30 @@ jobs:
           mirror=$(awk '$2 == "refs/heads/upstream-main" {print $1}' <<< "$refs")
           author=$(git ls-remote --exit-code upstream refs/heads/main | cut -f1)
           test -n "$base"
+          test -n "$mirror"
+          test -n "$author"
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "author=$author" >> "$GITHUB_OUTPUT"
-          if [[ "$author" != "$mirror" ]]; then
+          if [[ "$author" != "$mirror" || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            git fetch --no-tags origin refs/heads/main refs/heads/upstream-main
             git fetch --no-tags upstream refs/heads/main
             author=$(git rev-parse FETCH_HEAD)
             echo "author=$author" >> "$GITHUB_OUTPUT"
-            git push origin "$author:refs/heads/upstream-main"
+            git merge-base --is-ancestor "$mirror" "$author" || {
+              echo "::error::Upstream history diverged. Review upstream-main before syncing."
+              exit 1
+            }
+            # An Actions token cannot write workflow files. Never run an unreviewed
+            # workflow update with a more privileged credential on a timer.
+            if ! git diff --quiet "$mirror" "$author" -- .github/workflows; then
+              echo "::error::Review the upstream workflow change and sync both branches with workflow write access."
+              echo "### 上游工作流有变化，需要人工审核后同步两个分支" >> "$GITHUB_STEP_SUMMARY"
+              git diff --name-status "$mirror" "$author" -- .github/workflows >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            if [[ "$author" != "$mirror" ]]; then
+              git push origin "$author:refs/heads/upstream-main"
+            fi
           fi
           common=$(gh api "repos/$GITHUB_REPOSITORY/compare/$author...$base" --jq '.merge_base_commit.sha')
           if [[ "$common" == "$author" ]]; then
@@ -106,7 +123,14 @@ jobs:
         with:
           enable-cache: false
       - name: Check incremental daily bars and windowless desktop startup
-        run: uv run --locked --python 3.13 python -m pytest tests/unit/test_market_cn.py tests/platform/test_desktop.py::test_windowless_desktop_passes_its_log_to_the_owned_host
+        run: >-
+          uv run --locked --python 3.13 python -m pytest
+          tests/unit/test_market_cn.py
+          tests/platform/test_desktop.py::test_windowless_desktop_passes_its_log_to_the_owned_host
+          tests/platform/test_quant_defaults.py
+          tests/unit/test_agent_stock422_regression.py
+          tests/unit/test_market_fundamentals.py
+          tests/unit/test_quant_local_cn_costs.py
 
   publish:
     needs: [sync, verify]
@@ -133,6 +157,10 @@ jobs:
           fi
           tree=$(git merge-tree --write-tree "$BASE" "$AUTHOR_SHA")
           test "$tree" = "$TESTED_TREE"
+          if ! git diff --quiet "$BASE" "$tree" -- .github/workflows; then
+            echo "::error::The tested merge changes workflows. Review and publish it manually with workflow write access."
+            exit 1
+          fi
           commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit-tree "$tree" -p "$BASE" -p "$AUTHOR_SHA" -m "Merge upstream-main into main")
           git push origin "$commit:refs/heads/main"

@@ -1,15 +1,19 @@
 """Deterministic, source-preserving event layer. No price forecasts or trading action."""
 
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
+
 DAY=86400000
 def date(t):
     return datetime.fromtimestamp(t/1000,timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
 
-import re, unicodedata, math
-from .intel_canonical import category, match
-from .intel_specific import refine, special, block, EXTRA, BACKGROUND
+import math
+import re
+import unicodedata
 from collections import defaultdict
 from functools import lru_cache
+
+from .intel_canonical import category, match
+from .intel_specific import BACKGROUND, EXTRA, block, refine, special
 
 
 def compact(t):

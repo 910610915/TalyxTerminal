@@ -24,7 +24,7 @@ from pathlib import Path
 
 from talyx_sdk.i18n import t
 
-from ..derived import derived_of
+from ..derived import derived_of, parse_derived_suffix
 from ..marketdata import market_timeframe
 from . import history
 from .process import PineProcess, WorkerGone
@@ -60,6 +60,12 @@ def series_unavailable(symbol: str, timeframe: str, reason: str) -> str:
         except ValueError:
             pass  # a timeframe Market has no name for: the script's own spelling
         return t("No {timeframe} bars for {symbol}: {reason}", timeframe=timeframe, symbol=symbol, reason=reason)
+    parsed = parse_derived_suffix(derived[1])
+    if parsed is not None:
+        metric = f"{parsed[0]}:{parsed[1]}"
+        if derived[0]:
+            return t("No {kind} for {symbol}: {reason}", kind=metric, symbol=derived[0], reason=reason)
+        return t("No {kind}: {reason}", kind=metric, reason=reason)
     kind = {"_MARK": t("mark price"), "_INDEX": t("index price"), "_OI": t("open interest"),
             "_FR": t("funding rate")}[derived[1]]
     return t("No {kind} for {symbol}: {reason}", kind=kind, symbol=derived[0], reason=reason)
@@ -106,12 +112,14 @@ class Instance:
     needs: set = field(default_factory=set)  # (symbol, timeframe) of request.security
     worker: tuple | None = None  # the key of the worker process it runs in
     run: int = 0  # each start is a new run; messages of an earlier run are dropped
+    signals: dict | None = None  # external signal snapshot for reads_signals instances
+    isolated: bool = False  # standalone snapshot instance (never shared in PineEngine.instances)
 
     def share_key(self) -> tuple:
         return (self.key, self.definition, json.dumps(self.params, sort_keys=True))
 
     def enqueue_step(self, budget: float, kind: str) -> None:
-        if kind == "forming" and self.pending_meta and self.pending_meta[-1][0] == "forming":
+        if kind in ("forming", "signal") and self.pending_meta and self.pending_meta[-1][0] == kind:
             self.pending_meta[-1][1] += 1
             return
         if not self.pending:
@@ -147,7 +155,8 @@ class Instance:
             self.output, self.error = None, message
             return message
         if op == "replace":
-            self.output = {"meta": message["meta"], "behindChart": message["behindChart"],
+            self.output = {"meta": message["meta"], "overlay": bool(message.get("overlay", False)),
+                           "behindChart": message["behindChart"],
                            "noScale": message["noScale"], "time": list(message["time"]),
                            "drawings": keyed(message["drawings"]) if "drawings" in message else None,
                            "values": {key: list(value) for key, value in message["values"].items()},
@@ -196,7 +205,8 @@ class Instance:
         """The kept output as one replace item (for a consumer attaching late), copied: the kept
         columns grow with later appends while the item may still wait to be sent."""
         output = self.output
-        item = {"op": "replace", "meta": output["meta"], "behindChart": output["behindChart"],
+        item = {"op": "replace", "meta": output["meta"], "overlay": bool(output.get("overlay", False)),
+                "behindChart": output["behindChart"],
                 "noScale": output["noScale"], "time": list(output["time"]),
                 "values": {key: list(value) for key, value in output["values"].items()},
                 "colors": {key: list(value) for key, value in output["colors"].items()},
@@ -284,6 +294,11 @@ class Worker:
             instance.needs.add(need)
             self.engine.need(self, need, instance, calc_bars_count=message.get("calc_bars_count"))
             return
+        if op == "needs_restart":
+            if self.active is instance:
+                self._pause_active(now)
+            self.start(instance)
+            return
         if self.active is instance:
             self._pause_active(now)
         initial = bool(message.pop("initial", False))
@@ -350,9 +365,12 @@ class Worker:
         instance.running = False
         instance.since = time.monotonic()
         definition = instance.definition
-        self.process.send({"op": "start", "id": instance.id, "run": instance.run, "series": instance.key,
-                           "path": str(definition.path), "root": str(definition.root) if definition.root else None,
-                           "params": instance.params})
+        payload = {"op": "start", "id": instance.id, "run": instance.run, "series": instance.key,
+                   "path": str(definition.path), "root": str(definition.root) if definition.root else None,
+                   "params": instance.params}
+        if instance.signals is not None:
+            payload["signals"] = instance.signals
+        self.process.send(payload)
 
     async def close(self) -> None:
         self.watchdog.cancel()
@@ -650,13 +668,17 @@ class PineEngine:
         """The default pool's processes, started side by side before anything is asked."""
         await asyncio.gather(*(self.worker((), index).started for index in range(pool_size(()))))
 
-    async def attach(self, key: str, definition: Definition, params: dict, listener: Listener) -> Instance:
+    async def attach(self, key: str, definition: Definition, params: dict, listener: Listener, *,
+                     signals: dict | None = None, isolated: bool = False) -> Instance:
         """Starts (or joins) the instance; the listener receives its items from now on, beginning
-        with a replace (or an error)."""
+        with a replace (or an error). When ``isolated=True``, starts a private one-off instance
+        without registering in ``self.instances`` so active chart instances are never disturbed."""
         share = (key, definition, json.dumps(params, sort_keys=True))
-        instance = self.instances.get(share)
+        instance = None if isolated else self.instances.get(share)
         if instance is None:
-            instance = self.instances[share] = Instance(uuid.uuid4().hex, key, definition, params)
+            instance = Instance(uuid.uuid4().hex, key, definition, params, signals=signals, isolated=isolated)
+            if not isolated:
+                self.instances[share] = instance
             worker = self.place(definition.sites, params)
             instance.worker = worker.key
             worker.instances[instance.id] = instance  # counts for the next placement at once
@@ -664,10 +686,14 @@ class PineEngine:
                 await worker.started
             except BaseException:
                 worker.instances.pop(instance.id, None)
-                if self.instances.get(share) is instance:
+                if not isolated and self.instances.get(share) is instance:
                     del self.instances[share]
                 raise
             worker.start(instance)
+        elif signals is not None and instance.signals != signals and instance.error is None:
+            instance.listeners.append(listener)
+            self.update_signals(instance, signals, event_time=None)
+            return instance
         elif instance.output is not None:
             listener(instance.replace())
             forming = instance.output.get("forming")
@@ -677,6 +703,74 @@ class PineEngine:
             listener(instance.error)
         instance.listeners.append(listener)
         return instance
+
+    def update_signals(
+        self,
+        instance: Instance,
+        signals_data: dict,
+        *,
+        event_time: int | None = None,
+        delta: dict | None = None,
+    ) -> None:
+        """Deliver updated external signals to ONLY this indicator instance (never to shared Series)."""
+        if (
+            instance.signals == signals_data
+            and instance.error is None
+            and (instance.output is not None or instance.pending)
+        ):
+            return
+        instance.signals = signals_data
+        if instance.key not in self.feeds:
+            return
+        worker = self.workers.get(instance.worker) if instance.worker is not None else None
+        if worker is None or worker.instances.get(instance.id) is not instance or worker.state()[0] != "ok":
+            return
+        if instance.error is not None:
+            return
+        feed = self.feeds[instance.key]
+        forming = feed.get("forming")
+        can_forming = (
+            instance.output is not None
+            and forming is not None
+            and event_time is not None
+            and event_time >= forming["time"]
+        )
+        if not can_forming:
+            worker.start(instance)
+            return
+        instance.enqueue_step(STEP_SECONDS, "signal")
+        payload = {
+            "op": "signal_update",
+            "id": instance.id,
+            "signals": delta if delta is not None else signals_data,
+            "eventTime": event_time,
+        }
+        if delta is not None:
+            payload["delta"] = True
+        worker.process.send(payload)
+
+    def stage_signals(
+        self,
+        instance: Instance,
+        delta_signals: dict,
+        full_signals: dict | None = None,
+    ) -> None:
+        """Stage incremental signals into a live worker instance before upcoming replay bar(s)
+        so stepping executes incrementally without restarting the instance."""
+        if full_signals is not None:
+            instance.signals = full_signals
+        if instance.key not in self.feeds or instance.error is not None:
+            return
+        worker = self.workers.get(instance.worker) if instance.worker is not None else None
+        if worker is None or worker.instances.get(instance.id) is not instance or worker.state()[0] != "ok":
+            return
+        worker.process.send({
+            "op": "signal_update",
+            "id": instance.id,
+            "signals": delta_signals,
+            "delta": True,
+            "stage": True,
+        })
 
     def detach(self, instance: Instance, listener: Listener) -> None:
         instance.listeners.remove(listener)
@@ -704,7 +798,8 @@ class PineEngine:
         worker = self.place(instance.definition.sites, instance.params)
         instance.worker = worker.key
         worker.instances[instance.id] = instance
-        self.instances.setdefault(instance.share_key(), instance)
+        if not instance.isolated:
+            self.instances.setdefault(instance.share_key(), instance)
         if worker.state()[0] == "ok":
             worker.start(instance)
             return
@@ -737,7 +832,8 @@ class PineEngine:
             worker = self.place(instance.definition.sites, instance.params)
             instance.worker = worker.key
             worker.instances[instance.id] = instance
-        self.instances.setdefault(instance.share_key(), instance)
+        if not instance.isolated:
+            self.instances.setdefault(instance.share_key(), instance)
         await worker.started
         if instance.listeners and instance.key in self.feeds:
             worker.start(instance)

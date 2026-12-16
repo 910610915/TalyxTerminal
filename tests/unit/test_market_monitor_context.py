@@ -10,7 +10,6 @@ from modules.market.backend.monitor_delivery import match_key
 from modules.market.backend.monitor_references import INDEX, five
 from vocabulary.quality import evidence, instant, membership
 
-
 CODE = "000710.SZ"
 T = instant("2026-12-11 10:00")
 

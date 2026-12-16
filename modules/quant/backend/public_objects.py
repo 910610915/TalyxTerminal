@@ -1,318 +1,284 @@
-"""Read and edit research objects through the public contract."""
+"""Public action handlers for Group 1 (objects/folders), Group 4 (notebook), and Group 5 (freeze/lists/resources/packages).
 
+All domain-specific behavior dispatches cleanly through ``services.registry`` (``DomainAdapter``).
+"""
 from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
-from . import ai_views, library_inputs, public_settings, strategy_settings
-from .object_store import NO_PARAMETERS
-from .public_pages import complete_json, offset, page
+from . import ai_views, code_universe, edit_files, new_defaults, public_pages
+from .data_formats import legacy_archive_info
+from .domain_registry import OBJECT_KINDS
+from .public_settings import summarize_object
 
 
-def settings_view(groups, values, percent):
-    """The standard pipeline's settings by group as callers set them: the public name (percent ones end in Pct), type,
-    default, the current value where it differs, choices, bounds and what the screen says about it."""
-    view = []
-    for group in groups:
-        items = []
-        for item in group["settings"]:
-            name = item["name"]
-            entry = {"name": percent.get(name, name), "type": item["type"], "default": item["default"]}
-            if name in percent:
-                entry["unit"] = "%"
-            if name in values and values[name] != entry["default"]:
-                entry["value"] = values[name]
-            entry.update({key: item[key] for key in ("options", "columns", "min", "max", "label", "help") if key in item})
-            items.append(entry)
-        view.append({"group": group["name"], "settings": items})
-    return view
+def register_object_actions(ctx, services) -> None:
+    """Register Group 1, Group 4, and Group 5 public action handlers on ``ctx.handlers``."""
 
-
-def last_run(last):
-    if not last:
-        return None
-    return {
-        "runId": last["id"],
-        "state": last["state"],
-        "createdAt": public_settings.timestamp(last["createdAt"]),
-    }
-
-
-async def summary(services, record):
-    store = services.store
-    settings, _ = await public_settings.settings(store.ctx, record)
-    kind = record["kind"]
-    effective, errors = {}, []
-    if kind != "notebook":
-        # What the code editor's check shows: syntax and the settings the code declares. While the code has errors
-        # its params are unknown, and a run would fail on the first one.
-        detail = store.detail(record)
-        errors = detail["errors"]
-        effective["params"] = None if errors else public_settings.params_out(
-            record, store.parameter_values(record, detail["parameters"]))
-        effective["run"] = public_settings.run_out(record, dict(detail["settings"].get("run") or {}))
-    if kind == "strategy":
-        saved = record["settings"]
-        data = saved["data"]
-        instruments = [
-            item["instrument"]
-            for item in (
-                store.lists.members(data["list"]) if data.get("list") else data.get("symbols") or []
-            )
-        ]
-        traded = "stock" if data.get("index") else strategy_settings.traded(instruments) if instruments else None
-        account = saved.get("account") or {}
-        # The defaults follow what is traded: before any data is chosen there are none (not a crypto account), only what was set.
-        effective["run"] = effective["run"] if traded is None else strategy_settings.effective(
-            traded,
-            saved.get("run"),
-            account,
-            account.get("fee"),
-            "account settings" if account.get("fee") else None,
-            held_out=data.get("heldOutFrom"),
-            market=strategy_settings.market_of({**data, "symbols": [{"instrument": item} for item in instruments]}),
+    async def list_objects(args: dict[str, Any], call) -> dict[str, Any]:
+        ws = ctx.workspace()
+        scope = args.get("scope", "workspace")
+        kind = args.get("kind")
+        items = services.store.list(
+            workspace_id=ws,
+            scope=scope,
+            kind=kind,
+            folder=args.get("folder"),
+            query=args.get("query"),
         )
-    history = services.home.runs_by_object(record["id"]).get(record["id"], [])
-    _, chosen = services.home.representative(
-        history, services.library.store.published_runs() if history else {}
-    )
-    return {
-        "objectId": record["id"],
-        "lastRun": last_run(store.last_run(record["id"])) if store.last_run else None,
-        "libraryInputs": library_inputs.saved_versions(record["settings"]),
-        "representative": {
-            "runId": chosen["run"],
-            "number": chosen["number"],
-            "how": chosen["how"],
-        },
-        "mode": record["settings"].get("mode"),
-        "kind": kind,
-        "name": record["name"],
-        "version": record["version"],
-        "folder": record["folder"],
-        "workspaceId": record["workspaceId"],
-        "settings": settings,
-        "effective": effective,
-        "codeErrors": errors,
-        "entryUri": store.source_path(record).as_uri(),
-        **({"formula": record["settings"]["formula"]} if "formula" in record["settings"] else {}),
-    }
+        counts = {k: 0 for k in OBJECT_KINDS}
+        for obj in items:
+            if obj["kind"] in counts:
+                counts[obj["kind"]] += 1
 
+        def _published_versions_for(obj_id: str, obj_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            by_vid: dict[str, dict[str, Any]] = {}
+            for ver in services.library.store.versions_for_object(obj_id):
+                by_vid[ver["versionId"]] = ver
+            for run in obj_runs:
+                for ver in services.library.store.versions_for_run(run["id"]):
+                    by_vid.setdefault(ver["versionId"], ver)
+            return list(by_vid.values())
 
-def handle_objects(ctx, services):
-    store = services.store
-
-    async def list_objects(args, call):
-        found = services.home.objects(args)
-        rows = []
-        for item in found["items"]:
-            representative = item["representative"]
-            rows.append(
-                {
-                    "objectId": item["id"],
-                    "name": item["name"],
-                    "kind": item["kind"],
-                    "preset": item.get("preset"),
-                    "folder": item["folder"],
-                    "workspaceId": item["workspaceId"],
-                    "representative": {
-                        "runId": representative["run"],
-                        "number": representative["number"],
-                        "how": representative["how"],
-                    },
-                    "lastRun": last_run(item["lastRun"]),
-                    "numbers": {
-                        k: v
-                        for k, v in (item["keyNumbers"] or {}).items()
-                        if type(v) in (int, float)
-                    },
-                    "library": item["library"],
-                }
-            )
-        return page(rows, args, counts=found["kinds"], folders=found["folders"])
-
-    async def read_object(args, call):
-        obj = store.read(args["objectId"])
-        part = args.get("part", "summary")
-        if "cursor" in args and part != "code":
-            raise ContractError("invalid_input", t("cursor applies to part code."))
-        if part == "notebook":
-            found = await services.notebooks.files.read(obj["id"])
-            document = await complete_json(ctx, {"version": found["version"], "notebook": found["notebook"]}, "notebook.json")
-            return {"objectId": obj["id"], **document}
-        if part == "dataDefaults":
-            return {"objectId": obj["id"], "options": await complete_json(ctx, await services.data_defaults(obj["id"]), "data-defaults.json")}
-        if part == "summary":
-            return await summary(services, obj)
-        if part == "code":
-            source = store.code(obj)
-            if obj["kind"] == "notebook":
-                source = ai_views.notebook_text(source)
-            chunk = ai_views.chunk_files([{"file": obj["entry"], "text": source}], offset(args))
-            return {
-                "entryUri": store.source_path(obj).as_uri(),
-                "files": chunk["files"],
-                "total": chunk["chars"],
-                "nextCursor": str(chunk["nextOffset"]) if chunk["nextOffset"] is not None else None,
-            }
-        kind, identity = obj["kind"], obj["id"]
-        standard = obj["settings"].get("mode", "standard") == "standard"
-        if kind == "model" and standard:
-            found = ai_views.model_prep(await services.models.prep(identity))
-            return {"objectId": identity, "options": ai_views.bound({
-                "params": settings_view(found["groups"], found["values"], {}),
-                "algorithm": found["algorithm"], "algorithms": found["algorithms"],
-                "inputsAvailable": found["offers"], "run": public_settings.run_out(obj, found["run"]),
-                "concepts": services.models.concepts(identity)})}
-        if kind == "allocation" and standard:
-            found = ai_views.terse(ai_views.compact(await services.allocation.prep(identity)))
-            return {"objectId": identity, "options": ai_views.bound({
-                "params": settings_view(found["groups"], found["values"], public_settings.PERCENT),
-                "objectives": {name: sorted(key for key, value in supports.items() if value is True)
-                               for name, supports in found["capabilities"].items()},
-                "pool": found["pool"]})}
-        if kind == "factor":
-            fields = await services.factors.fields(identity)
-        elif kind == "strategy":
-            fields = await services.strategy.run_settings(identity)
-            fields["inputs"] = services.strategy.inputs(identity)
-        else:
-            fields = {}
-        declared = store.project_parameters(obj) if kind != "notebook" else NO_PARAMETERS
-        return {
-            "objectId": identity,
-            "options": ai_views.bound({**fields, "parameters": ai_views.compact(declared["parameters"]),
-                                       "errors": declared["errors"]}),
-        }
-
-    async def edit(obj, args):
-        store.check_version(obj, args.get("expectedVersion"))
-        if "code" in args:
-            if not isinstance(args["code"], str) or "formula" in args:
-                raise ContractError("invalid_input", t("Supply a code file as text, or a formula."))
-            obj = store.code_target(obj)
-        before = {k: obj[k] for k in ("name", "folder")}
-        if "formula" in args:
-            before["formula"] = obj["settings"].get("formula")
-        if "libraryInputs" in args:
-            before["libraryInputs"] = (await summary(services, obj))["libraryInputs"]
-        updates, changes = await public_settings.prepare_update(store, obj, args)
-        meta = store.metadata(obj, args)
-        pins = args.get("libraryInputs") or {}
-        for name, version_id in pins.items():
-            version = services.library.read_version(version_id)
-            if version["name"] != name:
-                raise ContractError(
-                    "invalid_input", t("libraryInputs.{name} needs a version of {name}.", name=name)
+        summaries = []
+        for obj in items:
+            runs = services.run_store.list_for_object(obj["id"])
+            refs = services.library.store.owner_refs(obj["id"])
+            pub_versions = _published_versions_for(obj["id"], runs)
+            pub_ids = {v["runId"] for v in pub_versions if v.get("runId")}
+            summaries.append(
+                summarize_object(
+                    obj,
+                    registry=services.registry,
+                    runs=runs,
+                    refs=refs,
+                    published_run_ids=pub_ids,
+                    published_versions=pub_versions,
                 )
-            if version["state"] == "delisted" or version["archivedAt"] is not None:
-                raise ContractError("conflict", t("{name} no longer produces values.", name=name))
-        if pins and obj["kind"] == "strategy":
-            updates = {**updates, "inputs": store.strategy_bindings(obj, updates, pins, args.get("code"))}
-        store.check_version(store.read(obj["id"]), obj["version"])
-        if "code" in args:
-            meta["developer"] = await store.write_entry(obj, obj["entry"], args["code"])
-            store.check_version(store.read(obj["id"]), obj["version"])
-        if meta.get("folder"):
-            store.register_folder(obj["kind"], meta["folder"])
-        if "code" in args or updates != obj["settings"] or any(v != obj[k] for k, v in meta.items()):
-            store.save(obj, settings=updates, **meta)
-        if obj["kind"] != "strategy":
-            for version_id in pins.values():
-                services.home.switch_version(obj["id"], version_id)
-        result = await summary(services, store.read(obj["id"]))
-        return {
-            **result,
-            "changed": [*changes, *public_settings.changed(before, {k: result[k] for k in before})],
-        }
-
-    async def update_object(args, call):
-        return await edit(store.read(args["objectId"]), args)
-
-    async def create_object(args, call):
-        sources = [
-            key
-            for key in ("copyOf", "preset", "fromRun", "fromVersion", "fromNotebook")
-            if args.get(key) is not None
-        ]
-        if len(sources) > 1 or "cell" in args and "fromRun" not in sources:
-            raise ContractError(
-                "invalid_input", t("Choose one object source. cell selects a combination of fromRun.")
             )
-        kind, name = args["kind"], args.get("name")
-        if "copyOf" in sources:
-            if store.read(args["copyOf"])["kind"] != kind:
-                raise ContractError("invalid_input", t("The source to copy has a different kind."))
-            created = await store.copy(args["copyOf"], name)
-        elif "fromVersion" in sources:
-            if kind == "notebook":
-                version = services.library.read_version(args["fromVersion"])
-                made = await services.notebooks.open_library_item(version["name"], version["version"], version["kind"])
-                created = {"id": made["notebookId"]}
-            else:
-                created = await services.home.create_from_library(args["fromVersion"], kind, name)
-        elif "fromRun" in sources:
-            source = services.runs.read(args["fromRun"])
-            if source["objectKind"] == "factor":
-                created = await services.factors.create_from(source["id"], kind, args.get("cell"))
-            elif source["objectKind"] == "model" and kind == "strategy" and "cell" not in args:
-                created = await services.models.create_strategy(source["id"])
-            else:
-                raise ContractError(
-                    "invalid_input",
-                    t("A factor run can start a model or strategy. A model run can start a strategy."),
-                )
-        elif "fromNotebook" in sources:
-            extracted = {**args["fromNotebook"], "kind": kind, "name": name or "Untitled " + kind}
-            shown = await services.notebooks.extract_view(extracted)
-            created = await services.notebooks.create_from_notebook(extracted)
-        else:
-            data = args.get("data", {})
-            default_universe = data is not None and all(data.get(key) is None for key in public_settings.SELECTIONS)
-            if kind == "strategy" and data and isinstance(data.get("symbols"), dict):
-                default_universe = True  # Add/remove edits start with the preset's own symbols.
-            created = await store.create(
-                {k: args[k] for k in ("kind", "name", "folder", "preset") if k in args},
-                default_universe=default_universe,
-            )
+        folders = services.store.list_folders(kind=kind)
+        return public_pages.page(summaries, args, folders=folders, counts=counts)
+
+    async def read_object(args: dict[str, Any], call) -> dict[str, Any]:
+        obj_id = args["objectId"]
         try:
-            values = {
-                k: args[k]
-                for k in ("code", "data", "run", "params", "formula", "libraryInputs")
-                if k in args
-            }
-            if sources and sources[0] not in {"preset", "copyOf"} and name:
-                values["name"] = name
-            if sources and args.get("folder"):
-                values["folder"] = args["folder"]
-            obj = store.read(created["id"])
-            result = await edit(obj, values) if values else await summary(services, obj)
-            if "fromNotebook" in sources:
-                result["notTaken"] = shown["notTaken"]
-            return result
-        except (ContractError, ValueError):
-            store.delete(created["id"])
+            obj = services.store.get(obj_id)
+        except ContractError as error:
+            if error.code == "not_found":
+                archive = legacy_archive_info(ctx.user_dir)
+                if archive["hasLegacyArchive"]:
+                    raise ContractError("not_found", error.message, {"legacyArchive": archive}) from None
             raise
 
-    async def write_as_code(args, call):
-        obj = store.read(args["objectId"])
-        if "formula" in args and obj["kind"] != "factor":
-            raise ContractError("invalid_input", t("formula is used only by formula factors."))
-        if obj["kind"] == "factor":
-            await services.factors.to_code(
-                obj["id"], args.get("formula", obj["settings"].get("formula", ""))
-            )
-        elif obj["kind"] == "model":
-            await services.models.write_as_code(obj["id"])
-        elif obj["kind"] == "allocation":
-            await services.allocation.write_as_code(obj["id"])
-        else:
-            raise ContractError(
-                "invalid_input",
-                t("write_as_code takes a standard model, allocation or formula factor."),
-            )
-        return await summary(services, store.read(obj["id"]))
+        part = args.get("part", "summary")
+        adapter = services.registry.get(obj["kind"])
 
-    for handler in (list_objects, read_object, update_object, create_object, write_as_code):
-        ctx.handlers[handler.__name__] = handler
+        if part == "summary":
+            runs = services.run_store.list_for_object(obj["id"])
+            refs = services.library.store.owner_refs(obj["id"])
+            by_vid: dict[str, dict[str, Any]] = {
+                v["versionId"]: v for v in services.library.store.versions_for_object(obj["id"])
+            }
+            for run in runs:
+                for v in services.library.store.versions_for_run(run["id"]):
+                    by_vid.setdefault(v["versionId"], v)
+            pub_versions = list(by_vid.values())
+            pub_ids = {v["runId"] for v in pub_versions if v.get("runId")}
+            return summarize_object(
+                obj,
+                registry=services.registry,
+                runs=runs,
+                refs=refs,
+                published_run_ids=pub_ids,
+                published_versions=pub_versions,
+            ) | {"projectDigest": edit_files.project_digest(obj)}
+
+        if part == "options":
+            options = await adapter.read_options(obj, services)
+            return {"objectId": obj["id"], "part": "options", **options}
+
+        if part == "code":
+            directory = Path(obj["directory"])
+            baseline = edit_files.project_digest(obj)
+            files = []
+            if directory.is_dir():
+                for p in sorted(directory.rglob("*")):
+                    if p.is_file() and p.suffix.lower() in {".py", ".ipynb", ".json", ".toml", ".yaml", ".yml"}:
+                        files.append({"file": p.relative_to(directory).as_posix(), "text": p.read_text(encoding="utf-8", errors="replace")})
+            chunked = ai_views.chunk_files(files, offset=public_pages.offset(args), limit=12_000)
+            if edit_files.project_digest(obj) != baseline:
+                raise ContractError("conflict", t("The project changed while reading."))
+            return {"objectId": obj["id"], "part": "code", "version": obj["version"], "projectDigest": baseline, **chunked}
+
+        if part == "notebook":
+            if obj["kind"] != "notebook":
+                raise ContractError("invalid_input", t("part='notebook' is only available for notebook objects."))
+            return {"part": "notebook", **await adapter.read_cells(obj, args, ctx)}
+
+        if part == "data_defaults":
+            from . import strategy_settings
+
+            return {"objectId": obj["id"], "part": "data_defaults",
+                    "timeframe": obj["settings"]["data"].get("timeframe", "1d"),
+                    "defaults": await strategy_settings.data_defaults(obj, services)}
+
+        if part == "kernel":
+            if obj["kind"] != "notebook":
+                raise ContractError("invalid_input", t("part='kernel' is only available for notebook objects."))
+            if services.notebooks is not None:
+                return {"objectId": obj["id"], "part": "kernel", **(await services.notebooks.kernel_info(obj["id"], variable_name=args.get("variableName"), args=args))}
+            return {"objectId": obj["id"], "part": "kernel", "state": "stopped", "variables": []}
+
+        raise ContractError("invalid_input", t("Unsupported read_object part: {part}", part=part))
+
+    async def create_object(args: dict[str, Any], call) -> dict[str, Any]:
+        ws = ctx.workspace()
+        if args.get("copyOf"):
+            await edit_files.check_project(ctx, services.store.get(args["copyOf"]))
+        if args.get("fromRun"):
+            run = services.run_store.get(args["fromRun"]["runId"])
+            if run["workspaceId"] != ws:
+                raise ContractError("conflict", t("Create the review in the run's workspace."))
+        if args.get("fromNotebook"):
+            await edit_files.check_project(ctx, services.store.get(args["fromNotebook"]["objectId"]))
+        created = services.store.create(await new_defaults.for_creation(ctx, args), workspace_id=ws)
+        return summarize_object(
+            created,
+            registry=services.registry,
+            runs=[],
+            refs=created.get("refs") or [],
+        ) | {"projectDigest": edit_files.project_digest(created)} | ({"notTaken": created["notTaken"]} if "notTaken" in created else {})
+
+    async def update_object(args: dict[str, Any], call) -> dict[str, Any]:
+        updated = await services.store.save(*services.store.prepare_update(args["objectId"], args), args)
+        runs = services.run_store.list_for_object(updated["id"])
+        summary = summarize_object(
+            updated,
+            registry=services.registry,
+            runs=runs,
+            refs=updated.get("refs") or [],
+        )
+        return {**summary, "changed": updated["changed"], "projectDigest": edit_files.project_digest(updated)}
+
+    async def delete_object(args: dict[str, Any], call) -> dict[str, Any]:
+        current = services.store.get(args["objectId"])
+        await edit_files.check_project(ctx, current)
+        return services.store.delete(args["objectId"], call=call, expected=current)
+
+    async def validate_object(args: dict[str, Any], call) -> dict[str, Any]:
+        mode = args["mode"]
+        obj = services.store.get(args["objectId"]) if args.get("objectId") else None
+        if mode == "universe":
+            text = args.get("code")
+            if text is None and obj is not None:
+                path = edit_files.file_path(Path(obj["directory"]), code_universe.ENTRY)
+                if path.is_file():
+                    text = path.read_text(encoding="utf-8-sig")
+            return {"mode": mode, **code_universe.validate(text or "")}
+        if obj is not None:
+            adapter = services.registry.get(obj["kind"])
+        elif mode in ("formula", "signal_inputs"):
+            adapter = services.registry.get("signal")
+        elif mode == "notebook_extract":
+            adapter = services.registry.get("notebook")
+        else:
+            adapter = services.registry.get("strategy")
+        return await adapter.validate_object(mode, args, obj, services)
+
+    # ── Group 4: Notebook Interaction ─────────────────────────────────────────
+
+    async def write_cell(args: dict[str, Any], call) -> dict[str, Any]:
+        obj = services.store.get(args["objectId"])
+        if obj["kind"] != "notebook":
+            raise ContractError("invalid_input", t("write_cell only applies to notebook objects."))
+        adapter = services.registry.get("notebook")
+        return await adapter.write_cell(obj, args, services.store)
+
+    async def run_cell(args: dict[str, Any], call) -> dict[str, Any]:
+        obj = services.store.get(args["objectId"])
+        if obj["kind"] != "notebook":
+            raise ContractError("invalid_input", t("run_cell only applies to notebook objects."))
+        await edit_files.check_project(ctx, obj)
+        return await services.notebooks.run_cell(obj, args["cellId"], timeout_seconds=args.get("timeoutSeconds"), call=call)
+
+    async def control_notebook_kernel(args: dict[str, Any], call) -> dict[str, Any]:
+        obj = services.store.get(args["objectId"])
+        if obj["kind"] != "notebook":
+            raise ContractError("invalid_input", t("control_notebook_kernel only applies to notebook objects."))
+        return await services.notebooks.control(obj["id"], args)
+
+    # ── Group 5: Freeze Layer, Lists, Folders, Resources & Packages ───────────
+
+    async def freeze_research_bars(args: dict[str, Any], call) -> dict[str, Any]:
+        return await services.freeze.freeze_bars(
+            symbols=args.get("symbols"),
+            list_id=args.get("list"),
+            index=args.get("index"),
+            timeframe=args.get("timeframe", "1d"),
+            start=args["start"],
+            end=args.get("end"),
+            extras=args.get("extras"),
+            call=call,
+        )
+
+    async def write_research_list(args: dict[str, Any], call) -> dict[str, Any]:
+        op = args["op"]
+        if op == "create":
+            return await services.lists.create(args)
+        if op == "update":
+            return await services.lists.update(args["listId"], args)
+        if op == "delete":
+            return services.lists.delete(args["listId"])
+        raise ContractError("invalid_input", t("write_research_list op must be create, update, or delete."))
+
+    async def manage_folders(args: dict[str, Any], call) -> dict[str, Any]:
+        return services.store.manage_folders(args, workspace_id=ctx.workspace())
+
+    async def read_resources(args: dict[str, Any], call) -> dict[str, Any]:
+        part = args["part"]
+        if part == "presets":
+            return {"part": "presets", "items": services.registry.all_presets()}
+        if part == "common_code":
+            common_root = services.common.root
+            files = (
+                [p.relative_to(common_root).as_posix() for p in sorted(common_root.rglob("*.py")) if p.is_file()]
+                if common_root.is_dir()
+                else []
+            )
+            return {"part": "common_code", "rootPath": str(common_root), "files": files}
+        if part == "packages":
+            return {"part": "packages", **services.packages.status()}
+        if part == "research_lists":
+            if args.get("listId"):
+                return {"part": "research_lists", **services.lists.detail(services.lists.read(args["listId"]))}
+            listed = services.lists.list()["items"]
+            return {"part": "research_lists", **public_pages.page(listed, args)}
+        raise ContractError("invalid_input", t("Unsupported read_resources part: {part}", part=part))
+
+    async def install_packages(args: dict[str, Any], call) -> dict[str, Any]:
+        return await services.packages.install(
+            mode=args.get("mode", "from_common_file"),
+            requirements=args.get("requirements"),
+            call=call,
+        )
+
+    ctx.handlers.update({
+        "list_objects": list_objects,
+        "read_object": read_object,
+        "create_object": create_object,
+        "update_object": update_object,
+        "delete_object": delete_object,
+        "validate_object": validate_object,
+        "write_cell": write_cell,
+        "run_cell": run_cell,
+        "control_notebook_kernel": control_notebook_kernel,
+        "freeze_research_bars": freeze_research_bars,
+        "write_research_list": write_research_list,
+        "manage_folders": manage_folders,
+        "read_resources": read_resources,
+        "install_packages": install_packages,
+    })

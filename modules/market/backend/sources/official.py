@@ -14,6 +14,16 @@ from ..common import MarketError, time_range
 from .base import Target
 
 
+def _target_from_wire(target: dict) -> Target:
+    return Target(
+        target["instrument"],
+        target.get("codes") or [],
+        target.get("sourceKey"),
+        target.get("key"),
+        target.get("environment") or "production",
+    )
+
+
 def to_wire_event(event: dict) -> dict:
     """Market's internal live event → the extension point's SourceLiveItem."""
     kind = event["type"]
@@ -29,6 +39,11 @@ def to_wire_event(event: dict) -> dict:
         return {"type": "status", "state": "subscribed", "problem": None}
     if kind == "gap":
         return {"type": "status", "state": "reconnecting", "problem": event.get("problem")}
+    if kind == "observation":
+        item = {"type": "observation", "row": event["row"]}
+        if "closed" in event and event["closed"] is not None:
+            item["closed"] = bool(event["closed"])
+        return item
     return event
 
 
@@ -44,6 +59,27 @@ def from_wire_event(item: dict) -> dict | None:
         if not isinstance(item["closed"], bool):
             raise MarketError("invalid_output", t("A bar event requires a boolean closed flag"))
         return {"type": "bar", "row": row, "closed": item["closed"]}
+    if kind == "trade":
+        size = item.get("size") if item.get("size") is not None else item.get("amount")
+        return {
+            "type": "trades",
+            "rows": [{
+                "time": str(item["time"]),
+                "price": item["price"],
+                "amount": size,
+                "side": item.get("side"),
+                "id": item.get("id"),
+            }],
+        }
+    if kind == "book":
+        return {
+            "type": "observation",
+            "row": {
+                "time": str(item["time"]),
+                "bids": item.get("bids") or [],
+                "asks": item.get("asks") or [],
+            },
+        }
     if kind == "quote":
         return {"type": "ticker", "quote": item["quote"]}
     if kind == "status":
@@ -52,6 +88,11 @@ def from_wire_event(item: dict) -> dict | None:
         if item["state"] in ("reconnecting", "degraded"):
             return {"type": "gap", "problem": item.get("problem")}
         return None
+    if kind == "observation":
+        out = {"type": "observation", "row": item["row"]}
+        if "closed" in item and item["closed"] is not None:
+            out["closed"] = bool(item["closed"])
+        return out
     return {"type": kind, **{k: v for k, v in item.items() if k != "type"}}
 
 
@@ -60,23 +101,26 @@ def handlers(source) -> dict:
         return await source.describe(value["sourceId"])
 
     async def search(value, _ctx):
-        return {"candidates": await source.search(value["sourceId"], value["query"], value.get("scope", {}),
+        return {"candidates": await source.search(value["sourceId"], value["query"], value.get("scope") or {},
                                                   value["limit"])}
 
     async def catalog(value, _ctx):
-        candidates, cursor = await source.catalog(value["sourceId"], value["scope"],
-                                                  value.get("environment", "production"), value["cursor"])
+        candidates, cursor = await source.catalog(value["sourceId"], value.get("scope") or {},
+                                                  value.get("environment") or "production", value.get("cursor"))
         return {"candidates": candidates, "nextCursor": cursor}
 
     async def history(value, _ctx):
-        target = value["target"]
-        result = await source.history(value["sourceId"], Target(target["instrument"], target["codes"],
-                                                                target.get("sourceKey"), target.get("key"),
-                                                                target.get("environment", "production")),
-                                      value["kind"], value["timeframe"], value.get("priceBasis", "last"),
-                                      int(value["start"]), int(value["end"]),
-                                      (value["archive"]["unit"], int(value["archive"]["start"]))
-                                      if "archive" in value else None)
+        archive = value.get("archive")
+        result = await source.history(
+            value["sourceId"],
+            _target_from_wire(value["target"]),
+            value["kind"],
+            value.get("timeframe"),
+            value.get("priceBasis") or "last",
+            int(value["start"]),
+            int(value["end"]),
+            (archive["unit"], int(archive["start"])) if archive is not None else None,
+        )
         return {"columns": bars.to_wire(result.columns), "next": None if result.next is None else str(result.next),
                 "emptyReason": "missing" if result.missing else result.empty_reason,
                 "none": [time_range(a, b) for a, b in result.none]}
@@ -84,18 +128,65 @@ def handlers(source) -> dict:
     async def bulk(value, _ctx):
         return await source.bulk_artifact(value)
 
+    async def quotes(value, _ctx):
+        targets = [_target_from_wire(item) for item in value["targets"]]
+        result = await source.quotes(value["sourceId"], targets, value.get("basis") or "rolling_24h")
+        return {
+            "items": [
+                {
+                    "instrumentId": target.instrument["instrumentId"],
+                    "quote": (result.get(target.instrument["instrumentId"]) or {}).get("quote"),
+                    "problem": (result.get(target.instrument["instrumentId"]) or {}).get("problem"),
+                }
+                for target in targets
+            ]
+        }
+
+    async def research(value, _ctx):
+        rows = await source.research(value["sourceId"], _target_from_wire(value["target"]), value["kind"])
+        return {"rows": rows}
+
     async def configure(value, _ctx):
         return await source.configure(value["sourceId"], value["values"])
 
     async def live(params, _subscription):
-        target = params["target"]
-        events = source.live(params["sourceId"], Target(target["instrument"], target["codes"], target.get("sourceKey"),
-                                                        target.get("key"), target.get("environment", "production")),
-                             params["kind"], params.get("timeframe"), params.get("priceBasis", "last"),
-                             params.get("depth"))
+        events = source.live(
+            params["sourceId"],
+            _target_from_wire(params["target"]),
+            params["kind"],
+            params.get("timeframe"),
+            params.get("priceBasis") or "last",
+            params.get("depth"),
+        )
         async for event in events:
-            yield to_wire_event(event)
+            if event["type"] == "trades":
+                for row in event.get("rows") or ():
+                    size = row.get("amount") if row.get("amount") is not None else row.get("size")
+                    yield {
+                        "type": "trade",
+                        "time": str(row["time"]),
+                        "price": str(row["price"]),
+                        "size": str(size),
+                        "side": row.get("side"),
+                        "id": row.get("id"),
+                    }
+            elif (
+                event["type"] == "observation"
+                and params["kind"] == "order_book"
+                and isinstance(event.get("row"), dict)
+                and "bids" in event["row"]
+                and "asks" in event["row"]
+            ):
+                row = event["row"]
+                yield {
+                    "type": "book",
+                    "time": str(row["time"]),
+                    "bids": row["bids"],
+                    "asks": row["asks"],
+                }
+            else:
+                yield to_wire_event(event)
 
     actions = {"describe": describe, "search": search, "catalog": catalog, "history": history, "bulk": bulk,
-               "configure": configure}
+               "quotes": quotes, "research": research, "configure": configure}
     return {"actions": actions, "streams": {"live": live} if "live" in source.descriptor["supports"] else {}}

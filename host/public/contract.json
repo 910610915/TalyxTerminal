@@ -253,6 +253,165 @@
     "unavailable"
    ]
   },
+  "migration.acknowledge_report": {
+   "description": "Mark the latest post-import checklist report as acknowledged so it does not auto-open again.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/MigrationLastReportOutput"
+   }
+  },
+  "migration.apply_import": {
+   "description": "Automatically back up current configuration, atomically replace files from a staged archive, and restart the Host.",
+   "effects": [
+    "write",
+    "delete",
+    "code"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": true,
+   "input": {
+    "$ref": "#/$defs/MigrationApplyImportInput"
+   },
+   "output": {
+    "$ref": "#/$defs/MigrationApplyImportOutput"
+   },
+   "errors": [
+    "not_found",
+    "invalid_input",
+    "conflict",
+    "insufficient_space",
+    "unavailable"
+   ]
+  },
+  "migration.export": {
+   "description": "Export platform and module configuration (excluding secrets and caches) to a ZIP archive.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": true,
+   "input": {
+    "$ref": "#/$defs/MigrationExportInput"
+   },
+   "output": {
+    "$ref": "#/$defs/MigrationExportOutput"
+   }
+  },
+  "migration.import_readiness": {
+   "description": "Refresh live open workspaces and active external AI write operations before applying an import.",
+   "effects": [
+    "read"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/MigrationImportReadinessOutput"
+   }
+  },
+  "migration.inspect_export": {
+   "description": "Inspect mandatory lightweight configuration and optional heavy items with estimated sizes before export.",
+   "effects": [
+    "read"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/MigrationExportInspectOutput"
+   }
+  },
+  "migration.inspect_import": {
+   "description": "Validate a configuration archive (ZIP safety, SHA-256, cross-version checks) and return a staged preview.",
+   "effects": [
+    "read"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/MigrationInspectImportInput"
+   },
+   "output": {
+    "$ref": "#/$defs/MigrationInspectImportOutput"
+   },
+   "errors": [
+    "not_found",
+    "invalid_input",
+    "data_too_new"
+   ]
+  },
+  "migration.last_report": {
+   "description": "Read the latest post-import report (checklist of missing secrets, paused items, unbound paths, or rollback notice).",
+   "effects": [
+    "read"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/MigrationLastReportOutput"
+   }
+  },
+  "modules.accept_third_party_warning": {
+   "description": "Record the user's explicit acknowledgement of the first-time third-party module security notice.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/ThirdPartyTrustState"
+   }
+  },
+  "modules.check_updates": {
+   "description": "Check GitHub (using ETag) for newer published releases or semantic version tags of external modules.",
+   "effects": [
+    "read",
+    "external"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/CheckUpdatesInput"
+   },
+   "output": {
+    "$ref": "#/$defs/CheckUpdatesOutput"
+   }
+  },
   "modules.definitions": {
    "description": "Every installed module's manifest, contract and state, for the window to load module frontends.",
    "effects": [
@@ -316,12 +475,67 @@
     }
    ]
   },
-  "modules.install": {
-   "description": "Install a module from a folder or a zip file, prepare its Python environment if it needs extra packages,\nand start it.",
+  "modules.generate_contract": {
+   "description": "Generate and validate public/contract.json for a module folder inside its own Python environment.",
    "effects": [
     "write",
     "code"
    ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/GenerateContractInput"
+   },
+   "output": {
+    "$ref": "#/$defs/GenerateContractOutput"
+   },
+   "examples": [
+    {
+     "path": "C:/Modules/example"
+    }
+   ]
+  },
+  "modules.inspect_source": {
+   "description": "Inspect a local module folder/zip or GitHub release/tag and stage it safely for confirmation.",
+   "effects": [
+    "read",
+    "external"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/InspectSourceInput"
+   },
+   "output": {
+    "$ref": "#/$defs/SourceInspection"
+   }
+  },
+  "modules.install": {
+   "description": "Install a module from a local folder/zip, GitHub release/tag, or inspected stagingToken, prepare its Python\nenvironment and missing contract if needed, and start it.",
+   "effects": [
+    "write",
+    "code",
+    "external"
+   ],
+   "effectBranches": {
+    "path": "sourceKind",
+    "branches": {
+     "local": {
+      "effects": [
+       "write",
+       "code"
+      ]
+     },
+     "remote": {
+      "effects": [
+       "write",
+       "code",
+       "external"
+      ]
+     }
+    }
+   },
    "callers": [
     "user",
     "ai"
@@ -336,6 +550,10 @@
    "examples": [
     {
      "path": "C:/Modules/example"
+    },
+    {
+     "path": "owner/repo",
+     "sourceKind": "remote"
     }
    ]
   },
@@ -356,6 +574,29 @@
    },
    "examples": [
     {}
+   ]
+  },
+  "modules.logs": {
+   "description": "Read bounded, secret-redacted runtime and startup logs of a module.",
+   "effects": [
+    "read"
+   ],
+   "callers": [
+    "user",
+    "ai"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ModuleLogsInput"
+   },
+   "output": {
+    "$ref": "#/$defs/ModuleLogsOutput"
+   },
+   "examples": [
+    {
+     "id": "example",
+     "tail": 100
+    }
    ]
   },
   "modules.reload": {
@@ -380,6 +621,41 @@
     }
    ]
   },
+  "modules.sources": {
+   "description": "Recorded source and latest-version metadata for installed external modules.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "type": "array",
+    "items": {
+     "$ref": "#/$defs/ModuleSourceInfo"
+    }
+   },
+   "examples": [
+    {}
+   ]
+  },
+  "modules.trust_state": {
+   "description": "Whether the user has acknowledged the first-time third-party module security warning.",
+   "effects": [
+    "read"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/ThirdPartyTrustState"
+   }
+  },
   "modules.uninstall": {
    "description": "Stop and remove an installed module and its environment.",
    "effects": [
@@ -399,6 +675,52 @@
    "examples": [
     {
      "id": "example"
+    }
+   ]
+  },
+  "modules.upgrade": {
+   "description": "Atomically upgrade an installed external module in place, preparing its new environment and contract before\nstopping the old version and rolling back automatically if startup fails.",
+   "effects": [
+    "write",
+    "code",
+    "external"
+   ],
+   "effectBranches": {
+    "path": "sourceKind",
+    "branches": {
+     "local": {
+      "effects": [
+       "write",
+       "code"
+      ]
+     },
+     "remote": {
+      "effects": [
+       "write",
+       "code",
+       "external"
+      ]
+     }
+    }
+   },
+   "callers": [
+    "user",
+    "ai"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/UpgradeInput"
+   },
+   "output": {
+    "$ref": "#/$defs/ModuleState"
+   },
+   "examples": [
+    {
+     "path": "C:/Modules/example-v2.zip"
+    },
+    {
+     "path": "owner/repo",
+     "sourceKind": "remote"
     }
    ]
   },
@@ -936,6 +1258,173 @@
      "values": {
       "upColor": "green-up"
      }
+    }
+   ]
+  },
+  "signals.channels": {
+   "description": "List configured external signal channels and their live connection state without exposing secrets.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "type": "array",
+    "items": {
+     "$ref": "#/$defs/SignalChannel"
+    }
+   },
+   "examples": [
+    {}
+   ]
+  },
+  "signals.configure": {
+   "description": "Create, update, rotate credentials for, clear stored records of, or delete an external signal channel (user only).",
+   "effects": [
+    "write",
+    "delete"
+   ],
+   "effectBranches": {
+    "path": "operation",
+    "branches": {
+     "create": {
+      "effects": [
+       "write"
+      ]
+     },
+     "update": {
+      "effects": [
+       "write"
+      ],
+      "target": "channelId"
+     },
+     "rotate_secret": {
+      "effects": [
+       "write"
+      ],
+      "target": "channelId"
+     },
+     "clear_records": {
+      "effects": [
+       "delete"
+      ],
+      "target": "channelId"
+     },
+     "delete": {
+      "effects": [
+       "delete"
+      ],
+      "target": "channelId"
+     }
+    }
+   },
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/SignalConfigureInput"
+   },
+   "output": {
+    "$ref": "#/$defs/SignalConfigureResult"
+   }
+  },
+  "signals.log": {
+   "description": "Read redacted external signal ingestion and connection audit logs.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/SignalLogInput"
+   },
+   "output": {
+    "$ref": "#/$defs/SignalLogOutput"
+   },
+   "examples": [
+    {
+     "limit": 50
+    }
+   ]
+  },
+  "signals.read": {
+   "description": "Read stored external signals with ascending/descending order, time/sequence filters, and single-record character slicing via seq + payloadOffset for payloads larger than 14,000 characters.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/SignalReadInput"
+   },
+   "output": {
+    "$ref": "#/$defs/SignalReadOutput"
+   },
+   "examples": [
+    {
+     "channelId": "sig_12345678",
+     "order": "desc",
+     "limit": 20
+    }
+   ]
+  },
+  "signals.simulate": {
+   "description": "Inject a user-authored simulated signal into a channel, storing it and triggering subscribed charts and active bots (user only).",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/SignalSimulateInput"
+   },
+   "output": {
+    "$ref": "#/$defs/SignalSimulateResult"
+   },
+   "examples": [
+    {
+     "channelId": "sig_12345678",
+     "payload": {
+      "event": "ping"
+     },
+     "contentType": "json"
+    }
+   ]
+  },
+  "signals.status": {
+   "description": "Inspect the dedicated loopback webhook listener port and status.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/SignalListenerStatus"
+   },
+   "examples": [
+    {}
+   ]
+  },
+  "signals.test": {
+   "description": "Dry-run probe of an inbound webhook (verifies listener, secret, and auth without storing or broadcasting a signal) or remote handshake probe of an outbound WS/SSE channel.",
+   "effects": [
+    "external"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/SignalChannelRef"
+   },
+   "output": {
+    "$ref": "#/$defs/SignalTestResult"
+   },
+   "examples": [
+    {
+     "channelId": "sig_12345678"
     }
    ]
   },
@@ -1494,6 +1983,28 @@
     "$ref": "#/$defs/SettingsChange"
    }
   },
+  "signals.changes": {
+   "description": "Channel creation, update, deletion, and outbound connection state changes.",
+   "cursor": false,
+   "trigger": false,
+   "params": {
+    "$ref": "#/$defs/Empty"
+   },
+   "item": {
+    "$ref": "#/$defs/SignalChannelChange"
+   }
+  },
+  "signals.events": {
+   "description": "External signal stream. Without a cursor, emits only new signals arriving from now on; with a cursor, catches up by sequence number.",
+   "cursor": true,
+   "trigger": true,
+   "params": {
+    "$ref": "#/$defs/SignalEventsParams"
+   },
+   "item": {
+    "$ref": "#/$defs/SignalRecord"
+   }
+  },
   "updates.changes": {
    "description": "The update state now, then after each check, download step and change.",
    "cursor": false,
@@ -1807,6 +2318,18 @@
     }
    },
    "default": {}
+  },
+  "signalWebhookPort": {
+   "title": "Webhook port",
+   "description": "Dedicated local loopback port (127.0.0.1) for inbound external signal webhooks.",
+   "globalOnly": true,
+   "group": "Signals",
+   "schema": {
+    "type": "integer",
+    "maximum": 65535,
+    "minimum": 1024
+   },
+   "default": 8752
   }
  },
  "$defs": {
@@ -2835,6 +3358,61 @@
    "title": "ChannelSettings",
    "type": "object"
   },
+  "CheckUpdatesInput": {
+   "additionalProperties": false,
+   "properties": {
+    "moduleId": {
+     "anyOf": [
+      {
+       "maxLength": 80,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Moduleid"
+    }
+   },
+   "title": "CheckUpdatesInput",
+   "type": "object"
+  },
+  "CheckUpdatesOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "checkedAt": {
+     "title": "Checkedat",
+     "type": "integer"
+    },
+    "updates": {
+     "items": {
+      "$ref": "#/$defs/ModuleUpdateStatus"
+     },
+     "title": "Updates",
+     "type": "array"
+    },
+    "problem": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Problem"
+    }
+   },
+   "required": [
+    "checkedAt",
+    "updates"
+   ],
+   "title": "CheckUpdatesOutput",
+   "type": "object"
+  },
   "Configured": {
    "additionalProperties": false,
    "properties": {
@@ -3392,6 +3970,56 @@
    "title": "FolderOutput",
    "type": "object"
   },
+  "GenerateContractInput": {
+   "additionalProperties": false,
+   "properties": {
+    "path": {
+     "maxLength": 1000,
+     "minLength": 1,
+     "title": "Path",
+     "type": "string"
+    }
+   },
+   "required": [
+    "path"
+   ],
+   "title": "GenerateContractInput",
+   "type": "object"
+  },
+  "GenerateContractOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "moduleId": {
+     "title": "Moduleid",
+     "type": "string"
+    },
+    "contractPath": {
+     "title": "Contractpath",
+     "type": "string"
+    },
+    "actions": {
+     "title": "Actions",
+     "type": "integer"
+    },
+    "streams": {
+     "title": "Streams",
+     "type": "integer"
+    },
+    "events": {
+     "title": "Events",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "moduleId",
+    "contractPath",
+    "actions",
+    "streams",
+    "events"
+   ],
+   "title": "GenerateContractOutput",
+   "type": "object"
+  },
   "GuideInfo": {
    "additionalProperties": false,
    "properties": {
@@ -3557,18 +4185,67 @@
    "title": "InAppBanner",
    "type": "object"
   },
-  "InstallInput": {
+  "InspectSourceInput": {
    "additionalProperties": false,
    "properties": {
-    "path": {
-     "description": "A folder holding talyx.module.json, or a zip file of one",
-     "title": "Path",
+    "source": {
+     "description": "Local folder path, local .zip file, GitHub owner/repo, or GitHub release/tag HTTPS URL.",
+     "maxLength": 1000,
+     "minLength": 1,
+     "title": "Source",
      "type": "string"
     }
    },
    "required": [
-    "path"
+    "source"
    ],
+   "title": "InspectSourceInput",
+   "type": "object"
+  },
+  "InstallInput": {
+   "additionalProperties": false,
+   "properties": {
+    "path": {
+     "anyOf": [
+      {
+       "maxLength": 1000,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "A folder holding talyx.module.json, a zip file of one, or a GitHub owner/repo / URL (with sourceKind='remote').",
+     "title": "Path"
+    },
+    "stagingToken": {
+     "anyOf": [
+      {
+       "maxLength": 120,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Token returned by platform.modules.inspect_source.",
+     "title": "Stagingtoken"
+    },
+    "sourceKind": {
+     "default": "local",
+     "description": "Whether this install reads from local files ('local') or downloads from GitHub ('remote').",
+     "enum": [
+      "local",
+      "remote"
+     ],
+     "title": "Sourcekind",
+     "type": "string"
+    }
+   },
    "title": "InstallInput",
    "type": "object"
   },
@@ -3630,6 +4307,920 @@
     "tiles"
    ],
    "title": "LayoutSummary",
+   "type": "object"
+  },
+  "MigrationApplyImportInput": {
+   "additionalProperties": false,
+   "properties": {
+    "stagingToken": {
+     "maxLength": 120,
+     "minLength": 1,
+     "title": "Stagingtoken",
+     "type": "string"
+    },
+    "acceptThirdPartyWarning": {
+     "default": false,
+     "title": "Acceptthirdpartywarning",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "stagingToken"
+   ],
+   "title": "MigrationApplyImportInput",
+   "type": "object"
+  },
+  "MigrationApplyImportOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "backupPath": {
+     "title": "Backuppath",
+     "type": "string"
+    },
+    "restarted": {
+     "title": "Restarted",
+     "type": "boolean"
+    },
+    "restartMode": {
+     "enum": [
+      "auto",
+      "manual"
+     ],
+     "title": "Restartmode",
+     "type": "string"
+    },
+    "skippedModules": {
+     "items": {
+      "$ref": "#/$defs/MigrationSkippedModule"
+     },
+     "title": "Skippedmodules",
+     "type": "array"
+    }
+   },
+   "required": [
+    "backupPath",
+    "restarted",
+    "restartMode",
+    "skippedModules"
+   ],
+   "title": "MigrationApplyImportOutput",
+   "type": "object"
+  },
+  "MigrationExportInput": {
+   "additionalProperties": false,
+   "properties": {
+    "outputPath": {
+     "maxLength": 1000,
+     "minLength": 1,
+     "title": "Outputpath",
+     "type": "string"
+    },
+    "selectedExtras": {
+     "additionalProperties": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "title": "Selectedextras",
+     "type": "object"
+    }
+   },
+   "required": [
+    "outputPath"
+   ],
+   "title": "MigrationExportInput",
+   "type": "object"
+  },
+  "MigrationExportInspectOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "appVersion": {
+     "title": "Appversion",
+     "type": "string"
+    },
+    "platformFormatVersion": {
+     "title": "Platformformatversion",
+     "type": "integer"
+    },
+    "defaultFileName": {
+     "title": "Defaultfilename",
+     "type": "string"
+    },
+    "defaultOutputPath": {
+     "title": "Defaultoutputpath",
+     "type": "string"
+    },
+    "baseEstimatedBytes": {
+     "title": "Baseestimatedbytes",
+     "type": "integer"
+    },
+    "workspaceCount": {
+     "title": "Workspacecount",
+     "type": "integer"
+    },
+    "notificationChannelCount": {
+     "title": "Notificationchannelcount",
+     "type": "integer"
+    },
+    "signalChannelCount": {
+     "title": "Signalchannelcount",
+     "type": "integer"
+    },
+    "thirdPartyModuleCount": {
+     "title": "Thirdpartymodulecount",
+     "type": "integer"
+    },
+    "modules": {
+     "items": {
+      "$ref": "#/$defs/MigrationModuleExportInfo"
+     },
+     "title": "Modules",
+     "type": "array"
+    },
+    "extras": {
+     "items": {
+      "$ref": "#/$defs/MigrationExtraInfo"
+     },
+     "title": "Extras",
+     "type": "array"
+    }
+   },
+   "required": [
+    "appVersion",
+    "platformFormatVersion",
+    "defaultFileName",
+    "defaultOutputPath",
+    "baseEstimatedBytes",
+    "workspaceCount",
+    "notificationChannelCount",
+    "signalChannelCount",
+    "thirdPartyModuleCount",
+    "modules",
+    "extras"
+   ],
+   "title": "MigrationExportInspectOutput",
+   "type": "object"
+  },
+  "MigrationExportOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "outputPath": {
+     "title": "Outputpath",
+     "type": "string"
+    },
+    "bytes": {
+     "title": "Bytes",
+     "type": "integer"
+    },
+    "fileCount": {
+     "title": "Filecount",
+     "type": "integer"
+    },
+    "moduleCount": {
+     "title": "Modulecount",
+     "type": "integer"
+    },
+    "exportedAt": {
+     "title": "Exportedat",
+     "type": "string"
+    }
+   },
+   "required": [
+    "outputPath",
+    "bytes",
+    "fileCount",
+    "moduleCount",
+    "exportedAt"
+   ],
+   "title": "MigrationExportOutput",
+   "type": "object"
+  },
+  "MigrationExtraInfo": {
+   "additionalProperties": false,
+   "properties": {
+    "owner": {
+     "title": "Owner",
+     "type": "string"
+    },
+    "ownerName": {
+     "title": "Ownername",
+     "type": "string"
+    },
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
+    "description": {
+     "title": "Description",
+     "type": "string"
+    },
+    "estimatedBytes": {
+     "title": "Estimatedbytes",
+     "type": "integer"
+    },
+    "defaultSelected": {
+     "title": "Defaultselected",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "owner",
+    "ownerName",
+    "id",
+    "title",
+    "description",
+    "estimatedBytes",
+    "defaultSelected"
+   ],
+   "title": "MigrationExtraInfo",
+   "type": "object"
+  },
+  "MigrationImportReadinessOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "openWorkspaces": {
+     "items": {
+      "$ref": "#/$defs/MigrationOpenWorkspace"
+     },
+     "title": "Openworkspaces",
+     "type": "array"
+    },
+    "activeMcpSessionCount": {
+     "title": "Activemcpsessioncount",
+     "type": "integer"
+    },
+    "activeMcpWriteCalls": {
+     "title": "Activemcpwritecalls",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "openWorkspaces",
+    "activeMcpSessionCount",
+    "activeMcpWriteCalls"
+   ],
+   "title": "MigrationImportReadinessOutput",
+   "type": "object"
+  },
+  "MigrationInspectImportInput": {
+   "additionalProperties": false,
+   "properties": {
+    "path": {
+     "maxLength": 1000,
+     "minLength": 1,
+     "title": "Path",
+     "type": "string"
+    }
+   },
+   "required": [
+    "path"
+   ],
+   "title": "MigrationInspectImportInput",
+   "type": "object"
+  },
+  "MigrationInspectImportOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "stagingToken": {
+     "title": "Stagingtoken",
+     "type": "string"
+    },
+    "schemaVersion": {
+     "title": "Schemaversion",
+     "type": "integer"
+    },
+    "appVersion": {
+     "title": "Appversion",
+     "type": "string"
+    },
+    "exportedAt": {
+     "title": "Exportedat",
+     "type": "string"
+    },
+    "platformFormatVersion": {
+     "title": "Platformformatversion",
+     "type": "integer"
+    },
+    "currentPlatformFormatVersion": {
+     "title": "Currentplatformformatversion",
+     "type": "integer"
+    },
+    "willUpgradePlatform": {
+     "title": "Willupgradeplatform",
+     "type": "boolean"
+    },
+    "compatible": {
+     "title": "Compatible",
+     "type": "boolean"
+    },
+    "includedPlatformExtras": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Includedplatformextras",
+     "type": "array"
+    },
+    "modules": {
+     "items": {
+      "$ref": "#/$defs/MigrationModuleImportPreview"
+     },
+     "title": "Modules",
+     "type": "array"
+    },
+    "skippedModules": {
+     "items": {
+      "$ref": "#/$defs/MigrationSkippedModule"
+     },
+     "title": "Skippedmodules",
+     "type": "array"
+    },
+    "containsThirdPartySource": {
+     "title": "Containsthirdpartysource",
+     "type": "boolean"
+    },
+    "thirdPartyModules": {
+     "items": {
+      "$ref": "#/$defs/MigrationThirdPartySummary"
+     },
+     "title": "Thirdpartymodules",
+     "type": "array"
+    },
+    "openWorkspaces": {
+     "items": {
+      "$ref": "#/$defs/MigrationOpenWorkspace"
+     },
+     "title": "Openworkspaces",
+     "type": "array"
+    },
+    "currentWorkspaceCount": {
+     "title": "Currentworkspacecount",
+     "type": "integer"
+    },
+    "activeMcpSessionCount": {
+     "title": "Activemcpsessioncount",
+     "type": "integer"
+    },
+    "activeMcpWriteCalls": {
+     "title": "Activemcpwritecalls",
+     "type": "integer"
+    },
+    "estimatedBackupBytes": {
+     "title": "Estimatedbackupbytes",
+     "type": "integer"
+    },
+    "estimatedUnpackedBytes": {
+     "title": "Estimatedunpackedbytes",
+     "type": "integer"
+    },
+    "freeDiskBytes": {
+     "title": "Freediskbytes",
+     "type": "integer"
+    },
+    "sufficientSpace": {
+     "title": "Sufficientspace",
+     "type": "boolean"
+    },
+    "warnings": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Warnings",
+     "type": "array"
+    }
+   },
+   "required": [
+    "stagingToken",
+    "schemaVersion",
+    "appVersion",
+    "exportedAt",
+    "platformFormatVersion",
+    "currentPlatformFormatVersion",
+    "willUpgradePlatform",
+    "compatible",
+    "includedPlatformExtras",
+    "modules",
+    "skippedModules",
+    "containsThirdPartySource",
+    "thirdPartyModules",
+    "openWorkspaces",
+    "currentWorkspaceCount",
+    "activeMcpSessionCount",
+    "activeMcpWriteCalls",
+    "estimatedBackupBytes",
+    "estimatedUnpackedBytes",
+    "freeDiskBytes",
+    "sufficientSpace",
+    "warnings"
+   ],
+   "title": "MigrationInspectImportOutput",
+   "type": "object"
+  },
+  "MigrationLastReportOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "report": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/MigrationReport"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "title": "MigrationLastReportOutput",
+   "type": "object"
+  },
+  "MigrationMissingSecret": {
+   "additionalProperties": false,
+   "properties": {
+    "owner": {
+     "title": "Owner",
+     "type": "string"
+    },
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
+    "detail": {
+     "title": "Detail",
+     "type": "string"
+    },
+    "settingsTarget": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Settingstarget"
+    }
+   },
+   "required": [
+    "owner",
+    "title",
+    "detail"
+   ],
+   "title": "MigrationMissingSecret",
+   "type": "object"
+  },
+  "MigrationModuleExportInfo": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "version": {
+     "title": "Version",
+     "type": "string"
+    },
+    "source": {
+     "enum": [
+      "official",
+      "installed"
+     ],
+     "title": "Source",
+     "type": "string"
+    },
+    "formatVersion": {
+     "title": "Formatversion",
+     "type": "integer"
+    },
+    "summary": {
+     "title": "Summary",
+     "type": "string"
+    },
+    "estimatedBytes": {
+     "title": "Estimatedbytes",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "version",
+    "source",
+    "formatVersion",
+    "summary",
+    "estimatedBytes"
+   ],
+   "title": "MigrationModuleExportInfo",
+   "type": "object"
+  },
+  "MigrationModuleImportPreview": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "status": {
+     "enum": [
+      "ready",
+      "upgrade",
+      "bundled",
+      "skipped"
+     ],
+     "title": "Status",
+     "type": "string"
+    },
+    "formatVersion": {
+     "title": "Formatversion",
+     "type": "integer"
+    },
+    "currentFormatVersion": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Currentformatversion"
+    },
+    "willUpgrade": {
+     "title": "Willupgrade",
+     "type": "boolean"
+    },
+    "includedExtras": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Includedextras",
+     "type": "array"
+    },
+    "summary": {
+     "title": "Summary",
+     "type": "string"
+    },
+    "warnings": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Warnings",
+     "type": "array"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "status",
+    "formatVersion",
+    "willUpgrade",
+    "includedExtras",
+    "summary",
+    "warnings"
+   ],
+   "title": "MigrationModuleImportPreview",
+   "type": "object"
+  },
+  "MigrationOpenWorkspace": {
+   "additionalProperties": false,
+   "properties": {
+    "workspaceId": {
+     "title": "Workspaceid",
+     "type": "string"
+    },
+    "name": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Name"
+    },
+    "unsaved": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Unsaved"
+    }
+   },
+   "required": [
+    "workspaceId"
+   ],
+   "title": "MigrationOpenWorkspace",
+   "type": "object"
+  },
+  "MigrationPausedItem": {
+   "additionalProperties": false,
+   "properties": {
+    "owner": {
+     "title": "Owner",
+     "type": "string"
+    },
+    "count": {
+     "title": "Count",
+     "type": "integer"
+    },
+    "label": {
+     "title": "Label",
+     "type": "string"
+    }
+   },
+   "required": [
+    "owner",
+    "count",
+    "label"
+   ],
+   "title": "MigrationPausedItem",
+   "type": "object"
+  },
+  "MigrationReinstallModule": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "version": {
+     "title": "Version",
+     "type": "string"
+    },
+    "repo": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Repo"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "version"
+   ],
+   "title": "MigrationReinstallModule",
+   "type": "object"
+  },
+  "MigrationReport": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "status": {
+     "enum": [
+      "completed",
+      "rolled_back"
+     ],
+     "title": "Status",
+     "type": "string"
+    },
+    "acknowledged": {
+     "title": "Acknowledged",
+     "type": "boolean"
+    },
+    "completedAt": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Completedat"
+    },
+    "backupPath": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Backuppath"
+    },
+    "error": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Error"
+    },
+    "missingSecrets": {
+     "items": {
+      "$ref": "#/$defs/MigrationMissingSecret"
+     },
+     "title": "Missingsecrets",
+     "type": "array"
+    },
+    "reinstallModules": {
+     "items": {
+      "$ref": "#/$defs/MigrationReinstallModule"
+     },
+     "title": "Reinstallmodules",
+     "type": "array"
+    },
+    "unboundPaths": {
+     "items": {
+      "$ref": "#/$defs/MigrationUnboundPath"
+     },
+     "title": "Unboundpaths",
+     "type": "array"
+    },
+    "pausedItems": {
+     "items": {
+      "$ref": "#/$defs/MigrationPausedItem"
+     },
+     "title": "Pauseditems",
+     "type": "array"
+    },
+    "skippedModules": {
+     "items": {
+      "$ref": "#/$defs/MigrationSkippedModule"
+     },
+     "title": "Skippedmodules",
+     "type": "array"
+    },
+    "warnings": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Warnings",
+     "type": "array"
+    }
+   },
+   "required": [
+    "id",
+    "status",
+    "acknowledged",
+    "missingSecrets",
+    "reinstallModules",
+    "unboundPaths",
+    "pausedItems",
+    "skippedModules",
+    "warnings"
+   ],
+   "title": "MigrationReport",
+   "type": "object"
+  },
+  "MigrationSkippedModule": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "reason": {
+     "title": "Reason",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "reason"
+   ],
+   "title": "MigrationSkippedModule",
+   "type": "object"
+  },
+  "MigrationThirdPartySummary": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "version": {
+     "title": "Version",
+     "type": "string"
+    },
+    "repo": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Repo"
+    },
+    "sourceType": {
+     "default": "local",
+     "title": "Sourcetype",
+     "type": "string"
+    },
+    "sourceKind": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sourcekind"
+    },
+    "installedRef": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Installedref"
+    },
+    "includedSource": {
+     "default": false,
+     "title": "Includedsource",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "version"
+   ],
+   "title": "MigrationThirdPartySummary",
+   "type": "object"
+  },
+  "MigrationUnboundPath": {
+   "additionalProperties": false,
+   "properties": {
+    "owner": {
+     "title": "Owner",
+     "type": "string"
+    },
+    "label": {
+     "title": "Label",
+     "type": "string"
+    },
+    "oldPath": {
+     "title": "Oldpath",
+     "type": "string"
+    }
+   },
+   "required": [
+    "owner",
+    "label",
+    "oldPath"
+   ],
+   "title": "MigrationUnboundPath",
    "type": "object"
   },
   "ModuleDefinition": {
@@ -3750,6 +5341,246 @@
    "title": "ModuleId",
    "type": "object"
   },
+  "ModuleLogEntry": {
+   "additionalProperties": false,
+   "properties": {
+    "seq": {
+     "title": "Seq",
+     "type": "integer"
+    },
+    "ts": {
+     "title": "Ts",
+     "type": "string"
+    },
+    "text": {
+     "title": "Text",
+     "type": "string"
+    }
+   },
+   "required": [
+    "seq",
+    "ts",
+    "text"
+   ],
+   "title": "ModuleLogEntry",
+   "type": "object"
+  },
+  "ModuleLogsInput": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "maxLength": 120,
+     "minLength": 1,
+     "title": "Id",
+     "type": "string"
+    },
+    "tail": {
+     "default": 200,
+     "maximum": 500,
+     "minimum": 1,
+     "title": "Tail",
+     "type": "integer"
+    },
+    "maxChars": {
+     "default": 12000,
+     "maximum": 16000,
+     "minimum": 500,
+     "title": "Maxchars",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "title": "ModuleLogsInput",
+   "type": "object"
+  },
+  "ModuleLogsOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "moduleId": {
+     "title": "Moduleid",
+     "type": "string"
+    },
+    "state": {
+     "title": "State",
+     "type": "string"
+    },
+    "totalLines": {
+     "title": "Totallines",
+     "type": "integer"
+    },
+    "truncatedLines": {
+     "title": "Truncatedlines",
+     "type": "integer"
+    },
+    "truncatedChars": {
+     "title": "Truncatedchars",
+     "type": "boolean"
+    },
+    "lines": {
+     "items": {
+      "$ref": "#/$defs/ModuleLogEntry"
+     },
+     "title": "Lines",
+     "type": "array"
+    }
+   },
+   "required": [
+    "moduleId",
+    "state",
+    "totalLines",
+    "truncatedLines",
+    "truncatedChars",
+    "lines"
+   ],
+   "title": "ModuleLogsOutput",
+   "type": "object"
+  },
+  "ModuleSourceInfo": {
+   "additionalProperties": false,
+   "properties": {
+    "moduleId": {
+     "title": "Moduleid",
+     "type": "string"
+    },
+    "sourceType": {
+     "enum": [
+      "local",
+      "github"
+     ],
+     "title": "Sourcetype",
+     "type": "string"
+    },
+    "repo": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Repo"
+    },
+    "sourceKind": {
+     "anyOf": [
+      {
+       "enum": [
+        "release",
+        "tag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sourcekind"
+    },
+    "installedRef": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Installedref"
+    },
+    "installedAsset": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Installedasset"
+    },
+    "latestVersion": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Latestversion"
+    },
+    "latestTag": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Latesttag"
+    },
+    "latestCheckedAt": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Latestcheckedat"
+    },
+    "latestUrl": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Latesturl"
+    },
+    "latestSourceKind": {
+     "anyOf": [
+      {
+       "enum": [
+        "release",
+        "tag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Latestsourcekind"
+    },
+    "hasUpdate": {
+     "default": false,
+     "title": "Hasupdate",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "moduleId",
+    "sourceType"
+   ],
+   "title": "ModuleSourceInfo",
+   "type": "object"
+  },
   "ModuleState": {
    "additionalProperties": false,
    "properties": {
@@ -3827,6 +5658,104 @@
     "pid"
    ],
    "title": "ModuleState",
+   "type": "object"
+  },
+  "ModuleUpdateStatus": {
+   "additionalProperties": false,
+   "properties": {
+    "moduleId": {
+     "title": "Moduleid",
+     "type": "string"
+    },
+    "repo": {
+     "title": "Repo",
+     "type": "string"
+    },
+    "currentVersion": {
+     "title": "Currentversion",
+     "type": "string"
+    },
+    "latestVersion": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Latestversion"
+    },
+    "latestTag": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Latesttag"
+    },
+    "latestUrl": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Latesturl"
+    },
+    "sourceKind": {
+     "anyOf": [
+      {
+       "enum": [
+        "release",
+        "tag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sourcekind"
+    },
+    "hasUpdate": {
+     "title": "Hasupdate",
+     "type": "boolean"
+    },
+    "notModified": {
+     "title": "Notmodified",
+     "type": "boolean"
+    },
+    "problem": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Problem"
+    }
+   },
+   "required": [
+    "moduleId",
+    "repo",
+    "currentVersion",
+    "hasUpdate",
+    "notModified"
+   ],
+   "title": "ModuleUpdateStatus",
    "type": "object"
   },
   "ModulesChanged": {
@@ -5854,6 +7783,1249 @@
    "title": "Shown",
    "type": "object"
   },
+  "SignalAuditEntry": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "integer"
+    },
+    "timestamp": {
+     "title": "Timestamp",
+     "type": "integer"
+    },
+    "channelId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Channelid"
+    },
+    "channelName": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Channelname"
+    },
+    "direction": {
+     "enum": [
+      "inbound",
+      "outbound",
+      "system"
+     ],
+     "title": "Direction",
+     "type": "string"
+    },
+    "outcome": {
+     "enum": [
+      "accepted",
+      "duplicate",
+      "rejected",
+      "connected",
+      "disconnected",
+      "reconnecting",
+      "error",
+      "info"
+     ],
+     "title": "Outcome",
+     "type": "string"
+    },
+    "code": {
+     "title": "Code",
+     "type": "string"
+    },
+    "detail": {
+     "title": "Detail",
+     "type": "string"
+    },
+    "statusCode": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Statuscode"
+    }
+   },
+   "required": [
+    "id",
+    "timestamp",
+    "channelId",
+    "channelName",
+    "direction",
+    "outcome",
+    "code",
+    "detail"
+   ],
+   "title": "SignalAuditEntry",
+   "type": "object"
+  },
+  "SignalChannel": {
+   "additionalProperties": false,
+   "properties": {
+    "channelId": {
+     "title": "Channelid",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "kind": {
+     "enum": [
+      "webhook",
+      "websocket",
+      "sse"
+     ],
+     "title": "Kind",
+     "type": "string"
+    },
+    "enabled": {
+     "title": "Enabled",
+     "type": "boolean"
+    },
+    "state": {
+     "enum": [
+      "listening",
+      "connecting",
+      "connected",
+      "reconnecting",
+      "disabled",
+      "error"
+     ],
+     "title": "State",
+     "type": "string"
+    },
+    "problem": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Problem"
+    },
+    "lastReceivedAt": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Lastreceivedat"
+    },
+    "configured": {
+     "title": "Configured",
+     "type": "boolean"
+    },
+    "hasSecret": {
+     "default": false,
+     "title": "Hassecret",
+     "type": "boolean"
+    },
+    "webhookUrl": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Webhookurl"
+    },
+    "authMode": {
+     "enum": [
+      "none",
+      "bearer",
+      "header",
+      "hmac_sha256",
+      "body_secret",
+      "query_token"
+     ],
+     "title": "Authmode",
+     "type": "string"
+    },
+    "headerName": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Headername"
+    },
+    "secretField": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Secretfield"
+    },
+    "dedupMode": {
+     "default": "header_only",
+     "enum": [
+      "header_only",
+      "payload_id"
+     ],
+     "title": "Dedupmode",
+     "type": "string"
+    },
+    "rateLimitPerMin": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Ratelimitpermin"
+    },
+    "url": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Url"
+    },
+    "headers": {
+     "additionalProperties": {
+      "type": "string"
+     },
+     "title": "Headers",
+     "type": "object"
+    },
+    "subscribeMessage": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Subscribemessage"
+    },
+    "lastEventId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Lasteventid"
+    },
+    "createdAt": {
+     "title": "Createdat",
+     "type": "string"
+    },
+    "updatedAt": {
+     "title": "Updatedat",
+     "type": "string"
+    },
+    "revision": {
+     "title": "Revision",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "channelId",
+    "name",
+    "kind",
+    "enabled",
+    "state",
+    "configured",
+    "authMode",
+    "createdAt",
+    "updatedAt",
+    "revision"
+   ],
+   "title": "SignalChannel",
+   "type": "object"
+  },
+  "SignalChannelChange": {
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "enum": [
+      "created",
+      "updated",
+      "deleted",
+      "state"
+     ],
+     "title": "Kind",
+     "type": "string"
+    },
+    "channelId": {
+     "title": "Channelid",
+     "type": "string"
+    },
+    "channel": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SignalChannel"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "kind",
+    "channelId"
+   ],
+   "title": "SignalChannelChange",
+   "type": "object"
+  },
+  "SignalChannelRef": {
+   "additionalProperties": false,
+   "properties": {
+    "channelId": {
+     "maxLength": 80,
+     "minLength": 1,
+     "title": "Channelid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "channelId"
+   ],
+   "title": "SignalChannelRef",
+   "type": "object"
+  },
+  "SignalConfigureInput": {
+   "additionalProperties": false,
+   "properties": {
+    "operation": {
+     "enum": [
+      "create",
+      "update",
+      "delete",
+      "rotate_secret",
+      "clear_records"
+     ],
+     "title": "Operation",
+     "type": "string"
+    },
+    "channelId": {
+     "anyOf": [
+      {
+       "maxLength": 80,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Channelid"
+    },
+    "name": {
+     "anyOf": [
+      {
+       "maxLength": 80,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Name"
+    },
+    "kind": {
+     "anyOf": [
+      {
+       "enum": [
+        "webhook",
+        "websocket",
+        "sse"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Kind"
+    },
+    "enabled": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Enabled"
+    },
+    "authMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "none",
+        "bearer",
+        "header",
+        "hmac_sha256",
+        "body_secret",
+        "query_token"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Authmode"
+    },
+    "headerName": {
+     "anyOf": [
+      {
+       "maxLength": 100,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Headername"
+    },
+    "secretField": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Secretfield"
+    },
+    "dedupMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "header_only",
+        "payload_id"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Dedupmode"
+    },
+    "rateLimitPerMin": {
+     "anyOf": [
+      {
+       "maximum": 600,
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Ratelimitpermin"
+    },
+    "url": {
+     "anyOf": [
+      {
+       "maxLength": 2000,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Url"
+    },
+    "headers": {
+     "anyOf": [
+      {
+       "additionalProperties": {
+        "type": "string"
+       },
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Headers"
+    },
+    "subscribeMessage": {
+     "anyOf": [
+      {
+       "maxLength": 8192,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Subscribemessage"
+    },
+    "secret": {
+     "anyOf": [
+      {
+       "maxLength": 2500,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Secret"
+    },
+    "clearSecret": {
+     "default": false,
+     "title": "Clearsecret",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "operation"
+   ],
+   "title": "SignalConfigureInput",
+   "type": "object"
+  },
+  "SignalConfigureResult": {
+   "additionalProperties": false,
+   "properties": {
+    "channel": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SignalChannel"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "channels": {
+     "items": {
+      "$ref": "#/$defs/SignalChannel"
+     },
+     "title": "Channels",
+     "type": "array"
+    },
+    "secret": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Returned once on inbound webhook create or rotate_secret; null in all other responses.",
+     "title": "Secret"
+    },
+    "clearedCount": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Clearedcount"
+    }
+   },
+   "required": [
+    "channels"
+   ],
+   "title": "SignalConfigureResult",
+   "type": "object"
+  },
+  "SignalEventsParams": {
+   "additionalProperties": false,
+   "properties": {
+    "channelId": {
+     "anyOf": [
+      {
+       "maxLength": 80,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional signal channel ID to subscribe to; omit to receive signals from all enabled channels.",
+     "title": "Channelid"
+    }
+   },
+   "title": "SignalEventsParams",
+   "type": "object"
+  },
+  "SignalListenerStatus": {
+   "additionalProperties": false,
+   "properties": {
+    "configuredPort": {
+     "title": "Configuredport",
+     "type": "integer"
+    },
+    "boundPort": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Boundport"
+    },
+    "state": {
+     "enum": [
+      "listening",
+      "port_conflict",
+      "stopped"
+     ],
+     "title": "State",
+     "type": "string"
+    },
+    "problem": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Problem"
+    },
+    "hasEnabledWebhooks": {
+     "default": false,
+     "title": "Hasenabledwebhooks",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "configuredPort",
+    "state"
+   ],
+   "title": "SignalListenerStatus",
+   "type": "object"
+  },
+  "SignalLogInput": {
+   "additionalProperties": false,
+   "properties": {
+    "channelId": {
+     "anyOf": [
+      {
+       "maxLength": 80,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Channelid"
+    },
+    "outcome": {
+     "anyOf": [
+      {
+       "enum": [
+        "accepted",
+        "duplicate",
+        "rejected",
+        "connected",
+        "disconnected",
+        "reconnecting",
+        "error",
+        "info"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Outcome"
+    },
+    "beforeId": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Beforeid"
+    },
+    "cursor": {
+     "anyOf": [
+      {
+       "maxLength": 40,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Cursor"
+    },
+    "limit": {
+     "default": 50,
+     "maximum": 200,
+     "minimum": 1,
+     "title": "Limit",
+     "type": "integer"
+    }
+   },
+   "title": "SignalLogInput",
+   "type": "object"
+  },
+  "SignalLogOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "entries": {
+     "items": {
+      "$ref": "#/$defs/SignalAuditEntry"
+     },
+     "title": "Entries",
+     "type": "array"
+    },
+    "nextCursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Nextcursor"
+    }
+   },
+   "required": [
+    "entries"
+   ],
+   "title": "SignalLogOutput",
+   "type": "object"
+  },
+  "SignalReadInput": {
+   "additionalProperties": false,
+   "properties": {
+    "channelId": {
+     "anyOf": [
+      {
+       "maxLength": 80,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional signal channel ID filter; omit to read across all channels.",
+     "title": "Channelid"
+    },
+    "since": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Inclusive start eventTime in UTC milliseconds.",
+     "title": "Since"
+    },
+    "until": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Inclusive end eventTime in UTC milliseconds.",
+     "title": "Until"
+    },
+    "afterSeq": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Return records strictly after this sequence number (for ascending pagination).",
+     "title": "Afterseq"
+    },
+    "beforeSeq": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Return records strictly before this sequence number (for descending pagination with order='desc').",
+     "title": "Beforeseq"
+    },
+    "seq": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Fetch a single signal record by exact sequence number. Combine with payloadOffset to read payloads larger than 14,000 characters in lossless slices.",
+     "title": "Seq"
+    },
+    "order": {
+     "default": "asc",
+     "description": "Sort order by sequence number: 'asc' (oldest first) or 'desc' (newest first).",
+     "enum": [
+      "asc",
+      "desc"
+     ],
+     "title": "Order",
+     "type": "string"
+    },
+    "payloadOffset": {
+     "default": 0,
+     "description": "Character offset when reading a single large payload with seq (returns up to 14,000 characters plus totalPayloadChars and nextPayloadOffset).",
+     "minimum": 0,
+     "title": "Payloadoffset",
+     "type": "integer"
+    },
+    "cursor": {
+     "anyOf": [
+      {
+       "maxLength": 40,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Continuation cursor from a previous response's nextCursor.",
+     "title": "Cursor"
+    },
+    "limit": {
+     "default": 100,
+     "description": "Maximum number of records to return per page (1-500).",
+     "maximum": 500,
+     "minimum": 1,
+     "title": "Limit",
+     "type": "integer"
+    }
+   },
+   "title": "SignalReadInput",
+   "type": "object"
+  },
+  "SignalReadOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "items": {
+     "items": {
+      "$ref": "#/$defs/SignalRecord"
+     },
+     "title": "Items",
+     "type": "array"
+    },
+    "nextCursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Nextcursor"
+    },
+    "truncated": {
+     "default": false,
+     "title": "Truncated",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "items"
+   ],
+   "title": "SignalReadOutput",
+   "type": "object"
+  },
+  "SignalRecord": {
+   "additionalProperties": false,
+   "properties": {
+    "seq": {
+     "title": "Seq",
+     "type": "integer"
+    },
+    "signalId": {
+     "title": "Signalid",
+     "type": "string"
+    },
+    "channelId": {
+     "title": "Channelid",
+     "type": "string"
+    },
+    "channelName": {
+     "title": "Channelname",
+     "type": "string"
+    },
+    "dedupKey": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Dedupkey"
+    },
+    "receivedAt": {
+     "title": "Receivedat",
+     "type": "integer"
+    },
+    "eventTime": {
+     "title": "Eventtime",
+     "type": "integer"
+    },
+    "expiresAt": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Expiresat"
+    },
+    "contentType": {
+     "enum": [
+      "json",
+      "text"
+     ],
+     "title": "Contenttype",
+     "type": "string"
+    },
+    "payload": {
+     "title": "Payload"
+    },
+    "payloadTruncated": {
+     "default": false,
+     "title": "Payloadtruncated",
+     "type": "boolean"
+    },
+    "payloadOffset": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Payloadoffset"
+    },
+    "totalPayloadChars": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Totalpayloadchars"
+    },
+    "nextPayloadOffset": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Nextpayloadoffset"
+    }
+   },
+   "required": [
+    "seq",
+    "signalId",
+    "channelId",
+    "channelName",
+    "receivedAt",
+    "eventTime",
+    "contentType",
+    "payload"
+   ],
+   "title": "SignalRecord",
+   "type": "object"
+  },
+  "SignalSimulateInput": {
+   "additionalProperties": false,
+   "properties": {
+    "channelId": {
+     "maxLength": 80,
+     "minLength": 1,
+     "title": "Channelid",
+     "type": "string"
+    },
+    "payload": {
+     "title": "Payload"
+    },
+    "contentType": {
+     "default": "json",
+     "enum": [
+      "json",
+      "text"
+     ],
+     "title": "Contenttype",
+     "type": "string"
+    }
+   },
+   "required": [
+    "channelId",
+    "payload"
+   ],
+   "title": "SignalSimulateInput",
+   "type": "object"
+  },
+  "SignalSimulateResult": {
+   "additionalProperties": false,
+   "properties": {
+    "ok": {
+     "title": "Ok",
+     "type": "boolean"
+    },
+    "channelId": {
+     "title": "Channelid",
+     "type": "string"
+    },
+    "accepted": {
+     "title": "Accepted",
+     "type": "integer"
+    },
+    "duplicates": {
+     "title": "Duplicates",
+     "type": "integer"
+    },
+    "ids": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Ids",
+     "type": "array"
+    },
+    "seqs": {
+     "items": {
+      "type": "integer"
+     },
+     "title": "Seqs",
+     "type": "array"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    }
+   },
+   "required": [
+    "ok",
+    "channelId",
+    "accepted",
+    "duplicates",
+    "ids",
+    "seqs",
+    "message"
+   ],
+   "title": "SignalSimulateResult",
+   "type": "object"
+  },
+  "SignalTestResult": {
+   "additionalProperties": false,
+   "properties": {
+    "ok": {
+     "title": "Ok",
+     "type": "boolean"
+    },
+    "channelId": {
+     "title": "Channelid",
+     "type": "string"
+    },
+    "kind": {
+     "enum": [
+      "webhook",
+      "websocket",
+      "sse"
+     ],
+     "title": "Kind",
+     "type": "string"
+    },
+    "latencyMs": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Latencyms"
+    },
+    "status": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Status"
+    },
+    "signalId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Signalid"
+    },
+    "seq": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Seq"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    }
+   },
+   "required": [
+    "ok",
+    "channelId",
+    "kind",
+    "message"
+   ],
+   "title": "SignalTestResult",
+   "type": "object"
+  },
   "SnapshotId": {
    "additionalProperties": false,
    "properties": {
@@ -5866,6 +9038,179 @@
     "snapshotId"
    ],
    "title": "SnapshotId",
+   "type": "object"
+  },
+  "SourceInspection": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "version": {
+     "title": "Version",
+     "type": "string"
+    },
+    "description": {
+     "title": "Description",
+     "type": "string"
+    },
+    "author": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Author"
+    },
+    "homepage": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Homepage"
+    },
+    "repository": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Repository"
+    },
+    "minPlatformVersion": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Minplatformversion"
+    },
+    "pythonRequirements": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Pythonrequirements",
+     "type": "array"
+    },
+    "hasContract": {
+     "title": "Hascontract",
+     "type": "boolean"
+    },
+    "existingVersion": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Existingversion"
+    },
+    "existingEnabled": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Existingenabled"
+    },
+    "action": {
+     "enum": [
+      "install",
+      "upgrade",
+      "downgrade",
+      "same"
+     ],
+     "title": "Action",
+     "type": "string"
+    },
+    "sourceType": {
+     "enum": [
+      "local",
+      "github"
+     ],
+     "title": "Sourcetype",
+     "type": "string"
+    },
+    "sourceKind": {
+     "anyOf": [
+      {
+       "enum": [
+        "release",
+        "tag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sourcekind"
+    },
+    "sourceDisplay": {
+     "title": "Sourcedisplay",
+     "type": "string"
+    },
+    "compatible": {
+     "title": "Compatible",
+     "type": "boolean"
+    },
+    "warnings": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Warnings",
+     "type": "array"
+    },
+    "stagingToken": {
+     "title": "Stagingtoken",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "version",
+    "description",
+    "pythonRequirements",
+    "hasContract",
+    "action",
+    "sourceType",
+    "sourceDisplay",
+    "compatible",
+    "warnings",
+    "stagingToken"
+   ],
+   "title": "SourceInspection",
    "type": "object"
   },
   "StatusItem": {
@@ -5996,6 +9341,20 @@
     "action"
    ],
    "title": "TaskStart",
+   "type": "object"
+  },
+  "ThirdPartyTrustState": {
+   "additionalProperties": false,
+   "properties": {
+    "thirdPartyWarningAccepted": {
+     "title": "Thirdpartywarningaccepted",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "thirdPartyWarningAccepted"
+   ],
+   "title": "ThirdPartyTrustState",
    "type": "object"
   },
   "TileSummary": {
@@ -6351,6 +9710,74 @@
     "notes"
    ],
    "title": "UpdateState",
+   "type": "object"
+  },
+  "UpgradeInput": {
+   "additionalProperties": false,
+   "properties": {
+    "path": {
+     "anyOf": [
+      {
+       "maxLength": 1000,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "A folder, zip file, or GitHub owner/repo / URL (with sourceKind='remote') containing the new version.",
+     "title": "Path"
+    },
+    "stagingToken": {
+     "anyOf": [
+      {
+       "maxLength": 120,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Token returned by platform.modules.inspect_source.",
+     "title": "Stagingtoken"
+    },
+    "sourceKind": {
+     "default": "local",
+     "description": "Whether this upgrade reads from local files ('local') or downloads from GitHub ('remote').",
+     "enum": [
+      "local",
+      "remote"
+     ],
+     "title": "Sourcekind",
+     "type": "string"
+    },
+    "allowDowngrade": {
+     "default": false,
+     "description": "Must be true to install an older semantic version over a newer installed version.",
+     "title": "Allowdowngrade",
+     "type": "boolean"
+    },
+    "expectedId": {
+     "anyOf": [
+      {
+       "maxLength": 80,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional module id guard ensuring the package matches the intended module.",
+     "title": "Expectedid"
+    }
+   },
+   "title": "UpgradeInput",
    "type": "object"
   },
   "WindowOf": {

@@ -17,7 +17,7 @@ export type OpenWorkspace = Omit<OpenRecord, "presentation"> & { presentation?: 
 export const OpenWorkspacesContext = createContext<OpenWorkspace[]>([]);
 export interface PanelNavigation { workspaceId: string; panel: string; state: Json }
 /** What the home window asks of a frame. */
-export type FrameRequest = { chartTarget?: string; workspaceAction?: "status" | "save"; name?: string; notificationNavigation?: PanelNavigation; stash?: boolean; flush?: boolean };
+export type FrameRequest = { chartTarget?: string; workspaceAction?: "status" | "save" | "save-derived"; name?: string; notificationNavigation?: PanelNavigation; stash?: boolean; flush?: boolean };
 export type Command = { kind: "open"; snapshotId: string | null; name: string; presentation: WorkspaceState | null }
   | { kind: "select" | "new-window" | "close" | "detach"; id: string }
   | { kind: "ready"; id: string }

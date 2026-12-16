@@ -48,7 +48,7 @@
 .chat-archived-link > span:first-of-type { flex: 1; text-align: left; }
 
 /* Head: title (click to rename), its menu next to it, the rail toggle on the right */
-.chat-main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.chat-main { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .chat-head { height: var(--tx-panel-head-height); flex: none; box-sizing: border-box; display: flex; align-items: center; gap: var(--tx-space-1); padding: 0 var(--tx-space-2); min-width: 0; }
 .chat-title { min-width: 0; flex: 0 1 auto; }
 .chat-title > span, .chat-title-plain { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -278,6 +278,11 @@
 .chat-tools { display: flex; align-items: center; gap: var(--tx-space-half); min-width: 0; }
 .chat-tools > .tx-btn.chat-tool { flex: 0 1 auto; min-width: 0; }
 .chat-tool { min-width: 0; gap: var(--tx-space-1); }
+.chat-quant-defaults { flex: none; gap: var(--tx-space-1); }
+.chat-quant-defaults > span { display: none; }
+@container (min-width: 540px) {
+  .chat-quant-defaults > span { display: inline; }
+}
 .chat-tool[data-tone="warn"] { color: var(--tx-ember-text); }
 /* Context ring, in the composer: grey arc, ember past 80% */
 .chat-ring.tx-btn { flex: none; width: var(--tx-button-sm); padding: 0; justify-content: center; }

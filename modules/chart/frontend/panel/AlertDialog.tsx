@@ -3,15 +3,17 @@ import { t } from "../i18n";
    chart, or a drawing; against a value or another source), Trigger, Expiration, Message and Notifications. A watchlist
    can stand in for the symbol: one alert watches every member. Delivery is the platform's notifications + local sound. */
 import { useEffect, useRef, useState } from "react";
-import { Platform, TxButton, TxCheckbox, TxDialog, TxField, TxIconButton, TxInput, TxSelect, TxSlider, TxTextarea, type ModuleContext } from "@talyx/sdk";
+import { Platform, TxButton, TxCheckbox, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxPopover, TxSelect, TxSlider, TxTextarea, type ModuleContext } from "@talyx/sdk";
 import { post } from "../api";
 import { chartEntry, message, openOverlay, useStore } from "../store";
+import { derivedOperandLabel } from "../indicatorText";
 import { overlayTool } from "../drawings/registry";
 import { timeframeLabel, timeframeMs } from "../chart/timeframes";
 import { useInstrumentCapabilities } from "../chart/capabilities";
 import { isChartWatchlistEligible, watchlistAlertLabel, watchlistDisplayName } from "../rail/watchlists";
 import { BRICK_TYPES, type Alert, type AlertSpec, type Condition, type Frequency, type Operand, type Scalar, type SoundEntry } from "../wire";
 import { ConditionFields, NumericDraftInput, OPS, indicatorSources, matchOperandSource, type Sources } from "./conditions";
+import { buildAlertPlaceholderGroups, insertPlaceholderAtCursor } from "./alertPlaceholders";
 import { fileToWavBase64 } from "./audioEncode";
 
 const FREQUENCIES: { value: Frequency; label: string }[] = [
@@ -119,7 +121,10 @@ function operandFallbackLabel(operand: Operand, priceSymbol: string): string {
   if (operand.kind === "price") return operand.field === "close" ? priceSymbol : `${priceSymbol} (${operand.field})`;
   if (operand.kind === "drawing") return t("Drawing");
   if (operand.kind === "alertcondition") return `${operand.definition.id}: ${operand.condition}`;
-  if (operand.kind === "indicator") return `${operand.definition.id}: ${operand.output}`;
+  if (operand.kind === "indicator") {
+    if (operand.definition.source === "derived") return derivedOperandLabel(operand.definition, operand.params);
+    return `${operand.definition.id}: ${operand.output}`;
+  }
   return String(operand.value);
 }
 
@@ -203,7 +208,9 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
   const alertsLoaded = useStore(state => state.health !== null || Object.keys(state.alerts).length > 0);
   const defaults = useStore(state => state.alertDefaults);
   const watchlists = useStore(state => state.watchlists);
-  const feed = chartEntry(chartId)?.feed, last = feed?.bars.close[feed.bars.close.length - 1] ?? 0;
+  const catalog = useStore(state => state.catalog);
+  const entry = chartEntry(chartId);
+  const feed = entry?.feed, last = feed?.bars.close[feed.bars.close.length - 1] ?? 0;
 
   const [spec, setSpec] = useState<AlertSpec | null>(() => {
     if (alertId) return existing ? specOf(existing) : null;
@@ -234,6 +241,9 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const messageRef = useRef<HTMLTextAreaElement | null>(null);
+  const messageSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const [placeholdersOpen, setPlaceholdersOpen] = useState(false);
   const previewTimerRef = useRef<number | null>(null);
   const initializedRef = useRef<boolean>(spec !== null);
   const initialRevisionRef = useRef<number | null>(existing?.revision ?? null);
@@ -512,7 +522,67 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
         }} />}
       </div></TxField>
       <TxField label={t("Alert name")} layout="inline"><TxInput value={spec.name ?? ""} placeholder={autoMessage} onChange={event => setSpec({ ...spec, name: event.target.value || null })} /></TxField>
-      <TxField label={t("Message")} layout="inline"><TxTextarea rows={3} value={spec.message} placeholder={isWatchlist ? t("Auto per firing symbol") : autoMessage} onChange={event => setSpec({ ...spec, message: event.target.value })} /></TxField>
+      <TxField label={t("Message")} layout="inline"><div className="chart-message-field">
+        <TxTextarea ref={messageRef} rows={3} value={spec.message} placeholder={isWatchlist ? t("Auto per firing symbol") : autoMessage}
+          onChange={event => {
+            messageSelectionRef.current = { start: event.target.selectionStart, end: event.target.selectionEnd };
+            setSpec({ ...spec, message: event.target.value });
+          }}
+          onSelect={event => {
+            const el = event.currentTarget;
+            messageSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
+          }}
+          onKeyUp={event => {
+            const el = event.currentTarget;
+            messageSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
+          }}
+          onClick={event => {
+            const el = event.currentTarget;
+            messageSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
+          }}
+          onBlur={event => {
+            const el = event.currentTarget;
+            messageSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
+          }} />
+        <div className="chart-placeholder-bar">
+          <TxPopover open={placeholdersOpen} onOpenChange={setPlaceholdersOpen} label={t("Insert placeholder")} align="start"
+            trigger={<TxButton size="sm" variant="quiet" type="button" aria-label={t("Insert placeholder")}>{t("Insert placeholder")}<TxIcon name="chevron-down" width={12} height={12} /></TxButton>}>
+            <div className="chart-placeholder-menu">
+              {buildAlertPlaceholderGroups(spec.conditions, entry, catalog).map(group => (
+                <div key={group.id} className="chart-placeholder-group">
+                  <div className="chart-placeholder-head">{group.label}</div>
+                  {group.items.map(item => {
+                    const applyToken = (token: string) => {
+                      const next = insertPlaceholderAtCursor(spec.message, token, messageSelectionRef.current);
+                      messageSelectionRef.current = { start: next.cursor, end: next.cursor };
+                      setSpec(cur => cur ? { ...cur, message: next.value } : cur);
+                      setPlaceholdersOpen(false);
+                      requestAnimationFrame(() => {
+                        const el = messageRef.current;
+                        if (el) {
+                          el.focus();
+                          el.setSelectionRange(next.cursor, next.cursor);
+                        }
+                      });
+                    };
+                    return <div key={`${group.id}:${item.token}:${item.secondaryToken ?? ""}`} className="chart-placeholder-row">
+                      <TxButton variant="row" size="sm" type="button" className="chart-placeholder-btn" onClick={() => applyToken(item.token)}>
+                        <span className="chart-placeholder-label">{item.label}</span>
+                        <code className="chart-placeholder-code">{item.token}</code>
+                      </TxButton>
+                      {item.secondaryToken && (
+                        <TxButton variant="quiet" size="sm" type="button" className="chart-placeholder-alt" onClick={() => applyToken(item.secondaryToken!)}>
+                          <code>{item.secondaryToken}</code>
+                        </TxButton>
+                      )}
+                    </div>;
+                  })}
+                </div>
+              ))}
+            </div>
+          </TxPopover>
+        </div>
+      </div></TxField>
       <TxField label={t("Notifications")} layout="inline"
         hint={t("Sends via configured notification channels in Settings → Notifications.")}>
         <div className="chart-style-row">

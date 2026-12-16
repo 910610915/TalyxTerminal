@@ -1,6 +1,7 @@
+import { requestPanelBack, usePanelBack } from "@talyx/sdk";
 import { t } from "../i18n";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { TxButton, TxDialog, useTxToast, type ModuleContext } from "@talyx/sdk";
+import { TxButton, TxIconButton, TxDialog, useTxToast, type ModuleContext } from "@talyx/sdk";
 import type { ItemActions } from "../chat/Items";
 import { AgentClient } from "../data/client";
 import type { AgentMemory } from "../data/types";
@@ -77,9 +78,28 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
     },
     [ctx, fail],
   );
-  const loadLibrary = () => {
+  const loadLibrary = useCallback(() => {
     void botRequest<BotLibrary>(ctx, "library").then(setLibrary).catch(fail);
-  };
+  }, [ctx, fail]);
+  // Live-refresh signalChannels whenever external signal channels are created, updated, renamed, or deleted.
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    const schedule = () => {
+      if (!active) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (active) loadLibrary();
+      }, 60);
+    };
+    const sub = ctx.streams.subscribe("platform.signals.changes", {}, schedule);
+    void sub.catch(() => undefined);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      void sub.then(handle => handle.close()).catch(() => undefined);
+    };
+  }, [ctx, loadLibrary]);
   const mutate = (op: string, value: Record<string, unknown>) => {
     void command(op, value)
       .then(refresh)
@@ -123,7 +143,11 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
   const setEntry = (entry: Entry, change: Partial<Bot & Group>) =>
     entry.kind === "bot" ? changeBot(entry.bot.id, change) : changeGroup(entry.group.id, change);
 
-  const choose = (next: BotView) => {
+  const [visited, setVisited] = useState<BotView[]>([]);
+  const choose = (next: BotView, remember = true) => {
+    if (remember && (next.kind !== view.kind || (next.kind === "chat" && next.id !== current))) {
+      setVisited(stack => [...stack.slice(-39), view]);
+    }
     setView(next); setReply(null); setPrefill(undefined); setExpView(null); setExpEditing(false);
     setRail({ open: next.kind === "chat" && wide(), page: { kind: "overview" } });
   };
@@ -260,17 +284,39 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
   const head = bot ?? group;
   const running = thread?.running ?? false;
 
+  const back = () => {
+    if (expEditing || root.current?.querySelector("[data-unsent]")) {
+      toast({title: t("Finish editing or clear the draft before going back."), tone: "info"});
+      return true;
+    }
+    if (expView) setExpView(null);
+    else if (rail.open && rail.page.kind !== "overview") {
+      const page = rail.page;
+      setRail({open: true, page: page.kind === "allowed" ? {kind: "settings", bot: page.bot} : {kind: "overview"}});
+    } else {
+      const index = visited.map(item => item.kind === "chat"
+        ? item.id !== current && (byId.has(item.id) || groups.some(g => g.id === item.id))
+        : item.kind !== view.kind).lastIndexOf(true);
+      if (index < 0) return false;
+      choose(visited[index], false);
+      setVisited(visited.slice(0, index));
+    }
+    return true;
+  };
+  usePanelBack(ctx, back, "section");
+  const navigation = <><TxIconButton size="sm" icon="arrow-left" label={t("Back")}
+    onClick={() => requestPanelBack(ctx)} />{mode}</>;
   return <div ref={root} className="bot-panel">
     <BotSidebar
-      mode={mode} bots={bots} groups={groups} entries={entries} byId={byId} sections={sections}
+      mode={navigation} bots={bots} groups={groups} entries={entries} byId={byId} sections={sections}
       view={view} current={current} draft={draft} search={search} showHidden={showHidden}
       onSearch={setSearch} onShowHidden={setShowHidden} onChoose={choose}
-      onOpenSettings={id => { setView({ kind: "chat", id }); setRail({ open: true, page: { kind: "settings", bot: id } }); }}
+      onOpenSettings={id => { choose({ kind: "chat", id }); setRail({ open: true, page: { kind: "settings", bot: id } }); }}
       onChangeBot={changeBot} onSetEntry={setEntry} onMutate={mutate} onDelete={setDeleting}
     />
     <div className="bot-main">
-      {view.kind === "new-bot" && <NewBot draft={draft} onDraft={setDraft} onCreate={create} mode={mode} />}
-      {view.kind === "new-group" && <NewGroup bots={bots.filter(item => !item.hidden)} mode={mode} onCreate={members => {
+      {view.kind === "new-bot" && <NewBot draft={draft} onDraft={setDraft} onCreate={create} mode={navigation} />}
+      {view.kind === "new-group" && <NewGroup bots={bots.filter(item => !item.hidden)} mode={navigation} onCreate={members => {
         void command<{ id: string }>("create_group", { members }).then(({ id }) => choose({ kind: "chat", id })).catch(() => undefined);
       }} />}
       {view.kind === "chat" && allHidden && <div className="bot-all-hidden">
@@ -278,7 +324,7 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
         <TxButton onClick={() => setShowHidden(true)}>{t("Show hidden bots")}</TxButton>
       </div>}
       {view.kind === "chat" && !allHidden && head && thread && <>
-        <BotHeader mode={mode} bot={bot} group={group} head={head} byId={byId} rail={rail} onRail={setRail} onChangeBot={changeBot} onStopRun={stopRun} />
+        <BotHeader mode={navigation} bot={bot} group={group} head={head} byId={byId} rail={rail} onRail={setRail} onChangeBot={changeBot} onStopRun={stopRun} />
         <div className="bot-body">
           <div className="bot-center">
             {expView && bot && expView.botId === bot.id
@@ -286,7 +332,7 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
                 bot={bot} file={expView.file} data={expData}
                 canRollback={expView.file === "lessons" && !!expData?.backups.length}
                 editing={expEditing} onEditingChange={setExpEditing}
-                onBack={() => { setExpView(null); setExpEditing(false); }}
+                onBack={back}
                 onRollback={() => void rollbackExperience(bot.id)}
                 onOpenFolder={() => void command("experience_open_folder", { id: bot.id, file: expView.file }).catch(() => undefined)}
                 onSave={content => saveExperience(bot.id, expView.file, content)}
@@ -303,6 +349,7 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
             models, library, loadLibrary,
             routine: (op, args) => command(op, args).then(refresh),
             manageModels: () => ctx.platform.settings.open("agent.models"),
+            manageSignalChannels: () => ctx.platform.settings.open("external_signals"),
             undo: (id, direction) => mutate("revert_run", { id, direction }),
             upload: (id, file) => { void readData(file).then(data => command("upload", { id, name: file.name, data: data.split(",")[1] })).then(loadLibrary).catch(fail); },
             memories: id => memories(id).catch(reason => { fail(reason); return null; }),

@@ -1,3 +1,4 @@
+import { usePanelBack } from "@talyx/sdk";
 /* Market Events coordinator: manages 7-day calendar & stream state, provider toggle with catch+rollback,
    and clean delegation to EventsCalendar and EventsReaderPane. */
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -49,6 +50,12 @@ export function Events({
 
   const reqId = useRef(0);
   const bodyReqId = useRef(0);
+  const closeReader = () => { ++bodyReqId.current; setReader(null); };
+  usePanelBack(ctx, () => {
+    if (!reader || openInst) return false;
+    closeReader();
+    return true;
+  }, "section");
   const syncPollCount = useRef(0);
   const calScrollRef = useRef<HTMLDivElement>(null);
   const didAutoScrollRef = useRef(false);
@@ -103,8 +110,8 @@ export function Events({
 
   keys.current = event => {
     if (event.key === "Escape") {
-      if (reader) { setReader(null); return true; }
       if (openInst) { setOpenInst(null); return true; }
+      if (reader) { closeReader(); return true; }
     }
     if (event.key === "Enter" && openInst) { openInstrumentInChart(ctx, openInst); return true; }
     return false;
@@ -404,7 +411,7 @@ export function Events({
         baseStreamCount={baseStreamItems.length}
         streamFiltered={streamFiltered}
         streamGroups={streamGroups}
-        reader={reader}
+        reader={openInst ? null : reader}
         onStreamKindChange={setStreamKind}
         onStreamMarketChange={setStreamMarket}
         onStreamQueryChange={setStreamQuery}
@@ -415,7 +422,7 @@ export function Events({
         onResetMineAndFilters={() => { setMine(false); resetStreamFilters(); }}
         onOpenBody={ev => void openBody(ev)}
         onOpenSymbol={openSymbol}
-        onCloseReader={() => setReader(null)}
+        onCloseReader={closeReader}
       />
     </div>
   );

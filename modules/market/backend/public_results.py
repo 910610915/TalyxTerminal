@@ -10,6 +10,64 @@ from vocabulary.python.types import TableFile, TablePage
 from . import models as m
 
 
+class FundamentalStatement(Model):
+    periodEnd: str
+    periodLabel: str
+    periodScope: Literal["cumulative"]
+    reportedDate: str
+    updatedDate: str | None
+    availableAt: int
+    source: str
+    currency: Literal["CNY"]
+    revenue: float | None
+    revenueYoY: float | None
+    netIncome: float | None
+    netIncomeYoY: float | None
+    coreIncome: float | None
+    coreIncomeYoY: float | None
+    comparisonPeriod: str | None
+    priorRevenue: float | None
+    priorNetIncome: float | None
+    priorCoreIncome: float | None
+    vendorRevenueYoY: float | None
+    vendorNetIncomeYoY: float | None
+    vendorCoreIncomeYoY: float | None
+    operatingCashFlow: float | None
+    assets: float | None
+    liabilities: float | None
+    equity: float | None
+    debtRatio: float | None
+    currentRatio: float | None
+    grossMargin: float | None
+    roe: float | None
+    eps: float | None
+    bookValuePerShare: float | None
+    operatingCashFlowPerShare: float | None
+
+
+class FundamentalsResult(Model):
+    symbol: str
+    asOf: str | None
+    checkedAt: int | None
+    status: Literal["ok", "partial", "stale", "missing", "historical"]
+    issues: list[str]
+    rows: list[FundamentalStatement]
+
+
+class FundamentalVersion(Model):
+    symbol: str
+    kind: Literal["fundamentals"]
+    key: str
+    availableAt: int
+    row: FundamentalStatement
+
+
+class FundamentalsArchivePage(Model):
+    through: int
+    nextCursor: int | None
+    rows: list[FundamentalVersion]
+
+
 class IncreaseDetail(Model):
     holder: str
     shares: float
@@ -36,6 +94,27 @@ class IntelligenceRow(Model):
     percent: float | None = None
     up: float | None = None
     down: float | None = None
+
+
+class IntelligencePageRow(Model):
+    title: str
+    at: int
+    availableAt: int | None
+    provider: str | None
+    amount: float | None
+    url: str | None
+
+
+class IntelligencePageResult(Model):
+    symbol: str
+    kind: str
+    asOf: str | None
+    asAt: int | None
+    source: str
+    note: str | None
+    rows: list[IntelligencePageRow]
+    total: int
+    nextCursor: str | None
 
 
 class IntelligenceVersion(Model):
@@ -465,3 +544,55 @@ class EventBody(Model):
     body: str
     truncated: bool
     cached: bool
+
+class WatchWindow(Model):
+    start: str
+    end: str
+    prices: list[float]
+    percent: float
+    shares: int
+    referenceDays: list[str]
+    referenceShares: list[int]
+
+
+class MonitorSnapshot(Model):
+    symbol: str
+    name: str | None
+    tracked: bool
+    asOf: int | None
+    price: float | None
+    prevClose: float | None
+    source: str
+    alertTimes: list[int]
+    window: WatchWindow | None
+    gaps: list[str]
+
+
+class DerivedCatalogItem(Model):
+    id: str
+    provider: str
+    sourceId: str
+    sourceName: str
+    key: str
+    label: str
+    unit: str | None = None
+    description: str | None = None
+    binding: Literal["instrument", "asset", "global"]
+    defaultStyle: Literal["line", "histogram", "area"]
+    periods: list[str]
+    defaultTimeframe: str | None = None
+    live: Literal["none", "realtime", "delayed"]
+    assetClasses: list[str] | None = None
+    assets: list[str] | None = None
+    assetCode: str | None = None
+    instrumentId: str | None = None
+    storageInstrumentId: str | None = None
+    series: m.SeriesId | None = None
+    hasLocalData: bool = False
+
+
+class DerivedCatalog(Model):
+    instrumentId: str | None = None
+    items: list[DerivedCatalogItem]
+    total: int
+    nextCursor: str | None = None

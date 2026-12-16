@@ -554,6 +554,14 @@ class ModuleProcess:
             self._spawn(self._changes(envelope))
         elif kind == "delete_workspace":
             self._spawn(self._delete_workspace(envelope))
+        elif kind == "migration_inspect_export":
+            self._spawn(self._migration_inspect_export(envelope))
+        elif kind == "migration_export_bundle":
+            self._spawn(self._migration_export_bundle(envelope, body))
+        elif kind == "migration_inspect_import":
+            self._spawn(self._migration_inspect_import(envelope, body))
+        elif kind == "migration_post_import":
+            self._spawn(self._migration_post_import(envelope, body))
         elif kind == "extensions_changed":
             payload = wire.decode(body)
             for callback in list(self.extension_watchers.get(envelope["point"], [])):
@@ -746,6 +754,106 @@ class ModuleProcess:
         except Exception as exc:  # noqa: BLE001
             self.send({"t": "done", "id": envelope["id"], "err": error_value(exc)})
 
+    async def _migration_inspect_export(self, envelope: dict) -> None:
+        from .migration import ExportInspect
+
+        try:
+            spec = self.module.migration
+            if spec is None or spec.inspect_export is None:
+                result = ExportInspect(formatVersion=self.module.format_version)
+            else:
+                raw = await spec.inspect_export(self.ctx)
+                result = ExportInspect.model_validate(raw)
+                if result.formatVersion is None:
+                    result = result.model_copy(update={"formatVersion": self.module.format_version})
+            self.send({"t": "done", "id": envelope["id"]}, self.codec(ExportInspect).check(result))
+        except Exception as exc:  # noqa: BLE001
+            self.send({"t": "done", "id": envelope["id"], "err": error_value(exc)})
+
+    async def _migration_export_bundle(self, envelope: dict, body: bytes) -> None:
+        from .atomic import write_json_atomic
+        from .migration import ExportBundleMeta
+
+        try:
+            payload = wire.decode(body) if body else {}
+            dest_dir = Path(payload["destDir"])
+            selected_extras = list(payload.get("selectedExtras") or [])
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            spec = self.module.migration
+            if spec is None or spec.export_bundle is None:
+                result = ExportBundleMeta(formatVersion=self.module.format_version)
+            else:
+                raw = await spec.export_bundle(self.ctx, dest_dir, selected_extras)
+                result = ExportBundleMeta.model_validate(raw)
+                if result.formatVersion is None:
+                    result = result.model_copy(update={"formatVersion": self.module.format_version})
+            data_dest = dest_dir / "data"
+            if data_dest.is_dir() and not (data_dest / upgrade.FILE).exists():
+                write_json_atomic(data_dest / upgrade.FILE, {"version": result.formatVersion})
+            self.send({"t": "done", "id": envelope["id"]}, self.codec(ExportBundleMeta).check(result))
+        except Exception as exc:  # noqa: BLE001
+            self.send({"t": "done", "id": envelope["id"], "err": error_value(exc)})
+
+    async def _migration_inspect_import(self, envelope: dict, body: bytes) -> None:
+        from .migration import ImportInspect
+
+        try:
+            payload = wire.decode(body) if body else {}
+            src_dir = Path(payload["srcDir"])
+            meta = dict(payload.get("meta") or {})
+            archive_ver = int(meta.get("formatVersion", upgrade.FIRST))
+            current_ver = self.module.format_version
+            if archive_ver > current_ver:
+                raise ContractError(
+                    "data_too_new",
+                    platform_t(
+                        "Its data was written by a newer TALYX (format {stored}; this version reads up to {current}). "
+                        "Install the newer TALYX again; the data is left as it is.",
+                        stored=archive_ver,
+                        current=current_ver,
+                    ),
+                )
+            spec = self.module.migration
+            if spec is None or spec.inspect_import is None:
+                result = ImportInspect(
+                    compatible=True,
+                    summary=str(meta.get("summary") or ""),
+                    formatVersion=archive_ver,
+                    currentFormatVersion=current_ver,
+                    willUpgrade=archive_ver < current_ver,
+                )
+            else:
+                raw = await spec.inspect_import(self.ctx, src_dir, meta)
+                result = ImportInspect.model_validate(raw)
+                if result.formatVersion > current_ver:
+                    raise ContractError(
+                        "data_too_new",
+                        platform_t(
+                            "Its data was written by a newer TALYX (format {stored}; this version reads up to {current}). "
+                            "Install the newer TALYX again; the data is left as it is.",
+                            stored=result.formatVersion,
+                            current=current_ver,
+                        ),
+                    )
+            self.send({"t": "done", "id": envelope["id"]}, self.codec(ImportInspect).check(result))
+        except Exception as exc:  # noqa: BLE001
+            self.send({"t": "done", "id": envelope["id"], "err": error_value(exc)})
+
+    async def _migration_post_import(self, envelope: dict, body: bytes) -> None:
+        from .migration import PostImportContext, PostImportReportPart
+
+        try:
+            context = PostImportContext.model_validate(wire.decode(body) if body else {})
+            spec = self.module.migration
+            if spec is None or spec.post_import is None:
+                result = PostImportReportPart()
+            else:
+                raw = await spec.post_import(self.ctx, context)
+                result = PostImportReportPart.model_validate(raw)
+            self.send({"t": "done", "id": envelope["id"]}, self.codec(PostImportReportPart).check(result))
+        except Exception as exc:  # noqa: BLE001
+            self.send({"t": "done", "id": envelope["id"], "err": error_value(exc)})
+
 
 def error_value(exc: BaseException, *, invalid_input: bool = False) -> dict:
     if isinstance(exc, ContractError):
@@ -805,7 +913,16 @@ def _route_server(module: Module, ctx: Context):
         await app(scope, receive, send)
 
     # Only the Host connects, on loopback: no per-message compression (deflating a page of bars held the loop 25-70 ms).
-    config = uvicorn.Config(guarded, log_level="warning", lifespan="off", ws="websockets-sansio", ws_per_message_deflate=False)
+    wire.patch_windows_proactor_connection_lost()
+    wire.patch_uvicorn_ws_shutdown()
+    config = uvicorn.Config(
+        guarded,
+        log_level="warning",
+        lifespan="off",
+        ws="websockets-sansio",
+        ws_per_message_deflate=False,
+        timeout_graceful_shutdown=5,
+    )
     config.load()
     return uvicorn.Server(config), secret
 
@@ -875,6 +992,7 @@ async def main() -> None:
         routes = await _run_routes(module, process.ctx)
         process.send({"t": "ready"}, wire.encode({
             "deleteWorkspace": module.workspace_deleter is not None,
+            "migration": module.migration is not None,
             "actions": sorted(module.actions), "streams": sorted(module.streams), "changes": module.change_handlers is not None,
             "implementations": {point: {key: {"actions": sorted(v["actions"]), "streams": sorted(v["streams"])}
                                         for key, v in items.items()}

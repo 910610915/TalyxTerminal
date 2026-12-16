@@ -1,12 +1,12 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
 from modules.market.backend import entry
-from modules.market.backend.public_inputs import IntelligenceArchive
 from modules.market.backend.intelligence import Intelligence
+from modules.market.backend.public_inputs import IntelligenceArchive
 from modules.quant import talyx_quant as q
 from modules.quant.backend.intelligence import freeze
 
@@ -36,7 +36,7 @@ def test_replay_observations_and_corrections(tmp_path, monkeypatch):
     assert [r["title"] for r in q.intelligence(symbol)] == ["original"]
     assert q.intelligence("002261.SZ") == []
     with pytest.raises(ValueError, match="simulation clock"):
-        q.intelligence(symbol, as_of=datetime.fromtimestamp(1, timezone.utc))
+        q.intelligence(symbol, as_of=datetime.fromtimestamp(1, UTC))
 
 
 def test_minute_flow_windows(tmp_path):

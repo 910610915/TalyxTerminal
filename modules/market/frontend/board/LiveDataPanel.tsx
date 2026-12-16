@@ -1,3 +1,4 @@
+import { requestPanelBack, usePanelBack } from "@talyx/sdk";
 /* Live Market Data panel coordinator: orchestrates Library, Sources, and Get data / Live recording tabs,
    with in-flight locked 4-second polling, sequence-guarded refreshes, and full action error handling. */
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
@@ -59,6 +60,7 @@ export function LiveDataPanel({
   const refreshInFlightRef = useRef(false);
   const refreshReqIdRef = useRef(0);
 
+  usePanelBack(ctx, () => childEscapeRef.current?.() ?? false, "section");
   keys.current = event => {
     if (event.key !== "Escape") return false;
     if (childEscapeRef.current?.()) return true;
@@ -149,8 +151,11 @@ export function LiveDataPanel({
       const rows = await readSeries(ctx, { dataset: ds.id });
       const names = Object.fromEntries(sources.map(s => [s.source.sourceId, t(s.source.name)]));
       const built = seriesOf(rows, library, names, new Set());
+      const titlePart = ds.kind === "derived_value" && ds.provider && ds.key
+        ? `${ds.provider}-${ds.key}-${ds.timeframe || ""}`
+        : `${ds.dataset}-${ds.kind}-${ds.timeframe || ""}`;
       setExportTarget({
-        title: `${ds.dataset}-${ds.kind}-${ds.timeframe || ""}`,
+        title: titlePart,
         series: built,
         adjustable: ds.kind === "ohlcv" && ["CN", "US", "HK"].includes(ds.dataset),
       });
@@ -182,7 +187,7 @@ export function LiveDataPanel({
           )}
           <TxButton size="sm" variant="quiet" onClick={() => setShowImport(true)}><span>{t("Import")}</span></TxButton>
         </>}
-        <TxButton size="sm" variant="quiet" onClick={onBack}><span>{t("Back")}</span></TxButton>
+        <TxButton size="sm" variant="quiet" onClick={() => requestPanelBack(ctx) || onBack()}><span>{t("Back")}</span></TxButton>
       </div>
     </header>
     {actionError && <div className="mkb-err-bar">

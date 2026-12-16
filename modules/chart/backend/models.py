@@ -53,7 +53,7 @@ class IndicatorRequest(Model):
     name: Annotated[str, Field(min_length=1)]
     params: dict[str, Any] | None = None
     id: Annotated[str | None, Field(min_length=1)] = None
-    source: Literal["builtin", "user"] | None = None
+    source: Literal["builtin", "user", "derived"] | None = None
 
 
 class ColumnName(RootModel[str]):
@@ -151,6 +151,7 @@ class ChartChange(Model):
     )
     projection: dict[str, Any] | None = None
     name: Annotated[str | None, Field(min_length=1)] = None
+    source: Literal["builtin", "user", "derived"] | None = None
     params: dict[str, Any] | None = None
     paneId: Annotated[str | None, Field(min_length=1)] = None
     label: Annotated[str | None, Field(min_length=1)] = None
@@ -206,7 +207,7 @@ class ChartRemove(Model):
 
 class CreateIndicator(Model):
     name: str
-    source: Literal["builtin", "user"] = "builtin"
+    source: Literal["builtin", "user", "derived"] = "builtin"
     params: dict[str, Any] = {}
 
 
@@ -408,7 +409,7 @@ class ReadIndicatorInput(Model):
     )
     view: Literal["list", "one"]
     name: Annotated[str | None, Field(min_length=1)] = None
-    source: Literal["builtin", "user"] | None = None
+    source: Literal["builtin", "user", "derived"] | None = None
     query: str | None = None
     category: Annotated[str | None, Field(min_length=1)] = None
     includeSource: bool = False

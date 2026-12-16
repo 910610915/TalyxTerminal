@@ -17,6 +17,7 @@ from pathlib import Path
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from .derived_native import is_derived_indicator, parse_derived_ref
 from .orderflow import is_native_builtin
 from .pine.indicators import ALERT_CONDITION, Catalog, Pins
 
@@ -88,6 +89,21 @@ async def validate_latest_indicators(catalog: Catalog, conditions: list[dict]) -
     for operand in _iter_indicator_operands(conditions):
         ref = operand["definition"]
         ref_key = (ref["source"], ref["id"])
+        if is_derived_indicator(ref):
+            parse_derived_ref(ref)
+            if operand["kind"] == "alertcondition":
+                raise ContractError(
+                    "invalid_input",
+                    t("External data indicators do not define alert conditions"),
+                )
+            if operand["output"] != "value":
+                raise ContractError(
+                    "invalid_input",
+                    t("Indicator {name} no longer produces output '{output}'",
+                      name=ref["id"], output=operand["output"]),
+                )
+            continue
+
         if is_native_builtin(ref):
             entry = await catalog.describe(ref)
             if operand["kind"] == "alertcondition":
@@ -113,6 +129,11 @@ async def validate_latest_indicators(catalog: Catalog, conditions: list[dict]) -
             raise ContractError(
                 "unsupported",
                 t("{id} reads the chart's visible range, so it runs on charts only", id=ref["id"]),
+            )
+        if catalog.reads_signals(definition):
+            raise ContractError(
+                "unsupported",
+                t("{id} reads external signals, so it runs on charts only", id=ref["id"]),
             )
         entry = described_cache.get(ref_key)
         if entry is None:
@@ -154,6 +175,8 @@ async def validate_latest_indicators(catalog: Catalog, conditions: list[dict]) -
 
 
 def _current_digest(pins: Pins, ref: dict, cache: dict[tuple[str, str], str | None]) -> str | None:
+    if is_derived_indicator(ref):
+        return f"derived:{ref['id']}"
     if is_native_builtin(ref):
         return f"native:{ref['id']}"
     ref_key = (ref["source"], ref["id"])
@@ -182,7 +205,7 @@ def compute_outdated_map(pins: Pins, alerts_with_pins: list[tuple[str, dict, dic
             if pinned_digest is None:
                 continue
             ref = operand["definition"]
-            if is_native_builtin(ref):
+            if is_native_builtin(ref) or is_derived_indicator(ref):
                 continue
             current_digest = _current_digest(pins, ref, digest_cache)
             if current_digest is None or current_digest != pinned_digest:

@@ -109,7 +109,7 @@ async def running(tmp_path: Path, test_modules: tuple[str, ...] = ("echo", "cons
     host = Host(HostConfig(data_dir=data_dir or tmp_path / "data", user_dir=user_dir or tmp_path / "user", port=port,
                            official_root=root,
                            ui_url=f"http://127.0.0.1:{port}/",
-                           secrets_store=MemorySecrets(), only=only))
+                           secrets_store=MemorySecrets(), only=only, signal_port=0))
     server = uvicorn.Server(uvicorn.Config(create_app(host), **server_options(port)))
     serving = asyncio.create_task(server.serve())
     while not server.started:

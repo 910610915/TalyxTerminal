@@ -1,13 +1,15 @@
-import { displayIndicator, indicatorLabel } from "../indicatorText";
+import { derivedStyleLabel, displayIndicator, indicatorDisplayName, indicatorLabel } from "../indicatorText";
 import { t } from "../i18n";
 /* Indicator settings (TradingView): a small dialog that does not dim the chart, Inputs and Style tabs, labels on the
    left and controls on the right; every change shows on the chart at once, Cancel puts back what was there. */
-import { Fragment, useRef, useState } from "react";
-import { TxButton, TxCheckbox, TxColorInput, TxDialog, TxField, TxInput, TxMenu, TxSelect, TxTabs, type ModuleContext } from "@talyx/sdk";
-import { commit, openOverlay, shownZone, useStore } from "../store";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { TxButton, TxCheckbox, TxColorInput, TxDialog, TxField, TxInput, TxMenu, TxSelect, TxTabs, type ModuleContext, type Platform } from "@talyx/sdk";
+import { createClient as marketClient, type DerivedCatalogItem } from "../../../market/public/ts/types";
+import { commit, openOverlay, refreshSignalChannels, shownZone, useStore } from "../store";
 import { useFeedVersion } from "../chart/feedVersion";
 import { NA_COLOR } from "../engine/pinePrimitives";
 import { zoneOffset } from "../engine/timeZone";
+import { findSignalChannel, missingSignalChannelLabel, signalChannelOptionLabel } from "../signalChannels";
 import type { IndicatorInput, PlotStyle, Scalar } from "../wire";
 import { DocumentInput } from "./DocumentField";
 import { defaultParams } from "./IndicatorsDialog";
@@ -36,7 +38,78 @@ function TimeInput({ input, value, zone, onChange }: { input: IndicatorInput; va
   }} />;
 }
 
-export function InputControl({ source, input, value, zone, onChange }: { source: string; input: IndicatorInput; value: Scalar | null | undefined; zone: string; onChange(value: Scalar): void }) {
+function SignalChannelControl({
+  input,
+  value,
+  channels,
+  loaded,
+  onChange,
+  onOpenSettings,
+}: {
+  input: IndicatorInput;
+  value: Scalar | null | undefined;
+  channels: Platform.SignalChannel[];
+  loaded: boolean;
+  onChange(value: Scalar): void;
+  onOpenSettings?(): void;
+}) {
+  const current = typeof value === "string" ? value.trim() : "";
+  const sorted = useMemo(
+    () => [...channels].sort((a, b) => a.name.localeCompare(b.name)),
+    [channels],
+  );
+  const matched = useMemo(() => findSignalChannel(current, sorted), [current, sorted]);
+  const selectedValue = matched ? matched.channelId : current;
+  if (loaded && sorted.length === 0 && !current) {
+    return <div className="chart-signal-empty">
+      <span className="chart-muted">{t("No signal channels configured.")}</span>
+      {onOpenSettings && (
+        <TxButton size="sm" onClick={onOpenSettings}>{t("External Signals")}</TxButton>
+      )}
+    </div>;
+  }
+  return <TxSelect aria-label={input.title} value={selectedValue} onChange={event => onChange(event.target.value)}>
+    <option value="">{t("Select a signal channel…")}</option>
+    {sorted.map(ch => (
+      <option key={ch.channelId} value={ch.channelId}>
+        {signalChannelOptionLabel(ch)}
+      </option>
+    ))}
+    {current && !matched && (
+      <option value={current}>{missingSignalChannelLabel(current, loaded)}</option>
+    )}
+  </TxSelect>;
+}
+
+export function InputControl({
+  source,
+  input,
+  value,
+  zone,
+  onChange,
+  signalChannels = [],
+  signalChannelsLoaded = true,
+  onOpenSignalSettings,
+}: {
+  source: string;
+  input: IndicatorInput;
+  value: Scalar | null | undefined;
+  zone: string;
+  onChange(value: Scalar): void;
+  signalChannels?: Platform.SignalChannel[];
+  signalChannelsLoaded?: boolean;
+  onOpenSignalSettings?(): void;
+}) {
+  if (input.type === "signal_channel") {
+    return <SignalChannelControl
+      input={input}
+      value={value}
+      channels={signalChannels}
+      loaded={signalChannelsLoaded}
+      onChange={onChange}
+      onOpenSettings={onOpenSignalSettings}
+    />;
+  }
   if (input.type === "time") return <TimeInput input={input} value={value} zone={zone} onChange={onChange} />;
   if (input.type === "bool") return <TxCheckbox label={input.title} checked={value === true} onCheckedChange={onChange} />;
   if (input.type === "color") return <TxColorInput aria-label={input.title} value={typeof value === "string" ? value : ""} onValueChange={next => onChange(pineHex(next))} />;
@@ -44,8 +117,13 @@ export function InputControl({ source, input, value, zone, onChange }: { source:
   const options = input.type === "source" ? SOURCES : input.options as Scalar[] | null | undefined;
   if (options?.length) {
     const selected = options.some(option => String(option) === String(value)) ? value : (input.default as Scalar | null | undefined);
+    const optionText = (option: Scalar) => (
+      source === "derived" && input.id === "style"
+        ? derivedStyleLabel(String(option))
+        : indicatorLabel(source, String(option))
+    );
     return <TxSelect aria-label={input.title} value={selected == null ? "" : String(selected)} onChange={event => { const chosen = options.find(option => String(option) === event.target.value); if (chosen !== undefined) onChange(chosen); }}>
-      {options.map(option => <option key={String(option)} value={String(option)}>{indicatorLabel(source, String(option))}</option>)}
+      {options.map(option => <option key={String(option)} value={String(option)}>{optionText(option)}</option>)}
     </TxSelect>;
   }
   if (input.type === "int" || input.type === "float") return <DocumentInput numeric type="number" aria-label={input.title} value={value == null ? "" : String(value)}
@@ -63,8 +141,68 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
   const zone = shownZone(entry);
   const original = useRef(indicator);
   const definition = catalogEntry && displayIndicator(catalogEntry);
+  const [derivedMeta, setDerivedMeta] = useState<DerivedCatalogItem | null>(null);
+  const isDerived = indicator?.definition.source === "derived";
+  const derivedId = isDerived ? indicator.definition.id : null;
+  const instrumentId = entry?.chart?.document.instrument.instrumentId;
+  useEffect(() => {
+    if (!derivedId) { setDerivedMeta(null); return; }
+    let cancelled = false;
+    const [provider] = derivedId.split(":", 1);
+    const client = marketClient(ctx);
+    const load = async () => {
+      let found: DerivedCatalogItem | null = null;
+      if (instrumentId) {
+        const res = await client.read_derived_catalog({ instrumentId, provider, limit: 200 });
+        found = (res?.items ?? []).find(item => item.id === derivedId) ?? null;
+      }
+      if (!found) {
+        const res = await client.read_derived_catalog({ provider, limit: 200 });
+        found = (res?.items ?? []).find(item => item.id === derivedId) ?? null;
+      }
+      if (!cancelled) setDerivedMeta(found);
+    };
+    void load().catch(() => { if (!cancelled) setDerivedMeta(null); });
+    return () => { cancelled = true; };
+  }, [ctx, derivedId, instrumentId]);
+  const derivedInputs = useMemo<IndicatorInput[]>(() => {
+    if (!isDerived) return [];
+    const list: IndicatorInput[] = [{
+      id: "style",
+      title: t("Style"),
+      type: "enum",
+      default: derivedMeta?.defaultStyle ?? "line",
+      options: ["line", "histogram", "area"],
+    }];
+    const periods = derivedMeta?.periods ?? [];
+    if (periods.length > 0) {
+      list.push({
+        id: "timeframe",
+        title: t("Timeframe"),
+        type: "enum",
+        default: derivedMeta?.defaultTimeframe ?? periods[0],
+        options: periods,
+      });
+    }
+    return list;
+  }, [isDerived, derivedMeta]);
+  const signalChannelsMap = useStore(state => state.signalChannels);
+  const signalChannelsLoaded = useStore(state => state.signalChannelsLoaded);
+  const signalChannels = useMemo(() => Object.values(signalChannelsMap), [signalChannelsMap]);
+  const hasSignalChannelInput = useMemo(
+    () => Boolean(definition?.inputs.some(item => item.type === "signal_channel")),
+    [definition],
+  );
+  useEffect(() => {
+    if (!hasSignalChannelInput) return;
+    void refreshSignalChannels(ctx);
+  }, [ctx, hasSignalChannelInput]);
   const [tab, setTab] = useState<"inputs" | "style">("inputs");
   const close = () => openOverlay(panelId, null);
+  const openSignalSettings = () => {
+    close();
+    ctx.platform?.settings?.open("external_signals");
+  };
   if (!indicator) return null;
   const patch = (change: { params?: Record<string, Scalar>; styles?: Record<string, PlotStyle> }, field?: string) =>
     void commit(ctx, chartId, [{ type: "indicator.update", id: indicatorId, patch: change }], field === undefined ? undefined : `${indicatorId}.${field}`);
@@ -76,11 +214,23 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
     if (JSON.stringify([before.params, before.styles]) !== JSON.stringify([indicator.params, indicator.styles])) patch({ params: before.params, styles: before.styles });
     close();
   };
-  const inputs = definition?.inputs ?? [];
+  const inputs = isDerived ? derivedInputs : (definition?.inputs ?? []);
+  const resetParams = () => {
+    const next = defaultParams(inputs);
+    if (isDerived) {
+      for (const keep of ["label", "unit", "binding"] as const) {
+        if (indicator.params[keep] !== undefined) next[keep] = indicator.params[keep];
+      }
+      if (next.timeframe === undefined && indicator.params.timeframe !== undefined) {
+        next.timeframe = indicator.params.timeframe;
+      }
+    }
+    patch({ params: next, styles: {} });
+  };
   const plots = meta.filter(item => item.kind === "plot" || item.kind === "hline" || item.kind === "fill" || item.kind === "bgcolor" || item.kind === "candle" || item.kind === "bar");
-  return <TxDialog open dim={false} onOpenChange={open => { if (!open) cancel(); }} title={indicator.name ?? definition?.title ?? indicator.definition.id} draggable
+  return <TxDialog open dim={false} onOpenChange={open => { if (!open) cancel(); }} title={indicatorDisplayName(indicator, definition)} draggable
     footer={<>
-      <TxMenu label={t("Defaults")} items={[{ id: "reset", label: t("Reset settings"), onSelect: () => patch({ params: defaultParams(inputs), styles: {} }) }]}
+      <TxMenu label={t("Defaults")} items={[{ id: "reset", label: t("Reset settings"), onSelect: resetParams }]}
         trigger={<TxButton size="sm">{t("Defaults")}</TxButton>} />
       <span className="chart-tb-spacer" />
       <TxButton size="sm" onClick={cancel}>{t("Cancel")}</TxButton>
@@ -94,7 +244,16 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
         {input.type === "bool"
           ? <InputControl source={indicator.definition.source} input={input} value={indicator.params[input.id] ?? input.default as Scalar} zone={zone} onChange={value => setParam(input.id, value)} />
           : <TxField label={input.title} hint={input.tooltip ?? undefined} layout="inline">
-            <InputControl source={indicator.definition.source} input={input} value={indicator.params[input.id] ?? input.default as Scalar} zone={zone} onChange={value => setParam(input.id, value)} />
+            <InputControl
+              source={indicator.definition.source}
+              input={input}
+              value={indicator.params[input.id] ?? input.default as Scalar}
+              zone={zone}
+              onChange={value => setParam(input.id, value)}
+              signalChannels={signalChannels}
+              signalChannelsLoaded={signalChannelsLoaded}
+              onOpenSignalSettings={openSignalSettings}
+            />
           </TxField>}
       </Fragment>) : <p className="chart-muted">{t("This indicator has no inputs.")}</p>)}
       {tab === "style" && plots.map(item => {

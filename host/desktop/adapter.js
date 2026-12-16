@@ -32,6 +32,7 @@
     dragWindow: () => api.drag_window(),
     resizeWindow: edge => api.resize_window(edge),
     openFolder: path => api.open_folder(path),
+    pickPath: options => api.pick_path(options ?? {}),
     requestExit: () => api.request_exit(),
     installUpdate: () => api.install_update(),
     confirmExit: requestId => api.confirm_exit(requestId),

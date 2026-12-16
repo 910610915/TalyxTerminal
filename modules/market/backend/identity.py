@@ -18,6 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import orjson
 from talyx_sdk.i18n import t
 
 from vocabulary.instruments import MarketInstrument
@@ -50,6 +51,7 @@ create table if not exists catalogs(venue text not null, family text not null, s
 create table if not exists segments(venue text not null, family text not null, native text not null,
   value text not null, primary key(venue, family, native));
 create table if not exists instrument_meta(id text primary key, industry text);
+create table if not exists identity_revisions(market text primary key, revision integer not null default 0);
 create virtual table if not exists names_prefix using fts5(id unindexed, name, prefix='1 2 3');
 create virtual table if not exists names_tri using fts5(id unindexed, name, tokenize='trigram');
 """
@@ -68,7 +70,11 @@ class IdentityStore:
         self._write = threading.RLock()
         with self.db() as db:
             db.executescript(SCHEMA)
-        self.revision = now_ns()
+        self.revision: int = now_ns()
+
+    def _bump_revision(self) -> None:
+        with self._write:
+            self.revision = max(self.revision + 1, now_ns())
 
     def db(self) -> sqlite3.Connection:
         connection = getattr(self._local, "connection", None)
@@ -89,6 +95,25 @@ class IdentityStore:
             connection.close()
         self._local.connection = None
 
+    def identity_revision(self, market: str) -> int:
+        """Persisted monotonically increasing structural mapping revision for ``market``."""
+        row = self.db().execute("select revision from identity_revisions where market=?", (market,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def identity_revisions(self) -> dict[str, int]:
+        rows = self.db().execute("select market, revision from identity_revisions").fetchall()
+        return {str(market): int(rev) for market, rev in rows}
+
+    @staticmethod
+    def _bump_identity_revision(db: sqlite3.Connection, market: str) -> int:
+        db.execute(
+            "insert into identity_revisions(market, revision) values(?, 1) "
+            "on conflict(market) do update set revision = revision + 1",
+            (market,),
+        )
+        row = db.execute("select revision from identity_revisions where market=?", (market,)).fetchone()
+        return int(row[0])
+
     # ── records ─────────────────────────────────────────────────────────────
 
     def record(self, instrument_id: str) -> dict | None:
@@ -97,7 +122,32 @@ class IdentityStore:
             return None
         if row[1]:
             return self.record(row[1])
-        return presented(json.loads(row[0]))
+        return presented(orjson.loads(row[0]))
+
+    def records(self, instrument_ids: list[str]) -> dict[str, dict]:
+        """Batch-load records for many instrument IDs in 500-item SQLite queries (following ``merged_into``)."""
+        unique = list(dict.fromkeys(iid for iid in instrument_ids if iid))
+        if not unique:
+            return {}
+        db = self.db()
+        out: dict[str, dict] = {}
+        merged: list[tuple[str, str]] = []
+        for i in range(0, len(unique), 500):
+            chunk = unique[i:i + 500]
+            qs = ",".join("?" for _ in chunk)
+            rows = db.execute(f"select id, record, merged_into from instruments where id in ({qs})", chunk).fetchall()
+            for iid, raw, target in rows:
+                if target:
+                    merged.append((iid, target))
+                else:
+                    out[iid] = presented(orjson.loads(raw))
+        for iid, target in merged:
+            rec = out.get(target)
+            if rec is None:
+                rec = self.record(target)
+            if rec is not None:
+                out[iid] = rec
+        return out
 
     def survivor(self, instrument_id: str) -> str | None:
         row = self.db().execute("select merged_into from instruments where id=?", (instrument_id,)).fetchone()
@@ -116,6 +166,29 @@ class IdentityStore:
                                  (instrument_id,)).fetchall()
         return [{"code": code, "name": name, "from": str(start) if start > -FAR else None,
                  "until": None if end is None else str(end)} for code, name, start, end in rows]
+
+    def codes_map(self, instrument_ids: list[str]) -> dict[str, list[dict]]:
+        """Batch-load code history for many instrument IDs in 500-item SQLite queries."""
+        unique = list(dict.fromkeys(iid for iid in instrument_ids if iid))
+        if not unique:
+            return {}
+        db = self.db()
+        out: dict[str, list[dict]] = {}
+        for i in range(0, len(unique), 500):
+            chunk = unique[i:i + 500]
+            qs = ",".join("?" for _ in chunk)
+            rows = db.execute(
+                f"select id, code, name, start, end from codes where id in ({qs}) order by id, start",
+                chunk,
+            ).fetchall()
+            for iid, code, name, start, end in rows:
+                out.setdefault(iid, []).append({
+                    "code": code,
+                    "name": name,
+                    "from": str(start) if start > -FAR else None,
+                    "until": None if end is None else str(end),
+                })
+        return out
 
     def external_ids(self, instrument_id: str) -> dict[str, str]:
         rows = self.db().execute("select source, key from source_keys where id=?", (instrument_id,)).fetchall()
@@ -166,7 +239,7 @@ class IdentityStore:
             except BaseException:
                 db.execute("rollback")
                 raise
-        self.revision = now_ns()
+        self._bump_revision()
         return len(pairs)
 
     # ── writes ──────────────────────────────────────────────────────────────
@@ -351,7 +424,7 @@ class IdentityStore:
             except BaseException:
                 db.execute("rollback")
                 raise
-        self.revision = now_ns()
+        self._bump_revision()
         return ids
 
     def _listing_record(self, instrument_id: str, market: str, calendar: str, row: dict, previous: dict | None,
@@ -494,6 +567,8 @@ class IdentityStore:
                         db.execute("delete from names_tri where id=?", (existing_id,))
                         merges.append((existing_id, legacy_id))
                     ids.append(instrument_id)
+                if merges:
+                    self._bump_identity_revision(db, "FX")
                 db.execute("commit")
             except BaseException:
                 db.execute("rollback")
@@ -516,7 +591,7 @@ class IdentityStore:
                 old_dir = store.root / old_id
                 if old_dir.is_dir() and not any(old_dir.iterdir()):
                     old_dir.rmdir()
-        self.revision = now_ns()
+        self._bump_revision()
         return ids
 
     def seed_builtin_benchmarks(self) -> list[str]:
@@ -575,7 +650,7 @@ class IdentityStore:
                 db.execute("rollback")
                 raise
         if inserted:
-            self.revision = now_ns()
+            self._bump_revision()
         return ids
 
     def _add_code(self, db, instrument_id: str, market: str, code: str, start: int | None, until: int | None,
@@ -614,7 +689,7 @@ class IdentityStore:
             except BaseException:
                 db.execute("rollback")
                 raise
-        self.revision = now_ns()
+        self._bump_revision()
         return ids
 
     def segments(self, venue: str, family: str, native: str) -> dict | None:
@@ -632,11 +707,31 @@ class IdentityStore:
                        (venue, family, native, json.dumps(value)))
         if retired:
             self.upsert_contracts(venue, retired)
-        if current_id and value.get("cuts"):
+        cuts = value.get("cuts")
+        if current_id and cuts:
             with self._write:
-                self.db().execute("update codes set start=? where id=? and end is null",
-                                  (int(value["cuts"][-1]["cut"]), current_id))
-            self.revision = now_ns()
+                db = self.db()
+                db.execute("begin")
+                try:
+                    db.execute("update codes set start=? where id=? and end is null",
+                               (int(cuts[-1]["cut"]), current_id))
+                    self._bump_identity_revision(db, venue)
+                    db.execute("commit")
+                except BaseException:
+                    db.execute("rollback")
+                    raise
+            self._bump_revision()
+        elif retired or cuts:
+            with self._write:
+                db = self.db()
+                db.execute("begin")
+                try:
+                    self._bump_identity_revision(db, venue)
+                    db.execute("commit")
+                except BaseException:
+                    db.execute("rollback")
+                    raise
+            self._bump_revision()
 
     def segments_of(self, venue: str, family: str) -> dict[str, dict]:
         rows = self.db().execute("select native, value from segments where venue=? and family=?",
@@ -679,15 +774,15 @@ class IdentityStore:
                 return {"state": "conflict"}
             # The listing's history before the rename (a source's bars under the new code) belongs to the old code.
             old_start = start if -FAR < start < at else -FAR
-            db.execute("update codes set start=? where rowid=?", (at, rowid))
             used = db.execute("select rowid, id, start, end from codes where market=? and code=? collate nocase "
                               "and start < ?", (market, old, at)).fetchall()
             merged = None
+            to_delete: list[int] = []
             for other_rowid, other_id, other_start, other_end in used:
                 other_id = self.survivor(other_id) or other_id
                 if other_id == instrument_id:
                     old_start = other_start if old_start == -FAR else min(old_start, other_start)
-                    db.execute("delete from codes where rowid=?", (other_rowid,))
+                    to_delete.append(other_rowid)
                     continue
                 if other_end is not None and other_end <= at - 30 * DAY_NS:
                     old_start = max(old_start, other_end)  # an earlier holder of the code: ours starts after it
@@ -697,35 +792,60 @@ class IdentityStore:
                         record.get("active") is False:
                     merged = other_id  # the same company, known separately under its old code
                     old_start = other_start if old_start == -FAR else min(old_start, other_start)
-                    db.execute("delete from codes where rowid=?", (other_rowid,))
+                    to_delete.append(other_rowid)
                     continue
-                db.execute("update codes set start=? where rowid=?", (start, rowid))
                 self.add_conflict(instrument_id, old, None, at, other_id, source,
                                   f"{source}: {new} traded as {old} until this date, but another listing used {old}")
                 return {"state": "conflict"}
-            name = db.execute("select name from codes where rowid=?", (rowid,)).fetchone()[0]
-            db.execute("insert into codes(market, code, start, end, id, name) values(?,?,?,?,?,?)",
-                       (market, old, old_start, at, instrument_id, name))
-            db.execute("insert or replace into segments(venue, family, native, value) values(?,?,?,?)",
-                       (market, "rename", key, json.dumps({"instrumentId": instrument_id, "merged": merged})))
-        self.revision = now_ns()
+            db.execute("begin")
+            try:
+                db.execute("update codes set start=? where rowid=?", (at, rowid))
+                for del_rowid in to_delete:
+                    db.execute("delete from codes where rowid=?", (del_rowid,))
+                name = db.execute("select name from codes where rowid=?", (rowid,)).fetchone()[0]
+                db.execute("insert into codes(market, code, start, end, id, name) values(?,?,?,?,?,?)",
+                           (market, old, old_start, at, instrument_id, name))
+                db.execute("insert or replace into segments(venue, family, native, value) values(?,?,?,?)",
+                           (market, "rename", key, json.dumps({"instrumentId": instrument_id, "merged": merged})))
+                self._bump_identity_revision(db, market)
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+        self._bump_revision()
         return {"state": "applied", "instrumentId": instrument_id, "merged": merged}
 
     def adopt(self, record: dict) -> None:
         """Take another machine's listing record with its id."""
-        with self._write, self.db() as db:
+        with self._write:
+            db = self.db()
             db.execute("begin")
-            self._put(db, record, kind="listing", market=record["venueId"], code=record["symbol"])
-            start = int(record["listedFrom"]) if record.get("listedFrom") else now_ns()
-            self._add_code(db, record["instrumentId"], record["venueId"], record["symbol"], start,
-                           int(record["delistedAt"]) if record.get("delistedAt") else None, record.get("name"), now_ns())
+            try:
+                self._put(db, record, kind="listing", market=record["venueId"], code=record["symbol"])
+                start = int(record["listedFrom"]) if record.get("listedFrom") else now_ns()
+                self._add_code(db, record["instrumentId"], record["venueId"], record["symbol"], start,
+                               int(record["delistedAt"]) if record.get("delistedAt") else None, record.get("name"), now_ns())
+                self._bump_identity_revision(db, record["venueId"])
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+        self._bump_revision()
 
     def alias(self, alias_id: str, survivor_id: str, record: dict) -> None:
-        with self._write, self.db() as db:
+        with self._write:
+            db = self.db()
             db.execute("begin")
-            self._put(db, {**record, "instrumentId": alias_id}, kind="listing", market=record["venueId"],
-                      code=record["symbol"])
-            db.execute("update instruments set merged_into=? where id=?", (survivor_id, alias_id))
+            try:
+                self._put(db, {**record, "instrumentId": alias_id}, kind="listing", market=record["venueId"],
+                          code=record["symbol"])
+                db.execute("update instruments set merged_into=? where id=?", (survivor_id, alias_id))
+                self._bump_identity_revision(db, record["venueId"])
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+        self._bump_revision()
 
     def observe_first_bar(self, instrument_id: str, first_time: int) -> bool:
         """A source returned a bar at ``first_time``: listedFrom and the first code period
@@ -736,32 +856,50 @@ class IdentityStore:
         changed = False
         with self._write:
             db = self.db()
-            if record.get("listedFrom") is None or int(record["listedFrom"]) > first_time:
-                record["listedFrom"] = str(first_time)
-                self._put(db, record, kind="listing", market=record["venueId"], code=record["symbol"])
-                changed = True
-            row = db.execute("select rowid, start from codes where id=? order by start limit 1",
-                             (instrument_id,)).fetchone()
-            if row and row[1] > first_time:
-                db.execute("update codes set start=? where rowid=?", (first_time, row[0]))
-                changed = True
+            db.execute("begin")
+            try:
+                if record.get("listedFrom") is None or int(record["listedFrom"]) > first_time:
+                    record["listedFrom"] = str(first_time)
+                    self._put(db, record, kind="listing", market=record["venueId"], code=record["symbol"])
+                    changed = True
+                row = db.execute("select rowid, start from codes where id=? order by start limit 1",
+                                 (instrument_id,)).fetchone()
+                if row and row[1] > first_time:
+                    db.execute("update codes set start=? where rowid=?", (first_time, row[0]))
+                    changed = True
+                if changed:
+                    self._bump_identity_revision(db, record["venueId"])
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+        if changed:
+            self._bump_revision()
         return changed
 
     def set_code_periods(self, instrument_id: str, market: str, periods: list[tuple[str, int, int | None]]) -> None:
         """Replace the code history of an instrument (A-share code change, rename evidence)."""
         with self._write:
             db = self.db()
-            db.execute("delete from codes where id=?", (instrument_id,))
-            for code, start, end in periods:
-                db.execute("insert into codes(market, code, start, end, id) values(?,?,?,?,?)",
-                           (market, code, start, end, instrument_id))
-            current = next((code for code, _s, end in periods if end is None), None)
-            record = self.record(instrument_id)
-            if current and record:
-                record["symbol"] = record["displaySymbol"] = current
-                record["active"] = True
-                record.pop("delistedAt", None)
-                self._put(db, record, kind="listing", market=market, code=current)
+            db.execute("begin")
+            try:
+                db.execute("delete from codes where id=?", (instrument_id,))
+                for code, start, end in periods:
+                    db.execute("insert into codes(market, code, start, end, id) values(?,?,?,?,?)",
+                               (market, code, start, end, instrument_id))
+                current = next((code for code, _s, end in periods if end is None), None)
+                record = self.record(instrument_id)
+                if current and record:
+                    record["symbol"] = record["displaySymbol"] = current
+                    record["active"] = True
+                    record.pop("delistedAt", None)
+                    self._put(db, record, kind="listing", market=market, code=current)
+                self._bump_identity_revision(db, market)
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+        self._bump_revision()
 
     def merge(self, survivor_id: str, merged_id: str) -> None:
         """``merged_id`` was the same listing all along: its codes and keys move to the survivor."""
@@ -769,26 +907,34 @@ class IdentityStore:
             return
         with self._write:
             db = self.db()
-            db.execute("update codes set id=? where id=?", (survivor_id, merged_id))
-            db.execute("update source_keys set id=? where id=?", (survivor_id, merged_id))
-            db.execute("update instruments set merged_into=? where id=?", (survivor_id, merged_id))
-            db.execute("update instruments set merged_into=? where merged_into=?", (survivor_id, merged_id))
-            db.execute("delete from names_prefix where id=?", (merged_id,))
-            db.execute("delete from names_tri where id=?", (merged_id,))
-            merged_meta = db.execute("select industry from instrument_meta where id=?", (merged_id,)).fetchone()
-            if merged_meta and merged_meta[0]:
-                db.execute(
-                    "insert or ignore into instrument_meta(id, industry) values(?,?)",
-                    (survivor_id, merged_meta[0]),
-                )
-            db.execute("delete from instrument_meta where id=?", (merged_id,))
-            merged = json.loads(db.execute("select record from instruments where id=?", (merged_id,)).fetchone()[0])
-            survivor = self.record(survivor_id)
-            if merged.get("listedFrom") and (not survivor.get("listedFrom")
-                                             or int(merged["listedFrom"]) < int(survivor["listedFrom"])):
-                survivor["listedFrom"] = merged["listedFrom"]
-                self._put(db, survivor, kind="listing", market=survivor["venueId"], code=survivor["symbol"])
-        self.revision = now_ns()
+            db.execute("begin")
+            try:
+                db.execute("update codes set id=? where id=?", (survivor_id, merged_id))
+                db.execute("update source_keys set id=? where id=?", (survivor_id, merged_id))
+                db.execute("update instruments set merged_into=? where id=?", (survivor_id, merged_id))
+                db.execute("update instruments set merged_into=? where merged_into=?", (survivor_id, merged_id))
+                db.execute("delete from names_prefix where id=?", (merged_id,))
+                db.execute("delete from names_tri where id=?", (merged_id,))
+                merged_meta = db.execute("select industry from instrument_meta where id=?", (merged_id,)).fetchone()
+                if merged_meta and merged_meta[0]:
+                    db.execute(
+                        "insert or ignore into instrument_meta(id, industry) values(?,?)",
+                        (survivor_id, merged_meta[0]),
+                    )
+                db.execute("delete from instrument_meta where id=?", (merged_id,))
+                merged = json.loads(db.execute("select record from instruments where id=?", (merged_id,)).fetchone()[0])
+                survivor = self.record(survivor_id)
+                if merged.get("listedFrom") and (not survivor.get("listedFrom")
+                                                 or int(merged["listedFrom"]) < int(survivor["listedFrom"])):
+                    survivor["listedFrom"] = merged["listedFrom"]
+                    self._put(db, survivor, kind="listing", market=survivor["venueId"], code=survivor["symbol"])
+                for market in sorted({m for m in (survivor.get("venueId") if survivor else None, merged.get("venueId")) if m}):
+                    self._bump_identity_revision(db, market)
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+        self._bump_revision()
 
     def add_conflict(self, instrument_id: str, code: str, start: int | None, end: int | None, other: str,
                      claimed_by: str, reason: str) -> None:

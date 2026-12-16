@@ -9,7 +9,8 @@ export type RangeResult = {values: number[]} | {error: string};
 
 /** The numbers of one box, in order and without repeats; each must be whole for an integer parameter and inside the declared bounds. */
 export function parseList(text: string, parameter: Pick<Parameter, "type" | "label" | "min" | "max">): RangeResult {
-  const parts = text.split(",").map(part => part.trim()).filter(part => part !== "");
+  const parts = text.split(/[,，、]/).map(part => part.trim());
+  if (parts.includes("")) return {error: t("Enter a number between separators.")};
   const values: number[] = [];
   for (const part of parts) {
     const number = Number(part);
@@ -18,9 +19,10 @@ export function parseList(text: string, parameter: Pick<Parameter, "type" | "lab
     if ((parameter.min !== null && parameter.min !== undefined && number < parameter.min) || (parameter.max !== null && parameter.max !== undefined && number > parameter.max)) {
       return {error: t("{label} {part} is outside {min}–{max}", { label: parameter.label, part, min: parameter.min ?? "…", max: parameter.max ?? "…" })};
     }
-    if (!values.includes(number)) values.push(number);
+    if (values.includes(number)) return {error: t("{label} has a duplicate value ({part}).", { label: parameter.label, part })};
+    values.push(number);
   }
-  return values.length ? {values} : {error: t("{label}: enter numbers", { label: parameter.label })};
+  return parts.length > 1 && values.length < 2 ? {error: t("Enter at least two distinct values.")} : {values};
 }
 export interface RangePlan {axes: {name: string; values: AxisValue[]}[]; total: number; errors: Record<string, string>}
 /** Every box with a comma in it is a range; together they make `total` combinations. */
@@ -32,7 +34,7 @@ export function planRanges(parameters: Parameter[], texts: Record<string, string
       axes.push({name, values: parameter.type === "bool" ? [false, true] : (parameter.options ?? []).map(option => option.value as AxisValue)});
       continue;
     }
-    if (!parameter || !text.includes(",")) continue;
+    if (!parameter || !/[,，、]/.test(text)) continue;
     const found = parseList(text, parameter);
     if ("error" in found) errors[name] = found.error; else if (found.values.length > 1) axes.push({name, values: found.values});
   }

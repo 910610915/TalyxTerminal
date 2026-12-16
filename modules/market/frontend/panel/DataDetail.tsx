@@ -1,9 +1,20 @@
+import { usePanelBack } from "@talyx/sdk";
 import { StockIntelligence } from "../Intelligence";
 import { t } from "../i18n";
 import { useEffect, useMemo, useState } from "react";
-import { intlLocale, TxButton, TxField, TxIcon, TxIconButton, TxInspector, TxPeriods, TxSection, TxSegmented, TxStatus, TxTable, TxTd, TxTh, type TxPeriodState } from "@talyx/sdk";
+import { intlLocale, TxButton, TxField, TxIcon, TxIconButton, TxInspector, TxSection, TxSegmented, TxStatus, TxTable, TxTd, TxTh } from "@talyx/sdk";
 import { errorText, formatBytes, groupOf, panelCall, type Series } from "./data";
 import { chartable, isStock, SeriesStatus, usePanelContext } from "./MarketPanel";
+
+import "./periods.css";
+
+type TxPeriodState = "ok" | "late" | "miss" | "none" | "pending";
+
+/** One cell a period: on time, late, missing or failed, none, pending. Large cells can be picked. */
+function TxPeriods({ items, large, selected, onSelect, titles }: { items: TxPeriodState[]; large?: boolean; selected?: number; onSelect?: (index: number) => void; titles?: string[] }) {
+  return <span className="tx-periods" data-large={large || undefined}>{items.map((state, index) =>
+    <i key={index} data-state={state === "ok" ? undefined : state} data-selected={selected === index || undefined} title={titles?.[index]} onClick={large ? () => onSelect?.(index) : undefined} />)}</span>;
+}
 
 const months = Array.from({ length: 12 }, (_, month) => new Date(2000, month, 1).toLocaleDateString(intlLocale(), { month: "short" }));
 
@@ -91,6 +102,7 @@ const eventText = (action: DetailAction) => action.events.map(event => event.kin
 export function DataDetail({ series, onClose, onStep, onFill, onChart }: { series: Series; onClose: () => void; onStep: (delta: number) => void;
   onFill: () => void; onChart: (date?: string) => void }) {
   const ctx = usePanelContext();
+  usePanelBack(ctx, () => { onClose(); return true; }, "detail");
   const [picked, setPicked] = useState<string | null>(null);
   const [adjust, setAdjust] = useState<Adjust>("raw");
   const [detail, setDetail] = useState<Detail | null>(null);
@@ -120,7 +132,7 @@ export function DataDetail({ series, onClose, onStep, onFill, onChart }: { serie
     {chartable(series) && <TxButton variant="tool" size="sm" onClick={() => onChart()}><TxIcon name="chart" />{t("Open in Chart")}</TxButton>}
     <TxIconButton size="sm" icon="arrow-up" label={t("Previous series")} onClick={() => onStep(-1)} />
     <TxIconButton size="sm" icon="arrow-down" label={t("Next series")} onClick={() => onStep(1)} />
-    <TxIconButton size="sm" icon="close" label={t("Close detail")} onClick={onClose} />
+    <TxIconButton size="sm" icon="arrow-left" label={t("Back")} onClick={onClose} />
   </>}>
     <TxSection>
       {series.name && <TxField label={t("Name")}><span>{series.name}</span></TxField>}

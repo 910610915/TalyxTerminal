@@ -6,7 +6,7 @@ import type { PaneRect } from "../engine/paneLayout";
 import type { EventBadgeHit } from "../engine/eventMarksPrimitive";
 import { openOverlay, retryChart, shownZone, useStore } from "../store";
 import { PRICE_PANE } from "../wire";
-import { ChartBinding, type BindingEvents } from "./binding";
+import { ChartBinding, type BindingEvents, type PaneLabelHoverHit } from "./binding";
 import { Legend } from "./Legend";
 import { DrawingBar } from "./DrawingBar";
 import { ReplayBar, ReplayPicker } from "./Replay";
@@ -14,6 +14,102 @@ import { PricePlus } from "./PricePlus";
 import { AlertLineActions } from "./AlertLineActions";
 import { ChartGlyph } from "./icons";
 import { EventMarkCard } from "./EventMarks";
+
+export interface LabelTooltipStyle {
+  left?: string;
+  right?: string;
+  top: string;
+  maxWidth: string;
+  maxHeight: string;
+  transform?: string;
+}
+
+export function labelTooltipPlacement(
+  hit: Pick<PaneLabelHoverHit, "x" | "top" | "bottom">,
+  paneRect: Pick<PaneRect, "top" | "height">,
+  cellWidth: number,
+  cellHeight: number,
+): LabelTooltipStyle {
+  const pad = 8;
+  const gap = 8;
+  const maxWidth = Math.min(320, Math.max(120, cellWidth - pad * 2));
+  const absTop = paneRect.top + hit.top;
+  const absBottom = paneRect.top + hit.bottom;
+  const spaceAbove = Math.max(0, absTop - gap - pad);
+  const spaceBelow = Math.max(0, cellHeight - absBottom - gap - pad);
+  const placeAbove = spaceAbove >= 180 || spaceAbove >= spaceBelow;
+  const top = placeAbove
+    ? Math.max(pad, absTop - gap)
+    : Math.min(Math.max(pad, cellHeight - pad), absBottom + gap);
+  const maxHeight = Math.min(280, Math.max(64, placeAbove ? spaceAbove : spaceBelow));
+  const half = maxWidth / 2;
+  let left: string | undefined;
+  let right: string | undefined;
+  let translateX = "";
+  if (hit.x <= pad + half) {
+    left = `${pad}px`;
+  } else if (hit.x >= cellWidth - pad - half) {
+    right = `${pad}px`;
+  } else {
+    left = `${hit.x}px`;
+    translateX = "translateX(-50%)";
+  }
+  const translateY = placeAbove ? "translateY(-100%)" : "";
+  const transform = [translateX, translateY].filter(Boolean).join(" ") || undefined;
+  return {
+    ...(left !== undefined ? { left } : {}),
+    ...(right !== undefined ? { right } : {}),
+    top: `${top}px`,
+    maxWidth: `${maxWidth}px`,
+    maxHeight: `${maxHeight}px`,
+    ...(transform ? { transform } : {}),
+  };
+}
+
+export interface FormattedLabelTooltip {
+  text: string;
+  hiddenNote: string | null;
+}
+
+/** Gracefully truncate tall multi-signal or multi-line hover tooltips to fit inside `maxHeightPx` with a remaining count. */
+export function formatLabelTooltip(tooltip: string, maxHeightPx: number): FormattedLabelTooltip {
+  const maxLines = Math.max(3, Math.floor((maxHeightPx - 14) / 17));
+  const blocks = tooltip.split("\n---\n");
+  if (blocks.length > 1) {
+    const budget = Math.max(2, maxLines - 1);
+    const kept: string[] = [];
+    let usedLines = 0;
+    for (const block of blocks) {
+      const blockLines = block.split("\n");
+      const cost = kept.length > 0 ? blockLines.length + 1 : blockLines.length;
+      if (kept.length > 0 && usedLines + cost > budget) break;
+      if (kept.length === 0 && blockLines.length > budget) {
+        kept.push(blockLines.slice(0, budget).join("\n"));
+        usedLines = budget;
+        break;
+      }
+      kept.push(block);
+      usedLines += cost;
+    }
+    const omitted = blocks.length - kept.length;
+    if (omitted > 0) {
+      return {
+        text: kept.join("\n---\n"),
+        hiddenNote: t("+{count} more", { count: omitted }),
+      };
+    }
+    return { text: tooltip, hiddenNote: null };
+  }
+  const lines = tooltip.split("\n");
+  if (lines.length <= maxLines) {
+    return { text: tooltip, hiddenNote: null };
+  }
+  const keepCount = Math.max(2, maxLines - 1);
+  return {
+    text: lines.slice(0, keepCount).join("\n"),
+    hiddenNote: t("+{count} more lines", { count: lines.length - keepCount }),
+  };
+}
 
 export interface CellProps {
   ctx: ModuleContext;
@@ -50,6 +146,7 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
   const [stalled, setStalled] = useState(false);
   const [hoveredEvent, setHoveredEvent] = useState<EventBadgeHit | null>(null);
   const [pinnedEvent, setPinnedEvent] = useState<EventBadgeHit | null>(null);
+  const [hoveredLabel, setHoveredLabel] = useState<PaneLabelHoverHit | null>(null);
   const cardHovered = useRef(false);
   const hoverCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelHoverClose = () => {
@@ -72,18 +169,20 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
     cancelHoverClose();
     setPinnedEvent(null);
     setHoveredEvent(null);
+    setHoveredLabel(null);
   }, [seriesId, instrumentId, timeframe, overlayOpen]);
+  const feed = entry?.feed;
   useEffect(() => {
-    if (!entry) return;
-    setLoaded(entry.feed.loaded);
-    setBarCount(entry.feed.bars.time.length);
-    return entry.feed.listen(event => {
+    if (!feed) return;
+    setLoaded(feed.loaded);
+    setBarCount(feed.bars.time.length);
+    return feed.listen(event => {
       if (event.kind === "bars") {
-        setLoaded(entry.feed.loaded);
-        setBarCount(entry.feed.bars.time.length);
+        setLoaded(feed.loaded);
+        setBarCount(feed.bars.time.length);
       }
     });
-  }, [entry]);
+  }, [feed]);
   useEffect(() => {
     if (!ready) { setAwayFromLatest(false); return; }
     const created = new ChartBinding(canvas.current!, ctx, chartId, ui, events, setPaneRects, {
@@ -99,7 +198,8 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
         cancelHoverClose();
         setPinnedEvent(prev => (hit && prev?.key === hit.key ? null : hit));
       },
-    }, active, setAwayFromLatest, (title, detail) => toast({ id: "chart-goto-date", title, detail, tone: "info" }), initialWheelZoom);
+    }, active, setAwayFromLatest, (title, detail) => toast({ id: "chart-goto-date", title, detail, tone: "info" }), initialWheelZoom,
+    hit => setHoveredLabel(prev => (prev?.key === hit?.key && prev?.x === hit?.x && prev?.top === hit?.top ? prev : hit)));
     binding.current = created; bindings.set(chartId, created);
     return () => { created.dispose(); bindings.delete(chartId); binding.current = null; setAwayFromLatest(false); };
   }, [ready, chartId]);
@@ -183,5 +283,24 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
       onPointerEnter={() => { cardHovered.current = true; cancelHoverClose(); }}
       onPointerLeave={() => { cardHovered.current = false; scheduleHoverClose(); }}
       onClose={() => { cardHovered.current = false; cancelHoverClose(); setPinnedEvent(null); setHoveredEvent(null); }} />}
+    {!shownEvent && hoveredLabel && (() => {
+      const hitRect = paneRects.get(hoveredLabel.paneId);
+      if (!hitRect) return null;
+      const cellWidth = canvas.current?.clientWidth ?? 600;
+      const cellHeight = canvas.current?.clientHeight ?? (hitRect.top + hitRect.height);
+      const style = labelTooltipPlacement(hoveredLabel, hitRect, cellWidth, cellHeight);
+      const maxHeightPx = Number.parseInt(style.maxHeight, 10) || 280;
+      const formatted = formatLabelTooltip(hoveredLabel.tooltip, maxHeightPx);
+      return (
+        <div
+          className="tx-glass chart-label-tooltip"
+          role="tooltip"
+          style={style}
+        >
+          <div className="chart-label-tooltip-body">{formatted.text}</div>
+          {formatted.hiddenNote && <div className="chart-label-tooltip-more">{formatted.hiddenNote}</div>}
+        </div>
+      );
+    })()}
   </div>;
 }

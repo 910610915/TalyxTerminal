@@ -275,7 +275,7 @@ def test_declared_event_cursor_resumes_without_replaying_and_pause_skips(tmp_pat
                     await asyncio.sleep(0.01)
             run.cancel()
             await asyncio.gather(run, return_exceptions=True)
-            bots.toggle_routine(WORKSPACE, key, False)
+            # Reconnecting with cursor=5 catches up only the new event without replaying 0..4.
             fire(5)
             run = asyncio.create_task(bots.worker.events(WORKSPACE, bots.routine(WORKSPACE, key)))
             async with asyncio.timeout(3):
@@ -283,14 +283,18 @@ def test_declared_event_cursor_resumes_without_replaying_and_pause_skips(tmp_pat
                     await asyncio.sleep(0.01)
             run.cancel()
             await asyncio.gather(run, return_exceptions=True)
+            # Deactivating the routine unsubscribes and never writes skipped rows to bot_wakes.
+            bots.toggle_routine(WORKSPACE, key, False)
+            fire(6)
+            await bots.worker.subscriptions(WORKSPACE, [bots.routine(WORKSPACE, key)])
+            assert (WORKSPACE, key) not in bots.worker.subs
+            await bots.worker.events(WORKSPACE, bots.routine(WORKSPACE, key))
             rows = service.store.db.execute(
                 "SELECT cause,result FROM bot_wakes ORDER BY queued"
             ).fetchall()
-            assert (
-                len(rows) == 2
-                and len(json.loads(rows[0]["cause"])["events"]) == 5
-                and rows[1]["result"] == "skipped"
-            )
+            assert len(rows) == 1
+            assert len(json.loads(rows[0]["cause"])["events"]) == 6
+            assert rows[0]["result"] is None
             assert all(e["alertId"] == "test" for e in json.loads(rows[0]["cause"])["events"])
         chart.close()
 
@@ -926,7 +930,7 @@ def test_bot_manage_idempotency_validation_sections_mentions_and_deletion(tmp_pa
 
             await bots.patch(WORKSPACE, moved["id"], {"paused": True})
             with pytest.raises(ContractError) as paused:
-                bots.test_routine(WORKSPACE, sched["id"])
+                await bots.test_routine(WORKSPACE, sched["id"])
             assert paused.value.code == "conflict"
 
             with service.store.transaction():

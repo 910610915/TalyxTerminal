@@ -50,6 +50,7 @@ export interface ComposerProps {
   onSteer?(text: string): void;
   onStop(): void;
   onManageModels(): void;
+  onQuantDefaults?(): void;
 }
 
 export function pastedImages(data: DataTransfer): File[] {
@@ -133,7 +134,7 @@ export function Composer(props: ComposerProps) {
   };
 
 
-  return <div className="chat-composer">
+  return <div className="chat-composer" data-unsent={text || files.length || uploads.length ? "" : undefined}>
     <input hidden ref={upload} type="file" multiple onChange={event => {
       const picked = Array.from(event.currentTarget.files ?? []);
       setUploads(items => [...items, ...picked]); event.currentTarget.value="";
@@ -189,6 +190,11 @@ export function Composer(props: ComposerProps) {
         {!props.bare && <PermissionButton value={choices.permission} onChange={permission => props.onChoices({ permission })}
           allowed={props.onAllowed ? { label: t("Always allowed in this chat…"), count: props.allowedCount, open: props.onAllowed } : undefined} />}
         {choices.plan && !props.bare && <TxButton size="sm" variant="tool" aria-pressed="true" className="chat-tool" onClick={() => props.onChoices({ plan: false })}><TxIcon name="list" />{t("Plan")}</TxButton>}
+        {!props.bare && props.onQuantDefaults && <TxTooltip label={t("Quant defaults")}>
+          <TxButton size="sm" variant="tool" className="chat-quant-defaults" aria-label={t("Quant defaults")} onClick={props.onQuantDefaults}>
+            <TxIcon name="flask" /><span>{t("Quant defaults")}</span>
+          </TxButton>
+        </TxTooltip>}
         <span className="chat-spacer" />
         {props.context && !props.bare && <ContextRing used={props.context.used} window={props.context.window} />}
         {/* Model and thinking in one button "GPT-5.6 Sol Medium ⌄": the models, the levels and the subagent switch in one popover. */}

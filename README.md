@@ -42,7 +42,7 @@ TalyxTerminal is not one big application. It is a thin platform and a set of mod
 
 <p align="center"><img src=".github/assets/screenshot-community.png" alt="Community"></p>
 
-The design is described in [docs/architecture.md](docs/architecture.md).
+The design is described in [docs/architecture.md](docs/architecture.md). Building your own module or data source? Start with the [Module Development Guide](docs/developer-guide.md).
 
 ## Official modules
 
@@ -51,11 +51,10 @@ The design is described in [docs/architecture.md](docs/architecture.md).
 - Indicators are Python: anything Pine can express, plus libraries such as scikit-learn or PyTorch, so a machine-learning model can be drawn straight onto the chart
 - Order-flow footprint charts, liquidity heatmap and depth of market (DOM), plus on-chart earnings, macro and news marks; alerts on price, indicators and drawings; bar replay; screens that filter a list of instruments by indicator conditions
 
-**[Quant](modules/quant/README.md): quantitative research and backtesting.** The whole path from an idea to a strategy you can trust.
-- Factors: write a one-line formula and see IC, quantile returns and turnover within seconds
-- Models: combine factors into a signal with machine learning, trained and tested walk-forward
-- Backtests on the Nautilus engine, with fees, spread, impact, borrow and funding costs, plus three-tier MetaTrader 5 CFD backtesting (bars, M1 OHLC, real ticks); the result is a full report with equity and drawdowns, crisis periods, style attribution, costs and capacity
-- Portfolio allocation, notebooks, and a library that publishes research results and keeps them updated for strategies to use
+**[Quant](modules/quant/README.md): quantitative research and backtesting.** The whole path from an idea to a strategy you can trust, running in one unified Python 3.13 environment.
+- Signals: test one-line formulas, multi-factor blends, tabular ML models (LightGBM, XGBoost, CatBoost, scikit-learn) or custom Python with Rank IC, ICIR, quantile spreads and simulated long-short portfolios
+- Strategy backtesting: bar-level simulation with fees, stamp duty, spread, borrow and funding costs, parameter sweeps, walk-forward validation, lookahead checks and full reports covering equity, drawdowns, crisis periods, style attribution, costs and capacity
+- Portfolio allocation (14 built-in methods via skfolio/CVXPY or custom Python), interactive Python notebooks, and a snapshot library that versions research outputs for downstream strategies
 
 <p align="center"><img src=".github/assets/screenshot-quant-results.png" alt="Quant strategy results"></p>
 
@@ -73,7 +72,11 @@ The design is described in [docs/architecture.md](docs/architecture.md).
 
 <p align="center"><img src=".github/assets/screenshot-market.png" alt="Market overview and S&P 500 heatmap"></p>
 
-**[Developer](modules/developer/README.md): where modules and indicators are written.** Code, documentation and examples in one place, with breakpoint debugging in VS Code.
+**[Developer](modules/developer/README.md): where modules and indicators are written.** Code, documentation and examples in one place, with Node-free Python hot reload and breakpoint debugging in VS Code. See the [Module Development Guide](docs/developer-guide.md).
+
+## Community modules
+
+Community-built modules use the same public contracts as official modules. Browse all community modules and contributors — or submit your own — in [docs/community-modules.md](docs/community-modules.md).
 
 ## User guide
 
@@ -89,7 +92,7 @@ npm --prefix web ci
 .\.venv\Scripts\python.exe -m host.desktop
 ```
 
-Windows x64 is supported today. Full setup, including the Quant runtime files, is in [docs/development.md](docs/development.md).
+Windows x64 is supported today. Full source setup and checks are in [docs/development.md](docs/development.md); external module authoring is in [docs/developer-guide.md](docs/developer-guide.md).
 
 ## Where the data comes from
 
@@ -124,6 +127,6 @@ Send USDT on the TRC20 (Tron) network only. Transfers on any other network canno
 
 ## License and acknowledgements
 
-TalyxTerminal is licensed under [Apache-2.0](LICENSE). It builds on many open-source projects, including TradingView Lightweight Charts, NautilusTrader, Qlib and PyneCore; see [NOTICE](NOTICE).
+TalyxTerminal is licensed under [Apache-2.0](LICENSE). It builds on many open-source projects, including TradingView Lightweight Charts, PyneCore, skfolio and LightGBM; see [NOTICE](NOTICE).
 
 TalyxTerminal is not investment advice.

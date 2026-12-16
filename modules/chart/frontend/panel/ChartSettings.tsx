@@ -13,18 +13,18 @@ import { isMacroEventsEnabled } from "../engine/eventMarksPrimitive";
 import type { Appearance, Display } from "../wire";
 import { ZONES } from "./BottomBar";
 
-type Page = "symbol" | "status" | "scales" | "magnet" | "canvas" | "events" | "alerts";
+type Page = "symbol" | "status" | "scales" | "magnet" | "canvas" | "events" | "trades" | "alerts";
 const PAGES: { id: Page; label: string }[] = [
   { id: "symbol", label: t("Symbol") }, { id: "status", label: t("Status line") }, { id: "scales", label: t("Scales and lines") },
   { id: "magnet", label: t("Magnet") }, { id: "canvas", label: t("Canvas") }, { id: "events", label: t("Events") },
-  { id: "alerts", label: t("Alerts") },
+  { id: "trades", label: t("Trade markers") }, { id: "alerts", label: t("Alerts") },
 ];
 /** A typed magnet range: an empty field is ignored, anything else is kept within 0–500 px (never NaN). */
 function typedMagnetRange(text: string): number | null {
   return text.trim() === "" ? null : clampMagnetRange(Number(text));
 }
 /** What a chart template keeps (matching backend write_template): display.drawingDefaults is deliberately excluded. */
-const TEMPLATE_KEYS = ["appearance", "precision", "scales", "statusLine", "alertLine", "footprint", "events", "keepCenterOnTimeframe"] as const;
+const TEMPLATE_KEYS = ["appearance", "precision", "scales", "statusLine", "alertLine", "footprint", "events", "tradeMarkers", "keepCenterOnTimeframe"] as const;
 
 export function ChartSettings({ ctx, panelId, chartId }: { ctx: ModuleContext; panelId: string; chartId: string }) {
   const document = useStore(state => state.charts[chartId]?.chart?.document);
@@ -74,6 +74,7 @@ export function ChartSettings({ ctx, panelId, chartId }: { ctx: ModuleContext; p
         {page === "magnet" && <MagnetPage ui={ui} panelId={panelId} />}
         {page === "canvas" && <CanvasPage display={display} update={update} />}
         {page === "events" && <EventsPage events={display.events} assetClass={document.instrument.assetClass} onChange={events => update({ events })} />}
+        {page === "trades" && <TradeMarkerPage value={display.tradeMarkers} onChange={tradeMarkers => update({ tradeMarkers })} />}
         {page === "alerts" && <AlertsPage display={display} update={update} />}
       </div>
     </div>
@@ -97,6 +98,37 @@ function EventsPage({ events, assetClass, onChange }: {
     <TxCheckbox label={t("Dividends & splits (D / S)")} checked={events?.corporate !== false} onCheckedChange={corporate => set({ corporate })} />
     <TxCheckbox label={t("Earnings (E)")} checked={events?.earnings !== false} onCheckedChange={earnings => set({ earnings })} />
     <TxCheckbox label={t("High-importance macro (M)")} checked={isMacroEventsEnabled(events, assetClass)} onCheckedChange={macro => set({ macro })} />
+  </>;
+}
+
+function TradeMarkerPage({ value = {}, onChange }: {
+  value?: Display["tradeMarkers"];
+  onChange(next: NonNullable<Display["tradeMarkers"]>): void;
+}) {
+  return <>
+    <TxField label={t("Trade labels")} layout="inline">
+      <TxSelect aria-label={t("Trade labels")} value={value.labels ?? "en"}
+        onChange={event => {
+          const labels = event.target.value;
+          onChange({ ...value, labels: labels === "off" || labels === "zh" ? labels : "en" });
+        }}>
+        <option value="en">Buy / Sell</option>
+        <option value="zh">买入 / 卖出</option>
+        <option value="off">{t("Arrows only")}</option>
+      </TxSelect>
+    </TxField>
+    <TxField label={t("Arrow size")} layout="inline">
+      <TxSelect aria-label={t("Arrow size")} value={String(value.size ?? 1.6)}
+        onChange={event => {
+          const size = Number(event.target.value);
+          onChange({ ...value, size: size === 1 || size === 2 ? size : 1.6 });
+        }}>
+        <option value="1">1×</option>
+        <option value="1.6">1.6×</option>
+        <option value="2">2×</option>
+      </TxSelect>
+    </TxField>
+    <small>{t("Applies to backtest fills on this chart. Zoom in to see crowded labels.")}</small>
   </>;
 }
 

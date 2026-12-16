@@ -47,6 +47,42 @@ output: Change[]
 input: RevertChange
 output: Empty
 }
+"migration.acknowledge_report": {
+input: Empty
+output: MigrationLastReportOutput
+}
+"migration.apply_import": {
+input: MigrationApplyImportInput
+output: MigrationApplyImportOutput
+}
+"migration.export": {
+input: MigrationExportInput
+output: MigrationExportOutput
+}
+"migration.import_readiness": {
+input: Empty
+output: MigrationImportReadinessOutput
+}
+"migration.inspect_export": {
+input: Empty
+output: MigrationExportInspectOutput
+}
+"migration.inspect_import": {
+input: MigrationInspectImportInput
+output: MigrationInspectImportOutput
+}
+"migration.last_report": {
+input: Empty
+output: MigrationLastReportOutput
+}
+"modules.accept_third_party_warning": {
+input: Empty
+output: ThirdPartyTrustState
+}
+"modules.check_updates": {
+input: CheckUpdatesInput
+output: CheckUpdatesOutput
+}
 "modules.definitions": {
 input: DefinitionsQuery
 output: ModuleDefinition[]
@@ -59,6 +95,14 @@ output: ModuleState
 input: ModuleId
 output: ModuleState
 }
+"modules.generate_contract": {
+input: GenerateContractInput
+output: GenerateContractOutput
+}
+"modules.inspect_source": {
+input: InspectSourceInput
+output: SourceInspection
+}
 "modules.install": {
 input: InstallInput
 output: ModuleState
@@ -67,13 +111,29 @@ output: ModuleState
 input: Empty
 output: ModuleState[]
 }
+"modules.logs": {
+input: ModuleLogsInput
+output: ModuleLogsOutput
+}
 "modules.reload": {
 input: ModuleId
 output: ModuleState
 }
+"modules.sources": {
+input: Empty
+output: ModuleSourceInfo[]
+}
+"modules.trust_state": {
+input: Empty
+output: ThirdPartyTrustState
+}
 "modules.uninstall": {
 input: ModuleId
 output: Empty
+}
+"modules.upgrade": {
+input: UpgradeInput
+output: ModuleState
 }
 "network.pac_problem": {
 input: Empty
@@ -178,6 +238,34 @@ output: SettingsValues
 "settings.write": {
 input: SettingsWrite
 output: SettingsValues
+}
+"signals.channels": {
+input: Empty
+output: SignalChannel[]
+}
+"signals.configure": {
+input: SignalConfigureInput
+output: SignalConfigureResult
+}
+"signals.log": {
+input: SignalLogInput
+output: SignalLogOutput
+}
+"signals.read": {
+input: SignalReadInput
+output: SignalReadOutput
+}
+"signals.simulate": {
+input: SignalSimulateInput
+output: SignalSimulateResult
+}
+"signals.status": {
+input: Empty
+output: SignalListenerStatus
+}
+"signals.test": {
+input: SignalChannelRef
+output: SignalTestResult
 }
 "storage.directories": {
 input: Empty
@@ -302,6 +390,14 @@ item: InAppBanner
 "stream:settings.changes": {
 params: Empty
 item: SettingsChange
+}
+"stream:signals.changes": {
+params: Empty
+item: SignalChannelChange
+}
+"stream:signals.events": {
+params: SignalEventsParams
+item: SignalRecord
 }
 "stream:updates.changes": {
 params: Empty
@@ -574,6 +670,185 @@ export interface RevertChange {
 callId: string
 direction: ("undo" | "redo")
 }
+export interface MigrationLastReportOutput {
+report?: (MigrationReport | null)
+}
+export interface MigrationReport {
+id: string
+status: ("completed" | "rolled_back")
+acknowledged: boolean
+completedAt?: (string | null)
+backupPath?: (string | null)
+error?: (string | null)
+missingSecrets: MigrationMissingSecret[]
+reinstallModules: MigrationReinstallModule[]
+unboundPaths: MigrationUnboundPath[]
+pausedItems: MigrationPausedItem[]
+skippedModules: MigrationSkippedModule[]
+warnings: string[]
+}
+export interface MigrationMissingSecret {
+owner: string
+title: string
+detail: string
+settingsTarget?: (string | null)
+}
+export interface MigrationReinstallModule {
+id: string
+name: string
+version: string
+repo?: (string | null)
+}
+export interface MigrationUnboundPath {
+owner: string
+label: string
+oldPath: string
+}
+export interface MigrationPausedItem {
+owner: string
+count: number
+label: string
+}
+export interface MigrationSkippedModule {
+id: string
+name: string
+reason: string
+}
+export interface MigrationApplyImportInput {
+stagingToken: string
+acceptThirdPartyWarning?: boolean
+}
+export interface MigrationApplyImportOutput {
+backupPath: string
+restarted: boolean
+restartMode: ("auto" | "manual")
+skippedModules: MigrationSkippedModule[]
+}
+export interface MigrationExportInput {
+outputPath: string
+selectedExtras?: {
+[k: string]: string[]
+}
+}
+export interface MigrationExportOutput {
+outputPath: string
+bytes: number
+fileCount: number
+moduleCount: number
+exportedAt: string
+}
+export interface MigrationImportReadinessOutput {
+openWorkspaces: MigrationOpenWorkspace[]
+activeMcpSessionCount: number
+activeMcpWriteCalls: number
+}
+export interface MigrationOpenWorkspace {
+workspaceId: string
+name?: (string | null)
+unsaved?: (boolean | null)
+}
+export interface MigrationExportInspectOutput {
+appVersion: string
+platformFormatVersion: number
+defaultFileName: string
+defaultOutputPath: string
+baseEstimatedBytes: number
+workspaceCount: number
+notificationChannelCount: number
+signalChannelCount: number
+thirdPartyModuleCount: number
+modules: MigrationModuleExportInfo[]
+extras: MigrationExtraInfo[]
+}
+export interface MigrationModuleExportInfo {
+id: string
+name: string
+version: string
+source: ("official" | "installed")
+formatVersion: number
+summary: string
+estimatedBytes: number
+}
+export interface MigrationExtraInfo {
+owner: string
+ownerName: string
+id: string
+title: string
+description: string
+estimatedBytes: number
+defaultSelected: boolean
+}
+export interface MigrationInspectImportInput {
+path: string
+}
+export interface MigrationInspectImportOutput {
+stagingToken: string
+schemaVersion: number
+appVersion: string
+exportedAt: string
+platformFormatVersion: number
+currentPlatformFormatVersion: number
+willUpgradePlatform: boolean
+compatible: boolean
+includedPlatformExtras: string[]
+modules: MigrationModuleImportPreview[]
+skippedModules: MigrationSkippedModule[]
+containsThirdPartySource: boolean
+thirdPartyModules: MigrationThirdPartySummary[]
+openWorkspaces: MigrationOpenWorkspace[]
+currentWorkspaceCount: number
+activeMcpSessionCount: number
+activeMcpWriteCalls: number
+estimatedBackupBytes: number
+estimatedUnpackedBytes: number
+freeDiskBytes: number
+sufficientSpace: boolean
+warnings: string[]
+}
+export interface MigrationModuleImportPreview {
+id: string
+name: string
+status: ("ready" | "upgrade" | "bundled" | "skipped")
+formatVersion: number
+currentFormatVersion?: (number | null)
+willUpgrade: boolean
+includedExtras: string[]
+summary: string
+warnings: string[]
+}
+export interface MigrationThirdPartySummary {
+id: string
+name: string
+version: string
+repo?: (string | null)
+sourceType?: string
+sourceKind?: (string | null)
+installedRef?: (string | null)
+includedSource?: boolean
+}
+export interface ThirdPartyTrustState {
+thirdPartyWarningAccepted: boolean
+}
+export interface CheckUpdatesInput {
+moduleId?: (string | null)
+}
+export interface CheckUpdatesOutput {
+checkedAt: number
+updates: ModuleUpdateStatus[]
+problem?: (string | null)
+}
+export interface ModuleUpdateStatus {
+moduleId: string
+repo: string
+currentVersion: string
+latestVersion?: (string | null)
+latestTag?: (string | null)
+latestUrl?: (string | null)
+sourceKind?: (("release" | "tag") | null)
+hasUpdate: boolean
+notModified: boolean
+problem?: (string | null)
+}
 export interface DefinitionsQuery {
 module?: (string | null)
 }
@@ -625,11 +900,110 @@ problem: (string | null)
  */
 pid: (number | null)
 }
+export interface GenerateContractInput {
+path: string
+}
+export interface GenerateContractOutput {
+moduleId: string
+contractPath: string
+actions: number
+streams: number
+events: number
+}
+export interface InspectSourceInput {
+/**
+ * Local folder path, local .zip file, GitHub owner/repo, or GitHub release/tag HTTPS URL.
+ */
+source: string
+}
+export interface SourceInspection {
+id: string
+name: string
+version: string
+description: string
+author?: (string | null)
+homepage?: (string | null)
+repository?: (string | null)
+minPlatformVersion?: (string | null)
+pythonRequirements: string[]
+hasContract: boolean
+existingVersion?: (string | null)
+existingEnabled?: (boolean | null)
+action: ("install" | "upgrade" | "downgrade" | "same")
+sourceType: ("local" | "github")
+sourceKind?: (("release" | "tag") | null)
+sourceDisplay: string
+compatible: boolean
+warnings: string[]
+stagingToken: string
+}
 export interface InstallInput {
 /**
- * A folder holding talyx.module.json, or a zip file of one
+ * A folder holding talyx.module.json, a zip file of one, or a GitHub owner/repo / URL (with sourceKind='remote').
  */
-path: string
+path?: (string | null)
+/**
+ * Token returned by platform.modules.inspect_source.
+ */
+stagingToken?: (string | null)
+/**
+ * Whether this install reads from local files ('local') or downloads from GitHub ('remote').
+ */
+sourceKind?: ("local" | "remote")
+}
+export interface ModuleLogsInput {
+id: string
+tail?: number
+maxChars?: number
+}
+export interface ModuleLogsOutput {
+moduleId: string
+state: string
+totalLines: number
+truncatedLines: number
+truncatedChars: boolean
+lines: ModuleLogEntry[]
+}
+export interface ModuleLogEntry {
+seq: number
+ts: string
+text: string
+}
+export interface ModuleSourceInfo {
+moduleId: string
+sourceType: ("local" | "github")
+repo?: (string | null)
+sourceKind?: (("release" | "tag") | null)
+installedRef?: (string | null)
+installedAsset?: (string | null)
+latestVersion?: (string | null)
+latestTag?: (string | null)
+latestCheckedAt?: (number | null)
+latestUrl?: (string | null)
+latestSourceKind?: (("release" | "tag") | null)
+hasUpdate?: boolean
+}
+export interface UpgradeInput {
+/**
+ * A folder, zip file, or GitHub owner/repo / URL (with sourceKind='remote') containing the new version.
+ */
+path?: (string | null)
+/**
+ * Token returned by platform.modules.inspect_source.
+ */
+stagingToken?: (string | null)
+/**
+ * Whether this upgrade reads from local files ('local') or downloads from GitHub ('remote').
+ */
+sourceKind?: ("local" | "remote")
+/**
+ * Must be true to install an older semantic version over a newer installed version.
+ */
+allowDowngrade?: boolean
+/**
+ * Optional module id guard ensuring the package matches the intended module.
+ */
+expectedId?: (string | null)
 }
 export interface ProxyConfigureInput {
 mode: ("system" | "custom" | "direct")
@@ -960,6 +1334,179 @@ workspaceId: string
 values: {
 [k: string]: unknown
 }
+}
+export interface SignalChannel {
+channelId: string
+name: string
+kind: ("webhook" | "websocket" | "sse")
+enabled: boolean
+state: ("listening" | "connecting" | "connected" | "reconnecting" | "disabled" | "error")
+problem?: (string | null)
+lastReceivedAt?: (number | null)
+configured: boolean
+hasSecret?: boolean
+webhookUrl?: (string | null)
+authMode: ("none" | "bearer" | "header" | "hmac_sha256" | "body_secret" | "query_token")
+headerName?: (string | null)
+secretField?: (string | null)
+dedupMode?: ("header_only" | "payload_id")
+rateLimitPerMin?: (number | null)
+url?: (string | null)
+headers?: {
+[k: string]: string
+}
+subscribeMessage?: (string | null)
+lastEventId?: (string | null)
+createdAt: string
+updatedAt: string
+revision: number
+}
+export interface SignalConfigureInput {
+operation: ("create" | "update" | "delete" | "rotate_secret" | "clear_records")
+channelId?: (string | null)
+name?: (string | null)
+kind?: (("webhook" | "websocket" | "sse") | null)
+enabled?: (boolean | null)
+authMode?: (("none" | "bearer" | "header" | "hmac_sha256" | "body_secret" | "query_token") | null)
+headerName?: (string | null)
+secretField?: (string | null)
+dedupMode?: (("header_only" | "payload_id") | null)
+rateLimitPerMin?: (number | null)
+url?: (string | null)
+headers?: ({
+[k: string]: string
+} | null)
+subscribeMessage?: (string | null)
+secret?: (string | null)
+clearSecret?: boolean
+}
+export interface SignalConfigureResult {
+channel?: (SignalChannel | null)
+channels: SignalChannel[]
+/**
+ * Returned once on inbound webhook create or rotate_secret; null in all other responses.
+ */
+secret?: (string | null)
+clearedCount?: (number | null)
+}
+export interface SignalLogInput {
+channelId?: (string | null)
+outcome?: (("accepted" | "duplicate" | "rejected" | "connected" | "disconnected" | "reconnecting" | "error" | "info") | null)
+beforeId?: (number | null)
+cursor?: (string | null)
+limit?: number
+}
+export interface SignalLogOutput {
+entries: SignalAuditEntry[]
+nextCursor?: (string | null)
+}
+export interface SignalAuditEntry {
+id: number
+timestamp: number
+channelId: (string | null)
+channelName: (string | null)
+direction: ("inbound" | "outbound" | "system")
+outcome: ("accepted" | "duplicate" | "rejected" | "connected" | "disconnected" | "reconnecting" | "error" | "info")
+code: string
+detail: string
+statusCode?: (number | null)
+}
+export interface SignalReadInput {
+/**
+ * Optional signal channel ID filter; omit to read across all channels.
+ */
+channelId?: (string | null)
+/**
+ * Inclusive start eventTime in UTC milliseconds.
+ */
+since?: (number | null)
+/**
+ * Inclusive end eventTime in UTC milliseconds.
+ */
+until?: (number | null)
+/**
+ * Return records strictly after this sequence number (for ascending pagination).
+ */
+afterSeq?: (number | null)
+/**
+ * Return records strictly before this sequence number (for descending pagination with order='desc').
+ */
+beforeSeq?: (number | null)
+/**
+ * Fetch a single signal record by exact sequence number. Combine with payloadOffset to read payloads larger than 14,000 characters in lossless slices.
+ */
+seq?: (number | null)
+/**
+ * Sort order by sequence number: 'asc' (oldest first) or 'desc' (newest first).
+ */
+order?: ("asc" | "desc")
+/**
+ * Character offset when reading a single large payload with seq (returns up to 14,000 characters plus totalPayloadChars and nextPayloadOffset).
+ */
+payloadOffset?: number
+/**
+ * Continuation cursor from a previous response's nextCursor.
+ */
+cursor?: (string | null)
+/**
+ * Maximum number of records to return per page (1-500).
+ */
+limit?: number
+}
+export interface SignalReadOutput {
+items: SignalRecord[]
+nextCursor?: (string | null)
+truncated?: boolean
+}
+export interface SignalRecord {
+seq: number
+signalId: string
+channelId: string
+channelName: string
+dedupKey?: (string | null)
+receivedAt: number
+eventTime: number
+expiresAt?: (number | null)
+contentType: ("json" | "text")
+payload: unknown
+payloadTruncated?: boolean
+payloadOffset?: (number | null)
+totalPayloadChars?: (number | null)
+nextPayloadOffset?: (number | null)
+}
+export interface SignalSimulateInput {
+channelId: string
+payload: unknown
+contentType?: ("json" | "text")
+}
+export interface SignalSimulateResult {
+ok: boolean
+channelId: string
+accepted: number
+duplicates: number
+ids: string[]
+seqs: number[]
+message: string
+}
+export interface SignalListenerStatus {
+configuredPort: number
+boundPort?: (number | null)
+state: ("listening" | "port_conflict" | "stopped")
+problem?: (string | null)
+hasEnabledWebhooks?: boolean
+}
+export interface SignalChannelRef {
+channelId: string
+}
+export interface SignalTestResult {
+ok: boolean
+channelId: string
+kind: ("webhook" | "websocket" | "sse")
+latencyMs?: (number | null)
+status?: (number | null)
+signalId?: (string | null)
+seq?: (number | null)
+message: string
 }
 export interface Directories {
 /**
@@ -1306,6 +1853,17 @@ module: string
 workspaceId: string
 keys: string[]
 }
+export interface SignalChannelChange {
+kind: ("created" | "updated" | "deleted" | "state")
+channelId: string
+channel?: (SignalChannel | null)
+}
+export interface SignalEventsParams {
+/**
+ * Optional signal channel ID to subscribe to; omit to receive signals from all enabled channels.
+ */
+channelId?: (string | null)
+}
 /**
  * A workspace opened, closed, was copied, or had its saved state written or renamed.
  */
@@ -1370,9 +1928,9 @@ action?: (string | null)
 }
 
 export const MODULE = "platform";
-export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.external_disconnect", "ai.external_status", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "modules.definitions", "modules.disable", "modules.enable", "modules.install", "modules.list", "modules.reload", "modules.uninstall", "network.pac_problem", "network.proxy_configure", "network.proxy_read", "network.test_proxy", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.arrange", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.set", "settings.read", "settings.reset", "settings.write", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.focus", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.register_shell", "workspace.rename", "workspace.rollback_save", "workspace.save", "workspace.save_current", "workspace.set_folder", "workspace.shown"] as const;
+export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.external_disconnect", "ai.external_status", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "migration.acknowledge_report", "migration.apply_import", "migration.export", "migration.import_readiness", "migration.inspect_export", "migration.inspect_import", "migration.last_report", "modules.accept_third_party_warning", "modules.check_updates", "modules.definitions", "modules.disable", "modules.enable", "modules.generate_contract", "modules.inspect_source", "modules.install", "modules.list", "modules.logs", "modules.reload", "modules.sources", "modules.trust_state", "modules.uninstall", "modules.upgrade", "network.pac_problem", "network.proxy_configure", "network.proxy_read", "network.test_proxy", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.arrange", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.set", "settings.read", "settings.reset", "settings.write", "signals.channels", "signals.configure", "signals.log", "signals.read", "signals.simulate", "signals.status", "signals.test", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.focus", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.register_shell", "workspace.rename", "workspace.rollback_save", "workspace.save", "workspace.save_current", "workspace.set_folder", "workspace.shown"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
-export const TASKS = [] as const;
+export const TASKS = ["migration.apply_import", "migration.export"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };
 export function createClient(ctx: Parameters<typeof client>[0]): TypedClient<Actions, (typeof TASKS)[number]> {
   return client<Actions, (typeof TASKS)[number]>(ctx, "platform");

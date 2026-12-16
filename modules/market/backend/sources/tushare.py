@@ -168,6 +168,15 @@ def _columns(fields: list[str], items: list[list], *, keep_code: bool = False) -
                                     for item in items], dtype=np.float64)
     columns["volume"] = np.round(np.asarray([np.nan if item[index["vol"]] is None else float(item[index["vol"]])
                                              for item in items], dtype=np.float64) * 100, 4)
+    if "amount" in fields:
+        amount_idx = fields.index("amount")
+        turnover = np.round(
+            np.asarray([np.nan if item[amount_idx] is None else float(item[amount_idx])
+                        for item in items], dtype=np.float64) * 1000.0,
+            4,
+        )
+        if not np.isnan(turnover).all():
+            columns["turnover"] = turnover
     if keep_code:
         columns["code"] = np.asarray([str(item[index["ts_code"]]) for item in items], dtype=object)
         order = np.lexsort((columns["time"], columns["code"]))

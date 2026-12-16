@@ -275,11 +275,11 @@ async def run_catalog_sweep(port: int, workspace_id: str, expected: dict[str, An
         if len(read_back.get("indicators") or []) != len(created_inds):
             raise RuntimeError(f"chart_read_chart indicator count mismatch after create: {read_back!r}")
 
-        # 2. Quant presets: dynamically enumerate and verify strategy presets instantiate and pass parameter check.
-        presets_res, _ = await session.call("quant_list_presets", {})
+        # 2. Quant presets: dynamically enumerate and verify strategy presets instantiate and pass code validation.
+        presets_res, _ = await session.call("quant_read_resources", {"part": "presets"})
         quant_presets = presets_res.get("items") or []
         if not quant_presets:
-            raise RuntimeError("quant_list_presets returned 0 items")
+            raise RuntimeError("quant_read_resources(part='presets') returned 0 items")
         quant_verified = 0
         for preset in quant_presets:
             if preset.get("kind") != "strategy":
@@ -314,9 +314,11 @@ async def run_catalog_sweep(port: int, workspace_id: str, expected: dict[str, An
                 code_text = "".join(code_chunks)
                 if not code_text.strip():
                     raise RuntimeError(f"Quant strategy preset {preset_id} returned empty code")
-                param_res, _ = await session.call("quant_check_parameters", {"objectId": obj_id, "code": code_text})
-                if param_res.get("errors"):
-                    raise RuntimeError(f"Quant strategy preset {preset_id} parameter check errors: {param_res!r}")
+                param_res, _ = await session.call(
+                    "quant_validate_object", {"mode": "code", "objectId": obj_id, "code": code_text}
+                )
+                if param_res.get("errors") or param_res.get("valid") is False:
+                    raise RuntimeError(f"Quant strategy preset {preset_id} code validation errors: {param_res!r}")
                 quant_verified += 1
             finally:
                 await session.call("quant_delete_object", {"objectId": obj_id})

@@ -11,6 +11,11 @@ from typing_extensions import TypeAliasType
 
 from .core import Gap, Instrument, Problem, SourceRef, Timeframe, TimeRange
 
+DerivedIdentifier = TypeAliasType(
+    "DerivedIdentifier",
+    Annotated[str, Field(pattern="^[a-z][a-z0-9_-]{0,63}$", min_length=1, max_length=64)],
+)
+
 
 class DataKindRef(Model):
     model_config = ConfigDict(
@@ -18,13 +23,21 @@ class DataKindRef(Model):
     )
     kind: str
     """
-    bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), a research kind, or professional.
+    bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), derived_value (with provider and key), a research kind, or professional.
     """
     timeframe: Annotated[str | None, Field(pattern="^[1-9][0-9]*(s|m|h|d|w|M|mo|y)$")] = None
     """
     s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
     """
     priceBasis: Literal["last", "mark", "index", "premium"] | None = None
+    provider: DerivedIdentifier | None = None
+    """
+    derived_value only: data source provider id.
+    """
+    key: DerivedIdentifier | None = None
+    """
+    derived_value only: metric key within the provider.
+    """
     request: dict[str, Any] | None = None
     """
     professional only: the source-specific acquisition request (IB contract fields, Databento symbols/schema, option chain underlying/expiry).
@@ -464,6 +477,56 @@ class Period(Model):
     """
 
 
+class DerivedMetric(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: DerivedIdentifier
+    """
+    Unique metric key within this provider (^[a-z][a-z0-9_-]{0,63}$).
+    """
+    label: Annotated[str, Field(min_length=1, max_length=120)]
+    """
+    Human-readable metric label.
+    """
+    unit: Annotated[str | None, Field(max_length=32)] = None
+    """
+    Optional display unit (e.g. %, USD, score, count).
+    """
+    binding: Literal["instrument", "asset", "global"] = "instrument"
+    """
+    Attachment tier: exact instrument, normalized underlying asset (crypto default), or global.
+    """
+    assetClasses: list[str] | None = None
+    """
+    Eligible assetClasses for asset (or instrument) binding; FX is never matched for asset binding.
+    """
+    assets: list[str] | None = None
+    """
+    Supported normalized underlying asset codes (e.g. ['BTC', 'ETH']); null/empty matches any asset in assetClasses.
+    """
+    baseAliases: dict[str, str] | None = None
+    """
+    Optional source override mapping raw uppercase contract base (e.g. '1000SHIB', 'XBT') to normalized asset code.
+    """
+    defaultStyle: Literal["line", "histogram", "area"] = "line"
+    """
+    Suggested default plot style.
+    """
+    periods: list[Period | Timeframe] | None = None
+    """
+    Optional metric-specific periods; falls back to the enclosing coverage row's periods when omitted.
+    """
+    live: Literal["none", "realtime", "delayed"] | None = None
+    """
+    Optional metric-specific live mode; falls back to the enclosing coverage row's live mode when omitted.
+    """
+    description: Annotated[str | None, Field(max_length=300)] = None
+    """
+    Optional short description of what this metric measures.
+    """
+
+
 class Row(Model):
     model_config = ConfigDict(
         extra="forbid",
@@ -496,6 +559,10 @@ class Row(Model):
     priceBases: list[Literal["last", "mark", "index", "premium"]] | None = None
     """
     Price bases supported by this coverage row (default: ["last"]).
+    """
+    metrics: list[DerivedMetric] | None = None
+    """
+    derived_value only: metrics offered by this provider under this coverage row.
     """
 
 

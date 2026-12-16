@@ -322,12 +322,29 @@ class Workspaces:
             self.folders.pop(workspace_id, None)
             await self.persist()
 
+    def _folder_in_use(self, path: Path) -> bool:
+        target = path.resolve()
+        return any(Path(existing).resolve() == target for existing in self.folders.values())
+
+    @staticmethod
+    def _remove_empty_dir(path: Path) -> None:
+        try:
+            path.rmdir()
+        except OSError:
+            pass
+
     async def set_folder(self, workspace_id: str, value: str | None) -> dict:
         self.require(workspace_id)
         if value is None:
             async with self.lock:
+                old_own = self.own_folder(workspace_id)
                 self.folders.pop(workspace_id, None)
-            return await self.folder(workspace_id)
+            result = await self.folder(workspace_id)
+            async with self.lock:
+                can_remove = old_own is not None and not self._folder_in_use(old_own)
+            if can_remove and old_own is not None:
+                await asyncio.to_thread(self._remove_empty_dir, old_own)
+            return result
         path = Path(value)
         if not path.is_absolute() or not path.is_dir():
             raise ContractError("invalid_input", t("Choose an existing folder"))
@@ -337,8 +354,12 @@ class Workspaces:
                for root in (*self.private_roots, self.folders_root.resolve())):
             raise ContractError("permission_denied", t("TALYX's own data folders cannot be a workspace folder"))
         async with self.lock:
+            old_own = self.own_folder(workspace_id)
             self.folders[workspace_id] = str(path)
             await self.persist()
+            can_remove = old_own is not None and not self._folder_in_use(old_own)
+        if can_remove and old_own is not None:
+            await asyncio.to_thread(self._remove_empty_dir, old_own)
         return {"workspaceId": workspace_id, "path": str(path)}
 
     # ── saved states ─────────────────────────────────────────────────────

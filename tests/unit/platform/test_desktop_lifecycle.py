@@ -4,8 +4,14 @@ suspended Job attach, tray/minimized window wake & visibility, and pending updat
 from __future__ import annotations
 
 import asyncio
+import collections
+import contextlib
+import ctypes
 import hashlib
+import io
 import json
+import logging
+import subprocess
 import sys
 import threading
 import time
@@ -196,7 +202,9 @@ def test_desktop_suspended_job_exit_code_guard_and_host_close_update_tasks(monke
     class _FakeProc:
         def __init__(self, *_a, **kw):
             popen_calls.append(kw)
-            self.stdout = iter(["TALYX UI: http://127.0.0.1:8751/\n"])
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("TALYX UI: http://127.0.0.1:8751/\n")
+            self.stderr = io.StringIO("")
             self.killed = False
 
         def wait(self, timeout=None):
@@ -961,3 +969,286 @@ def test_desktop_request_exit_falls_back_when_loaded_window_not_listening(tmp_pa
     assert desktop3.exit_thread is None
     assert len(dispatched) == 1 and "talyx-desktop-exit" in dispatched[0]
     assert desktop3.pending_exit["deliveredTo"] == healthy.id
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only Win32 STD_ERROR_HANDLE regression")
+def test_desktop_start_backend_supplies_stderr_pipe_when_win32_std_error_handle_cleared(monkeypatch, tmp_path):
+    """Desktop.start_backend() must give the child a real stderr pipe even when Win32 STD_ERROR_HANDLE is 0
+    (as under pythonw.exe), forwarding stderr lines cleanly and exiting with code 0 instead of 120."""
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    kernel32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+    kernel32.SetStdHandle.restype = wintypes.BOOL
+    std_error_handle = wintypes.DWORD(-12 & 0xFFFFFFFF)
+
+    child_script = (
+        "import sys; "
+        "sys.stderr.write('backend-err-partial:'); sys.stderr.flush(); "
+        "sys.stdout.write('TALYX UI: http://127.0.0.1:8751/\\n'); sys.stdout.flush(); "
+        "sys.stdin.read(); "
+        "sys.stderr.write('backend-err-shutdown\\n'); sys.stderr.flush()"
+    )
+    real_popen = subprocess.Popen
+    captured_kwargs: list[dict] = []
+
+    def popen_with_child(cmd, *args, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        return real_popen([cmd[0], "-B", "-X", "utf8", "-c", child_script], *args, **kwargs)
+
+    stderr_buf = io.StringIO()
+    monkeypatch.setattr(desktop_app.subprocess, "Popen", popen_with_child)
+    monkeypatch.setattr(desktop_app, "Bridge", lambda *_a, **_kw: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(desktop_app.sys, "stderr", stderr_buf)
+
+    desktop = desktop_app.Desktop("http://127.0.0.1:8751/", backend_port=8751, data_root=tmp_path)
+    orig_handle = kernel32.GetStdHandle(std_error_handle)
+    try:
+        assert kernel32.SetStdHandle(std_error_handle, 0)
+        try:
+            desktop.start_backend()
+        finally:
+            restored = kernel32.SetStdHandle(std_error_handle, orig_handle)
+        assert restored
+
+        assert len(captured_kwargs) == 1
+        assert captured_kwargs[0]["stderr"] == subprocess.PIPE
+        assert desktop.stdout_thread is not None and desktop.stdout_thread.daemon is True
+        assert desktop.stderr_thread is not None
+        assert desktop.stderr_thread.name == "desktop-backend-error"
+        assert desktop.stderr_thread.daemon is True
+
+        desktop.confirmed_exit()
+        assert desktop.exit_code == 0
+        assert desktop.backend.returncode == 0
+        desktop.stdout_thread.join(timeout=5)
+        desktop.stderr_thread.join(timeout=5)
+        assert not desktop.stdout_thread.is_alive()
+        assert not desktop.stderr_thread.is_alive()
+        assert "backend-err-partial:backend-err-shutdown\n" in stderr_buf.getvalue()
+    finally:
+        if desktop.backend is not None:
+            if desktop.backend.poll() is None:
+                desktop.backend.kill()
+                desktop.backend.wait(timeout=5)
+            for stream in (desktop.backend.stdin, desktop.backend.stdout, desktop.backend.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()
+        if desktop.job is not None:
+            desktop.job.close()
+
+
+def test_module_process_log_line_tolerates_missing_or_broken_stderr(monkeypatch):
+    """ModuleProcess._log_line keeps buffering output and never aborts _watch when sys.stderr is None or broken."""
+    from host import supervisor as supervisor_mod
+
+    proc = object.__new__(supervisor_mod.ModuleProcess)
+    proc.output = collections.deque(maxlen=40)
+
+    monkeypatch.setattr(supervisor_mod.sys, "stderr", None)
+    proc._log_line(b"line-when-none\n")
+
+    class _BrokenStderr:
+        def __init__(self, exc: BaseException):
+            self._exc = exc
+
+        def write(self, _data: str) -> int:
+            raise self._exc
+
+        def flush(self) -> None:
+            raise self._exc
+
+    monkeypatch.setattr(supervisor_mod.sys, "stderr", _BrokenStderr(OSError("broken pipe")))
+    proc._log_line(b"line-when-oserror\n")
+
+    monkeypatch.setattr(supervisor_mod.sys, "stderr", _BrokenStderr(ValueError("I/O operation on closed file")))
+    proc._log_line(b"line-when-closed\n")
+
+    assert list(proc.output) == ["line-when-none", "line-when-oserror", "line-when-closed"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only pystray Win32 regression")
+def test_pystray_message_filter_wrapper_handles_winerror5_and_is_idempotent(monkeypatch, caplog):
+    """_patch_pystray_message_filter() wraps ChangeWindowMessageFilterEx idempotently so WinError 5
+    (PermissionError) logs a warning and returns False instead of aborting real pystray.Icon startup."""
+    import pystray
+    from PIL import Image
+    from pystray._util import win32 as pystray_win32
+
+    filter_calls: list[tuple] = []
+
+    def deny_filter(*args):
+        filter_calls.append(args)
+        raise ctypes.WinError(5)
+
+    monkeypatch.setattr(pystray_win32, "ChangeWindowMessageFilterEx", deny_filter)
+    desktop_app._patch_pystray_message_filter()
+    wrapped_first = pystray_win32.ChangeWindowMessageFilterEx
+    desktop_app._patch_pystray_message_filter()
+    assert pystray_win32.ChangeWindowMessageFilterEx is wrapped_first
+
+    with caplog.at_level(logging.WARNING, logger="talyx.desktop"):
+        assert wrapped_first(0, pystray_win32.WM_TASKBARCREATED, pystray_win32.MSGFLT_ALLOW, None) is False
+
+        ready = threading.Event()
+        errors: list[BaseException] = []
+        icon = pystray.Icon(
+            "TALYX-test-filter",
+            Image.new("RGBA", (16, 16), (0, 0, 0, 255)),
+            "TALYX-test-filter",
+            menu=pystray.Menu(pystray.MenuItem("Quit", lambda *_: None)),
+        )
+
+        def on_setup(active_icon):
+            ready.set()
+            active_icon.stop()
+
+        def run_icon():
+            try:
+                icon.run(setup=on_setup)
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_icon, name="test-pystray-winerror5", daemon=True)
+        thread.start()
+        try:
+            assert ready.wait(timeout=10), "real pystray.Icon did not reach setup after WinError 5"
+        finally:
+            with contextlib.suppress(OSError, RuntimeError):
+                icon.stop()
+            thread.join(timeout=10)
+            if getattr(icon, "_setup_thread", None) is not None:
+                icon._setup_thread.join(timeout=5)
+
+    assert errors == []
+    assert not thread.is_alive()
+    assert not icon._setup_thread.is_alive()
+    # 1 direct call + 2 calls inside pystray._win32.Icon._run (_hwnd and _menu_hwnd).
+    assert len(filter_calls) == 3
+    assert any("ChangeWindowMessageFilterEx" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only desktop tray regression")
+def test_desktop_tray_failure_before_ready_leaves_no_non_daemon_setup_thread(monkeypatch, tmp_path, caplog):
+    """When pystray Icon._run fails before _mark_ready(), running tray_thread as daemon ensures
+    pystray's blocked _setup_thread inherits daemon=True and leaves no non-daemon thread alive."""
+    real_icon_cls = desktop_app.pystray.Icon
+    created_icons: list[desktop_app.pystray.Icon] = []
+    run_failed = threading.Event()
+
+    def make_failing_icon(*args, **kwargs):
+        icon = real_icon_cls(*args, **kwargs)
+
+        def failing_run():
+            try:
+                raise RuntimeError("simulated tray failure before _mark_ready")
+            finally:
+                run_failed.set()
+
+        icon._run = failing_run
+        created_icons.append(icon)
+        return icon
+
+    def fake_webview_start(*_a, **_kw):
+        assert run_failed.wait(timeout=5), "tray_thread did not execute failing _run"
+
+    monkeypatch.delenv("TALYX_RELEASE_LAUNCHER", raising=False)
+    monkeypatch.setattr(desktop_app, "enable_per_monitor_dpi", lambda: None)
+    monkeypatch.setattr(desktop_app, "_apply_native_menu_theme", lambda _pol: None)
+    monkeypatch.setattr(desktop_app, "DesktopActivation", lambda *_a, **_kw: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(desktop_app, "invalidate_stale_web_cache", lambda *_a, **_kw: False)
+    monkeypatch.setattr(desktop_app.pystray, "Icon", make_failing_icon)
+    monkeypatch.setattr(desktop_app.webview, "start", fake_webview_start)
+
+    desktop = desktop_app.Desktop("http://127.0.0.1:8767/", backend_port=8767, data_root=tmp_path)
+    monkeypatch.setattr(desktop, "start_backend", lambda: None)
+    monkeypatch.setattr(desktop, "read_language", lambda: None)
+    monkeypatch.setattr(desktop, "open_window", lambda *_a, **_kw: None)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="talyx.desktop"):
+            assert desktop.run() == 0
+
+        assert len(created_icons) == 1
+        icon = created_icons[0]
+        setup_thread = icon._setup_thread
+        assert setup_thread is not None
+        assert setup_thread.daemon is True
+        non_daemon_threads = [t for t in threading.enumerate() if not t.daemon]
+        assert setup_thread not in non_daemon_threads
+        assert all(t.name != "TALYX-tray" for t in threading.enumerate())
+        assert any("System tray loop exited with an error" in rec.getMessage() for rec in caplog.records)
+    finally:
+        for icon in created_icons:
+            with contextlib.suppress(OSError):
+                icon._unregister_class(icon._atom)
+
+
+def test_desktop_start_backend_closes_pipes_on_eof_and_job_failure(monkeypatch, tmp_path):
+    """start_backend() closes stdout/stderr pipes when reader threads hit EOF and closes all pipes if Job fails."""
+    procs: list[object] = []
+
+    class _PipeProc:
+        def __init__(self, *_a, **_kw):
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("TALYX UI: http://127.0.0.1:8768/\n")
+            self.stderr = io.StringIO("diag line\n")
+            self.killed = False
+            procs.append(self)
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.killed = True
+
+    with monkeypatch.context() as mp:
+        mp.setattr(desktop_app.subprocess, "Popen", _PipeProc)
+        mp.setattr(desktop_app, "Job", lambda _proc, **_kw: SimpleNamespace(close=lambda: None))
+        mp.setattr(desktop_app, "Bridge", lambda *_a, **_kw: SimpleNamespace(close=lambda: None))
+        desktop = desktop_app.Desktop("http://127.0.0.1:8768/", backend_port=8768, data_root=tmp_path)
+        desktop.start_backend()
+        desktop.stdout_thread.join(timeout=5)
+        assert desktop.stderr_thread is not None
+        desktop.stderr_thread.join(timeout=5)
+        assert procs[-1].stdout.closed is True
+        assert procs[-1].stderr.closed is True
+
+    # Job attach failure must kill backend and close stdin/stdout/stderr immediately.
+    with monkeypatch.context() as mp:
+        mp.setattr(desktop_app.subprocess, "Popen", _PipeProc)
+        mp.setattr(desktop_app, "Job", lambda _proc, **_kw: (_ for _ in ()).throw(OSError("job failed")))
+        desktop_fail = desktop_app.Desktop("http://127.0.0.1:8769/", backend_port=8769, data_root=tmp_path)
+        with pytest.raises(OSError, match="job failed"):
+            desktop_fail.start_backend()
+        failed_proc = procs[-1]
+        assert failed_proc.killed is True
+        assert failed_proc.stdin.closed is True
+        assert failed_proc.stdout.closed is True
+        assert failed_proc.stderr.closed is True
+
+    # Desktop.run() finally closes backend.stdin even when backend already exited before teardown.
+    already_exited = _PipeProc()
+    monkeypatch.setattr(desktop_app, "enable_per_monitor_dpi", lambda: None)
+    monkeypatch.setattr(desktop_app, "_apply_native_menu_theme", lambda _pol: None)
+    monkeypatch.setattr(desktop_app, "DesktopActivation", lambda *_a, **_kw: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(desktop_app, "invalidate_stale_web_cache", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        desktop_app.pystray,
+        "Icon",
+        lambda *_a, **_kw: SimpleNamespace(run=lambda: None, stop=lambda: None),
+    )
+    monkeypatch.setattr(desktop_app.webview, "start", lambda *_a, **_kw: None)
+    desktop_exit = desktop_app.Desktop("http://127.0.0.1:8770/", backend_port=8770, data_root=tmp_path)
+    monkeypatch.setattr(desktop_exit, "start_backend", lambda: None)
+    monkeypatch.setattr(desktop_exit, "read_language", lambda: None)
+    monkeypatch.setattr(desktop_exit, "open_window", lambda *_a, **_kw: None)
+    desktop_exit.backend = already_exited
+    assert desktop_exit.run() == 0
+    assert already_exited.stdin.closed is True

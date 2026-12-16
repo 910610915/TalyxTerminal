@@ -1,5 +1,8 @@
 {
   "market.export": {"actions":["market.export"]},
+  "panel:fund_sections": {"actions":["market.read_intelligence","market.read_intelligence_page"]},
+  "panel:home_gainers": {"actions":["market.screen","market.read_quotes"]},
+  "panel:monitor": {"userOnly":"Manage personal watch lists, layouts and alert settings in the panel. The Agent can read a snapshot via market.read_monitor_snapshot."},
   "market.launch_source": {"userOnly":"Launches a local external terminal application (such as MT5); only the user may trigger it manually."},
   "panel:auto_update": {"userOnly":"The Data panel reads the autoUpdate setting to decide whether to show the manual backfill button."},
   "panel:board_detail": {"actions":["market.instruments.get","market.read_data","market.read_quotes","market.read_research","market.read_events"]},

@@ -1,16 +1,214 @@
-import type { Parameter } from "../objects";
-import type { Capability } from "./api";
+/* Exact 14-method Allocation capability visibility & disabled rules (mirrors native/allocation_capabilities.json).
+   Zero legacy fields: cardinality, threshold, robust_returns, robust_covariance, cost_multiple, linear are removed. */
+import { DEFAULT_CAPABILITIES, DEFAULTS, type MethodCapability } from "./api";
 
-/** What each objective's class must accept for a row to show (read from skfolio's parameters by the backend, see native/allocation_capabilities.json). */
-const NEEDS: Record<string, (caps: Capability, values: Record<string, any>) => boolean> = {
-  long_cap: c => c.short, short_cap: c => c.short, net: c => c.short, cardinality: c => c.count, threshold: c => c.count, max_turnover: c => c.turnover, max_tracking: c => c.tracking,
-  risk_cap: c => c.riskCaps.length > 0, risk_cap_measure: c => c.riskCaps.length > 0, cost_aware: c => c.costAware, robust_returns: c => c.robustReturns,
-  robust_covariance: (c, v) => c.robustCovariance && v.risk_measure === "variance", l1: c => c.regularization, l2: c => c.regularization, risk_measure: c => c.measure,
-  distance: c => c.tree, linkage: (c, v) => c.tree && ["hrp", "herc", "schur"].includes(v.objective), expected_returns: c => c.returns, budget: c => c.budget,
-};
-/** A declared setting shows when its own `show_if` holds and the chosen objective's class accepts it. */
-export const visible = (item: Parameter, values: Record<string, any>, caps: Capability | undefined): boolean => {
-  if (item.showIf && !Object.entries(item.showIf).every(([key, want]) => values[key] === want)) return false;
-  const rule = NEEDS[item.name];
-  return !(rule && caps && !rule(caps, values));
-};
+const objectives = Object.keys(DEFAULT_CAPABILITIES);
+export const PRIMARY_OBJECTIVES = objectives.filter(name => DEFAULT_CAPABILITIES[name].tier === "primary");
+export const ADVANCED_OBJECTIVES = objectives.filter(name => DEFAULT_CAPABILITIES[name].tier === "advanced");
+
+export const PRIMARY_RISK_MEASURES = [
+  "variance",
+  "standard_deviation",
+  "cvar",
+  "max_drawdown",
+  "cdar",
+] as const;
+
+export const PRIMARY_COVARIANCES = [
+  "ledoit_wolf",
+  "empirical",
+  "ew",
+  "denoise",
+] as const;
+
+/** All 15 legacy deleted fields — always hidden & stripped from UI payloads. */
+export const DELETED_ALLOCATION_FIELDS = new Set([
+  "cardinality",
+  "threshold",
+  "linear",
+  "objective_parameters",
+  "covariance_parameters",
+  "robust_returns",
+  "robust_covariance",
+  "cost_multiple",
+  "shocks",
+  "heldOut",
+  "heldOutFrom",
+]);
+
+export function capabilityOf(
+  objective: string,
+  matrix: Record<string, MethodCapability> = DEFAULT_CAPABILITIES,
+): MethodCapability {
+  return matrix[objective];
+}
+
+/** Whether a field is visible for the active objective + values under the 14-method capability matrix. */
+export function isFieldVisible(
+  field: string,
+  values: Record<string, unknown>,
+  matrix: Record<string, MethodCapability> = DEFAULT_CAPABILITIES,
+): boolean {
+  if (DELETED_ALLOCATION_FIELDS.has(field)) return false;
+  const objective = String(values.objective ?? "min_risk");
+  const caps = capabilityOf(objective, matrix);
+  switch (field) {
+    case "min_weight":
+    case "max_weight": return caps.assetBounds;
+    case "group_limits": return caps.groupBounds;
+    case "covariance": return caps.covariance;
+    case "budget": return caps.budget;
+    case "risk_aversion": return caps.riskAversion;
+    case "ew_half_life": return caps.covariance && String(values.covariance ?? "ledoit_wolf") === "ew";
+    case "min_return": return caps.minReturn;
+    case "expected_returns": return caps.returns;
+    case "confidence": return caps.confidence;
+    case "l1":
+    case "l2": return caps.regularization;
+    case "long_cap":
+    case "short_cap": return caps.short;
+    case "net": return caps.net;
+    case "max_turnover": return caps.maxTurnover;
+    case "max_tracking": return caps.tracking;
+    case "risk_cap":
+    case "risk_cap_measure": return caps.riskCaps.length > 0;
+    case "cost_aware": return caps.costAware;
+    case "distance":
+    case "linkage": return caps.tree;
+    case "risk_measure": return caps.measure;
+    case "risk_free_pct": return String(values.risk_free ?? DEFAULTS.risk_free) === "fixed";
+    default: return true;
+  }
+}
+
+/** For the 4 homogeneous methods (max_ratio, risk_parity, risk_budget, max_diversification),
+    portfolio total turnover cap is disabled when net exposure == 0% (market-neutral budget == 0). */
+export function isMaxTurnoverDisabled(
+  values: Record<string, unknown>,
+  matrix: Record<string, MethodCapability> = DEFAULT_CAPABILITIES,
+): boolean {
+  const objective = String(values.objective ?? "min_risk");
+  const caps = capabilityOf(objective, matrix);
+  if (!caps.maxTurnover) return true;
+  if (!caps.maxTurnoverRequiresNonZeroNet) return false;
+  const net = values.net === "" || values.net == null ? 100 : Number(values.net);
+  return Number.isFinite(net) && Math.abs(net) < 1e-9;
+}
+
+/** Build a clean concise summary of non-default Advanced settings for the collapsible Advanced header. */
+export function advancedSummary(
+  values: Record<string, unknown>,
+  matrix: Record<string, MethodCapability> = DEFAULT_CAPABILITIES,
+): string {
+  const parts: string[] = [];
+  const obj = String(values.objective ?? "min_risk");
+  const caps = capabilityOf(obj, matrix);
+  if (caps.tier === "advanced") parts.push(obj.replace(/_/g, " "));
+  if (caps.riskAversion && values.risk_aversion != null && Number(values.risk_aversion) !== 1) {
+    parts.push(`λ=${values.risk_aversion}`);
+  }
+  if (String(values.covariance ?? "ledoit_wolf") === "ew") {
+    parts.push(`hl=${values.ew_half_life ?? 40}d`);
+  }
+  if (caps.minReturn && values.min_return !== "" && values.min_return != null) {
+    parts.push(`min≥${values.min_return}%`);
+  }
+  if (caps.maxTurnover && !isMaxTurnoverDisabled(values, matrix) && values.max_turnover !== "" && values.max_turnover != null) {
+    parts.push(`to≤${values.max_turnover}%`);
+  }
+  if (caps.costAware && Boolean(values.cost_aware)) parts.push("cost-aware");
+  if (caps.short && (Number(values.short_cap ?? 0) > 0 || Number(values.net ?? 100) !== 100)) {
+    parts.push(`net ${values.net ?? 100}%`);
+  }
+  const gl = Array.isArray(values.group_limits)
+    ? (values.group_limits as { min?: string; max?: string }[]).filter(r => (r.min ?? "") !== "" || (r.max ?? "") !== "")
+    : [];
+  if (gl.length) parts.push(`${gl.length} grp limits`);
+  if (String(values.align ?? "auto") !== "auto") parts.push(String(values.align));
+  return parts.join(" · ");
+}
+
+/** Clean params payload before sending to backend update_object (strips legacy/inapplicable keys cleanly). */
+export function sanitizeAllocationParams(
+  values: Record<string, unknown>,
+  matrix: Record<string, MethodCapability> = DEFAULT_CAPABILITIES,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(values)) {
+    if (k.startsWith("__") || DELETED_ALLOCATION_FIELDS.has(k)) continue;
+    if (!isFieldVisible(k, values, matrix)) continue;
+    if (k === "max_turnover" && isMaxTurnoverDisabled(values, matrix)) continue;
+    if (k === "group_limits" && Array.isArray(v)) {
+      out[k] = (v as Record<string, unknown>[]).map(row => ({
+        group: String(row.group ?? ""),
+        min: String(row.min ?? ""),
+        max: String(row.max ?? ""),
+      }));
+      continue;
+    }
+    if (k === "pool" && Array.isArray(v)) {
+      out[k] = (v as Record<string, unknown>[]).map(row => {
+        const clean: Record<string, unknown> = {
+          ticker: String(row.ticker ?? ""),
+          group: String(row.group ?? "Other"),
+          currency: String(row.currency ?? ""),
+          from: String(row.from ?? ""),
+        };
+        if (row.instrumentId) clean.instrumentId = row.instrumentId;
+        if (row.versionId) {
+          clean.kind = "strategy_returns";
+          clean.versionId = String(row.versionId);
+        }
+        return clean;
+      });
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+const REMOVABLE_ALLOCATION_PARAMS = [
+  "max_turnover",
+  "min_return",
+  "confidence",
+  "cost_aware",
+  "short_cap",
+  "net",
+  "l1",
+  "l2",
+  "max_tracking",
+  "risk_cap",
+  "budget",
+  "risk_aversion",
+  "ew_half_life",
+  "distance",
+  "linkage",
+  "expected_returns",
+  "risk_measure",
+  ...DELETED_ALLOCATION_FIELDS,
+];
+
+/** Build a merge-safe update_object params patch: sets stripped/inapplicable keys to explicit `null` so backend `_merge_settings` deletes them. */
+export function buildAllocationParamsPatch(
+  next: Record<string, unknown>,
+  previous: Record<string, unknown> | null | undefined,
+  matrix: Record<string, MethodCapability> = DEFAULT_CAPABILITIES,
+): Record<string, unknown> {
+  const clean = sanitizeAllocationParams(next, matrix);
+  const patch: Record<string, unknown> = { ...clean };
+  const keysToCheck = new Set<string>([
+    ...REMOVABLE_ALLOCATION_PARAMS,
+    ...Object.keys(previous ?? {}),
+    ...Object.keys(next),
+  ]);
+  for (const key of keysToCheck) {
+    if (key.startsWith("__")) continue;
+    if (!(key in clean)) {
+      if (!previous || key in previous || key in next) {
+        patch[key] = null;
+      }
+    }
+  }
+  return patch;
+}

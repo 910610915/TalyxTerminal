@@ -9,7 +9,6 @@ from talyx_sdk.i18n import t
 from ..common import MarketError
 from .common import _opt_float, is_non_theme_concept
 
-
 BOARD_URL = "https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank"
 MEMBERS_URL = "https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList"
 

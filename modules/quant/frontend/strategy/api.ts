@@ -1,109 +1,890 @@
-/* A strategy's page: the private routes of backend/strategy_views.py and the shapes they return. */
+import { allPages } from "../shared/pages";
+/* Strategy page API adapter over Quant's real 25 public actions + uncompacted UI projection routes. */
 import { t } from "../i18n";
 import type { ModuleContext } from "@talyx/sdk";
+import { createClient as createQuantClient, type AnalyzeRun, type Axis } from "../../public/ts/types";
 import { at, route } from "../types";
-import type { DataSettings, ParamValue, RunState } from "../objects";
+import { formatSweepCellSummary, normalizeDataSettings, type DataSettings, type ParamValue, type RunState } from "../objects";
 import type { PlotFigure } from "../chart/Plot";
+import { waitQuantTask, cancelQuantTask, type TaskProgress } from "../shared/tasks";
 
-export type Kind = "perpetual" | "spot" | "stock" | "cfd" | "mixed";
+export type MarketKind = "perpetual" | "spot" | "stock" | "fx";
+
 export interface RunSettings {
-  capital: number; currency?: string; maxPosition: number; reportCurrency?: string; accounts?: {venue: string; balances: string[]}[];
-  executionMode?: "ticks" | "m1" | "bars";
-  exchange: {leverage: number; maxLeverage: number | null; marginModel: "leveraged" | "standard"; liquidation: boolean; maintenancePct: number; stopTrigger: "last" | "mark" | "index"; positionMode: "oneway" | "hedge"};
+  capital: number;
+  currency: string;
+  maxPosition: number;
+  reportCurrency?: string;
+  exchange: {
+    leverage: number;
+    liquidation: boolean;
+    maintenancePct: number;
+    stopTrigger: "last" | "mark" | "index";
+    shortMaintenancePct?: number;
+  };
   limitThroughTicks: number;
-  costs: {feePct?: number | null; makerPct?: number | null; commissionBps?: number | null; commissionPerLot?: number | null; feeSource?: string; halfSpreadBps: number; impact: number; volumeCapPct: number | null; funding?: boolean; borrowPct?: number};
-  fill: "nextOpen" | "nextClose"; shorting: "allowed" | "off"; halted?: "keep" | "close";
-  benchmark: {kind: "hold" | "symbol" | "equal" | "none"; symbol?: string}; riskFree: {basis: "irx" | "zero" | "fixed"; pct?: number}; heldOutFrom: string | null;
+  costs: {
+    feePct?: number | null;
+    makerPct?: number | null;
+    commissionBps?: number | null;
+    marginInterestPct?: number;
+    halfSpreadAbs?: number;
+    slippageBps: number;
+    halfSpreadBps: number;
+    impact: number;
+    volumeCapPct: number | null;
+    funding?: boolean;
+    borrowPct?: number;
+  };
+  fill: "nextOpen" | "nextClose";
+  shorting: "allowed" | "off";
+  benchmark: {kind: "hold" | "symbol" | "equal" | "none"; symbol?: string};
+  riskFree: {basis: "irx" | "zero" | "fixed"; pct?: number};
 }
+
 export interface RunSettingsView {
-  objectId: string; kind: Kind; effective: RunSettings; defaults: RunSettings; stored: Partial<RunSettings>;
-  applicable: {exchange: string[]; margin: string | null; benchmark: string[]; shorting: boolean}; feeUnavailable?: string; alsoBuilt?: string;
+  objectId: string;
+  kind: MarketKind;
+  effective: RunSettings;
+  defaults: RunSettings;
+  stored: Partial<RunSettings>;
+  commission?: {perShare: number; minimum: number; maximumRate: number} | null;
+  applicable: {exchange: string[]; benchmark: string[]; shorting: boolean};
+  alsoBuilt?: string;
 }
+
 export interface Stats {
-  totalReturn: number | null; cagr: number | null; maxDrawdown: number | null; sharpe: number | null; overBenchmark: number | null; costsAYear: number | null; trades: number; rejected?: number;
-  sortino: number | null; volatility: number | null; calmar: number | null; winRate: number | null; profitFactor: number | null; openAtEnd?: number; benchmarkCagr?: number | null;
+  totalReturn: number | null;
+  cagr: number | null;
+  maxDrawdown: number | null;
+  sharpe: number | null;
+  overBenchmark: number | null;
+  costsAYear: number | null;
+  trades: number;
+  rejected?: number;
+  sortino: number | null;
+  volatility: number | null;
+  calmar: number | null;
+  winRate: number | null;
+  profitFactor: number | null;
+  openAtEnd?: number;
+  benchmarkCagr?: number | null;
 }
-import type { CheckGo } from "./validation/types";
-export interface Check { id: string; name: string; value: string; need: string; state: "pass" | "fail" | "notrun"; title: string; go: CheckGo | string | null; detail?: string }
-export interface Change { what: string; from: unknown; to: unknown }
+
+export interface LookaheadBadge {
+  status: "clean" | "leak_detected" | "mismatch" | "inconclusive";
+  scope?: string;
+  checkedAt?: number;
+  cutBar?: number;
+  description?: string;
+  maxEquityDiff?: number;
+}
+
 export interface Failure {
   internalDetails?: Record<string, unknown>;
-  file: string | null; line: number | null; error: string; stage: string; simulatedAt: number | null; instrument: string | null; cause: string; tradesBefore: number | null;
-  equityBefore: number | null; function?: string | null; sourceLine?: string | null; locals: [string, string][]; withoutPrice: string[] | null; inEngine: boolean; partial: boolean;
+  file: string | null;
+  line: number | null;
+  error: string;
+  stage: string;
+  simulatedAt: number | null;
+  instrument: string | null;
+  cause: string;
+  tradesBefore: number | null;
+  equityBefore: number | null;
+  function?: string | null;
+  sourceLine?: string | null;
+  locals: [string, string][];
+  withoutPrice: string[] | null;
+  inEngine: boolean;
+  partial: boolean;
 }
-export interface InputUsed { name: string; kind: string; versionId: string; version: number | null; reads?: "values" | "frozen"; trainedTo?: string }
+
 export interface StrategyRun {
-  id: string; objectId: string; number: number; kind: "backtest" | "sweep" | "walk" | "heldout"; state: RunState | "queued"; createdAt: number; endedAt: number | null; seconds: number | null;
-  settings: {data: DataSettings & {heldOutFrom?: string; fillBars?: string}; run: RunSettings; params: Record<string, ParamValue>}; changes: Change[]; inputs: InputUsed[];
-  stats: Stats | null; progress: {simulatedTo: number; value: number; tradesSoFar: number; stage: string; figure?: import("../chart/Plot").PlotFigure; fetch?: Fetching} | null; stage?: string | null; failure: Failure | null; starred: boolean; note: string; of: string | null;
-  heldOut: boolean; codeDigest: string | null; environment?: {python: string | null; nautilus: string | null} | null; dataTo: string | null; notes: string[]; tags: string[]; message: string | null;
-  /** The run whose report this one shows: a sweep or walk-forward's picked combination, else the run itself. */
-  shownRunId?: string;
+  id: string;
+  objectId: string;
+  number: number;
+  kind: "single" | "sweep" | "walk_forward" | "notebook_backtest";
+  state: RunState | "queued";
+  stage?: string | null;
+  createdAt: number;
+  endedAt: number | null;
+  seconds: number | null;
+  settings: {data: DataSettings; run: Partial<RunSettings>; params: Record<string, ParamValue>};
+  stats: Stats | null;
+  failure: Failure | null;
+  starred: boolean;
+  note: string;
+  lookaheadBadge: LookaheadBadge | null;
+  publishedVersions: {itemId?: string; versionId?: string; version?: number; name?: string}[];
+  dataTo: string | null;
+  message: string | null;
+  selectedCell?: number | null;
+  sweepSummary?: Record<string, unknown> | null;
+  cell?: number | null;
+  cellLabel?: string | null;
+  reportBuilt?: boolean;
+  projectDigest?: string | null;
 }
+
+export interface StrategyRunRow {
+  id: string;
+  number: number;
+  kind: StrategyRun["kind"];
+  state: StrategyRun["state"];
+  stage?: string | null;
+  createdAt: number;
+  endedAt: number | null;
+  stats: Stats | null;
+  failure: {error: string | null; line: number | null} | null;
+  starred: boolean;
+  note: string;
+  lookaheadBadge: LookaheadBadge | null;
+  publishedVersions: {itemId?: string; versionId?: string; version?: number; name?: string}[];
+  selectedCell?: number | null;
+  windows?: number | null;
+  sweepSummary?: {
+    axes?: ({name: string; label?: string; values?: unknown[]} | string)[];
+    totalCombos?: number;
+    completedCount?: number;
+    failedCount?: number;
+    bestCell?: number | null;
+    total?: number;
+    completed?: number;
+    failed?: number;
+    windows?: number;
+    metric?: string;
+    best?: {metric?: string; value?: number; index?: number; params?: Record<string, unknown>} | null;
+  } | null;
+  message?: string | null;
+}
+
 export interface Trade {
-  id: number; instrument: string; nativeInstrument: string; side: "Long" | "Short"; entry: number; exit: number | null; entryPrice: number; exitPrice: number | null; exitBy: string;
-  qty: number; pnl: number | null; ret: number | null; fees: number | null; spread: number | null; impact: number | null; funding: number | null; mae: number | null; mfe: number | null; bars: number | null; days: number | null;
+  id: number;
+  instrument: string;
+  instrumentId?: string;
+  nativeInstrument: string;
+  side: "Long" | "Short";
+  entry: number;
+  exit: number | null;
+  entryPrice: number;
+  exitPrice: number | null;
+  exitBy: string;
+  qty: number;
+  pnl: number | null;
+  ret: number | null;
+  fees: number | null;
+  spread: number | null;
+  impact: number | null;
+  funding: number | null;
+  mae: number | null;
+  mfe: number | null;
+  bars: number | null;
+  days: number | null;
 }
-export interface LogLine { t: number; instrument: string | null; kind: string; text: string; trade?: number }
+
+export interface LogLine {
+  t: number;
+  instrument: string | null;
+  kind: string;
+  text: string;
+  trade?: number;
+}
+
 export interface Rebalance {
-  at: number; targets: Record<string, number>; ranks?: Record<string, number>; values?: Record<string, number>; actual: Record<string, number>; count: number; unfilled: {name: string; reason: string}[]; skipped: string | null;
+  at: number;
+  targets: Record<string, number>;
+  ranks?: Record<string, number>;
+  values?: Record<string, number>;
+  actual: Record<string, number>;
+  count: number;
+  unfilled: {name: string; reason: string}[];
+  skipped: string | null;
   orders: {name: string; side: string; qty: number; filled: number; price: number | null; status: string; reason: string | null}[];
 }
-export interface HeldPart { cagr: number | null; maxDrawdown: number | null; sharpe: number | null; overBenchmark: number | null; costsAYear: number | null; trades: number }
-export interface Costs { fees: number; spread: number; impact: number; funding: number; borrow: number; swap?: number; total: number; gross: number; net: number; incomplete: {instrument: string; from: number; to: number; reason: string | null}[] }
-/** What the page opens a run with (`StrategyViews.page_run`): the numbers, checks, notes and the main figure; the trades, orders, log and rebalances are read a page at a time. */
+
+export interface Costs {
+  fees: number;
+  tax?: number;
+  spread: number;
+  impact: number;
+  funding: number;
+  borrow: number;
+  total: number;
+  gross: number;
+  net: number;
+  incomplete: {instrument: string; from: number; to: number; reason: string | null}[];
+}
+
+export interface ContributionRow {
+  name: string;
+  instrumentId?: string;
+  nativeInstrument: string;
+  sector: string | null;
+  pnl: number | null;
+  fees: number | null;
+  gross: number | null;
+  trades: number;
+}
+
 export interface StrategyWork {
-  kind: "single" | "multi"; currency: string; capital: number; annualization: number; riskFree: {basis: string; label: string; meanPct?: number; unavailable?: string}; benchmarkLabel: string; stats: Stats;
-  /** The equity's first and last day, milliseconds. */
-  span: [number, number] | null; tradesTotal: number; logTotal: number; costs: Costs; checks: Check[]; instrument: {id: string; symbol: string; type: string} | null; instrumentCount: number; notes: string[]; dataNotes?: string[];
-  heldOut?: {from: number; of: number | null; figure: import("../chart/Plot").PlotFigure | null; rows: [string, string, string][]; inSample: HeldPart | null; heldOut: HeldPart | null};
-  partial?: boolean; stoppedAt?: number | null; usedToPick?: {name: string; to: string | null}[];
-  multi?: {rebalancesTotal: number; holdings: {name: string; weight: number | null; pnl: number | null; days: number | null; sector: string | null}[]; holdingsTotal: number;
-    contributions: {top: ContributionRow[]; bottom: ContributionRow[]; all: number}; byInstrument: ContributionRow[]};
-  compared?: {runId: string; number: number; label: string; stats: Stats | null; delta: Record<string, number | null>; whatDiffers: string[]};
+  kind: "single" | "multi";
+  currency: string;
+  capital: number;
+  annualization: number;
+  benchmarkLabel: string;
+  stats: Stats;
+  span: [number, number] | null;
+  tradesTotal: number;
+  ordersTotal?: number;
+  logTotal: number;
+  rebalancesTotal?: number;
+  costs: Costs;
+  instrument: {id: string; symbol: string; type: string} | null;
+  instruments?: {symbol: string; instrumentId: string; market?: string; assetClass?: string; currency?: string}[];
+  instrumentCount: number;
+  warnings: string[];
+  equity?: [number, number][];
+  drawdown?: [number, number][];
+  benchmark?: [number, number][];
+  userStats?: Record<string, number>;
+  multi?: {
+    rebalancesTotal: number;
+    holdings: {name: string; instrumentId?: string; weight: number | null; pnl: number | null; days: number | null; sector: string | null}[];
+    holdingsTotal: number;
+    byInstrument: ContributionRow[];
+  };
   figures?: {equity?: PlotFigure};
 }
-export interface ContributionRow { name: string; nativeInstrument: string; sector: string | null; pnl: number | null; fees: number | null; gross: number | null; trades: number }
-export interface RunView { run: StrategyRun; work: StrategyWork | null; codeDiff: {file: string; status: string; diff: string}[] | null }
+
 export type Figure = PlotFigure | {key: string; unavailable: string};
-export interface ResultsView { runId: string; compared?: {runId: string; number: number; label: string; stats: Stats | null}[]; sections: Record<string, any>; missing: Record<string, string>; figuresFailed: Record<string, string>; toc: {id: string; title: string}[] }
-export interface Page<T> { rows: T[]; total: number; offset: number; nextOffset: number | null }
-export interface InputCard {
-  name: string; kind: "factor" | "model" | "run"; fromModelRun?: {runId: string; number: number; model: string}; line: number | null; file: string | null; pinned: {versionId: string; version?: number; publishedAt?: number; trainedTo?: string};
-  newer?: {versionId: string; version: number; publishedAt?: number}; fromRun: string | null; retired?: boolean; stopped?: boolean; allStopped?: boolean;
-  availableVersions?: {versionId: string; version: number; state: string; archivedAt: number | null}[];
-  reads?: "values"; pickedOn?: string | null; changedSince?: string; previous?: {version: number}; unavailable?: string;
-  signalIntervalDays?: number | null;
+
+export interface ResultsViewData {
+  runId: string;
+  sections: Record<string, any>;
+  missing: Record<string, string>;
+  figuresFailed: Record<string, string>;
+  toc: {id: string; title: string}[];
+  lookaheadBadge?: LookaheadBadge | null;
+  work?: StrategyWork | null;
+  compared?: {runId: string; number: number; label: string; stats: Stats | null; rows?: Record<string, number | null>; against?: Record<string, number | null>; tradeStats?: Record<string, any>; whatDiffers?: string[]}[];
 }
 
-export const strategyApi = (ctx: ModuleContext) => ({
-  runs: (objectId: string, since?: number) => route<{items: StrategyRunRow[]; now: number; complete: boolean}>(ctx, "GET", at`/objects/${objectId}/strategy-runs`, since === undefined ? {} : {since}),
-  run: (runId: string, vs?: string) => route<RunView>(ctx, "GET", at`/strategy-runs/${runId}`, vs ? {vs} : {}),
-  results: (runId: string, section?: string, vs?: string[]) => route<ResultsView>(ctx, "GET", at`/strategy-runs/${runId}/results`, {...(section ? {section} : {}), ...(vs?.length ? {vs: vs.slice(0, 3).join(",")} : {})}),
-  trades: (runId: string, input: {offset?: number; limit?: number; side?: string; exit?: string; losing?: boolean; since?: number; until?: number; id?: number} = {}) => route<Page<Trade>>(ctx, "GET", at`/strategy-runs/${runId}/trades`, input),
-  orders: (runId: string, input: {offset?: number; limit?: number; status?: string} = {}) => route<Page<Record<string, any>>>(ctx, "GET", at`/strategy-runs/${runId}/orders`, input),
-  log: (runId: string, input: {offset?: number; limit?: number; kind?: string; trade?: number; since?: number} = {}) => route<Page<LogLine>>(ctx, "GET", at`/strategy-runs/${runId}/log`, input),
-  rebalances: (runId: string, input: {filter?: "changed" | "unfilled" | "all"; at?: number; offset?: number; limit?: number; since?: number; until?: number} = {}) => route<Page<Rebalance>>(ctx, "GET", at`/strategy-runs/${runId}/rebalances`, input),
-  inputs: (objectId: string) => route<{items: InputCard[]}>(ctx, "GET", at`/objects/${objectId}/inputs`),
-  switchInput: (objectId: string, name: string, versionId: string) => route<{items: InputCard[]; notComparable: boolean}>(ctx, "POST", at`/objects/${objectId}/inputs/switch`, {name, versionId}),
-  runSettings: (objectId: string) => route<RunSettingsView>(ctx, "GET", at`/objects/${objectId}/run-settings`),
-  start: (objectId: string, of?: string) => route<StrategyRunRow>(ctx, "POST", at`/objects/${objectId}/runs`, of ? {of} : {}),
-  cancel: (runId: string) => route<StrategyRunRow>(ctx, "POST", at`/object-runs/${runId}/cancel`),
-  annotate: (runId: string, input: {starred?: boolean; note?: string}) => route<StrategyRunRow>(ctx, "PATCH", at`/object-runs/${runId}`, input),
-});
-export type StrategyApi = ReturnType<typeof strategyApi>;
-
-/** A line of the run list: what the table shows of a run. */
-export interface StrategyRunRow {
-  id: string; number: number; kind: StrategyRun["kind"]; state: StrategyRun["state"]; createdAt: number; endedAt: number | null; changes: Change[]; stats: Stats | null;
-  failure: {error: string | null; line: number | null} | null; starred: boolean; note: string; tags: string[]; heldOut: boolean; stage?: string | null;
-  sweep?: {windows?: number; metric: string; done: number; total: number; completed: number; failed: number; best: {metric: string; value: number; index: number; params: Record<string, unknown>} | null};
+export interface MonteCarloResult {
+  trades: number;
+  simulations: number;
+  seed: number;
+  drawdown: {p50?: number; p75?: number; p90?: number; p95?: number; p99?: number; median?: number; worst?: number};
+  topFiveShare: number | null;
+  topFiveCount: number;
 }
+
+export interface ByYearResult {
+  computed?: boolean;
+  years?: {year: number; bars: number; warmupBars?: number; finalEquity: number; stats: Stats; costs?: Costs}[];
+}
+
+export interface CostSensitivityResult {
+  computed?: boolean;
+  costMultiples?: {costMultiple?: number; multiple?: number; label?: string; totalReturn?: number | null; cagr?: number | null; sharpe?: number | null; maxDrawdown?: number | null; stats?: Stats}[];
+  capitals?: {capital: number; label?: string; totalReturn?: number | null; cagr?: number | null; sharpe?: number | null; maxDrawdown?: number | null; stats?: Stats}[];
+}
+
+export interface Page<T> {
+  rows: T[];
+  total: number;
+  offset: number;
+  nextOffset: number | null;
+  nextCursor?: string | null;
+}
+
 export const ACTIVE = ["queued", "preparing", "running", "cancel_requested"];
 export const isActive = (run: {state: string}) => ACTIVE.includes(run.state);
-/** The data stage's steps in the order they run; a step with a total counts names (prices: names fetched; export: series written, two a stock). */
-export const FETCH_STEPS = {members: t("Fetching index members"), indexPrices: t("Fetching constituent prices"), names: t("Checking names"), prices: t("Fetching prices"), export: t("Exporting series"), terms: t("Reading trading terms"), coverage: t("Checking coverage"),
-  inputs: t("Writing backtest inputs"), library: t("Reading library inputs"), benchmark: t("Reading the benchmark and risk-free rate"), extras: t("Reading extra series")} as const;
-/** How far fetching a run's data is: the step, how many of its total are done, and the names left out so far. */
-export interface Fetching {waitingFor?: string | null; waitingUntil?: string | null; message?: string; step: keyof typeof FETCH_STEPS; done: number; total: number; leftOut: string[]}
-export const usable = (run: StrategyRunRow | StrategyRun | null | undefined): boolean => Boolean(run && run.state === "completed" && run.kind === "backtest" && run.stats);
+export const usable = (run: StrategyRunRow | StrategyRun | null | undefined): boolean =>
+  Boolean(run && run.state === "completed" && (run.kind === "single" || run.kind === "notebook_backtest"));
+
+/** Build a solid-surface Plotly dual-subplot (equity + benchmark + underwater drawdown) figure from work arrays. */
+export function buildEquityFigure(work: StrategyWork): PlotFigure | undefined {
+  const eq = work.equity ?? [];
+  if (eq.length < 2) return undefined;
+  const xs = eq.map(([ms]) => new Date(ms).toISOString().slice(0, 10));
+  const ys = eq.map(([, val]) => val);
+  const traces: Record<string, unknown>[] = [
+    {
+      type: "scatter",
+      mode: "lines",
+      name: t("Strategy"),
+      x: xs,
+      y: ys,
+      xaxis: "x",
+      yaxis: "y",
+      meta: {role: "series"},
+      line: {width: 1.8},
+    },
+  ];
+  const bench = work.benchmark ?? [];
+  if (bench.length >= 2) {
+    traces.push({
+      type: "scatter",
+      mode: "lines",
+      name: work.benchmarkLabel || t("Benchmark"),
+      x: bench.map(([ms]) => new Date(ms).toISOString().slice(0, 10)),
+      y: bench.map(([, val]) => val),
+      xaxis: "x",
+      yaxis: "y",
+      meta: {role: "benchmark"},
+      line: {width: 1.2, dash: "dash"},
+    });
+  }
+  const dd = work.drawdown ?? [];
+  const hasDd = dd.length >= 2;
+  if (hasDd) {
+    traces.push({
+      type: "scatter",
+      mode: "lines",
+      fill: "tozeroy",
+      name: t("Drawdown"),
+      x: dd.map(([ms]) => new Date(ms).toISOString().slice(0, 10)),
+      y: dd.map(([, val]) => val * 100),
+      xaxis: "x",
+      yaxis: "y2",
+      meta: {role: "drawdown"},
+      line: {width: 1.1},
+    });
+  }
+  return {
+    data: traces,
+    layout: {
+      margin: {l: 54, r: 16, t: 10, b: 28},
+      showlegend: true,
+      legend: {orientation: "h", x: 0, y: 1.04},
+      xaxis: {type: "date", showgrid: true, anchor: hasDd ? "y2" : "y"},
+      yaxis: hasDd ? {domain: [0.3, 1], title: work.currency || ""} : {title: work.currency || ""},
+      ...(hasDd ? {yaxis2: {domain: [0, 0.24], ticksuffix: "%", title: t("DD")}} : {}),
+    },
+  };
+}
+
+function toNum(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function normalizeStats(raw: Record<string, unknown> | null | undefined): Stats | null {
+  if (!raw || typeof raw !== "object") return null;
+  const trades = typeof raw.trades === "number" ? raw.trades : 0;
+  const totalReturn = toNum(raw.totalReturn);
+  const cagr = toNum(raw.cagr);
+  const maxDrawdown = toNum(raw.maxDrawdown);
+  const sharpe = toNum(raw.sharpe ?? raw.dailySharpe);
+  if (totalReturn === null && cagr === null && sharpe === null && maxDrawdown === null && trades === 0) return null;
+  return {
+    totalReturn,
+    cagr,
+    maxDrawdown,
+    sharpe,
+    overBenchmark: toNum(raw.overBenchmark ?? raw.excessCagr),
+    costsAYear: toNum(raw.costsAYear ?? raw.annualCosts),
+    trades,
+    rejected: typeof raw.rejected === "number" ? raw.rejected : undefined,
+    sortino: toNum(raw.sortino),
+    volatility: toNum(raw.volatility),
+    calmar: toNum(raw.calmar),
+    winRate: toNum(raw.winRate),
+    profitFactor: toNum(raw.profitFactor),
+    openAtEnd: typeof raw.openAtEnd === "number" ? raw.openAtEnd : undefined,
+    benchmarkCagr: toNum(raw.benchmarkCagr),
+  };
+}
+
+function normalizeFailure(raw: unknown): Failure | null {
+  if (!raw || typeof raw !== "object") return null;
+  const err = raw as Record<string, unknown>;
+  const msg = String(err.message ?? err.error ?? "");
+  if (!msg) return null;
+  const line = typeof err.line === "number" ? err.line : null;
+  const file = typeof err.file === "string" ? err.file : null;
+  const cause = typeof err.traceback === "string" ? err.traceback : typeof err.cause === "string" ? err.cause : msg;
+  const locals: [string, string][] = Array.isArray(err.locals) ? (err.locals as [string, string][]) : [];
+  return {
+    file,
+    line,
+    error: msg,
+    stage: String(err.stage ?? "backtest"),
+    simulatedAt: toNum(err.simulatedAt),
+    instrument: typeof err.instrument === "string" ? err.instrument : null,
+    cause,
+    tradesBefore: toNum(err.tradesBefore),
+    equityBefore: toNum(err.equityBefore),
+    function: typeof err.function === "string" ? err.function : null,
+    sourceLine: typeof err.sourceLine === "string" ? err.sourceLine : null,
+    locals,
+    withoutPrice: Array.isArray(err.withoutPrice) ? err.withoutPrice.map(String) : null,
+    inEngine: line === null,
+    partial: Boolean(err.partial),
+  };
+}
+
+function normalizeKind(raw: unknown): StrategyRun["kind"] {
+  const value = String(raw ?? "single");
+  if (value === "sweep" || value === "walk_forward" || value === "notebook_backtest") return value;
+  if (value === "walk") return "walk_forward";
+  return "single";
+}
+
+export function normalizeRunRow(raw: Record<string, unknown>): StrategyRunRow {
+  const nums = (raw.numbers ?? raw.metrics ?? null) as Record<string, unknown> | null;
+  const errRaw = raw.error as Record<string, unknown> | null | undefined;
+  const errorMsg = errRaw && typeof errRaw === "object" ? String(errRaw.message ?? errRaw.error ?? "") : typeof raw.message === "string" && raw.state === "failed" ? raw.message : null;
+  const errorLine = errRaw && typeof errRaw === "object" && typeof errRaw.line === "number" ? errRaw.line : null;
+  return {
+    id: String(raw.runId ?? raw.id ?? ""),
+    number: typeof raw.number === "number" ? raw.number : 0,
+    kind: normalizeKind(raw.runKind ?? raw.kind),
+    state: (raw.state ?? "completed") as StrategyRunRow["state"],
+    stage: typeof raw.stage === "string" ? raw.stage : null,
+    createdAt: typeof raw.createdAt === "number" ? raw.createdAt : 0,
+    endedAt: typeof raw.endedAt === "number" ? raw.endedAt : null,
+    stats: normalizeStats(nums),
+    failure: raw.state === "failed" ? {error: errorMsg, line: errorLine} : null,
+    starred: Boolean(raw.starred),
+    note: typeof raw.note === "string" ? raw.note : "",
+    lookaheadBadge: (raw.lookaheadBadge && typeof raw.lookaheadBadge === "object" ? raw.lookaheadBadge : null) as LookaheadBadge | null,
+    publishedVersions: Array.isArray(raw.publishedVersions) ? (raw.publishedVersions as StrategyRunRow["publishedVersions"]) : [],
+    selectedCell: typeof raw.selectedCell === "number" ? raw.selectedCell : null,
+    windows: toNum(nums?.windows),
+    sweepSummary: (raw.sweepSummary && typeof raw.sweepSummary === "object" ? raw.sweepSummary : null) as StrategyRunRow["sweepSummary"],
+    message: typeof raw.message === "string" ? raw.message : null,
+  };
+}
+
+export function normalizeRunSummary(raw: Record<string, unknown>): StrategyRun {
+  const row = normalizeRunRow(raw);
+  const rawSettings = (raw.settings && typeof raw.settings === "object" ? raw.settings : {}) as Record<string, unknown>;
+  const data = normalizeDataSettings(rawSettings.data);
+  const run = (rawSettings.run && typeof rawSettings.run === "object" ? rawSettings.run : {}) as Partial<RunSettings>;
+  const params = (rawSettings.params && typeof rawSettings.params === "object" ? rawSettings.params : {}) as Record<string, ParamValue>;
+  const seconds = row.createdAt && row.endedAt ? Math.max(0, (row.endedAt - row.createdAt) / 1000) : null;
+  return {
+    id: row.id,
+    objectId: String(raw.objectId ?? ""),
+    number: row.number,
+    kind: row.kind,
+    state: row.state,
+    stage: row.stage,
+    createdAt: row.createdAt,
+    endedAt: row.endedAt,
+    seconds,
+    settings: {data, run, params},
+    stats: row.stats,
+    failure: normalizeFailure(raw.error ?? (row.state === "failed" && raw.message ? {message: raw.message} : null)),
+    starred: row.starred,
+    note: row.note,
+    lookaheadBadge: row.lookaheadBadge,
+    publishedVersions: row.publishedVersions,
+    dataTo: typeof raw.resolvedUntil === "string" ? raw.resolvedUntil : null,
+    message: row.message ?? null,
+    selectedCell: row.selectedCell ?? null,
+    sweepSummary: (raw.sweepSummary ?? null) as Record<string, unknown> | null,
+    cell: typeof raw.cell === "number" ? raw.cell : null,
+    cellLabel: typeof raw.cell === "number" ? formatSweepCellSummary(raw) : null,
+    reportBuilt: typeof raw.reportBuilt === "boolean" ? raw.reportBuilt : undefined,
+    projectDigest: typeof raw.projectDigest === "string" ? raw.projectDigest : typeof raw.codeDigest === "string" ? raw.codeDigest : null,
+  };
+}
+
+export function normalizeWork(raw: Record<string, unknown>, sections?: Record<string, any> | null): StrategyWork {
+  const eq = Array.isArray(raw.equity) ? (raw.equity as [number, number][]) : [];
+  const dd = Array.isArray(raw.drawdown) ? (raw.drawdown as [number, number][]) : [];
+  const bench = Array.isArray(raw.benchmark) ? (raw.benchmark as [number, number][]) : [];
+  const instruments = Array.isArray(raw.instruments) ? (raw.instruments as StrategyWork["instruments"]) : [];
+  const firstInst = instruments?.[0];
+  const rawCosts = (raw.costs && typeof raw.costs === "object" ? raw.costs : {}) as Record<string, unknown>;
+  const costs: Costs = {
+    fees: Number(rawCosts.fees ?? 0),
+    tax: Number(rawCosts.tax ?? 0),
+    spread: Number(rawCosts.spread ?? 0),
+    impact: Number(rawCosts.impact ?? 0),
+    funding: Number(rawCosts.funding ?? 0),
+    borrow: Number(rawCosts.borrow ?? 0),
+    total: Number(rawCosts.total ?? 0),
+    gross: Number(rawCosts.gross ?? 0),
+    net: Number(rawCosts.net ?? 0),
+    incomplete: Array.isArray(rawCosts.incomplete) ? (rawCosts.incomplete as Costs["incomplete"]) : [],
+  };
+  const stats = normalizeStats((raw.stats ?? {}) as Record<string, unknown>) ?? {
+    totalReturn: null, cagr: null, maxDrawdown: null, sharpe: null, overBenchmark: null, costsAYear: null,
+    trades: 0, sortino: null, volatility: null, calmar: null, winRate: null, profitFactor: null,
+  };
+  const warnings = Array.isArray(raw.warnings)
+    ? raw.warnings.map(w => typeof w === "string" ? w : String((w as {message?: unknown})?.message ?? JSON.stringify(w)))
+    : [];
+  const instRows = Array.isArray(raw.byInstrument)
+    ? (raw.byInstrument as Record<string, unknown>[])
+    : Array.isArray(sections?.instruments?.rows)
+      ? (sections!.instruments.rows as Record<string, unknown>[])
+      : [];
+  const byInstrument: ContributionRow[] = instRows.map(r => ({
+    name: String(r.instrument ?? ""),
+    instrumentId: typeof r.instrumentId === "string" ? r.instrumentId : undefined,
+    nativeInstrument: String(r.instrumentId ?? r.instrument ?? ""),
+    sector: typeof r.sector === "string" ? r.sector : null,
+    pnl: toNum(r.pnl),
+    fees: toNum(r.fees),
+    gross: toNum(r.gross),
+    trades: typeof r.trades === "number" ? r.trades : 0,
+  }));
+  const kind: "single" | "multi" = raw.kind === "multi" || (instruments && instruments.length > 1) ? "multi" : "single";
+  const work: StrategyWork = {
+    kind,
+    currency: String(raw.currency ?? "USD"),
+    capital: Number(raw.capital ?? 100_000),
+    annualization: Number(raw.annualization ?? 252),
+    benchmarkLabel: String(raw.benchmarkLabel ?? t("Benchmark")),
+    stats,
+    span: eq.length >= 2 ? [eq[0][0], eq[eq.length - 1][0]] : null,
+    tradesTotal: Number(raw.tradesTotal ?? stats.trades ?? 0),
+    ordersTotal: Number(raw.ordersTotal ?? 0),
+    logTotal: Number(raw.logTotal ?? 0),
+    rebalancesTotal: Number(raw.rebalancesTotal ?? 0),
+    costs,
+    instrument: firstInst ? {id: firstInst.instrumentId, symbol: firstInst.symbol, type: firstInst.market ?? firstInst.assetClass ?? ""} : null,
+    instruments,
+    instrumentCount: instruments?.length ?? (kind === "single" ? 1 : 0),
+    warnings,
+    equity: eq,
+    drawdown: dd,
+    benchmark: bench,
+    userStats: (raw.userStats && typeof raw.userStats === "object" ? raw.userStats : undefined) as Record<string, number> | undefined,
+    ...(kind === "multi" ? {
+      multi: {
+        rebalancesTotal: Number(raw.rebalancesTotal ?? 0),
+        holdings: [],
+        holdingsTotal: 0,
+        byInstrument,
+      },
+    } : {}),
+  };
+  work.figures = {equity: buildEquityFigure(work)};
+  return work;
+}
+
+/** Map a backend TablePage ({ columns: [{name}], rows: unknown[][] }) into typed row objects. */
+function mapTableRows<T>(page: {columns?: {name: string}[]; rows?: unknown[][]; total?: number; nextCursor?: string | null}): Page<T> {
+  const cols = (page.columns ?? []).map(c => c.name);
+  const rows = (page.rows ?? []).map(arr => {
+    const rec: Record<string, unknown> = {};
+    for (let i = 0; i < cols.length; i += 1) rec[cols[i]] = arr[i];
+    return rec as T;
+  });
+  const nextOffset = page.nextCursor ? Number(page.nextCursor) : null;
+  return {
+    rows,
+    total: typeof page.total === "number" ? page.total : rows.length,
+    offset: 0,
+    nextOffset: Number.isFinite(nextOffset) ? nextOffset : null,
+    nextCursor: page.nextCursor ?? null,
+  };
+}
+
+export const strategyApi = (ctx: ModuleContext) => {
+  const quant = createQuantClient(ctx);
+
+  async function readTableRaw<T>(
+    runId: string,
+    table: string,
+    opts: {cell?: number | null; start?: string; end?: string; filter?: Record<string, unknown>; cursor?: string | null; limit?: number} = {},
+  ): Promise<Page<T>> {
+    const res = await route<{columns?: {name: string}[]; rows?: unknown[][]; total?: number; nextCursor?: string | null}>(
+      ctx,
+      "POST",
+      at`/runs/${runId}/table`,
+      {
+        table,
+        format: "rows",
+        ...(opts.cell != null ? {cell: opts.cell} : {}),
+        ...(opts.start ? {start: opts.start} : {}),
+        ...(opts.end ? {end: opts.end} : {}),
+        ...(opts.filter && Object.keys(opts.filter).length ? {filter: opts.filter} : {}),
+        ...(opts.cursor ? {cursor: opts.cursor} : {}),
+        limit: opts.limit ?? 200,
+      },
+    );
+    return mapTableRows<T>(res);
+  };
+
+  return {
+    runs: async (objectId: string): Promise<{items: StrategyRunRow[]; total: number}> => {
+      const items = await allPages(cursor => quant.list_runs({objectId, limit: 100, cursor, scope: "all"}));
+      return {
+        items: items.map(item => normalizeRunRow(item as Record<string, unknown>)),
+        total: items.length,
+      };
+    },
+
+    runSummary: async (runId: string, cell?: number | null): Promise<StrategyRun> => {
+      const raw = await route<Record<string, unknown>>(ctx, "GET", at`/runs/${runId}`, {part: "summary", ...(cell != null ? {cell} : {})});
+      return normalizeRunSummary(raw);
+    },
+
+    work: async (runId: string, cell?: number | null): Promise<{work: StrategyWork; reportBuilt: boolean}> => {
+      const raw = await route<{data?: Record<string, unknown> | null; reportBuilt?: boolean}>(
+        ctx,
+        "GET",
+        at`/runs/${runId}`,
+        {part: "work", ...(cell != null ? {cell} : {})},
+      );
+      if (raw.reportBuilt === false || !raw.data) {
+        return {work: normalizeWork({}), reportBuilt: false};
+      }
+      return {work: normalizeWork(raw.data), reportBuilt: true};
+    },
+
+    results: async (runId: string, compareTo?: string[], cell?: number | null, signal?: AbortSignal): Promise<ResultsViewData> => {
+      const raw = await route<{
+        data?: {
+          toc?: {id: string; title: string}[];
+          sections?: Record<string, any>;
+          work?: Record<string, unknown>;
+          lookaheadBadge?: LookaheadBadge | null;
+          compared?: ResultsViewData["compared"];
+        };
+        reportBuilt?: boolean;
+      }>(ctx, "GET", at`/runs/${runId}`, {
+        part: "results",
+        ...(compareTo && compareTo.length ? {compareTo: compareTo.slice(0, 3).join(",")} : {}),
+        ...(cell != null ? {cell} : {}),
+      }, signal ? {signal} : undefined);
+      const payload = raw.data ?? {};
+      const sections = payload.sections ?? {};
+      const toc = Array.isArray(payload.toc) ? payload.toc : [];
+      const work = payload.work ? normalizeWork(payload.work, sections) : null;
+      return {
+        runId,
+        sections,
+        missing: {},
+        figuresFailed: {},
+        toc,
+        lookaheadBadge: payload.lookaheadBadge ?? null,
+        work,
+        ...(Array.isArray(payload.compared) ? {compared: payload.compared} : {}),
+      };
+    },
+
+    monteCarlo: async (runId: string, simulations = 500, seed = 42, cell?: number | null): Promise<MonteCarloResult | null> => {
+      const raw = await route<{data?: MonteCarloResult | null; reportBuilt?: boolean}>(
+        ctx,
+        "GET",
+        at`/runs/${runId}`,
+        {part: "monte_carlo", simulations, seed, ...(cell != null ? {cell} : {})},
+      );
+      return raw.data ?? null;
+    },
+
+    readAnalysis: async <T>(runId: string, part: "lookahead" | "by_year" | "strategy_cost_sensitivity", cell?: number | null): Promise<T | null> => {
+      const raw = await route<{data?: T & {computed?: boolean}}>(ctx, "GET", at`/runs/${runId}`, {part, cell: cell ?? undefined});
+      if (!raw.data || raw.data.computed === false) return null;
+      return raw.data;
+    },
+
+    analyze: async (input: AnalyzeRun, onProgress?: (progress: TaskProgress) => void) => {
+      const ref = await quant.analyze_run(input);
+      return waitQuantTask<Record<string, unknown>>(ctx, ref, {onProgress});
+    },
+
+    startSingle: async (objectId: string, onProgress?: (progress: TaskProgress) => void) => {
+      const ref = await quant.start_run({mode: "single", objectId});
+      return {
+        taskId: ref.taskId,
+        done: waitQuantTask<Record<string, unknown>>(ctx, ref, {onProgress}),
+      };
+    },
+
+    startSweep: async (objectId: string, axes: [Axis, ...Axis[]], metric?: string, ofRunId?: string, onProgress?: (progress: TaskProgress) => void) => {
+      const ref = await quant.start_run({
+        mode: "sweep",
+        objectId,
+        axes,
+        ...(metric ? {metric} : {}),
+        ...(ofRunId ? {ofRunId} : {}),
+      });
+      return {
+        taskId: ref.taskId,
+        done: waitQuantTask<Record<string, unknown>>(ctx, ref, {onProgress}),
+      };
+    },
+
+    startWalkForward: async (
+      objectId: string,
+      axes: [Axis, ...Axis[]],
+      config: {windowType: "anchored" | "rolling"; trainMonths: number; testMonths: number; warmupBars?: number | null; pickBy: "sharpe" | "cagr" | "calmar"},
+      onProgress?: (progress: TaskProgress) => void,
+    ) => {
+      const ref = await quant.start_run({
+        mode: "walk_forward",
+        objectId,
+        axes,
+        windowType: config.windowType,
+        trainMonths: config.trainMonths,
+        testMonths: config.testMonths,
+        ...(config.warmupBars != null ? {warmupBars: config.warmupBars} : {}),
+        pickBy: config.pickBy,
+      });
+      return {
+        taskId: ref.taskId,
+        done: waitQuantTask<Record<string, unknown>>(ctx, ref, {onProgress}),
+      };
+    },
+
+    cancelRun: (runId: string) => quant.manage_run({op: "cancel", runId}),
+    cancelTask: (taskId: string) => cancelQuantTask(ctx, taskId),
+    annotate: (runId: string, input: {starred?: boolean; note?: string}) => quant.manage_run({op: "annotate", runId, ...input}),
+    deleteRun: (runId: string) => quant.manage_run({op: "delete", runId}),
+
+    publishSnapshot: async (runId: string, name?: string, note?: string, cell?: number | null, onProgress?: (progress: TaskProgress) => void) => {
+      const ref = await quant.publish_snapshot({
+        source: "from_run",
+        runId, ...(cell != null ? {cell} : {}),
+        ...(name?.trim() ? {name: name.trim()} : {}),
+        ...(note?.trim() ? {note: note.trim()} : {}),
+      });
+      return waitQuantTask<{itemId: string; versionId: string; name: string; version: number; rowCount: number}>(ctx, ref, {onProgress});
+    },
+
+    switchRef: (fromVersionId: string, toVersionId: string, objectId: string) =>
+      quant.manage_library({op: "switch_refs", fromVersionId, toVersionId, objectIds: [objectId]}),
+
+    createNotebookFromRun: (runId: string, cell: number | null, name: string) =>
+      quant.create_object({kind: "notebook", name, fromRun: {runId, ...(cell != null ? {cell} : {})}}),
+
+    // Tables (mapped from positional TablePage arrays into typed records)
+    trades: async (
+      runId: string,
+      input: {offset?: number; limit?: number; side?: string; exit?: string; losing?: boolean; since?: number; until?: number; id?: number; cell?: number | null} = {},
+    ): Promise<Page<Trade>> => {
+      const filter: Record<string, unknown> = {};
+      if (input.side === "Long" || input.side === "Short") filter.side = input.side;
+      if (input.exit && input.exit !== "any") filter.exitBy = input.exit;
+      if (input.id !== undefined) filter.id = input.id;
+      if (input.losing) filter.losing = true;
+      const start = input.since ? new Date(input.since).toISOString() : undefined;
+      const end = input.until ? new Date(input.until).toISOString() : undefined;
+      const page = await readTableRaw<Record<string, unknown>>(runId, "trades", {
+        cell: input.cell,
+        start,
+        end,
+        filter,
+        cursor: input.offset ? String(input.offset) : null,
+        limit: input.limit ?? 200,
+      });
+      const rows: Trade[] = page.rows.map((r, idx) => ({
+        id: Number(r.id ?? idx + 1),
+        instrument: String(r.instrument ?? ""),
+        instrumentId: typeof r.instrumentId === "string" ? r.instrumentId : undefined,
+        nativeInstrument: String(r.instrumentId ?? r.nativeInstrument ?? r.instrument ?? ""),
+        side: String(r.side ?? "Long").toLowerCase().startsWith("s") ? "Short" : "Long",
+        entry: Number(r.entry ?? 0),
+        exit: toNum(r.exit),
+        entryPrice: Number(r.entryPrice ?? 0),
+        exitPrice: toNum(r.exitPrice),
+        exitBy: String(r.exitBy ?? r.exitReason ?? "signal"),
+        qty: Number(r.qty ?? 0),
+        pnl: toNum(r.pnl),
+        ret: toNum(r.ret ?? r.returnPct),
+        fees: toNum(r.fees),
+        spread: toNum(r.spread),
+        impact: toNum(r.impact),
+        funding: toNum(r.funding),
+        mae: toNum(r.mae),
+        mfe: toNum(r.mfe),
+        bars: toNum(r.bars),
+        days: toNum(r.days),
+      }));
+      return {...page, rows};
+    },
+
+    orders: async (runId: string, input: {offset?: number; limit?: number; status?: string; cell?: number | null} = {}): Promise<Page<Record<string, any>>> => {
+      const filter: Record<string, unknown> = {};
+      if (input.status && input.status !== "All") filter.status = input.status;
+      return readTableRaw<Record<string, any>>(runId, "orders", {
+        cell: input.cell,
+        filter,
+        cursor: input.offset ? String(input.offset) : null,
+        limit: input.limit ?? 200,
+      });
+    },
+
+    log: async (runId: string, input: {offset?: number; limit?: number; kind?: string; since?: number; cell?: number | null} = {}): Promise<Page<LogLine>> => {
+      const filter: Record<string, unknown> = {};
+      if (input.kind) filter.kind = input.kind;
+      const start = input.since ? new Date(input.since).toISOString() : undefined;
+      const page = await readTableRaw<Record<string, unknown>>(runId, "log", {
+        cell: input.cell,
+        start,
+        filter,
+        cursor: input.offset ? String(input.offset) : null,
+        limit: input.limit ?? 500,
+      });
+      return {
+        ...page,
+        rows: page.rows.map(r => ({
+          t: Number(r.t ?? r.time ?? 0),
+          instrument: typeof r.instrument === "string" ? r.instrument : null,
+          kind: String(r.kind ?? "Info"),
+          text: String(r.text ?? r.message ?? ""),
+          trade: typeof r.trade === "number" ? r.trade : undefined,
+        })),
+      };
+    },
+
+    rebalances: async (runId: string, input: {offset?: number; limit?: number; since?: number; until?: number; cell?: number | null} = {}): Promise<Page<Rebalance>> => {
+      const start = input.since ? new Date(input.since).toISOString() : undefined;
+      const end = input.until ? new Date(input.until).toISOString() : undefined;
+      const page = await readTableRaw<Record<string, unknown>>(runId, "rebalances", {
+        cell: input.cell,
+        start,
+        end,
+        cursor: input.offset ? String(input.offset) : null,
+        limit: input.limit ?? 50,
+      });
+      const parseObj = (val: unknown): Record<string, number> | null => {
+        if (val && typeof val === "object" && !Array.isArray(val)) return val as Record<string, number>;
+        if (typeof val === "string" && val.trim().startsWith("{")) {
+          try {
+            const parsed = JSON.parse(val);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, number>;
+          } catch {
+            return null;
+          }
+        }
+        return null;
+      };
+      const parseArr = <T,>(val: unknown): T[] => {
+        if (Array.isArray(val)) return val as T[];
+        if (typeof val === "string" && val.trim().startsWith("[")) {
+          try {
+            const parsed = JSON.parse(val);
+            if (Array.isArray(parsed)) return parsed as T[];
+          } catch {
+            return [];
+          }
+        }
+        return [];
+      };
+      return {
+        ...page,
+        rows: page.rows.map(r => ({
+          at: Number(r.at ?? r.time ?? 0),
+          targets: parseObj(r.targets) ?? {},
+          ranks: parseObj(r.ranks) ?? undefined,
+          values: parseObj(r.values) ?? undefined,
+          actual: parseObj(r.actual) ?? {},
+          count: Number(r.count ?? r.orderCount ?? 0),
+          unfilled: parseArr<Rebalance["unfilled"][number]>(r.unfilled),
+          skipped: typeof r.skipped === "string" ? r.skipped : null,
+          orders: parseArr<Rebalance["orders"][number]>(r.orders),
+        })),
+      };
+    },
+  };
+};
+
+export type StrategyApi = ReturnType<typeof strategyApi>;

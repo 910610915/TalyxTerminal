@@ -17,6 +17,14 @@ import {
   type WheelRangeState,
 } from "./chartViewScale";
 
+/** Reserve screen space for the first and last fill labels without shifting any bar timestamps. */
+export function researchRange(first: number, last: number, width: number) {
+  // The indicator readout also occupies the lower left of the price pane.
+  const left = Math.min(80, width * 0.12), right = Math.min(26, width * 0.08);
+  const barsPerPixel = (last - first + 1) / Math.max(1, width - left - right);
+  return { from: first - left * barsPerPixel, to: last + right * barsPerPixel };
+}
+
 /** Compute a logical range centered on `at` that preserves `range`'s width while clamping left of bar 0 and preventing
     short histories (e.g. switching 1m -> 1w) from pushing dozens of empty future bars onto the right edge. */
 export function centeredRange(
@@ -204,13 +212,15 @@ export class ChartNavigationController {
     });
   }
 
-  fitSnapshot(): void {
+  fitSnapshot(hasFills = false): void {
     this.resetPendingWheel();
     const count = this.host.getBars().time.length;
     if (count === 0) return;
     const scale = this.host.chart.timeScale();
     scale.applyOptions({ minBarSpacing: Math.min(0.05, Math.max(1, this.host.element.clientWidth / 2) / count) });
-    scale.fitContent();
+    if (!hasFills) { scale.fitContent(); return; }
+    scale.applyOptions({ fixLeftEdge: false, fixRightEdge: false });
+    scale.setVisibleLogicalRange(researchRange(0, count - 1, this.viewportWidth()));
   }
 
   isFollowing(): boolean {
@@ -537,14 +547,15 @@ export class ChartNavigationController {
   }
 
   /** Show the bars between two times (time range buttons, go to date). */
-  showTimes(from: number, to: number): void {
+  showTimes(from: number, to: number, research = false): void {
     const timeMap = this.host.getTimeMap();
     const start = timeMap.toLogical(from), end = timeMap.toLogical(to);
     if (start === null || end === null) return;
     this.resetPendingWheel();
     this.markUserDriven();
     if (this.placing) this.placing.interactive = true;
-    this.host.chart.timeScale().setVisibleLogicalRange({ from: start, to: end + 2 });
+    this.host.chart.timeScale().setVisibleLogicalRange(research
+      ? researchRange(start, end, this.viewportWidth()) : { from: start, to: end + 2 });
   }
 
   /** Sync exact visible date range across multi-chart panes without extra padding drift or echo bounce. */

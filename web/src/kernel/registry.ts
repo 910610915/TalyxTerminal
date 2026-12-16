@@ -53,6 +53,7 @@ export interface PanelShell {
   activate(ref: PanelRef): void;
   close(ref: PanelRef, options?: { force?: boolean }): Promise<void>;
   settings(section?: string): void;
+  community?(moduleId?: string | null): void;
   panelLayout?(panelId: string): PanelLayoutInfo | null;
   arrange?(input: PanelArrangeInput): void;
   saveWorkspace?(name?: string): Promise<{ snapshotId: string; workspaceId: string; name: string; savedAt: string; revision: string }>;
@@ -653,6 +654,17 @@ export class FrontendKernel {
         close: async ref => { this.panel(ref); await this.shell?.close(ref); },
       },
       settings: { open: section => { this.shell?.settings(section); } },
+      community: { open: moduleId => { ensureLive(); this.shell?.community?.(moduleId ?? null); } },
+      files: {
+        pickPath: async options => {
+          ensureLive();
+          const desktop = typeof window !== "undefined" ? window.top?.talyxDesktop : undefined;
+          if (!desktop?.pickPath) {
+            throw failure("unsupported", t("Choosing files or folders requires the TALYX desktop app."));
+          }
+          return await desktop.pickPath(options);
+        },
+      },
     };
   }
 }

@@ -40,13 +40,13 @@ describe("up colour preference", () => {
     expect(documentElement.dataset.upColor).toBe("green-up");
   });
 
-  it("changes a positive return's colour while a linked input warning keeps its state colour", async () => {
+  it("changes a positive return's colour while a state warning keeps its state colour", async () => {
     const browser = await chromium.launch();
     try {
       const page = await browser.newPage();
-      await page.setContent('<div class="tx-root"><b class="tx-up">+2%</b><div class="tx-linked-item"><span class="tx-linkedwarn">Missing input</span></div></div>');
+      await page.setContent('<div class="tx-root"><b class="tx-up">+2%</b><span class="tx-stateword" data-tone="watch">Missing input</span></div>');
       await page.addStyleTag({ content: talyxUiCss });
-      const colours = () => page.locator(".tx-up, .tx-linkedwarn").evaluateAll(nodes => nodes.map(node => getComputedStyle(node).color));
+      const colours = () => page.locator(".tx-up, .tx-stateword").evaluateAll(nodes => nodes.map(node => getComputedStyle(node).color));
       const green = await colours();
       await page.evaluate(() => { document.documentElement.dataset.upColor = "red-up"; });
       const red = await colours();

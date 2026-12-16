@@ -1,463 +1,473 @@
-"""Public inputs shared by the Quant object, run and library actions."""
-
+"""Pydantic input models for all 25 Quant public actions (strictly aligned with contracts.md)."""
 from __future__ import annotations
 
-from builtins import list as ListType
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
-from pydantic import Field
-from talyx_sdk.declare import Model
+from pydantic import BaseModel, ConfigDict, Field
 
-Id = Annotated[str, Field(min_length=1)]
-Kind = Literal["notebook", "factor", "model", "allocation", "strategy"]
-Adjustment = Literal["raw", "split", "split_dividend"]
+from vocabulary.python.types import Symbol, TaskState
 
-
-class Page(Model):
-    limit: Annotated[int, Field(ge=1, le=500)] = 25
-    """Rows per page."""
-    cursor: str | None = None
-    """The previous page's nextCursor."""
+ObjectKind = Literal["signal", "allocation", "strategy", "notebook"]
+SnapshotKind = Literal["signal", "strategy_returns", "allocation"]
+Timeframe = Literal["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
+ChartAdjustment = Literal["raw", "split", "split_dividend"]
+TableFormat = Literal["rows", "file"]
 
 
-class ObjectId(Model):
-    objectId: Id
+class _Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
 
-class RunId(Model):
-    runId: Id
+# ── Group 1: Research Objects & Folders (6) ───────────────────────────────────
 
-
-class Index(Model):
-    symbol: Id
-    """The index, e.g. ^GSPC."""
-    at: str | None = None
-    """YYYY-MM-DD: that day's members over the whole span; default each day's own members."""
-
-
-class NotebookSource(Model):
-    notebookId: Id
-    cells: Annotated[list[Id], Field(min_length=1)]
-
-
-
-class Settings(Model):
-    name: Annotated[str | None, Field(min_length=1, max_length=120)] = None
-    folder: Annotated[str | None, Field(min_length=1, max_length=120)] = None
-    """Folder name; null takes the object out of its folder."""
-    data: dict[str, Any] | None = Field(
-        None,
-        description=(
-            "Data settings. Instruments, one of: symbols ([\"AAPL\", \"binance:BTC/USDT\"], or {add, remove}),"
-            " index ({symbol: \"^GSPC\", at?}: its historical members), list (a research listId),"
-            " universe (\"code\": the code picks them; not strategies). timeframe: 1m 5m 15m 30m 1h 4h 1d."
-            " start, end: YYYY-MM-DD, both inclusive; no end = latest close. adjustment: raw, split or"
-            " split_dividend (strategy prices are fixed)."
-        ),
-    )
-    params: dict[str, Any] | None = Field(
-        None,
-        description=(
-            "Declared params by name (read_object part options lists names, ranges, units); null resets one,"
-            " params: null resets all. Standard allocation percentages end in Pct (maxWeightPct: 40 is 40%)."
-        ),
-    )
-    run: dict[str, Any] | None = Field(
-        None,
-        description=(
-            "Run settings (read_object part options): strategy capital, costs {feePct, halfSpreadBps...}, fill,"
-            " shorting, benchmark; CFD: {currency:\"USD\", executionMode:\"ticks\"|\"m1\"|\"bars\", exchange:{leverage:100,"
-            " positionMode:\"hedge\"|\"oneway\"}}; factor holding, delay; model costBps, topN; all: heldOutFrom"
-            " (YYYY-MM-DD, reserved for validate_held_out)."
-        ),
-    )
-    code: Annotated[str | None, Field(min_length=1, max_length=1_000_000)] = None
-    """The whole code file, saved as the editor saves it (a formula factor or standard model becomes code); the
-    answer's codeErrors is its check. How: platform.ai.guide quant strategy, research or mql5."""
-    formula: Annotated[str | None, Field(max_length=4000)] = None
-    """Formula factors only, e.g. -($close/Ref($close,5)-1)."""
-    libraryInputs: dict[str, Id] | None = None
-    """Pin library inputs: {<item name>: <versionId>}."""
-
-
-class NewObject(Settings):
-    kind: Kind
-    preset: (
-        Literal[
-            "ranked",
-            "rebalance",
-            "signal",
-            "breakout",
-            "crossover",
-            "factor:Momentum",
-            "factor:Reversal",
-            "factor:Volatility",
-            "factor:Residual volatility",
-            "factor:Beta",
-            "factor:Liquidity",
-            "factor:Size",
-            "model:lgb-alpha158",
-            "model:lstm-alpha360",
-            "model:ridge-styles",
-        ]
-        | None
-    ) = None
-    """Strategy presets: crossover (params fast, slow, shorts), breakout (lookback, stop_atr, trail_atr, risk,
-    shorts), ranked or signal (trade a library signal), rebalance (an allocation's weights). At most one of preset,
-    copyOf, fromRun, fromVersion, fromNotebook."""
-    copyOf: Id | None = None
-    """A strategy's objectId: copies its code and settings."""
-    fromRun: Id | None = None
-    """A factor run starts a model or strategy; a model run a strategy."""
-    cell: Annotated[int | None, Field(ge=0)] = None
-    """With fromRun: a factor sweep's cell."""
-    fromVersion: Id | None = None
-    """A library versionId for a new model, strategy, allocation or notebook."""
-    fromNotebook: NotebookSource | None = None
-
-
-class EditObject(ObjectId, Settings):
-    expectedVersion: Annotated[int | None, Field(ge=1)] = None
-    """The version read_object gave; refused with conflict if the object changed since."""
-
-
-class ListObjects(Page):
-    kind: Kind | None = None
+class ListObjects(_Input):
+    scope: Literal["workspace", "all"] = "workspace"
+    kind: ObjectKind | None = None
     folder: str | None = None
     query: str | None = None
-    """Part of the name."""
-    scope: Literal["workspace", "all"] = "workspace"
-
-
-class ReadObject(ObjectId):
-    part: Literal["summary", "options", "code", "dataDefaults", "notebook"] = "summary"
     cursor: str | None = None
-    """part code: the previous page's nextCursor."""
+    limit: int = Field(default=25, ge=1, le=200)
 
 
-class WriteAsCode(ObjectId):
-    formula: str | None = None
-    """Factor only: the formula to convert instead of the saved one."""
-
-
-class ResumeRun(RunId):
-    override: dict[str, Any] | None = None
-    """Model training only: param values for the windows still to train."""
-    epoch: Annotated[int | None, Field(ge=0)] = None
-    """Neural network only: the epoch of the saved checkpoint to continue from."""
-
-
-class CellOfRun(RunId):
-    cell: Annotated[int | None, Field(ge=0)] = None
-    """A sweep cell's number (from the sweep's result or read_run_table cells)."""
-
-
-class ApplyRun(CellOfRun):
-    expectedVersion: Annotated[int | None, Field(ge=1)] = None
-    """The object's version read_object gave; refused with conflict if it changed since."""
-
-
-class ListRuns(Page, ObjectId):
-    runKind: Literal["run", "sweep", "walkForward", "heldOut", "combine", "publish"] | None = None
-    state: str | None = None
-    """A run state, e.g. completed, failed, cancelled."""
-    starred: bool | None = None
-    batch: str | None = None
-    """A batch id: the member runs of one model or allocation batch."""
-    scope: Literal["workspace", "all"] = "workspace"
-
-
-class ReadRun(RunId):
-    instrumentId: Id | None = None
-    """chartLayer: select a run instrument."""
-    around: str | None = None
-    """chartLayer: center the price window on this ISO timestamp."""
-    includeInstruments: bool = False
-    """chartLayer: also return the instrument list and portfolio contributions for a picker."""
-    part: str = "summary"
-    """summary, or one of the parts the summary lists."""
-    compareTo: Id | Annotated[list[Id], Field(min_length=1, max_length=3)] | None = None
-    """Another run of the same kind. Strategy chartLayer also accepts up to three comparison run IDs."""
+class ReadObject(_Input):
+    objectId: str = Field(min_length=1)
+    part: Literal["summary", "options", "code", "notebook", "data_defaults", "kernel"] = "summary"
+    variableName: str | None = None
     cursor: str | None = None
-    """part code: the previous page's nextCursor."""
+    limit: int = Field(default=25, ge=1, le=200)
 
 
-class ReadRunTable(Page, RunId):
-    table: Literal[
-        "trades",
-        "orders",
-        "rebalances",
-        "daily",
-        "crossSection",
-        "windows",
-        "values",
-        "periods",
-        "cells",
-        "log",
-    ]
-    """One of the tables the run's summary lists."""
-    start: str | None = None
-    """YYYY-MM-DD, inclusive."""
-    end: str | None = None
-    """YYYY-MM-DD, inclusive."""
-    date: str | None = None
-    """YYYY-MM-DD: one day of crossSection, values or rebalances; values without it is the last test day whose
-    returns every name has realised."""
-    filter: dict[str, Any] | None = None
-    """Keys by table: trades side, exit, losing; orders status; rebalances only; cells state; log stream."""
-    format: Literal["rows", "file"] = "rows"
-    """rows: a page; file: every row as a Parquet file."""
+class FromRunRef(_Input):
+    runId: str = Field(min_length=1)
+    cell: int | None = Field(default=None, ge=0)
 
 
-class PlanPublication(RunId):
+class FromNotebookRef(_Input):
+    previewDigest: str = Field(min_length=1)
+    expectedVersion: int = Field(ge=1)
+    expectedProjectDigest: str = Field(min_length=1)
+    objectId: str = Field(min_length=1)
+    cells: list[str] | None = None
+
+
+class CreateObject(_Input):
+    kind: ObjectKind
     name: str | None = None
-    """The library item's name; default the run's object name."""
+    folder: str | None = None
+    mode: str | None = None
+    preset: str | None = None
+    copyOf: str | None = None
+    writeAsCode: bool = False
+    fromRun: FromRunRef | None = None
+    fromVersion: str | None = None
+    fromNotebook: FromNotebookRef | None = None
+    formula: str | None = None
+    code: str | None = None
+    universeCode: str | None = None
+    data: dict[str, Any] | None = None
+    params: dict[str, Any] | None = None
+    run: dict[str, Any] | None = None
+    libraryInputs: dict[str, str] | None = None
 
 
-class PublishRun(RunId):
-    name: Id
-    """The library item's name."""
-    autoUpdate: bool = True
-    """Add new values each period."""
+class UpdateObject(_Input):
+    objectId: str = Field(min_length=1)
+    expectedVersion: int | None = Field(default=None, ge=1)
+    expectedProjectDigest: str | None = Field(default=None, min_length=1)
+    name: str | None = None
+    folder: str | None = None
+    mode: str | None = None
+    formula: str | None = None
+    code: str | None = None
+    universeCode: str | None = None
+    writeAsCode: bool = False
+    data: dict[str, Any] | None = None
+    params: dict[str, Any] | None = None
+    run: dict[str, Any] | None = None
+    libraryInputs: dict[str, str | None] | None = None
 
 
-class ListLibrary(Page):
-    query: str | None = None
-    """Part of the name."""
-    kind: Literal["factor", "model", "allocation", "data"] | None = None
-    state: str | None = None
-    """An item state, or attention: the items that need a hand."""
+class DeleteObject(_Input):
+    objectId: str = Field(min_length=1)
 
 
-class LibraryItem(Model):
-    itemId: Id | None = None
-    """Give itemId or name."""
-    name: Id | None = None
-    versionId: Id | None = None
-    """The version to show; default the newest producing one."""
-    compareTo: Id | None = None
-    """Another versionId to compare with."""
+class Axis(_Input):
+    name: str = Field(min_length=1)
+    values: list[Any] | None = None
+    start: float | None = None
+    stop: float | None = None
+    step: float | None = None
 
 
-class LibraryLog(Page):
-    versionId: Id
+class WalkWindow(_Input):
+    windowType: Literal["anchored", "rolling"] = "rolling"
+    trainMonths: int = Field(ge=1)
+    testMonths: int = Field(ge=1)
+    warmupBars: int | None = Field(default=None, ge=0)
 
 
-class LibraryValues(Page):
-    name: Id | None = None
-    """The library item's name; or give versionId."""
-    version: Annotated[int | None, Field(ge=1)] = None
-    """With name: the version number; default the newest."""
-    versionId: Id | None = None
-    symbols: list[Id] | None = None
-    """Only these instruments, e.g. ["AAPL", "MSFT"]."""
-    field: str | None = None
-    """Only this field."""
-    start: str | None = None
-    """YYYY-MM-DD, inclusive."""
-    end: str | None = None
-    """YYYY-MM-DD, inclusive."""
-    asOf: str | None = None
-    """ISO time: values as they were known then; default the end of end."""
-    date: str | None = None
-    """YYYY-MM-DD: one day's cross section."""
-    order: Literal["top", "bottom", "missing"] | None = None
-    """Cross section only; default top."""
-    format: Literal["rows", "file"] = "rows"
-    """rows: a page; file: every row as a Parquet file."""
+class ValidateObject(_Input):
+    mode: Literal["formula", "code", "universe", "signal_inputs", "sweep", "walk_forward", "notebook_extract"]
+    objectId: str | None = None
+    formula: str | None = None
+    code: str | None = None
+    axes: list[Axis] | None = None
+    window: WalkWindow | None = None
+    cells: list[str] | None = None
+    targetKind: Literal["signal", "allocation", "strategy"] | None = None
 
 
-class ValueRow(Model):
-    date: str | None = None
-    """YYYY-MM-DD; or give time."""
-    time: str | None = None
-    """An ISO time with timezone."""
-    symbol: Id
-    field: Id
-    value: float
+# ── Group 2: Runs, Experiments, Analysis & Reads (6) ──────────────────────────
+
+class StartSingleRun(_Input):
+    mode: Literal["single"] = "single"
+    objectId: str = Field(min_length=1)
 
 
-class PublishValues(Model):
-    name: Id
-    """The library data item's name."""
-    kind: Literal["data"]
-    rows: Annotated[list[ValueRow], Field(min_length=1)]
-
-
-class EditVersion(Model):
-    versionId: Id
-    producing: bool | None = None
-    """false stops production, true resumes it."""
-    autoUpdate: bool | None = None
-    """Add new values each period automatically."""
-    dryRun: bool = False
-    """With producing false: show what stopping would affect, change nothing."""
-
-
-class NewResearchList(Model):
-    name: Id
-    symbols: list[Id]
-    """Market symbols, e.g. AAPL, 600519.SH, binance:BTC/USDT."""
-
-
-class EditResearchList(Model):
-    listId: Id
-    name: Id | None = None
-    symbols: list[Id] | None = None
-    """The whole new member list."""
-    add: list[Id] | None = None
-    remove: list[Id] | None = None
-
-
-class ResearchBars(Model):
-    symbols: ListType[Id] | None = None
-    """Give one of symbols, index or list."""
-    index: Index | None = None
-    list: Id | None = None
-    """A research list's name."""
-    timeframe: str
-    """1m, 5m, 15m, 30m, 1h, 4h or 1d."""
-    start: str
-    """YYYY-MM-DD, inclusive."""
-    end: str | None = None
-    """YYYY-MM-DD, inclusive; default the latest close."""
-    adjustment: Adjustment = "split_dividend"
-
-
-class Axis(Model):
-    name: Id
-    """A declared param, or a run setting the kind sweeps (see start_sweep)."""
-    values: Annotated[list[Any], Field(min_length=1, max_length=200)]
-
-
-class Sweep(ObjectId):
-    axes: Annotated[list[Axis], Field(min_length=1, max_length=8)]
+class StartSweepRun(_Input):
+    mode: Literal["sweep"]
+    objectId: str = Field(min_length=1)
+    axes: list[Axis] = Field(min_length=1)
     metric: str | None = None
-    """Strategy only: the number that ranks the cells; default sharpe."""
-    of: Id | None = None
-    """Strategy only: a completed backtest whose code and values the cells start from."""
+    ofRunId: str | None = None
 
 
-class CheckModel(ObjectId):
-    vary: Annotated[list[Axis] | None, Field(max_length=4)] = None
-    """The axes of a batch to check, as start_sweep takes them."""
-
-
-Scalar = str | bool | int | float | None
-
-
-class TableFilter(Model):
-    column: str
-    equals: Scalar
-
-
-class TablePredicate(Model):
-    column: str
-    operator: Literal["eq", "gte", "lte", "in"]
-    value: Scalar | Annotated[list[Scalar], Field(max_length=1000)]
-
-
-class TableSort(Model):
-    column: str
-    descending: bool | None = None
-
-
-class TableQuery(Model):
-    name: str
-    observation: str | None = None
-    filter: TableFilter | None = None
-    offset: Annotated[int, Field(ge=0)] | None = None
-    limit: Annotated[int, Field(ge=1, le=10_000)] | None = None
-    columns: list[str] | None = None
-    filters: Annotated[list[TablePredicate], Field(max_length=12)] | None = None
-    sort: TableSort | None = None
-
-    def args(self):
-        return self.model_dump(exclude_unset=True)
-
-
-class LibraryVersion(Model):
-    versionId: Id
-
-
-class LibraryReport(LibraryVersion):
-    part: Literal["report"] = "report"
-
-
-class LibrarySource(LibraryVersion):
-    part: Literal["source"]
-    name: Id | None = None
-    """Omit to list the source files."""
-
-
-class LibraryFile(LibraryVersion):
-    part: Literal["file"]
-    name: Id
-
-
-class LibraryTable(LibraryVersion):
-    part: Literal["table"]
-    query: TableQuery
-
-
-class ModelFigures(RunId):
-    keys: list[Id] | None = None
-    compareTo: Id | None = None
-
-
-class ModelOverlay(Model):
-    runIds: Annotated[list[Id], Field(min_length=1, max_length=4)]
-
-
-class KernelControl(ObjectId):
-    op: Literal["status", "stop", "interrupt", "restart"]
-
-
-class PackageInstall(Model):
-    op: Literal["install"]
-    environment: Literal["research"] = "research"
-
-
-class CancelInstall(Model):
-    op: Literal["cancel"]
-    environment: Literal["research", "deep"] = "research"
-
-
-class ParameterSource(ObjectId):
-    code: str
-
-
-class EstimateWalk(Sweep):
-    kind: Literal["walk"]
-    pickOn: Annotated[int, Field(ge=1, le=120)] = 12
-    trade: Annotated[int, Field(ge=1, le=60)] = 3
+class StartWalkForwardRun(_Input):
+    mode: Literal["walk_forward"]
+    objectId: str = Field(min_length=1)
+    axes: list[Axis] = Field(min_length=1)
+    windowType: Literal["anchored", "rolling"]
+    trainMonths: int = Field(ge=1)
+    testMonths: int = Field(ge=1)
+    warmupBars: int | None = Field(default=None, ge=0)
     pickBy: Literal["sharpe", "cagr", "calmar"] = "sharpe"
 
 
-class ExtractPreview(NotebookSource):
-    kind: Literal["strategy", "factor", "allocation", "model"]
+class TempSignalSpec(_Input):
+    param: str = Field(min_length=1)
+    path: str = Field(min_length=1)
+    timingRule: Literal["closeAt", "openAt"] | None = None
+    availableAtCol: str | None = None
 
 
-class SweepSelection(RunId):
-    cell: Annotated[int, Field(ge=0)]
+class StartNotebookBacktest(_Input):
+    mode: Literal["notebook_backtest"]
+    strategy: str = Field(min_length=1)
+    params: dict[str, Any] | None = None
+    tempSignal: TempSignalSpec | None = None
 
 
-class SavedCell(Model):
-    id: Id
-    type: Literal["code", "markdown", "raw"]
-    source: str
-    metadata: dict[str, Any]
-    executionCount: int | None = None
-    outputs: list[dict[str, Any]]
-    attachments: dict[str, dict[str, Any]] | None = None
+StartRun = StartSingleRun | StartSweepRun | StartWalkForwardRun | StartNotebookBacktest
 
 
-class NotebookModel(Model):
-    cells: list[SavedCell]
-    metadata: dict[str, Any]
+class AnalyzeRun(_Input):
+    runId: str = Field(min_length=1)
+    kind: Literal["lookahead", "by_year", "strategy_cost_sensitivity", "expand_cell"]
+    cell: int | None = Field(default=None, ge=0)
+    costMultiples: list[float] | None = None
+    capitals: list[float] | None = None
 
 
-class SaveNotebook(ObjectId):
-    expectedVersion: int | str
-    """Document version from read_object part notebook."""
-    notebook: NotebookModel
+class ListRuns(_Input):
+    objectId: str = Field(min_length=1)
+    scope: Literal["workspace", "all"] = "workspace"
+    runKind: Literal["single", "sweep", "walk_forward", "notebook_backtest"] | None = None
+    state: TaskState | None = None
+    starred: bool | None = None
+    batch: str | None = None
+    cursor: str | None = None
+    limit: int = Field(default=25, ge=1, le=200)
+
+
+class ReadRun(_Input):
+    runId: str = Field(min_length=1)
+    part: str = "summary"
+    cell: int | None = Field(default=None, ge=0)
+    compareTo: str | list[str] | None = None
+    chartAdjustment: ChartAdjustment | None = None
+    instrumentId: str | None = None
+    around: str | None = None
+    includeInstruments: bool = False
+    simulations: int | None = Field(default=None, ge=10, le=10000)
+    seed: int | None = None
+    costMultiples: list[float] | None = None
+    shockTarget: str | None = None
+    shockPct: float | None = None
+    cursor: str | None = None
+
+
+class ReadRunTable(_Input):
+    runId: str = Field(min_length=1)
+    table: str = Field(min_length=1)
+    cell: int | None = Field(default=None, ge=0)
+    start: str | None = None
+    end: str | None = None
+    date: str | None = None
+    filter: dict[str, Any] | None = None
+    format: TableFormat = "rows"
+    cursor: str | None = None
+    limit: int = Field(default=50, ge=1, le=500)
+
+
+class ManageRunCancel(_Input):
+    op: Literal["cancel"]
+    runId: str = Field(min_length=1)
+
+
+class ManageRunAnnotate(_Input):
+    op: Literal["annotate"]
+    runId: str = Field(min_length=1)
+    starred: bool | None = None
+    note: str | None = None
+
+
+class ManageRunApply(_Input):
+    op: Literal["apply"]
+    runId: str = Field(min_length=1)
+    expectedVersion: int | None = Field(default=None, ge=1)
+    expectedProjectDigest: str | None = Field(default=None, min_length=1)
+    cell: int | None = Field(default=None, ge=0)
+
+
+class ManageRunSaveShock(_Input):
+    op: Literal["save_shock"]
+    runId: str = Field(min_length=1)
+    shockTarget: str = Field(min_length=1)
+    shockPct: float
+
+
+class ManageRunDelete(_Input):
+    op: Literal["delete"]
+    runId: str = Field(min_length=1)
+
+
+ManageRun = ManageRunCancel | ManageRunAnnotate | ManageRunApply | ManageRunSaveShock | ManageRunDelete
+
+
+# ── Group 3: Global Immutable Snapshot Library & Import (5) ───────────────────
+
+class ReadLibrary(_Input):
+    itemId: str | None = None
+    name: str | None = None
+    versionId: str | None = None
+    kind: SnapshotKind | None = None
+    query: str | None = None
+    compareTo: str | None = None
+    part: Literal["summary", "refs", "delete_impact", "source", "report", "file", "table"] = "summary"
+    fileName: str | None = None
+    table: str | None = None
+    format: TableFormat = "rows"
+    cursor: str | None = None
+    limit: int = Field(default=25, ge=1, le=200)
+
+
+class ReadLibraryValues(_Input):
+    versionId: str | None = None
+    name: str | None = None
+    version: int | None = Field(default=None, ge=1)
+    start: str | None = None
+    end: str | None = None
+    asOf: str | None = None
+    date: str | None = None
+    order: Literal["top", "bottom", "missing"] | None = None
+    symbols: list[str] | None = None
+    field: str | None = None
+    format: TableFormat = "rows"
+    cursor: str | None = None
+    limit: int = Field(default=50, ge=1, le=500)
+
+
+class ImportColumns(_Input):
+    date: str = Field(min_length=1)
+    symbol: str | None = None
+    value: str = Field(min_length=1)
+    field: str | None = None
+    availableAt: str | None = None
+    validUntil: str | None = None
+
+
+class PreviewSnapshotImport(_Input):
+    cursor: str | None = None
+    previewId: str | None = None
+    limit: int = Field(default=50, ge=1, le=200)
+    filePath: str = Field(min_length=1)
+    kind: Literal["signal", "strategy_returns"]
+    columns: ImportColumns
+    marketHint: str | None = None
+    timingRule: Literal["closeAt", "openAt"] | None = None
+    nonTradingDay: Literal["previous_close", "error"] = "previous_close"
+    timezone: str | None = None
+    currency: str | None = None
+    calendarId: str | None = None
+    netOfCost: bool | None = None
+
+
+class PublishFromRun(_Input):
+    requestId: str | None = Field(default=None, min_length=1, max_length=128)
+    cell: int | None = Field(default=None, ge=0)
+    source: Literal["from_run"]
+    runId: str = Field(min_length=1)
+    name: str | None = None
+    itemId: str | None = None
+    note: str | None = None
+
+
+class PublishRerun(_Input):
+    requestId: str | None = Field(default=None, min_length=1, max_length=128)
+    source: Literal["rerun"]
+    itemId: str = Field(min_length=1)
+    baseVersionId: str | None = None
+    note: str | None = None
+
+
+class PublishFromPreview(_Input):
+    requestId: str | None = Field(default=None, min_length=1, max_length=128)
+    source: Literal["from_import"]
+    previewId: str = Field(min_length=1)
+    name: str | None = None
+    itemId: str | None = None
+    resolutions: dict[str, str] | None = None
+    skipUnmatched: bool = False
+    note: str | None = None
+
+
+class PublishFromFile(_Input):
+    requestId: str | None = Field(default=None, min_length=1, max_length=128)
+    source: Literal["from_import"]
+    filePath: str = Field(min_length=1)
+    kind: Literal["signal", "strategy_returns"]
+    columns: ImportColumns
+    marketHint: str | None = None
+    timingRule: Literal["closeAt", "openAt"] | None = None
+    nonTradingDay: Literal["previous_close", "error"] = "previous_close"
+    timezone: str | None = None
+    currency: str | None = None
+    calendarId: str | None = None
+    netOfCost: bool | None = None
+    name: str | None = None
+    itemId: str | None = None
+    onUnmatched: Literal["error", "skip"] = "error"
+    resolutions: dict[str, str] | None = None
+    note: str | None = None
+
+
+PublishSnapshot = PublishFromRun | PublishRerun | PublishFromPreview | PublishFromFile
+
+
+class ManageLibrarySwitchRefs(_Input):
+    op: Literal["switch_refs"]
+    fromVersionId: str = Field(min_length=1)
+    toVersionId: str = Field(min_length=1)
+    objectIds: list[str] | None = None
+
+
+class ManageLibraryDeleteVersion(_Input):
+    confirmationToken: str | None = None
+    op: Literal["delete_version"]
+    versionId: str = Field(min_length=1)
+
+
+ManageLibrary = ManageLibrarySwitchRefs | ManageLibraryDeleteVersion
+
+
+# ── Group 4: Notebook Interaction (3) ─────────────────────────────────────────
+
+class WriteCell(_Input):
+    expectedVersion: int = Field(ge=1)
+    expectedProjectDigest: str = Field(min_length=1)
+    objectId: str = Field(min_length=1)
+    op: Literal["add", "replace", "delete", "move"]
+    cellId: str | None = None
+    position: Literal["end", "start", "after"] = "end"
+    afterCellId: str | None = None
+    cellType: Literal["code", "markdown"] | None = None
+    source: str | None = None
+
+
+class RunCell(_Input):
+    objectId: str = Field(min_length=1)
+    cellId: str = Field(min_length=1)
+    timeoutSeconds: int | None = Field(default=None, ge=1, le=3600)
+
+
+class ControlNotebookKernel(_Input):
+    sessionId: str | None = None
+    executionId: str | None = None
+    objectId: str = Field(min_length=1)
+    op: Literal["interrupt", "stop", "restart"]
+
+
+# ── Group 5: Freeze Layer, Research Lists, Folders & Packages (5) ─────────────
+
+class IndexSpec(_Input):
+    symbol: str = Field(min_length=1)
+    at: str | None = None
+
+
+class FreezeResearchBars(_Input):
+    symbols: list[Symbol] | None = None
+    list_id: str | None = Field(default=None, alias="list")
+    index: IndexSpec | None = None
+    timeframe: Timeframe = "1d"
+    start: str = Field(min_length=10)
+    end: str | None = None
+    extras: list[Literal["industry", "shares", "corporate_actions", "st", "limits", "funding", "fx"]] | None = None
+
+
+class WriteResearchListCreate(_Input):
+    op: Literal["create"]
+    name: str | None = None
+    symbols: list[Symbol] | None = None
+    fromWatchlist: str | None = None
+
+
+class WriteResearchListUpdate(_Input):
+    op: Literal["update"]
+    listId: str = Field(min_length=1)
+    name: str | None = None
+    symbols: list[Symbol] | None = None
+    add: list[Symbol] | None = None
+    remove: list[Symbol] | None = None
+    fromWatchlist: str | None = None
+
+
+class WriteResearchListDelete(_Input):
+    op: Literal["delete"]
+    listId: str = Field(min_length=1)
+
+
+WriteResearchList = WriteResearchListCreate | WriteResearchListUpdate | WriteResearchListDelete
+
+
+class ManageFoldersCreate(_Input):
+    op: Literal["create"]
+    kind: ObjectKind
+    name: str = Field(min_length=1)
+
+
+class ManageFoldersRename(_Input):
+    op: Literal["rename"]
+    kind: ObjectKind
+    fromName: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+
+
+class ManageFoldersDelete(_Input):
+    op: Literal["delete"]
+    kind: ObjectKind
+    name: str = Field(min_length=1)
+
+
+ManageFolders = ManageFoldersCreate | ManageFoldersRename | ManageFoldersDelete
+
+
+class ReadResources(_Input):
+    part: Literal["presets", "common_code", "packages", "research_lists"]
+    listId: str | None = None
+    cursor: str | None = None
+    limit: int = Field(default=25, ge=1, le=200)
+
+
+class InstallPackages(_Input):
+    mode: Literal["from_common_file", "replace_requirements", "add_requirements"] = "from_common_file"
+    requirements: list[str] | None = None

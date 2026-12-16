@@ -2,7 +2,8 @@
 
 import asyncio
 from dataclasses import dataclass
-from .intel_hub import symbol, clock, Record
+
+from .intel_hub import Record, clock, symbol
 
 
 @dataclass(frozen=True)

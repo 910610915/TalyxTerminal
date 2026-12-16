@@ -14,7 +14,7 @@ export const BRICK_TYPES: readonly ChartType[] = ["renko", "kagi", "point_figure
 // ── document ─────────────────────────────────────────────────────────────
 
 export interface Pane { id: string; height: number; collapsed: boolean }
-export interface IndicatorRef { source: "builtin" | "user"; id: string }
+export interface IndicatorRef { source: "builtin" | "user" | "derived"; id: string }
 export interface PlotStyle { visible?: boolean | null; color?: string | null; lineWidth?: number | null; lineStyle?: "solid" | "dashed" | "dotted" | null }
 export type Scalar = boolean | number | string;
 export interface Indicator { id: string; definition: IndicatorRef; params: Record<string, Scalar>; paneId: string; visible: boolean; name?: string | null; styles: Record<string, PlotStyle> }
@@ -62,6 +62,8 @@ export interface Display {
   footprint?: FootprintSettings;
   /** Chart settings › Events: bottom-of-pane event badges (all on by default). */
   events?: EventMarksSettings;
+  /** Historical fills only. Applies to this chart, including any visible backtest layers. */
+  tradeMarkers?: { labels?: "en" | "zh" | "off"; size?: 1 | 1.6 | 2 };
   [key: string]: unknown;
 }
 
@@ -111,7 +113,7 @@ export type Command =
 // ── objects ──────────────────────────────────────────────────────────────
 
 export interface IndicatorInput { id: string; title: string; type: string; default: unknown; min?: number | null; max?: number | null; step?: number | null; options?: unknown[] | null; group?: string | null; tooltip?: string | null }
-export interface CatalogEntry { source: "builtin" | "user"; id: string; title: string; shortTitle: string; description: string; category: string; overlay: boolean; digest: string; inputs: IndicatorInput[]; alertConditions: string[]; visibleRange: boolean; error?: string | null; line?: number | null }
+export interface CatalogEntry { source: "builtin" | "user" | "derived"; id: string; title: string; shortTitle: string; description: string; category: string; overlay: boolean; digest: string; inputs: IndicatorInput[]; alertConditions: string[]; visibleRange: boolean; readsSignals?: boolean; codeSignalChannels?: string[]; error?: string | null; line?: number | null }
 
 export type Operand =
   | { kind: "price"; field: "close" | "open" | "high" | "low" | "hl2" | "hlc3" | "ohlc4" | "volume" }

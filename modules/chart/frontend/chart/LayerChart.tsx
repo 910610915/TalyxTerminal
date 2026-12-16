@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { TxButton, TxEmpty, TxFailure, watchTheme, type ModuleContext } from "@talyx/sdk";
+import { TxButton, TxEmpty, TxFailure, TxIcon, watchTheme, type ModuleContext } from "@talyx/sdk";
 import { createClient, type ContractTypes, type ResearchLayer } from "../../public/ts/types";
 import { ChartView, DEFAULT_WHEEL_ZOOM } from "../engine/ChartView";
 import { checkLayerSize, drawResearch, layerPanes } from "../engine/researchLayer";
@@ -26,7 +26,7 @@ function focus(view: ChartView, times: number[], time: string | undefined) {
   }
 }
 
-export function LayerChart({ ctx, layer, focusTime }: LayerProps & { ctx: ModuleContext }) {
+export function LayerChart({ ctx, layer, focusTime, showOpen = true }: LayerProps & { ctx: ModuleContext }) {
   const canvas = useRef<HTMLDivElement>(null), focused = useRef(focusTime);
   const active = useRef<{ view: ChartView; times: number[] } | null>(null);
   const [error, setError] = useState(""), [ready, setReady] = useState(false), [busy, setBusy] = useState(false);
@@ -53,7 +53,7 @@ export function LayerChart({ ctx, layer, focusTime }: LayerProps & { ctx: Module
       view.setWheelZoom(wheelZoom);
       const panes = layerPanes([{ id: "price", height: 3, collapsed: false }], [data]);
       view.layoutPanes(panes);
-      view.fitSnapshot();
+      view.fitSnapshot(data.markers.length > 0);
       let clear = drawResearch(view, [data], panes, bars.time, bars.closeTime);
       const restyle = () => { clear(); view.restyle(chartColors()); clear = drawResearch(view, [data], panes, bars.time, bars.closeTime); };
       const stopUp = watchUpColor(restyle);
@@ -76,7 +76,9 @@ export function LayerChart({ ctx, layer, focusTime }: LayerProps & { ctx: Module
     } catch (cause) { setError(message(cause)); } finally { setBusy(false); }
   }
   return <section className="chart-research" aria-label={t("Research chart")} style={{ "--chart-research-axis": `${axis}px` } as CSSProperties}>
-    <div className="chart-research-head"><TxButton size="sm" disabled={busy} onClick={() => void open()}>{t("Open in Chart")}</TxButton></div>
+    {showOpen && <div className="chart-research-head">
+      <TxButton size="sm" variant="quiet" disabled={busy} onClick={() => void open()}><TxIcon name="arrow-up-right" />{t("Open in Chart")}</TxButton>
+    </div>}
     {error && <TxFailure title={t("Chart unavailable")} message={error} />}
     {!ready && !error && <TxEmpty title={empty ? t("No bars in this period") : t("Loading chart…")} />}
     <div className="chart-research-canvas" ref={canvas} />

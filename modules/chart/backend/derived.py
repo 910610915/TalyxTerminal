@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from bisect import bisect_left
 from collections.abc import Callable
 
@@ -22,7 +23,12 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from vocabulary.identity import timeframe_nanoseconds
-from vocabulary.instruments import MarketInstrument, market_data_series
+from vocabulary.instruments import (
+    DERIVED_IDENTIFIER,
+    MarketInstrument,
+    derived_value_series,
+    market_data_series,
+)
 
 from .marketdata import Market, now_ms
 from .wire import DEFAULT_WINDOW
@@ -35,16 +41,49 @@ MAX_POINT_PAGES = 10  # backfill up to 10 pages (~100k points) for coarse timefr
 LOG = logging.getLogger(__name__)
 
 
-def _capability_label(capability: str) -> str:
+def parse_derived_suffix(suffix: str) -> tuple[str, str] | None:
+    """Parse ``@<provider>/<key>`` into ``(provider, key)``, or ``None`` if invalid."""
+    if not isinstance(suffix, str) or not suffix.startswith("@"):
+        return None
+    body = suffix[1:]
+    provider, sep, key = body.partition("/")
+    if not sep or "/" in key:
+        return None
+    if not DERIVED_IDENTIFIER.fullmatch(provider) or not DERIVED_IDENTIFIER.fullmatch(key):
+        return None
+    return provider, key
+
+
+def parse_derived_id(value: str) -> tuple[str, str] | None:
+    """Parse ``<provider>:<key>`` (Chart indicator id for ``source='derived'``) into ``(provider, key)``."""
+    if not isinstance(value, str):
+        return None
+    provider, sep, key = value.partition(":")
+    if not sep or ":" in key:
+        return None
+    if not DERIVED_IDENTIFIER.fullmatch(provider) or not DERIVED_IDENTIFIER.fullmatch(key):
+        return None
+    return provider, key
+
+
+def _capability_label(capability: str, *, provider: str | None = None, key: str | None = None) -> str:
     if capability == "open_interest":
         return t("open interest")
     if capability == "funding_rate":
         return t("funding rate")
+    if capability == "derived_value" and provider and key:
+        return f"{provider}:{key}"
     return capability
 
 
 def derived_of(symbol: str) -> tuple[str, str] | None:
-    """("OKX:BTC/USDT:USDT", "_OI") for a suffixed symbol, else None."""
+    """Return ``(base_symbol, suffix)`` for ``_OI``/``_FR``/``_MARK``/``_INDEX`` or ``@<provider>/<key>``."""
+    if "@" in symbol:
+        base, _, tail = symbol.rpartition("@")
+        suffix = f"@{tail}"
+        if parse_derived_suffix(suffix) is not None:
+            return base, suffix
+        return None
     for suffix in (*SUFFIXES, *PRICE_SUFFIXES):
         if symbol.endswith(suffix):
             return symbol[:-len(suffix)], suffix
@@ -58,10 +97,22 @@ class PointsFeed:
     status = None  # failures go to ``failed``
 
     def __init__(self, market: Market, instrument: dict, suffix: str, timeframe: str,
-                 failed: Callable[[str], None]):
-        capability, self.column, self.observes = SUFFIXES[suffix]
+                 failed: Callable[[str], None], *, derived_timeframe: str | None = None):
+        parsed = parse_derived_suffix(suffix)
         self.market, self.instrument, self.failed = market, instrument, failed
-        self.series = market_data_series(MarketInstrument.from_wire(instrument), capability).to_dict()
+        if parsed is not None:
+            provider, key = parsed
+            self.column = "value"
+            self.observes = True
+            self.series = derived_value_series(
+                MarketInstrument.from_wire(instrument),
+                provider,
+                key,
+                timeframe=derived_timeframe,
+            ).to_dict()
+        else:
+            capability, self.column, self.observes = SUFFIXES[suffix]
+            self.series = market_data_series(MarketInstrument.from_wire(instrument), capability).to_dict()
         self.grid_series = market.default_series(instrument, timeframe)
         self.length = (timeframe_nanoseconds(timeframe) or 31 * DAY * 1_000_000) // 1_000_000
         self.times: list[int] = []  # stored points, ms
@@ -113,7 +164,13 @@ class PointsFeed:
                 problem = page["fill"]["problem"]
                 self.failed(problem["message"] if problem else t(
                     "Market returned no historical {series} points for {symbol}",
-                    series=_capability_label(self.series["capability"]), symbol=self.instrument["displaySymbol"]))
+                    series=_capability_label(
+                        self.series["capability"],
+                        provider=self.series.get("provider"),
+                        key=self.series.get("key"),
+                    ),
+                    symbol=self.instrument["displaySymbol"],
+                ))
                 return
             if self.times and page.get("hasMoreBefore") and self.length >= 3_600_000:
                 await self._backfill_points()
@@ -123,7 +180,9 @@ class PointsFeed:
             await self.advance()
         elif item["type"] == "update":  # funding's (a predicted rate) only tells the time
             if self.observes and item["row"].get(self.column) is not None:
-                self.observed = (int(item["row"]["time"]) // 1_000_000, float(item["row"][self.column]))
+                fval = float(item["row"][self.column])
+                if math.isfinite(fval):
+                    self.observed = (int(item["row"]["time"]) // 1_000_000, fval)
             await self.advance()
 
     async def _backfill_points(self) -> None:
@@ -146,8 +205,10 @@ class PointsFeed:
             for raw_time, raw_val in zip(raw_times, cols.get(self.column) or [], strict=True):
                 ms = int(raw_time) // 1_000_000
                 if raw_val is not None and ms < first and (not older_times or ms > older_times[-1]):
-                    older_times.append(ms)
-                    older_values.append(float(raw_val))
+                    fval = float(raw_val)
+                    if math.isfinite(fval):
+                        older_times.append(ms)
+                        older_values.append(fval)
             if not older_times:
                 break
             self.times[:0] = older_times
@@ -161,8 +222,10 @@ class PointsFeed:
         for time, value in zip(columns["time"], columns[self.column], strict=True):
             time = int(time) // 1_000_000
             if value is not None and (not self.times or time > self.times[-1]):
-                self.times.append(time)
-                self.values.append(float(value))
+                fval = float(value)
+                if math.isfinite(fval):
+                    self.times.append(time)
+                    self.values.append(fval)
 
     # ── bars ──
 

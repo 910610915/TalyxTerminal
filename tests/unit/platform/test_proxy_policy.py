@@ -653,3 +653,70 @@ def test_host_apply_network_policy_broadcasts_invalid_config_for_module_fail_clo
     assert sdk_network.proxy_fingerprint()[0] == "error"
     with pytest.raises(sdk_network.NetworkConfigurationError):
         sdk_network.system_route("https://example.com")
+
+
+def test_system_connector_domain_proxy_localhost_bypasses_target_ip_validator():
+    """Domain-based local proxy (http://localhost:<port>) resolves via proxy resolver without triggering
+    _PublicOnlyResolver or _GitHubSafeResolver, while direct resolution of localhost remains blocked."""
+    from aiohttp import web
+
+    from host.module_packages import _GitHubSafeResolver
+
+    async def scenario():
+        seen_proxies: list[str] = []
+
+        async def proxy_handler(request: web.Request):
+            seen_proxies.append(str(request.url))
+            return web.Response(status=200, text="via-localhost-proxy")
+
+        proxy_app = web.Application()
+        proxy_app.router.add_route("*", "/{tail:.*}", proxy_handler)
+        runner = web.AppRunner(proxy_app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        proxy_port = site._server.sockets[0].getsockname()[1]
+
+        try:
+            # 1. SystemConnector(public_only=True) through http://localhost:<port> succeeds for public domain
+            class _PublicTargetResolver:
+                async def resolve(self, host, port=0, family=0):
+                    if host == "localhost":
+                        raise sdk_network.PublicTargetError("Should never validate proxy host as target")
+                    return [{"host": "93.184.216.34", "port": port, "hostname": host, "family": 2, "proto": 6, "flags": 0}]
+
+                async def close(self):
+                    return None
+
+            conn_pub = sdk_network.SystemConnector(
+                public_only=True,
+                resolver=_PublicTargetResolver(),
+                use_dns_cache=False,
+                route_resolver=lambda _u: sdk_network.ProxyRoute(proxy=f"http://localhost:{proxy_port}"),
+            )
+            async with sdk_network.aiohttp.ClientSession(connector=conn_pub, trust_env=False) as session:
+                async with session.get("http://example.com/hello") as resp:
+                    assert resp.status == 200
+                    assert await resp.text() == "via-localhost-proxy"
+
+            # 2. _GitHubSafeResolver + SystemConnector(proxy_remote_dns=True) through http://localhost:<port> succeeds
+            conn_gh = sdk_network.SystemConnector(
+                public_only=False,
+                proxy_remote_dns=True,
+                resolver=_GitHubSafeResolver(),
+                use_dns_cache=False,
+                route_resolver=lambda _u: sdk_network.ProxyRoute(proxy=f"http://localhost:{proxy_port}"),
+            )
+            async with sdk_network.aiohttp.ClientSession(connector=conn_gh, trust_env=False) as session:
+                async with session.get("http://api.github.com/repos/a/b") as resp:
+                    assert resp.status == 200
+                    assert await resp.text() == "via-localhost-proxy"
+
+            # 3. Direct resolution of localhost on _GitHubSafeResolver is still blocked!
+            with pytest.raises(sdk_network.PublicTargetError):
+                await _GitHubSafeResolver().resolve("localhost", 443)
+            assert len(seen_proxies) == 2
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(scenario())

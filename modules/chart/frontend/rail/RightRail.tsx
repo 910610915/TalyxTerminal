@@ -1,7 +1,9 @@
+import { requestPanelBack, usePanelBack } from "@talyx/sdk";
 import { t } from "../i18n";
 /* TradingView's right side: an icon bar (watchlist, alerts, object tree and data window) and the panel it opens, which
    can be closed from its icon and dragged wider on its edge. */
-import type { ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { ChartPaneTrail } from "./paneTrail";
 import { TxButton, TxIconButton, TxSplit, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import { ChartGlyph } from "../chart/icons";
 import { useInstrumentCapabilities } from "../chart/capabilities";
@@ -37,8 +39,21 @@ export function RightRail({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
   const instrumentId = useStore(state => activeChartId ? state.charts[activeChartId]?.chart?.document.instrument.instrumentId : undefined);
   const caps = useInstrumentCapabilities(ctx, instrumentId);
   const domDisabled = caps.loaded && !caps.liveOrderBook;
+  const bottom = useStore(state => state.ui[panelId]?.bottomPanel);
+  const trail = useRef(new ChartPaneTrail());
+  useLayoutEffect(() => {
+    trail.current.visit({rightPanel: panel, dom, bottomPanel: bottom});
+  }, [panel, dom, bottom]);
+  const back = () => {
+    const patch = trail.current.back();
+    if (!patch) return false;
+    setUi(panelId, patch);
+    return true;
+  };
+  usePanelBack(ctx, back);
   const domTip = domDisabled ? t("No live order book for this instrument") : t("DOM ladder");
   return <div className="chart-rail" role="toolbar" aria-label={t("Side panels")} aria-orientation="vertical">
+    {(panel || dom || bottom) && <TxIconButton variant="tool" icon="arrow-left" label={t("Back")} onClick={() => requestPanelBack(ctx)} />}
     {panels.map(item => <TxTooltip key={item.id} label={item.label}>
       <TxIconButton variant="tool" icon={item.icon} label={item.label} aria-pressed={panel === item.id}
         onClick={() => setUi(panelId, { rightPanel: panel === item.id ? null : item.id })} />

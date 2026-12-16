@@ -128,8 +128,9 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
   it("Chart styles do not swallow pointer events on pure-text OHLC legend children and keep PricePlus on the axis", () => {
     expect(chartStyles).not.toContain(".chart-legend-row > * { pointer-events: auto; }");
     expect(chartStyles).toContain(".chart-legend-row :is(button, a, .chart-legend-actions) { pointer-events: auto; }");
-    expect(chartStyles).toContain(".chart-price-plus { position: absolute; z-index: 3; transform: translate(35%, -50%);");
-    expect(chartStyles).toContain('.chart-price-plus[data-side="left"] { transform: translate(-35%, -50%); }');
+    expect(chartStyles).toContain(".chart-price-plus { position: absolute; top: 0; z-index: 3; will-change: transform; transform: translate3d(35%, -50%, 0);");
+    expect(chartStyles).toContain('.chart-price-plus[data-side="left"] { transform: translate3d(-35%, -50%, 0); }');
+    expect(chartStyles).not.toContain("backdrop-filter: blur(4px)");
   });
 
   it("crosshairPriceKey matches same instrument across timeframes and separates differing symbols, priceBasis, or adjustment", () => {
@@ -251,6 +252,50 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     dispatch.jumpToLatest("h1");
     expect(anchorA).toHaveBeenCalledTimes(3);
     expect(anchorB).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces burst crosshair sync calls to once per animation frame and cancels cleanly on dispose", () => {
+    const syncCrossA = vi.fn();
+    const syncCrossB = vi.fn();
+    const bindings = new Map<string, SyncableBinding>([
+      ["c1", { view: null, syncCrosshair: syncCrossA, syncTimeTo: vi.fn(), anchorToLatest: vi.fn() }],
+      ["c2", { view: null, syncCrosshair: syncCrossB, syncTimeTo: vi.fn(), anchorToLatest: vi.fn() }],
+    ]);
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancel = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextId++;
+      rafQueue.set(id, cb);
+      return id;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      rafQueue.delete(id);
+    }) as typeof cancelAnimationFrame;
+    try {
+      const sync: SyncOptions = { symbol: false, interval: false, crosshair: true, time: false, dateRange: false };
+      const dispatch = createLayoutSyncDispatcher(bindings, () => sync);
+      dispatch.crosshair("c1", { time: 1000, price: 10, priceKey: "k" });
+      dispatch.crosshair("c1", { time: 2000, price: 20, priceKey: "k" });
+      dispatch.crosshair("c1", { time: 3000, price: 30, priceKey: "k" });
+      expect(syncCrossB).not.toHaveBeenCalled();
+      expect(rafQueue.size).toBe(1);
+      const [[id, cb]] = [...rafQueue.entries()];
+      rafQueue.delete(id);
+      cb(16);
+      expect(syncCrossB).toHaveBeenCalledTimes(1);
+      expect(syncCrossB).toHaveBeenCalledWith({ time: 3000, price: 30, priceKey: "k" });
+      expect(syncCrossA).not.toHaveBeenCalled();
+
+      dispatch.crosshair("c1", { time: 4000, price: 40, priceKey: "k" });
+      expect(rafQueue.size).toBe(1);
+      dispatch.dispose();
+      expect(rafQueue.size).toBe(0);
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancel;
+    }
   });
 
   it("ChartView.timeAtClient resolves plot and bottom time scale clicks while rejecting price scales, separators, and empty bars", () => {

@@ -59,8 +59,12 @@ class MarketClient:
         return await self.ctx.call("market.read_coverage", input, workspace=workspace)
 
     async def read_data(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Candles (data "bars", the default) or a crypto series of one or many instruments, or of an index's members, Returns the result."""
+        """Candles (data "bars", the default), a derived_value metric (with provider and key; symbols optional for global Returns the result."""
         return await self.ctx.call("market.read_data", input, workspace=workspace)
+
+    async def read_derived_catalog(self, input: dict, *, workspace: str | None = None) -> Any:
+        """List available derived_value (custom external numeric series) metrics from enabled sources. When instrumentId Returns the result."""
+        return await self.ctx.call("market.read_derived_catalog", input, workspace=workspace)
 
     async def read_event_body(self, input: dict, *, workspace: str | None = None) -> Any:
         """Fetch full text of an announcement, filing, or news item on demand (bounded local LRU cache). Returns the result."""
@@ -74,6 +78,14 @@ class MarketClient:
         """Build footprint cluster bars (price levels, buy/sell volume, POC, Delta, diagonal imbalances and continuous Returns the result."""
         return await self.ctx.call("market.read_footprint", input, workspace=workspace)
 
+    async def read_fundamentals(self, input: dict, *, workspace: str | None = None) -> Any:
+        """A-share fundamentals, latest eight periods. For replay supply timezone-aware asOf (offline only). Returns the result."""
+        return await self.ctx.call("market.read_fundamentals", input, workspace=workspace)
+
+    async def read_fundamentals_archive(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Freeze local statement revisions without network access. Pin through across pages. Returns the result."""
+        return await self.ctx.call("market.read_fundamentals_archive", input, workspace=workspace)
+
     async def read_intelligence(self, input: dict, *, workspace: str | None = None) -> Any:
         """Read shared A-share market intelligence: sector movers, attention, news and daily main flows. Returns the result."""
         return await self.ctx.call("market.read_intelligence", input, workspace=workspace)
@@ -81,6 +93,14 @@ class MarketClient:
     async def read_intelligence_archive(self, input: dict, *, workspace: str | None = None) -> Any:
         """Page through local, versioned stock observations for reproducible research. Pin through across pages. Returns the result."""
         return await self.ctx.call("market.read_intelligence_archive", input, workspace=workspace)
+
+    async def read_intelligence_page(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read one compact stock feed newest first. Prefer this for AI calls. Use nextCursor Returns the result."""
+        return await self.ctx.call("market.read_intelligence_page", input, workspace=workspace)
+
+    async def read_monitor_snapshot(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read one A-share watch snapshot without subscribing. Quote in CNY, asOf and recent alert Returns the result."""
+        return await self.ctx.call("market.read_monitor_snapshot", input, workspace=workspace)
 
     async def read_option_chain(self, input: dict, *, workspace: str | None = None) -> Any:
         """The listed options on an underlying with their quotes, a page at a time, and the available expiries; expiry Returns the result."""

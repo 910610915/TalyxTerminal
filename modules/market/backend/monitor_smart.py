@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from statistics import median
-import math
+
 from vocabulary.quality import candle_fields
 
 GRID = tuple(f"{i // 60:02}:{i % 60:02}" for i in (*range(571, 691), *range(781, 898)))

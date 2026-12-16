@@ -42,7 +42,7 @@ TalyxTerminal 不是一個大而全的應用程式，而是一層很薄的平台
 
 <p align="center"><img src="../../.github/assets/screenshot-community.png" alt="Community"></p>
 
-設計細節見 [docs/architecture.md](../architecture.md)（英文）。
+設計細節見 [docs/architecture.md](../architecture.md)（英文）；開發第三方模組或資料來源請見 [模組開發指南](../developer-guide.md)（英文）。
 
 ## 官方模組
 
@@ -51,11 +51,10 @@ TalyxTerminal 不是一個大而全的應用程式，而是一層很薄的平台
 - 指標就是 Python：Pine 能表達的都能寫，還能用 scikit-learn、PyTorch 這類函式庫，把機器學習模型直接畫到圖上
 - 訂單流足跡圖（Footprint）、流動性熱力圖與盤口深度（DOM），以及圖上財報、總經與新聞標記；價格、指標與畫線警示；K 線回放；依指標條件篩選一組商品
 
-**[Quant](../../modules/quant/README.md)：量化研究與回測。** 從一個想法走到一個信得過的策略，全程都在這裡。
-- 因子：寫一行公式，幾秒內看到 IC、分組報酬與週轉率
-- 模型：用機器學習把因子組合成訊號，以滾動前推的方式訓練與檢驗
-- 回測使用 Nautilus 引擎，計入手續費、價差、衝擊、借券與資金費率，並支援 MetaTrader 5 三檔 CFD 合約回測（K 線、1 分鐘線、真實 Tick）；結果是一份完整報告：淨值與回撤、危機時段、風格歸因、成本與容量
-- 投資組合配置、筆記本，以及一個資料庫：發布研究結果並持續更新，供策略使用
+**[Quant](../../modules/quant/README.md)：量化研究與回測。** 從一個想法走到一個信得過的策略，全部執行在統一的 Python 3.13 環境中。
+- 訊號研究：支援一行公式、多因子合成、表格機器學習模型（LightGBM、XGBoost、CatBoost、scikit-learn）或自訂 Python，幾秒內檢視 Rank IC、ICIR、分組報酬與模擬多空組合
+- 策略回測：以 K 線模擬下單與帳戶，計入手續費、印花稅、價差、借券與資金費率，支援參數掃描、滾動驗證、未來資料檢查，以及包含淨值、回撤、危機時段、風格歸因、成本與容量的完整報告
+- 資產配置（14 種內建方法或自訂 Python）、Python 筆記本，以及版本化快照資料庫，供下游研究與策略複用
 
 <p align="center"><img src="../../.github/assets/screenshot-quant-results.png" alt="Quant 策略結果"></p>
 
@@ -73,7 +72,11 @@ TalyxTerminal 不是一個大而全的應用程式，而是一層很薄的平台
 
 <p align="center"><img src="../../.github/assets/screenshot-market.png" alt="Market 美股總覽與標普 500 熱力雲圖"></p>
 
-**[Developer](../../modules/developer/README.md)：寫模組與指標的地方。** 程式碼、文件與範例放在一起，可以在 VS Code 裡設中斷點除錯。
+**[Developer](../../modules/developer/README.md)：寫模組與指標的地方。** 程式碼、文件與範例放在一起，支援免 Node 的 Python 模組熱重載與 VS Code 中斷點除錯。詳見 [模組開發指南](../developer-guide.md)（英文）。
+
+## 社群模組
+
+社群開發者編寫的模組與官方模組使用完全相同的公開契約。查看全部社群模組與作者，或提交你的模組：[docs/community-modules.md](../community-modules.md)。
 
 ## 使用指南
 
@@ -89,7 +92,7 @@ npm --prefix web ci
 .\.venv\Scripts\python.exe -m host.desktop
 ```
 
-目前支援 Windows x64。完整的安裝步驟（包括 Quant 的執行元件）見 [docs/development.md](../development.md)（英文）。
+目前支援 Windows x64。完整的原始碼環境設定見 [docs/development.md](../development.md)（英文），第三方模組開發見 [docs/developer-guide.md](../developer-guide.md)（英文）。
 
 ## 資料從哪裡來
 
@@ -124,6 +127,6 @@ USDT 只能走 TRC20（波場）網路。從其他網路轉入無法找回。
 
 ## 授權與致謝
 
-TalyxTerminal 以 [Apache-2.0](../../LICENSE) 授權發布。它建立在許多開源專案之上，包括 TradingView Lightweight Charts、NautilusTrader、Qlib 與 PyneCore，詳見 [NOTICE](../../NOTICE)。
+TalyxTerminal 以 [Apache-2.0](../../LICENSE) 授權發布。它建立在許多開源專案之上，包括 TradingView Lightweight Charts、PyneCore、skfolio 與 LightGBM，詳見 [NOTICE](../../NOTICE)。
 
 TalyxTerminal 不構成投資建議。

@@ -661,6 +661,7 @@ def test_baostock_eof_leaves_the_read_loop_and_reconnects(monkeypatch):
 
 def test_repeat_panel_update_uses_published_sessions_and_joins_inflight_plan(tmp_path, monkeypatch):
     from types import SimpleNamespace
+
     from modules.market.backend import data, jobs
     from modules.market.backend.common import DAY_NS
 

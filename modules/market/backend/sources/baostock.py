@@ -312,7 +312,7 @@ class BaostockSource(Source):
             if stop <= start:
                 return empty_history("source_has_none")
             chunk_end = min(stop, start + _DAILY_SPAN)
-            fields = "date,open,high,low,close,volume,tradestatus"
+            fields = "date,open,high,low,close,volume,amount,tradestatus"
             _f, rows = await self.client.query("query_history_k_data_plus", code, fields, _date_text(start),
                                                _date_text(chunk_end - 1), "d", "3")
             rows = [r for r in rows if len(r) >= 7 and r[-1] == "1" and r[4]]
@@ -327,7 +327,7 @@ class BaostockSource(Source):
             return empty_history("source_has_none")
         begin = max(start, first)
         chunk_end = min(stop, begin + _MINUTE_SPAN)
-        fields = "date,time,open,high,low,close,volume"
+        fields = "date,time,open,high,low,close,volume,amount"
         _f, rows = await self.client.query("query_history_k_data_plus", code, fields, _date_text(begin),
                                            _date_text(chunk_end - 1), _FREQUENCY[timeframe], "3")
         columns = bars.window(self._minutes(rows, timeframe), begin, chunk_end)
@@ -362,6 +362,10 @@ class BaostockSource(Source):
         columns = {"time": close_times - step, "close_time": close_times}
         for index, name in enumerate(("open", "high", "low", "close", "volume"), start=2):
             columns[name] = _float([r[index] for r in rows])
+        if all(len(r) >= 8 for r in rows):
+            turnover = _float([r[7] for r in rows])
+            if not np.isnan(turnover).all():
+                columns["turnover"] = turnover
         columns = bars.sort_unique(columns)
         return bars.take(columns, columns["close_time"] <= now_ns())
 

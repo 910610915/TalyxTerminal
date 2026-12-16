@@ -88,7 +88,11 @@ class QuantReviews:
     async def read_summary(self, workspace, run_id):
         receipt = await self.agent.ai_call({"workspaceId": workspace, "conversationId": None},
                                            "quant.read_run", {"runId": run_id})
-        return receipt["result"]
+        result = receipt["result"]
+        if result.get("objectKind"):
+            return {**result, "objectName": result.get("name"), "numbers": result.get("metrics"),
+                    "kind": "factor" if result["objectKind"] == "signal" else result["objectKind"]}
+        return result
 
     async def manual(self, workspace, run_id):
         with self.store.transaction():
@@ -179,7 +183,6 @@ class QuantReviews:
             text += "\n量化指标以本次运行记录为准，列明缺失指标。\n" + STOCK_RESEARCH_GUIDE
         chat_id = self.store.create(workspace, title=title, model=model)["id"]
         self.link_chat(workspace, run_id, chat_id)
-        self.store.update(chat_id, workspace, {"permission": "read_only"})
         turn = self.store.new_turn(chat_id, workspace, text)
         self.agent.record_user(turn)
         try:

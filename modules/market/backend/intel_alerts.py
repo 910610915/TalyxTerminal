@@ -1,19 +1,21 @@
 """V2.3. Best-effort context, with no writes to notification or signal state."""
 import asyncio
 import json
-from pathlib import Path
-from collections import deque
-from datetime import datetime, timezone, timedelta
 import logging
 import math
 import re
-from statistics import median
 import time
+from collections import deque
+from datetime import timedelta, timezone
+from pathlib import Path
+from statistics import median
 from urllib.parse import urlsplit
-from vocabulary.intel_events import group, compact, TAPE, date
+
 from vocabulary.intel_cards import cluster
-from .monitor_smart import GRID, move
+from vocabulary.intel_events import TAPE, compact, date, group
+
 from .monitor_references import References
+from .monitor_smart import GRID, move
 
 LOG = logging.getLogger(__name__)
 CN = timezone(timedelta(hours=8))
@@ -353,7 +355,8 @@ def describe(hub, code, now, names, changes, industries):
                                               reason="行业关键词匹配，适用性待核实",url=safe_link(r.get("url"))))
                             break
                 except Exception:
-                    pass
+                    missing.append(source)
+                    LOG.debug("Optional sector feed unavailable: %s", feed, exc_info=True)
     except Exception:
         missing.append("信息差")
     items=[]

@@ -196,7 +196,7 @@ export function EventsReaderPane({
                   <span>·</span>
                   <a
                     className="mkb-ev2-sym"
-                    onClick={() => { onOpenSymbol(reader.event); onCloseReader(); }}
+                    onClick={() => onOpenSymbol(reader.event)}
                   >
                     <b>{reader.event.symbol}</b>
                   </a>
@@ -213,7 +213,7 @@ export function EventsReaderPane({
                   </a>
                 ) : null;
               })()}
-              <TxIconButton size="sm" icon="close" label={t("Close")} onClick={onCloseReader} />
+              <TxIconButton size="sm" icon="arrow-left" label={t("Back")} onClick={onCloseReader} />
             </div>
           </div>
           <div className="mkb-ev2-reader-body">

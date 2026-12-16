@@ -17,7 +17,6 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from .context import CURRENT_USAGE
-from .rates import ExchangeRates
 
 UNLIMITED = "unlimited"  # A budget policy value, never a monetary amount.
 CURRENCY_CODE = re.compile(r"^[A-Z]{3}$")
@@ -103,6 +102,8 @@ class UsageLedger:
             "timezone": timezone_name, "monthlyLimit": None, "currency": "USD"}),))
         self.db.commit()
         self.lock = threading.RLock()
+        from .rates import ExchangeRates
+
         self.rates = ExchangeRates(path.with_name("exchange_rates.json"))
 
     def configure_group(self, group_id, workspace_id, *, monthly_limit, expected_version=0, currency=None):
@@ -125,6 +126,26 @@ class UsageLedger:
         """A deleted bot's budget, or every bot budget of a deleted workspace."""
         with self.lock, self.db:
             self.db.execute("DELETE FROM group_budgets WHERE workspace_id=? AND (? IS NULL OR id=?)", (workspace_id, group_id, group_id))
+
+    def ensure_group_budgets(self, groups) -> int:
+        """Idempotently create UNLIMITED budget rows for bots missing from ``group_budgets``."""
+        pairs = [
+            (gid, ws_id)
+            for gid, ws_id in groups
+            if isinstance(gid, str) and gid and isinstance(ws_id, str)
+        ]
+        if not pairs:
+            return 0
+        with self.lock, self.db:
+            currency = self.settings()["currency"]
+            inserted = 0
+            for gid, ws_id in pairs:
+                cur = self.db.execute(
+                    "INSERT OR IGNORE INTO group_budgets VALUES (?,?,?,?,1,NULL,NULL)",
+                    (gid, ws_id, UNLIMITED, currency),
+                )
+                inserted += cur.rowcount
+            return inserted
 
     def run_costs(self, group_id, month):
         """A bot's priced runs in a month: by work run, its tokens and known amounts in each billing currency, plus any unpriced usage."""
@@ -200,6 +221,51 @@ class UsageLedger:
     def settings(self):
         with self.lock:
             return json.loads(self.db.execute("SELECT value FROM settings WHERE id=1").fetchone()[0])
+
+    def paused_groups(self) -> set[tuple[str, str]]:
+        """Return ``(workspace_id, group_id)`` pairs currently paused by the monthly budget."""
+        with self.lock:
+            month = self._month(time.time())
+            rows = self.db.execute(
+                "SELECT workspace_id, id FROM group_budgets WHERE paused_month=?",
+                (month,),
+            ).fetchall()
+            return {(row["workspace_id"], row["id"]) for row in rows}
+
+    def consume_rolled_over_groups(self, workspace_id: str | None = None) -> list[tuple[str, str]]:
+        """Clear stale ``paused_month`` flags from previous months and return rolled-over ``(workspace_id, group_id)`` pairs."""
+        with self.lock, self.db:
+            month = self._month(time.time())
+            if workspace_id is not None:
+                rows = self.db.execute(
+                    "SELECT workspace_id, id FROM group_budgets "
+                    "WHERE workspace_id=? AND paused_month IS NOT NULL AND paused_month!=?",
+                    (workspace_id, month),
+                ).fetchall()
+            else:
+                rows = self.db.execute(
+                    "SELECT workspace_id, id FROM group_budgets "
+                    "WHERE paused_month IS NOT NULL AND paused_month!=?",
+                    (month,),
+                ).fetchall()
+            if not rows:
+                return []
+            self.db.executemany(
+                "UPDATE group_budgets SET paused_month=NULL,reason=NULL WHERE id=?",
+                [(row["id"],) for row in rows],
+            )
+            return [(row["workspace_id"], row["id"]) for row in rows]
+
+    def consume_rolled_over_group(self, group_id: str) -> bool:
+        """Clear a single group's stale ``paused_month`` from a previous month and report whether it rolled over."""
+        with self.lock, self.db:
+            month = self._month(time.time())
+            cur = self.db.execute(
+                "UPDATE group_budgets SET paused_month=NULL,reason=NULL "
+                "WHERE id=? AND paused_month IS NOT NULL AND paused_month!=?",
+                (group_id, month),
+            )
+            return cur.rowcount > 0
 
     def resume_group(self, group_id):
         """Clear a group's budget pause when current spending is below both global and group limits."""

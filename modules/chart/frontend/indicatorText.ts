@@ -1,6 +1,6 @@
 /* Built-in indicator metadata is also executable Pine source. Localize its labels for the chart
    without changing script digests, user indicators, or the ids used in commands and plot settings. */
-import type { CatalogEntry, IndicatorInput } from "./wire";
+import type { CatalogEntry, IndicatorInput, Indicator, IndicatorRef, Scalar } from "./wire";
 import { t } from "./i18n";
 
 const builtins: Record<string, { title: string; description: string; daily: string }> = {
@@ -96,6 +96,7 @@ const builtins: Record<string, { title: string; description: string; daily: stri
   "delta": { title: t("Delta"), description: t("Per-bar order-flow delta (buy volume minus sell volume)."), daily: t("Positive daily delta means buyer-initiated volume exceeded seller-initiated volume.") },
   "footprint": { title: t("Volume footprint"), description: t("Volume footprint stacked imbalance alert source."), daily: t("Inspect price levels within a daily bar for clusters of buy or sell imbalance.") },
   "liquidity_heatmap": { title: t("Liquidity heatmap"), description: t("Resting order-book depth painted behind candles from recorded snapshots."), daily: t("Compare the daily price range with areas of concentrated recorded resting orders.") },
+  "external_signals": { title: t("External Signal Markers"), description: t("Plot external webhook, WebSocket, and SSE signals as chart labels with hover tooltips."), daily: t("Check the channel and event time before interpreting signals on a daily chart.") },
 };
 
 const labels: Record<string, string> = {
@@ -216,6 +217,16 @@ const labels: Record<string, string> = {
   "Vol": t("Vol"),
   "Volatility": t("Volatility"),
   "Volume": t("Volume"),
+  "Bearish color": t("Bearish color"),
+  "Bullish color": t("Bullish color"),
+  "External Signal Markers": t("External Signal Markers"),
+  "Neutral color": t("Neutral color"),
+  "Show labels": t("Show labels"),
+  "Signal channel": t("Signal channel"),
+  "Signals": t("Signals"),
+  "Symbol match": t("Symbol match"),
+  "loose": t("Loose"),
+  "strict": t("Strict"),
   "Zero": t("Zero"),
   "Zero Line": t("Zero Line"),
   "accumulation_distribution": t("accumulation_distribution"),
@@ -304,6 +315,28 @@ export function indicatorGuide(entry: CatalogEntry): string | undefined {
     `${t("Default parameters")} · ${parameters.join(" · ") || t("No calculation parameters")}`,
     `${t("On a daily chart")} · ${guide.daily}`,
   ].join("\n");
+}
+
+export function derivedOperandLabel(definition: IndicatorRef, params?: Record<string, Scalar>): string {
+  const label = params?.label;
+  return typeof label === "string" && label.trim() ? label : definition.id;
+}
+
+export function indicatorDisplayName(indicator: Indicator, definition?: CatalogEntry): string {
+  if (indicator.name) return indicator.name;
+  if (indicator.definition.source === "derived") {
+    const label = indicator.params.label;
+    if (typeof label === "string" && label.trim()) return label;
+    return definition?.shortTitle ?? indicator.definition.id;
+  }
+  return indicatorLabel(indicator.definition.source, definition?.shortTitle ?? indicator.definition.id);
+}
+
+export function derivedStyleLabel(style: string): string {
+  if (style === "line") return t("Line");
+  if (style === "histogram") return t("Histogram");
+  if (style === "area") return t("Area");
+  return style;
 }
 
 export function displayIndicator(entry: CatalogEntry): CatalogEntry {

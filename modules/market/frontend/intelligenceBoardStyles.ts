@@ -51,12 +51,12 @@ export const intelligenceBoardStyles = `
 .mf-news-grid,.mf-buy-grid,.mf-flow-summary,.mf-content .mi-news-detail {grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);align-items:start}
 .mf-flow-summary,.mf-buy-grid {align-items:stretch}
 .mi-board .mf-card,.mf-content .mi-news-detail>section {padding:clamp(16px,1.8cqw,28px);border:1px solid var(--tx-line);border-radius:12px;background:var(--tx-panel)}
-.mi-board .mf-focus {background:radial-gradient(ellipse at top right,color-mix(in srgb,var(--tx-ember) 9%,transparent),transparent 64%),var(--tx-panel)}
+.mi-board .mf-focus {background:radial-gradient(ellipse at top right,color-mix(in srgb,var(--tx-ember) 9%,var(--tx-panel)),transparent 64%),var(--tx-panel)}
 .mf-card h2 {margin:5px 0 16px;font-size:clamp(17px,1.6cqw,23px);line-height:1.35}
 .mf-card p,.mf-muted {line-height:1.65;color:var(--tx-text-2)}
-.mf-orbit {display:flex;align-items:center;gap:clamp(8px,1cqw,18px);overflow-x:auto;padding:5px 2px 12px;scrollbar-width:thin}
+.mf-orbit {display:flex;align-items:center;gap:clamp(8px,1cqw,18px);overflow-x:auto;padding:5px 2px 12px;}
 .mf-orbit button {flex:0 0 clamp(100px,8.9cqw,154px);aspect-ratio:1;display:grid;align-content:center;justify-items:center;gap:6px;border-radius:50%;padding:8px;
-  color:var(--tx-text);font:inherit;text-align:center;border:1px solid var(--tx-line);cursor:pointer;background:radial-gradient(ellipse at 35% 20%,color-mix(in srgb,#b88498 16%,var(--tx-panel)),var(--tx-panel) 75%)}
+  color:var(--tx-text);font:inherit;text-align:center;border:1px solid var(--tx-line);cursor:pointer;background:radial-gradient(ellipse at 35% 20%,color-mix(in srgb,var(--tx-user-palette-6) 16%,var(--tx-panel)),var(--tx-panel) 75%)}
 .mf-orbit button span {font-weight:600;line-height:1.35;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .mf-orbit button[aria-pressed=true] {border-color:var(--tx-ember);background:radial-gradient(ellipse at 35% 15%,color-mix(in srgb,var(--tx-ember) 32%,var(--tx-panel)),var(--tx-panel) 90%)}
 .mf-orbit button:hover,.mf-filters button:hover,.mf-cluster>button:hover .mf-bubble {border-color:var(--tx-ember)}
@@ -71,7 +71,7 @@ export const intelligenceBoardStyles = `
 .mf-filters button i {position:absolute;bottom:0;left:0;height:3px;background:var(--tx-ember);opacity:.6}.mf-filters b {font-size:24px}.mf-filters b small {font-size:12px}
 .mi-board .mf-cluster {display:flex;align-items:center;justify-content:center;gap:8px;min-height:140px;margin:0}
 .mi-board .mf-cluster>button {display:flex;flex-basis:0;min-width:0;flex-direction:column;align-items:center;justify-content:center;text-align:center;background:none;border:none;padding:2px;gap:8px}
-.mf-cluster .mf-bubble {display:grid;place-items:center;min-width:0;max-width:148px;aspect-ratio:1;border:1px solid color-mix(in srgb,currentColor 50%,transparent);border-radius:50%;background:radial-gradient(ellipse at 30% 24%,color-mix(in srgb,currentColor 22%,var(--tx-panel)),var(--tx-panel));padding:4px;box-sizing:border-box}
+.mf-cluster .mf-bubble {display:grid;place-items:center;min-width:0;max-width:148px;aspect-ratio:1;border:1px solid color-mix(in srgb,var(--tx-text) 50%,var(--tx-panel));border-radius:50%;background:radial-gradient(ellipse at 30% 24%,color-mix(in srgb,var(--tx-text) 22%,var(--tx-panel)),var(--tx-panel));padding:4px;box-sizing:border-box}
 .mf-bubble strong {font-size:clamp(12px,1.1cqw,18px);color:var(--tx-text);overflow-wrap:anywhere}
 .mi-board .mf-cluster>button b {font-size:clamp(12px,1.2cqw,19px);font-weight:600}
 .mf-number {font-size:clamp(32px,3.4cqw,54px);font-weight:600;letter-spacing:-.04em}

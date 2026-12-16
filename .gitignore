@@ -35,6 +35,8 @@ __pycache__/
 /tmp-ro-check/
 /basket-partial.json
 /strategy-partial.json
+/tools/strategy_center_lab/
+/tools/agent_v31/*.py
 /dsr_*
 /mi1_*
 # Quant build inputs and the superseded development wheel remain local.

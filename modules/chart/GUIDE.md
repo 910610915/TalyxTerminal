@@ -3,20 +3,21 @@ name: Chart
 description: The workspace's charts, multi-chart panels, indicators and alerts. Read, edit, navigate and manage charts and alerts.
 ---
 
-Find charts with chart.read_chart {view:"list"}. Active panel layout/sync/locks appear in view refs.
+Find charts via chart.read_chart {view:"list"}. Active layout/sync/locks appear in view refs.
 
 Usual calls
-- New chart: chart.write_chart {operation:{op:"create", symbol:"AAPL", timeframe:"1d", chartType?, priceBasis?, adjustment?, indicators:[{name:"sma", params:{period:50}}]}} -> chartId and openTarget. Show with platform.panels.open_target {module:"chart", panelType:"main", objectId:"chart:<chartId>"}.
-- Edit / delete / undo: chart.read_chart {view:"one", chartId} (includes canUndo, canRedo, replay, indicator errors/outputs), then chart.write_chart {operation:{op:"edit"|"remove"|"delete"|"undo"|"redo", ...}}. Recompute stuck indicators via chart.retry_indicator {chartId, instanceId?}.
-- Multi-chart panel: chart.manage_panel {panelId?, arrangement? ("1".."8v"), charts?, activeChartId?, sync?, lockedCharts?, dom?, rightPanel?}.
-- Navigate viewport: chart.navigate_chart {chartId, op:"goto_time"|"goto_range"|"jump_latest"|"reset_view"|"set_auto_scale", at?, from?, to?, autoScale?}.
-- Indicators: chart.read_indicator {view:"one", name, includeSource?, file?} gives inputs, outputs, visibleRange and source directly (built-in and user).
-- Custom indicator: read platform.ai.guide {module:"chart", topic:"indicators"} (Pine: "pine"; MQL5: "mql5"), then chart.write_indicator {operation:{op:"create"|"update"|"delete"|"reload", ...}}. Save automatically runs AST pre-check + 80-bar smoke run; fix check.error and review check.warnings/allNaOutputs.
-- Order flow: chartType:"footprint", built-in cvd/delta/liquidity_heatmap, footprint alertconditions (stacked_buy/stacked_sell). Jump to events via objectId:"instrument:<id>/<tf>@YYYY-MM-DD".
-- Research overlays: write_chart {operation:{op:"create", layers:[layer]}} (reuses matching layer id); remove via op:"remove".
+- Create: chart.write_chart {operation:{op:"create", symbol:"AAPL", timeframe:"1d", chartType?, priceBasis?, adjustment?, indicators:[{name:"sma", params:{period:50}}]}} -> chartId, openTarget; open via platform.panels.open_target {module:"chart", panelType:"main", objectId:"chart:<chartId>"}.
+- Edit/undo: chart.read_chart {view:"one", chartId} (canUndo/canRedo, replay, errors/outputs), then chart.write_chart {operation:{op:"edit"|"remove"|"delete"|"undo"|"redo", ...}}. Retry stuck indicators via chart.retry_indicator {chartId, instanceId?}.
+- Multi-chart: chart.manage_panel {panelId?, arrangement? ("1".."8v"), charts?, activeChartId?, sync?, lockedCharts?, dom?, rightPanel?}.
+- Navigate: chart.navigate_chart {chartId, op:"goto_time"|"goto_range"|"jump_latest"|"reset_view"|"set_auto_scale", at?, from?, to?, autoScale?}.
+- Indicators & derived: chart.read_indicator {view:"list"|"one", name, source? ("builtin"|"user"|"derived"), includeSource?, file?}. Derived metrics use source:"derived", name:"<provider>:<key>" (market.read_derived_catalog) in write_chart/read_data/write_alert (output:"value") or PyneCore "@<provider>/<key>".
+- External signals: builtin external_signals (params:{channel:"<channelId>"}) or pynecore.lib.signals (topic:"indicators"); signal-reading indicators cannot back alerts.
+- Custom script: read platform.ai.guide {module:"chart", topic:"indicators"} ("pine"/"mql5"), then chart.write_indicator {operation:{op:"create"|"update"|"delete"|"reload", ...}} (AST pre-check + smoke).
+- Order flow: chartType:"footprint", cvd/delta/liquidity_heatmap, footprint alertconditions (stacked_buy/stacked_sell). Jump to events: objectId:"instrument:<id>/<tf>@YYYY-MM-DD".
+- Research overlays: write_chart {operation:{op:"create", layers:[layer]}} (reuses id); op:"remove" removes.
 - Alerts: chart.write_alert {operation:{op:"create"|"update"|"update_latest"|"pause"|"resume"|"delete"|"clear_log", ...}}. Watchlists/screens live in Market.
 
-Editing commands, display/drawing keys, templates, backfill_chart, replay_chart and export_chart: platform.ai.guide {module:"chart", topic:"editing"}.
+Editing, drawings, templates, backfill_chart, replay_chart, export_chart: platform.ai.guide {module:"chart", topic:"editing"}.
 
 Conventions
 - A-share charts open split+dividend adjusted; state price basis when quoting prices.

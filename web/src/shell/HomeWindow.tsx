@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useContext, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { useBackShortcut } from "./workspaceBack";
 import { intlLocale, language, TxIcon, useTxToast } from "@talyx/sdk";
 import { ExperienceShellStyles } from "./ExperienceShellStyles";
 import { HomeRankings } from "./HomeRankings";
@@ -6,6 +7,7 @@ import { HomeStone } from "./HomeStone";
 import { LauncherArtwork } from "./LauncherArtwork";
 import { ModuleIcon } from "./ModuleIcon";
 import { ShellHomeBar, type HomeBarTarget } from "./ShellTopBar";
+import { MigrationReportModal } from "./MigrationReportDialog";
 import { useShellAlerts, type ShellAttention } from "./shellChrome";
 import { SavedWorkspaceDialogs, useSavedWorkspaces, type SavedWorkspace } from "./savedWorkspaces";
 import { workspaceEntries, type WorkspaceEntry } from "./workspaceCatalog";
@@ -211,6 +213,15 @@ export function HomeWindow() {
   const toast = useTxToast();
   const say = useCallback((title: string, failed = false) => toast({ title, tone: failed ? "failed" : "info" }), [toast]);
   const [screen, setScreen] = useState<Screen>(readSavedScreen);
+  const homeRoot = useRef<HTMLDivElement>(null);
+  const communityBack = useRef<(() => boolean) | null>(null);
+  const previous = useRef<Screen[]>([]);
+  const navigateBack = () => {
+    if (homeRoot.current?.closest("[hidden]")) return;
+    if (screen === "community" && communityBack.current?.()) return;
+    setScreen(previous.current.pop() ?? "home");
+  };
+  useBackShortcut(screen === "home" ? undefined : navigateBack);
   useEffect(() => {
     try {
       if (typeof sessionStorage !== "undefined") sessionStorage.setItem("talyx:shell-screen", screen);
@@ -221,7 +232,7 @@ export function HomeWindow() {
   const [deleting, setDeleting] = useState<SavedWorkspace | null>(null);
   const alerts = useShellAlerts();
 
-  const goHome = useCallback(() => setScreen("home"), []);
+  const goHome = useCallback(() => { previous.current = []; setScreen("home"); }, []);
   const goManager = useCallback(() => { setScreen("manager"); void catalog.refresh(); }, [catalog.refresh]);
   const [communityFocus, setCommunityFocus] = useState<string | null>(null);
   const openCommunity = useCallback((id: string | null) => { setCommunityFocus(id); setScreen("community"); }, []);
@@ -289,20 +300,24 @@ export function HomeWindow() {
   };
   const openFault = (item: ShellAttention) => openCommunity(item.id);
   const navigate = (target: HomeBarTarget) => {
+    if ((target === "workspace" && screen === "community") || (target === "community" && screen === "manager")) {
+      previous.current = [...previous.current.slice(-19), screen];
+    }
     if (target === "home") goHome();
     if (target === "workspace") goManager();
     if (target === "community") goCommunity();
   };
 
-  return <div data-screen={screen} id="talyx-layout-manager-candidate">
+  return <div ref={homeRoot} data-screen={screen} id="talyx-layout-manager-candidate">
     <ExperienceShellStyles />
     <div className="product">
-      <ShellHomeBar active={screen === "manager" ? "workspace" : screen} attention={alerts.faults} settingsAlert={alerts.settings}
+      <ShellHomeBar onNavigateBack={screen === "home" ? undefined : navigateBack} active={screen === "manager" ? "workspace" : screen} attention={alerts.faults} settingsAlert={alerts.settings}
         onNavigate={navigate} onFault={openFault} />
       <SavedWorkspaceDialogs rename={renaming} remove={deleting} say={say}
         onClose={() => { setRenaming(null); setDeleting(null); }}
         onRenamed={() => { say(t("Workspace renamed.")); void catalog.refresh(); }}
         onDeleted={() => { say(t("Workspace deleted.")); void catalog.refresh(); }} />
+      <MigrationReportModal onOpenCommunity={id => openCommunity(id)} />
       <main>
         <section className={`screen${screen === "home" ? " is-active" : ""}`}>
           <HomeScreen recent={recent ?? null} onOpenLayouts={goManager} onOpenCommunity={goCommunity}
@@ -315,7 +330,7 @@ export function HomeWindow() {
           </Suspense>}
         </section>
         <section className={`screen${screen === "community" ? " is-active" : ""}`}>
-          {screen === "community" && <Suspense fallback={null}><CommunityScreen key={communityFocus} initialFocus={communityFocus} onOpenModule={openModule} /></Suspense>}
+          {screen === "community" && <Suspense fallback={null}><CommunityScreen backRef={communityBack} key={communityFocus} initialFocus={communityFocus} onOpenModule={openModule} /></Suspense>}
         </section>
       </main>
     </div>

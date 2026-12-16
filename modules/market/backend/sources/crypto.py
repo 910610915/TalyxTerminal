@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 from typing import Any
 
 import numpy as np
@@ -231,7 +232,47 @@ def _decimal(value) -> str:
     return text
 
 
+# Verified CCXT timeframes (intersected with INTRADAY + ("1d",)) for the 14 built-in venues so
+# ``describe()`` never has to import CCXT or construct 14 exchange clients on Market startup.
+_STATIC_TIMEFRAMES: dict[str, tuple[str, ...]] = {
+    "binance": ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d"),
+    "bitfinex": ("1m", "5m", "15m", "30m", "1h", "4h", "6h", "12h", "1d"),
+    "bitget": ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"),
+    "bybit": ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"),
+    "coinbase": ("1m", "5m", "15m", "30m", "1h", "2h", "6h", "1d"),
+    "cryptocom": ("1m", "5m", "15m", "30m", "1h", "4h", "6h", "12h", "1d"),
+    "deribit": ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "6h", "12h", "1d"),
+    "gate": ("1m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "1d"),
+    "htx": ("1m", "5m", "15m", "30m", "1h", "4h", "1d"),
+    "hyperliquid": ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1d"),
+    "kraken": ("1m", "5m", "15m", "30m", "1h", "4h", "1d"),
+    "kucoin": ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d"),
+    "mexc": ("1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d"),
+    "okx": ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"),
+}
 _TIMEFRAMES: dict[str, dict] = {}
+_ccxt_ready = False
+_ccxt_import_lock = threading.Lock()
+
+
+def _import_ccxt() -> None:
+    global _ccxt_ready
+    if _ccxt_ready:
+        return
+    with _ccxt_import_lock:
+        if _ccxt_ready:
+            return
+        import ccxt  # noqa: F401
+        import ccxt.async_support  # noqa: F401
+        import ccxt.pro  # noqa: F401
+        _ccxt_ready = True
+
+
+async def ensure_ccxt() -> None:
+    """Import CCXT off the event loop before the first REST/WS call touches it."""
+    if _ccxt_ready:
+        return
+    await asyncio.to_thread(_import_ccxt)
 
 
 def _venue_timeframes(source_id: str) -> dict:
@@ -298,8 +339,8 @@ class CryptoSource(Source):
         scope = {"venues": [source_id]}
         periods = []
         # Only periods the venue gives (CCXT's list) and cuts on the UTC grid; Market aggregates the others.
-        # Read timeframes off the event loop so importing ccxt / constructing 13+ venues never stalls startup.
-        offered = _TIMEFRAMES.get(source_id)
+        # Built-in venues use the verified static table so startup never blocks on importing CCXT.
+        offered = _STATIC_TIMEFRAMES.get(source_id) or _TIMEFRAMES.get(source_id)
         if offered is None:
             offered = await asyncio.to_thread(_venue_timeframes, source_id)
         for timeframe in INTRADAY + ("1d",):
@@ -357,6 +398,7 @@ class CryptoSource(Source):
         return client
 
     async def markets(self, venue: str, environment: str = "production") -> dict:
+        await ensure_ccxt()
         client = self.client(venue, environment)
         if client.markets:
             return client.markets
@@ -435,6 +477,7 @@ class CryptoSource(Source):
 
     async def _rest_history(self, source_id: str, target: Target, kind: str, timeframe: str | None,
                             price_basis: str, start: int, end: int) -> History:
+        await ensure_ccxt()
         if kind == "funding_rate":
             return await self._funding(source_id, target, start, end)
         if kind == "open_interest" and source_id in OPEN_INTEREST_HISTORY:
@@ -1055,6 +1098,7 @@ class CryptoSource(Source):
         return History(cols, next_start)
 
     async def _call(self, venue: str, function, *args):
+        await ensure_ccxt()
         import ccxt
 
         try:
@@ -1133,6 +1177,7 @@ class CryptoSource(Source):
 
     async def _poll(self, source_id: str, target: Target, kind: str):
         """Funding and open interest: few venues push them, so the REST value is polled."""
+        await ensure_ccxt()
         client = self.client(source_id, target.environment)
         await self.markets(source_id, target.environment)
         symbol = target.instrument["symbol"]
@@ -1155,6 +1200,7 @@ class CryptoSource(Source):
         """Gate's options contracts (quotes, mark, open interest) and tickers (IV, greeks) for an underlying."""
         if source_id != "gate":
             raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=VENUES[source_id]["name"], kind=t("option chain")), source_id=source_id)
+        await ensure_ccxt()
         client = self.client(source_id, environment)
         await self.markets(source_id, environment)
         query = {"underlying": f"{underlying}_USDT"}
@@ -1166,6 +1212,7 @@ class CryptoSource(Source):
         return {row["name"]: row for row in contracts}, {row["name"]: row for row in tickers}, now_ns()
 
     async def recent_trades(self, source_id: str, target: Target, limit: int) -> list[dict]:
+        await ensure_ccxt()
         client = self.client(source_id, target.environment)
         await self.markets(source_id, target.environment)
         trades = await self._call(source_id, client.fetch_trades, target.instrument["symbol"], None, limit)
@@ -1298,6 +1345,7 @@ class CryptoSource(Source):
     # ── quotes ──────────────────────────────────────────────────────────────
 
     async def quotes(self, source_id: str, targets: list[Target], basis: str) -> dict[str, dict]:
+        await ensure_ccxt()
         environment = targets[0].environment if targets else "production"
         client = self.client(source_id, environment)
         markets = await self.markets(source_id, environment)

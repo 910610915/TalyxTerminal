@@ -1,493 +1,451 @@
-"""A notebook's private routes (file, kernel socket, packages) and the actions code and AI may call.
+"""Notebook services and private HTTP/WebSocket routes (Python 3.13 single environment).
 
-Socket messages, panel to Host (one JSON object per text frame):
-  {"op": "execute", "cell": id, "code": text}   run a cell
-  {"op": "interrupt"}  {"op": "restart"}
-  {"op": "complete", "id": n, "code": text, "cursor": n}  {"op": "inspect", "id": n, "code": text, "cursor": n}
-Host to panel:
-  {"type": "state", sessionId, state, message, busy, running: [{cell, msgId, startedAt, preview}], panels, environment}
-  {"type": "accepted", cell, msgId}  {"type": "input", cell, msgId, executionCount}
-  {"type": "output", cell, msgId, output, displayId?}  {"type": "output_update", cell, msgId, displayId, output}  {"type": "clear_output", cell, msgId, wait}
-  {"type": "reply", cell, msgId, status: ok|error|aborted|interrupted, executionCount}
-  {"type": "complete_reply" | "inspect_reply", id, ...the kernel's reply}
-  {"type": "input_request", cellId, prompt, password}  {"type": "input_done", cellId, text}   (text empty when the box is taken away)
-  {"type": "error", op, cell?, id?, code, message}
-  {"type": "comm", msgType: comm_open|comm_msg|comm_close, commId, data, target?}   a widget model's message from the kernel
-Panel to Host also: {"op": "input_reply", "cell": id, "value": text}  {"op": "comm_msg", "commId": id, "data": {...}}
+Design invariants:
+- Single Python 3.13 kernel (host ``.venv`` or ``ctx.environments`` overlay); legacy dual-kernel
+  endpoints and ``ipywidgets`` ``comm_msg`` forwarding are completely removed.
+- ``PUT /notebooks/{object_id}`` maps to ``quant.write_cell`` in ``parity.json``.
+- ``run_cell`` integrates with ``public_objects.py`` ``task_links`` bidirectional cancellation,
+  persists outputs to disk, and bounds AI responses inside ``ai_views.BUDGET`` (18,000 bytes).
+- ``read_object(part="kernel", variableName=...)`` supports row pagination and ``FileRef`` handoff
+  for large tables.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
-import keyword
 import re
+from typing import Any
+from uuid import uuid4
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, ConfigDict
+from fastapi import WebSocket, WebSocketDisconnect
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from . import ai_views, edit_files, notebook_file, public_pages
+from .adapters.notebook import review_source
 from .kernels import Kernels
-from .notebook_activation import CellActivation, identity
-from .notebook_extract import KINDS, preview
-from .notebook_file import NotebookFiles, new_cell, serialize
-from .run_materials import RunMaterials, day_of, milliseconds_of
+from .runtime import attach_task_target, finalize_task_activity
 
 RUN_WAIT_SECONDS = 120
-OUTPUT_TEXT = 4000
-# A shell escape or the pip magic would install into the kernel's environment behind TALYX's back.
-PIP = re.compile(r"^\s*(%{1,2}pip\b|%{1,2}conda\b|!\s*(python\S*\s+-m\s+)?(pip|uv|conda)\b)", re.MULTILINE)
 PIP_MESSAGE = "Install packages from the Packages page (⋯ → Packages)"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_PIP_LINE_RE = re.compile(
+    r"^\s*(?:%%?pip\b|%%?conda\b|!pip\b|!uv\s+pip\b|!python(?:3)?\s+-m\s+pip\b|!conda\b)"
+)
 
 
-def blocked_install(code):
-    return PIP_MESSAGE if PIP.search(code) else None
+def blocked_install(code: str) -> str | None:
+    """Return a refusal message if any line attempts in-cell pip/conda installation, else None."""
+    for line in code.splitlines():
+        if _PIP_LINE_RE.match(line):
+            return PIP_MESSAGE
+    return None
 
 
-class Input(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
-class Extract(Input):
-    cells: list[str]
-    kind: str
-    name: str | None = None
-
-
-class Environment(Input):
-    environment: str
-
-
-class LibraryNotebook(Input):
-    name: str
-    version: int
-    kind: str
-
-
-def python_name(text):
-    """The variable a library item's name makes: letters, digits and underscores, not starting with a digit."""
-    name = re.sub(r"\W+", "_", text.strip().lower()).strip("_") or "item"
-    if not name.isidentifier():
-        name = "_" + "".join(char if ("_" + char).isidentifier() else "_" for char in name)
-    return name + "_" if keyword.iskeyword(name) else name
-
-
-class NotebookSave(Input):
-    notebook: dict
-    expectedVersion: int | str
+def text_of(output: dict[str, Any]) -> dict[str, Any]:
+    """Convert one nbformat cell output into a concise, ANSI-free AI-readable summary."""
+    kind = output.get("output_type")
+    if kind == "stream":
+        return {
+            "type": "stream",
+            "name": output.get("name", "stdout"),
+            "text": ai_views.head(_strip_ansi(str(output.get("text", ""))), 4000),
+        }
+    if kind == "error":
+        trace = [_strip_ansi(str(line)) for line in (output.get("traceback") or [])]
+        return {
+            "type": "error",
+            "ename": str(output.get("ename", "Error")),
+            "evalue": _strip_ansi(str(output.get("evalue", ""))),
+            "traceback": trace[-20:],
+        }
+    if kind in {"display_data", "execute_result"}:
+        data = output.get("data") or {}
+        plain_text = data.get("text/plain")
+        if isinstance(plain_text, list):
+            plain_text = "".join(plain_text)
+        rich = [mime for mime in data if mime != "text/plain"]
+        entry: dict[str, Any] = {"type": kind}
+        if plain_text is not None:
+            entry["text"] = ai_views.head(_strip_ansi(str(plain_text)), 4000)
+        if rich:
+            entry["mimeTypes"] = sorted(rich)
+        if kind == "execute_result" and output.get("execution_count") is not None:
+            entry["executionCount"] = output["execution_count"]
+        return entry
+    return {"type": str(kind or "unknown")}
 
 
 class NotebookServices:
+    """Notebook kernel, cell execution, and variable inspection service."""
+
     def __init__(self, ctx, records, store, common, packages):
-        self.ctx, self.store, self.packages = ctx, store, packages
-        self.kernels = Kernels(ctx, records, common, self.packages)
-        self.files = NotebookFiles(ctx, store)
-        self.activation = CellActivation(ctx)
+        self.ctx = ctx
+        self.store = store
+        self.packages = packages
+        self.task_links = None
+        self.kernels = Kernels(ctx, records, common, packages)
+        self.panel_tasks = set()
+        ctx.register_workspace_closer(self.close_workspace)
 
-    def notebook(self, object_id):
-        record = self.store.read(object_id)
-        if record["kind"] != "notebook":
-            raise ContractError("invalid_input", t("This Quant object is not a notebook."))
-        return record
-
-    def activities(self, workspace_id):
-        """What a workspace lists for itself (and closes with): its notebook kernels and a running package installation."""
-        return [*self.kernels.activities(workspace_id), *self.packages.activity(workspace_id)]
-
-    async def stop_activity(self, workspace_id, activity_id, reason):
-        if activity_id == "packages":
-            await self.packages.cancel()
-        else:
-            await self.kernels.stop_activity(workspace_id, activity_id, reason)
-
-    # a one-line backtest from a cell: a run of that strategy, tagged Notebook, nothing about the strategy changed
-    async def start_backtest(self, args):
-        strategy = RunMaterials(self.store, self.runs).objects_named(args["strategy"], "strategy", by_run=False)
-        override = None
-        if args.get("signal"):
-            saved = await self.runs.saved_source(strategy)
-            library_params = [item["name"] for item in self.store.parameters(saved)["parameters"] if item["type"] == "library"]
-            wanted = args["signal"].get("param")
-            if wanted is None:
-                if len(library_params) != 1:
-                    raise ContractError("invalid_input", t("{name} reads {library_params} library items ({library_params2}); pass signal=\"{value}\" to say which one data replaces.", name=strategy['name'], library_params=len(library_params), library_params2=', '.join(library_params), value=library_params[0] if library_params else 'signal'),
-                                        {"parameters": library_params})
-                wanted = library_params[0]
-            elif wanted not in library_params:
-                raise ContractError("invalid_input", t("{name} has no library input named {wanted}.", name=strategy['name'], wanted=wanted), {"parameters": library_params})
-            override = {"param": wanted, "path": args["signal"]["path"]}
-        started = await self.runs.start(strategy["id"], {**({"params": args["params"]} if args.get("params") else {}), "tags": ["notebook"], **({"signalOverride": override} if override else {})})
-        return {"runId": started["id"], "number": started.get("number")}
-
-    # a run, opened here with the first cell loaded
-    def read_materials(self, args, brief=False):
-        return RunMaterials(self.store, self.runs, self.runs.records.root / "factor-data" if getattr(getattr(self.runs, "records", None), "root", None) else None).read(args, brief=brief)
-
-    async def open_run(self, run_id):
-        """The notebook for a run: the one made for it before, or a new one whose first cell reads that run (not the latest one)."""
-        record = self.runs.read(run_id)
-        previous = record.get("notebookId")
-        if previous:
-            try:
-                self.store.read(previous)
-                return {"notebookId": previous, "created": False}
-            except ContractError:
-                pass
-        number = RunMaterials(self.store, self.runs).number_of(record)
-        name = f"{record['name']} #{number}"
-        line = f"run = q.run({run_id!r})\nrun"
-        first = new_cell("code", line)
-        data = record.get("data") if isinstance(record.get("data"), dict) else {}
-        shown = {"kind": record.get("objectKind"), "at": record.get("createdAt"), "dataFrom": milliseconds_of(data.get("dataFrom")), "dataTo": milliseconds_of(data.get("dataTo")), "heldOutFrom": milliseconds_of(data.get("heldOutFrom"))}
-        made = await self.store.make("notebook", name, None, None, serialize({"cells": [first], "metadata": {}}),
-                                     {"data": {}, "params": {}, "account": {}, "openedFrom": {"objectId": record["objectId"], "runId": run_id,
-                                                                                               **{key: value for key, value in shown.items() if value is not None}}})
-        self.runs.save(record, notebookId=made["id"])
-        return {"notebookId": made["id"], "created": True}
-
-    async def open_library_item(self, name, version, kind):
-        """A new notebook whose first cell reads one library version (a model is loaded, anything else is read as values)."""
-        if kind == "model":
-            line = f"{python_name(name)} = q.model({name!r}, {version})\n{python_name(name)}"
-        else:
-            line = f"{python_name(name)} = q.library.read({name!r}, version={version})\n{python_name(name)}"
-        made = await self.store.make("notebook", f"{name} v{version}", None, None, serialize({"cells": [new_cell("code", line)], "metadata": {}}),
-                                     {"data": {}, "params": {}, "account": {}})
-        return {"notebookId": made["id"], "created": True}
-
-    # the kernel's environment
-    def list_environments(self):
-        return self.packages.kernel_environments()
-
-    async def list_environments_async(self):
-        if getattr(self.packages, "kernel_environments_async", None):
-            return await self.packages.kernel_environments_async()
-        return self.packages.kernel_environments()
-
-    async def set_kernel(self, object_id, environment):
-        """Store the notebook's environment and restart its kernel in it. A deep-learning environment that is not installed is D's to install first."""
-        record = self.notebook(object_id)
-        envs = await self.list_environments_async()
-        wanted = next((item for item in envs if item["id"] == environment), None)
-        if wanted is None:
-            raise ContractError("invalid_input", t("There is no kernel environment named {environment}.", environment=environment), {"environments": [item["id"] for item in envs]})
-        if not wanted["installed"]:
-            if getattr(self.packages, "deep_status_async", None):
-                offer = (await self.packages.deep_status_async()).get("offer")
-            elif getattr(self.packages, "deep_status", None):
-                offer = self.packages.deep_status().get("offer")
-            else:
-                offer = None
-            raise ContractError("deep_not_installed", t("The deep-learning environment is not installed."), {"offer": offer})
+    async def kernel_info(
+        self,
+        object_id: str,
+        *,
+        variable_name: str | None = None,
+        args: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         session = self.kernels.find(object_id)
-        if session is not None:
-            session.check_restart()
-        saved = self.store.save(record, settings={**record["settings"], "kernel": {"environment": environment}})
-        if session is not None:
-            session.record = saved
-            await session.restart()
-        return {"objectId": object_id, "environment": environment}
+        query = args or {}
 
-    # extracting cells into a new object
-    async def extract_view(self, args):
-        if args["kind"] not in KINDS:
-            raise ContractError("invalid_input", t("Choose one of: {kinds}.", kinds=', '.join(KINDS)))
-        cells = (await self.files.read(args["notebookId"]))["notebook"]["cells"]
-        known = {cell["id"] for cell in cells}
-        if not args["cells"] or any(item not in known for item in args["cells"]):
-            raise ContractError("invalid_input", t("Select cells of this notebook to take."), {"cells": args["cells"]})
-        settings = self.notebook(args["notebookId"])["settings"]
-        held = settings["data"].get("heldOutFrom") or day_of(settings.get("openedFrom", {}).get("heldOutFrom"))
-        shown = preview(args["cells"], cells, args["kind"], held)
-        # A run read by its id is shown as the run band shows it: the object's name, the run's number and when it was made.
-        for item in shown["dataSettings"]["runs"]:
-            record = self.runs.records.find("qrun", item["object"])
-            if record is not None:
-                item.update(name=record["name"], number=RunMaterials(self.store, self.runs).number_of(record), at=record.get("createdAt"))
-        return {**shown, "heldOutFrom": held}
+        if variable_name:
+            if session is None:
+                raise ContractError("not_found", t("This notebook has no running kernel."))
+            offset = public_pages.offset(query)
+            limit = min(query.get("limit", 50), 500)
+            table = await session.variable_table(variable_name, offset, limit)
+            if table is None:
+                return {"state": session.state, "variable": variable_name, "found": False, "table": None}
+            total = table["shape"][0]
+            payload = {"state": session.state, "variable": variable_name, "found": True, "total": total,
+                       "sessionId": session.epoch, **table}
+            if ai_views.size(payload) > ai_views.BUDGET - 200:
+                full = await session.variable_table(variable_name, 0, None)
+                if full is None or full["shape"] != table["shape"] or full["rows"][offset:offset+limit] != table["rows"]:
+                    raise ContractError("conflict", t("The variable changed while reading."))
+                exported = await public_pages.complete_json(self.ctx, full, f"variable-{variable_name}.json", budget=0)
+                payload["tableFile"] = exported["file"]
+                payload["rows"] = ai_views.fit(table["rows"], lambda rows: {**payload, "rows": rows},
+                                               budget=ai_views.BUDGET - 200)
+                if ai_views.size(payload) > ai_views.BUDGET - 200:
+                    return {**payload, "rows": [], "columns": [], "nextCursor": None}
+            end = offset + len(payload["rows"])
+            return {**payload, "nextCursor": str(end) if end < total else None}
 
-    async def create_from_notebook(self, args):
-        """A new object whose code is the chosen cells as written and whose data settings are what they read; always in code mode, since the cells are not the standard flow."""
-        shown = await self.extract_view(args)
-        found = shown["dataSettings"]
-        data = {key: found[key] for key in ("since", "until", "timeframe") if found[key]}
-        if found["symbols"]:
-            symbols = found["symbols"] if isinstance(found["symbols"], list) else [found["symbols"]]
-            data["symbols"] = [{"symbol": name} for name in symbols]
-            data = await self.store.exact_symbols(data)
-        if found["universe"]:
-            data["universe"] = found["universe"]
-        if found.get("index"):
-            from .public_settings import store_data
-            selection = await store_data(self.store.ctx, {"index": found["index"]}, {})
-            data["index"] = selection["index"]
-        if found.get("list"):
-            name = found["list"]
-            choice = next((row for row in self.store.lists.list()["items"] if row["name"].casefold() == name.casefold()), None)
-            if choice is None:
-                raise ContractError("not_found", t("There is no research list named {name}.", name=name))
-            data["list"] = choice["id"]
-        if found["libraryInputs"]:
-            data["libraryInputs"] = found["libraryInputs"]
-        if shown["heldOutFrom"] and not found["heldOutStudied"]:
-            data["heldOutFrom"] = shown["heldOutFrom"]
-        settings = {"data": data, "params": {}, "account": {}, "mode": "code", "fromNotebook": {"notebookId": args["notebookId"], "cells": args["cells"]}}
-        if args["kind"] in {"factor", "model"}:
-            settings["formula"] = ""
-        made = await self.store.make(args["kind"], args["name"], None, None, shown["code"], settings)
-        return {**made, "dataSettings": found, "notTaken": shown["notTaken"]}
+        if session is None:
+            env = self.packages.active_environment()
+            return {
+                "state": "stopped",
+                "pythonVersion": env["pythonVersion"],
+                "mode": env.get("mode", "host"),
+                "busy": False,
+                "running": [],
+                "panels": 0,
+                "variables": [],
+                "loaded": [],
+                "total": 0,
+                "nextCursor": None,
+            }
 
-    # the panel asks to run a cell
-    async def user_execute(self, session, panel, op):
-        code = op["code"]
-        message = blocked_install(code)
-        if message is not None:
-            session.send(panel, {"type": "error", "op": "execute", "cell": op["cell"], "code": "pip_blocked", "message": message})
-            return
-        await session.execute(op["cell"], code, allow_stdin=True)
+        paged_vars = public_pages.page(list(session.variables), query)
+        view = session.view()
+        env = view["environment"] or self.packages.active_environment()
+        return {
+            "state": view["state"],
+            "sessionId": view["sessionId"],
+            "message": view["message"],
+            "busy": view["busy"],
+            "running": view["running"],
+            "panels": view["panels"],
+            "pythonVersion": env["pythonVersion"],
+            "mode": env["mode"],
+            "memory": session.memory,
+            "startedAt": session.started_at,
+            "loaded": [item for item in session.loaded if item["name"] in {v["name"] for v in paged_vars["items"]}],
+            "variables": paged_vars["items"],
+            "total": paged_vars["total"],
+            "nextCursor": paged_vars["nextCursor"],
+        }
 
-    async def write_cell(self, args):
-        """Add, replace or delete one cell and save the notebook, the way the panel saves it."""
-        read = await self.files.read(args["objectId"])
-        cells = read["notebook"]["cells"]
-        ids = [cell["id"] for cell in cells]
-        for key in ("cellId", "after"):
-            if key in args and args[key] not in ids:
-                raise ContractError("not_found", t("This notebook has no cell {args}.", args=args[key]), {"cells": ids})
-        if args["op"] == "add":
-            cell = new_cell(args.get("type", "code"), args["source"])
-            cells.insert(ids.index(args["after"]) + 1 if "after" in args else len(cells), cell)
-        elif args["op"] == "replace":
-            index = ids.index(args["cellId"])
-            cell = cells[index] = {**cells[index], "source": args["source"], "outputs": [], "executionCount": None}
-        else:
-            cell = cells.pop(ids.index(args["cellId"]))
-        saved = await self.files.write(args["objectId"], read["notebook"], read["version"])
-        return {"objectId": args["objectId"], "cellId": cell["id"], "version": saved["version"],
-                "cells": [{"cellId": item["id"], "type": item["type"]} for item in cells]}
+    async def run_cell(self, obj, cell_id, *, timeout_seconds=None, call=None, panel=None):
+        model, baseline = notebook_file.read(obj)
+        code = notebook_file.code_of(model, cell_id)
+        if panel is not None:
+            notebook_file.check_baseline(panel, baseline)
+            if code != panel["code"]:
+                raise ContractError("conflict", t("This object was edited in another window."))
+        refusal = blocked_install(code)
+        if refusal:
+            raise ContractError("invalid_input", refusal)
+        session = self.kernels.ensure(obj)
+        epoch = session.epoch
+        task_id = call.task_id if call else None
+        progress = {"cellId": cell_id, "sessionId": epoch, "taskId": task_id, "version": baseline["version"],
+                    "codeDigest": hashlib.sha256(code.encode()).hexdigest(), "stage": "queued"}
 
-    # an AI asks to run a cell
-    async def ai_run_cell(self, args):
-        """Run the saved cell in its workspace kernel, including when the notebook has no panel."""
-        code = await self.files.cell_code(args["objectId"], args["cellId"])
-        message = blocked_install(code)
-        if message is not None:
-            raise ContractError("permission_denied", message)
-        await self.activation.approve_ai(args["objectId"], args["cellId"], code)
-        session = self.kernels.ensure(self.notebook(args["objectId"]))
-        waiter = await session.execute(args["cellId"], code, wait=True)
-        async def completed():
-            result = await waiter
-            await self.files.save_execution(args["objectId"], args["cellId"], code, result)
-            return result
+        def deadline():
+            progress["waitExpired"] = True
+            call.progress(dict(progress))
 
-        completion = self.ctx.start(completed(), "Run notebook cell")
+        timer = None
+        if task_id:
+            attach_task_target({"module": "quant", "panelType": "workspace", "objectId": "object:" + obj["id"]})
+            self.task_links.bind_notebook_cell(obj["id"], task_id)
+            call.progress(dict(progress))
+            timer = asyncio.get_running_loop().call_later(timeout_seconds or RUN_WAIT_SECONDS, deadline)
         try:
-            async with asyncio.timeout(args["timeoutSeconds"] if "timeoutSeconds" in args else RUN_WAIT_SECONDS):
-                result = await asyncio.shield(completion)
-        except TimeoutError as error:
-            raise ContractError("unavailable", t("The cell is still running; use control_notebook_kernel to read its state or interrupt it."), {"cellId": args["cellId"]}) from error
-        return {"objectId": args["objectId"], "cellId": args["cellId"], "codeIdentity": identity(code), "status": result["status"],
-                "executionCount": result["executionCount"], "outputs": [text_of(output) for output in result["outputs"]]}
+            async with session.execution:
+                await session.running_client()
+                if epoch != session.epoch or session.restarting or session.stopping:
+                    raise ContractError("conflict", t("The notebook kernel session changed."))
+                if panel is not None and panel["sessionId"] != epoch:
+                    raise ContractError("conflict", t("The notebook kernel session changed."))
+                if self.store.get(obj["id"]) != obj or edit_files.project_digest(obj) != baseline["projectDigest"]:
+                    raise ContractError("conflict", t("This object was edited in another window."))
+                execution_id, waiter = await session.execute(
+                    cell_id, code, wait=True, allow_stdin=panel is not None, task_id=task_id,
+                    panel_id=panel["panelId"] if panel else None, version=baseline["version"],
+                )
+                try:
+                    progress.update(executionId=execution_id, stage="running")
+                    if call:
+                        call.progress(dict(progress))
+                    try:
+                        result = await asyncio.shield(waiter)
+                    except asyncio.CancelledError:
+                        if not waiter.done():
+                            if (
+                                session.event is not None
+                                and epoch == session.epoch
+                                and execution_id in session.cells
+                                and not (session.cells[execution_id]["replied"] or session.cells[execution_id]["idle"])
+                            ):
+                                session.interrupt(epoch, execution_id)
+                            result = await asyncio.shield(waiter)
+                        else:
+                            result = waiter.result()
+                    return await self._complete(session, obj, model, baseline, progress, result, panel, call)
+                finally:
+                    session.settle_managed(epoch, execution_id)
+        except asyncio.CancelledError:
+            if call and "executionId" not in progress:
+                call.progress({**progress, "stage": "cancelled"})
+                raise ContractError("cancelled", t("Cancelled"), execution="not_started", effects="none") from None
+            raise
+        finally:
+            if timer:
+                timer.cancel()
+                self.task_links.unbind_notebook_cell(obj["id"], task_id)
+
+    async def _complete(self, session, obj, model, baseline, progress, result, panel, call):
+        status = result["status"]
+        cell_id = progress["cellId"]
+        outputs = result["outputs"]
+        interrupted = status == "error" and any(o.get("ename") == "KeyboardInterrupt" for o in outputs)
+        if interrupted:
+            status = "interrupted"
+            await session.cancel_children()
+        answer = {"objectId": obj["id"], **progress, "status": status, "saved": False,
+                  "executionCount": result["executionCount"], "outputs": [text_of(o) for o in outputs]}
+        same = session.epoch == progress["sessionId"] and not (session.stopping or session.restarting)
+        if same and status in {"ok", "error"}:
+            cell = next(c for c in model["cells"] if c["id"] == cell_id)
+            cell.update(outputs=outputs, executionCount=result["executionCount"])
+            try:
+                saved = await notebook_file.save(self.store, obj, model, {
+                    "expectedVersion": baseline["version"], "expectedProjectDigest": baseline["projectDigest"],
+                })
+            except (ContractError, OSError) as error:
+                answer["saveError"] = str(error)
+            else:
+                answer.update(**saved, saved=True)
+        answer["stage"] = "completed" if status == "ok" else "cancelled" if interrupted else "failed"
+        session.broadcast({
+            "type": "reply", "cell": cell_id, "msgId": progress["executionId"], "sessionId": progress["sessionId"],
+            "savedByAction": True, "panelId": panel["panelId"] if panel else None,
+            "version": baseline["version"], "saved": answer["saved"], "savedVersion": answer["version"],
+            "projectDigest": answer.get("projectDigest"), "saveError": answer.get("saveError"),
+            "executionCount": result["executionCount"], "status": status,
+        })
+        if same and not session.cells and session.state == "busy":
+            session.set_state("idle")
+        if call:
+            call.progress({**progress, "stage": answer["stage"]})
+        answer = ai_views.bound(answer, floor=1)
+        if ai_views.size(answer) > ai_views.BUDGET:
+            answer.update(outputs=[], truncated=True)
+        if interrupted:
+            raise asyncio.CancelledError
+        if status != "ok":
+            failure = next((o for o in outputs if o["output_type"] == "error"), None)
+            message = f"{failure['ename']}: {failure['evalue']}" if failure else t("The kernel stopped during execution.")
+            raise ContractError("execution_failed" if failure else "kernel_dead", message[:1000], answer,
+                                execution="failed" if failure else "unknown", effects="may_have_occurred")
+        finalize_task_activity(answer)
+        return answer
+
+    async def control(self, object_id, args):
+        session = self.kernels.find(object_id)
+        op = args["op"]
+        if args.get("sessionId") and (session is None or args["sessionId"] != session.epoch):
+            raise ContractError("conflict", t("The notebook kernel session changed."))
+        if op == "interrupt":
+            if session is None:
+                raise ContractError("conflict", t("This execution is no longer running."))
+            waiter = session.interrupt(args.get("sessionId"), args.get("executionId"))
+            try:
+                async with asyncio.timeout(5):
+                    result = await asyncio.shield(waiter)
+            except TimeoutError as error:
+                raise ContractError("unavailable", t("The kernel did not confirm the interruption."),
+                                    execution="unknown", effects="may_have_occurred") from error
+            if not any(o.get("ename") == "KeyboardInterrupt" for o in result["outputs"]):
+                raise ContractError("conflict", t("The kernel did not confirm the interruption."),
+                                    execution="unknown", effects="may_have_occurred")
+        elif op in {"stop", "restart"}:
+            if session:
+                if op == "stop":
+                    await session.stop(keep_panels=True)
+                else:
+                    await session.restart()
+        else:
+            raise ContractError("invalid_input", t("Kernel op must be interrupt, stop, or restart."))
+        return {"objectId": object_id, "op": op, "state": self.kernels.status(object_id)["state"]}
+
+    async def close_workspace(self, workspace_id: str) -> None:
+        await self.kernels.close_workspace(workspace_id)
+
+    async def close_all(self) -> None:
+        await self.kernels.close()
+        await asyncio.gather(*self.panel_tasks, return_exceptions=True)
 
 
-def text_of(output):
-    """An output as text an AI can read: images and rich displays name their type instead of carrying their bytes."""
-    kind = output["output_type"]
-    if kind == "stream":
-        return {"type": "stream", "name": output["name"], "text": output["text"][-OUTPUT_TEXT:]}
-    if kind == "error":
-        return {"type": "error", "name": output["ename"], "text": output["evalue"], "traceback": [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in output["traceback"]][-12:]}
-    data = output["data"]
-    if "text/plain" in data:
-        return {"type": kind, "text": data["text/plain"][-OUTPUT_TEXT:], "mimeTypes": sorted(data)}
-    return {"type": kind, "mimeTypes": sorted(data)}
-
-
-def mount_notebooks(router: APIRouter, services: NotebookServices):
-    files, kernels, packages = services.files, services.kernels, services.packages
+def mount_notebooks(router, notebooks: NotebookServices) -> None:
+    """Mount clean Python 3.13 Notebook HTTP and WebSocket routes (no dual-kernel, no ipywidgets comm)."""
+    ctx = notebooks.ctx
 
     @router.get("/notebooks/{object_id}")
-    async def read_notebook(object_id: str):
-        return {**await files.read(object_id), "kernel": kernels.status(object_id)}
+    async def read_notebook_route(object_id: str):
+        obj = notebooks.store.get(object_id)
+        model, baseline = notebook_file.read(obj)
+        review = obj["settings"].get("fromRun")
+        auto_run = None
+        if review:
+            expected = review_source(review)
+            for cell in model["cells"]:
+                if (cell["id"] == obj["settings"].get("reviewCellId") and cell["type"] == "code"
+                        and cell["source"] == expected and cell["executionCount"] is None and not cell["outputs"]):
+                    auto_run = cell["id"]
+        return {"objectId": object_id, "notebook": model, "autoRunCellId": auto_run, **baseline}
 
     @router.put("/notebooks/{object_id}")
-    async def save_notebook(object_id: str, body: NotebookSave):
-        return await files.write(object_id, body.notebook, body.expectedVersion)
-
-    @router.post("/runs/{run_id}/notebook")
-    async def open_run_notebook(run_id: str):
-        return await services.open_run(run_id)
-
-    @router.post("/library/notebook")
-    async def open_library_notebook(body: LibraryNotebook):
-        return await services.open_library_item(body.name, body.version, body.kind)
-
-    @router.get("/kernel-environments")
-    async def kernel_environments():
-        return await services.list_environments_async()
-
-    @router.post("/notebooks/{object_id}/kernel/environment")
-    async def kernel_environment(object_id: str, body: Environment):
-        return await services.set_kernel(object_id, body.environment)
+    async def save_notebook_route(object_id: str, body: dict[str, Any]):
+        obj = notebooks.store.get(object_id)
+        _, baseline = notebook_file.read(obj)
+        notebook_file.check_baseline(body, baseline)
+        model = body.get("notebook")
+        if isinstance(model, dict) and "nbformat" in model:
+            model = notebook_file.parse(json.dumps(model))
+        return await notebook_file.save(notebooks.store, obj, model, body)
 
     @router.post("/notebooks/{object_id}/extract/preview")
-    async def extract_preview(object_id: str, body: Extract):
-        return await services.extract_view({"notebookId": object_id, "cells": body.cells, "kind": body.kind})
+    async def preview_extract_route(object_id: str, body: dict[str, Any]):
+        return await ctx.handlers["validate_object"]({**body, "mode": "notebook_extract", "objectId": object_id}, None)
 
     @router.post("/notebooks/{object_id}/extract")
-    async def extract_create(object_id: str, body: Extract):
-        return await services.create_from_notebook({"notebookId": object_id, "cells": body.cells, "kind": body.kind, "name": body.name or "From notebook"})
+    async def extract_object_route(object_id: str, body: dict[str, Any]):
+        target_kind = body.get("kind") or body.get("targetKind") or "strategy"
+        source = {key: body.get(key) for key in ("cells", "expectedVersion", "expectedProjectDigest", "previewDigest")}
+        return await ctx.handlers["create_object"]({
+            "kind": target_kind, "name": body.get("name"), "folder": body.get("folder"),
+            "fromNotebook": {"objectId": object_id, **source},
+        }, None)
 
     @router.get("/notebooks/{object_id}/kernel")
-    async def kernel_status(object_id: str):
-        services.notebook(object_id)
-        return kernels.status(object_id)
+    async def kernel_status_route(object_id: str, variableName: str | None = None):
+        return await ctx.handlers["read_object"](
+            {"objectId": object_id, "part": "kernel", "variableName": variableName},
+            None,
+        )
 
-    @router.post("/notebooks/{object_id}/kernel/stop")
-    async def stop_kernel(object_id: str):
-        services.notebook(object_id)
-        session = kernels.find(object_id)
-        if session is not None:
-            await session.stop()
-        return kernels.status(object_id)
+    @router.post("/notebooks/{object_id}/kernel/control")
+    async def kernel_control_route(object_id: str, body: dict[str, Any]):
+        return await ctx.handlers["control_notebook_kernel"]({**body, "objectId": object_id}, None)
 
     @router.websocket("/notebooks/{object_id}/kernel/socket")
-    async def kernel_socket(socket: WebSocket, object_id: str, panel: str):
-        await socket.accept()
-        try:
-            session = kernels.ensure(services.notebook(object_id))
-        except ContractError as error:
-            await socket.send_text(json.dumps({"type": "error", "op": "connect", "code": error.code, "message": error.message}))
-            await socket.close(1008)
+    async def kernel_socket(websocket: WebSocket, object_id: str):
+        await websocket.accept()
+        panel_id = websocket.query_params.get("panel") or f"p-{uuid4().hex[:8]}"
+        obj = notebooks.store.get(object_id)
+        if obj["kind"] != "notebook":
+            await websocket.send_json({"type": "error", "code": "invalid_input", "message": t("Object {object_id} is not a notebook.", object_id=object_id)})
+            await websocket.close()
             return
-        connection = session.attach(panel)
-        order = asyncio.Lock()
-        work: set[asyncio.Task] = set()
 
-        async def send_out():
+        session = notebooks.kernels.ensure(obj)
+        panel = session.attach(panel_id)
+
+        async def sender() -> None:
             while True:
-                message = await connection.queue.get()
-                if message is None:   # dropped for falling behind: closing makes the panel reconnect and read the state again
-                    await socket.close(1013)
+                msg = await panel.queue.get()
+                if msg is None:
+                    await websocket.close()
                     return
-                await socket.send_text(json.dumps(message, ensure_ascii=False, allow_nan=False))
+                await websocket.send_json(msg)
 
-        async def handle(op):
-            kind = op["op"]
-            if kind == "execute":
-                async with order:
-                    await services.user_execute(session, panel, op)
-            elif kind == "variable":
-                session.ask_table(panel, op["name"])
-            elif kind == "input_reply":
-                session.input_reply(op["cell"], op["value"])
-            elif kind == "comm_msg":
-                session.comm_to_kernel(op["commId"], op["data"])
-            elif kind == "interrupt":
-                session.interrupt()
-            elif kind == "restart":
-                await session.restart()
-            elif kind in {"complete", "inspect"}:
-                await session.ask(panel, kind, op["id"], op["code"], op["cursor"])
-            else:
-                raise ContractError("invalid_input", t("Unknown operation {kind}.", kind=kind))
+        async def send_error(op: str, code: str, message: str, **extra: Any) -> None:
+            session.send(panel_id, {"type": "error", "op": op, "code": code, "message": message, **extra})
 
-        async def run(op):
+        async def execute(msg, cell_id):
             try:
-                await handle(op)
+                if not msg.get("sessionId") or not isinstance(msg.get("code"), str):
+                    raise ContractError("invalid_input", t("The notebook kernel session changed."))
+                current = notebooks.store.get(object_id)
+                await edit_files.check_project(ctx, current)
+                await notebooks.run_cell(current, cell_id, panel={**msg, "panelId": panel_id})
             except ContractError as error:
-                session.send(panel, {"type": "error", "op": op["op"], **{key: op[key] for key in ("cell", "id") if key in op}, "code": error.code, "message": error.message})
+                if error.code != "execution_failed":
+                    await send_error("execute", error.code, error.message, cell=cell_id)
 
-        sender = asyncio.create_task(send_out())
+        async def handle_op(msg: dict[str, Any]) -> None:
+            op = msg.get("op") or msg.get("type")
+            try:
+                if op == "execute":
+                    cell_id = str(msg.get("cell") or msg.get("cellId") or "")
+                    code = str(msg.get("code") or "")
+                    refusal = blocked_install(code)
+                    if refusal is not None:
+                        await send_error("execute", "pip_blocked", refusal, cell=cell_id)
+                        return
+                    task = asyncio.create_task(execute(msg, cell_id))
+                    notebooks.panel_tasks.add(task)
+                    task.add_done_callback(notebooks.panel_tasks.discard)
+                elif op in {"complete", "inspect"}:
+                    await session.ask(panel_id, op, msg.get("id"), str(msg.get("code") or ""), int(msg.get("cursor") or 0))
+                elif op in {"interrupt", "restart", "stop"}:
+                    await notebooks.control(object_id, msg)
+                elif op == "input_reply":
+                    session.input_reply(str(msg.get("cellId") or msg.get("cell") or ""), str(msg.get("value") or ""))
+                elif op == "variable":
+                    session.ask_table(panel_id, str(msg.get("name") or ""))
+                else:
+                    await send_error(str(op or "unknown"), "invalid_input", t("Unsupported kernel socket operation: {op}", op=str(op)))
+            except ContractError as error:
+                await send_error(str(op or "unknown"), error.code, error.message)
+
+        pump = asyncio.create_task(sender())
         try:
             while True:
+                raw = await websocket.receive_text()
                 try:
-                    op = json.loads(await socket.receive_text())
-                    if not isinstance(op["op"], str):
-                        raise TypeError
-                except (ValueError, KeyError, TypeError):
-                    session.send(panel, {"type": "error", "op": "message", "code": "invalid_input", "message": t("A message is a JSON object with an op.")})
+                    msg = json.loads(raw)
+                except ValueError:
+                    await send_error("message", "invalid_input", t("Kernel socket message must be valid JSON."))
                     continue
-                task = asyncio.create_task(run(op))
-                work.add(task)
-                task.add_done_callback(work.discard)
-                if connection.dropped or sender.done():
-                    break
-        except WebSocketDisconnect:
+                if not isinstance(msg, dict):
+                    await send_error("message", "invalid_input", t("Kernel socket message must be a JSON object."))
+                    continue
+                await handle_op(msg)
+        except (WebSocketDisconnect, asyncio.CancelledError):
             pass
         finally:
-            for task in (sender, *work):
-                task.cancel()
-            await asyncio.gather(sender, *work, return_exceptions=True)
-            if session.panels.get(panel) is connection:
-                session.detach(panel)
-
-    @router.get("/packages")
-    async def read_packages():
-        return packages.status()
-
-    @router.post("/packages/install")
-    async def install_packages():
-        return packages.start_install()
-
-    @router.post("/packages/cancel")
-    async def cancel_packages():
-        return await packages.cancel()
-
-
-def handle_notebook_actions(ctx, services: NotebookServices):
-    """Operations for AI and for the kernel's own code; the declarations name them in the contract."""
-
-    async def run_cell(args, call):
-        return await services.ai_run_cell(args)
-
-    async def read_notebook_variables(args, call):
-        session = services.kernels.session(args["notebookId"])
-        if "name" in args:
-            from .public_pages import complete_json
-            name = args["name"]
-            return await complete_json(ctx, {"name": name, "table": await session.variable_table(name)}, "variable.json")
-        return {"variables": session.variables, "loaded": session.loaded}
-
-    async def start_notebook_backtest(args, call):
-        return await services.start_backtest(args)
-
-    async def read_run_materials(args, call):
-        return services.read_materials(args, brief=True)
-
-    async def open_run_in_notebook(args, call):
-        return await services.open_run(args["runId"])
-
-    async def set_notebook_kernel(args, call):
-        return await services.set_kernel(args["notebookId"], args["environment"])
-
-    async def control_notebook_kernel(args, call):
-        identity, op = args["objectId"], args["op"]
-        record = services.notebook(identity)
-        kernels = services.kernels
-        session = kernels.find(identity)
-        if op == "restart":
-            if session is None:
-                kernels.ensure(record)
-            else:
-                await session.restart()
-        elif op == "stop" and session is not None:
-            await session.stop()
-        elif op == "interrupt":
-            kernels.session(identity).interrupt()
-        return kernels.status(identity)
-
-    async def preview_notebook_extract(args, call):
-        from .public_pages import complete_json
-        return await complete_json(ctx, await services.extract_view(args), "extract.json")
-
-    async def save_notebook(args, call):
-        return await services.files.write(args["objectId"], args["notebook"], args["expectedVersion"])
-
-    async def write_cell(args, call):
-        return await services.write_cell(args)
-
-    for handler in (control_notebook_kernel, preview_notebook_extract, save_notebook, run_cell, write_cell, read_notebook_variables, read_run_materials, start_notebook_backtest, open_run_in_notebook,
-                    set_notebook_kernel):
-        ctx.handlers[handler.__name__] = handler
+            pump.cancel()
+            with contextlib.suppress(asyncio.CancelledError, WebSocketDisconnect):
+                await pump
+            session.detach(panel_id)

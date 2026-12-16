@@ -1,3 +1,4 @@
+import { TxButton } from "@talyx/sdk";
 import { useEffect, useRef, useState } from "react";
 import { CandlestickSeries, ColorType, createChart, CrosshairMode, HistogramSeries, LineSeries, type UTCTimestamp } from "lightweight-charts";
 import { pct, stamp, tone, type Bar, type Quote, type Stock } from "./types";
@@ -73,15 +74,15 @@ export function MinuteChart({id, link, symbol, stock, quote, rows, missing, stal
       <small className="mn-asof">{quote && stamp(quote.time)}</small>
       {!stock.enabled ? <em>已暂停</em> : stale ? <em>报价延迟</em> : missing && <em>分钟线更新失败</em>}
       <span className="mn-spacer"/>
-      <button onClick={edit}>提醒 · {stock.rules.length}</button>
+      <TxButton variant="quiet" onClick={edit}>提醒 · {stock.rules.length}</TxButton>
     </div>
     <div className="mn-periods" role="group" aria-label="图表周期">
-      {periods.map(n => <button key={n} aria-pressed={period === n} aria-label={n ? n + "分钟" : "分时"} onClick={() => onPeriod(n)}
+      {periods.map(n => <TxButton variant="quiet" key={n} aria-pressed={period === n} aria-label={n ? n + "分钟" : "分时"} onClick={() => onPeriod(n)}
         title={n ? n + " 分钟 K 线 · 不改变提醒设置" : "分时折线"}>
         {n ? <>{n}<span>分钟</span></> : "分时"}
-      </button>)}
-      <button className="mn-latest" title="回到最新 K 线" aria-label="回到最新 K 线"
-        disabled={!rows?.length} onClick={() => link.dispatcher.jumpToLatest(id)}>最新 ↦</button>
+      </TxButton>)}
+      <TxButton variant="quiet" className="mn-latest" title="回到最新 K 线" aria-label="回到最新 K 线"
+        disabled={!rows?.length} onClick={() => link.dispatcher.jumpToLatest(id)}>最新 ↦</TxButton>
     </div>
     {rows?.length ? <Plot key={period} id={id} symbol={symbol} link={link} rows={rows} quote={quote} period={period}/> :
       <div className="mn-center">{!stock.enabled ? "已暂停，开启后加载分钟图" : missing ?

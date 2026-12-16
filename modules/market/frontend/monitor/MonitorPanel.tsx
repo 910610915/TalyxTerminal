@@ -1,10 +1,13 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { usePanelBack } from "@talyx/sdk";
+import { TxButton, TxSelect, TxInput, TxSplit } from "@talyx/sdk";
+import { useEffect, useRef, useState } from "react";
 import { TxIcon, TxPopover, TxSwitch, type LayoutSyncOptions, type ModuleContext } from "@talyx/sdk";
 import { panelCall } from "../panel/data";
 import { Editor } from "./Editor";
 import { Sheets, stale } from "./Sheets";
 import { grid, group, leaves, mapGroups, reconcile, type Layout } from "./layout";
-import { pct, stamp, tone, type Config, type Snapshot } from "./types";
+import { AlertHistory } from "./AlertHistory";
+import { pct, tone, type Config, type Snapshot } from "./types";
 import { styles } from "./styles";
 import { restoreViews, setPeriod, syncOptions, type Views, type SavedLayout } from "./views";
 
@@ -28,6 +31,20 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
   const [offline, disconnected] = useState(false);
   const [history, toggleHistory] = useState(true);
   const [sidebar, toggleSidebar] = useState(true);
+  const [panelWidth, setPanelWidth] = useState(335);
+  const [width, setWidth] = useState(0);
+  const root = useRef<HTMLDivElement>(null);
+  const loaded = !!snap;
+  useEffect(() => {
+    const node = root.current;
+    if (!node) return;
+    const measure = () => setWidth(node.clientWidth);
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    measure();
+    return () => observer.disconnect();
+  }, [loaded]);
+  const showList = sidebar && (!history || width >= 1200);
   const [menu, setMenu] = useState(false);
   const [refresh, reload] = useState(0);
   const revision = useRef(-1);
@@ -84,11 +101,30 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
     } catch { warn("操作未完成，请检查行情服务后重试"); }
     finally { wait(false); }
   }
+  // Remember an explicit jump from a notification, never a quote refresh or a layout resize.
+  const [jump, setJump] = useState<{from:string; to:string; single:boolean} | null>(null);
+  const canReturn = jump && jump.single === views.single && (views.single
+    ? jump.to === views.symbol && symbols.includes(jump.from)
+    : leaves(tree).some(leaf => leaf.active === jump.to && leaf.tabs.includes(jump.from)));
+  useEffect(() => { if (jump && !canReturn) setJump(null); }, [jump, canReturn]);
+  const returnToAlerts = () => {
+    if (!jump || !canReturn) return false;
+    focus(jump.from);
+    toggleHistory(true);
+    return true;
+  };
+  usePanelBack(ctx, () => {
+    if (editing || removing || menu) return true;
+    if (returnToAlerts()) return true;
+    if (views.single) { sync("symbol", false); return true; }
+    return false;
+  });
   if (!snap) return <div>{offline ? "行情服务连接失败，正在重试…" : "正在加载盯盘…"}</div>;
   const {config: {stocks}, quotes, events} = snap;
   const enabled = symbols.filter(s => stocks[s].enabled).length;
   function openEditor(ids: string[]) { warn(""); edit(ids); }
   function focus(s: string) {
+    setJump(null);
     if (views.single) setViews(prev => ({...prev, symbol:s}));
     else change(mapGroups(tree, g => g.tabs.includes(s) ? {...g, active: s} : g), s);
   }
@@ -99,119 +135,116 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
       return {...prev, [mode]: {...prev[mode], [key]:enabled}};
     });
   }
-  const add = <button className="primary" onClick={() => openEditor([])}>＋ 添加股票</button>;
-  return <div className="mn">
+  const add = <TxButton variant="quiet" className="primary" onClick={() => openEditor([])}>＋ 添加股票</TxButton>;
+  return <div className="mn" ref={root}>
     <style>{styles}</style>
     <header>
-      <TxIcon name="bell"/><b>盯盘</b>
-      <small>腾讯财经 · {snap.session}　已开启 {enabled} / {symbols.length}</small>
-      {symbols.length > 0 && <>
-        <button aria-pressed={sidebar} onClick={() => toggleSidebar(!sidebar)}>列表</button>
-        <button aria-pressed={views.single} className="mn-mode" onClick={() => sync("symbol", !views.single)}
-          title={views.single ? "恢复之前的多股标签和分屏" : "用当前股票同时查看多个周期，共用原提醒"}>
-          {views.single ? "返回多股" : "同股多周期"}
-        </button>
-        <select aria-label="图表布局" value="" onChange={e => {
-          const count = Number(e.target.value);
-          if (views.single) setViews(prev => ({...prev, count}));
-          else change(grid(symbols, count));
-        }}>
-          <option value="" disabled>布局 · {views.single ? views.count : visible.length} 屏</option>
-          {(views.single ? [2,4,6] : [1,2,4,8]).map(n => <option key={n} value={n} disabled={!views.single && n > symbols.length}>{n === 1 ? "合并为标签页" : n + " 屏"}</option>)}
-        </select>
-        <TxPopover label="图表联动" open={menu} onOpenChange={setMenu} className="mn-sync" trigger={<button>图表联动</button>}>
-          <b>在布局中同步</b>
-          {switches.map(([key, label, hint]) => <div key={key}>
-            <TxSwitch label={label} checked={syncOptions(views)[key]} onCheckedChange={checked => sync(key,checked)}/>
-            <small>{hint}</small>
-          </div>)}
-        </TxPopover>
-      </>}
-      <span className="mn-spacer"/>
-      {snap.smart && <>
-        <select aria-label="智能预警" title="独立于自定义条件。智能预警按已收盘分钟计算，使用前 3 个完整交易日作为基准。重要异动合并弹窗，方向提醒可选静默合并弹窗，普通放量只记入面板。开启后为已启用的沪深股票读取腾讯和新浪分钟线。异动解读按需对比沪深 300，同行不足时自动补充行业样本。参照股不触发提醒。临近分钟收盘的同股同向自定义提醒最多等 5 秒合并，原始记录分别保留。"
-          disabled={busy} value={snap.smart.mode} onChange={async e => {
-            const mode=e.target.value;
-            wait(true); warn("");
-            try {
-              const smart=await panelCall<NonNullable<Snapshot["smart"]>>(ctx,"monitor",{action:"smart",mode});
-              show(prev=>prev && {...prev, smart}); reload(n=>n+1);
-            } catch {warn("智能预警设置未保存");} finally {wait(false);}
+      <div className="mn-line">
+        <TxIcon name="bell"/><b>盯盘</b>
+        <small>腾讯财经 · {snap.session}　已开启 {enabled} / {symbols.length}</small>
+        {symbols.length > 0 && <>
+          <TxButton variant="quiet" aria-pressed={showList} onClick={() => {
+            if (width < 1200 && history) toggleHistory(false);
+            toggleSidebar(!showList);
+          }}>列表</TxButton>
+          <TxButton variant="quiet" aria-pressed={views.single} className="mn-mode" onClick={() => sync("symbol", !views.single)}
+            title={views.single ? "恢复之前的多股标签和分屏" : "用当前股票同时查看多个周期，共用原提醒"}>
+            {views.single ? "返回多股" : "同股多周期"}
+          </TxButton>
+          <TxSelect aria-label="图表布局" value="" onChange={e => {
+            const count = Number(e.target.value);
+            if (views.single) setViews(prev => ({...prev, count}));
+            else change(grid(symbols, count));
           }}>
-          <option value="off">智能预警 · 关</option>
-          <option value="important">智能预警 · 仅重要弹窗</option>
-          <option value="direction">智能预警 · 含方向弹窗</option>
-        </select>
-        {snap.smart.mode!=="off" && <small title="已收盘分钟独立识别。主源腾讯，备用新浪。切换后不混算两家行情。">{snap.smart.status}</small>}
-      </>}
-      <button aria-pressed={history} onClick={() => toggleHistory(!history)}>提醒记录 · {events.length}</button>
-      {add}
+            <option value="" disabled>布局 · {views.single ? views.count : visible.length} 屏</option>
+            {(views.single ? [2,4,6] : [1,2,4,8]).map(n => <option key={n} value={n} disabled={!views.single && n > symbols.length}>{n === 1 ? "合并为标签页" : n + " 屏"}</option>)}
+          </TxSelect>
+          <TxPopover label="图表联动" open={menu} onOpenChange={setMenu} className="mn-sync" trigger={<TxButton variant="quiet">图表联动</TxButton>}>
+            <b>在布局中同步</b>
+            {switches.map(([key, label, hint]) => <div key={key}>
+              <TxSwitch label={label} checked={syncOptions(views)[key]} onCheckedChange={checked => sync(key,checked)}/>
+              <small>{hint}</small>
+            </div>)}
+          </TxPopover>
+        </>}
+      </div>
+      <div className="mn-line">
+        {snap.smart && <>
+          <TxSelect aria-label="智能预警" title="独立于自定义条件。智能预警按已收盘分钟计算，使用前 3 个完整交易日作为基准。重要异动合并弹窗，方向提醒可选静默合并弹窗，普通放量只记入面板。开启后为已启用的沪深股票读取腾讯和新浪分钟线。异动解读按需对比沪深 300，同行不足时自动补充行业样本。参照股不触发提醒。临近分钟收盘的同股同向自定义提醒最多等 5 秒合并，原始记录分别保留。"
+            disabled={busy} value={snap.smart.mode} onChange={async e => {
+              const mode=e.target.value;
+              wait(true); warn("");
+              try {
+                const smart=await panelCall<NonNullable<Snapshot["smart"]>>(ctx,"monitor",{action:"smart",mode});
+                show(prev=>prev && {...prev, smart}); reload(n=>n+1);
+              } catch {warn("智能预警设置未保存");} finally {wait(false);}
+            }}>
+            <option value="off">智能预警 · 关</option>
+            <option value="important">智能预警 · 仅重要弹窗</option>
+            <option value="direction">智能预警 · 含方向弹窗</option>
+          </TxSelect>
+          {snap.smart.mode!=="off" && <small title="已收盘分钟独立识别。主源腾讯，备用新浪。切换后不混算两家行情。">{snap.smart.status}</small>}
+        </>}
+        {canReturn && <TxButton variant="quiet" onClick={returnToAlerts}>← 返回{jump && stocks[jump.from]?.name || "提醒记录"}</TxButton>}
+        <TxButton variant="quiet" className="mn-mode" aria-pressed={history} onClick={() => toggleHistory(!history)}>提醒记录 · {events.length}</TxButton>
+        {add}
+      </div>
     </header>
     {(offline || snap.error || (error && !editing)) && <em role="alert" className="mn-warning">{offline ? "行情服务断开，正在重试" : (!editing && error) || snap.error}</em>}
-    <div className="mn-main">
-      {sidebar && !!symbols.length && <aside>
-        <div className="mn-tools">
-          <label><input type="checkbox" checked={selected.length === symbols.length}
-            onChange={e => select(e.target.checked ? symbols : [])}/> {selected.length ? selected.length + " 只" : "全选"}</label>
-          <span className="mn-spacer"/>
-          {selected.length ? <>
-            <button onClick={() => openEditor(selected)}>设置</button>
-            <button disabled={busy} onClick={() => mutate("enable", {symbols: selected, enabled: !selected.every(s => stocks[s]?.enabled)})}>
-              {selected.every(s => stocks[s]?.enabled) ? "暂停" : "开启"}</button>
-            <button onClick={() => remove(true)}>移除</button>
-          </> : <small>现价 / 涨跌幅</small>}
+    <TxSplit sideLabel="提醒记录" sidePosition="end" min={300} max={535}
+      mainMin={showList ? 880 : 650} width={panelWidth} onWidth={setPanelWidth} sideHidden={!history}
+      side={<AlertHistory events={events} stocks={stocks} visible={visible} close={() => toggleHistory(false)}
+        focus={symbol => {
+          const from = views.single ? views.symbol : leaves(tree).find(leaf => leaf.tabs.includes(symbol))?.active;
+          focus(symbol);
+          if (from && (from !== symbol || width <= 760)) setJump({from, to:symbol, single:views.single});
+          if (width <= 760) toggleHistory(false);
+        }}/>}>
+      <div className="mn-main">
+        {showList && !!symbols.length && <aside>
+          <div className="mn-tools">
+            <label><TxInput type="checkbox" checked={selected.length === symbols.length}
+              onChange={e => select(e.target.checked ? symbols : [])}/> {selected.length ? selected.length + " 只" : "全选"}</label>
+            <span className="mn-spacer"/>
+            {selected.length ? <>
+              <TxButton variant="quiet" onClick={() => openEditor(selected)}>设置</TxButton>
+              <TxButton variant="quiet" disabled={busy} onClick={() => mutate("enable", {symbols: selected, enabled: !selected.every(s => stocks[s]?.enabled)})}>
+                {selected.every(s => stocks[s]?.enabled) ? "暂停" : "开启"}</TxButton>
+              <TxButton variant="quiet" onClick={() => remove(true)}>移除</TxButton>
+            </> : <small>现价 / 涨跌幅</small>}
+          </div>
+          <div className="mn-list">{symbols.map(s => {
+            const q = quotes[s], stock = stocks[s];
+            return <div key={s} className="mn-stock" data-active={visible.includes(s)}>
+              <TxInput type="checkbox" aria-label={"选择" + stock.name} checked={selected.includes(s)}
+                onChange={e => select(e.target.checked ? [...selected,s] : selected.filter(id => id !== s))}/>
+              <TxButton variant="quiet" onClick={() => focus(s)} className="mn-open">
+                <span><b>{stock.name}</b><small>{s}</small></span>
+                <span style={{color: tone(q)}}>{q?.price.toFixed(2) ?? "—"}<small>{!stock.enabled ? "已暂停" : stale(snap,s) ? "延迟" : pct(q)}</small></span>
+              </TxButton>
+              <TxButton variant="quiet" title={"设置提醒 · " + stock.name} onClick={() => openEditor([s])}><TxIcon name="bell"/>{stock.rules.length}</TxButton>
+            </div>;
+          })}</div>
+          <small className="mn-hint">交易时段约 3 秒取一次报价。切换页面后继续监控，完全退出 TALYX 后停止。</small>
+          {snap.smart && snap.smart.mode!=="off" && <small className="mn-hint" title="补充样本只用于解读，不加入盯盘。两类触发记录分别保留。">解读参考沪深 300 和同业样本。同股同分钟同向提醒最多等 5 秒合并。</small>}
+        </aside>}
+        <div className="mn-stage">
+          {symbols.length ? <Sheets tree={tree} snap={snap} change={change} edit={s => openEditor([s])}
+            views={views} update={setViews} focus={focus}
+            onPeriod={(id,p) => setViews(prev => setPeriod(prev,id,p,tree))}/> :
+            <div className="mn-center"><TxIcon name="bell"/><b>添加第一组盯盘股票</b>
+              <small>输入多只 A 股或导入自选，设置提醒后自动打开分钟图。</small>{add}</div>}
         </div>
-        <div className="mn-list">{symbols.map(s => {
-          const q = quotes[s], stock = stocks[s];
-          return <div key={s} className="mn-stock" data-active={visible.includes(s)}>
-            <input type="checkbox" aria-label={"选择" + stock.name} checked={selected.includes(s)}
-              onChange={e => select(e.target.checked ? [...selected,s] : selected.filter(id => id !== s))}/>
-            <button onClick={() => focus(s)} className="mn-open">
-              <span><b>{stock.name}</b><small>{s}</small></span>
-              <span style={{color: tone(q)}}>{q?.price.toFixed(2) ?? "—"}<small>{!stock.enabled ? "已暂停" : stale(snap,s) ? "延迟" : pct(q)}</small></span>
-            </button>
-            <button title={"设置提醒 · " + stock.name} onClick={() => openEditor([s])}><TxIcon name="bell"/>{stock.rules.length}</button>
-          </div>;
-        })}</div>
-        <small className="mn-hint">交易时段约 3 秒取一次报价。切换页面后继续监控，完全退出 TALYX 后停止。</small>
-        {snap.smart && snap.smart.mode!=="off" && <small className="mn-hint" title="补充样本只用于解读，不加入盯盘。两类触发记录分别保留。">解读参考沪深 300 和同业样本。同股同分钟同向提醒最多等 5 秒合并。</small>}
-      </aside>}
-      <div className="mn-stage">
-        {symbols.length ? <Sheets tree={tree} snap={snap} change={change} edit={s => openEditor([s])}
-          views={views} update={setViews} focus={focus}
-          onPeriod={(id,p) => setViews(prev => setPeriod(prev,id,p,tree))}/> :
-          <div className="mn-center"><TxIcon name="bell"/><b>添加第一组盯盘股票</b>
-            <small>输入多只 A 股或导入自选，设置提醒后自动打开分钟图。</small>{add}</div>}
       </div>
-    </div>
-    {history && <section className="mn-log">
-      <div className="mn-tools"><b>提醒记录</b><small>最近 100 条 · 北京时间</small><span className="mn-spacer"/>
-        <small>{views.single ? "切换股票时保留各屏周期，提醒按股票共用" : "拖动标签到图表边缘分屏，拖到中央合并"}</small></div>
-      <div className="mn-list">{events.length ? events.map(evt =>
-        <Fragment key={[evt.time,evt.symbol,evt.rule].join("|")}>
-        <button onClick={() => focus(evt.symbol)} disabled={!stocks[evt.symbol]}>
-          <small>{stamp(evt.time)}</small><b>{evt.name}</b><small>{evt.symbol}</small><span>{evt.rule}</span>
-          <strong>{evt.price.toFixed(2)}</strong>{evt.failed && <em>系统通知失败</em>}
-        </button>
-        {evt.explanation && <details className="mn-explain">
-          <summary>异动解读 · {evt.explanation.verdict}</summary>
-          {evt.explanation.lines.map(line=><div key={line}>{line}</div>)}
-          {evt.explanation.clues.map((x,k)=><div className="mn-clue" key={k}>
-            <small>{x.label}</small><br/>
-            {x.url ? <a href={x.url} target="_blank" rel="noopener noreferrer">{x.title} ↗</a> : x.title}
-            <div>{x.reason}</div></div>)}
-          <small>仅用预警时已收录的线索。关注度不代表涨跌概率，相关性不代表因果。</small>
-        </details>}
-        </Fragment>) : <small className="mn-hint">暂无触发记录</small>}</div>
-    </section>}
+    </TxSplit>
     {editing && <Editor title={!editing.length ? "添加盯盘股票" : editing.length === 1 ? stocks[editing[0]]?.name + " · 提醒设置" :
         "批量覆盖 " + editing.length + " 只股票的提醒设置"}
       ctx={ctx} stocks={stocks} ids={editing} busy={busy} error={error} close={() => {warn(""); edit(null);}}
       submit={(query, settings, resetStart) => mutate(editing.length ? "save" : "add", {symbols: editing, query, settings, resetStart})}/>}
     {removing && <div className="mn-cover"><div className="mn-dialog" role="dialog">
       <header>停止监控并移除选中的 {selected.length} 只股票？已触发的记录会保留。</header>
-      <footer><span className="mn-spacer"/><button onClick={() => remove(false)}>取消</button>
-        <button className="primary" disabled={busy} onClick={() => mutate("remove", {symbols: selected})}>确认移除</button></footer>
+      <footer><span className="mn-spacer"/><TxButton variant="quiet" onClick={() => remove(false)}>取消</TxButton>
+        <TxButton variant="quiet" className="primary" disabled={busy} onClick={() => mutate("remove", {symbols: selected})}>确认移除</TxButton></footer>
     </div></div>}
   </div>;
 }

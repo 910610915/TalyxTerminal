@@ -1,160 +1,423 @@
-"""Aligned pool closes and returns used in research and published allocation tracking."""
+"""Aligned pool closes, union/common calendars, cross-timezone W-FRI weekly covariance, and risk-free series.
+
+Removes legacy ``pool.proxy`` / ``splice_proxy`` completely.
+Supports:
+- Pure symbols, pure strategies (immutable ``strategy_returns`` snapshots), or mixed pools
+- Union trading-day equity accounting (closed markets earn 0%, reporting effective union annualization)
+- Common trading-day rebalance & effective date scheduling with long-holiday deferral notices
+- Cross-timezone automatic complete ``W-FRI`` weekly covariance (drops incomplete trailing week,
+  verifies sample count, strictly zero lookahead) with explicit frequency & sample-week reporting
+"""
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
 import pandas as pd
 
-
-def money(code):
-    """A currency as the pool compares it: the dollar stablecoins a crypto pair is quoted in count as dollars."""
-    code = str(code or "").strip().upper()
-    return "USD" if code in ("USDT", "USDC", "BUSD") else code
+from .allocation_calendar import close_stamps, primary_dates
+from .i18n import t
+from .market_facts import released_indices
 
 
-def splice_proxy(closes, name, proxy):
-    """The asset's prices before its first day, taken from the proxy's: the proxy's closes scaled so the two agree on the asset's first day (the joining day is the
-    first day both have a price). Returns (the day joined, the correlation of the two over their common days) or None when there is nothing to join."""
-    own, other = closes[name], closes[proxy]
-    first = own.first_valid_index()
-    if first is None or other.first_valid_index() is None or other.first_valid_index() >= first:
-        return None
-    at = other.loc[:first].dropna()
-    if at.empty:
-        return None
-    scale = own[first] / at.iloc[-1]
-    before = other.loc[other.index < first].dropna() * scale
-    closes.loc[before.index, name] = before
-    both = pd.concat([own.pct_change(), other.pct_change()], axis=1).dropna()
-    both = both.loc[both.index >= first]
-    corr = float(both.iloc[:, 0].corr(both.iloc[:, 1])) if len(both) > 2 else float("nan")
-    if not corr >= 0.8:
-        raise ValueError(f"{proxy} and {name} correlate {corr:.2f} over their common {len(both) / 252:.0f} years; pick another proxy")
-    return first, corr
+def money(code) -> str:
+    """Normalize USD stablecoins to USD for cross-currency FX lookup."""
+    text = str(code or "").strip().upper()
+    return "USD" if text in ("USDT", "USDC", "BUSD") else text
 
 
-def risk_free_per_bar(spec, index, annual):
-    """The risk-free rate an observation on each day of `index` (days, as the pool's returns are indexed) from the run's rate (`{basis: zero}`, `{basis: fixed,
-    pct}` or `{basis: irx, rows: [[ms, percent a year]], unavailable}`): the fixed percent, or the newest ^IRX close not later than the day, over `annual`. 0.0 for
-    zero; None when Market has no rate, so what uses it is empty. The backtest and the library's figures after publication both read it."""
-    if spec["basis"] == "zero":
+def risk_free_per_bar(spec: dict | None, index: pd.DatetimeIndex, annual: float, *, decisions=None):
+    """Per-bar risk-free rate series (or scalar 0.0 / fixed / None when ^IRX unavailable)."""
+    if not spec or spec.get("basis") == "zero":
         return 0.0
-    if spec["basis"] == "fixed":
-        return float(spec["pct"]) / 100 / annual
+    if spec.get("basis") == "fixed":
+        return float(spec["pct"]) / 100.0 / float(annual)
     if spec.get("unavailable") or not spec.get("rows"):
         return None
-    days = pd.to_datetime([row[0] for row in spec["rows"]], unit="ms", utc=True).tz_localize(None).normalize()
-    pct = pd.Series([float(row[1]) for row in spec["rows"]], index=days)
-    pct = pct[~pct.index.duplicated(keep="last")].sort_index()
-    return pct.reindex(pct.index.union(index)).ffill().reindex(index) / 100 / annual
+    if decisions is None:
+        raise ValueError(t("This historical freeze lacks the metadata required to rerun."))
+    pos = released_indices([r[0] for r in spec["rows"]], decisions)
+    pct = np.array([float(r[1]) for r in spec["rows"]])
+    return pd.Series(np.where(pos >= 0, pct[pos], np.nan) / 100.0 / annual, index=index)
 
 
 ALIGN_RULE = {"weekly": ("W-FRI", 52, 5), "monthly": ("M", 12, 21)}
 
 
-def observations_a_year(settings, calendar):
-    """Observations a year of the pool's returns: 52 or 12 when they are aligned weekly or monthly, else `calendar` (Market's count of the data's bars a year)."""
-    rule = ALIGN_RULE.get(settings.get("align") or "common")
-    return rule[1] if rule else calendar
+def _calendar_family(cal: str | None) -> str:
+    c = str(cal or "XNYS").strip().upper()
+    if c in ("24_7", "CRYPTO", "UTC"):
+        return "CRYPTO"
+    if c in ("XSHG", "XSHE", "SSE", "SZSE", "CN", "SHANGHAI", "ASIA/SHANGHAI"):
+        return "CN"
+    if c in ("XHKG", "HKEX", "HK", "ASIA/HONG_KONG"):
+        return "HK"
+    if c in ("XNYS", "XNAS", "NASDAQ", "NYSE", "US", "AMERICA/NEW_YORK"):
+        return "US"
+    if c in ("FX_24_5", "FX"):
+        return "FX"
+    return c
 
 
-def aligned_lookback(settings):
-    """The lookback is written in days; on weekly or monthly returns it counts that many days' worth of rows."""
-    rule = ALIGN_RULE.get(settings.get("align") or "common")
-    lookback = int(settings.get("lookback", 252))
-    return lookback if rule is None else max(8 if rule[1] == 52 else 6, round(lookback / rule[2]))
+def is_cross_timezone_pool(calendars: dict[str, str] | list[str] | None, zones: dict[str, str] | None = None) -> bool:
+    """True when pool spans distinct incompatible trading calendars/timezones (e.g. US + CN, US + Crypto)."""
+    families: set[str] = set()
+    if isinstance(calendars, dict):
+        for val in calendars.values():
+            if val:
+                families.add(_calendar_family(val))
+    elif isinstance(calendars, list):
+        for val in calendars:
+            if val:
+                families.add(_calendar_family(val))
+    if zones:
+        for val in zones.values():
+            if val:
+                families.add(_calendar_family(val))
+    return len(families) > 1
 
 
-def period_returns(closes):
-    """Close-to-close returns of aligned closes: a period without a close has no return (the holding stays at its last close), and the period the close comes back in
-    carries the whole move from the last close before the gap (a halt that spans a whole week or month on weekly or monthly returns)."""
-    return closes / closes.ffill().shift(1) - 1
-
-
-def period_closes(closes, period):
-    """Each asset's last close in each week or month (`period`: W-FRI or M), on the period's last day with a close: its
-    last trading day, a Thursday when Good Friday closes the market, never a day without a bar."""
-    traded = closes.dropna(how="all")
-    periods = traded.index.to_period(period)
-    last = traded.groupby(periods).last()
-    last.index = pd.DatetimeIndex(traded.index.to_series().groupby(periods).max().to_numpy(), name=closes.index.name)
-    return last
-
-
-def daily_returns(bars, pool, settings=None, zones=None):
-    """The one definition of the pool's returns, used by the backtest worker and by `q.allocate` (so the frozen run and the original run agree to the bit):
-    prices in another currency are converted with the rate columns the Host froze next to them (`settings.fxColumns`); an asset's missing early history is taken from
-    its proxy (`settings.proxyColumns`); then from the common start (the latest first price, a proxied asset counting from its proxy's), on the days every pool asset
-    has a close (`align` common days), or the last of each week or month; a missing close is crossed (`period_returns`: the return runs across the gap), never filled with 0. Only the pool's
-    columns count (a benchmark's missing day does not remove a day from the pool)."""
-    settings = settings or {}
-    ordered = bars.sort_values("label")
+def session_dates(ordered, zones):
+    """A sessionDate is already the exchange trading date, independent of UTC label placement."""
     dates = pd.to_datetime(ordered["label"], unit="ms", utc=True)
     session = dates.dt.tz_localize(None).dt.normalize()
+    if "sessionDate" in ordered:
+        explicit = ordered["sessionDate"].notna()
+        session.loc[explicit] = pd.to_datetime(ordered.loc[explicit, "sessionDate"], format="%Y-%m-%d")
+    else:
+        explicit = pd.Series(False, index=ordered.index)
     for name, zone in (zones or {}).items():
-        selected = ordered["column"] == name
-        session.loc[selected] = dates.loc[selected].dt.tz_convert(zone).dt.tz_localize(None).dt.normalize()
-    closes = ordered.groupby([session, "column"])["close"].last().unstack("column")
-    pool = [name for name in pool if name in closes.columns] or list(closes.columns)
-    fx_columns, proxy_columns = settings.get("fxColumns"), settings.get("proxyColumns")
+        selected = (ordered["column"] == name) & ~explicit
+        if selected.any():
+            session.loc[selected] = dates.loc[selected].dt.tz_convert(zone).dt.tz_localize(None).dt.normalize()
+    return session
+
+
+def align_auxiliary(cutoff, part):
+    """Value an auxiliary only when it was public, on the primary pool's trading days."""
+    material = part.sort_values("label")
+    pos = released_indices(material["knownAt"], cutoff)
+    keep = pos >= 0
+    observed = material.iloc[pos[keep]].reset_index(drop=True)
+    dates = cutoff.index[keep]
+    observed["sessionDate"] = dates.strftime("%Y-%m-%d")
+    observed["label"] = dates.as_unit("ms").asi8
+    return observed
+
+
+def adjusted_bar_close(ordered: pd.DataFrame) -> pd.Series:
+    """Compute split+dividend adjusted close from raw ``close`` and exact float64 ``mp`` multiplier when present."""
+    close_s = pd.to_numeric(ordered["close"], errors="coerce").astype(float)
+    if ordered.empty or "mp" not in ordered.columns:
+        return close_s
+    col_keys = ordered["column"].astype(str)
+    mp_s = pd.to_numeric(ordered["mp"], errors="coerce").astype(float)
+    mp_ff = mp_s.groupby(col_keys).ffill().fillna(1.0)
+    anchor = mp_ff.groupby(col_keys).transform("last")
+    scale = np.where(np.isfinite(anchor) & (anchor > 0.0), mp_ff / anchor, 1.0)
+    return close_s * scale
+
+
+def complete_weekly_returns(
+    union_closes: pd.DataFrame,
+    traded_mask: pd.DataFrame | None = None,
+    *,
+    as_of: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Compute complete ``W-FRI`` weekly close-to-close returns with strictly zero lookahead.
+
+    - Truncates strictly at ``<= as_of`` when provided.
+    - Drops any incomplete trailing week whose last observed date precedes that week's Friday.
+    """
+    _ = traded_mask
+    closes = union_closes.loc[:as_of] if as_of is not None else union_closes
+    if closes.empty:
+        return pd.DataFrame(columns=closes.columns, dtype=float)
+    idx = closes.index
+    idx_naive = idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
+    periods = idx_naive.to_period("W-FRI")
+    weekly = closes.groupby(periods).last()
+    last_dates = pd.Series(idx_naive, index=idx_naive).groupby(periods).max()
+
+    # Drop incomplete trailing week whenever the last observed bar is strictly before Friday.
+    if len(weekly) >= 1:
+        tail_period = weekly.index[-1]
+        tail_last_obs = last_dates.iloc[-1]
+        tail_friday = tail_period.end_time.normalize()
+        if tail_last_obs < tail_friday:
+            weekly = weekly.iloc[:-1]
+            last_dates = last_dates.iloc[:-1]
+
+    weekly.index = pd.DatetimeIndex(last_dates.to_numpy(), name=closes.index.name)
+    if len(weekly) < 2:
+        return pd.DataFrame(columns=closes.columns, dtype=float)
+    # Forward-fill across single-market holiday weeks inside active life, then pct_change.
+    rets = weekly / weekly.ffill().shift(1) - 1.0
+    return rets.iloc[1:]
+
+
+def complete_monthly_returns(
+    union_closes: pd.DataFrame,
+    *,
+    as_of: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Compute complete calendar-month close-to-close returns with strictly zero lookahead.
+
+    Truncates strictly at ``<= as_of`` when provided and drops an incomplete trailing month
+    whose last observed bar precedes that month's final weekday.
+    """
+    closes = union_closes.loc[:as_of] if as_of is not None else union_closes
+    if closes.empty:
+        return pd.DataFrame(columns=closes.columns, dtype=float)
+    idx = closes.index
+    idx_naive = idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
+    periods = idx_naive.to_period("M")
+    monthly = closes.groupby(periods).last()
+    last_dates = pd.Series(idx_naive, index=idx_naive).groupby(periods).max()
+
+    if len(monthly) >= 1:
+        tail_period = monthly.index[-1]
+        tail_last_obs = last_dates.iloc[-1]
+        tail_end = tail_period.end_time.normalize()
+        last_bday = tail_end - pd.Timedelta(days=max(0, tail_end.weekday() - 4))
+        if tail_last_obs < last_bday:
+            monthly = monthly.iloc[:-1]
+            last_dates = last_dates.iloc[:-1]
+
+    monthly.index = pd.DatetimeIndex(last_dates.to_numpy(), name=closes.index.name)
+    if len(monthly) < 2:
+        return pd.DataFrame(columns=closes.columns, dtype=float)
+    rets = monthly / monthly.ffill().shift(1) - 1.0
+    return rets.iloc[1:]
+
+
+def aligned_lookback(settings: dict[str, Any], *, cov_freq: str | None = None) -> int:
+    """Convert trading-day lookback to observation count for the effective covariance frequency."""
+    lookback = int(settings.get("lookback", 252))
+    freq = cov_freq or (settings.get("align") or "common")
+    if freq == "weekly":
+        return lookback // 5
+    if freq == "monthly":
+        return lookback // 21
+    return lookback
+
+
+def build_pool_panel(
+    bars: pd.DataFrame,
+    pool: list[str],
+    settings: dict[str, Any] | None = None,
+    *,
+    zones: dict[str, str] | None = None,
+    calendars: dict[str, str] | None = None,
+    strategy_returns: dict[str, pd.Series] | None = None,
+    strategy_known=None,
+    sessions=None,
+    membership=None,
+    until=None,
+) -> dict[str, Any]:
+    """Build unified Allocation price & return panel supporting:
+    - Pure symbols, pure strategies, or mixed pools
+    - Union trading-day returns for equity accounting (0% on single-market holidays)
+    - Traded-day mask for common-trading-day rebalancing & holiday deferral
+    - Automatic ``W-FRI`` weekly covariance for cross-timezone pools (zero lookahead)
+    - Explicit FX conversion without legacy ``proxy`` splicing
+    """
+    settings = settings or {}
     base = money(settings.get("currency") or "USD")
-    if fx_columns is None or proxy_columns is None:   # a frozen run carries only the declared settings: the pool rows say which column is whose proxy and rate
-        derived_fx, derived_proxy = {}, {}
+    closes_parts: dict[str, pd.Series] = {}
+    timing = {}
+    anchors = {}
+    members = {}
+    known = dict(strategy_known or {})
+    amount_parts: dict[str, pd.Series] = {}
+
+    if bars is not None and not bars.empty:
+        ordered = bars.sort_values("label")
+        session = session_dates(ordered, zones)
+        col_str = ordered["column"].astype(str)
+        adj_close = adjusted_bar_close(ordered)
+        if pd.MultiIndex.from_arrays([session, col_str]).has_duplicates:
+            raise ValueError("Expected a unique daily close for each instrument.")
+        pivoted = adj_close.groupby([session, col_str]).last().unstack("column")
+        for col, frame in ordered.groupby(col_str):
+            if col not in pool:
+                continue
+            dates = session.loc[frame.index]
+            def by_day(values):
+                return pd.Series(values.to_numpy(), index=dates)
+            if "closeAt" in frame:
+                timing[col] = by_day(frame["closeAt"])
+            if "knownAt" in frame:
+                known[col] = by_day(frame["knownAt"])
+            if "isMember" in frame:
+                members[col] = by_day(frame["isMember"])
+            if "mp" in frame:
+                anchors[col] = by_day(frame["mp"]).ffill().fillna(1)
+        for col in pivoted.columns:
+            closes_parts[str(col)] = pivoted[col].astype(float)
+
+        has_turnover = "turnover" in ordered.columns
+        has_volume = "volume" in ordered.columns
+        if has_turnover or has_volume:
+            raw_c = pd.to_numeric(ordered["close"], errors="coerce").astype(float)
+            raw_v = pd.to_numeric(ordered["volume"], errors="coerce").astype(float) if has_volume else pd.Series(np.nan, index=ordered.index)
+            fallback_amt = (raw_c * raw_v).where((raw_c > 0.0) & (raw_v > 0.0))
+            if has_turnover:
+                raw_t = pd.to_numeric(ordered["turnover"], errors="coerce").astype(float)
+                bar_amt = raw_t.where(raw_t.notna() & (raw_t > 0.0), fallback_amt)
+            else:
+                bar_amt = fallback_amt
+            piv_amt = bar_amt.groupby([session, col_str]).last().unstack("column")
+            for col in piv_amt.columns:
+                if piv_amt[col].notna().any():
+                    amount_parts[str(col)] = piv_amt[col].astype(float)
+
+    # Inject immutable strategy_returns snapshot curves as compounded equity index (starting at 1.0).
+    for name, ret_s in (strategy_returns or {}).items():
+        s = pd.Series(ret_s, dtype=float).sort_index()
+        if not np.isfinite(s).all() or (s < -1).any():
+            raise ValueError("Expected finite daily strategy returns of at least -100%.")
+        if s.index.tz is not None:
+            s.index = s.index.tz_convert("UTC").tz_localize(None).normalize()
+        else:
+            s.index = pd.DatetimeIndex(s.index).normalize()
+        if s.index.has_duplicates or name in closes_parts:
+            raise ValueError("Each strategy needs one observation per day and a unique identity.")
+        eq = (1.0 + s).cumprod()
+        closes_parts[str(name)] = eq
+
+    if not closes_parts:
+        raise ValueError("No market bars or strategy return snapshots were available for the pool.")
+
+    all_closes = pd.DataFrame(closes_parts).sort_index()
+    requested_pool = list(pool) if pool else list(all_closes.columns)
+    present_pool = [name for name in requested_pool if name in all_closes.columns and all_closes[name].notna().any()]
+    missing_pool = [{"asset": name, "reason": "no_data"} for name in requested_pool if name not in present_pool]
+    if not present_pool:
+        raise ValueError("None of the requested pool assets have price data.")
+
+    # FX conversion into base currency (no proxy splicing).
+    fx_columns = settings.get("fxColumns")
+    if fx_columns is None:
+        fx_columns = {}
         for row in settings.get("pool") or []:
-            proxy = str(row.get("proxy") or "").split(":")[-1].strip()
-            if proxy and proxy in closes.columns:
-                derived_proxy[row["ticker"]] = proxy
+            ticker = row.get("ticker")
             code = money(row.get("currency"))
-            if code and code != base and row["ticker"] in closes.columns:
+            if ticker in present_pool and code and code != base:
                 for invert, pair in ((False, (code, base)), (True, (base, code))):
-                    found = next((text for text in (f"{pair[0]}{pair[1]}=X", f"{pair[0]}{pair[1]}", f"{pair[0]}/{pair[1]}") if text in closes.columns), None)
+                    candidates = (
+                        f"FX:{pair[0]}_{pair[1]}",
+                        f"{pair[0]}{pair[1]}=X",
+                        f"{pair[0]}{pair[1]}",
+                        f"{pair[0]}/{pair[1]}",
+                    )
+                    found = next((text for text in candidates if text in all_closes.columns), None)
                     if found:
-                        derived_fx[row["ticker"]] = {"column": found, "invert": invert}
+                        fx_columns[ticker] = {"column": found, "invert": invert}
                         break
-        fx_columns = derived_fx if fx_columns is None else fx_columns
-        proxy_columns = derived_proxy if proxy_columns is None else proxy_columns
-    # Verify every non-base pool asset has an available FX rate column rather than silently treating the rate as 1.0.
     for row in settings.get("pool") or []:
         ticker = row.get("ticker")
         code = money(row.get("currency"))
-        if ticker in pool and code and code != base:
+        if ticker in present_pool and code and code != base:
             rate = (fx_columns or {}).get(ticker)
-            if not rate or rate.get("column") not in closes.columns or closes[rate["column"]].dropna().empty:
+            if not rate or rate.get("column") not in all_closes.columns or all_closes[rate["column"]].dropna().empty:
                 raise ValueError(f"Missing FX rate for {ticker} ({code} to {base})")
-    # Convert every asset and proxy column into base currency before splicing proxies.
-    converted = set()
+
+    # Keep original tradability. FX moves also revalue existing positions on local holidays.
+    primary = all_closes[present_pool]
+    traded = primary.notna()
+    calendars = {name: calendars[name] for name in present_pool} if calendars else {}
+    union_days = primary_dates(primary.dropna(how="all").index, calendars, sessions)
+    all_amounts = pd.DataFrame(amount_parts).reindex(all_closes.index) if amount_parts else None
     for name, rate in (fx_columns or {}).items():
-        if name in closes.columns and rate["column"] in closes.columns and name not in converted:
-            factor = closes[rate["column"]].ffill()
-            closes[name] = closes[name] * (1 / factor if rate.get("invert") else factor)
-            converted.add(name)
-    spliced = {}
-    for name, proxy in (proxy_columns or {}).items():
-        if name in pool and proxy in closes.columns:
-            # If the proxy had no explicit FX entry but the asset was converted in the same currency, convert proxy in the same currency before splicing.
-            if proxy not in converted and name in (fx_columns or {}) and proxy not in pool:
-                rate = fx_columns[name]
-                if rate["column"] in closes.columns:
-                    factor = closes[rate["column"]].ffill()
-                    closes[proxy] = closes[proxy] * (1 / factor if rate.get("invert") else factor)
-                    converted.add(proxy)
-            found = splice_proxy(closes, name, proxy)
-            if found:
-                spliced[name] = {"proxy": proxy, "to": found[0], "correlation": found[1]}
-    closes = closes[pool]
-    first = {name: closes[name].first_valid_index() for name in pool}
-    start = max(first.values())
+        if name in present_pool and rate["column"] in all_closes.columns:
+            factor = all_closes[rate["column"]].ffill()
+            fx_mult = 1.0 / factor if rate.get("invert") else factor
+            if (all_closes[name].notna() & (~np.isfinite(fx_mult) | (fx_mult <= 0))).any():
+                raise ValueError(f"Missing FX rate for {name} ({rate['column']})")
+            all_closes[name] = all_closes[name].ffill() * fx_mult
+            if all_amounts is not None and name in all_amounts.columns:
+                all_amounts[name] = all_amounts[name] * fx_mult
+
+    pool_closes = all_closes[present_pool].reindex(union_days)
+    first = {name: pool_closes[name].first_valid_index() for name in present_pool}
+    last = {name: pool_closes[name].last_valid_index() for name in present_pool}
+    start = min(first.values())
     earliest = min(first.values())
-    cut_short = [f"{name} starts {first[name]:%b %Y}; {sum(1 for other in pool if first[other] < first[name])} assets lose {(first[name] - earliest).days / 365.25:.1f} years"
-                 for name in pool if (first[name] - earliest).days > 365]
-    sliced = closes.loc[start:]
-    last = {name: closes[name].last_valid_index() for name in pool}
-    ended = {name: day for name, day in last.items() if (max(last.values()) - day).days > 7}   # stopped trading: kept to its last price, then out of the allocation
-    gaps = {name: int(sliced[name].loc[:ended.get(name, sliced.index[-1])].isna().sum()) for name in pool if sliced[name].loc[:ended.get(name, sliced.index[-1])].isna().any()}
-    drop = sliced.isna() & pd.DataFrame({name: sliced.index <= ended.get(name, sliced.index[-1]) for name in pool}, index=sliced.index)
-    common = sliced.loc[~drop.any(axis=1)]
-    rule = ALIGN_RULE.get(settings.get("align") or "common")
-    if rule:
-        common = period_closes(sliced, rule[0])
-        # Drop an incomplete trailing period (e.g. weekend-only crypto bar after Friday close) so active weekday assets are not treated as delisted.
-        active = [name for name in pool if name not in ended]
-        while len(common) > 1 and active and common.iloc[-1][active].isna().any() and not common.iloc[-2][active].isna().all():
-            common = common.iloc[:-1]
-    returns = period_returns(common).iloc[1:]
-    return returns, {"start": start, "first": first, "cutShort": cut_short, "missing": gaps, "closes": common, "spliced": spliced, "ended": ended, "annualization": rule[1] if rule else None}
+    cut_short = [
+        f"{name} starts {first[name]:%b %Y}; {sum(1 for other in present_pool if first[other] < first[name])} assets lose {(first[name] - earliest).days / 365.25:.1f} years"
+        for name in present_pool
+        if (first[name] - earliest).days > 365
+    ]
+
+    sliced = pool_closes.loc[start:until].copy()
+    if len(sliced) < 2:
+        raise ValueError("No return data in this date range.")
+    traded_mask = traded.reindex(sliced.index, fill_value=False)
+    union_ff = sliced.ffill()
+    union_returns = union_ff.pct_change(fill_method=None).iloc[1:]
+    union_traded = traded_mask.reindex(union_returns.index)
+    for name in strategy_returns or {}:
+        # Normalize the first return index level. A late initial observation must
+        # not alter the scale of the price history passed to a weight function.
+        if name in union_ff and not pd.isna(union_ff[name].iat[0]):
+            union_ff[name] = union_ff[name] / union_ff[name].iat[0]
+    dates = union_returns.index
+
+    decisions = close_stamps(dates, calendars, sessions, timing)
+    if (known or membership) and (decisions is None or decisions.isna().any()):
+        raise ValueError(t("This historical freeze lacks the metadata required to rerun."))
+    known_at = pd.DataFrame(known).reindex(index=dates, columns=present_pool) if known else None
+    member = pd.DataFrame(True, index=dates, columns=present_pool)
+    for name, mask in members.items():
+        member[name] = mask.reindex(dates, method="ffill").eq(True)
+    if membership:
+        selected = membership(decisions.to_numpy())
+        for name, mask in selected.items():
+            member[name] &= mask
+    # Adjusted prices are re-anchored to this decision's price units when passed to code.
+    factors = pd.DataFrame(1.0, index=sliced.index, columns=present_pool)
+    for name, mp in anchors.items():
+        factors[name] = mp.reindex(sliced.index).ffill() / mp.iloc[-1]
+
+    # Determine effective covariance frequency.
+    cross_tz = is_cross_timezone_pool(calendars)
+    align_req = (settings.get("align") or "auto").strip().lower()
+    if align_req == "auto":
+        cov_freq = "weekly" if cross_tz else "daily"
+    elif align_req == "weekly":
+        cov_freq = "weekly"
+    elif align_req == "monthly":
+        cov_freq = "monthly"
+    else:
+        cov_freq = "daily"
+
+    union_annual = 365.0 if any(_calendar_family(c) == "CRYPTO" for c in (calendars or {}).values()) else 252.0
+    union_amount = (
+        all_amounts.reindex(index=union_returns.index, columns=present_pool)
+        if all_amounts is not None
+        else None
+    )
+
+    return {
+        "unionReturns": union_returns,
+        "unionCloses": union_ff,
+        "decisions": decisions,
+        "knownAt": known_at,
+        "member": member,
+        "factors": factors,
+        "unionAmount": union_amount,
+        "tradedMask": union_traded,
+        "covFreq": cov_freq,
+        "covAnnual": 52.0 if cov_freq == "weekly" else (12.0 if cov_freq == "monthly" else union_annual),
+        "unionAnnual": union_annual,
+        "crossTimezone": cross_tz,
+        "used": present_pool,
+        "dropped": missing_pool,
+        "first": first,
+        "last": last,
+        "ended": {},
+        "cutShort": cut_short,
+        "start": start,
+        "calendars": dict(calendars or {}),
+    }

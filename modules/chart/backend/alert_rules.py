@@ -81,28 +81,53 @@ class Rule:
     fired_at: int | None = None     # when it last fired (once per minute; kept across restarts, from the log)
     before: list[Values] | None = None
     closed_before: list[Values] | None = None
+    last_closed_time: int | None = None
     history: list[deque] = field(default_factory=list)  # closed left values per moving condition
 
     def __post_init__(self):
         self.history = [deque(maxlen=(item.get("bars") or 1) + 1) for item in self.conditions]
 
-    def rebase(self, closed_lefts: list[list[float | None]], last_closed: list[Values] | None = None) -> None:
+    def rebase(
+        self,
+        closed_lefts: list[list[float | None]],
+        last_closed: list[Values] | None = None,
+        *,
+        last_closed_time: int | None = None,
+    ) -> None:
         """A new window: the first observation sets the baseline again, except on bar close,
         where the window's last closed bar is the baseline; moving conditions get their last
         closed values."""
         self.before, self.closed_before = None, last_closed
+        self.last_closed_time = last_closed_time
+        for queue, lefts in zip(self.history, closed_lefts, strict=True):
+            queue.clear()
+            queue.extend(lefts[-queue.maxlen:])
+
+    def refresh_history(
+        self,
+        closed_lefts: list[list[float | None]],
+        last_closed: list[Values] | None = None,
+    ) -> None:
+        """Silently refresh historical moving windows and closed baseline after a historical backfill
+        revision without firing alerts or resetting live forming/fired state."""
+        if last_closed is not None:
+            self.closed_before = last_closed
         for queue, lefts in zip(self.history, closed_lefts, strict=True):
             queue.clear()
             queue.extend(lefts[-queue.maxlen:])
 
     def observe(self, time: int, closed: bool, values: list[Values], live: bool, now_ms: int) -> bool:
         """Whether the alert fires at this observation (bar ``time``)."""
+        if self.last_closed_time is not None and time <= self.last_closed_time:
+            return False
         if self.frequency == "once_per_bar_close":
             if not closed:
                 return False
             before, self.closed_before = self.closed_before, values
         else:
             before, self.before = self.before, values
+        if closed:
+            self.last_closed_time = time
         pasts = []
         for index, (condition, queue) in enumerate(zip(self.conditions, self.history, strict=True)):
             bars = condition.get("bars") or 1
@@ -116,7 +141,7 @@ class Rule:
                   for index, condition in enumerate(self.conditions))
         if not met or not live:
             return False
-        if self.frequency in ("once_per_bar", "once_per_bar_close") and self.fired_bar == time:
+        if self.frequency in ("once_per_bar", "once_per_bar_close") and self.fired_bar is not None and time <= self.fired_bar:
             return False
         if self.frequency == "once_per_minute" and self.fired_at is not None and now_ms - self.fired_at < MINUTE_MS:
             return False

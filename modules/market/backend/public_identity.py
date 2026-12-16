@@ -2,17 +2,48 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+import re
+from datetime import date, datetime, timedelta
 
 import numpy as np
 import orjson
-import pandas as pd
 from talyx_sdk.i18n import t
 
-from . import calendars
+from . import calendar_cache, calendars
 from .codes import MARKET_CALENDARS, parse_typed
 from .common import MarketError
 from .routing import in_worker
+
+_FRAC_NS_RE = re.compile(r"(\.\d{7,})(?=[Zz+-]|$)")
+
+
+def _parse_zoned_iso_ns(text: str) -> int:
+    """Parse a zoned ISO-8601 instant to UTC nanoseconds without importing pandas on standard formats."""
+    extra_ns = 0
+    match = _FRAC_NS_RE.search(text)
+    parse_text = text
+    if match is not None:
+        frac = match.group(1)[1:]
+        if len(frac) > 9:
+            import pandas as pd
+            stamp = pd.Timestamp(text)
+            if stamp.tz is None:
+                raise ValueError(t("missing timezone"))
+            return int(stamp.value)
+        padded = frac.ljust(9, "0")
+        extra_ns = int(padded[6:9])
+        parse_text = text[:match.start()] + "." + padded[:6] + text[match.end():]
+    try:
+        dt = datetime.fromisoformat(parse_text)
+    except ValueError:
+        import pandas as pd
+        stamp = pd.Timestamp(text)
+        if stamp.tz is None:
+            raise ValueError(t("missing timezone")) from None
+        return int(stamp.value)
+    if dt.tzinfo is None:
+        raise ValueError(t("missing timezone"))
+    return calendar_cache.to_utc_ns(dt) + extra_ns
 
 
 def instant(text, calendar, *, inclusive_end=False):
@@ -22,13 +53,8 @@ def instant(text, calendar, *, inclusive_end=False):
     try:
         if len(text) == 10:
             day = date.fromisoformat(text) + timedelta(days=int(inclusive_end))
-            if calendars.day_start(calendar):
-                return int(calendars.local_midnight(calendar, np.asarray([day], dtype="datetime64[D]"))[0])
-            return pd.Timestamp(day, tz=calendars.timezone(calendar)).value
-        stamp = pd.Timestamp(text)
-        if stamp.tz is None:
-            raise ValueError(t("missing timezone"))
-        return stamp.value + int(inclusive_end)
+            return int(calendars.local_midnight(calendar, np.asarray([day], dtype="datetime64[D]"))[0])
+        return _parse_zoned_iso_ns(text) + int(inclusive_end)
     except (ValueError, OverflowError) as error:
         raise MarketError(
             "invalid_input", t("Expected a trading date or a zoned ISO instant, got {text}", text=text)
@@ -134,12 +160,7 @@ class PublicIdentity:
                     if stamp is None:
                         return None
                     value = int(stamp) - int(last)
-                    return (
-                        pd.Timestamp(value, unit="ns", tz="UTC")
-                        .tz_convert(calendars.timezone(record["calendarId"]))
-                        .date()
-                        .isoformat()
-                    )
+                    return calendar_cache.trading_day_iso_zoneinfo(calendars.timezone(record["calendarId"]), value)
 
                 codes = [
                     {

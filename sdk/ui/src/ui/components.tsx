@@ -20,7 +20,7 @@ import * as SwitchPrimitive from "@radix-ui/react-switch";
 import * as TabsPrimitive from "@radix-ui/react-tabs";
 import * as ToastPrimitive from "@radix-ui/react-toast";
 import * as TooltipPrimitive from "@radix-ui/react-tooltip";
-import { TxIcon } from "./icons";
+import { TxIcon, type IconName } from "./icons";
 import { installUiStyles } from "./inject";
 import { findOverlayRoot, TxOverlayProvider, useOverlayContainer, useModalContainer } from "./overlay";
 import { useDialogFocus } from "./focus";
@@ -1247,6 +1247,55 @@ export function TxDetails({ label = t("Technical details"), children }: { label?
       <code>{children}</code>
       {typeof children === "string" && <TxIconButton size="sm" label={t("Copy technical details")} icon="copy" onClick={() => void navigator.clipboard?.writeText(children)} />}
     </div>}
+  </div>;
+}
+
+/** One headline number: label, value with its unit, the change against the compared run. A number with onClick opens the series behind it. */
+export interface TxKeyNumber { label: string; value?: ReactNode; unit?: string; delta?: ReactNode; tone?: "up" | "down"; title?: string; onClick?: () => void; pending?: string | true }
+
+/** A delta against a compared run: the change carries its own sign and the value's decimals. */
+export function txDelta(change: string, run: string): ReactNode {
+  return <>{change} <em>{t("vs")} {run}</em></>;
+}
+
+export function TxKeyNumbers({ items, columns }: { items: TxKeyNumber[]; columns?: number }) {
+  return <div className="tx-keynumbers" style={{ "--tx-count": columns ?? items.length } as CSSProperties}>
+    {items.map((item, index) => {
+      const pending = item.pending !== undefined;
+      const body = <><div className="tx-knl">{item.label}</div>
+        <div className="tx-knv">{pending ? "—" : <><span className={item.tone === "up" ? "tx-up" : item.tone === "down" ? "tx-down" : undefined}>{item.value}</span>{item.unit && <small>{item.unit}</small>}</>}</div>
+        <div className="tx-knd">{pending ? (item.pending === true ? t("when done") : item.pending) : item.delta}</div></>;
+      return item.onClick && !pending
+        ? <button key={index} type="button" title={item.title} onClick={item.onClick}>{body}</button>
+        : <div key={index} title={item.title} data-pending={pending ? "" : undefined}>{body}</div>;
+    })}
+  </div>;
+}
+
+/** Tags mean the same everywhere: fix (failed, future data), watch, muted (stopped, queued), version. */
+export function TxTag({ tone, icon, title, children, onClick }: { tone?: "fix" | "watch" | "muted" | "version"; icon?: IconName; title?: string; children: ReactNode; onClick?: () => void }) {
+  const content = <>{icon && <TxIcon name={icon} />}{children}</>;
+  if (onClick) return <button type="button" className="tx-tag" data-tone={tone} title={title} onClick={onClick}>{content}</button>;
+  return <span className="tx-tag" data-tone={tone} title={title}>{content}</span>;
+}
+
+/** A plain text status word aligned with TxStatus: fix, watch, ok, muted. */
+export function TxStateWord({ tone, title, children }: { tone: "fix" | "watch" | "ok" | "muted"; title?: string; children: ReactNode }) {
+  return <span className="tx-stateword" data-tone={tone} title={title}>{children}</span>;
+}
+
+/** A failure in place of the result. Code errors link to their line and keep finished results; data problems are amber with the way forward. */
+export function TxFailure({ title, message, code, location, context, tone = "fix", actions, trace }: {
+  title: string; message?: string; code?: boolean; location?: { label: string; onOpen: () => void }; context?: string; tone?: "fix" | "watch";
+  actions?: ReactNode; trace?: { text: string; mine?: boolean }[];
+}) {
+  const [showTrace, setShowTrace] = useState(false);
+  // The title and the message share a line and the buttons sit at its right end; the line the failure is at and where it stopped come under them.
+  return <div className="tx-failure" data-tone={tone === "watch" ? "watch" : undefined}>
+    <div><TxIcon name="alert" /><div style={{ flex: 1, minWidth: 0 }}><h3 style={{ display: "inline" }}>{title}</h3>{message && <span className="tx-failmessage" data-code={code ? "" : undefined} style={{ marginLeft: 10, marginTop: 0 }}>{message}</span>}
+      {(location || context) && <div className="tx-failcontext">{location && <button type="button" onClick={location.onOpen} title={t("Open in the code")}>{location.label}</button>}{context}</div>}</div>
+      {(actions || trace) && <div className="tx-failactions" style={{ padding: 0, flex: "none" }}>{actions}{trace && <TxButton variant="quiet" size="sm" onClick={() => setShowTrace(!showTrace)}>{t("Traceback")}</TxButton>}</div>}</div>
+    {trace && showTrace && <pre>{trace.map((line, index) => <span key={index}>{line.mine ? <b>{line.text}</b> : line.text}{"\n"}</span>)}</pre>}
   </div>;
 }
 

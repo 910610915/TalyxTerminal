@@ -20,6 +20,7 @@ from talyx_sdk.network import (
 
 from vocabulary.instruments import MarketInstrument
 
+from . import calendars
 from .actions import Actions
 from .admin import SourceAdmin
 from .board_data import BoardService
@@ -27,6 +28,7 @@ from .common import MarketError
 from .data import Data
 from .display import place_name
 from .exports import Exports
+from .fundamentals import Fundamentals
 from .handoff import Handoff
 from .identity import IdentityStore
 from .imports import WriteData
@@ -57,6 +59,7 @@ class Market:
         self.ctx, self.root = ctx, root
         self.user_dir = Path(user_dir) if user_dir is not None else (root / "user")
         root.mkdir(parents=True, exist_ok=True)
+        calendars.set_cache_dir(root / "calendar-cache")
         self.egress = egress or Egress()
         from .intelligence import Intelligence
         self.intelligence = Intelligence(root, self.egress)
@@ -90,11 +93,14 @@ class Market:
         self.screener = Screener(self)
         self.intel = IntelService(self)
         self.board = BoardService(self)
+        self.fundamentals = Fundamentals(root, self.board)
         from .monitor import Monitor
         self.monitor = Monitor(self)
         self.panel = Panel(self)
         self.public = PublicActions(self)
         self._tasks: set[asyncio.Task] = set()
+        self._load_catalogs: bool = False
+        self._extension_init_gen: dict[str, int] = {}
         self._secrets: dict[str, str] = {}
         self._source_proxy_passwords: dict[str, str] = {}
         self._auto_update_override: bool | None = None
@@ -118,22 +124,49 @@ class Market:
         return target
 
     async def start(self, *, load_catalogs: bool = True) -> None:
-        seen = set()
-        for source_id, entry in self.registry.entries.items():
-            if id(entry.source) not in seen:
-                seen.add(id(entry.source))
-            await entry.source.load_secrets(source_id)
-            self.registry.restore_rejected(source_id)
-            if not entry.descriptor.get("localGateway"):
-                pwd = await self.secret_get(f"source:{source_id}:proxyPassword")
-                if pwd:
-                    self._source_proxy_passwords[source_id] = pwd
+        from .sources.extension import ExtensionSource
+
+        official_ids: list[str] = []
+        ext_ids: list[str] = []
+        secret_tasks: list = []
+
+        async def _load_source_secret(sid: str, entry) -> None:
+            await entry.source.load_secrets(sid)
+            self.registry.restore_rejected(sid)
+
+        async def _load_proxy_password(sid: str) -> None:
+            pwd = await self.secret_get(f"source:{sid}:proxyPassword")
+            if pwd:
+                self._source_proxy_passwords[sid] = pwd
+
+        for source_id, entry in list(self.registry.entries.items()):
+            if isinstance(entry.source, ExtensionSource):
+                ext_ids.append(source_id)
+            else:
+                if entry.source.secret_settings:
+                    secret_tasks.append(_load_source_secret(source_id, entry))
+                else:
+                    self.registry.restore_rejected(source_id)
+                official_ids.append(source_id)
+            if not entry.descriptor.get("localGateway") and isinstance(
+                self.registry.saved.get(source_id, {}).get("network"), dict
+            ):
+                secret_tasks.append(_load_proxy_password(source_id))
+        if secret_tasks:
+            await asyncio.gather(*secret_tasks)
+        for source_id in list(self.registry.entries):
             self._apply_source_network(source_id)
-        await asyncio.gather(*(self.registry.refresh(sid) for sid in self.registry.entries))
+        await asyncio.gather(
+            *(self.registry.refresh(sid) for sid in official_ids),
+            *(self._init_extension_source(sid, load_catalogs=False) for sid in ext_ids),
+        )
         if load_catalogs:
             await in_worker(self.identity.seed_builtin_benchmarks)
+            self._load_catalogs = True
             self.instruments.start_loading()
             self.track_task(asyncio.ensure_future(self._after_loading()))
+        else:
+            self._load_catalogs = False
         self.track_task(asyncio.ensure_future(self._housekeeping()))
         self.track_task(asyncio.ensure_future(self._auto_update_loop()))
         self.track_task(asyncio.create_task(self._watch_routes()))
@@ -332,6 +365,7 @@ class Market:
         if entry.failed is not None:
             entry.failed = None
         self.admin.last_tests.pop(source_id, None)
+        self.data.clear_api_refusals(source_id=source_id)
         self.sessions.retry_region_refusals(source_id)
         self.quotes.retry_region_refusals(source_id)
         return self.source_network_view(source_id)
@@ -340,6 +374,7 @@ class Market:
         retire_network_connections()
         await self.egress.reset_global()
         await in_worker(self.store.clear_region_refusals)
+        self.data.clear_api_refusals()
         for source_id, entry in self.registry.entries.items():
             if not entry.descriptor.get("localGateway") and self.source_network_view(source_id)["mode"] == "global":
                 await entry.source.reset_network(source_id)
@@ -427,23 +462,129 @@ class Market:
         task.add_done_callback(self._tasks.discard)
         return task
 
-    def extensions_changed(self, items: list[dict]) -> None:
+    async def _init_extension_source(
+        self,
+        source_id: str,
+        *,
+        load_catalogs: bool | None = None,
+        gen: int | None = None,
+    ) -> None:
+        """Restore key_configured/settings and refresh coverage for one third-party source, isolated per source."""
+        entry = self.registry.entries.get(source_id)
+        if entry is None:
+            return
+        expected = entry.source
+
+        def _current():
+            cur = self.registry.entries.get(source_id)
+            if cur is None or cur.source is not expected:
+                return None
+            if gen is not None and self._extension_init_gen.get(source_id) != gen:
+                return None
+            return cur
+
+        try:
+            await entry.source.load_secrets(source_id)
+        except MarketError as exc:
+            logger.warning("Failed to configure extension source %s: %s", source_id, exc)
+            current = _current()
+            if current is None:
+                return
+            current.coverage = None
+            current.problem = exc.problem()
+            if exc.code == "unauthorized" and (
+                current.descriptor.get("credentials") == "required"
+                or getattr(current.source, "key_configured", False)
+            ):
+                self.registry.set_rejected(source_id, "unauthorized", exc.problem())
+            return
+        except (TimeoutError, OSError, RuntimeError) as exc:
+            logger.warning("Failed to configure extension source %s: %s", source_id, exc)
+            current = _current()
+            if current is None:
+                return
+            current.coverage = None
+            current.problem = MarketError(
+                "source_unavailable",
+                str(exc) or "Extension source failed during configure",
+                source_id=source_id,
+            ).problem()
+            return
+        current = _current()
+        if current is None:
+            return
+        current.rejected = None
+        current.problem = None
+        current.failed = None
+        self.registry.restore_rejected(source_id)
+        try:
+            await self.registry.refresh(source_id)
+        except (TimeoutError, OSError, RuntimeError) as exc:
+            logger.warning("Failed to refresh extension source %s: %s", source_id, exc)
+            current = _current()
+            if current is None:
+                return
+            current.coverage = None
+            current.problem = MarketError(
+                "source_unavailable",
+                str(exc) or "Extension source failed during describe",
+                source_id=source_id,
+            ).problem()
+            return
+        current = _current()
+        if current is None:
+            return
+        should_load = self._load_catalogs if load_catalogs is None else load_catalogs
+        if should_load and current.source.supports("catalog") and self.registry.usable(current):
+            self.instruments.start_loading()
+
+    def _schedule_extension_init(self, source_id: str) -> asyncio.Task:
+        gen = self._extension_init_gen.get(source_id, 0) + 1
+        self._extension_init_gen[source_id] = gen
+        return self.track_task(
+            asyncio.ensure_future(self._init_extension_source(source_id, load_catalogs=None, gen=gen))
+        )
+
+    def extensions_changed(self, items: list[dict]) -> list[asyncio.Task]:
         """Third-party data sources come and go with their modules: ``items`` are the enabled modules'
         implementations, ``{moduleId, id, descriptor}``."""
         from .sources.extension import ExtensionSource
+
         live = set()
+        tasks: list[asyncio.Task] = []
         for item in items:
             if item["moduleId"] == "market":
                 continue
-            source = ExtensionSource(self, item)
-            for source_id in item["descriptor"]["sourceIds"]:
+            descriptor = item.get("descriptor") or {}
+            for source_id in descriptor.get("sourceIds") or ():
                 live.add(source_id)
-                if source_id not in self.registry.entries:
+                existing = self.registry.entries.get(source_id)
+                needs_add = existing is None or (
+                    isinstance(existing.source, ExtensionSource)
+                    and (
+                        existing.source.module_id != item["moduleId"]
+                        or existing.source.implementation != item["id"]
+                        or existing.descriptor != descriptor
+                    )
+                )
+                if needs_add:
+                    source = ExtensionSource(self, item)
                     self.registry.add(source, source_ids=[source_id])
-                    self.track_task(asyncio.ensure_future(self.registry.refresh(source_id)))
+                    self._apply_source_network(source_id)
+                    tasks.append(self._schedule_extension_init(source_id))
+                elif isinstance(existing.source, ExtensionSource):
+                    tasks.append(self._schedule_extension_init(source_id))
         for source_id, entry in list(self.registry.entries.items()):
-            if entry.source.__class__.__name__ == "ExtensionSource" and source_id not in live:
+            if isinstance(entry.source, ExtensionSource) and source_id not in live:
+                self._extension_init_gen.pop(source_id, None)
                 del self.registry.entries[source_id]
+                if self.sessions is not None:
+                    self.sessions.fail_aux_source(
+                        source_id,
+                        "source_unavailable",
+                        t("Data source {source} is no longer available", source=source_id),
+                    )
+        return tasks
 
     async def after_catalog(self, source_id: str, venue: str, family: str) -> None:
         """A source may check its fresh directory for listings that are one (A-share code changes)."""

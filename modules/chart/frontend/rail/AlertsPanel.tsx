@@ -1,3 +1,4 @@
+import { usePanelBack } from "@talyx/sdk";
 import { t } from "../i18n";
 /* The alerts panel (TradingView): Alerts lists every alert of the workspace with its state, last modified time,
    health status, outdated update action, and on hover pause/resume, edit and delete; Log lists what fired. */
@@ -65,6 +66,12 @@ export function AlertsPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: str
       .catch(failed => { setClearError(message(failed)); })
       .finally(() => { setClearing(false); });
   };
+  const back = () => {
+    if (tab !== "log") return false;
+    setTab("alerts");
+    return true;
+  };
+  usePanelBack(ctx, back, "detail");
   return <div className="chart-rail-panel">
     <div className="chart-rail-head">
       <TxTabs value={tab} onChange={setTab} label={t("Alerts")} options={[{ value: "alerts", label: t("Alerts") }, { value: "log", label: t.c("alerts", "Log") }]} />

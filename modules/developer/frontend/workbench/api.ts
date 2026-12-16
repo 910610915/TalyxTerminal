@@ -1,4 +1,4 @@
-import type { ModuleContext } from "@talyx/sdk";
+import { Platform, type ModuleContext } from "@talyx/sdk";
 import { jsonRequest, privateRequest } from "../api";
 import type { ProjectSummary } from "../documents/service";
 
@@ -9,6 +9,31 @@ export interface FileHistory { sourceId: string; path: string; revisions: Histor
 /** The TALYX module a project is: its manifest's id and name, and whether it lives in TALYX's modules folder. */
 export interface ProjectModule { id: string; name: string; directory: string; installed: boolean }
 export { jsonRequest };
+
+/** Reload a module in TALYX. If the project folder lives outside installed-modules/, regenerate its contract and
+ *  sync the updated local folder into installed-modules/<id> atomically via modules.upgrade instead of silently
+ *  reloading a stale copy. */
+export async function reloadLocalModule(
+  ctx: ModuleContext,
+  opts: {
+    moduleId: string;
+    directory: string;
+    installedInModulesDir?: boolean;
+    runtimeSource?: string;
+  },
+): Promise<Platform.ModuleState> {
+  const plat = Platform.createClient(ctx);
+  if (!opts.installedInModulesDir && opts.runtimeSource === "installed") {
+    await plat["modules.generate_contract"]({ path: opts.directory });
+    return await plat["modules.upgrade"]({
+      path: opts.directory,
+      sourceKind: "local",
+      allowDowngrade: true,
+      expectedId: opts.moduleId,
+    });
+  }
+  return await plat["modules.reload"]({ id: opts.moduleId });
+}
 const project = (projectId: string) => `/projects/${encodeURIComponent(projectId)}`;
 export async function projectFiles(ctx: ModuleContext, projectId: string, path = "") { return (await privateRequest<{ entries: FileEntry[] }>(ctx, `${project(projectId)}/files?path=${encodeURIComponent(path)}`)).entries; }
 export function openInVsCode(ctx: ModuleContext, projectId: string) { return privateRequest<{ opened: string }>(ctx, `${project(projectId)}/vscode`, { method: "POST" }); }

@@ -3,7 +3,7 @@ import { build } from "esbuild";
 import { chromium } from "playwright";
 import { describe, expect, it, vi } from "vitest";
 import { WorkspaceContextRuntime } from "../runtime/workspaceContext";
-import { change, followSaved, rolledBackKey, savedAt, saveWorkspace, undoFailedOpen, unsaved, type WorkspaceState } from "./workspaceChanges";
+import { change, followSaved, hasDerivedChanges, rolledBackKey, savedAt, saveWorkspace, undoFailedOpen, unsaved, type WorkspaceState } from "./workspaceChanges";
 
 const panel = (id: string) => ({ id, kind: "module:chart", title: id, state: { linkageVersion: 1, panelType: "chart.chart", stateVersion: 1, state: null } });
 const opened = (): WorkspaceState => ({
@@ -13,10 +13,19 @@ const opened = (): WorkspaceState => ({
 });
 
 describe("unsaved is one rising count of the user's changes", () => {
-  it("a user's change leaves the workspace unsaved; a derived one is kept but does not", () => {
-    const looked = change(opened(), { activePanelId: "a", panels: [{ ...panel("a"), state: "scrolled" }] }, { derived: true });
+  it("a user's change leaves the workspace unsaved; a derived one is kept, tracked by hasDerivedChanges, and cleared on save", () => {
+    const initial = opened();
+    expect(hasDerivedChanges(initial)).toBe(false);
+    const looked = change(initial, { activePanelId: "a", panels: [{ ...panel("a"), state: "scrolled" }] }, { derived: true });
     expect(unsaved(looked)).toBe(false);
+    expect(hasDerivedChanges(looked)).toBe(true);
     expect(looked.panels[0].state).toBe("scrolled");
+    const saved = savedAt(looked, looked.changes, { snapshotId: "ws-1", revision: "r2" }, looked.derivedChanges);
+    expect(unsaved(saved)).toBe(false);
+    expect(hasDerivedChanges(saved)).toBe(false);
+    // External rename/save via followSaved must not mark derived changes dirty.
+    const followed = followSaved(saved, { kind: "saved", snapshotId: "ws-1", name: "Renamed", revision: "r3" });
+    expect(hasDerivedChanges(followed)).toBe(false);
     expect(unsaved(change(looked, { name: "Desk 2" }))).toBe(true);
   });
 

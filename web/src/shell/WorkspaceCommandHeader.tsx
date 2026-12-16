@@ -40,6 +40,7 @@ interface WorkspaceCommandHeaderProps {
   nameBusy?: boolean;
   nameError?: string | null;
   onBack: () => void;
+  onNavigateBack?: () => void;
   /** Opens the module picker under the given element (the workspace's tab when none). */
   onAddModule: (anchor?: HTMLElement | null) => void;
   onAddModuleKind: (module: ShellModuleChoice) => void;
@@ -159,6 +160,7 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
       { id: "home", group: t("Go to"), label: t("Home"), icon: "arrow-left", run: call(value => value.onBack()) },
       { id: "community", group: t("Go to"), label: t("Community"), icon: "globe", keywords: "modules install discover", run: call(value => value.onCommunity()) },
       { id: "settings", group: t("Go to"), label: t("Settings"), icon: "settings", keywords: "preferences options", run: () => openPlatformSettings() },
+      { id: "external-signals", group: t("Go to"), label: t("External signals"), icon: "settings", keywords: "signals webhook websocket sse", run: () => openPlatformSettings("external_signals") },
       { id: "external-ai", group: t("Go to"), label: t("External AI"), icon: "settings", keywords: "mcp ai claude codex", run: () => openPlatformSettings("external_ai") },
     ];
   }, [tabKey, moduleKey, props.canDuplicate]);
@@ -170,6 +172,7 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
         currentId={workspaceId}
         attention={props.attention}
         settingsAlert={props.settingsAlert}
+        onNavigateBack={props.onNavigateBack}
         onHome={props.onBack}
         onCommunity={props.onCommunity}
         onFault={props.onFault}

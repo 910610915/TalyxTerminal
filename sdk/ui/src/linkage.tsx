@@ -1,5 +1,6 @@
 import { useContext, useEffect, useRef } from "react";
 import { translator } from "./i18n";
+export { usePanelBack, requestPanelBack } from "./panelBack";
 import { ModuleContextProvider, registerFaultTarget, lookupFaultTarget } from "./moduleContext";
 import { createViewUnavailable } from "./ui/unavailable";
 declare const __TALYX_SDK_VERSION__: string;
@@ -55,6 +56,18 @@ export interface Subscription { close(): Promise<void>; readonly id: string }
 /** `onReopen`: the provider restarted and the stream was opened again (from the last cursor, if it has one); what
     happened meanwhile without a cursor is to be read again. */
 export interface StreamOptions { cursor?: Json; onEnd?: (error?: ErrorValue) => void; onReopen?: () => void }
+export interface PathPickFilter {
+  name: string;
+  extensions: string[];
+}
+export interface PathPickOptions {
+  mode: "file" | "folder" | "save_file";
+  title?: string;
+  filters?: PathPickFilter[];
+  defaultName?: string;
+  defaultExtension?: string;
+  initialDir?: string;
+}
 export interface ModuleContext {
   readonly moduleId: string; readonly panelRef?: PanelRef; readonly viewRef?: ViewRef;
   /** A panel's saved state (null for a new one); a view's props. */
@@ -82,10 +95,15 @@ export interface ModuleContext {
   status: { set(id: string, value: { level: "ok" | "busy" | "warn" | "error"; text?: string; tooltip?: string; visible?: boolean }): void };
   /** The module's own backend routes (not in its contract), for this window and workspace. */
   routes: { fetch(path: string, init?: RequestInit): Promise<Response>; websocket(path: string): WebSocket };
-  /** The window this module is shown in: its panels, and the settings window. */
+  /** The window this module is shown in: its panels, settings window, Community navigation and desktop path picker. */
   platform: {
     panels: { open(input: { type: string; state?: Json }): Promise<PanelRef>; openTarget(target: { module: string; panelType: string; objectId: string; tabKey?: string }): Promise<PanelRef>; list(type?: string): PanelRef[]; active(type?: string): PanelRef | null; activate(ref: PanelRef): void; close(ref: PanelRef): Promise<void>; setStatus(ref: PanelRef, value: PanelStatus): void };
     settings: { open(section?: string): void };
+    community: { open(moduleId?: string): void };
+    files: {
+      /** Opens a native file, folder or save dialog in the desktop app; rejects with code "unsupported" in browser dev mode. */
+      pickPath(options: PathPickOptions): Promise<string | null>;
+    };
   };
   onDispose(dispose: () => void | Promise<void>): void;
   /** Protect live input before the module is stopped (disabled, reloaded, uninstalled). Reject to keep it running. */
@@ -96,7 +114,9 @@ export interface ModuleContext {
 /** A module's manifest (talyx.module.json, version 5), as modules.definitions gives it. */
 export interface Manifest {
   manifestVersion: 5; id: string; name: string; version: string; description?: string;
+  author?: string; homepage?: string; repository?: string; minPlatformVersion?: string;
   entries: { backend?: string; frontend?: string };
+  python?: { requirements?: string[] };
   /** The module's dictionaries by language (files inside the module). */
   locales?: Record<string, string>;
   requires?: Record<string, { optional?: boolean }>;

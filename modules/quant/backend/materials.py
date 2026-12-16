@@ -116,10 +116,14 @@ class ExportFiles:
 
 def check_history(frame, selection):
     import pandas as pd
+
     from vocabulary.quality import frame_issues
     instrument = selection["instrument"]
     if instrument.get("assetClass") in {"equity", "fund", "crypto"} and all(
             key in frame for key in ("open", "high", "low", "close", "volume")):
+        if "knownNs" not in frame:
+            frame = frame.assign(time=frame["openAt"], knownNs=frame["knownAt"] * 1_000_000,
+                                 closeNs=frame["closeAt"] * 1_000_000)
         issues = frame_issues(frame, positive=True)
         if issues:
             name = instrument.get("displaySymbol", instrument.get("instrumentId", ""))
@@ -149,6 +153,7 @@ def read_selection(selection, files=None):
     frame["time"] = time.to_numpy() // 1_000_000
     frame["closeAt"], frame["knownAt"] = close.to_numpy() // 1_000_000, known.to_numpy() // 1_000_000
     frame["closeNs"], frame["knownNs"] = close.to_numpy(), known.to_numpy()
+    # Raw exports may contain duplicates. Validate selected bars on freeze in data_freeze._frame.
     return frame.sort_values("time").reset_index(drop=True)
 
 

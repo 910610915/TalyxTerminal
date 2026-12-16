@@ -95,7 +95,7 @@ root = Path(sys.argv[1])
 _configure_stdio(root / "desktop.log")
 from host.desktop import app
 app.ROOT = root
-app.Bridge = lambda *args: None
+app.Bridge = lambda url, data_root, *, on_reconnect=None: None
 desktop = app.Desktop("http://localhost:1/", 1, data_root=app.ROOT)
 desktop.stop_interface = lambda: None
 desktop.start_backend()

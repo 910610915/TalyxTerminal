@@ -68,6 +68,7 @@ class Feed:
         self.forming: dict | None = None
         self.forming_seq = 0
         self.status: dict | None = None
+        self.fill_problem: dict | None = None
         self.realtime = False
         self.price_format = {"precision": 2, "minMove": 0.01}
         self.has_more_before = False
@@ -207,12 +208,27 @@ class Feed:
             await self.replace(item["page"])
         elif kind == "append":
             self.append(item["columns"])
+            if self.columns["time"] and self.fill_problem is not None:
+                cleared = self.fill_problem
+                self.fill_problem = None
+                if self.status is not None and self.status["problem"] == cleared:
+                    self.status = {**self.status, "problem": None}
+                    self.notify("on_status")
         elif kind == "update":
             self.forming = wire_bars.row(item["row"])
             self.forming_seq += 1
+            if self.fill_problem is not None:
+                cleared = self.fill_problem
+                self.fill_problem = None
+                if self.status is not None and self.status["problem"] == cleared:
+                    self.status = {**self.status, "problem": None}
+                    self.notify("on_status")
             self.notify("on_forming")
         else:
-            self.status = {"type": "status", "state": item["state"], "problem": item["problem"],
+            problem = item["problem"]
+            if problem is None and self.fill_problem is not None and not self.columns["time"] and self.forming is None:
+                problem = self.fill_problem
+            self.status = {"type": "status", "state": item["state"], "problem": problem,
                            "since": int(item["since"]) // 1_000_000, "delayMinutes": item.get("delayMinutes")}
             self.realtime = item["state"] in ("live", "delayed")
             self.renew()
@@ -239,6 +255,9 @@ class Feed:
                                     problem.get("message") or t("That didn't go through"), execution="failed")
             if self._closed or self._ended:
                 raise ContractError("unavailable", t("That didn't go through"), execution="failed")
+            if self.fill_problem is not None and not self.columns["time"]:
+                raise ContractError(self.fill_problem.get("code", "unavailable"),
+                                    self.fill_problem.get("message") or t("That didn't go through"), execution="failed")
             if latest_rows is not None and len(self.columns["time"]) >= latest_rows:
                 return
             await self.news.wait()
@@ -247,7 +266,9 @@ class Feed:
         market = page["columns"]
         # Up to 10,000 rows of decimal text: parsed in a worker thread, not on the Host's event loop.
         columns = await asyncio.to_thread(wire_bars.columns, market)
-        fill_state = page["fill"]["state"]
+        fill = page["fill"]
+        fill_state = fill["state"]
+        self.fill_problem = fill.get("problem") if fill_state == "failed" else None
         whole = fill_state not in ("filling", "failed")
         if fill_state == "filling" and not columns["time"] and not page.get("forming"):
             # Skip empty placeholder filling pages so indicators and charts don't recompute on 0 bars.
@@ -288,6 +309,14 @@ class Feed:
         self.ready.set()
         self.renew()
         self.notify("on_replaced")
+        if not self.columns["time"] and self.forming is None and self.fill_problem is not None:
+            if self.status is None:
+                self.status = {"type": "status", "state": "failed", "problem": self.fill_problem,
+                               "since": now_ms(), "delayMinutes": None}
+                self.notify("on_status")
+            elif self.status["problem"] is None:
+                self.status = {**self.status, "problem": self.fill_problem}
+                self.notify("on_status")
         # A request.security window (a long chart's intrabars) goes out with what Market's window holds,
         # so the newest sessions draw at once, then once more reaching back to the chart's first bar (a
         # cold symbol's months of minutes take Market half a minute).
@@ -428,14 +457,25 @@ class Feed:
             self.notify("on_replaced")
         return result
 
-    async def retry(self) -> None:
+    async def retry(self) -> bool:
         """Market stops a failed series; the user's retry subscribes again, as it does one whose stream ended
-        or is still not live after 30 s (the chart then offers Retry: a connection through a proxy node switched away)."""
+        or is still not live after 30 s (the chart then offers Retry: a connection through a proxy node switched away).
+        Returns True when a new subscription was started."""
         state = self.status["state"] if self.status is not None else None
-        if self._ended or state == "failed" or state in ("connecting", "recovering") and now_ms() - self.status["since"] >= 30_000:
+        empty_problem = (not self.columns["time"] and self.forming is None
+                         and (self.fill_problem is not None
+                              or (self.status is not None and self.status["problem"] is not None)))
+        if (self._ended or state == "failed" or empty_problem
+                or state in ("connecting", "recovering") and now_ms() - self.status["since"] >= 30_000):
             await self.close_subscription()
             self.status = None
+            self.fill_problem = None
+            if not self.columns["time"] and self.forming is None:
+                self.ready.clear()
+                self.whole.clear()
             await self.subscribe()
+            return True
+        return False
 
     def notify(self, event: str, *args) -> None:
         for listener in list(self.listeners):
@@ -639,6 +679,13 @@ class ProjectedFeed:
         if self.auto_box and base.columns["close"] and (
             self.spec is None or base.price_format["minMove"] != self.spec.minimum_tick
         ):
+            next_box = default_box_size(
+                self.kind, [base.columns[name] for name in COLUMNS],
+                base.price_format["minMove"], self.projection_cfg["reversalBoxes"],
+            )
+            if self.spec is not None and next_box == self.spec.box_size:
+                self.notify("on_format")
+                return
             self.projector = None
             self.on_replaced(base)
             return

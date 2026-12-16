@@ -1,5 +1,7 @@
-import re, unicodedata
+import re
+import unicodedata
 from collections import defaultdict
+
 DAY = 86400000
 
 def normalize(title):

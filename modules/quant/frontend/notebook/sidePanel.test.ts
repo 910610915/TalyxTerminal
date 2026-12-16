@@ -2,26 +2,27 @@ import { describe, expect, it } from "vitest";
 import { libraryEntries, readLine, sizeText, visibleRows } from "./SidePanel";
 
 describe("The notebook side panel helpers", () => {
-  it("formats library read snippets with version for versioned items and without for one-off items", () => {
-    expect(readLine({ group: "Factors", name: "Reversal 1M", variable: "reversal_1m", version: 2, tone: "ok", note: "v2" }))
-      .toBe('reversal_1m = q.library.read("Reversal 1M", version=2)');
-    expect(readLine({ group: "One-off data", name: "Earnings windows", variable: "earnings_windows", version: null, tone: "muted", note: "one-off" }))
-      .toBe('earnings_windows = q.library.read("Earnings windows")');
+  it("formats passive snapshot read snippets with version and without legacy Models group", () => {
+    expect(readLine({ group: "Signals", name: "Reversal 1M", variable: "reversal_1m", version: 2, versionId: "fixed2", note: "v2" }))
+      .toBe('reversal_1m = q.library.read(version_id="fixed2")');
+    expect(readLine({ group: "Strategy returns", name: "Momentum Daily", variable: "momentum_daily", version: 1, versionId: "fixed1", note: "v1" }))
+      .toBe('momentum_daily = q.library.read(version_id="fixed1")');
   });
 
-  it("groups library items by kind and reads their newest live version", () => {
+  it("groups passive library snapshots into Signals, Strategy returns, and Allocations (zero Models group)", () => {
     const items = libraryEntries({
       items: [
-        { name: "A", kind: "factor", state: "ok", versions: [{ version: 1, state: "stopped" }, { version: 2 }, { version: 3, state: "stopped" }] },
-        { name: "B", kind: "model", state: "fail", versions: [{ version: 1 }] },
-        { name: "C", kind: "data", state: "one_off", versions: [{ version: 1 }] },
+        { name: "Reversal 1M", kind: "signal", latestVersion: 3, latestVersionId: "fixed3" },
+        { name: "MA Cross", kind: "strategy_returns", latestVersion: 2, latestVersionId: "fixed2" },
+        { name: "Core Risk Parity", kind: "allocation", latestVersion: 1, latestVersionId: "fixed1" },
       ],
     });
-    expect(items.map(item => [item.group, item.version, item.tone])).toEqual([
-      ["Factors", 2, "ok"],
-      ["Models", 1, "fix"],
-      ["One-off data", null, "muted"],
+    expect(items).toEqual([
+      { group: "Signals", name: "Reversal 1M", variable: "reversal_1m", version: 3, versionId: "fixed3", note: "v3" },
+      { group: "Strategy returns", name: "MA Cross", variable: "ma_cross", version: 2, versionId: "fixed2", note: "v2" },
+      { group: "Allocations", name: "Core Risk Parity", variable: "core_risk_parity", version: 1, versionId: "fixed1", note: "v1" },
     ]);
+    expect(items.some(item => (item.group as string) === "Models")).toBe(false);
   });
 
   it("formats variable byte sizes and computes virtualized visible row ranges", () => {

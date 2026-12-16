@@ -7,7 +7,16 @@ from unittest.mock import AsyncMock
 import pytest
 
 from modules.market.backend.monitor import Monitor, initials
-from modules.market.backend.monitor_rules import MINUTE, condition, description, midnight, minutes, needs_bars, session, validate
+from modules.market.backend.monitor_rules import (
+    MINUTE,
+    condition,
+    description,
+    midnight,
+    minutes,
+    needs_bars,
+    session,
+    validate,
+)
 from modules.market.backend.workspace_store import WorkspaceStore
 
 OPEN = int(datetime.fromisoformat("2026-12-10T09:30:00+08:00").timestamp() * 1000)

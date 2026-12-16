@@ -550,6 +550,8 @@ def test_every_builtin_runs(tmp_path):
             assert item["op"] == "replace", (name, item)
             if name.endswith("volume_profile"):  # boxes only; the open range is drawn on the last bar
                 assert item.get("drawings", {}).get("boxes"), name
+            elif name == "external_signals":  # signal-driven builtin emits labels only when a channel has signals
+                assert isinstance(item.get("values"), dict), name
             else:
                 assert any(value is not None for column in item["values"].values() for value in column), name
         # TradingView's Bollinger Bands: blue basis, red upper, green lower, a light blue fill between.

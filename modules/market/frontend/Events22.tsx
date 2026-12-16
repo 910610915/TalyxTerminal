@@ -13,12 +13,12 @@ const styles = `
 .mi .ev22 article{padding:12px 0;border-top:1px solid var(--tx-line);display:grid;gap:6px;overflow-wrap:anywhere}
 .mi .ev22 .line{font-size:11px;color:var(--tx-text-2)}
 .mi .ev22 .rank{font-weight:600}
-.mi .ev22 .rank[data-level=重点]{color:var(--tx-accent,#ed9147)}
+.mi .ev22 .rank[data-level=重点]{color:var(--tx-ember)}
 .mi .ev22 time{margin-left:auto;font-variant-numeric:tabular-nums}
 .mi .ev22 a{line-height:1.55;text-decoration:none;color:inherit}
 .mi .ev22 a:hover{text-decoration:underline}
 .mi .ev22 p{margin:0;font-size:12px;line-height:1.65;white-space:pre-line;color:var(--tx-text-2)}
-.mi .ev22 .fact{padding:7px 10px;border-left:2px solid var(--tx-accent,#ed9147);background:var(--tx-panel);color:inherit}
+.mi .ev22 .fact{padding:7px 10px;border-left:2px solid var(--tx-ember);background:var(--tx-panel);color:inherit}
 .mi .ev22 summary{cursor:pointer;font-size:12px;color:var(--tx-text-2)}
 .mi .ev22 details[open] summary{margin-bottom:5px}
 .mi .ev22 details a{display:block;font-size:12px}
@@ -47,7 +47,7 @@ export function EventList({section,heading}:{section:IntelligenceSection;heading
     <h3>{heading}<small>{items.length} 条</small></h3>
     <small>{section.source} · {section.kind==="policy"?"市场背景":ranked?"分级优先，同级按发布时间排列":"按发布时间排列"}</small>
     {section.note && <p role="status">{section.note}</p>}
-    {options.length>1 && <nav aria-label={heading+"阅读分级"}>{["全部",...options].map(k=><button type="button" key={k} aria-pressed={active===k} onClick={()=>{select(k);expand(false);}}>{k} {k==="全部"?items.length:items.filter(x=>x.level===k).length}</button>)}</nav>}
+    {options.length>1 && <nav aria-label={heading+"阅读分级"}>{["全部",...options].map(k=><TxButton variant="quiet" type="button" key={k} aria-pressed={active===k} onClick={()=>{select(k);expand(false);}}>{k} {k==="全部"?items.length:items.filter(x=>x.level===k).length}</TxButton>)}</nav>}
     {(all?result:result.slice(0,3)).map(({row:r,fields,level,lines})=>{
       const facts=lines.filter(s=>s.startsWith("数据 · "));
       const notes=lines.filter(s=>s&&!s.startsWith("数据 · "));

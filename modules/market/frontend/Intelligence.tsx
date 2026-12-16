@@ -1,3 +1,4 @@
+import {usePageBack} from "./usePageBack";
 import {EventList} from "./Events22";
 import {useEffect, useState} from "react";
 import {TxButton, TxTabs, type Json, type ModuleContext} from "@talyx/sdk";
@@ -113,6 +114,15 @@ export function IntelligencePanel({ctx, initial, onChange}: {ctx:ModuleContext; 
   useEffect(() => { onChange({tab, symbol, detail, fundPicks:picks, tracking}); }, [onChange, tab, symbol, detail, picks, tracking]);
   const {data,error} = useFeed(ctx,undefined,undefined,tab===tabs[3]);
   const selectTab=(next:string)=>{setDetail("");setTab(next);};
+  const back = usePageBack(ctx, JSON.stringify([tab, detail, tab === tabs[3] && tracking]), {tab, detail, tracking, symbol}, previous => {
+    setTab(previous.tab); setDetail(previous.detail);
+    if (previous.tracking && picks.some(item => item.symbol === previous.symbol)) setSymbol(previous.symbol);
+    setTracking(previous.tracking && picks.length > 0);
+  }, () => {
+    if (detail) {setDetail(""); return true;}
+    if (tab === tabs[3] && tracking) {setTracking(false); return true;}
+    return false;
+  });
   const selectTrackedStock=(s:string,name="")=>{
     setPicks(prev=>prev.some(p=>p.symbol===s)?prev:[...prev,{symbol:s,name}]);
     setSymbol(s);
@@ -132,7 +142,7 @@ export function IntelligencePanel({ctx, initial, onChange}: {ctx:ModuleContext; 
       {!tracking && (error ? <p role="alert">{error}</p> : data ? <FundingOverview sections={sections} onStock={selectTrackedStock}/> : <p role="status">正在读取市场资金…</p>)}
     </> : <>
       {detail && <><div className="mi-detail-actions">
-        <TxButton size="sm" variant="quiet" onClick={()=>setDetail("")}>← 返回{tab===tabs[1]?"热点列表":"主力净流入榜"}</TxButton>
+        <TxButton size="sm" variant="quiet" onClick={back}>← 返回{tab===tabs[1]?"热点列表":"主力净流入榜"}</TxButton>
         <TxButton size="sm" onClick={()=>{selectTab(tabs[3]);selectTrackedStock(detail,stocks.find(r=>r.symbol===detail)?.title);}}>在资金跟踪中打开</TxButton>
       </div><StockIntelligence ctx={ctx} symbol={detail} stockName={stocks.find(r=>r.symbol===detail)?.title} view={tab===tabs[1]?"news":"flows"}/></>}
       <div hidden={Boolean(detail)}>

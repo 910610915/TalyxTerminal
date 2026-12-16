@@ -8,17 +8,25 @@ inside the workspace's folder.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import shutil
+import threading
 from typing import Any
 
 import numpy as np
 from talyx_sdk import i18n as sdk_i18n
 from talyx_sdk.i18n import t
 
-from vocabulary.instruments import MarketInstrument, MarketSeries, market_data_series, ohlcv_series
+from vocabulary.instruments import (
+    MarketInstrument,
+    MarketSeries,
+    derived_value_series,
+    market_data_series,
+    ohlcv_series,
+)
 
-from . import bars, calendars, library
+from . import bars, calendars, derived, library
 from .common import DAY_NS, MarketError, iso_of_ns, now_ns
 from .home_rankings import HomeRankings
 from .library import time_text
@@ -27,7 +35,7 @@ from .routing import in_worker, period_start
 from .store import SeriesKey, Spans
 
 LIBRARY_COLUMNS = ("instrumentId", "symbol", "venue", "kind", "timeframe", "priceBasis", "rows", "first", "last", "gaps", "bytes",
-                   "source", "status", "name", "delistedAt", "importId", "former")
+                   "source", "status", "name", "delistedAt", "importId", "former", "provider", "key", "metricLabel")
 LIBRARY_PAGE = 2_000  # series a page: about 0.9 MB of rows, within the bridge's 2 MB frame
 DENSITY_BINS = 120
 
@@ -36,6 +44,8 @@ def dataset_of(row: dict) -> str:
     """The dataset a library row belongs to: one market or venue × stored kind × period [× priceBasis], or one import."""
     if row["kind"].startswith("import:"):
         return row["kind"]
+    if row["kind"] == "derived_value":
+        return f"{row['venue']}|derived_value|{row.get('provider') or ''}|{row.get('key') or ''}|{row['timeframe'] or ''}"
     basis = row.get("priceBasis") or "last"
     suffix = f"|{basis}" if basis != "last" else ""
     return f"{row['venue']}|{row['kind']}|{row['timeframe'] or ''}{suffix}"
@@ -63,6 +73,8 @@ class Panel:
     def __init__(self, market):
         self.market = market
         self.home_rankings = HomeRankings(market)
+        self._library_cache: dict[str, Any] | None = None
+        self._library_cache_lock = threading.Lock()
 
     async def call(self, value: dict, workspace_id=None) -> dict:
         req_lang = value.get("language")
@@ -90,7 +102,7 @@ class Panel:
 
     async def _fund_sections(self, value: dict, _ctx) -> dict:
         """Use the same source, cache and visibility checks as individual stock details."""
-        from .intelligence import STOCK_RE, A_SHARE, INCREASE_FEEDS, FLOWS, now_ms
+        from .intelligence import A_SHARE, FLOWS, INCREASE_FEEDS, STOCK_RE, now_ms
         code = value.get("symbol")
         if (not isinstance(code, str) or not STOCK_RE.fullmatch(code)
                 or not A_SHARE.fullmatch(code[-2:].lower()+code[:6])):
@@ -113,19 +125,56 @@ class Panel:
                                    int(value.get("offset") or 0))
         return await in_worker(self.library_view)
 
+    def _period_cutoffs(self, periods: list[tuple[str, str | None, str | None, str, dict]], now: int) -> tuple[int, ...]:
+        data = self.market.data
+        from .data import kind_of
+        cutoffs = []
+        for cal, tf, source, cap, sample_record in periods:
+            delay = data.publish_delay(source, sample_record, kind_of(cap), tf)
+            cutoffs.append(data.last_closed_open(cal, tf or "1d", now - delay))
+        return tuple(cutoffs)
+
     def library_view(self) -> dict:
         """One row a dataset (``dataset_of``): what All data shows, the counts its drill-down and the Sources page
         read, and how many of its instruments have rows across the overview's time axis (``DENSITY_BINS`` slices
         from 1 January of the earliest year to today). A dataset's series come from ``library_rows``: the answer
         goes over the bridge (2 MB a frame) every 10 s while a fetch runs, and all series at once reached that
         frame at about ten thousand."""
+        now = now_ns()
+        today = iso_of_ns(now)[:10]
+        store_ver = self.market.store.version
+        ident_rev = self.market.identity.revision
+        imports_ver = self.market.write_data.imports.version
+        with self._library_cache_lock:
+            cached = self._library_cache
+        if (
+            cached is not None
+            and cached["store_ver"] == store_ver
+            and cached["ident_rev"] == ident_rev
+            and cached["imports_ver"] == imports_ver
+            and cached["today"] == today
+            and self._period_cutoffs(cached["periods"], now) == cached["cutoffs"]
+        ):
+            return {
+                "datasets": copy.deepcopy(cached["datasets"]),
+                "imports": copy.deepcopy(cached["imports"]),
+                "now": str(now),
+            }
+
         series = library.series_rows(self.market, {})
         groups: dict[str, list[dict]] = {}
+        period_samples: dict[tuple[str, str | None, str | None, str], dict] = {}
         for row in series:
             groups.setdefault(dataset_of(row), []).append(row)
+            rec = row["_record"]
+            if rec and not row["kind"].startswith("import:") and not (
+                rec.get("active") is False or rec.get("delistedAt") or rec.get("retiredAt")
+            ):
+                pkey = (rec.get("calendarId", "24_7"), row["timeframe"], row["source"], row["kind"])
+                period_samples.setdefault(pkey, rec)
         days = {id(row): (_day(row["first"]), _day(row["last"])) for row in series}
-        start = np.datetime64(f"{min((first for first, _last in days.values()), default=_today())[:4]}-01-01")
-        axis = (start, np.datetime64(_today()))
+        start = np.datetime64(f"{min((first for first, _last in days.values()), default=today)[:4]}-01-01")
+        axis = (start, np.datetime64(today))
         datasets = []
         for dataset_id, rows in groups.items():
             first, last = min(rows, key=lambda r: r["_first"]), max(rows, key=lambda r: r["_last"])
@@ -135,19 +184,42 @@ class Panel:
                 if row["source"]:
                     count, size = held.get(row["source"], (0, 0))
                     held[row["source"]] = (count + 1, size + row["bytes"])
-            datasets.append({
+            ds_item = {
                 "id": dataset_id, "dataset": first["venue"], "kind": first["kind"], "timeframe": first["timeframe"],
                 "priceBasis": first.get("priceBasis") or "last",
-                "sampleInstrumentId": first["instrumentId"],
+                "sampleInstrumentId": None if derived.is_derived_storage_id(first["instrumentId"]) else first["instrumentId"],
                 "importId": first["kind"][len("import:"):] if first["kind"].startswith("import:") else None,
                 "instruments": len(rows), "rows": sum(row["rows"] for row in rows),
                 "bytes": sum(row["bytes"] for row in rows), "fillableGaps": sum(row["gaps"] for row in rows),
                 "first": first["first"], "last": last["last"],
                 "sources": list(dict.fromkeys(row["source"] for row in rows if row["source"])),
                 "statuses": statuses, "held": [[source, count, size] for source, (count, size) in held.items()],
-                "density": density([days[id(row)] for row in rows], axis)})
-        imports = [self.market.write_data.imports.read(i) for i in self.market.write_data.imports.ids()]
-        return {"datasets": datasets, "imports": [i for i in imports if i], "now": str(now_ns())}
+                "density": density([days[id(row)] for row in rows], axis)}
+            if first["kind"] == "derived_value":
+                ds_item["provider"] = first.get("provider")
+                ds_item["key"] = first.get("key")
+                ds_item["metricLabel"] = first.get("metricLabel")
+            datasets.append(ds_item)
+        imports = [item for item in (self.market.write_data.imports.read(i) for i in self.market.write_data.imports.ids()) if item]
+        periods = [(cal, tf, src, cap, rec) for (cal, tf, src, cap), rec in period_samples.items()]
+        cutoffs = self._period_cutoffs(periods, now)
+        if (
+            self.market.store.version == store_ver
+            and self.market.identity.revision == ident_rev
+            and self.market.write_data.imports.version == imports_ver
+        ):
+            with self._library_cache_lock:
+                self._library_cache = {
+                    "store_ver": store_ver,
+                    "ident_rev": ident_rev,
+                    "imports_ver": imports_ver,
+                    "today": today,
+                    "periods": periods,
+                    "cutoffs": cutoffs,
+                    "datasets": copy.deepcopy(datasets),
+                    "imports": copy.deepcopy(imports),
+                }
+        return {"datasets": datasets, "imports": imports, "now": str(now)}
 
     def library_rows(self, dataset: str | None, query: str, offset: int) -> dict:
         """One dataset's series (or, without one, those whose code, former code or name holds every word of
@@ -155,20 +227,31 @@ class Panel:
         next page starts. Records and series ids for fetch and export come from ``selections``."""
         identity = self.market.identity
         words = query.upper().split()
+        candidates = [
+            row for row in library.series_rows(self.market, {})
+            if not dataset or dataset_of(row) == dataset
+        ]
+        v2_ids = [row["instrumentId"] for row in candidates if row["_record"].get("identityVersion") == 2]
+        codes_by_id = identity.codes_map(v2_ids)
         rows = []
-        for row in library.series_rows(self.market, {}):
-            if dataset and dataset_of(row) != dataset:
-                continue
+        for row in candidates:
             record = row["_record"]
-            former = [item for item in identity.codes(row["instrumentId"]) if item["code"] != row["symbol"]] \
+            former = [item for item in codes_by_id.get(row["instrumentId"], ()) if item["code"] != row["symbol"]] \
                 if record.get("identityVersion") == 2 else []
-            text = " ".join([row["symbol"], record.get("name") or "", *(item["code"] for item in former)]).upper()
+            text = " ".join([
+                row["symbol"],
+                record.get("name") or "",
+                row.get("provider") or "",
+                row.get("key") or "",
+                row.get("metricLabel") or "",
+                *(item["code"] for item in former),
+            ]).upper()
             if not all(word in text for word in words):
                 continue
-            values = {**row, "name": record.get("name"), "delistedAt": record.get("delistedAt"),
+            values = {**row, "name": record.get("name") or row.get("metricLabel"), "delistedAt": record.get("delistedAt"),
                       "importId": row["kind"][len("import:"):] if row["kind"].startswith("import:") else None,
                       "former": [{"code": item["code"], "until": item.get("until")} for item in former] or None}
-            rows.append([values[name] for name in LIBRARY_COLUMNS])
+            rows.append([values.get(name) for name in LIBRARY_COLUMNS])
         page = rows[offset:offset + LIBRARY_PAGE]
         return {"series": {"columns": list(LIBRARY_COLUMNS), "rows": page},
                 "next": offset + LIBRARY_PAGE if offset + LIBRARY_PAGE < len(rows) else None}
@@ -180,20 +263,55 @@ class Panel:
         def build():
             wanted = set(value.get("datasets") or [])
             groups: dict[tuple, dict] = {}
+            exact_requests: list[dict] = []
             for row in library.series_rows(self.market, {}):
                 if row["kind"].startswith("import:") or (wanted and dataset_of(row) not in wanted):
                     continue
+                if row["kind"] == "derived_value":
+                    provider, mkey, tf = row.get("provider"), row.get("key"), row.get("timeframe")
+                    if not provider or not mkey:
+                        continue
+                    inst_id = row["instrumentId"]
+                    if derived.is_global_storage_id(inst_id):
+                        g_rec = derived.global_instrument_wire(provider, mkey)
+                        g_series = derived_value_series(
+                            MarketInstrument.from_wire(g_rec), provider, mkey, timeframe=tf
+                        ).to_dict()
+                        exact_requests.append({
+                            "series": [{"instrumentId": g_rec["instrumentId"], "series": g_series}],
+                            "start": row["last"][:10],
+                        })
+                        continue
+                    if derived.is_asset_storage_id(inst_id):
+                        asset_parsed = derived.parse_asset_storage_id(inst_id)
+                        if asset_parsed is None:
+                            continue
+                        ac, code = asset_parsed
+                        match = self._find_asset_contract(ac, code)
+                        if match is None:
+                            continue
+                        inst_id = match["instrumentId"]
+                    gkey = ("derived_value", tf, "last", provider, mkey)
+                    group = groups.setdefault(gkey, {"ids": [], "start": row["last"]})
+                    group["ids"].append(inst_id)
+                    group["start"] = min(group["start"], row["last"])
+                    continue
                 price_basis = row.get("priceBasis") or "last"
-                group = groups.setdefault((row["kind"], row["timeframe"], price_basis), {"ids": [], "start": row["last"]})
+                group = groups.setdefault((row["kind"], row["timeframe"], price_basis, None, None),
+                                          {"ids": [], "start": row["last"]})
                 group["ids"].append(row["instrumentId"])
                 group["start"] = min(group["start"], row["last"])
             # fetch takes at most 10,000 symbols a call
-            out = []
-            for (kind, timeframe, price_basis), group in groups.items():
+            out = list(exact_requests)
+            for (kind, timeframe, price_basis, provider, mkey), group in groups.items():
                 if kind == "ohlcv":
                     item_kind: dict = {"kind": "bars", "timeframe": timeframe or "1d"}
                     if price_basis != "last":
                         item_kind["priceBasis"] = price_basis
+                elif kind == "derived_value":
+                    item_kind = {"kind": "derived_value", "provider": provider, "key": mkey}
+                    if timeframe:
+                        item_kind["timeframe"] = timeframe
                 else:
                     item_kind = {"kind": kind}
                 ids = list(dict.fromkeys(group["ids"]))
@@ -202,27 +320,68 @@ class Panel:
             return out
         return {"requests": await in_worker(build)}
 
+    def _find_asset_contract(self, asset_class: str, code: str) -> dict | None:
+        for cand in self.market.identity.search(code, asset_classes=[asset_class], limit=10):
+            inst = cand.get("instrument")
+            if inst and derived.normalize_asset_code(inst, asset_classes=[asset_class], assets=[code]) == (asset_class, code):
+                return inst
+        return None
+
+    def _record_for_library_item(self, item: dict) -> dict:
+        inst_id = item["instrumentId"]
+        if item.get("kind") == "derived_value" or item.get("capability") == "derived_value":
+            provider = item.get("provider")
+            mkey = item.get("key")
+            if derived.is_global_storage_id(inst_id) and provider and mkey:
+                return derived.global_instrument_wire(provider, mkey)
+            asset_parsed = derived.parse_asset_storage_id(inst_id)
+            if asset_parsed is not None:
+                ac, code = asset_parsed
+                found = self._find_asset_contract(ac, code)
+                if found is not None:
+                    return found
+                return derived.synthetic_asset_instrument_wire(ac, code)
+        return self.market.instrument_record({"instrumentId": inst_id})
+
     async def _selections(self, value: dict, _ctx) -> dict:
         """The instrument records and series ids of library rows the user chose, as fetch and export take them."""
         def build():
             out = []
             for item in value["series"]:
-                record = self.market.instrument_record({"instrumentId": item["instrumentId"]})
+                record = self._record_for_library_item(item)
                 kind = f"import:{item['importId']}" if item.get("importId") else item["kind"]
-                out.append({"instrument": record, "series": _series_of(record, {"kind": kind, "timeframe": item["timeframe"],
-                                                                                "priceBasis": item["priceBasis"]})})
+                out.append({"instrument": record, "series": _series_of(record, {
+                    "kind": kind,
+                    "timeframe": item["timeframe"],
+                    "priceBasis": item["priceBasis"],
+                    "provider": item.get("provider"),
+                    "key": item.get("key"),
+                })})
             return out
         return {"selections": await in_worker(build)}
 
     async def _detail(self, value: dict, _ctx) -> dict:
         """One stored series: its record, stored spans and gaps, codes over time, actions and latest rows."""
-        record = self.market.instrument_record({"instrumentId": value["instrumentId"]}) \
-            if "instrumentId" in value else None
-        if record is None:
+        if "instrumentId" not in value:
             raise MarketError("not_found", t("No such instrument"))
-        key = SeriesKey(record["instrumentId"], value.get("capability", "ohlcv"), value.get("priceBasis", "last"),
-                        value.get("sessionScope", "continuous" if record["identityVersion"] == 1 else "regular"),
-                        value.get("timeframe"), value.get("importId"))
+        capability = value.get("capability", "ohlcv")
+        raw_inst_id = value["instrumentId"]
+        if capability == "derived_value" and derived.is_derived_storage_id(raw_inst_id):
+            record = self._record_for_library_item(value)
+            storage_inst_id = raw_inst_id
+        else:
+            record = self.market.instrument_record({"instrumentId": raw_inst_id})
+            storage_inst_id = record["instrumentId"]
+        key = SeriesKey(
+            storage_inst_id,
+            capability,
+            value.get("priceBasis", "last"),
+            "all" if capability == "derived_value" else value.get("sessionScope", "continuous" if record["identityVersion"] == 1 else "regular"),
+            value.get("timeframe"),
+            value.get("importId"),
+            provider=value.get("provider") if capability == "derived_value" else None,
+            key=value.get("key") if capability == "derived_value" else None,
+        )
         store = self.market.store
         pointer = store.pointer(key)
         if pointer is None:
@@ -320,7 +479,13 @@ class Panel:
                     {"kind": row["kind"], "ratio": row.get("ratio"), "amount": row.get("amount"),
                      "currency": row.get("currency") or record.get("currency")} for row in events],
                     "factor": bars.decimal_text(np.asarray([factor]))[0] if factor is not None else "—"})
-        codes = self.market.identity.codes(record["instrumentId"]) if record["identityVersion"] == 2 else []
+        codes = (
+            self.market.identity.codes(record["instrumentId"])
+            if record["identityVersion"] == 2
+            and not derived.is_derived_storage_id(record["instrumentId"])
+            and not derived.is_any_global_instrument(record)
+            else []
+        )
         return {"instrument": record, "source": pointer.get("source"), "rows": pointer.get("rows"),
                 "bytes": pointer.get("bytes"), "first": time_text(calendar, key.timeframe, first),
                 "last": time_text(calendar, key.timeframe, last), "gaps": gaps, "actions": actions,
@@ -1130,6 +1295,8 @@ def _series_of(record: dict, row: dict) -> dict:
                             importId=row["kind"][len("import:"):]).to_dict()
     if row["kind"] == "ohlcv":
         return ohlcv_series(model, row["timeframe"] or "1d", price_basis=row["priceBasis"]).to_dict()
+    if row["kind"] == "derived_value":
+        return derived_value_series(model, row["provider"], row["key"], timeframe=row.get("timeframe")).to_dict()
     return market_data_series(model, row["kind"], timeframe=row["timeframe"]).to_dict()
 
 

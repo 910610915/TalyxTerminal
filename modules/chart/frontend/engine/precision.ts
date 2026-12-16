@@ -14,9 +14,17 @@ export function shownFormat(market: PriceFormat, decimals: number | null | undef
   return decimals === null || decimals === undefined ? market : { precision: decimals, minMove: 10 ** -decimals };
 }
 
+const PRICE_FORMATTERS = new Map<number, Intl.NumberFormat>();
+
 /** Grouped digits at a fixed precision: `67,213.7`. */
 export function formatPrice(value: number, precision: number): string {
-  return value.toLocaleString("en-US", { minimumFractionDigits: precision, maximumFractionDigits: precision });
+  const digits = Math.max(0, Math.min(20, Math.trunc(precision)));
+  let formatter = PRICE_FORMATTERS.get(digits);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    PRICE_FORMATTERS.set(digits, formatter);
+  }
+  return formatter.format(value);
 }
 
 /** Volume and other unbounded counts: `1.23K`, `45.6M`, `19.07Q`. */

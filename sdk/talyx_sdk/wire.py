@@ -8,8 +8,10 @@ own output (``encode``): integers beyond JavaScript's safe range and non-finite 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import struct
+import sys
 from typing import Any
 
 import orjson
@@ -100,3 +102,79 @@ def tune(writer) -> None:
     if sock is not None:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SOCKET_BUFFER)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SOCKET_BUFFER)
+
+
+def patch_windows_proactor_connection_lost() -> None:
+    """Guard Windows Proactor teardown so WinError 10054 never skips socket.close() or server._detach().
+
+    In CPython 3.13 on Windows, ``_ProactorBasePipeTransport._call_connection_lost`` calls
+    ``self._sock.shutdown(socket.SHUT_RDWR)`` before ``self._sock.close()`` and ``server._detach(self)``.
+    When a peer resets the socket first (such as WebView2 closing during desktop quit), ``shutdown()`` raises
+    ``ConnectionResetError``, skipping ``server._detach(self)`` and leaving ``asyncio.Server.wait_closed()``
+    blocked indefinitely.
+    """
+    if sys.platform != "win32":
+        return
+    import socket
+    from asyncio import proactor_events
+
+    cls = proactor_events._ProactorBasePipeTransport
+    original = cls._call_connection_lost
+    if getattr(original, "_talyx_proactor_guard", False):
+        return
+
+    def _safe_call_connection_lost(self, exc) -> None:
+        if self._called_connection_lost:
+            return
+        try:
+            self._protocol.connection_lost(exc)
+        finally:
+            try:
+                sock = self._sock
+                if sock is not None:
+                    if hasattr(sock, "shutdown"):
+                        with contextlib.suppress(OSError):
+                            if sock.fileno() != -1:
+                                sock.shutdown(socket.SHUT_RDWR)
+                    with contextlib.suppress(OSError):
+                        sock.close()
+            finally:
+                self._sock = None
+                server = self._server
+                if server is not None:
+                    server._detach(self)
+                    self._server = None
+                self._called_connection_lost = True
+
+    _safe_call_connection_lost._talyx_proactor_guard = True
+    cls._call_connection_lost = _safe_call_connection_lost
+
+
+def patch_uvicorn_ws_shutdown() -> None:
+    """Guard uvicorn websockets-sansio shutdown() when a peer close frame already put the connection in CLOSING state.
+
+    Uvicorn's ``WebSocketsSansIOProtocol.handle_close()`` echoes the peer's close frame and closes the transport
+    without setting ``self.close_sent = True``. If ``Server.shutdown()`` iterates ``server_state.connections`` before
+    ``connection_lost()`` fires, ``shutdown()`` calls ``self.conn.send_close(1012)`` and raises
+    ``websockets.exceptions.InvalidState``, aborting server shutdown before lifespan cleanup runs.
+    """
+    from uvicorn.protocols.websockets import websockets_sansio_impl
+    from websockets.exceptions import InvalidState
+
+    cls = websockets_sansio_impl.WebSocketsSansIOProtocol
+    original = cls.shutdown
+    if getattr(original, "_talyx_ws_shutdown_guard", False):
+        return
+
+    def _safe_shutdown(self) -> None:
+        try:
+            original(self)
+        except InvalidState:
+            if self.close_timer is not None:
+                self.close_timer.cancel()
+                self.close_timer = None
+            if self.transport is not None and not self.transport.is_closing():
+                self.transport.close()
+
+    _safe_shutdown._talyx_ws_shutdown_guard = True
+    cls.shutdown = _safe_shutdown

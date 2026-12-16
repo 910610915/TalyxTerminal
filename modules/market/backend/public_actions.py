@@ -3,15 +3,41 @@
 from __future__ import annotations
 
 from datetime import date
+from functools import lru_cache
 
+import orjson
 from talyx_sdk.i18n import t
 
-from . import calendars, library
+from . import calendars, derived, library
 from .common import MarketError
 from .public_data import PublicData, columns, iso, local_day, make_series
 from .public_identity import fits, instant, offset
 from .research import KINDS
 from .routing import in_worker
+
+# Terms travel as a single RPC result (16 MiB frame including envelope).
+TERMS_PAGE_BYTES = 8 * 1024 * 1024
+
+
+@lru_cache(maxsize=16_384)
+def _session_instant(value):
+    # One exchange's sessions are shared by all its instruments.
+    return iso(value)
+
+
+def _public_terms(item):
+    """Translate the timestamp fields without recursively visiting every OHLC and price map."""
+    stock = item.get("stock")
+    if stock:
+        stock = dict(stock)
+        sessions = stock.pop("sessions")
+        stock = clocks(stock, {"acquiredAt", "effectiveTime", "publishedAt"})
+        stock["sessions"] = [
+            {**row, "openAt": _session_instant(row["openAt"]), "closeAt": _session_instant(row["closeAt"])}
+            for row in sessions
+        ]
+        item = {**item, "stock": stock}
+    return item, len(orjson.dumps(item)) + 1
 
 
 def clocks(value, fields):
@@ -85,6 +111,61 @@ class PublicActions(PublicData):
             params["end"] = str(int(params["end"]) + 1)
         return await self.market.data.read(params, encoded=True)
 
+    async def derived_catalog(self, request):
+        env = request.get("environment", "production")
+        instrument = None
+        if request.get("instrumentId"):
+            iid = request["instrumentId"]
+            instrument = await in_worker(self.by_id, iid)
+            if instrument is None:
+                instrument = await self.record(iid, environment=env)
+        elif request.get("symbol"):
+            instrument = await self.record(request["symbol"], environment=env)
+        all_items = await in_worker(
+            derived.catalog_items,
+            self.market,
+            instrument=instrument,
+            provider=request.get("provider"),
+            binding=request.get("binding"),
+            query=request.get("query"),
+            environment=env,
+        )
+        start = offset(request)
+        limit = request.get("limit", 200)
+        page_items = []
+        inst_id = instrument["instrumentId"] if instrument is not None else None
+        for entry in all_items[start : start + limit]:
+            candidate = {
+                "instrumentId": inst_id,
+                "items": [*page_items, entry],
+                "total": len(all_items),
+                "nextCursor": str(start + len(page_items) + 1),
+            }
+            if not fits(candidate):
+                if not page_items:
+                    raise MarketError("too_large", t("The first row does not fit a page"))
+                break
+            page_items.append(entry)
+        end = start + len(page_items)
+        return {
+            "instrumentId": inst_id,
+            "items": page_items,
+            "total": len(all_items),
+            "nextCursor": str(end) if end < len(all_items) else None,
+        }
+
+    async def _record_for_exact_series(self, entry: dict) -> dict:
+        series = entry["series"]
+        iid = entry["instrumentId"]
+        if (
+            series.get("capability") == "derived_value"
+            and series.get("provider")
+            and series.get("key")
+            and derived.is_global_instrument({"instrumentId": iid}, series["provider"], series["key"])
+        ):
+            return derived.global_instrument_wire(series["provider"], series["key"])
+        return await self.record(iid)
+
     async def terms(self, request):
         entries = request.get("series") or [
             {"instrumentId": symbol} for symbol in request["symbols"]
@@ -92,6 +173,7 @@ class PublicActions(PublicData):
         start = offset(request)
         items = []
         stamp = None
+        payload_bytes = 0
         for entry in entries[start : start + request.get("limit", 24)]:
             record = await self.record(entry["instrumentId"])
             value = {
@@ -109,13 +191,19 @@ class PublicActions(PublicData):
                     end=str(instant(request["end"], record["calendarId"], inclusive_end=True)),
                 )
             page = await self.market.terms.read(value)
+            spelling = await in_worker(self.spelling, record)
+            item, size = await in_worker(_public_terms, {**page["items"][0], "symbol": spelling})
+            payload_bytes += size
+            if payload_bytes > TERMS_PAGE_BYTES:
+                if not items:
+                    raise MarketError("too_large", t("The trading terms exceed one page. Select a shorter period."))
+                break
             stamp = page["asOf"]
-            item = clocks(
-                page["items"][0],
-                {"acquiredAt", "openAt", "closeAt", "effectiveTime", "publishedAt"},
-            )
-            item["symbol"] = await in_worker(self.spelling, record)
             items.append(item)
+            # Avoid redoing a long history on the next page if another item of
+            # this size would not fit. The hard bound above still checks every item.
+            if payload_bytes + size > TERMS_PAGE_BYTES:
+                break
         end = start + len(items)
         return {
             "items": items,
@@ -246,6 +334,8 @@ class PublicActions(PublicData):
                 if row.get(key) and str(row[key]).isdigit():
                     if request["data"] == "members":
                         row[key] = local_day(int(row[key]) - int(key == "until"), calendar)
+                    elif request["data"] == "classification":
+                        row[key] = local_day(int(row[key]) - int(key == "until"), zone)
                     else:
                         row[key] = local_day(row[key], zone)
             for key in ("from", "until"):
@@ -382,13 +472,16 @@ class PublicActions(PublicData):
             targets = []
             data = []
             for entry in request["series"]:
-                record = await self.record(entry["instrumentId"])
+                record = await self._record_for_exact_series(entry)
                 series = entry["series"]
                 kind = {
                     "kind": "bars" if series["capability"] == "ohlcv" else series["capability"],
                     "timeframe": series["timeframe"],
                     "priceBasis": series["priceBasis"],
                 }
+                if series["capability"] == "derived_value":
+                    kind["provider"] = series.get("provider")
+                    kind["key"] = series.get("key")
                 targets.append({"instrument": record, "kinds": [kind]})
                 if kind not in data:
                     data.append(kind)
@@ -466,7 +559,7 @@ class PublicActions(PublicData):
                     "invalid_input", t("Exact series already specify the data and timeframe")
                 )
             for entry in request["series"]:
-                record = await self.record(entry["instrumentId"])
+                record = await self._record_for_exact_series(entry)
                 calendar = record["calendarId"]
                 selections.append(
                     {

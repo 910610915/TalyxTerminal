@@ -1,5 +1,6 @@
-"""The real Quant on the new platform, with the test Market and without Developer: it starts in its own process, its
-public actions reach the AI catalog, its private routes serve the panel, and it keeps answering while Market is down."""
+"""The real Quant on the platform, with the test Market and without Developer: it starts in its own process,
+its 25 public actions reach the AI catalog, its private routes serve the panel, and it keeps answering
+while Market is down."""
 
 from __future__ import annotations
 
@@ -8,8 +9,9 @@ from pathlib import Path
 
 from tests.platform.harness import real_modules, route, run
 
-CONTRACT = json.loads((Path(__file__).resolve().parents[2] / "modules" / "quant" / "public" / "contract.json")
-                      .read_text(encoding="utf-8"))
+CONTRACT = json.loads(
+    (Path(__file__).resolve().parents[2] / "modules" / "quant" / "public" / "contract.json").read_text(encoding="utf-8")
+)
 
 
 def test_quant_runs_without_developer_and_keeps_answering_while_market_is_down(tmp_path):
@@ -19,58 +21,92 @@ def test_quant_runs_without_developer_and_keeps_answering_while_market_is_down(t
 
             tools = {tool["name"] for tool in await platform.ai_tools("quant")}
             assert {"quant." + name for name in CONTRACT["actions"]} <= tools
-            assert "quant.navigate_object" not in tools                 # opening an object is an open target now
+            assert len(CONTRACT["actions"]) == 25
+            assert "quant.navigate_object" not in tools
 
-            model = await platform.host.ai.invoke({"origin": "ai", "module": None, "workspaceId": workspace, "ai": {"client": "test"}},
-                                                  "quant.create_object", {"kind": "model", "name": "Compact model"})
-            assert model["objectId"] and (model["kind"],model["version"],model["name"]) == ("model",1,"Compact model")
-            presets = (await route(platform, "quant", "GET", "/strategy-presets", workspace))["items"]
+            signal = await platform.host.ai.invoke(
+                {"origin": "ai", "module": None, "workspaceId": workspace, "ai": {"client": "test"}},
+                "quant.create_object",
+                {"kind": "signal", "name": "Compact signal"},
+            )
+            assert signal["objectId"] and (signal["kind"], signal["version"], signal["name"]) == (
+                "signal",
+                1,
+                "Compact signal",
+            )
+
+            presets = (await route(platform, "quant", "GET", "/resources/presets", workspace))["items"]
             strategies = [item for item in presets if item["kind"] == "strategy"]
-            assert [item["id"] for item in strategies] == ["ranked", "rebalance", "signal", "breakout", "crossover"]
-            created = await route(platform, "quant", "POST", "/objects", workspace,
-                                  {"kind": "strategy", "preset": "ranked", "folder": "Signals"})
-            assert created["preset"] is None and created["folder"] == "Signals"   # a preset makes the user's own copy
-            assert created["developer"] is None                                  # no Developer: the files are on disk
-            code = await route(platform, "quant", "GET", f"/objects/{created['id']}/code", workspace)
-            assert code["readOnly"] is False and "class RankedPortfolio" in code["content"]
-            mine = await route(platform, "quant", "POST", f"/objects/{created['id']}/copy", workspace, {"name": "Mine"})
-            assert mine["name"] == "Mine" and mine["preset"] is None
+            assert [item["id"] for item in strategies] == [
+                "strategy_ma_cross",
+                "strategy_momentum",
+                "strategy_mean_reversion",
+                "strategy_signal_long_only",
+                "strategy_funding_carry",
+            ]
+
+            created = await route(
+                platform,
+                "quant",
+                "POST",
+                "/objects",
+                workspace,
+                {"kind": "strategy", "preset": "strategy_ma_cross", "folder": "Signals"},
+            )
+            assert created["folder"] == "Signals"
+            code = await route(platform, "quant", "GET", f"/objects/{created['objectId']}?part=code", workspace)
+            code_text = "".join(f.get("text") or "" for f in (code.get("files") or []))
+            assert "class Strategy" in code_text
+
+            mine = await platform.call(
+                "quant.create_object",
+                {"kind": "strategy", "copyOf": created["objectId"], "name": "Mine"},
+                workspace=workspace,
+            )
+            assert mine["name"] == "Mine"
 
             market = platform.process("market")
             exited = market.process
             market.job.terminate()
             await exited.wait()
             listed = await route(platform, "quant", "GET", "/objects?kind=strategy", workspace)
-            assert {item["name"] for item in listed["items"]} == {"Top N by signal", "Mine"}
+            assert {item["name"] for item in listed["items"]} == {created["name"], "Mine"}
             via_action = await platform.call("quant.list_objects", {"kind": "strategy"}, workspace=workspace)
-            assert {item["name"] for item in via_action["items"]} == {"Top N by signal", "Mine"}
-            await platform.ready("market", seconds=20)                   # the platform restarts Market
+            assert {item["name"] for item in via_action["items"]} == {created["name"], "Mine"}
+            await platform.ready("market", seconds=20)
 
     run(scenario())
 
 
-def test_quant_restores_the_project_through_the_real_developer(tmp_path):
+def test_quant_updates_code_and_validates_with_developer_present(tmp_path):
     async def scenario():
         async with real_modules(tmp_path, "quant", "developer") as platform:
             workspace = await platform.workspace()
-            obj = await route(platform, "quant", "POST", "/objects", workspace, {"kind": "strategy", "preset": "ranked"})
-            root = Path(obj["directory"])
-            helper = root / "helper.py"
-            helper.write_text("window = 20")
-            removed = root / "lib" / "old.py"
-            removed.parent.mkdir()
-            removed.write_text("price = 1")
-            run = await platform.call("quant.start_run", {"objectId": obj["id"]}, workspace=workspace)
-            helper.write_text("window = 99")
-            removed.unlink()
-            (root / "extra.py").write_text("extra = True")
-            receipt = await platform.call("quant.apply_run", {"runId": run["runId"]}, workspace=workspace)
-            assert receipt["restore"]["extraFiles"] == ["extra.py"]
-            assert helper.read_text() == "window = 20" and removed.read_text() == "price = 1"
-            again = await platform.call("quant.start_run", {"objectId": obj["id"]}, workspace=workspace)
-            helper.write_text("window = 50")
-            (root / "extra.py").write_text("extra = False")
-            restored = await platform.call("quant.apply_run", {"runId": again["runId"]}, workspace=workspace)
-            assert restored["restore"]["extraFiles"] == []
-            assert helper.read_text() == "window = 20" and (root / "extra.py").read_text() == "extra = True"
+            obj = await route(
+                platform,
+                "quant",
+                "POST",
+                "/objects",
+                workspace,
+                {"kind": "strategy", "preset": "strategy_ma_cross"},
+            )
+            code_res = await platform.call(
+                "quant.read_object", {"objectId": obj["objectId"], "part": "code"}, workspace=workspace
+            )
+            code_text = "".join(f.get("text") or "" for f in (code_res.get("files") or []))
+            checked = await platform.call(
+                "quant.validate_object",
+                {"mode": "code", "objectId": obj["objectId"], "code": code_text},
+                workspace=workspace,
+            )
+            assert checked["valid"] is True and checked["errors"] == []
+
+            updated = await platform.call(
+                "quant.update_object",
+                {"objectId": obj["objectId"], "name": "Updated MA Cross", "params": {"fast": 12, "slow": 40}},
+                workspace=workspace,
+            )
+            assert updated["name"] == "Updated MA Cross"
+            assert updated["version"] == 2
+
     run(scenario())

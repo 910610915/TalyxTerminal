@@ -6,12 +6,12 @@ import html
 import json
 import re
 import sqlite3
-import time
 from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from talyx_sdk import ContractError
+
 from vocabulary.quality import visible_at
 
 CN = timezone(timedelta(hours=8))
@@ -46,10 +46,13 @@ def item(title, **fields):
     return {"title": str(title), **{k: v for k, v in fields.items() if v is not None}}
 
 
-from .intel_hub import Hub, Record, clock as now_ms, fingerprint, encode
+from vocabulary.intel_cards import cards, headline_key, normalize
+
+from .intel_documents import NDRC, Documents, policies
+from .intel_hub import Hub, Record, encode, fingerprint
+from .intel_hub import clock as now_ms
 from .intel_shared import Page, Shared
-from vocabulary.intel_cards import cards, normalize, headline_key
-from .intel_documents import Documents, NDRC, policies
+
 SOURCES.update(policy="国家发展改革委",search="东方财富新闻",emAnn="东方财富公告")
 ALIAS={"search":"news","emAnn":"filings"}
 DOCS=("news","filings")
@@ -184,7 +187,7 @@ class Intelligence:
             values = [v for v in values if v["title"][:10] == values[0]["title"][:10]]
         return max((v["availableAt"] for v in values),default=None), values
 
-    async def read(self, symbol=None, as_of=None, *, market_funds=False):
+    async def read(self, symbol=None, as_of=None, *, market_funds=False, stock_feed=None):
         scope = symbol.upper() if symbol else "market"
         if symbol and not STOCK_RE.fullmatch(scope):
             raise ContractError("invalid_input","请使用带交易所后缀的 A 股代码，如 000425.SZ")
@@ -197,12 +200,16 @@ class Intelligence:
         feeds = STOCK if symbol else FUND_BOARD if market_funds else BOARD
         if symbol and market_funds:
             feeds = (*STOCK, *INCREASE_FEEDS)
+        if stock_feed is not None:
+            if not symbol or market_funds or stock_feed not in STOCK:
+                raise ContractError("invalid_input", "无效的个股栏目")
+            feeds = (stock_feed,)
         issues={}
         if cutoff is None:
             sources=[s for f in feeds for s in GROUPS.get(f,(f,))]
             results=await asyncio.gather(*(self._refresh(scope,s) for s in sources))
             issues=dict(zip(sources,results))
-            if self.egress is not None and not (scope=="market" and market_funds):
+            if self.egress is not None and not (scope=="market" and market_funds) and stock_feed not in FLOWS:
                 try:
                     await self.documents.enrich(scope)
                 except Exception:
@@ -542,7 +549,7 @@ class Intelligence:
                 j = await get("https://push2.eastmoney.com/api/qt/clist/get",params=p)
                 if not (j.get("data") or {}).get("diff"):
                     raise ValueError("empty ranking")
-            except Exception:
+            except Exception as ranking_error:
                 if sector:
                     raw = await self.egress.bytes("新浪行业行情","https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php",timeout=8)
                     records = json.loads(raw.decode("gb18030").split("=",1)[1].strip().rstrip(";"))
@@ -561,7 +568,7 @@ class Intelligence:
                 candidates = await asyncio.gather(*(daily_stock(r) for r in popular),return_exceptions=True)
                 valid = [r for r in candidates if isinstance(r,dict)]
                 if not valid:
-                    raise ValueError("no flow coverage")
+                    raise ValueError("no flow coverage") from ranking_error
                 latest = max(r["at"] for r in valid)
                 return sorted((r for r in valid if r["at"]==latest),key=lambda r:r["amount"],reverse=True)
 

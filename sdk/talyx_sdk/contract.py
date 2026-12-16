@@ -77,6 +77,20 @@ def build(module: Module) -> dict:
     contract["$defs"] = dict(sorted(definitions.get("$defs", {}).items()))
     if module.change_handlers is not None:
         contract["changes"] = True
+    if module.migration is not None:
+        migration_decl: dict[str, Any] = {
+            "formatVersion": module.format_version,
+            "replacePaths": list(module.migration.replace_paths),
+            "preservePaths": list(module.migration.preserve_paths),
+        }
+        if module.migration.extra_replace_paths:
+            migration_decl["extraReplacePaths"] = {
+                extra_id: list(paths)
+                for extra_id, paths in sorted(module.migration.extra_replace_paths.items())
+            }
+        if module.migration.workspace_light_paths:
+            migration_decl["workspaceLightPaths"] = list(module.migration.workspace_light_paths)
+        contract["migration"] = migration_decl
     return contract
 
 
@@ -87,6 +101,8 @@ def check_ready(contract: dict, ready: dict) -> list[str]:
         problems.append("changes hooks differ from the contract")
     if bool(contract.get("deleteWorkspace")) != bool(ready.get("deleteWorkspace")):
         problems.append("workspace deletion handler does not match its declaration")
+    if bool(contract.get("migration")) != bool(ready.get("migration")):
+        problems.append("migration handler does not match its declaration")
     for kind in ("actions", "streams"):
         declared, served = set(contract.get(kind, {})), set(ready[kind])
         problems += [f"{kind[:-1]} {name} is in the contract but has no handler" for name in sorted(declared - served)]

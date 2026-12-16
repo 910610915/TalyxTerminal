@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, type MutableRefObject, useMemo, useRef, useState, type ReactNode } from "react";
 import { TxButton, TxIcon, TxSearch, type IconName } from "@talyx/sdk";
 import type { ModuleEntry } from "./communityData";
 import { Byline, Cover, Linked, matches } from "./communityParts";
@@ -27,7 +27,7 @@ export interface DiscoverActions {
   onManage: (id: string) => void;
 }
 
-export function Discover({ modules, ...actions }: DiscoverActions & { modules: ModuleEntry[] }) {
+export function Discover({ modules, backRef, ...actions }: DiscoverActions & { backRef?: MutableRefObject<(() => boolean) | null>; modules: ModuleEntry[] }) {
   const official = useMemo(() => modules.filter(item => item.official).sort((a, b) => a.name.localeCompare(b.name)), [modules]);
   const [section, setSection] = useState<Section>("all");
   const [opened, setOpened] = useState<string | null>(null);
@@ -37,6 +37,17 @@ export function Discover({ modules, ...actions }: DiscoverActions & { modules: M
   const typed = useRef(false);
   const search = (value: string) => { typed.current = true; setQuery(value); };
   const go = (next: Section) => { typed.current = false; setSection(next); setOpened(null); setQuery(""); };
+  useLayoutEffect(() => {
+    if (!backRef) return;
+    backRef.current = () => {
+      if (opened) setOpened(null);
+      else if (query) setQuery("");
+      else if (section !== "all") go("all");
+      else return false;
+      return true;
+    };
+    return () => { backRef.current = null; };
+  });
   // Every change of page starts at the top.
   useEffect(() => { main.current?.scrollTo({ top: 0 }); }, [section, opened]);
 

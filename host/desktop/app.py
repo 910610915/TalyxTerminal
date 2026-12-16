@@ -53,6 +53,12 @@ _WEBVIEW_HTTP_CACHE_DIRS = (
 )
 
 
+def _close_stream(stream) -> None:
+    if stream is not None:
+        with contextlib.suppress(OSError, ValueError):
+            stream.close()
+
+
 def frontend_build_stamp(dist_dir: Path) -> str | None:
     """Hash web/dist/index.html plus shared/ and entries/ relative paths and bytes, or None if unbuilt."""
     index_html = dist_dir / "index.html"
@@ -155,6 +161,30 @@ def _apply_native_menu_theme(polarity: str) -> None:
         pass
 
 
+def _patch_pystray_message_filter() -> None:
+    """Wrap pystray's Win32 ChangeWindowMessageFilterEx so WinError 5 does not abort tray creation."""
+    if sys.platform != "win32":
+        return
+    from pystray._util import win32 as pystray_win32
+
+    original = pystray_win32.ChangeWindowMessageFilterEx
+    if getattr(original, "_talyx_safe_wrapper", False):
+        return
+
+    def safe_change_window_message_filter_ex(*args, **kwargs):
+        try:
+            return original(*args, **kwargs)
+        except OSError:
+            log.warning(
+                "pystray ChangeWindowMessageFilterEx failed; continuing without WM_TASKBARCREATED filter",
+                exc_info=True,
+            )
+            return False
+
+    safe_change_window_message_filter_ex._talyx_safe_wrapper = True
+    pystray_win32.ChangeWindowMessageFilterEx = safe_change_window_message_filter_ex
+
+
 def origin(url):
     parsed = urlsplit(url)
     return parsed.scheme, parsed.hostname, parsed.port
@@ -204,13 +234,6 @@ class WindowAPI:
         self._trusted()
         self._state.window.minimize()
 
-    def capture_panel(self, workspace, panel):
-        from .capture import panel_png, save_png
-
-        self._trusted()
-        pixels = panel_png(self._state, workspace, panel)
-        return save_png(self._desktop.data_root / "platform" / "captures", pixels)
-
     def _preview_file(self, workspace):
         key = hashlib.sha256(workspace.encode("utf8")).hexdigest()
         return self._desktop.data_root / "platform" / "workspace-previews" / (key + ".jpg")
@@ -240,6 +263,13 @@ class WindowAPI:
         except FileNotFoundError:
             return None
         return "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
+
+    def capture_panel(self, workspace, panel):
+        from .capture import panel_png, save_png
+
+        self._trusted()
+        pixels = panel_png(self._state, workspace, panel)
+        return save_png(self._desktop.data_root / "platform" / "captures", pixels)
 
     def toggle_maximize_window(self):
         self._trusted()
@@ -273,6 +303,13 @@ class WindowAPI:
         if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_dir():
             raise ValueError("The folder does not exist")
         os.startfile(path)
+
+    def pick_path(self, options=None):
+        """Opens a modern native file/folder/save dialog on a dedicated STA thread without blocking windows."""
+        from .picker import pick_path
+
+        self._trusted()
+        return pick_path(options or {})
 
     def listen_exit(self, listening):
         self._trusted()
@@ -396,7 +433,7 @@ class Desktop:
         self.background_color = DARK_BACKGROUND
         self.theme_polarity = "dark"
         self.zoom_factor = DEFAULT_LAYOUT_SCALE / 100.0
-        self.backend = self.bridge = self.job = self.tray = self.stdout_thread = None
+        self.backend = self.bridge = self.job = self.tray = self.stdout_thread = self.stderr_thread = None
 
     def start_backend(self):
         if self.attach:
@@ -442,30 +479,53 @@ class Desktop:
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            # pythonw has no native stderr handle. Pass the launcher's open log explicitly:
-            # inheriting the absent handle leaves Python flushing a broken pipe at exit (120).
-            stderr=sys.stderr if sys.stderr is not None else subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf8",
+            errors="replace",
             creationflags=creationflags,
         )
         try:
             self.job = Job(self.backend, suspended=suspended, allow_breakaway=True)
         except BaseException:
             self.backend.kill()
+            _close_stream(self.backend.stdin)
+            _close_stream(self.backend.stdout)
+            _close_stream(self.backend.stderr)
             raise
         launches = queue.Queue()
+        stdout_pipe = self.backend.stdout
 
         def stdout():
-            for line in self.backend.stdout:
-                if line.startswith("TALYX UI: "):
-                    launches.put(line[10:].strip())
-                else:
-                    print(line, end="", flush=True)
-            launches.put(None)
+            try:
+                with contextlib.suppress(OSError, ValueError):
+                    for line in stdout_pipe:
+                        if line.startswith("TALYX UI: "):
+                            launches.put(line[10:].strip())
+                        elif sys.stdout is not None:
+                            with contextlib.suppress(OSError, ValueError):
+                                print(line, end="", flush=True)
+            finally:
+                _close_stream(stdout_pipe)
+                launches.put(None)
 
-        self.stdout_thread = threading.Thread(target=stdout, name="desktop-backend-output")
+        self.stdout_thread = threading.Thread(target=stdout, name="desktop-backend-output", daemon=True)
         self.stdout_thread.start()
+        self.stderr_thread = None
+        stderr_pipe = self.backend.stderr
+        if stderr_pipe is not None:
+            def stderr():
+                try:
+                    with contextlib.suppress(OSError, ValueError):
+                        for line in stderr_pipe:
+                            if sys.stderr is not None:
+                                with contextlib.suppress(OSError, ValueError):
+                                    print(line, end="", file=sys.stderr, flush=True)
+                finally:
+                    _close_stream(stderr_pipe)
+
+            self.stderr_thread = threading.Thread(target=stderr, name="desktop-backend-error", daemon=True)
+            self.stderr_thread.start()
         if launches.get(timeout=600) is None:
             raise RuntimeError(f"Backend exited before launch handoff: {self.backend.wait()}")
         self.bridge = Bridge(
@@ -798,6 +858,7 @@ class Desktop:
             self.open_window(workspace_id)
             if self.pending_activate:
                 self.open_interface()
+            _patch_pystray_message_filter()
             self.tray = pystray.Icon(
                 "TALYX",
                 Image.open(ICON),
@@ -807,7 +868,15 @@ class Desktop:
                     pystray.MenuItem(i18n.t("Quit"), self.request_exit),
                 ),
             )
-            tray_thread = threading.Thread(target=self.tray.run, name="TALYX-tray")
+            tray = self.tray
+
+            def run_tray():
+                try:
+                    tray.run()
+                except Exception:
+                    log.warning("System tray loop exited with an error", exc_info=True)
+
+            tray_thread = threading.Thread(target=run_tray, name="TALYX-tray", daemon=True)
             tray_thread.start()
             self.started = True
             if on_ready is not None:
@@ -830,12 +899,11 @@ class Desktop:
             if self.bridge:
                 with contextlib.suppress(OSError, RuntimeError):
                     self.bridge.close()
-            if self.backend is not None and self.backend.poll() is None:
-                if self.backend.stdin is not None:
-                    with contextlib.suppress(OSError, ValueError):
-                        self.backend.stdin.close()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    self.backend.wait(timeout=30)
+            if self.backend is not None:
+                _close_stream(self.backend.stdin)
+                if self.backend.poll() is None:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        self.backend.wait(timeout=30)
             if self.job:
                 self.job.close()
             if self.backend is not None:
@@ -843,6 +911,8 @@ class Desktop:
                     self.backend.wait(timeout=10)
                 if self.stdout_thread is not None:
                     self.stdout_thread.join(10)
+                if self.stderr_thread is not None:
+                    self.stderr_thread.join(10)
             if self.running_mutex:
                 ctypes.windll.kernel32.CloseHandle(self.running_mutex)
                 self.running_mutex = None

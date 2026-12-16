@@ -1,9 +1,10 @@
 """Conservative reusable headline equivalences, without entity-specific tables."""
 
 import re
-from functools import lru_cache
-from .intel_specific import grab
 from difflib import SequenceMatcher
+from functools import lru_cache
+
+from .intel_specific import grab
 
 
 def category(t, old):

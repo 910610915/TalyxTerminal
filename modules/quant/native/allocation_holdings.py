@@ -1,8 +1,9 @@
 """Close-to-close returns on signed holdings, drifting until the next trade."""
-from itertools import pairwise
 
 import numpy as np
 import pandas as pd
+
+from .i18n import t
 
 
 def hold_period(weights, returns):
@@ -25,10 +26,14 @@ def groups_of(settings):
 
 
 def cost_bps(settings, asset):
-    """The bps a trade of `asset` costs: its group's row, else the Other row (the Host writes a row for every group of the pool, so the record says what is charged)."""
+    """Per-group trading fee in bps (Strategies defaults to 0.0 bps; spot/ETF groups keep their configured bps)."""
     group = groups_of(settings).get(asset, "Other")
-    table = {row["group"]: float(row.get("bps", 0)) for row in settings.get("costs", [])}
-    return table.get(group, table.get("Other", 0.0)) * float(settings.get("cost_multiple", 1.0))
+    table = {row["group"]: float(row.get("bps", 0)) for row in settings.get("costs") or []}
+    if group in table:
+        return table[group]
+    if group == "Strategies":
+        return 0.0
+    return table.get("Other", 0.0)
 
 
 def trade_cost(target, previous, rates):
@@ -37,53 +42,243 @@ def trade_cost(target, previous, rates):
     return float(np.abs(np.asarray(target) - before) @ np.asarray(rates))
 
 
-def book_period(daily, returns, start, end, target, held, costs):
-    """Trade at the start close after the old book earned that bar. Hold through the end close, inclusive."""
-    span = slice(start + 1, end + 1)
-    opening, gross, drifted = hold_period(target, returns.iloc[span])
-    cost = trade_cost(target, held, costs)
-    daily.iloc[start] -= (1 + daily.iloc[start]) * cost
-    daily.iloc[span] = gross
-    return opening, gross, drifted, cost
-
-
-def new_period(label, previous, every):
-    """Whether the bar `label` starts a new rebalance period against the bar `previous` (the first bar of a new month, week or year)."""
-    if previous is None:
-        return True
-    then, now = pd.Timestamp(previous, unit="ms"), pd.Timestamp(label, unit="ms")
-    if every == "week":
-        return now.isocalendar()[:2] != then.isocalendar()[:2]
-    if every == "year":
-        return now.year != then.year
-    if every == "quarter":
-        return (now.year, (now.month - 1) // 3) != (then.year, (then.month - 1) // 3)
-    if every == "month":
-        return (now.year, now.month) != (then.year, then.month)
-    return now != then
-
-
-def trade_spans(returns, closes):
-    """Each effective close through the next effective close (or the final observed bar)."""
-    return pairwise([*returns.index.get_indexer(closes), len(returns) - 1])
-
-
-def benchmark_returns(returns, closes, settings, weights=None):
-    """A fixed mix, or equal weights among assets with data in the fit window, traded on the allocation's dates."""
-    costs = [cost_bps(settings, name) / 1e4 for name in returns.columns]
-    daily = pd.Series(0.0, index=returns.index)
-    held = None
-    for start, end in trade_spans(returns, closes):
-        if weights is None:
-            lookback = int(settings.get("lookback", 252))
-            eligible = returns.iloc[max(0, start - lookback):start].notna().all()
-            if not eligible.any():
-                raise ValueError("No asset in the pool has a price in the lookback window")
-            target = eligible / eligible.sum()
+def _project_box_simplex(
+    t_vec: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    required: float,
+    tol: float,
+) -> np.ndarray | None:
+    """Exact L2 projection of ``t_vec`` onto ``{w : lo <= w <= hi, sum(w) == required}``."""
+    if len(t_vec) == 0:
+        return np.empty(0, dtype=float) if abs(required) <= tol else None
+    if np.any(lo > hi + tol):
+        return None
+    lo = np.minimum(lo, hi)
+    lo_sum = float(lo.sum())
+    hi_sum = float(hi.sum())
+    if lo_sum > required + tol or hi_sum < required - tol:
+        return None
+    if lo_sum >= required - 1e-15:
+        return lo.copy()
+    if hi_sum <= required + 1e-15:
+        return hi.copy()
+    pts = np.unique(np.concatenate((lo - t_vec, hi - t_vec)))
+    lo_i, hi_i = 0, len(pts) - 1
+    while hi_i - lo_i > 1:
+        mid = (lo_i + hi_i) // 2
+        if float(np.clip(t_vec + pts[mid], lo, hi).sum()) < required:
+            lo_i = mid
         else:
-            target = pd.Series(weights).reindex(returns.columns, fill_value=0.0)
-        _, _, held, _ = book_period(daily, returns, start, end, target, held, costs)
-    return daily
+            hi_i = mid
+    l0, l1 = float(pts[lo_i]), float(pts[hi_i])
+    s0 = float(np.clip(t_vec + l0, lo, hi).sum())
+    if abs(s0 - required) <= 1e-15:
+        lam = l0
+    else:
+        mid_val = t_vec + 0.5 * (l0 + l1)
+        free = int(((mid_val > lo) & (mid_val < hi)).sum())
+        lam = l0 + (required - s0) / free if free > 0 else l0
+    return np.clip(t_vec + lam, lo, hi)
+
+
+def _project_constrained_active(
+    t_vec: np.ndarray,
+    *,
+    required: float,
+    rem_long: float,
+    rem_short: float,
+    lo_val: float,
+    hi_val: float,
+    group_cons: list[tuple[list[int], float | None, float | None]],
+) -> np.ndarray | None:
+    """Exact L2 projection of active weights onto net, long/short cap, box, and group constraints."""
+    import cvxpy as cp
+
+    n = len(t_vec)
+    w = cp.Variable(n)
+    wp = cp.Variable(n, nonneg=True)
+    wm = cp.Variable(n, nonneg=True)
+    cons = [
+        w == wp - wm,
+        cp.sum(w) == required,
+        cp.sum(wp) <= rem_long,
+        cp.sum(wm) <= rem_short,
+        w >= lo_val,
+        w <= hi_val,
+    ]
+    for idx_g, g_min, g_max in group_cons:
+        if g_max is not None:
+            cons.append(cp.sum(w[idx_g]) <= g_max)
+        if g_min is not None:
+            cons.append(cp.sum(w[idx_g]) >= g_min)
+    prob = cp.Problem(cp.Minimize(cp.sum_squares(w - t_vec)), cons)
+    solvers = [
+        (cp.CLARABEL, {}),
+        (cp.OSQP, {"eps_abs": 1e-9, "eps_rel": 1e-9, "max_iter": 50_000}),
+    ]
+    for solver, kwargs in solvers:
+        try:
+            prob.solve(solver=solver, **kwargs)
+        except cp.error.SolverError:
+            continue
+        if prob.status in ("optimal", "optimal_inaccurate") and w.value is not None and np.isfinite(w.value).all():
+            return np.asarray(w.value, dtype=float)
+        if prob.status in ("infeasible", "infeasible_inaccurate"):
+            return None
+    return None
+
+
+class PortfolioBook:
+    """Carry one drifted book. A decision can revalue it without reading settlement data."""
+
+    def __init__(self, returns, rates, initial=None):
+        self.returns = returns
+        self.rates = rates
+        self.weights = pd.Series(initial, index=returns.columns, dtype=float) if initial is not None else None
+        self.initial = self.weights
+        self.orders = []
+        self.last = -1
+        self.start = 0 if initial is not None else len(returns)
+        self.opening = np.zeros(returns.shape)
+        self.gross = np.zeros(len(returns))
+        self.cost = np.zeros(len(returns))
+
+    def has_position(self, name):
+        return self.weights is not None and abs(self.weights[name]) > 1e-12
+
+    def visible(self, visible):
+        if self.weights is None:
+            return None
+        book = self._visible_book(visible)
+        _, _, held = hold_period(book.weights, visible.iloc[book.last + 1:])
+        return pd.Series(held, index=self.returns.columns)
+
+    def _visible_book(self, visible):
+        """Replay past trades only when a revision is still unknown across a rebalance."""
+        if self.last < 0 or not visible.iloc[:self.last + 1].isna().any().any():
+            return self
+        if not (visible.iloc[:self.last + 1].isna() & self.returns.iloc[:self.last + 1].notna()).any().any():
+            return self
+        book = PortfolioBook(visible, self.rates, self.initial)
+        for pos, target, locked, settings, active in self.orders:
+            book.trade(pos, target, locked, settings, active)
+        return book
+
+    def visible_returns(self, visible, active):
+        """Use equal weights for warm-up, then the actual comparator with its own transaction costs."""
+        history = visible[active].mean(axis=1)
+        if self.weights is None:
+            return history
+        book = self._visible_book(visible)
+        _, recent, _ = hold_period(book.weights, visible.iloc[self.last + 1:])
+        values = book.gross[self.start:len(visible)].copy()
+        values[self.last - self.start + 1:] = recent
+        fees = book.cost[self.start:len(visible)]
+        history.iloc[self.start:] = values - (1 + values) * fees
+        return history
+
+    def _settle(self, pos):
+        if self.weights is None:
+            return None
+        span = slice(self.last + 1, pos + 1)
+        self.opening[span], self.gross[span], held = hold_period(self.weights, self.returns.iloc[span])
+        if np.any(self.gross[span] <= -1):
+            raise ValueError(t("The portfolio has exhausted its capital."))
+        return pd.Series(held, index=self.returns.columns)
+
+    def trade(self, pos, target, locked, settings, active):
+        from .allocation_limits import EPS, _is_set, check_target
+
+        previous = self._settle(pos)
+        self.start = min(pos, self.start)
+        weights = target.copy()
+        if len(locked):
+            # A locked position cannot be bought or sold to restore its decision-day share.
+            locked_prev = previous.loc[locked]
+            weights.loc[locked] = locked_prev
+            if not np.allclose(locked_prev.to_numpy(dtype=float), target.loc[locked].to_numpy(dtype=float), atol=1e-12, rtol=0.0):
+                net_target = float(settings["net"]) / 100.0 if _is_set(settings.get("net")) else float(target.sum())
+                required = net_target - float(locked_prev.sum())
+                long_cap = float(settings["long_cap"]) / 100.0 if _is_set(settings.get("long_cap")) else 1.0
+                short_cap = float(settings["short_cap"]) / 100.0 if _is_set(settings.get("short_cap")) else 0.0
+                rem_long = long_cap - float(locked_prev.clip(lower=0.0).sum())
+                rem_short = short_cap - float((-locked_prev).clip(lower=0.0).sum())
+                if rem_long < -EPS or rem_short < -EPS:
+                    raise ValueError(t("No feasible allocation with the locked positions."))
+                rem_long = max(0.0, rem_long)
+                rem_short = max(0.0, rem_short)
+                active_list = list(active)
+                n_act = len(active_list)
+                if n_act == 0:
+                    if abs(required) > EPS:
+                        raise ValueError(t("No feasible allocation with the locked positions."))
+                else:
+                    t_vec = target.loc[active_list].to_numpy(dtype=float)
+                    min_w = float(settings["min_weight"]) / 100.0 if _is_set(settings.get("min_weight")) else -rem_short
+                    max_w = float(settings["max_weight"]) / 100.0 if _is_set(settings.get("max_weight")) else rem_long
+                    lo_val = max(-rem_short, min_w)
+                    hi_val = min(rem_long, max_w)
+                    if lo_val > hi_val + EPS:
+                        raise ValueError(t("No feasible allocation with the locked positions."))
+                    lo_val = min(lo_val, hi_val)
+                    groups = groups_of(settings)
+                    group_cons: list[tuple[list[int], float | None, float | None]] = []
+                    for row in settings.get("group_limits") or []:
+                        grp = row["group"]
+                        used_g = sum(float(locked_prev[a]) for a in locked if groups.get(a) == grp)
+                        idx_g = [k for k, a in enumerate(active_list) if groups.get(a) == grp]
+                        g_min = float(row["min"]) / 100.0 - used_g if _is_set(row.get("min")) else None
+                        g_max = float(row["max"]) / 100.0 - used_g if _is_set(row.get("max")) else None
+                        if not idx_g:
+                            if (g_min is not None and g_min > EPS) or (g_max is not None and g_max < -EPS):
+                                raise ValueError(t("No feasible allocation with the locked positions."))
+                            continue
+                        group_cons.append((idx_g, g_min, g_max))
+                    if rem_short <= 1e-12 and not group_cons:
+                        if required < -EPS or required > rem_long + EPS:
+                            raise ValueError(t("No feasible allocation with the locked positions."))
+                        proj = _project_box_simplex(
+                            t_vec,
+                            np.full(n_act, max(0.0, lo_val), dtype=float),
+                            np.full(n_act, hi_val, dtype=float),
+                            required,
+                            EPS,
+                        )
+                        if proj is None:
+                            raise ValueError(t("No feasible allocation with the locked positions."))
+                        weights.loc[active_list] = proj
+                    else:
+                        proj = _project_constrained_active(
+                            t_vec,
+                            required=required,
+                            rem_long=rem_long,
+                            rem_short=rem_short,
+                            lo_val=lo_val,
+                            hi_val=hi_val,
+                            group_cons=group_cons,
+                        )
+                        if proj is None:
+                            raise ValueError(t("No feasible allocation with the locked positions."))
+                        weights.loc[active_list] = proj
+            check_target(weights, settings, active, None)
+        change = weights if previous is None else weights - previous
+        fee = trade_cost(weights, previous, self.rates)
+        if fee >= 1:
+            raise ValueError(t("Trading fees exceed portfolio capital."))
+        self.cost[pos] = fee
+        self.orders.append((pos, target, locked, settings, active))
+        self.weights, self.last = weights, pos
+        return {"weights": weights, "drifted": previous, "turnover": float(change.abs().sum() / 2),
+                "buys": float(change.clip(lower=0).sum()), "sales": float(-change.clip(upper=0).sum()), "cost": fee}
+
+    def finish(self):
+        self._settle(len(self.returns) - 1)
+        dates = self.returns.index[self.start:]
+        gross = pd.Series(self.gross[self.start:], index=dates)
+        fees = pd.Series(self.cost[self.start:], index=dates)
+        return {"gross": gross, "costsSeries": fees, "daily": gross - (1 + gross) * fees,
+                "held": pd.DataFrame(self.opening[self.start:], index=dates, columns=self.returns.columns)}
 
 
 def _as_timestamps(index):
@@ -160,18 +355,20 @@ def composite_benchmark(bars, weights, days, zones=None, fx_columns=None):
     if ordered.empty:
         out_index = days[1:]
         return pd.Series(np.nan, index=out_index, dtype=float), pd.DataFrame(np.nan, index=out_index, columns=cols, dtype=float)
-    dates = pd.to_datetime(ordered["label"], unit="ms", utc=True)
-    session = dates.dt.tz_localize(None).dt.normalize()
-    for name, zone in (zones or {}).items():
-        if name in wanted:
-            selected = ordered["column"] == name
-            if selected.any():
-                session.loc[selected] = dates.loc[selected].dt.tz_convert(zone).dt.tz_localize(None).dt.normalize()
-    closes = ordered.groupby([session, "column"])["close"].last().unstack("column")
+    from .allocation_prices import adjusted_bar_close, session_dates
+
+    session = session_dates(ordered, zones)
+    col_str = ordered["column"].astype(str)
+    adj_close = adjusted_bar_close(ordered)
+    closes = adj_close.groupby([session, col_str]).last().unstack("column")
     levels = closes.reindex(closes.index.union(days)).ffill().reindex(days)
     for name in cols:
         rate = (fx_columns or {}).get(name)
-        if rate and name in levels.columns and rate.get("column") in levels.columns:
+        if rate and name in levels.columns:
+            if rate["column"] not in levels:
+                raise ValueError(f"Missing FX rate for {name}")
             factor = levels[rate["column"]]
+            if (levels[name].notna() & (~np.isfinite(factor) | (factor <= 0))).any():
+                raise ValueError(f"Missing FX rate for {name}")
             levels[name] = levels[name] * (1.0 / factor if rate.get("invert") else factor)
     return composite_benchmark_from_closes(levels, weights)

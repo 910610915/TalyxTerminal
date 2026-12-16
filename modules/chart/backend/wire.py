@@ -167,7 +167,7 @@ class ExportResult(Model):
 
 class IndicatorInput(Model):
     """One Pine input. ``type``: int, float, bool, string, source, color, enum, time (UTC ms), timeframe, symbol,
-    session.
+    session, signal_channel.
     ``default`` and ``options`` are in the form a param takes: a color as ``#RRGGBBAA``, an enum member as its
     value (an enum input lists every member unless the script names its options)."""
     id: str
@@ -192,7 +192,7 @@ class CatalogEntry(Model):
     names the exact code; ``error`` says why a user project cannot load, ``line`` where in the
     script when known. ``visibleRange``: the script reads the chart's visible range, so it runs on
     charts only (not in alerts, screens or reads without a chart)."""
-    source: Literal["builtin", "user"]
+    source: Literal["builtin", "user", "derived"]
     id: str
     title: str
     shortTitle: str
@@ -203,6 +203,8 @@ class CatalogEntry(Model):
     inputs: list[IndicatorInput]
     alertConditions: list[str] = []
     visibleRange: bool = False
+    readsSignals: bool = False
+    codeSignalChannels: list[str] = []
     error: str | None = None
     line: int | None = None
 

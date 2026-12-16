@@ -10,16 +10,40 @@ import json
 import re
 import shutil
 import sys
-from pathlib import Path
+from collections.abc import Awaitable, Callable
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from talyx_sdk import ContractError
-from talyx_sdk.i18n import t
+from talyx_sdk.i18n import mark, t
 
 PLATFORM = Path(__file__).resolve().parents[3]
 
 
 MODULE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+BUILTIN_TEMPLATES: tuple[dict[str, str], ...] = (
+    {
+        "provider": "developer",
+        "moduleId": "developer",
+        "supportId": "builtin",
+        "templateId": "panel_module",
+        "title": mark("Module with UI panel"),
+        "help": mark("Python backend action paired with a plain JavaScript panel using React and @talyx/sdk (no build step)."),
+        "category": "module",
+        "icon": "blocks",
+    },
+    {
+        "provider": "developer",
+        "moduleId": "developer",
+        "supportId": "builtin",
+        "templateId": "backend_module",
+        "title": mark("Backend-only service module"),
+        "help": mark("Python backend declaring public actions, events, or extension implementations without a frontend panel."),
+        "category": "module",
+        "icon": "terminal",
+    },
+)
 
 
 def module_id(name: str) -> str:
@@ -32,19 +56,25 @@ def module_id(name: str) -> str:
 
 
 def _safe_py_doc(text: str) -> str:
-    return text.replace("\\", "\\\\").replace('"""', '\\"\\"\\"').replace("\r", " ").replace("\n", " ")
+    return text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
 
 
 def _safe_js_comment(text: str) -> str:
     return re.sub(r"[\r\n\u2028\u2029]+", " ", text)
 
 
-def files(identifier: str, name: str) -> dict[str, str]:
-    manifest = {"manifestVersion": 5, "id": identifier, "name": name, "version": "0.1.0",
-                "description": f"{name}, written in Developer.",
-                "entries": {"backend": "backend.entry", "frontend": "frontend/module.js"},
-                "panels": {"main": {"title": name, "icon": "module", "launcher": True,
-                                    "description": f"{name}'s panel."}}}
+def files(identifier: str, name: str, *, author: str | None = None) -> dict[str, str]:
+    manifest: dict[str, object] = {
+        "manifestVersion": 5,
+        "id": identifier,
+        "name": name,
+        "version": "0.1.0",
+        "description": f"{name}, written in Developer.",
+        **({"author": author.strip()} if author and author.strip() else {}),
+        "entries": {"backend": "backend.entry", "frontend": "frontend/module.js"},
+        "panels": {"main": {"title": name, "icon": "module", "launcher": True,
+                            "description": f"{name}'s panel."}},
+    }
     py_doc = _safe_py_doc(name)
     js_comment = _safe_js_comment(name)
     id_json = json.dumps(identifier)
@@ -107,20 +137,125 @@ export function activate(ctx) {{
     instructions = f"""# {name}
 
 A TALYX module (manifest version 5). Select this project in Developer and click Use in TALYX for the first install.
-After saving changes, click Reload. Read the TALYX SDK references in Developer's Help before changing it.
+After saving changes, click Reload — contract generation for third-party modules runs purely in Python and requires no
+Node.js installation. Read the Module development guide and TALYX SDK references in Developer's Help before changing it.
 
-- `talyx.module.json` is written by hand: id, name, entries, the modules it calls (`requires`), its panels and views.
-  `python.requirements` lists extra Python packages; TALYX then builds the module its own environment.
+- `talyx.module.json` is written by hand: id, name, entries, the modules it calls (`requires`), extension points it
+  implements (`provides`), its panels and views. `python.requirements` lists extra Python packages; TALYX builds an
+  isolated Python environment on top of its own packages.
 - `backend/entry.py` declares what the module offers with `talyx_sdk.declare.Module`: actions (typed input and
-  output, a docstring people and AI read, and their effects), streams, events and settings.
-- `public/` is generated from the declarations each time the module is reloaded. Do not edit it.
-- `frontend/module.js` exports `activate(ctx)` and provides every panel and view the manifest declares. It is loaded
-  as it is: plain JavaScript, with `react`, `react-dom/client` and `@talyx/sdk` from the window.
+  output, a docstring people and AI read, and their effects), streams, events, settings, and extension implementations
+  (`module.implement("owner.point", id, actions=..., streams=...)`).
+- `public/` (`contract.json` and `python/client.py`) is generated from the declarations on Reload without Node. Do not
+  edit it by hand; commit `public/contract.json` when packaging a zip or repository for Install from file.
+- `frontend/module.js` (omit `entries.frontend` for backend-only modules) exports `activate(ctx)` and provides every
+  panel and view the manifest declares. It is loaded as plain JavaScript, with `react`, `react-dom/client` and
+  `@talyx/sdk` from the window.
 - Other modules are reached only through their public actions, streams and events, and only those listed in `requires`.
+- Secrets: store and read API keys through `call.process.ctx.platform` (`set_secret`, `secret`, `secret_configured`)
+  instead of plaintext files or environment variables. Pass `None` (not `""`) to delete a secret.
+- Implementing `market.data_source`: add `"requires": {{"market": {{}}}}` and declare the source under
+  `"provides": {{"market.data_source": [...]}}`. Use the same lowercase venue id across `sourceIds`, `describe()`
+  `scope.venues`, and contract `venueId`. Market resolves custom `VENUE:SYMBOL` tickers from `catalog`
+  (`type: "contract"`), not `search`. Handle empty `configure({{"sourceId": ..., "values": {{}}}})` calls on startup or
+  reload without clearing saved secrets, and return
+  `{{"keyConfigured": await call.process.ctx.platform.secret_configured(...)}}`.
 """
     return {"talyx.module.json": json.dumps(manifest, indent=2) + "\n", "backend/__init__.py": "",
             "backend/entry.py": backend, "frontend/module.js": frontend, "AGENTS.md": instructions,
-            ".gitignore": "__pycache__/\n"}
+            ".gitignore": "__pycache__/\n*.pyc\ndist/\n"}
+
+
+def backend_module_files(identifier: str, name: str, *, author: str | None = None) -> dict[str, str]:
+    """A pure Python backend TALYX module without a frontend panel."""
+    manifest: dict[str, object] = {
+        "manifestVersion": 5,
+        "id": identifier,
+        "name": name,
+        "version": "0.1.0",
+        "description": f"{name} backend service module.",
+        **({"author": author.strip()} if author and author.strip() else {}),
+        "entries": {"backend": "backend.entry"},
+    }
+    py_doc = _safe_py_doc(name)
+    id_json = json.dumps(identifier)
+    name_literal = repr(name)
+    backend = f'''"""{py_doc}: pure Python backend module. Its contract (public/contract.json) is generated from this file."""
+from talyx_sdk.declare import Model, Module
+from talyx_sdk.process import Call
+
+module = Module({id_json})
+MODULE_NAME = {name_literal}
+
+
+class PingInput(Model):
+    message: str = "ping"
+    """Optional message to echo back."""
+
+
+class PingOutput(Model):
+    reply: str
+
+
+@module.action(effects=["read"])
+async def ping(input: PingInput, call: Call) -> PingOutput:
+    """Echo a message to verify the backend module is running. Example: {{"message": "hello"}}."""
+    return PingOutput(reply=f"{{MODULE_NAME}}: {{input.message}}")
+'''
+    instructions = f"""# {name}
+
+A backend-only TALYX module (manifest version 5). It declares Python actions and optional extension
+implementations in `backend/entry.py` and omits `entries.frontend`.
+
+- Click **Use in TALYX** in Developer to install and start it, **Reload** after edits to regenerate
+  `public/contract.json` and restart only this module, and **Package ZIP** (`developer.projects.package_module`)
+  to export a distributable archive.
+- External modules require `entries.backend` (`entries.frontend` is optional).
+- Add extra PyPI dependencies under `python.requirements` in `talyx.module.json`; TALYX builds an
+  isolated per-module Python environment.
+- Optional publishing metadata in `talyx.module.json`: `author`, `homepage`, `repository`
+  (`https://github.com/<owner>/<repo>`), and `minPlatformVersion`.
+- Store API keys via `call.process.ctx.platform.set_secret` / `secret` / `secret_configured`, never in
+  plaintext files or logs.
+"""
+    return {
+        "talyx.module.json": json.dumps(manifest, indent=2) + "\n",
+        "backend/__init__.py": "",
+        "backend/entry.py": backend,
+        "AGENTS.md": instructions,
+        ".gitignore": "__pycache__/\n*.pyc\ndist/\n",
+    }
+
+
+def render_builtin_template(
+    template_id: str,
+    identifier: str,
+    name: str,
+    *,
+    author: str | None = None,
+) -> tuple[dict[str, str], str]:
+    if template_id == "panel_module":
+        return files(identifier, name, author=author), "backend/entry.py"
+    if template_id == "backend_module":
+        return backend_module_files(identifier, name, author=author), "backend/entry.py"
+    raise ContractError("not_found", t("Unknown built-in module template: {templateId}", templateId=template_id))
+
+
+def validate_rendered_files(rendered: dict[str, str]) -> dict[str, str]:
+    if not isinstance(rendered, dict) or not rendered:
+        raise ContractError("invalid_module", t("The template returned no files."))
+    cleaned: dict[str, str] = {}
+    for raw_path, content in rendered.items():
+        if not isinstance(raw_path, str) or not isinstance(content, str):
+            raise ContractError("invalid_module", t("Template files must map relative paths to UTF-8 text."))
+        norm = raw_path.replace("\\", "/").strip("/")
+        pure = PurePosixPath(norm)
+        if not norm or pure.is_absolute() or ".." in pure.parts or any(":" in part or "\x00" in part for part in pure.parts):
+            raise ContractError("invalid_module", t("Template file path is invalid: {path}", path=raw_path))
+        cleaned[pure.as_posix()] = content
+    if "talyx.module.json" not in cleaned:
+        raise ContractError("invalid_module", t("Template output must include talyx.module.json."))
+    return cleaned
 
 
 async def generate_contract(directory: Path) -> None:
@@ -133,7 +268,14 @@ async def generate_contract(directory: Path) -> None:
         raise ContractError("invalid_module", "Its contract could not be generated:\n" + output.decode("utf-8", errors="replace")[-3000:])
 
 
-async def create_module(modules_dir: Path, name: str, identifier: str | None) -> tuple[str, Path]:
+async def create_module(
+    modules_dir: Path,
+    name: str,
+    identifier: str | None,
+    *,
+    rendered_files: dict[str, str] | None = None,
+    generate_contract_fn: Callable[[Path], Awaitable[object]] | None = None,
+) -> tuple[str, Path]:
     """Write a new module into ``modules_dir/<id>``, contract included; only into a folder that does not exist."""
     name = name.strip()
     if not name:
@@ -147,9 +289,10 @@ async def create_module(modules_dir: Path, name: str, identifier: str | None) ->
         raise ContractError("invalid_input", t("Use lowercase letters, numbers and underscores; start with a letter."))
     if directory.exists():
         raise ContractError("conflict", t("{directory} already exists. Choose another name or id.", directory=directory))
+    to_write = validate_rendered_files(rendered_files) if rendered_files is not None else files(identifier, name)
     staging = root / f".new-{uuid4().hex}"
     try:
-        for relative, content in files(identifier, name).items():
+        for relative, content in to_write.items():
             target = staging / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8", newline="\n")
@@ -157,8 +300,11 @@ async def create_module(modules_dir: Path, name: str, identifier: str | None) ->
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     try:
-        await generate_contract(directory)
-    except ContractError:
+        if generate_contract_fn is not None:
+            await generate_contract_fn(directory)
+        else:
+            await generate_contract(directory)
+    except BaseException:
         shutil.rmtree(directory, ignore_errors=True)
         raise
     return identifier, directory

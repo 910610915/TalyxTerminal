@@ -1,3 +1,4 @@
+import { TxInput } from "@talyx/sdk";
 import {useEffect,useId,useRef,useState} from "react";
 import {TxButton,TxIcon,type Json,type ModuleContext} from "@talyx/sdk";
 import type {IntelligenceSection as Section, IntelligenceRow as Row} from "../public/ts/types";
@@ -86,7 +87,7 @@ function FundSearch({ctx,choose,picks,update}:Props){
     <form onSubmit={e=>{e.preventDefault();if(!composing)void find(true)}}>
       <div className="ft-box" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget)){show([]);}}}>
         <TxIcon name="search"/>
-        <input ref={box} role="combobox" aria-label="搜索资金跟踪股票" aria-autocomplete="list" aria-controls={id}
+        <TxInput ref={box} role="combobox" aria-label="搜索资金跟踪股票" aria-autocomplete="list" aria-controls={id}
           aria-expanded={!!matches.length} aria-activedescendant={matches.length?id+index:undefined}
           autoComplete="off" placeholder="股票名称、代码或拼音首字母" value={q}
           onChange={e=>edit(e.target.value)} onCompositionStart={()=>{compose(true);++seq.current;}}
@@ -103,11 +104,11 @@ function FundSearch({ctx,choose,picks,update}:Props){
             if(e.key==="Enter"){e.preventDefault();pick(matches[index])}
           }}/>
         {matches.length>0 && <div role="listbox" id={id} aria-label="匹配股票">
-          {matches.map((p,i)=><button type="button" role="option" key={p.symbol} id={id+i}
+          {matches.map((p,i)=><TxButton variant="quiet" type="button" role="option" key={p.symbol} id={id+i}
             aria-selected={i===index} onMouseDown={e=>e.preventDefault()} onClick={()=>pick(p)}>
             <b>{p.name||p.symbol}</b><small>{p.name?p.symbol:""}</small>
             <small>{picks.some(x=>x.symbol===p.symbol)?"已添加 · 查看":"添加"}</small>
-          </button>)}
+          </TxButton>)}
         </div>}
       </div>
       <TxButton size="sm" type="submit" disabled={!q.trim()}>{batch?"批量添加":"查看资金"}</TxButton>
@@ -200,14 +201,14 @@ export function FundTracker(props:Props){
           const last=intra?.rows[0],days=daily?.rows??[];
           const warn=s?.some(r=>r.note);
           return <tr key={p.symbol} data-active={active.symbol===p.symbol} onClick={()=>choose(p.symbol,p.name)}>
-            <td><button type="button" aria-pressed={active.symbol===p.symbol}><b>{p.name||p.symbol}</b><small>{p.name?p.symbol:""}</small></button></td>
+            <td><TxButton variant="quiet" type="button" aria-pressed={active.symbol===p.symbol}><b>{p.name||p.symbol}</b><small>{p.name?p.symbol:""}</small></TxButton></td>
             {!s?<td colSpan={7}>{data?.error??"正在读取资金…"}</td>:<>
               <td title={intra?.source}><b data-tone={tone(last?.amount)}>{money(last?.amount)}</b><small>{last?.title.slice(5)??"暂无盘中数据"}</small></td>
               <td data-tone={tone(last?.five)}>{money(last?.five)}</td>
               {[3,5,10,20].map(n=>{const total=sum(days,n);return <td key={n} data-tone={tone(total)}>{money(total)}</td>})}
               <td title={daily?.source}><Trend rows={days}/><small>{warn?"部分数据受限 · ":""}{days[0]?.title??"暂无日数据"}</small></td>
             </>}
-            <td><button type="button" aria-label={"移除 "+(p.name||p.symbol)} onClick={e=>{e.stopPropagation();remove(p.symbol)}}><TxIcon name="close"/></button></td>
+            <td><TxButton variant="quiet" type="button" aria-label={"移除 "+(p.name||p.symbol)} onClick={e=>{e.stopPropagation();remove(p.symbol)}}><TxIcon name="close"/></TxButton></td>
           </tr>;
         })}
       </tbody></table></div>
@@ -231,7 +232,7 @@ const styles=`
 .ft-nav{flex-wrap:wrap}
 .mi .ft-box input,.mi .ft-box input:focus-visible{border:none;outline:none!important;box-shadow:none;min-width:0;flex:1;padding:0}
 .ft-actions [role=status]{padding-top:8px;color:var(--tx-ember)}
-.ft-box [role=listbox]{position:absolute;z-index:1;left:0;right:0;top:calc(100% + 6px);max-height:230px;overflow:auto;padding:4px;background:var(--tx-panel);border:1px solid var(--tx-line-2);border-radius:9px;box-shadow:0 8px 26px #0004}
+.ft-box [role=listbox]{position:absolute;z-index:1;left:0;right:0;top:calc(100% + 6px);max-height:230px;overflow:auto;padding:4px;background:var(--tx-panel);border:1px solid var(--tx-line-2);border-radius:9px;box-shadow:0 8px 26px var(--tx-black-25)}
 .ft-box button,.ft-scroll button{border:0;background:none;color:inherit;font:inherit;cursor:pointer;text-align:left}
 .ft-box button{width:100%;padding:9px;border-radius:5px}
 .ft-box button small:last-child{margin-left:auto}

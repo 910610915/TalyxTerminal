@@ -311,7 +311,6 @@ class BaostockReplay:
         self.requests.append(key)
         if self.before is not None:
             self.before(key)
-        prefix, _sep, last = key.rpartition("\x01")
         if key.startswith("query_adjust_factor\x01"):
             code, first, last_day = key.split("\x01")[-3:]
             for request, response in self.answers.items():
@@ -322,11 +321,20 @@ class BaostockReplay:
                     records = json.loads(fields[body])["record"]
                     fields[body] = json.dumps({"record": [r for r in records if first <= r[1] <= last_day]})
                     return "\x01".join(fields)
-        if key not in self.answers and re.fullmatch(r"\d{4}-\d{2}-\d{2}", last) and prefix in self.open_ended:
-            return self.open_ended[prefix]
-        if key not in self.answers:
-            raise AssertionError(f"No recorded Baostock answer for {key!r}")
-        return self.answers[key]
+        candidates = [key]
+        # Recorded fixtures captured before `amount` was added to k-data fields omit `,amount`.
+        parts = key.split("\x01")
+        if parts[0] == "query_history_k_data_plus" and len(parts) > 5 and ",amount" in parts[5]:
+            legacy_parts = list(parts)
+            legacy_parts[5] = legacy_parts[5].replace(",amount", "")
+            candidates.append("\x01".join(legacy_parts))
+        for candidate in candidates:
+            if candidate in self.answers:
+                return self.answers[candidate]
+            prefix, _sep, last = candidate.rpartition("\x01")
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", last) and prefix in self.open_ended:
+                return self.open_ended[prefix]
+        raise AssertionError(f"No recorded Baostock answer for {key!r}")
 
     def count(self, text: str) -> int:
         return sum(1 for key in self.requests if text in key)

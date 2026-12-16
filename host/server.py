@@ -29,6 +29,7 @@ from talyx_sdk.i18n import t
 from kernel.router import QUEUE_SECONDS as READY_SECONDS
 from kernel.router import Endpoint
 
+from .ai import _is_local_host_header
 from .app import Host
 from .files import PLATFORM_DIRECTORY, PLATFORM_LOCALES
 
@@ -113,6 +114,52 @@ def failed(error: ContractError, status: int) -> JSONResponse:
     return JSONResponse({"error": error.to_dict()}, status_code=status)
 
 
+_PROXY_FORWARD_HEADERS = frozenset({
+    b"x-forwarded-for",
+    b"x-forwarded-host",
+    b"forwarded",
+    b"cf-connecting-ip",
+    b"x-real-ip",
+})
+
+
+class LocalControlPlaneGuard:
+    """Pure ASGI middleware protecting the main Host control plane (HTTP + WebSocket) from reverse-proxied exposure."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        host_header: str | None = None
+        duplicate_host = False
+        has_proxy_header = False
+        for key, value in scope.get("headers") or ():
+            lower = key.lower()
+            if lower == b"host":
+                if host_header is not None:
+                    duplicate_host = True
+                    break
+                host_header = value.decode("latin-1")
+            elif lower in _PROXY_FORWARD_HEADERS:
+                has_proxy_header = True
+                break
+        if duplicate_host or has_proxy_header or not host_header or not _is_local_host_header(host_header):
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 4403})
+                return
+            error = ContractError(
+                "permission_denied",
+                t("Direct local requests only; reverse-proxied or non-local Host requests are refused."),
+            )
+            await failed(error, 403)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 class HostRequests:
     """Cancel connection-owned work before Uvicorn drains connections and closes the Host lifespan."""
 
@@ -185,12 +232,17 @@ def create_app(host: Host) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app):
         await host.start()
-        async with host.mcp.manager.run():
-            yield
-        await host.close()
-        await proxy.aclose()
+        try:
+            async with host.mcp.manager.run():
+                yield
+        finally:
+            try:
+                await host.close()
+            finally:
+                await proxy.aclose()
 
     app = FastAPI(lifespan=lifespan)
+    app.add_middleware(LocalControlPlaneGuard)
 
     @app.get("/api/platform/health")
     async def health():
@@ -426,7 +478,7 @@ def create_app(host: Host) -> FastAPI:
             @app.api_route("/{path:path}", methods=["GET", "HEAD"])
             async def static_ui(path: str):
                 first = path.split("/", 1)[0]
-                if first in ("api", "ws", "m", "mcp"):
+                if first in ("api", "ws", "m", "mcp", "hooks"):
                     return failed(ContractError("not_found", t("The platform has no file {path}", path=path)), 404)
                 if path:
                     candidate = (web_dist / path).resolve()
@@ -444,6 +496,8 @@ def create_app(host: Host) -> FastAPI:
 
 class HostServer(uvicorn.Server):
     def __init__(self, app: ASGIApp, port: int, ui_url: str):
+        wire.patch_windows_proactor_connection_lost()
+        wire.patch_uvicorn_ws_shutdown()
         self.requests = HostRequests(app)
         self.ui_url = ui_url
         super().__init__(uvicorn.Config(self.requests, **server_options(port)))
@@ -459,23 +513,42 @@ class HostServer(uvicorn.Server):
 
 
 def run(host: Host, port: int, *, stop_on_stdin_close: bool = False) -> None:
-    """Serve until interrupted; the desktop also closes this process's stdin to quit TALYX."""
-    host.config.port = port
-    server = HostServer(create_app(host), port, host.config.ui_url)
+    """Serve until interrupted; supports clean in-process Host reboot after configuration migration."""
+    active_host = host
+    active_server: HostServer | None = None
+    stdin_closed = False
+
     if stop_on_stdin_close:
         def watch() -> None:
+            nonlocal stdin_closed
             while sys.stdin.buffer.read(65536):
                 pass
-            server.should_exit = True
+            stdin_closed = True
+            srv = active_server
+            if srv is not None:
+                srv.should_exit = True
         threading.Thread(target=watch, name="desktop-stdin", daemon=True).start()
-    server.run()
+
+    while True:
+        active_host.config.port = port
+        server = HostServer(create_app(active_host), port, active_host.config.ui_url)
+        active_server = server
+        active_host._restart_trigger = lambda srv=server: setattr(srv, "should_exit", True)
+        if stdin_closed:
+            server.should_exit = True
+        server.run()
+        if stdin_closed or not active_host._restart_requested:
+            break
+        log.info("Restarting Host cleanly after configuration migration...")
+        active_host = Host(active_host.config)
 
 
 def server_options(port: int) -> dict:
     """Loopback only. No per-message compression: deflating a page of bars costs more than sending it.
     Keep periodic pings for real dead-socket detection, without a short pong timeout that drops sleeping tabs."""
     return {"host": "127.0.0.1", "port": port, "log_level": "warning", "ws": "websockets-sansio",
-            "ws_per_message_deflate": False, "ws_ping_interval": 60.0, "ws_ping_timeout": None}
+            "ws_per_message_deflate": False, "ws_ping_interval": 60.0, "ws_ping_timeout": None,
+            "timeout_graceful_shutdown": 5}
 
 
 __all__ = ["create_app", "run", "wire", "Path"]

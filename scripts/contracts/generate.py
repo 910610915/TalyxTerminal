@@ -3,8 +3,10 @@
 For every module with a version-5 manifest (and the platform), this imports its backend entry, builds
 ``public/contract.json`` from the decorators and types, and writes from that contract:
 
-- ``public/ts/types.tsx``: TypeScript types and ``createClient(ctx)`` for frontends (the platform's goes into the SDK,
-  ``sdk/ui/src/platform.tsx``, exported as ``Platform`` from @talyx/sdk);
+- ``public/ts/types.tsx``: TypeScript types and ``createClient(ctx)`` for frontends of official core modules under
+  ``modules/`` (the platform's goes into the SDK, ``sdk/ui/src/platform.tsx``, exported as ``Platform`` from
+  @talyx/sdk). Third-party modules outside ``modules/`` (passed via ``--module-dir``) skip TS type generation so they
+  need no Node.js or ``web/node_modules``.
 - ``public/python/client.py``: a Python client for other modules' backends (JSON in, JSON out).
 
 Nobody edits these files: change the declarations and run this again.
@@ -13,6 +15,7 @@ Nobody edits these files: change the declarations and run this again.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import re
@@ -117,29 +120,37 @@ def python_client(contract: dict, owner: str) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _is_official(owner: str, directory: Path) -> bool:
+    """Whether ``directory`` is the platform or an official core module under ``modules/``."""
+    return owner == "platform" or directory.resolve().parent == (ROOT / "modules").resolve()
+
+
 def module_at(directory: Path) -> tuple[str, Path, str]:
     """A module outside ``modules/`` (an installed one): its package is imported from its parent folder."""
-    value = json.loads((directory / "talyx.module.json").read_text(encoding="utf-8"))
-    if directory.parent.resolve() == (ROOT / "modules").resolve():
-        return value["id"], directory, f"modules.{directory.name}.{value['entries']['backend']}"
-    sys.path.insert(0, str(directory.parent))
-    return value["id"], directory, f"{directory.name}.{value['entries']['backend']}"
+    resolved = directory.resolve()
+    value = json.loads((resolved / "talyx.module.json").read_text(encoding="utf-8"))
+    if resolved.parent == (ROOT / "modules").resolve():
+        return value["id"], resolved, f"modules.{resolved.name}.{value['entries']['backend']}"
+    sys.path.insert(0, str(resolved.parent))
+    return value["id"], resolved, f"{resolved.name}.{value['entries']['backend']}"
 
 
 def outputs(only: set[str] | None = None, directories: list[Path] = ()) -> dict[Path, str]:
     result = {}
     selected = [module_at(path) for path in directories] if directories else declared_modules(only)
-    with tempfile.TemporaryDirectory() as folder:
+    need_ts = any(_is_official(owner, directory) for owner, directory, _ in selected)
+    with tempfile.TemporaryDirectory() if need_ts else contextlib.nullcontext() as folder:
         for owner, directory, entry in selected:
             module = importlib.import_module(entry).module
             contract = build(module)
             public = directory / "public"
             result[public / "contract.json"] = json.dumps(contract, indent=1, ensure_ascii=False) + "\n"
-            manifest = json.loads((directory / "talyx.module.json").read_text(encoding="utf-8")) \
-                if owner != "platform" else {}
-            # The platform's frontend client is part of the SDK: modules reach it as ``Platform`` from @talyx/sdk.
-            types = ROOT / "sdk/ui/src/platform.tsx" if owner == "platform" else public / "ts" / "types.tsx"
-            result[types] = typescript(contract, owner, Path(folder), manifest)
+            if _is_official(owner, directory):
+                manifest = json.loads((directory / "talyx.module.json").read_text(encoding="utf-8")) \
+                    if owner != "platform" else {}
+                # The platform's frontend client is part of the SDK: modules reach it as ``Platform`` from @talyx/sdk.
+                types = ROOT / "sdk/ui/src/platform.tsx" if owner == "platform" else public / "ts" / "types.tsx"
+                result[types] = typescript(contract, owner, Path(folder), manifest)
             result[public / "python" / "client.py"] = python_client(contract, owner)
     return result
 

@@ -58,18 +58,23 @@ def color_param(value) -> str:
 def split_symbol(symbol: str) -> tuple[str, str]:
     """Split a canonical Pine tickerid into ``(prefix, ticker)``.
 
-    Broker gateways carry a two-part venue prefix (``<gateway>:<server>:<symbol>``),
-    while crypto derivatives carry a settlement suffix after a pair containing ``/``
-    (``EXCHANGE:BASE/QUOTE:SETTLE``).
+    Strips any ``@<provider>/<key>`` derived suffix before splitting on ``:`` so
+    stock tickers (``US:AAPL``), crypto derivatives (``BINANCE:BTC/USDT:USDT``),
+    broker gateways (``<gateway>:<server>:<symbol>``), and global derived symbols
+    (``@<provider>/<key>``) are never mis-split.
     """
-    if ":" not in symbol:
+    base, at, suffix = symbol.partition("@")
+    tail = f"{at}{suffix}" if at else ""
+    if not base:
         return "", symbol
-    if symbol.count(":") >= 2:
-        parts = symbol.split(":", 2)
+    if ":" not in base:
+        return "", f"{base}{tail}"
+    if base.count(":") >= 2:
+        parts = base.split(":", 2)
         if "/" not in parts[1]:
-            return f"{parts[0]}:{parts[1]}", parts[2]
-    prefix, _, ticker = symbol.partition(":")
-    return prefix, ticker
+            return f"{parts[0]}:{parts[1]}", f"{parts[2]}{tail}"
+    prefix, _, ticker = base.partition(":")
+    return prefix, f"{ticker}{tail}"
 
 
 def feed_file(directory: str | Path, symbol: str, timeframe: str) -> Path:

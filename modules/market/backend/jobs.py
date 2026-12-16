@@ -29,8 +29,14 @@ from talyx_sdk.atomic import write_atomic
 from talyx_sdk.i18n import t
 
 from vocabulary.identity import normalize_timeframe
-from vocabulary.instruments import MarketInstrument, market_data_series, ohlcv_series
+from vocabulary.instruments import (
+    MarketInstrument,
+    derived_value_series,
+    market_data_series,
+    ohlcv_series,
+)
 
+from . import derived
 from .common import DAY_NS, MarketError, now_ns, ns_of_date, problem_of
 from .data import SERIES_CAPABILITIES, _default_timeframe
 from .display import place_name
@@ -372,7 +378,13 @@ class Jobs:
             for kind in exact.get(instrument["instrumentId"], value["kinds"]):
                 basis = kind.get("priceBasis")
                 basis_suffix = f":{basis}" if basis and basis != "last" else ""
-                name = kind["kind"] + (f":{normalize_timeframe(kind['timeframe'])}" if kind.get("timeframe") else "") + basis_suffix
+                if kind["kind"] == "derived_value":
+                    provider = kind.get("provider") or ""
+                    mkey = kind.get("key") or ""
+                    tf_part = f":{normalize_timeframe(kind['timeframe'])}" if kind.get("timeframe") else ""
+                    name = f"derived_value:{provider}:{mkey}{tf_part}"
+                else:
+                    name = kind["kind"] + (f":{normalize_timeframe(kind['timeframe'])}" if kind.get("timeframe") else "") + basis_suffix
                 items.append({"id": item_id(instrument["instrumentId"], name), "target": label,
                               "instrument": instrument, "kind": kind, "name": name, "state": "pending",
                               "rows": 0, "bytes": 0, "problem": None})
@@ -391,8 +403,12 @@ class Jobs:
         for target in targets:
             try:
                 if "instrument" in target:
-                    # Identity reads in a worker: "update all" hands in a thousand instruments, 1.9 s on the loop.
-                    record = await in_worker(self.market.instrument_record, target["instrument"])
+                    raw_inst = target["instrument"]
+                    if derived.is_any_global_instrument(raw_inst):
+                        record = MarketInstrument.from_wire(raw_inst).wire_dict()
+                    else:
+                        # Identity reads in a worker: "update all" hands in a thousand instruments, 1.9 s on the loop.
+                        record = await in_worker(self.market.instrument_record, raw_inst)
                     found.setdefault(record["instrumentId"], (record["symbol"], record))
                 elif "symbol" in target:
                     value = {"text": target["symbol"]}
@@ -698,6 +714,13 @@ class Jobs:
         model = MarketInstrument.from_wire(item["instrument"])
         if kind["kind"] == "bars":
             series = ohlcv_series(model, kind.get("timeframe") or "1d", price_basis=kind.get("priceBasis") or "last")
+        elif kind["kind"] == "derived_value":
+            series = derived_value_series(
+                model,
+                kind["provider"],
+                kind["key"],
+                timeframe=kind.get("timeframe"),
+            )
         elif kind["kind"] in SERIES_CAPABILITIES:
             series = market_data_series(model, kind["kind"], timeframe=kind.get("timeframe"))
         else:

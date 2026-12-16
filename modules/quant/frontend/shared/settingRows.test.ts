@@ -122,6 +122,8 @@ describe("NumberBox and RangeBox debounce cancellation", () => {
       expect(onRangeVal).not.toHaveBeenCalled();
       expect(onRangeTxt).not.toHaveBeenCalled();
       expect(getInput(span).props.value).toBe("12");
+      getInput(span).props.onChange({target:{value:"24、48，96"}});
+      expect(onRangeTxt).toHaveBeenCalledWith("24,48,96");
 
       getInput(span).props.onChange({ target: { value: "2" } });
       span = rangeHarness.rerender();

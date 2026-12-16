@@ -13,14 +13,22 @@ export interface WorkbenchProps { ctx: ModuleContext; run: Run | null; compare: 
 /** What the result reports read: one result, an optional comparison and their own view state. */
 export type ReportProps = WorkbenchProps;
 type RouteMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-/** Encodes each interpolated value as one path segment: at`/object-runs/${runId}/table`. */
+/** Encodes each interpolated value as one path segment: at`/runs/${runId}/table`. */
 export const at = (parts: TemplateStringsArray, ...values: string[]) => String.raw({raw: parts}, ...values.map(encodeURIComponent));
 /** Quant's own backend routes (backend/object_routes.py, backend/library_routes.py). GET sends `input` as the query; other methods send it as JSON. */
-export async function route<T>(ctx: ModuleContext, method: RouteMethod, path: string, input?: object): Promise<T> {
+export async function route<T>(
+  ctx: ModuleContext,
+  method: RouteMethod,
+  path: string,
+  input?: object,
+  init?: {signal?: AbortSignal},
+): Promise<T> {
   const query = method === "GET" && input
     ? new URLSearchParams(Object.entries(input).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])).toString() : "";
+  const signal = init?.signal;
   const response = await ctx.routes.fetch(query ? `${path}?${query}` : path, method === "GET" || input === undefined
-    ? {method} : {method, headers: {"content-type": "application/json"}, body: JSON.stringify(input)});
+    ? {method, ...(signal ? {signal} : {})}
+    : {method, headers: {"content-type": "application/json"}, body: JSON.stringify(input), ...(signal ? {signal} : {})});
   if (!response.ok && !response.headers.get("content-type")?.includes("json")) {
     const reason = await response.text();
     throw failure("handler_error", reason.trim() || response.statusText);

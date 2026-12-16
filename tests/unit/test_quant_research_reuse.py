@@ -1,136 +1,205 @@
-"""A freeze of industry, shares or index members is reused only while Market still has them as frozen. Market gives the revision of
-each research document it read (as a series has one), so Quant's reuse check counts them: before, only the price series' revisions
-were compared, and a changed industry, share count or membership kept being served from the old freeze."""
+"""A freeze of industry, shares or index members is reused (identical content-addressed freezeId) only while Market
+still returns the same revisions and data; any change produces a new freezeId while leaving prior freezes intact."""
 from __future__ import annotations
 
 import asyncio
-import pickle
-from types import SimpleNamespace
 
+import numpy as np
+
+from modules.market.backend import calendars
 from modules.market.backend.public_identity import instant
 from modules.market.backend.research import _day, snapshot_days
 from modules.market.backend.sources.baostock import day_ns
-from modules.quant.backend import object_data, research_data, research_inputs
+from modules.quant.backend.data_freeze import DataFreezeStore, FreezeService
 from tests.fixtures.market.replay import BaostockReplay
 from tests.unit.test_market_cn import open_cn, stock
+from tests.unit.test_quant_freeze_repair import LocalMarket
 
 
-def answer(day, name, known):
-    return {"source": "baostock", "fetchedAt": 0, "revision": 1,
-            "rows": [{"stock": "600519.SH", "scheme": "csrc", "level": "industry", "code": name, "name": name,
-                      "from": None, "until": None, "knownAt": str(known)}]}
+def answer(name, known):
+    return {
+        "source": "baostock",
+        "fetchedAt": 0,
+        "revision": 1,
+        "rows": [{
+            "stock": "600519.SH",
+            "scheme": "csrc",
+            "level": "industry",
+            "code": name,
+            "name": name,
+            "from": None,
+            "until": None,
+            "knownAt": str(known),
+        }],
+    }
 
 
 def test_a_frozen_industry_and_share_count_are_reused_until_market_stores_a_new_answer(tmp_path, monkeypatch):
-    """Through Market's public read: an A-share industry over 2018-2022 is read from the quarter dates' answers; a date answered later (a
-    new quarter's classification) or a share count the source answered differently moves the revision, and the freeze is not reused.
-    Nothing stored since: reused."""
+    """Through Market's public read and FreezeService: an A-share freeze is reused (same freezeId) while Market's
+    industry and share count answers are unchanged, and gets a new freezeId when either moves."""
     BaostockReplay(monkeypatch, "cn")
 
     async def scenario():
-        market = await open_cn(tmp_path)
+        market = await open_cn(tmp_path / "market")
+        store = DataFreezeStore(tmp_path / "freeze")
         try:
             record = await stock(market, "600519.SH")
-            ctx = SimpleNamespace(call=lambda name, value: market.public.research(value))
-            # the quarter dates Market reads the window on, from the window's local instants
-            days = snapshot_days(instant("2018-01-02", record["calendarId"]), instant("2022-12-30", record["calendarId"], inclusive_end=True))
+            iid = record["instrumentId"]
+            bar_days = np.array(["2022-12-28", "2022-12-29", "2022-12-30"], dtype="datetime64[D]")
+            opens, closes = calendars.daily_times("XSHG", bar_days)
+            from modules.market.backend.store import SeriesKey
+            from vocabulary.instruments import MarketInstrument, ohlcv_series
+
+            series = ohlcv_series(MarketInstrument.from_wire(record), "1d", adjustment="raw")
+            key = SeriesKey(iid, "ohlcv", "last", series.sessionScope, "1d")
+            market.store.write(
+                key,
+                {
+                    "time": opens,
+                    "close_time": closes,
+                    "open": np.array([1700.0, 1710.0, 1720.0]),
+                    "high": np.array([1710.0, 1720.0, 1730.0]),
+                    "low": np.array([1690.0, 1700.0, 1710.0]),
+                    "close": np.array([1705.0, 1715.0, 1725.0]),
+                    "volume": np.array([1000.0, 1000.0, 1000.0]),
+                },
+                fetched=[(int(opens[0]), int(closes[-1]))],
+            )
+            days = snapshot_days(
+                instant("2022-06-01", record["calendarId"]),
+                instant("2022-12-30", record["calendarId"], inclusive_end=True),
+            )
             classification = market.research.documents["classification"]
             for day in days[:-1]:
-                classification.write(f"market-CN-{_day(day)}", answer(day, "A", day_ns("2018-01-01")))
+                classification.write(f"market-CN-{_day(day)}", answer("A", day_ns("2022-01-01")))
             shares = market.research.documents["shares"]
-            counts = [{"date": str(day_ns("2020-06-30")), "shares": "1256197800", "kind": "outstanding", "knownAt": str(day_ns("2020-08-01"))}]
-            shares.write(record["instrumentId"], {"source": "baostock", "fetchedAt": 0, "revision": 1, "rows": counts})
+            counts = [{"date": str(day_ns("2022-06-30")), "shares": "1256197800", "kind": "outstanding", "knownAt": str(day_ns("2022-08-01"))}]
+            shares.write(iid, {"source": "baostock", "fetchedAt": 0, "revision": 1, "rows": counts})
 
-            industry = {"data": "classification", "start": "2018-01-02", "end": "2022-12-30"}
-            owned = {"data": "shares", "end": "2022-12-30"}
-            reads = []
-            for request in (industry, owned):
-                page = await research_inputs.read_pages(ctx, {**request, "symbols": [record["instrumentId"]], "asOf": "2022-12-30", "fill": "none"})
-                reads.append(research_inputs.frozen_read(request, page["coverage"]))
-            assert reads[0]["revisions"] == {record["instrumentId"]: [len(days) - 1]} and reads[1]["revisions"] == {record["instrumentId"]: [1]}
-            assert await research_inputs.unchanged(ctx, reads)
+            import orjson
 
-            classification.write(f"market-CN-{_day(days[-1])}", answer(days[-1], "B", day_ns("2022-09-30")))
-            assert not await research_inputs.unchanged(ctx, reads)  # the last quarter's answer came in: the industry history changed
-            assert await research_inputs.unchanged(ctx, [reads[1]])
+            from modules.market.backend import models, public_inputs, public_results
 
-            shares.write(record["instrumentId"], {"source": "baostock", "fetchedAt": 1, "revision": 2,
-                                                  "rows": [*counts, {**counts[0], "date": str(day_ns("2020-09-30")), "knownAt": str(day_ns("2020-11-01"))}]})
-            assert not await research_inputs.unchanged(ctx, [reads[1]])
+            class _PublicCtx:
+                actions = {
+                    "market.instruments.get": (public_inputs.Get, market.public.get, public_results.Matches),
+                    "market.read_series": (public_inputs.ReadSeries, market.public.series, models.DataReadOutput),
+                    "market.read_research": (
+                        public_inputs.Research,
+                        lambda req: market.public.research({**req, "fill": "none"}),
+                        public_results.Research,
+                    ),
+                    "market.instruments.terms": (public_inputs.Terms, market.public.terms, public_results.Terms),
+                    "market.calendar.sessions": (public_inputs.Sessions, market.public.sessions, public_results.Sessions),
+                }
+
+                async def call(self, name, args):
+                    req_model, handler, resp_model = self.actions[name]
+                    data = await handler(req_model.model_validate(args).model_dump(mode="json", exclude_unset=True))
+                    return orjson.loads(resp_model.model_validate(data).model_dump_json(exclude_unset=True))
+
+            service = FreezeService(_PublicCtx(), store, None)
+            req = {"symbols": [iid], "start": "2022-06-01", "end": "2022-12-30", "extras": ["industry", "shares"], "export": False}
+            first = (await service.freeze_bars(**req))["freezeId"]
+            again = (await service.freeze_bars(**req))["freezeId"]
+            assert again == first
+
+            # New quarter classification answer moves the revision -> new freezeId.
+            classification.write(f"market-CN-{_day(days[-1])}", answer("B", day_ns("2022-09-30")))
+            after_cls = (await service.freeze_bars(**req))["freezeId"]
+            assert after_cls != first
+
+            # New shares filing moves the revision -> new freezeId; old freezes remain intact.
+            shares.write(
+                iid,
+                {
+                    "source": "baostock",
+                    "fetchedAt": 1,
+                    "revision": 2,
+                    "rows": [*counts, {**counts[0], "date": str(day_ns("2022-09-30")), "knownAt": str(day_ns("2022-11-01"))}],
+                },
+            )
+            after_shares = (await service.freeze_bars(**req))["freezeId"]
+            assert len({first, after_cls, after_shares}) == 3
+            assert len(store.read_extra(first, "shares")["byInstrument"][iid]) == 1
+            assert len(store.read_extra(after_shares, "shares")["byInstrument"][iid]) == 2
         finally:
+            store.close()
             await market.close()
+
     asyncio.run(scenario())
 
 
-class Revisions:
-    """Market's read_research as the reuse check calls it: the meta of each name asked (members: the index's members and weights)."""
+def test_index_freeze_reuses_when_unchanged_and_rebuilds_when_members_industry_or_shares_move(tmp_path):
+    async def scenario():
+        ctx = LocalMarket(tmp_path / "market")
+        store = DataFreezeStore(tmp_path / "freeze")
+        try:
+            service = FreezeService(ctx, store, None)
+            days = np.array(["2025-01-21", "2025-01-22", "2025-01-23"], dtype="datetime64[D]")
+            times = calendars.local_midnight("XNYS", days)
+            index = ctx.listing(1, symbol="IDX", assetClass="index", adjustmentEligible=False)
+            stock_a = ctx.listing(2, symbol="AAA")
+            stock_b = ctx.listing(3, symbol="BBB")
+            ctx.seed(stock_a, times, "1d", price=100)
+            ctx.seed(stock_b, times, "1d", price=200)
 
-    def __init__(self, revisions):
-        self.revisions, self.calls = revisions, []
+            ctx.market.research.documents["members"].write(index.instrumentId, {
+                "source": "local", "revision": 1,
+                "rows": [{"code": "AAA", "knownAt": str(times[0]), "from": str(times[0]), "until": None}],
+            })
+            ctx.market.research.documents["classification"].write(stock_a.instrumentId, {
+                "source": "local", "revision": 1,
+                "rows": [{"scheme": "gics", "level": "sector", "code": "45", "name": "Tech",
+                          "knownAt": str(times[0]), "from": str(times[0]), "until": None}],
+            })
+            ctx.market.research.documents["shares"].write(stock_a.instrumentId, {
+                "source": "local", "revision": 1,
+                "rows": [{"date": str(times[0]), "shares": "1000000", "kind": "total", "knownAt": str(times[0])}],
+            })
 
-    async def call(self, name, value):
-        assert name == "market.read_research" and value["fill"] == "none" and value["limit"] == 1
-        self.calls.append(value)
-        if value["data"] == "members":
-            return {"meta": [{"instrumentId": "index", "revision": revision} for revision in self.revisions["members"]]}
-        return {"meta": [{"instrumentId": identity, "revision": self.revisions[value["data"]][identity]} for identity in value["symbols"]]}
+            req = {
+                "index": {"symbol": index.instrumentId},
+                "start": "2025-01-21",
+                "end": "2025-01-23",
+                "extras": ["industry", "shares"],
+                "export": False,
+            }
+            fid1 = (await service.freeze_bars(**req))["freezeId"]
+            fid_same = (await service.freeze_bars(**req))["freezeId"]
+            assert fid_same == fid1
 
+            # 1. Classification revision moves -> new freezeId
+            ctx.market.research.documents["classification"].write(stock_a.instrumentId, {
+                "source": "local", "revision": 2,
+                "rows": [{"scheme": "gics", "level": "sector", "code": "20", "name": "Industrials",
+                          "knownAt": str(times[0]), "from": str(times[0]), "until": None}],
+            })
+            fid_cls = (await service.freeze_bars(**req))["freezeId"]
+            assert fid_cls != fid1
 
-def test_a_factor_freeze_is_not_reused_once_its_members_industry_or_shares_moved(monkeypatch):
-    """research_data.unchanged decides a factor's (and code's bars') reuse: the prices at their revisions, then each research read the freeze
-    made, the names asked 25 a call."""
-    names = [f"i:{number}" for number in range(30)]
-    now = {"members": [4, 1], "classification": {name: 2 for name in names}, "shares": {name: 1 for name in names}}
-    ctx = Revisions(now)
-    monkeypatch.setattr(research_data.M, "price_series", lambda instrument, timeframe, adjusted: {"seriesId": "raw"})
+            # 2. Shares revision moves -> new freezeId
+            ctx.market.research.documents["shares"].write(stock_a.instrumentId, {
+                "source": "local", "revision": 2,
+                "rows": [{"date": str(times[0]), "shares": "2000000", "kind": "total", "knownAt": str(times[0])}],
+            })
+            fid_shares = (await service.freeze_bars(**req))["freezeId"]
+            assert fid_shares not in {fid1, fid_cls}
 
-    async def revisions(ctx, selections, until):
-        return {"raw": {"revision": 3, "source": "s"}}
-    monkeypatch.setattr(research_data.M, "revisions", revisions)
-    info = {"timeframe": "1d", "until": 5, "instruments": [{"instrument": {}, "series": {"seriesId": "raw"}}], "revisions": {"raw": 3},
-            "index": {"research": {"read": {"data": "members", "index": {"symbol": "index"}, "start": "2020-01-01", "end": "2020-12-31"},
-                                   "revisions": {"index": [4, 1]}}},
-            "research": [{"read": {"data": "classification", "start": "2020-01-01", "end": "2020-12-31"}, "revisions": {name: [2] for name in names}},
-                         {"read": {"data": "shares", "end": "2020-12-31"}, "revisions": {name: [1] for name in names}}]}
-    assert asyncio.run(research_data.unchanged(ctx, info))
-    assert sorted(len(call.get("symbols", ())) for call in ctx.calls) == [0, 5, 5, 25, 25]
-    for kind, change in (("members", lambda: now["members"].__setitem__(1, 2)),  # the index's weights were refreshed with new values
-                         ("classification", lambda: now["classification"].__setitem__("i:29", 3)),
-                         ("shares", lambda: now["shares"].__setitem__("i:0", 2))):
-        change()
-        assert not asyncio.run(research_data.unchanged(ctx, info)), kind
-        now.update(members=[4, 1], classification={name: 2 for name in names}, shares={name: 1 for name in names})
-        assert asyncio.run(research_data.unchanged(ctx, info))
+            # 3. Index members revision moves -> new freezeId including BBB
+            ctx.market.research.documents["members"].write(index.instrumentId, {
+                "source": "local", "revision": 2,
+                "rows": [
+                    {"code": "AAA", "knownAt": str(times[0]), "from": str(times[0]), "until": None},
+                    {"code": "BBB", "knownAt": str(times[0]), "from": str(times[0]), "until": None},
+                ],
+            })
+            fid_members = (await service.freeze_bars(**req))["freezeId"]
+            assert fid_members not in {fid1, fid_cls, fid_shares}
+            bars, _ = store.read_bars(fid_members)
+            assert set(bars["instrumentId"]) == {stock_a.instrumentId, stock_b.instrumentId}
+        finally:
+            store.close()
+            await ctx.market.close()
 
-
-def test_a_strategy_freeze_of_an_index_is_prepared_again_when_its_members_moved(tmp_path, monkeypatch):
-    """object_data.prepare_reusing: the same settings with the prices at their revisions copy the freeze; Market's members of the index at
-    another revision (the source's list changed) prepare it again."""
-    calls, now = [], {"members": [7]}
-    members = {"read": {"data": "members", "index": {"symbol": "index"}, "start": "2020-01-01", "end": "2020-12-31"}, "revisions": {"index": [7]}}
-
-    async def prepare(ctx, settings, owner, directory, report=None):
-        calls.append(owner)
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / "bars.parquet").write_text(owner)
-        return {"barsPath": str(directory / "bars.parquet"), "pricesPath": str(directory / "prices.parquet"), "stockSessions": None,
-                "frozen": {"until": 9, "selections": [], "revisions": {"s": 1}, "research": [{**members, "revisions": {"index": list(now["members"])}}]}}
-
-    async def revisions(ctx, selections, until):
-        return {"s": {"revision": 1, "source": "x"}}
-    monkeypatch.setattr(object_data, "prepare", prepare)
-    monkeypatch.setattr(object_data.M, "revisions", revisions)
-    ctx = Revisions(now)
-    kept = tmp_path / "kept"
-    kept.mkdir()
-    # a freeze kept before the members' revisions were (v3) is prepared again
-    (kept / "prepared-v3.pickle").write_bytes(pickle.dumps({"frozen": {"until": 9, "selections": [], "revisions": {"s": 1}}}))
-
-    def run(name):
-        return asyncio.run(object_data.prepare_reusing(ctx, {}, name, tmp_path / name, kept))
-    run("run-1")
-    second = run("run-2")
-    assert calls == ["run-1"] and second["reused"]
-    now["members"] = [8]
-    run("run-3")
-    assert calls == ["run-1", "run-3"]
+    asyncio.run(scenario())

@@ -1,11 +1,27 @@
 {
   "manifestVersion": 5,
   "id": "quant",
-  "ai": {"guide": "GUIDE.md", "docs": [{"topic": "strategy", "title": "Write a backtest strategy in code (q.Strategy), save, check and run it", "file": "docs/strategy.md"}, {"topic": "mql5", "title": "Rewrite an MQL5 Expert Advisor (.mq5) into a Quant CFD strategy", "file": "docs/mql5.md"}, {"topic": "research", "title": "Write factor, model or allocation code, or notebook cells (talyx_quant)", "file": "docs/research.md"}]},
+  "ai": {
+    "guide": "GUIDE.md",
+    "docs": [
+      {
+        "topic": "strategy",
+        "title": "Write a backtest strategy in code (Strategy protocol), save, validate and run it",
+        "file": "docs/strategy.md"
+      },
+      {
+        "topic": "research",
+        "title": "Write signal, allocation or notebook code (talyx_quant)",
+        "file": "docs/research.md"
+      }
+    ]
+  },
   "name": "Quant",
   "version": "1.1.0",
   "description": "Write, run and compare strategies and research.",
-  "locales": {"zh-CN": "locales/zh-CN.json"},
+  "locales": {
+    "zh-CN": "locales/zh-CN.json"
+  },
   "entries": {
     "backend": "backend.entry",
     "frontend": "frontend/module.tsx"
@@ -13,7 +29,9 @@
   "requires": {
     "market": {},
     "agent": {"optional": true},
-    "chart": {"optional": true},
+    "chart": {
+      "optional": true
+    },
     "developer": {
       "optional": true
     }
@@ -23,7 +41,7 @@
       "title": "Quant",
       "icon": "flask",
       "launcher": true,
-      "description": "Quant objects: strategies, research and their runs. Open targets: objectId \"research\" opens the Quant home; \"object:<objectId>\" (or the bare id) opens one object; \"run:<runId>\" opens a run of its object."
+      "description": "Quant workspace for Signal, Allocation, Strategy, Notebook, and the immutable Snapshot Library. Canonical openTarget objectId values: \"home\" (legacy alias \"research\"), \"objects\", \"library\", \"library:<itemId>\", \"library:<itemId>:<versionId>\", \"packages\", \"object:<objectId>\", \"run:<runId>\"."
     }
   },
   "views": {
@@ -51,7 +69,8 @@
         "descriptor": {
           "name": "Quant source environment",
           "capabilities": [
-            "language"
+            "language",
+            "entry"
           ],
           "appliesTo": {
             "sourceKinds": [
@@ -67,7 +86,16 @@
             "projectKinds": [
               "local"
             ]
-          }
+          },
+          "entries": [
+            {
+              "id": "research_code",
+              "title": "Quant Research Code",
+              "help": "Write Signal, Allocation, Strategy, or Notebook Python code in Quant.",
+              "category": "strategy",
+              "icon": "flask"
+            }
+          ]
         }
       }
     ]

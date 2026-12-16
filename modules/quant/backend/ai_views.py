@@ -1,20 +1,24 @@
 """Answers for an AI caller kept inside the platform's response budget.
 
-The platform refuses an answer over 20,000 characters (`RESPONSE_LIMIT`, measured as its JSON); the Agent's step then fails.
+The platform refuses an answer over 20,000 characters (`ANSWER_LIMIT`, measured as its JSON); the Agent's step then fails.
 These helpers give an AI the part it can act on, with the total and how to read the rest, and leave the screen's answers alone.
 """
 from __future__ import annotations
 
+import json
+
 import orjson
 from talyx_sdk import ContractError
 
-# Every Quant answer to an AI is cut to this one budget (library and strategy reads too, `library_ai`): the whole answer under the
-# Host's 20,000 (`host/ai.py` RESPONSE_LIMIT), less room for the envelope the Host puts round it (call id, status, a task's state).
+# Every Quant answer is bounded to 18,000 UTF-8 bytes, staying under the Host's
+# 20,000-character ANSWER_LIMIT (`host/ai.py`) with headroom for the task envelope and progress.
 BUDGET = 18_000
+CAPS = (20, 12, 8, 5, 3)
 
 
 def size(value):
-    return len(orjson.dumps(value))
+    """Budget for ordinary UTF-8 JSON, including separators even if transport compacts them."""
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
 
 def fit(items, build, budget=BUDGET):
@@ -34,6 +38,52 @@ def page(items, offset, build, budget=BUDGET, limit=None):
     kept = fit(rest, lambda part: build(part, offset + len(part), total), budget)
     stop = offset + len(kept)
     return build(kept, stop if stop < total else None, total)
+
+
+def fit_cap(make, budget=BUDGET):
+    """Return ``make(cap)`` using the largest cap from ``CAPS`` whose JSON size fits within ``budget``."""
+    out = None
+    for cap in CAPS:
+        out = make(cap)
+        if size(out) <= budget:
+            return out
+    return out
+
+
+def head(value, limit):
+    if not isinstance(value, str) or len(value) <= limit:
+        return value
+    return value[:limit] + "…"
+
+
+def tail(value, limit):
+    if not isinstance(value, str) or len(value) <= limit:
+        return value
+    return "…" + value[-limit:]
+
+
+def symbol_of(entry):
+    if not isinstance(entry, dict):
+        return str(entry)
+    inner = entry["instrument"] if isinstance(entry.get("instrument"), dict) else entry
+    for key in ("displaySymbol", "ticker", "symbol", "column", "name", "instrumentId"):
+        if inner.get(key):
+            return inner[key]
+    return ""
+
+
+def listed(names, cap):
+    items = list(names)
+    return {"names": items[:cap], "count": len(items)}
+
+
+def data_of(data, cap):
+    if not isinstance(data, dict):
+        return data
+    out = {key: value for key, value in data.items() if key != "symbols"}
+    if isinstance(data.get("symbols"), list):
+        out["symbols"] = listed([symbol_of(entry) for entry in data["symbols"]], cap)
+    return out
 
 
 def text(value, limit=12_000):
@@ -137,7 +187,10 @@ def chunk_files(files, offset=0, limit=12_000):
             out.append({**item, "text": item["text"][begin:end], "from": begin})
         at += len(item["text"])
     stop = offset + limit
-    return {"files": out, "chars": total, "nextOffset": stop if stop < total else None}
+    answer = {"files": out, "chars": total, "nextOffset": stop if stop < total else None}
+    if limit > 1 and size(answer) > BUDGET - 1024:
+        return chunk_files(files, offset, limit // 2)
+    return answer
 
 
 def terse(value):
@@ -150,27 +203,6 @@ def terse(value):
     return value
 
 
-def model_prep(found, algorithm=None):
-    """A model's preparation for the Agent: the settings in their groups with the source's file and line left out; the algorithms as a list, with the parameters and
-    objectives of one (`algorithm`, else the model's own) and only that algorithm's settings in the Algorithm group."""
-    found = terse(compact(found, drop=("file", "line", "showIf", "step", "help")))
-    chosen = algorithm or (found.get("values") or {}).get("algorithm")
-    own = {param["setting"] for item in found["algorithms"] if item["id"] == chosen for param in item.get("params", [])}
-    every = {param["setting"] for item in found["algorithms"] for param in item.get("params", [])}
-    groups = [{**group, "settings": [item for item in group["settings"] if item["name"] not in every or item["name"] in own]} if group["name"] == "Algorithm" else group
-              for group in found["groups"]]
-    algorithms = [item if item["id"] == chosen else {key: value for key, value in item.items() if key not in {"params", "objectives"}} for item in found["algorithms"]]
-    return {**found, "groups": groups, "algorithms": algorithms, "algorithm": chosen}
-
-
-def model_values(found, offset=0, limit=None, contributions=3):
-    """One day of a model's values for the Agent: names in rank order, a page at a time, each with its strongest contributions; no figure."""
-    rows = sorted(found["rows"], key=lambda row: (row["rank"] is None, row["rank"] or 0))
-    rows = [{**row, "contributions": (row.get("contributions") or [])[:contributions]} for row in rows]
-    rest = {key: value for key, value in found.items() if key not in {"rows", "figure"}}
-    return page(rows, offset, lambda part, more, total: {**rest, "rows": part, "nextOffset": more, "listed": total}, limit=limit)
-
-
 def table_page(found, section, offset=0, limit=None):
     """A results section's long `table` for the Agent, a page at a time (the rest of the section stays whole)."""
     block = (found.get("results") or {}).get(section)
@@ -181,17 +213,6 @@ def table_page(found, section, offset=0, limit=None):
     def build(part, more, total):
         return {**found, "results": {**found["results"], section: {**block, "table": part, "tableTotal": total, "tableNextOffset": more}}}
     return page(table, offset, build, limit=limit)
-
-
-def without_windows(value):
-    """A model run for the Agent without its per-window rows (list of {k, test, ...}) and the per-window rows inside its baselines: they grow with the
-    number of windows and are read, a page at a time, as the `windows` table of read_run_table."""
-    if isinstance(value, dict):
-        return {key: without_windows(item) for key, item in value.items()
-                if not (key == "windows" and isinstance(item, list) and item and all(isinstance(row, dict) and "k" in row for row in item))}
-    if isinstance(value, list):
-        return [without_windows(item) for item in value]
-    return value
 
 
 def bound(found, budget=BUDGET, floor=4):
@@ -221,12 +242,3 @@ def bound(found, budget=BUDGET, floor=4):
         del items[max(floor, len(items) // 2):]
         cut[label] = {"shown": len(items), "total": total}
     return {**found, "cut": cut}
-
-
-def model_results(found, section=None, offset=0, limit=None):
-    """A model run's Results for the Agent. Without a section only the section names; with one, the run and settings without what repeats or grows with
-    the windows (the windows section pages through them), the section's long table a page at a time, and whatever still passes the budget cut by design."""
-    if not section:
-        return {**without_windows(found), "results": {"sections": list(found["results"])}}
-    found = {**without_windows(found), "settings": {key: value for key, value in found["settings"].items() if key != "params"}}
-    return bound(table_page(found, section, offset, limit))

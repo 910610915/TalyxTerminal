@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { type PointerEvent, type ReactNode, type WheelEvent, useLayoutEffect, useRef, useState } from "react";
-import { TxIcon, TxMenu, TxTooltip, TxTooltipProvider, type TxMenuItem } from "@talyx/sdk";
+import { TxButton, TxIcon, TxMenu, TxTooltip, TxTooltipProvider, type TxMenuItem } from "@talyx/sdk";
 import { PlatformControls, ShellStatusStrip } from "./PlatformControls";
 import { UpdateNotice } from "./UpdateNotice";
 import { useDesktop, useWindowMaximized, type ShellAttention, type ShellWorkspaceTab } from "./shellChrome";
@@ -187,7 +187,14 @@ function WindowEdges({ desktop }: { desktop: TalyxDesktop }) {
 }
 
 /** The workspace's top bar. */
-export function ShellTopBar({ tabs, currentId, attention, settingsAlert, onHome, onCommunity, onFault, onSelectWorkspace, onWorkspaceMenu, addWorkspace }: {
+function BackButton({go}: {go?: () => void}) {
+  return go ? <TxButton variant="quiet" size="sm" onClick={go} title={t("Go back (Alt+Left)")}>
+    <TxIcon name="arrow-left" />{t("Back")}
+  </TxButton> : null;
+}
+
+export function ShellTopBar({ onNavigateBack, tabs, currentId, attention, settingsAlert, onHome, onCommunity, onFault, onSelectWorkspace, onWorkspaceMenu, addWorkspace }: {
+  onNavigateBack?: () => void;
   tabs: ShellWorkspaceTab[];
   currentId: string | null;
   attention: ShellAttention[];
@@ -208,6 +215,7 @@ export function ShellTopBar({ tabs, currentId, attention, settingsAlert, onHome,
     <header className="talyx-topbar" onPointerDown={onPointerDown}>
       {desktop && !maximized && <WindowEdges desktop={desktop} />}
       <ShellLogo attention={attention} places onHome={onHome} onCommunity={onCommunity} onFault={onFault} />
+      <BackButton go={onNavigateBack} />
       <nav className="talyx-topbar-workspaces" aria-label={t("Workspaces")}>
         <WorkspaceRow tabs={tabs} currentId={currentId} onSelect={onSelectWorkspace} onMenu={onWorkspaceMenu} add={addWorkspace} />
       </nav>
@@ -221,7 +229,8 @@ export type HomeBarTarget = "home" | "workspace" | "community";
 
 /** Home, Workspaces and Community, and News as a place that isn't open yet. The same bar as a workspace's (height, mark, edges, right end), so going
     into a workspace doesn't move it; the places are the same glass capsule, centered. */
-export function ShellHomeBar({ active, attention, settingsAlert, onNavigate, onFault }: {
+export function ShellHomeBar({ onNavigateBack, active, attention, settingsAlert, onNavigate, onFault }: {
+  onNavigateBack?: () => void;
   active: HomeBarTarget | null;
   attention: ShellAttention[];
   settingsAlert: boolean;
@@ -237,6 +246,7 @@ export function ShellHomeBar({ active, attention, settingsAlert, onNavigate, onF
       <div className="talyx-brand">
         <ShellLogo attention={attention} places={false} onHome={() => onNavigate("home")} onCommunity={() => onNavigate("community")} onFault={onFault} />
         <span className="talyx-wordmark">TALYX</span>
+        <BackButton go={onNavigateBack} />
       </div>
       <nav className="tx-seg talyx-capsule talyx-places" aria-label={t("Primary navigation")} data-size="md" data-variant="pill">
         {([["home", t("Home")], ["workspace", t("Workspace")], ["community", t("Community")]] as const).map(([target, label]) =>

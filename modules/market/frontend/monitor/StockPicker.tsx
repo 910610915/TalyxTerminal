@@ -1,3 +1,4 @@
+import { TxButton, TxSelect, TxInput } from "@talyx/sdk";
 import { useEffect, useId, useRef, useState } from "react";
 import { TxIcon, type ModuleContext } from "@talyx/sdk";
 import { panelCall } from "../panel/data";
@@ -73,14 +74,14 @@ export function StockPicker({ctx, existing, candidates, choose, disabled, setImp
   }
   return <div className="mn-picker">
     <div className="mn-line"><b>A 股</b><span className="mn-spacer"/>
-      <select aria-label="从自选导入" value="" disabled={disabled || !lists.length} onChange={e => {
+      <TxSelect aria-label="从自选导入" value="" disabled={disabled || !lists.length} onChange={e => {
         const list = lists[Number(e.target.value)]; if (list) void importText(list.symbols.join(" "));
       }}><option disabled value="">{lists.length ? "从自选导入" : "暂无可导入的自选"}</option>
         {lists.map((l, i) => <option key={i} value={i}>{l.name} · {l.symbols.length} 只</option>)}
-      </select>
+      </TxSelect>
     </div>
     <div className="mn-search"><TxIcon name="search"/>
-      <input autoFocus ref={input} role="combobox" aria-label="搜索股票" autoComplete="off" aria-autocomplete="list"
+      <TxInput autoFocus ref={input} role="combobox" aria-label="搜索股票" autoComplete="off" aria-autocomplete="list"
         aria-controls={listId} aria-expanded={!!results.length} aria-activedescendant={results.length ? listId + current : undefined}
         placeholder="搜索股票代码、名称或拼音首字母" readOnly={disabled} value={query}
         onChange={e => search(e.target.value)} onCompositionStart={() => compose(true)} onCompositionEnd={() => compose(false)}
@@ -104,25 +105,25 @@ export function StockPicker({ctx, existing, candidates, choose, disabled, setImp
             e.preventDefault(); move(e.key === "ArrowDown" ? 1 : -1);
           }
         }}/>
-      {batch && <button type="button" disabled={disabled} onClick={() => importText(query)}>加入候选</button>}
-      {query && <button type="button" aria-label="清空搜索" onClick={() => {search(""); input.current?.focus();}}><TxIcon name="close"/></button>}
+      {batch && <TxButton variant="quiet" type="button" disabled={disabled} onClick={() => importText(query)}>加入候选</TxButton>}
+      {query && <TxButton variant="quiet" type="button" aria-label="清空搜索" onClick={() => {search(""); input.current?.focus();}}><TxIcon name="close"/></TxButton>}
     </div>
     {results.length > 0 && <div id={listId} role="listbox" aria-label="搜索结果" className="mn-match">
-      {results.map(([s, name], i) => <button type="button" role="option" aria-selected={!!candidates[s]} tabIndex={-1}
+      {results.map(([s, name], i) => <TxButton variant="quiet" type="button" role="option" aria-selected={!!candidates[s]} tabIndex={-1}
         id={listId + i} key={s} data-current={i === current} onMouseMove={() => highlight(i)}
         disabled={disabled || !!unavailable(s) || remaining <= 0} onClick={() => add({[s]: name})}>
         <b>{name}</b><small>{s}</small><span className="mn-spacer"/><small>{unavailable(s) || "＋ 加入候选"}</small>
-      </button>)}
+      </TxButton>)}
     </div>}
     <div className="mn-line mn-count"><b>候选股票</b><small aria-live="polite">{selected.length} 只 · 还可添加 {Math.max(0, remaining)} 只</small>
       <span className="mn-spacer"/>
-      {!!selected.length && <button type="button" disabled={disabled} onClick={() => {choose({}); inform(""); input.current?.focus();}}>清空</button>}
+      {!!selected.length && <TxButton variant="quiet" type="button" disabled={disabled} onClick={() => {choose({}); inform(""); input.current?.focus();}}>清空</TxButton>}
     </div>
     <div className="mn-chips">
       {selected.length ? selected.map(([s, name]) => <span key={s}>{name}<small>{s}</small>
-        <button type="button" disabled={disabled} aria-label={"移除" + name} onClick={() => {
+        <TxButton variant="quiet" type="button" disabled={disabled} aria-label={"移除" + name} onClick={() => {
           const next = {...candidates}; delete next[s]; choose(next); inform(""); input.current?.focus();
-        }}><TxIcon name="close"/></button></span>) : <small>点击结果或按回车加入候选，也可一次粘贴多只股票。</small>}
+        }}><TxIcon name="close"/></TxButton></span>) : <small>点击结果或按回车加入候选，也可一次粘贴多只股票。</small>}
     </div>
     {(notice || remaining <= 0) && <em role="status">{notice || "已达到 100 只盯盘上限"}</em>}
   </div>;

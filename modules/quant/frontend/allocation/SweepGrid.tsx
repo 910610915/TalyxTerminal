@@ -1,81 +1,295 @@
-/* A sweep's grid: one cell for each combination of the values tried, each the key number picked from that run; clicking a cell shows that run below it as an ordinary run. Nothing is marked
-   as the best. */
+/* Lightweight 2D Parameter Sweep for Allocation:
+   - DELETED @costMultiple / cost_multiple completely (use post-hoc cost_sensitivity instead!).
+   - Preserves weightsMove neighbor drift & interactive 2D heatmap + table integrated into Runs. */
+import { isFieldVisible } from "./settingsRules";
+import { readAxis } from "./axis";
 import { t } from "../i18n";
-import { useState } from "react";
-import { TxButton, TxDialog, TxHeatmap, TxRegionHead, TxInput, TxSegmented, TxSelect, type TxHeatCell } from "@talyx/sdk";
-import { nf, pc, pct, pp } from "../shared/format";
-import type { AllocationRun } from "./api";
+import { useMemo, useState } from "react";
+import { TxButton, TxDialog, TxInput, TxSegmented, TxSelect } from "@talyx/sdk";
+import { TxHeatmap, TxRegionHead, type TxHeatCell } from "../ui";
+import { nf, pc, pct } from "../shared/format";
+import type { SweepCellRow, SweepSectionData } from "./api";
 
-const MEASURES: Record<string, [string, (run: AllocationRun) => number | undefined, (value: number) => string]> = {
-  sharpe: [t("Sharpe"), run => run.metrics?.sharpe ?? undefined, value => nf(value, 2)],
-  ew: [t("vs equal weight"), run => run.metrics?.vsEqualWeight, value => pp(value, 2)],
-  turnover: [t("Turnover"), run => run.metrics?.turnover, value => pct(value, 0)],
-  move: [t("Weights move"), run => run.sweep?.move ?? undefined, value => nf(value, 1)],
+const LABELS: Record<string, string> = {
+  lookback: t("Lookback"),
+  covariance: t("Covariance"),
+  objective: t("Objective"),
+  risk_measure: t("Risk measure"),
+  max_weight: t("Max weight"),
+  min_weight: t("Min weight"),
+  max_turnover: t("Turnover cap"),
+  frequency: t("Frequency"),
+  ew_half_life: t("EW half-life"),
+  risk_aversion: t("Risk aversion"),
 };
-const LABELS: Record<string, string> = {cost_multiple: t("Costs ×"), lookback: t("Lookback"), covariance: t("Covariance"), objective: t("Objective"), risk_measure: t("Risk measure"),
-  max_weight: t("Each asset at most"), min_weight: t("Each asset at least"), max_turnover: t("Turnover at most")};
-/** A group's "at most" is swept as `group_max:<group>` ("Stocks at most"). */
-export const axisLabel = (name: string) => name.startsWith("group_max:") ? t("{group} at most", { group: name.slice("group_max:".length) }) : LABELS[name] ?? name;
-const same = (a: unknown, b: unknown) => String(a) === String(b);
-const UNITS: Record<string, string> = {lookback: "d", max_weight: "%", min_weight: "%", max_turnover: "%"};
-const withUnit = (name: string, value: unknown) => `${value}${name.startsWith("group_max:") ? "%" : UNITS[name] ?? ""}`;
-/** The settings a sweep varies and the values it tried, for the run strip ("lookback 126d, 252d, 504d · costs 0, 1, 2"). */
-export function sweepSummary(runs: AllocationRun[], selected: AllocationRun | null): string | null {
-  const first = selected?.sweep; if (!first) return null;
-  const cells = runs.filter(run => run.sweep?.id === first.id);
-  return first.axes.map(name => `${axisLabel(name).replace(/ ×$/, "").toLowerCase()} ${Array.from(new Set(cells.map(run => run.sweep!.cell[name]))).sort((a, b) => Number(a) - Number(b)).map(value => withUnit(name, value)).join(", ")}`).join(" · ");
+
+const UNITS: Record<string, string> = {
+  lookback: "d",
+  max_weight: "%",
+  min_weight: "%",
+  max_turnover: "%",
+  ew_half_life: "d",
+};
+
+export const DEFAULT_SWEEP_AXIS_NAMES = [
+  "lookback",
+  "covariance",
+  "risk_measure",
+  "objective",
+  "max_weight",
+  "min_weight",
+  "max_turnover",
+  "frequency",
+] as const;
+
+export const axisLabel = (name: string) =>
+  name.startsWith("group_max:") ? t("{group} max", { group: name.slice("group_max:".length) }) : (LABELS[name] ?? name);
+
+const axisValue = (row: SweepCellRow, axis: string) => row["param." + axis] ?? row[axis];
+
+const withUnit = (name: string, value: unknown) =>
+  `${value}${name.startsWith("group_max:") ? "%" : (UNITS[name] ?? "")}`;
+
+export const allocationCellLabel = (sweep: SweepSectionData, row: SweepCellRow) =>
+  sweep.axes.map(axis => axisLabel(axis) + " " + withUnit(axis, axisValue(row, axis))).join(" · ");
+
+type MeasureKey = "sharpe" | "cagr" | "turnover" | "weightsMove";
+
+const MEASURES: Record<MeasureKey, { label: string; pick(row: SweepCellRow): number | undefined; format(v: number): string }> = {
+  sharpe: { label: t("Sharpe"), pick: r => (typeof r.sharpe === "number" ? r.sharpe : undefined), format: v => nf(v, 2) },
+  cagr: { label: "CAGR", pick: r => (typeof r.cagr === "number" ? r.cagr : undefined), format: v => pc(v, 1) },
+  turnover: { label: t("Turnover"), pick: r => (typeof r.turnover === "number" ? r.turnover : undefined), format: v => pct(v, 0) },
+  weightsMove: { label: t("Weights move"), pick: r => (typeof r.weightsMove === "number" ? r.weightsMove : undefined), format: v => nf(v, 1) },
+};
+
+export function SweepGrid({
+  sweep,
+  selectedCell,
+  onSelectCell,
+  onApplyCell,
+  onReport,
+}: {
+  sweep: SweepSectionData;
+  selectedCell: number | null;
+  onSelectCell(cell: number): void;
+  onApplyCell(cell: number): void;
+  onReport(cell: number): void;
+}) {
+  const [measure, setMeasure] = useState<MeasureKey>("sharpe");
+  const cells = sweep.cells ?? [];
+  const [ax, ay] = sweep.axes ?? [];
+
+  const rowValues = useMemo(() => {
+    if (!ax) return [];
+    return Array.from(new Set(cells.map(c => String(axisValue(c, ax))))).sort((a, b) => Number(a) - Number(b) || a.localeCompare(b)).reverse();
+  }, [cells, ax]);
+
+  const colValues = useMemo(() => {
+    if (!ay) return [""];
+    return Array.from(new Set(cells.map(c => String(axisValue(c, ay))))).sort((a, b) => Number(a) - Number(b) || a.localeCompare(b));
+  }, [cells, ay]);
+
+  if (!ax || !cells.length) return null;
+
+  const spec = MEASURES[measure];
+  const cellAt = (r: number, c: number) =>
+    cells.find(item => String(axisValue(item, ax)) === rowValues[r] && (!ay || String(axisValue(item, ay)) === colValues[c]));
+
+  const grid: TxHeatCell[][] = rowValues.map((_, r) =>
+    colValues.map((__, c) => {
+      const item = cellAt(r, c);
+      if (!item) return { state: "notrun" };
+      if (item.state === "failed") return { state: "failed", title: item.error };
+      const val = spec.pick(item);
+      return val === undefined ? { state: "notrun" } : { value: val, title: `${spec.label} ${spec.format(val)}` };
+    }),
+  );
+
+  const chosen = cells.find(c => c.cell === selectedCell && c.state === "completed");
+  const mark: [number, number] | undefined = chosen
+    ? [Math.max(0, rowValues.indexOf(String(axisValue(chosen, ax)))), ay ? Math.max(0, colValues.indexOf(String(axisValue(chosen, ay)))) : 0]
+    : undefined;
+  const doneCount = cells.filter(c => c.state === "completed").length;
+
+  return (
+    <section className="al-card al-sweep">
+      <TxRegionHead
+        title={t("2D Parameter Sweep")}
+        sub={t("{axes} · {done}/{total} completed", {
+          axes: [ax, ay].filter(Boolean).map(axisLabel).join(" × "),
+          done: doneCount,
+          total: cells.length,
+        })}
+      >
+        <TxSegmented
+          size="sm"
+          label={t("Measure")}
+          value={measure}
+          onChange={v => setMeasure(v as MeasureKey)}
+          options={(Object.keys(MEASURES) as MeasureKey[]).map(k => ({ value: k, label: MEASURES[k].label }))}
+        />
+      </TxRegionHead>
+
+      <div className="al-swg al-card-pad">
+        <div className="al-hm">
+          <span className="al-axisy">{axisLabel(ax)}</span>
+          <TxHeatmap
+            title=""
+            x={ay ? colValues.map(v => withUnit(ay, v)) : [spec.label]}
+            y={rowValues.map(v => withUnit(ax, v))}
+            format={spec.format}
+            cells={grid}
+            selected={mark}
+            onCell={(r, c) => {
+              const item = cellAt(r, c);
+              if (item) onSelectCell(item.cell);
+            }}
+          />
+          {ay && <span className="al-axisx">{axisLabel(ay)}</span>}
+        </div>
+
+        <div className="fx-rtable">
+          <table className="fx-g">
+            <thead>
+              <tr>
+                {[ax, ay].filter(Boolean).map(name => <th key={name} className="l">{axisLabel(name)}</th>)}
+                <th>CAGR</th>
+                <th>{t("Sharpe")}</th>
+                <th>{t("Volatility")}</th>
+                <th>{t("Max DD")}</th>
+                <th>{t("Turnover")}</th>
+                <th title={t("Average one-way weight drift against neighbouring cells (pt)")}>{t("Weights move")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {cells.map(item => (
+                <tr
+                  key={item.cell}
+                  data-selected={selectedCell === item.cell ? "" : undefined}
+                  className="al-clickable"
+                  onClick={() => onSelectCell(item.cell)}
+                >
+                  {[ax, ay].filter(Boolean).map(name => <td key={name} className="l">{withUnit(name, axisValue(item, name))}</td>)}
+                  {item.state === "completed" ? (
+                    <>
+                      <td>{item.cagr != null ? pc(item.cagr, 2) : "—"}</td>
+                      <td>{item.sharpe != null ? nf(item.sharpe, 2) : "—"}</td>
+                      <td>{item.vol != null ? pct(item.vol, 2) : "—"}</td>
+                      <td>{item.maxDrawdown != null ? pc(item.maxDrawdown, 1) : "—"}</td>
+                      <td>{item.turnover != null ? pct(item.turnover, 0) : "—"}</td>
+                      <td>{item.weightsMove != null ? nf(item.weightsMove, 1) : "—"}</td>
+                    </>
+                  ) : (
+                    <td colSpan={6} className="fx-attn">{item.error || t("failed")}</td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {chosen && (
+        <div className="al-cellbar">
+          <b>{allocationCellLabel(sweep, chosen)}</b>
+          <span className="tx-spacer" />
+          <TxButton size="sm" onClick={() => onReport(chosen.cell)}>{t("Cell results")}</TxButton>
+          <TxButton size="sm" variant="primary" onClick={() => onApplyCell(chosen.cell)}>
+            {t("Apply cell settings")}
+          </TxButton>
+        </div>
+      )}
+    </section>
+  );
 }
 
-export function SweepGrid({runs, selected, onSelect, onUse}: {runs: AllocationRun[]; selected: string; onSelect(id: string): void; onUse(id: string): void}) {
-  const [measure, setMeasure] = useState("sharpe");
-  const first = runs.find(run => run.id === selected)?.sweep;
-  if (!first) return null;
-  const cells = runs.filter(run => run.sweep?.id === first.id).sort((a, b) => a.sweep!.index - b.sweep!.index);
-  const [ax, ay] = first.axes;
-  const rows = Array.from(new Set(cells.map(run => String(run.sweep!.cell[ax])))).sort((a, b) => Number(a) - Number(b) || a.localeCompare(b)).reverse();   // smallest at the bottom, as drawn
-  const cols = ay ? Array.from(new Set(cells.map(run => String(run.sweep!.cell[ay])))).sort((a, b) => Number(a) - Number(b) || a.localeCompare(b)) : [""];
-  const [label, pick, format] = MEASURES[measure];
-  const at = (r: number, c: number) => cells.find(run => same(run.sweep!.cell[ax], rows[r]) && (!ay || same(run.sweep!.cell[ay], cols[c])));
-  const grid: TxHeatCell[][] = rows.map((_, r) => cols.map((__, c) => { const run = at(r, c); const value = run && run.state === "completed" ? pick(run) : undefined;
-    return value === undefined ? {state: run && ["failed"].includes(run.state) ? "failed" : "notrun"} : {value, title: `${label} ${format(value)}`}; }));
-  const chosen = cells.find(run => run.id === selected);
-  const mark: [number, number] = [Math.max(0, rows.findIndex(row => same(row, chosen?.sweep?.cell[ax]))), ay ? Math.max(0, cols.findIndex(col => same(col, chosen?.sweep?.cell[ay]))) : 0];
-  const done = cells.filter(run => run.state === "completed").length;
-  return <div className="al-sweep">
-    <TxRegionHead title={t("Sweep")} sub={t("{value}, {done} of {cellsCount} done, in-sample", { value: [ax, ay].filter(Boolean).map(axisLabel).join(" × "), done, cellsCount: cells.length })}>
-      <TxSegmented label={t("Measure")} value={measure} onChange={setMeasure} options={Object.entries(MEASURES).map(([value, [text]]) => ({value, label: text}))} /></TxRegionHead>
-    <div className="al-swg">
-    <div className="al-hm"><span className="al-axisy">{axisLabel(ax)}</span>
-    <TxHeatmap title="" x={cols} y={rows.map(row => withUnit(ax, row))} format={format}
-      cells={grid} selected={mark} onCell={(r, c) => { const run = at(r, c); if (run) onSelect(run.id); }} />
-    {ay && <span className="al-axisx">{axisLabel(ay)}</span>}</div>
-    <div className="al-swgtable"><table className="qv-table al-sweeptable"><thead><tr>{[ax, ay].filter(Boolean).map(name => <th key={name} className="l">{axisLabel(name)}</th>)}<th>{t("CAGR")}</th><th>{t("Sharpe")}</th><th title={t("Return a year over equal weight")}>{t("vs EW")}</th><th>{t("Turnover")}</th>
-      <th title={t("Average one-way change in target weights against the neighbouring cells, pt a period")}>{t("Weights move")}</th></tr></thead>
-      <tbody>{cells.map(run => { const done = run.state === "completed" && run.metrics; return <tr key={run.id} className={run.id === selected ? "al-selrow" : undefined} onClick={() => onSelect(run.id)} style={{cursor: "pointer"}}>
-        {[ax, ay].filter(Boolean).map(name => <td key={name} className="l">{withUnit(name, run.sweep!.cell[name])}</td>)}
-        {done ? <><td>{pc(run.metrics!.cagr, 2)}</td><td>{run.metrics!.sharpe == null ? "" : nf(run.metrics!.sharpe, 2)}</td><td>{run.metrics!.vsEqualWeight == null ? "" : pp(run.metrics!.vsEqualWeight, 2)}</td><td>{pct(run.metrics!.turnover, 0)}</td>
-          <td>{run.sweep?.move == null ? "" : nf(run.sweep.move, 1)}</td></> : <td colSpan={5} className="al-dim">{run.state === "failed" ? t("failed") : t("not run")}</td>}</tr>; })}</tbody></table></div>
-    </div>
-    {chosen && <div className="al-cellbar"><b>{[ax, ay].filter(Boolean).map(name => `${axisLabel(name)} ${chosen.sweep!.cell[name]}`).join(", ")}</b><span className="al-dim">{t("the cell picked above; below is this cell as a run")}</span>
-      <span className="tx-spacer" /><TxButton size="sm" onClick={() => onUse(chosen.id)}>{t("Use these settings")}</TxButton></div>}
-  </div>;
+/** Allowed sweep axis names (strictly excludes removed @costMultiple / cost_multiple). */
+export function buildSweepAxisOptions(groupNames: string[], values: Record<string, unknown> = {}): string[] {
+  return [
+    ...DEFAULT_SWEEP_AXIS_NAMES.filter(field => isFieldVisible(field, values)),
+    ...(isFieldVisible("group_limits", values) ? groupNames.map(g => `group_max:${g}`) : []),
+  ];
 }
 
-/** The sweep's two settings and the values to try, written as a list ("126, 252, 504"). */
-export function SweepDialog({open, names, onCancel, onStart}: {open: boolean; names: string[]; onCancel(): void; onStart(axes: {name: string; values: (string | number)[]}[]): void}) {
-  const [first, setFirst] = useState({name: "lookback", text: "126, 252, 504"});
-  const [second, setSecond] = useState({name: "@costMultiple", text: ""});   // a second setting only when one is written: no threefold batch by default
-  const parse = (text: string) => text.split(",").map(item => item.trim()).filter(Boolean).map(item => Number.isFinite(Number(item)) ? Number(item) : item);
-  const axes = [first, second].filter(axis => axis.text.trim()).map(axis => ({name: axis.name, values: parse(axis.text)}));
-  // Run is there once a setting has two values or more and none has one alone; a list of one is marked in its box.
-  const ready = axes.length > 0 && axes.every(axis => axis.values.length >= 2);
-  const alone = (text: string) => text.trim() !== "" && parse(text).length < 2;
-  const options = (value: string, on: (name: string) => void) => <TxSelect value={value} onChange={event => on(event.target.value)}>{["@costMultiple", ...names].map(name => <option key={name} value={name}>{name === "@costMultiple" ? t("Costs ×") : axisLabel(name)}</option>)}</TxSelect>;
-  return <TxDialog open={open} title={t("Run a sweep")} onOpenChange={next => { if (!next) onCancel(); }} footer={<><TxButton size="sm" onClick={onCancel}>{t("Cancel")}</TxButton>
-    {ready && <TxButton variant="primary" size="sm" onClick={() => onStart(axes)}>{t("Run {count} backtests", { count: axes.reduce((total, axis) => total * axis.values.length, 1) })}</TxButton>}</>}>
-    <div className="al-sweepform">{[[first, setFirst], [second, setSecond]].map(([axis, set], index) => <div key={index} className="al-sweeprow">
-      {options((axis as typeof first).name, name => (set as typeof setFirst)({...(axis as typeof first), name}))}
-      <TxInput aria-label={t("Values {index}", { index: index + 1 })} value={(axis as typeof first).text} placeholder={t("values, separated by commas")} aria-invalid={alone((axis as typeof first).text) || undefined}
-        title={alone((axis as typeof first).text) ? t("A sweep tries two values or more") : undefined} onChange={event => (set as typeof setFirst)({...(axis as typeof first), text: event.target.value})} /></div>)}</div>
-  </TxDialog>;
+export function SweepDialog({
+  open,
+  names,
+  onCancel,
+  onStart,
+}: {
+  open: boolean;
+  names: string[];
+  onCancel(): void;
+  onStart(axes: { name: string; values: (string | number)[] }[]): void;
+}) {
+  const cleanNames = names.filter(n => n !== "@costMultiple" && n !== "cost_multiple" && n !== "costMultiple");
+  const [first, setFirst] = useState({ name: cleanNames[0] ?? "lookback", text: "126, 252, 504" });
+  const [second, setSecond] = useState({ name: cleanNames[4] ?? cleanNames[1], text: "" });
+
+  const one = readAxis(first.name, first.text);
+  const two = readAxis(second.name, second.text);
+  const axes = [{name:first.name, values:one.values}];
+  if (two.values.length) axes.push({name:second.name, values:two.values});
+  const total = axes.reduce((acc, axis) => acc * axis.values.length, 1);
+  const error = one.error ?? two.error ?? (two.values.length && first.name === second.name
+    ? t("Choose distinct parameters supported by this allocation method.")
+    : total > 1000 ? t("Sweep exceeds maximum 1,000 grid combinations.") : null);
+  const ready = one.values.length > 0 && !error;
+
+  return (
+    <TxDialog
+      open={open}
+      title={t("Run 2D parameter sweep")}
+      onOpenChange={next => { if (!next) onCancel(); }}
+      footer={
+        <>
+          <TxButton size="sm" onClick={onCancel}>{t("Cancel")}</TxButton>
+          <TxButton
+            variant="primary"
+            size="sm"
+            disabled={!ready}
+            onClick={() => onStart(axes)}
+          >
+            {t("Run {count} combinations", { count: ready ? total : 0 })}
+          </TxButton>
+        </>
+      }
+    >
+      <div className="al-sweepform">
+        <div className="al-sweeprow">
+          <TxSelect
+            aria-label={t("Axis 1")}
+            value={first.name}
+            onChange={event => setFirst({ ...first, name: event.target.value })}
+          >
+            {cleanNames.map(name => <option key={name} value={name}>{axisLabel(name)}</option>)}
+          </TxSelect>
+          <TxInput
+            aria-label={t("Axis 1 values")}
+            value={first.text}
+            placeholder={t("e.g. 126, 252, 504")}
+            aria-invalid={!!one.error || undefined}
+            onChange={event => setFirst({ ...first, text: event.target.value })}
+          />
+        </div>
+        <div className="al-sweeprow">
+          <TxSelect
+            aria-label={t("Axis 2")}
+            value={second.name}
+            onChange={event => setSecond({ ...second, name: event.target.value })}
+          >
+            {cleanNames.map(name => <option key={name} value={name}>{axisLabel(name)}</option>)}
+          </TxSelect>
+          <TxInput
+            aria-label={t("Axis 2 values (optional)")}
+            value={second.text}
+            placeholder={t("optional, e.g. 20, 30, 40")}
+            aria-invalid={!!two.error || undefined}
+            onChange={event => setSecond({ ...second, text: event.target.value })}
+          />
+        </div>
+        {error && <span className="fx-attn" role="alert">{error}</span>}
+      </div>
+    </TxDialog>
+  );
 }

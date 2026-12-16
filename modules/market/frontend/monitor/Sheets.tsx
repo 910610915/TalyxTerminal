@@ -1,3 +1,4 @@
+import { TxButton } from "@talyx/sdk";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type Dispatch, type SetStateAction } from "react";
 import { createLayoutSyncDispatcher, type SyncableBinding } from "@talyx/sdk";
 import { MinuteChart } from "./MinuteChart";
@@ -64,12 +65,12 @@ export function Sheets({ tree, snap, change, edit, views, update, focus, onPerio
       e.preventDefault(); change(move(tree, drag, s, zone(e)), drag); finish();
     }}>
       {!views.single && <div className="mn-tabs" role="tablist" onWheel={e => { if (e.deltaY) e.currentTarget.scrollLeft += e.deltaY; }}>
-        {node.tabs.map(id => <button role="tab" aria-selected={s === id} draggable key={id}
+        {node.tabs.map(id => <TxButton variant="quiet" role="tab" aria-selected={s === id} draggable key={id}
           title={id + " · 拖到图表边缘分屏，拖到中央合并"}
           onDragStart={e => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", id); setDrag(id); }}
           onDragEnd={finish} onClick={() => focus(id)}>
           {snap.config.stocks[id]?.name} <small>{id.slice(0,6)}</small>
-        </button>)}
+        </TxButton>)}
       </div>}
       <MinuteChart key={id + s} id={id} link={link} symbol={s} stock={stock} quote={snap.quotes[s]} rows={snap.charts[s]}
         period={periodOf(views,id)} onPeriod={period => onPeriod(id,period)}
@@ -81,9 +82,9 @@ export function Sheets({ tree, snap, change, edit, views, update, focus, onPerio
     {views.single && <div className="mn-tabs" role="tablist" aria-label="联动股票"
       onWheel={e => { if (e.deltaY) e.currentTarget.scrollLeft += e.deltaY; }}>
       {Object.entries(snap.config.stocks).map(([s,stock]) =>
-        <button key={s} role="tab" aria-selected={s === views.symbol} onClick={() => focus(s)}>
+        <TxButton variant="quiet" key={s} role="tab" aria-selected={s === views.symbol} onClick={() => focus(s)}>
           {stock.name} <small>{s.slice(0,6)}</small>
-        </button>)}
+        </TxButton>)}
     </div>}
     <div className="mn-stage" key={views.single ? views.count : "stocks"}>
       {render(display, n => n)}

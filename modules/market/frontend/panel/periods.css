@@ -1,0 +1,9 @@
+.tx-periods { display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; vertical-align: middle; }
+.tx-periods i { width: 4px; height: 12px; border-radius: 1px; background: var(--tx-text-4); }
+.tx-periods i[data-state="late"] { background: var(--tx-watch); }
+.tx-periods i[data-state="miss"] { background: var(--tx-ember); }
+.tx-periods i[data-state="none"] { background: var(--tx-white-07); }
+.tx-periods i[data-state="pending"] { background: none; box-shadow: inset 0 0 0 1px var(--tx-text-4); }
+.tx-periods[data-large] { height: 22px; gap: 3px; } .tx-periods[data-large] i { width: 10px; height: 20px; border-radius: 2px; cursor: pointer; }
+.tx-periods[data-large] i:hover { outline: 1px solid var(--tx-line-3); outline-offset: 1px; }
+.tx-periods[data-large] i[data-selected] { outline: 1.5px solid var(--tx-text); outline-offset: 1px; }

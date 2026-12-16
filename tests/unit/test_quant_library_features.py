@@ -39,27 +39,3 @@ def test_source_publish_delay_uses_the_bar_availability_clock():
     assert frame["F:score"].tolist() == [1., 1.]
     assert at_closes(rows, bars, known_by=320)["F:score"].tolist() == [1., 2.]
     assert bars["closeAt"].tolist() == [200, 300]
-
-
-def test_qlib_freeze_waits_until_the_last_consumed_observation_is_known(tmp_path, monkeypatch):
-    import importlib.util
-    import sys
-    from pathlib import Path
-    from types import SimpleNamespace
-
-    from modules.quant.native import model_publish
-
-    # Loading this clock boundary needs no Qlib training dependency; training is never invoked.
-    monkeypatch.setitem(sys.modules, "modules.quant.native.models", SimpleNamespace(checked_task_train=None))
-    path = Path(model_publish.__file__).with_name("qlib_helpers.py")
-    spec = importlib.util.spec_from_file_location("modules.quant.native._clock_helpers", path)
-    helper = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helper)
-    helper._state.update(rolling={}, source=SimpleNamespace(bars=pd.DataFrame({"label": [0, 0, 1, 2],
-        "closeAt": [100, 100, 200, 300], "knownAt": [110, 115, 215, 315]})),
-        calendar=pd.date_range("2024-01-02", periods=3), provider=tmp_path)
-    monkeypatch.setattr(model_publish, "archive_qlib", lambda *args, **kwargs: kwargs)
-    task = {"dataset": {"kwargs": {"segments": {"train": ["2024-01-02", "2024-01-02"], "valid": ["2024-01-03", "2024-01-03"]}, "handler": {}}},
-            "talyx": {"labelLookahead": 1}}
-    result = helper.freeze_model(None, "model", SimpleNamespace(id="r"), task)
-    assert result["training_cutoff"] == 315

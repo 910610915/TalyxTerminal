@@ -128,6 +128,53 @@ class Market:
                                               "start": str(start_ms * 1_000_000), "before": str(end_ms * 1_000_000),
                                               "limit": 10_000, "fill": "await"})
 
+    async def derived_catalog(
+        self,
+        *,
+        instrument_id: str | None = None,
+        symbol: str | None = None,
+        provider: str | None = None,
+        binding: str | None = None,
+        query: str | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        """Enumerate derived_value metrics from Market's public catalog (paginated up to all pages)."""
+        items: list[dict] = []
+        cursor: str | None = None
+        while True:
+            req: dict = {"limit": limit}
+            if instrument_id is not None:
+                req["instrumentId"] = instrument_id
+            if symbol is not None:
+                req["symbol"] = symbol
+            if provider is not None:
+                req["provider"] = provider
+            if binding is not None:
+                req["binding"] = binding
+            if query is not None:
+                req["query"] = query
+            if cursor is not None:
+                req["cursor"] = cursor
+            page = await self.client.read_derived_catalog(req)
+            items.extend(page.get("items") or ())
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return items
+
+    async def sources_list(self) -> list[dict]:
+        """List Market data sources (paginated) for diagnosing disabled vs missing providers."""
+        items: list[dict] = []
+        cursor: str | None = None
+        while True:
+            req: dict = {"view": "list"}
+            if cursor is not None:
+                req["cursor"] = cursor
+            page = await self.client.read_source(req)
+            items.extend(page.get("sources") or ())
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return items
+
 
 def retry_of(page: dict) -> int | None:
     """When Market asks its source again for what a page could not give (ms), or None: it gave everything, or no

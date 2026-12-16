@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import sys
 import threading
 import time
 import warnings
@@ -12,6 +13,7 @@ import warnings
 import pytest
 import websockets
 from fastapi.testclient import TestClient
+from talyx_sdk import wire
 
 from host.app import Host, HostConfig
 from host.desktop.bridge import Bridge
@@ -103,6 +105,7 @@ def test_server_welcome_boot_id_and_loopback_ws_options(tmp_path):
     opts = server_options(8123)
     assert opts["ws_ping_interval"] == 60.0
     assert opts["ws_ping_timeout"] is None
+    assert opts["timeout_graceful_shutdown"] == 5
 
     def make_host(subdir: str) -> Host:
         return Host(
@@ -122,9 +125,10 @@ def test_server_welcome_boot_id_and_loopback_ws_options(tmp_path):
     assert host1.boot_id != host2.boot_id
 
     with TestClient(create_app(host1), base_url="http://127.0.0.1:8123") as client:
-        with client.websocket_connect("/ws/bridge", headers={"origin": "http://127.0.0.1:8123"}) as ws1:
+        ws_headers = {"host": "127.0.0.1:8123", "origin": "http://127.0.0.1:8123"}
+        with client.websocket_connect("/ws/bridge", headers=ws_headers) as ws1:
             msg1 = json.loads(ws1.receive_bytes().partition(b"\n")[0])
-        with client.websocket_connect("/ws/bridge", headers={"origin": "http://127.0.0.1:8123"}) as ws2:
+        with client.websocket_connect("/ws/bridge", headers=ws_headers) as ws2:
             msg2 = json.loads(ws2.receive_bytes().partition(b"\n")[0])
 
     assert msg1["t"] == "welcome" and msg2["t"] == "welcome"
@@ -219,3 +223,105 @@ def test_desktop_bridge_no_deprecation_warning_reconnect_key_error_and_pending_c
 
     ws_deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning) and "connect()" in str(w.message)]
     assert ws_deprecations == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Proactor transport teardown guard")
+def test_proactor_connection_lost_guard_detaches_server_on_reset():
+    """WinError 10054 during socket.shutdown() must not skip socket.close() or server._detach()."""
+    from asyncio import proactor_events
+
+    wire.patch_windows_proactor_connection_lost()
+    closed = []
+    detached = []
+    lost = []
+
+    class FakeProtocol:
+        def connection_lost(self, exc):
+            lost.append(exc)
+
+    class FakeSocket:
+        def fileno(self):
+            return 42
+
+        def shutdown(self, how):
+            raise ConnectionResetError(10054, "peer reset connection")
+
+        def close(self):
+            closed.append(True)
+
+    class FakeServer:
+        def _detach(self, transport):
+            detached.append(transport)
+
+    transport = object.__new__(proactor_events._ProactorBasePipeTransport)
+    transport._called_connection_lost = False
+    transport._protocol = FakeProtocol()
+    transport._sock = FakeSocket()
+    transport._server = FakeServer()
+
+    proactor_events._ProactorBasePipeTransport._call_connection_lost(transport, None)
+
+    assert lost == [None]
+    assert closed == [True]
+    assert detached == [transport]
+    assert transport._sock is None
+    assert transport._server is None
+    assert transport._called_connection_lost is True
+
+
+def test_uvicorn_ws_shutdown_guard_ignores_closing_state():
+    """Uvicorn websockets-sansio shutdown() must not crash when peer close already put conn in CLOSING state."""
+    from uvicorn.protocols.websockets import websockets_sansio_impl
+    from websockets.exceptions import InvalidState
+
+    wire.patch_uvicorn_ws_shutdown()
+
+    cancelled = []
+    closed = []
+
+    class FakeTimer:
+        def cancel(self):
+            cancelled.append(True)
+
+    class FakeTransport:
+        def __init__(self):
+            self._closing = False
+
+        def is_closing(self):
+            return self._closing
+
+        def close(self):
+            self._closing = True
+            closed.append(True)
+
+    class FakeConn:
+        def send_close(self, code):
+            raise InvalidState("connection is closing")
+
+    proto = object.__new__(websockets_sansio_impl.WebSocketsSansIOProtocol)
+    proto.stop_keepalive = lambda: None
+    proto.close_sent = False
+    proto.handshake_complete = True
+    proto.queue = asyncio.Queue()
+    proto.conn = FakeConn()
+    proto.close_timer = FakeTimer()
+    proto.transport = FakeTransport()
+
+    websockets_sansio_impl.WebSocketsSansIOProtocol.shutdown(proto)
+
+    assert cancelled == [True]
+    assert proto.close_timer is None
+    assert closed == [True]
+
+
+def test_power_request_thread_is_daemon():
+    """Desktop PowerRequest worker must be a daemon thread so an unexpected crash cannot stall Host exit."""
+    from host.desktop.settings import PowerRequest
+
+    calls = []
+    req = PowerRequest(execute=lambda flags: calls.append(flags) or 1)
+    try:
+        assert req.thread.daemon is True
+    finally:
+        asyncio.run(req.close())
+    assert not req.thread.is_alive()

@@ -120,9 +120,17 @@ class Pane(Model):
 
 
 class IndicatorRef(Model):
-    """A built-in indicator by name (``rsi``) or a user indicator by its Developer project id."""
-    source: Literal["builtin", "user"]
+    """A built-in indicator (``rsi``), user indicator (Developer project id), or external derived metric (``<provider>:<key>``)."""
+    source: Literal["builtin", "user", "derived"]
     id: Annotated[str, Field(min_length=1, max_length=256)]
+
+    @model_validator(mode="after")
+    def check_derived_id(self):
+        if self.source == "derived":
+            from .derived import parse_derived_id
+            if parse_derived_id(self.id) is None:
+                raise ValueError("A derived indicator id must be '<provider>:<key>' matching ^[a-z][a-z0-9_-]{0,63}$")
+        return self
 
 
 class PlotStyle(Model):

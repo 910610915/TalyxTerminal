@@ -34,7 +34,7 @@ def test_a_beta_benchmark_falls_back_to_the_default_and_frozen_runs_keep_their_s
     # the strategy now measures against its market's index: SPY for US stocks, what the beta benchmark was built from
     stored = found[("qobject", "o1")]["settings"]["run"]
     assert strategy_settings.check(stored) == stored
-    assert strategy_settings.effective("stock", stored, {}, market="US")["benchmark"] == {"kind": "symbol", "symbol": "US:SPY"}
+    assert strategy_settings.effective("US", stored)["benchmark"] == {"kind": "symbol", "symbol": "US:SPY"}
     frozen = json.loads((tmp_path / "qruns" / "r1" / "invocation.json").read_text(encoding="utf-8"))
     assert frozen["benchmark"] == {"kind": "series", "label": "SPY", "symbol": "US:SPY", "rows": rows}
     assert frozen["riskFree"] == {"basis": "irx"}

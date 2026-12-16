@@ -1,12 +1,11 @@
 import asyncio
 
 import pytest
+from langchain_core.messages import AIMessage
 from talyx_sdk import ContractError
 
-from langchain_core.messages import AIMessage
-
 from modules.agent.backend.quant_reviews import STOCK_RESEARCH_GUIDE
-from tests.unit.test_agent_runtime import WORKSPACE, agent, settled
+from tests.unit.test_agent_runtime import CATALOG, WORKSPACE, agent, call, settled
 
 
 @pytest.mark.parametrize(("kind", "guide"), [
@@ -29,7 +28,8 @@ def test_quant_result_creates_one_completed_chat(tmp_path, kind, guide):
             await reviews.consume(WORKSPACE, event, "b")
             items = service.store.list(WORKSPACE)["items"]
             assert len(items) == 1 and "Momentum #4" in items[0]["title"]
-            assert items[0]["modelId"] == "model" and items[0]["permission"] == "read_only"
+            assert items[0]["modelId"] == "model"
+            assert items[0]["permission"] == service.store.defaults(WORKSPACE)["defaultPermission"]
             cid = items[0]["id"]
             snapshot = await settled(service, cid)
             assert await reviews.manual(WORKSPACE, "run-example") == cid
@@ -41,6 +41,55 @@ def test_quant_result_creates_one_completed_chat(tmp_path, kind, guide):
             await reviews.consume(WORKSPACE, {**event, "payload": {"state": "completed", "runId": "off"}}, "c")
             assert len(service.store.list(WORKSPACE)["items"]) == 1
             assert reviews.store.db.execute("SELECT cursor FROM quant_review_cursor").fetchone()[0] == "c"
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+@pytest.mark.parametrize("override", [None, "read_only", "auto"])
+def test_analysis_inherits_chat_permission_for_web_search(tmp_path, monkeypatch, automatic, override):
+    from tests.unit import test_agent_runtime as runtime
+
+    search = {"name": "agent.search_web", "description": "Search the web", "task": False,
+              "effects": ["read", "external"], "input": {"type": "object", "properties": {
+                  "mode": {"type": "string"}, "query": {"type": "string"}}}}
+    monkeypatch.setattr(runtime, "CATALOG", [*CATALOG, search])
+
+    async def check():
+        request = call("agent.search_web", {"mode": "search", "query": "徐工机械 000425"}, "web1")
+        async with agent(tmp_path, [request, AIMessage(content="Reviewed")]) as (service, platform):
+            reviews = service.bots.worker.quant_reviews
+            service.configure_defaults({"defaultPermission": "full"})
+            if override:
+                service.configure_defaults({"defaultPermission": override}, WORKSPACE)
+
+            async def read(name, value, *, workspace=None):
+                if name == "platform.ai.catalog" and "module" not in value and "action" not in value:
+                    index = await platform.call(name, value, workspace=workspace)
+                    index["modules"].append({"module": "agent", "guide": None, "docs": []})
+                    return index
+                if name == "platform.ai.call" and value["action"] == "quant.read_run":
+                    return {"result": {"state": "completed", "kind": "strategy", "objectName": "000425.SZ",
+                                       "number": 1, "runId": "q1"}}
+                if name == "platform.ai.call" and value["action"] == "agent.search_web":
+                    platform.calls.append(value)
+                    return {"result": {"sources": []}, "callId": "web1"}
+                return await platform.call(name, value, workspace=workspace)
+
+            service.ctx.call = read
+            if automatic:
+                await reviews.consume(WORKSPACE, {"workspaceId": WORKSPACE, "type": "quant.research_completed",
+                                      "payload": {"runId": "q1", "state": "completed"}}, "a")
+                cid = service.store.list(WORKSPACE)["items"][0]["id"]
+            else:
+                cid = await reviews.manual(WORKSPACE, "q1")
+            snapshot = await settled(service, cid)
+            assert service.store.conversation(cid, WORKSPACE)["permission"] == (override or "full")
+            asks = override == "read_only"
+            assert snapshot["turns"][0]["state"] == ("waiting_approval" if asks else "completed")
+            assert [v["action"] for v in platform.calls] == ([] if asks else ["agent.search_web"])
+            service.update_conversation(cid, WORKSPACE, {"permission": "read_only"})
+            assert await reviews.manual(WORKSPACE, "q1") == cid
+            assert service.store.conversation(cid, WORKSPACE)["permission"] == "read_only"
     asyncio.run(check())
 
 
@@ -88,6 +137,7 @@ def test_history_explains_failure_and_waits_for_running_task(tmp_path):
 
 def test_old_review_explicitly_adds_latest_research_once(tmp_path, monkeypatch):
     from types import SimpleNamespace
+
     from modules.agent.backend import entry
     from modules.agent.backend.quant_reviews import PROMPT
 

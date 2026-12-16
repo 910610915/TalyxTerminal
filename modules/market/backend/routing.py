@@ -28,8 +28,9 @@ from typing import Any
 
 from talyx_sdk.i18n import t
 
-from vocabulary.identity import timeframe_nanoseconds
+from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
 
+from . import derived
 from .common import DAY_NS, MarketError, now_ns, ns_of_date
 from .source_settings import SourceSettings
 
@@ -141,8 +142,8 @@ def local_date(text: str, zone: str) -> int:
 
 def period_start(period: dict, price_basis: str, now: int) -> int:
     """The earliest instant a declared period reaches for a price basis: its API's depth or its oldest files."""
-    starts = [local_date(item["from"], item["dayZone"]) for item in period.get("archives", [])
-              if price_basis in item["priceBases"]]
+    starts = [local_date(item["from"], item["dayZone"]) for item in (period.get("archives") or ())
+              if price_basis in (item.get("priceBases") or ())]
     return min([depth_start(period["depth"], now), *starts])
 
 
@@ -176,10 +177,14 @@ class Registry:
         self.listeners: list = []
 
     def add(self, source, *, source_ids=None) -> None:
+        declared = source.descriptor.get("settings") or []
+        secret = {item["name"] for item in declared if item.get("secret")}
         for source_id in source_ids or source.source_ids:
             self.entries[source_id] = SourceEntry(source_id, source, source.descriptor)
             saved = self.saved.get(source_id, {})
-            source.settings.update(saved.get("settings", {}))
+            saved_settings = saved.get("settings")
+            if isinstance(saved_settings, dict):
+                source.settings.update({k: v for k, v in saved_settings.items() if k not in secret})
 
     def remove_module_sources(self, prefix: str) -> None:
         for source_id, entry in list(self.entries.items()):
@@ -278,13 +283,71 @@ class Registry:
             ):
                 self.set_rejected(source_id, "unauthorized", exc.problem())
             return
-        entry.gate.configure(entry.coverage["concurrency"], entry.coverage["requestsPerMinute"])
+        entry.gate.configure(entry.coverage["concurrency"], entry.coverage.get("requestsPerMinute"))
 
     # ── ranking ─────────────────────────────────────────────────────────────
 
+    def resolve_derived(
+        self,
+        instrument: dict,
+        provider: str | None,
+        key: str | None,
+        timeframe: str | None = None,
+        *,
+        include_unusable: bool = False,
+    ) -> derived.ResolvedDerived | None:
+        """Exact ``(provider, key)`` lookup across ``instrument``, ``asset``, and ``global`` bindings."""
+        if not derived.is_valid_derived_id(provider) or not derived.is_valid_derived_id(key):
+            return None
+        entry = self.entries.get(provider)
+        if entry is None:
+            return None
+        usable = self.usable(entry)
+        if not usable and not include_unusable:
+            return None
+        coverage = entry.coverage if entry.coverage is not None else (entry.descriptor.get("withKey") or None)
+        if coverage is None or "derived_value" in entry.denied_kinds:
+            return None
+        tf = normalize_timeframe(timeframe) if timeframe else None
+        for item in (coverage.get("rows") or ()):
+            if item.get("kind") != "derived_value":
+                continue
+            for metric in (item.get("metrics") or ()):
+                if metric.get("key") != key:
+                    continue
+                matched = derived.metric_matches_instrument(provider, item, metric, instrument, _in_scope)
+                if matched is None:
+                    continue
+                periods = derived.metric_periods(item, metric)
+                if tf is not None and periods and not any(p.get("timeframe") == tf for p in periods):
+                    continue
+                binding = metric.get("binding") or "instrument"
+                return derived.ResolvedDerived(
+                    source_id=provider,
+                    provider=provider,
+                    key=key,
+                    binding=binding,
+                    storage_instrument_id=matched[0],
+                    asset_code=matched[1],
+                    metric=metric,
+                    row=item,
+                    periods=periods,
+                    live=derived.metric_live(item, metric),
+                )
+        return None
+
     def rank(self, instrument: dict, kind: str, timeframe: str | None = None, *, history: bool = True,
-             include_unusable: bool = False) -> list[tuple[str, dict]]:
+             include_unusable: bool = False, provider: str | None = None, key: str | None = None) -> list[tuple[str, dict]]:
         """Sources able to serve this instrument and kind, best first, with the matching coverage row."""
+        if kind == "derived_value":
+            if not provider or not key:
+                return []
+            resolved = self.resolve_derived(instrument, provider, key, timeframe, include_unusable=include_unusable)
+            if resolved is None:
+                return []
+            if history and resolved.row.get("historyRole") == "recent_only":
+                return []
+            return [(resolved.source_id, resolved.row)]
         any_intraday = timeframe == "intraday"
         daily = not any_intraday and (timeframe is None or not _intraday(timeframe))
         target_ns = None if (daily or any_intraday or timeframe is None) else timeframe_nanoseconds(timeframe)
@@ -297,16 +360,17 @@ class Registry:
             coverage = entry.coverage if entry.coverage is not None else (entry.descriptor.get("withKey") or None)
             if coverage is None:
                 continue
-            for item in coverage["rows"]:
-                if item["kind"] != kind or not _in_scope(item["scope"], instrument):
+            for item in (coverage.get("rows") or ()):
+                if item["kind"] != kind or not _in_scope(item.get("scope") or {}, instrument):
                     continue
+                item_periods = item.get("periods") or ()
                 if any_intraday:
-                    periods = [p for p in item.get("periods", []) if _intraday(p["timeframe"])]
+                    periods = [p for p in item_periods if _intraday(p["timeframe"])]
                 elif daily:
-                    periods = [p for p in item.get("periods", []) if timeframe is None or not _intraday(p["timeframe"])]
+                    periods = [p for p in item_periods if timeframe is None or not _intraday(p["timeframe"])]
                 else:
                     periods = [
-                        p for p in item.get("periods", [])
+                        p for p in item_periods
                         if _intraday(p["timeframe"]) and _divides_intraday(p["timeframe"], target_ns)
                     ]
                 if kind == "bars" and not periods:
@@ -344,15 +408,16 @@ class Registry:
         """Every period the source declares for this kind and instrument (a source may declare daily and intraday
         periods in separate rows, e.g. with different publish delays)."""
         entry = self.entry(source_id)
-        return [period for item in (entry.coverage or {}).get("rows", [])
-                if item["kind"] == kind and _in_scope(item["scope"], instrument) for period in item.get("periods", [])]
+        return [period for item in ((entry.coverage or {}).get("rows") or ())
+                if item["kind"] == kind and _in_scope(item.get("scope") or {}, instrument)
+                for period in (item.get("periods") or ())]
 
     def row(self, source_id: str, instrument: dict, kind: str, timeframe: str | None = None) -> dict | None:
         """The coverage row declaring this kind for the instrument; with ``timeframe``, the row declaring that period."""
         entry = self.entry(source_id)
-        for item in (entry.coverage or {}).get("rows", []):
-            if item["kind"] == kind and _in_scope(item["scope"], instrument) and (
-                    timeframe is None or any(p["timeframe"] == timeframe for p in item.get("periods", []))):
+        for item in ((entry.coverage or {}).get("rows") or ()):
+            if item["kind"] == kind and _in_scope(item.get("scope") or {}, instrument) and (
+                    timeframe is None or any(p["timeframe"] == timeframe for p in (item.get("periods") or ()))):
                 return item
         return None
 
@@ -404,7 +469,37 @@ def _divides_intraday(base: str, target_ns: int | None) -> bool:
     return base_ns is not None and base_ns <= target_ns and target_ns % base_ns == 0
 
 
-def _in_scope(scope: dict, instrument: dict) -> bool:
+def _in_scope(
+    scope: dict,
+    instrument: dict,
+    *,
+    binding: str = "instrument",
+    assets: list[str] | None = None,
+    base_aliases: dict[str, str] | None = None,
+) -> bool:
+    if binding == "global":
+        return True
+    if binding == "asset":
+        market_types = scope.get("marketTypes") or ()
+        if market_types and instrument.get("marketType") not in market_types:
+            return False
+        if instrument.get("identityVersion") == 1:
+            venues = scope.get("venues") or ()
+            if venues and instrument.get("venueId") not in venues:
+                return False
+        else:
+            markets = scope.get("markets") or ()
+            if markets and instrument.get("venueId") not in markets:
+                return False
+        return (
+            derived.normalize_asset_code(
+                instrument,
+                asset_classes=scope.get("assetClasses"),
+                assets=assets,
+                base_aliases=base_aliases,
+            )
+            is not None
+        )
     if instrument["identityVersion"] == 2:
         venue = instrument["venueId"]
         markets = scope.get("markets") or ()
@@ -413,10 +508,14 @@ def _in_scope(scope: dict, instrument: dict) -> bool:
         ))
         if not matched:
             return False
-    elif "venues" not in scope or instrument["venueId"] not in scope["venues"]:
+    else:
+        venues = scope.get("venues") or ()
+        if instrument["venueId"] not in venues:
+            return False
+    asset_classes = scope.get("assetClasses") or ()
+    if asset_classes and instrument["assetClass"] not in asset_classes:
         return False
-    if scope.get("assetClasses") and instrument["assetClass"] not in scope["assetClasses"]:
-        return False
-    if scope.get("marketTypes") and instrument["marketType"] not in scope["marketTypes"]:
+    market_types = scope.get("marketTypes") or ()
+    if market_types and instrument["marketType"] not in market_types:
         return False
     return True

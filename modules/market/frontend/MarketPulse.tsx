@@ -1,3 +1,5 @@
+import { usePanelBack } from "@talyx/sdk";
+import { TxButton } from "@talyx/sdk";
 import { useEffect, useState } from "react";
 import type { ModuleContext } from "@talyx/sdk";
 import { createClient, type IntelligenceRow as Row, type IntelligenceSection as Section } from "../public/ts/types";
@@ -18,9 +20,9 @@ function Artwork({kind,stamp}:{kind:Topic;stamp?:number|null}) {
 function ChangeChart({rows,selected,onSelect}:{rows:Row[];selected:string;onSelect:(s:string)=>void}) {
   const shown=rows.slice(0,7);
   const scale=Math.max(.01,...shown.map(r=>Math.abs(r.percent??0)));
-  return <div className="mp-bars">{shown.map(row=><button key={row.title} type="button" aria-pressed={selected===row.title} onClick={()=>onSelect(row.title)}>
+  return <div className="mp-bars">{shown.map(row=><TxButton variant="quiet" key={row.title} type="button" aria-pressed={selected===row.title} onClick={()=>onSelect(row.title)}>
     <span>{row.title}</span><i><b data-tone={tone(row.percent)} style={{width:Math.abs(row.percent??0)/scale*100+"%"}}/></i>
-    <strong data-tone={tone(row.percent)}>{pct(row.percent)}</strong></button>)}</div>;
+    <strong data-tone={tone(row.percent)}>{pct(row.percent)}</strong></TxButton>)}</div>;
 }
 
 function Members({ctx,name}:{ctx:ModuleContext;name:string}) {
@@ -114,18 +116,28 @@ function Events({news}:{news?:Section}) {
     <h2>{current.title}</h2><p>{news?.source} · {moment(current.at!)}</p>{current.detail && <p>{current.detail}</p>}
     {current.url && <a className="mp-original" href={current.url} target="_blank" rel="noopener noreferrer">阅读原文 ↗</a>}</section>
     <section className="mp-panel"><div className="mp-kicker">按发布时间</div><h3>财经事件时间线</h3><div className="mp-timeline">{rows.slice(0,7).map(r=>
-      <button type="button" aria-pressed={r===current} key={r.url??r.title} onClick={()=>setId(r.url??r.title)}><time>{moment(r.at!).split(" ").at(-1)?.slice(0,5)}</time><span>{r.title}</span></button>)}</div></section></div>;
+      <TxButton variant="quiet" type="button" aria-pressed={r===current} key={r.url??r.title} onClick={()=>setId(r.url??r.title)}><time>{moment(r.at!).split(" ").at(-1)?.slice(0,5)}</time><span>{r.title}</span></TxButton>)}</div></section></div>;
 }
 
 export function MarketPulse({ctx,sections,sectors}:{ctx:ModuleContext;sections:Section[];sectors:Section}) {
   const [topic,setTopic]=useState<Topic>("today");
+  const [trail, setTrail] = useState<Topic[]>([]);
+  const back = () => {
+    const last = trail.at(-1);
+    if (!last) return false;
+    setTrail(trail.slice(0,-1));
+    setTopic(last);
+    return true;
+  };
+  usePanelBack(ctx, back, "section");
   const news=sections.find(s=>s.kind==="headlines"),buyers=sections.find(s=>s.kind==="buyers");
   const lead=sectors.rows[0],headline=news?.rows[0];
   const titles={recent:"行业持续性",today:lead?.title??"行业涨幅",events:headline?.title??"财经快讯"};
   return <div className="mp"><style>{pulseStyles}</style><header className="mp-head"><div><small>A 股 · 市场观察</small><h1>市场涨什么</h1></div>
+    {trail.length > 0 && <TxButton size="sm" variant="quiet" onClick={back}>← 返回{topics.find(([id])=>id===trail.at(-1))?.[1]}</TxButton>}
     {sectors.asAt && <small>行业快照 · {moment(sectors.asAt)}</small>}</header>
-    <div className="mp-deck">{topics.map(([id,label])=><button key={id} type="button" data-kind={id} aria-pressed={topic===id} onClick={()=>setTopic(id)}>
-      <span className="mp-label">{label}</span><strong>{titles[id]}</strong><small>{id==="recent"?"近一周 · 行业榜快照":id==="today"?pct(lead?.percent)+" · 行业榜首":news?.source??"按发布时间"}</small><Artwork kind={id} stamp={headline?.at}/></button>)}</div>
+    <div className="mp-deck">{topics.map(([id,label])=><TxButton variant="quiet" key={id} type="button" data-kind={id} aria-pressed={topic===id} onClick={()=>{if (id!==topic) {setTrail([...trail.slice(-19),topic]); setTopic(id);}}}>
+      <span className="mp-label">{label}</span><strong>{titles[id]}</strong><small>{id==="recent"?"近一周 · 行业榜快照":id==="today"?pct(lead?.percent)+" · 行业榜首":news?.source??"按发布时间"}</small><Artwork kind={id} stamp={headline?.at}/></TxButton>)}</div>
     {topic==="today"?<Today ctx={ctx} sectors={sectors}/>:topic==="recent"?<Recent ctx={ctx} sectors={sectors}/>:<Events news={news}/>}
     <div className="mp-lower"><SectorBoard section={sectors}/>{buyers && <section className="mp-panel"><div className="mp-kicker">资金动向</div>
       <h3>{buyers.source.includes("样本")?"热门股样本净流入":"个股主力净流入榜"}</h3><small className="mp-source">{buyers.source}{buyers.asAt?" · "+moment(buyers.asAt):""}</small>

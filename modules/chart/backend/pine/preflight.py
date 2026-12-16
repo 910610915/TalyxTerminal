@@ -38,7 +38,7 @@ _DRAWING_LIMITS = {
 _BOOL_FUNCS = frozenset({
     "na", "bool", "isinstance", "issubclass", "hasattr", "any", "all",
     "ta.crossover", "ta.crossunder", "ta.cross", "ta.rising", "ta.falling",
-    "timeframe.change", "input.bool",
+    "timeframe.change", "input.bool", "signals.matches_symbol",
 })
 _SERIES_TYPES = frozenset({"Series", "PersistentSeries", "IBPersistentSeries"})
 _PERSISTENT_TYPES = frozenset({"Persistent", "PersistentSeries", "IBPersistentSeries"})
@@ -1262,6 +1262,8 @@ def check_ast(path: Path, root: Path | None = None) -> PreflightResult:
                         )
                     if short == "input.enum":
                         self._check_input_enum(node)
+                    elif short == "input.signal_channel":
+                        self._check_input_signal_channel(node)
 
                 # 6. plot*/hline/fill/bgcolor/barcolor inside a helper function (not directly in main()).
                 if short in _PLOT_MAIN_ONLY:
@@ -1381,6 +1383,17 @@ def check_ast(path: Path, root: Path | None = None) -> PreflightResult:
                         )
 
                 self.generic_visit(node)
+
+            def _check_input_signal_channel(self, node: ast.Call) -> None:
+                defval = next((kw.value for kw in node.keywords if kw.arg == "defval"),
+                              node.args[0] if node.args else None)
+                if defval is None:
+                    return
+                if isinstance(defval, ast.Constant) and not isinstance(defval.value, str):
+                    add_error(
+                        rel, node.lineno,
+                        'input.signal_channel() default value must be a string channel id (typically "").',
+                    )
 
             def _check_input_enum(self, node: ast.Call) -> None:
                 defval = next((kw.value for kw in node.keywords if kw.arg == "defval"),

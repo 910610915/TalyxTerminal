@@ -1,4 +1,5 @@
-import {useState} from "react";
+import { ModuleContextProvider, TxButton, usePanelBack } from "@talyx/sdk";
+import {useContext, useState} from "react";
 import type {IntelligenceRow, IntelligenceSection} from "../public/ts/types";
 import {money, moment} from "./IntelligenceBoard";
 
@@ -22,12 +23,12 @@ function Rank({section, onStock}: {section:IntelligenceSection; onStock:(code:st
   return <section className="mf-card fund-rank"><h2>{financing ? "融资净买入榜" : "主力净流入榜"}</h2>
     <small>{section.source} · {date ? "交易日 "+day(date) : section.asAt ? "采集于 "+moment(section.asAt) : "尚无快照"}</small>
     {section.note && <p role="status">{section.note}{rows.length ? " · 显示缓存" : ""}</p>}
-    {rows.slice(0,expanded ? rows.length : 5).map((r,i)=><button type="button" className="fund-stock" key={r.symbol} onClick={()=>onStock(r.symbol!,r.title)}>
+    {rows.slice(0,expanded ? rows.length : 5).map((r,i)=><TxButton variant="quiet" type="button" className="fund-stock" key={r.symbol} onClick={()=>onStock(r.symbol!,r.title)}>
       <small>{i+1}</small><span><strong>{r.title}</strong><small>{r.symbol}</small></span>
       <span className="fund-bar" aria-hidden="true"><i style={{width:100*r.amount!/peak+"%"}}/></span><b data-tone="pos">{money(r.amount)}</b>
-    </button>)}
+    </TxButton>)}
     {!rows.length && !section.note && <p>暂无净流入记录</p>}
-    {rows.length>5 && <button className="mi-stock-link" type="button" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded ? "收起" : "查看全部 "+rows.length+" 只"}</button>}
+    {rows.length>5 && <TxButton variant="quiet" className="mi-stock-link" type="button" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded ? "收起" : "查看全部 "+rows.length+" 只"}</TxButton>}
   </section>;
 }
 
@@ -37,6 +38,12 @@ export function Purchases({sections,onStock}: {sections:IntelligenceSection[];on
   const [kind,setKind] = useState<string>("holder_purchases");
   const [limit,setLimit] = useState(8);
   const [records,setRecords] = useState(!onStock);
+  const ctx = useContext(ModuleContextProvider);
+  usePanelBack(ctx, () => {
+    if (!onStock || !records) return false;
+    setRecords(false); setLimit(8);
+    return true;
+  }, "section");
   const section = sections.find(s=>s.kind===kind);
   if (!section) return null;
   const grouped = new Map<string,{row:IntelligenceRow;holders:Set<string>;sum:number;known:number;missing:number;estimated:boolean}>();
@@ -54,14 +61,14 @@ export function Purchases({sections,onStock}: {sections:IntelligenceSection[];on
   }
   const ranked = [...grouped.values()].sort((a,b)=>Number(Boolean(b.known))-Number(Boolean(a.known)) || b.sum-a.sum || (b.row.at??0)-(a.row.at??0));
   return <section className="mf-card fund-purchases"><h2>{onStock?"近 30 天增持":"增持明细"}</h2>
-    <div className="mf-period">{purchaseFeeds.map(([value,label])=><button key={value} type="button"
-      aria-pressed={value===kind} onClick={()=>{setKind(value);setLimit(8);}}>{label}</button>)}
-      {onStock && <button type="button" onClick={()=>{setRecords(!records);setLimit(8);}}>{records?"查看金额榜":"查看逐笔明细"}</button>}</div>
+    <div className="mf-period">{purchaseFeeds.map(([value,label])=><TxButton variant="quiet" key={value} type="button"
+      aria-pressed={value===kind} onClick={()=>{setKind(value);setLimit(8);}}>{label}</TxButton>)}
+      {onStock && <TxButton variant="quiet" type="button" onClick={()=>{setRecords(!records);setLimit(8);}}>{records?"← 返回金额榜":"查看逐笔明细"}</TxButton>}</div>
     <small>{section.source} · {onStock ? grouped.size+" 只股票，"+section.rows.length+" 笔增持" : "最近 "+section.rows.length+" 笔"} · 行情来自腾讯</small>
     {section.note && <p role="status">{section.note}{section.rows.length ? " · 显示缓存" : ""}</p>}
     {!records && onStock && ranked.length>0 ? <div className="fund-table-scroll"><table><thead><tr>
       <th>股票</th><th>增持股东</th><th>近 30 天增持金额</th><th>最新增持日期</th><th>最新价</th><th>涨跌幅</th></tr></thead><tbody>
-      {ranked.slice(0,limit).map(g=><tr key={g.row.symbol}><td><button type="button" className="mi-stock-link" onClick={()=>onStock(g.row.symbol!,g.row.title)}>{g.row.title}</button><small>{g.row.symbol}</small></td>
+      {ranked.slice(0,limit).map(g=><tr key={g.row.symbol}><td><TxButton variant="quiet" type="button" className="mi-stock-link" onClick={()=>onStock(g.row.symbol!,g.row.title)}>{g.row.title}</TxButton><small>{g.row.symbol}</small></td>
         <td>{[...g.holders].join("、")}</td><td>{g.known ? (g.estimated?"约 ":"")+money(g.sum).replace(/^\+/,"") : "未提供"}
           <small>{g.known+g.missing} 笔{g.missing>0 && g.known>0 ? " · 仅含有金额的 "+g.known+" 笔" : ""}</small></td>
         <td>{g.row.at ? day(g.row.at) : "未提供"}</td><td>{g.row.increase?.latestPrice?.toFixed(2)??"—"}{g.row.increase?.quoteAt && <small title={moment(g.row.increase.quoteAt)}>{day(g.row.increase.quoteAt)}</small>}</td>
@@ -73,7 +80,7 @@ export function Purchases({sections,onStock}: {sections:IntelligenceSection[];on
       const d=r.increase;
       if (!d) return null;
       return <tr key={[r.symbol,d.holder,r.at,i].join("/")}>
-        <td>{onStock && r.symbol ? <button className="mi-stock-link" type="button" onClick={()=>onStock(r.symbol!,r.title)}>{r.title}</button> : r.title}<small>{r.symbol}</small></td>
+        <td>{onStock && r.symbol ? <TxButton variant="quiet" className="mi-stock-link" type="button" onClick={()=>onStock(r.symbol!,r.title)}>{r.title}</TxButton> : r.title}<small>{r.symbol}</small></td>
         <td>{d.holder}{d.relationship && <small>{d.relationship}</small>}</td>
         <td>{r.amount==null ? "未提供" : r.amount.toLocaleString("zh-CN",{maximumFractionDigits:2})+" 元"}
           {d.amountBasis==="average" && <small>按均价 {d.averagePrice} 元估算</small>}</td>
@@ -83,7 +90,7 @@ export function Purchases({sections,onStock}: {sections:IntelligenceSection[];on
         <td data-tone={r.percent==null ? undefined : r.percent>0?"pos":r.percent<0?"neg":undefined}>{r.percent==null?"—":(r.percent>0?"+":"")+r.percent.toFixed(2)+"%"}</td>
       </tr>;
     })}</tbody></table></div> : !section.note && <p>数据源暂无这类增持记录</p>}
-    {limit<(records?section.rows.length:ranked.length) && <button className="mi-stock-link" type="button" onClick={()=>setLimit(limit+20)}>更多增持记录</button>}
+    {limit<(records?section.rows.length:ranked.length) && <TxButton variant="quiet" className="mi-stock-link" type="button" onClick={()=>setLimit(limit+20)}>更多增持记录</TxButton>}
   </section>;
 }
 
@@ -103,14 +110,14 @@ export function FundingOverview({sections,onStock}: {sections:IntelligenceSectio
     {sections.filter(s=>s.kind==="buyers" || s.kind==="financing").map(s=><Rank key={s.kind} section={s} onStock={onStock}/>)}</div>
     <Purchases sections={sections} onStock={onStock}/>
     <section className="mf-card fund-filings"><h2>回购与增持公告</h2><small>巨潮资讯 · 按公告日期排序，身份按标题归类</small>
-      <div className="mf-period">{filters.map(f=><button type="button" key={f} aria-pressed={f===filter} onClick={()=>{setFilter(f);setLimit(12);}}>{f}</button>)}</div>
+      <div className="mf-period">{filters.map(f=><TxButton variant="quiet" type="button" key={f} aria-pressed={f===filter} onClick={()=>{setFilter(f);setLimit(12);}}>{f}</TxButton>)}</div>
       {filings.filter(s=>s.note).map(s=><p key={s.kind} role="status">{s.kind==="buybacks"?"回购":"增持"} · {s.note}</p>)}
       {!visible.length && <p>当前分类暂无已收录公告</p>}
       {visible.slice(0,limit).map(({row,tags})=><article key={row.url}>
-        <time>{row.at ? day(row.at) : "—"}</time><div><div className="fund-meta">{row.symbol && <button type="button" className="mi-stock-link" onClick={()=>onStock(row.symbol!,row.detail??"")}>{row.detail} · {row.symbol}</button>}<small>{tags.join(" / ")}</small></div>
+        <time>{row.at ? day(row.at) : "—"}</time><div><div className="fund-meta">{row.symbol && <TxButton variant="quiet" type="button" className="mi-stock-link" onClick={()=>onStock(row.symbol!,row.detail??"")}>{row.detail} · {row.symbol}</TxButton>}<small>{tags.join(" / ")}</small></div>
         <a href={row.url!} target="_blank" rel="noopener noreferrer">{row.title} ↗</a></div>
       </article>)}
-      {visible.length>limit && <button type="button" className="mi-stock-link" onClick={()=>setLimit(limit+12)}>更多公告</button>}
+      {visible.length>limit && <TxButton variant="quiet" type="button" className="mi-stock-link" onClick={()=>setLimit(limit+12)}>更多公告</TxButton>}
     </section></div>;
 }
 
@@ -124,7 +131,7 @@ export const fundingStyles = `
 @container intelligence (min-width:1650px){.fund-overview>.fund-purchases {grid-column:1/-1;grid-row:2}}
 .fund-ranks {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
 .fund-stock {display:grid;grid-template-columns:1.25em minmax(5em,1fr) minmax(16px,.65fr) auto;width:100%;align-items:center;gap:8px;border:0;border-bottom:1px solid var(--tx-line);background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;padding:9px 0}
-.fund-stock:hover,.fund-stock:focus-visible,.fund-filings article:hover {background:color-mix(in srgb,var(--tx-text) 4%,transparent)}
+.fund-stock:hover,.fund-stock:focus-visible,.fund-filings article:hover {background:color-mix(in srgb,var(--tx-text) 4%,var(--tx-panel))}
 .fund-stock>span>small {display:block}.fund-bar {display:flex;justify-content:flex-end}.fund-bar i {height:4px;border-radius:3px;background:var(--tx-up);opacity:.5}
 .fund-rank>button:last-child {margin-top:5px}.fund-filings .mf-period {margin:14px 0 6px;flex-wrap:wrap}
 .fund-filings article {display:grid;grid-template-columns:7em minmax(0,1fr);gap:12px;padding:12px 0;border-top:1px solid var(--tx-line)}.fund-filings time {font-variant-numeric:tabular-nums;color:var(--tx-text-2)}

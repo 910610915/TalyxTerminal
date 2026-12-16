@@ -892,6 +892,37 @@
           ]
         }
       }
+    ],
+    "developer.development_support": [
+      {
+        "id": "market_dev",
+        "descriptor": {
+          "name": "Market development",
+          "capabilities": [
+            "entry",
+            "template"
+          ],
+          "appliesTo": {},
+          "entries": [
+            {
+              "id": "screener_script",
+              "title": "Market Screener Script",
+              "help": "Write a full-market Python screener script over local bars, financials, and indicators.",
+              "category": "screener",
+              "icon": "filter"
+            }
+          ],
+          "templates": [
+            {
+              "templateId": "market_data_source",
+              "title": "Market Data Source Module",
+              "help": "Standalone external market.data_source module with API key storage, bars, quotes, derived_value metrics, and offline tests.",
+              "category": "data_source",
+              "icon": "layers"
+            }
+          ]
+        }
+      }
     ]
   }
 }

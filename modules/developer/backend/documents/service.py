@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from talyx_sdk import ContractError
-from talyx_sdk.atomic import read_bytes_shared
+from talyx_sdk.atomic import read_bytes_shared, write_atomic
 from talyx_sdk.i18n import mark, t
 
 from ..projects.service import atomic_json, canonical_uri, file_path
@@ -261,6 +261,78 @@ class DocumentService:
             if result["version"] != record["version"]:
                 self.changes.remember(call, record, self.record(record["documentId"]), "edit")
             return result
+
+    async def replace_files(self, edits, call):
+        """Check the entire batch under both locks and publish only committed buffers."""
+        async with self.lock:
+            with self.projects.lock:
+                prepared = {}
+                for edit in edits:
+                    record = self.record(edit["documentId"])
+                    self.check_version(record, edit["expectedVersion"])
+                    if record["readOnly"] or record["source"]["kind"] != "file":
+                        raise ContractError("permission_denied", t("Select a writable file."))
+                    project, relative = self.file_location(record)
+                    path = self.projects.path(project, relative)
+                    if path in prepared or self.projects.get(project).get("readOnly"):
+                        raise ContractError("invalid_input", t("Select each writable file only once."))
+                    previous = read_bytes_shared(path) if path.exists() else None
+                    version = hashlib.sha256(previous).hexdigest() if previous is not None else None
+                    if (record["conflict"] or record["content"] != record["baseContent"]
+                            or version != record["baseVersion"] or version != edit["expectedSourceVersion"]):
+                        raise ContractError("conflict", t("Read the current revision before submitting an edit."))
+                    content = edit["content"]
+                    if content is not None and ("\x00" in content or len(content.encode()) > 16 * 1024 * 1024):
+                        raise ContractError("invalid_input", t("Select a UTF-8 document within the editor size limit."))
+                    prepared[path] = (record, previous, content, project, relative)
+
+                changed = {}
+                committed = False
+                try:
+                    for path, (record, previous, content, project, relative) in prepared.items():
+                        if content is None:
+                            if previous is None or read_bytes_shared(path) != previous:
+                                raise ContractError("conflict", t("The file changed while saving."))
+                            self.projects._capture_history(project, relative, previous, mark("Before save"))
+                            path.unlink()
+                            version = None
+                        else:
+                            saved = self.projects.write(project, relative, content, record["baseVersion"])
+                            if saved["status"] != "saved":
+                                raise ContractError("conflict", saved["message"])
+                            version = saved["version"]
+                        changed[path] = version
+                    committed = True
+                finally:
+                    if not committed:
+                        failed = []
+                        for path, version in changed.items():
+                            try:
+                                current = hashlib.sha256(read_bytes_shared(path)).hexdigest() if path.exists() else None
+                                if current != version:
+                                    failed.append(str(path))
+                                    continue
+                                original = prepared[path][1]
+                                if original is None:
+                                    path.unlink()
+                                else:
+                                    write_atomic(path, original)
+                            except OSError:
+                                failed.append(str(path))
+                        if failed:
+                            raise ContractError(
+                                "conflict",
+                                t("Another change prevented restoring {file}.", file=", ".join(failed)),
+                                {"files": failed},
+                            )
+                results = []
+                for path, (record, _, content, _, _) in prepared.items():
+                    text = (content or "").removeprefix("\ufeff")
+                    updated = {**record, "content": text, "baseContent": text, "baseVersion": changed[path],
+                               "externalState": "deleted" if content is None else "present",
+                               "version": record["version"] + 1, "stat": disk_stat(path)}
+                    results.append(self.commit(updated, "saved", origin(call)))
+                return results
 
     async def save(self, value, call=None):
         """Write the buffer; edits made while a provider saves stay unsaved on top of it."""

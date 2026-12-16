@@ -33,6 +33,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
   const current = useRef(layout);
   current.current = layout;
   const syncDispatch = useMemo(() => createLayoutSyncDispatcher(bindings, () => current.current.sync), [bindings]);
+  useEffect(() => () => syncDispatch.dispose(), [syncDispatch]);
   const shape = layout ? arrangement(layout.arrangement) : arrangement("1");
   const [menu, setMenu] = useState<ChartMenuAt | null>(null);
   // Bindings keep the events they were made with, so these read the layout through a ref.
@@ -80,7 +81,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
   // The current view: the active chart's symbol, timeframe, panel layout and visible range; refreshed before Agent reads it.
   useEffect(() => {
     if (!document || !layout) return;
-    ctx.panel?.setTitle(`${document.instrument.displaySymbol} · ${timeframeLabel(document.series.timeframe!)}`);
+    ctx.panel?.setTitle(`${t("Chart")} · ${document.instrument.displaySymbol} · ${timeframeLabel(document.series.timeframe!)}`);
     const report = () => {
       const liveLayout = store.getState().layouts[panelId] ?? layout;
       const liveUi = store.getState().ui[panelId];

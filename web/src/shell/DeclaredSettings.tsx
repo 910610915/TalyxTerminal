@@ -21,7 +21,8 @@ export function declaredSettings(moduleId: string): [string, SettingDeclaration]
 
 const label = (value: string) => { const words = value.replace(/[-_]+/g, " "); return words.charAt(0).toUpperCase() + words.slice(1); };
 
-function Control({ name, spec, words, value, disabled, onChange }: {
+function Control({ name, spec, words, value, disabled, onChange, preferSelect }: {
+  preferSelect?: boolean;
   name: string; spec: SettingDeclaration; words: Translate; value: Json; disabled: boolean; onChange: (value: Json) => void;
 }) {
   const schema = spec.schema;
@@ -35,7 +36,7 @@ function Control({ name, spec, words, value, disabled, onChange }: {
   };
   const decodeOption = (raw: string): Json => options?.find(option => String(option) === raw) ?? raw;
   if (schema.type === "boolean") return <TxSwitch hideLabel label={name} checked={value === true} disabled={disabled} onCheckedChange={onChange} />;
-  if (options && options.length <= 4) {
+  if (options && options.length <= 4 && !preferSelect) {
     return <TxSegmented label={name} value={String(value)} onChange={next => { if (!disabled) onChange(decodeOption(next)); }}
       options={options.map(option => ({ value: String(option), label: optionLabel(option), disabled: disabled && String(option) !== String(value) }))} />;
   }
@@ -231,6 +232,7 @@ export function DeclaredSettings({ moduleId, workspaceId, excludeGroups }: {
       <div className="tx-row tx-nowrap talyx-setting-control" data-setting={key} data-source={current.source}>
         {own && <TxButton size="sm" variant="quiet" onClick={() => void reset(key)}>{t("Reset to global")}</TxButton>}
         <Control name={title} spec={spec} words={words} value={current.value} disabled={inWorkspace && spec.globalOnly}
+          preferSelect={moduleId === "quant" && key.startsWith("default")}
           onChange={value => void write(key, value)} />
       </div>
     </TxRow>;
@@ -241,7 +243,16 @@ export function DeclaredSettings({ moduleId, workspaceId, excludeGroups }: {
     {[...groups].map(([group, entries]) =>
       moduleId === "platform" && group === "Network"
         ? <NetworkProxyGroup key={group} title={words(group)} inWorkspace={inWorkspace} words={words} />
-        : <TxSettingsGroup key={group} title={group ? words(group) : undefined}>{entries.map(row)}</TxSettingsGroup>
+        : <TxSettingsGroup key={group} title={group ? words(group) : undefined}>
+            {entries.map(row)}
+            {!inWorkspace && moduleId === "quant" && entries.every(([, spec]) => spec.globalOnly) &&
+              <TxRow title={words("Saved automatically for new projects only")}>
+                <TxButton size="sm" variant="quiet" disabled={entries.every(([key, spec]) => values[key]?.value === spec.default)}
+                  onClick={() => void writeMany(Object.fromEntries(entries.map(([key, spec]) => [key, spec.default])))}>
+                  {t("Restore defaults")}
+                </TxButton>
+              </TxRow>}
+          </TxSettingsGroup>
     )}
   </>;
 }

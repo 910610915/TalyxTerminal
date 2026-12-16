@@ -550,7 +550,7 @@ function ChannelDialog({ kind, channel, platform, onClose, onSaved }: {
       {schema.supportsTemplate && (
         <TxField
           label={t("JSON template (optional)")}
-          hint={t("Leave empty for default JSON. Placeholders: {{title}}, {{body}}, {{text}}, {{producer}}, {{timestamp}}.")}
+          hint={t("Leave empty for default JSON. Placeholders: {{title}}, {{body}} (message only), {{text}} (title and message), {{producer}}, {{timestamp}}.")}
           error={templateError}
         >
           <TxTextarea

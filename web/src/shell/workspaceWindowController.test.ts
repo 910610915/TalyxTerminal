@@ -413,4 +413,71 @@ describe("WorkspaceWindowController and desktop exit orchestration", () => {
       expect(mockBridge.windowActions.focus_workspace).toBeUndefined();
     }
   });
+
+  it("answers list commands immediately even while a close confirmation dialog is pending", async () => {
+    const win = new EventTarget() as EventTarget & { postMessage: ReturnType<typeof vi.fn> };
+    win.postMessage = vi.fn();
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/" });
+    vi.stubGlobal("history", { replaceState: vi.fn() });
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: vi.fn((_name: string, _opts: unknown, cb: (lock: object) => Promise<void>) => {
+          void cb({});
+          return Promise.resolve();
+        }),
+        query: vi.fn(async () => ({ held: [] })),
+      },
+    });
+    mockPlatform["workspace.list_open"].mockResolvedValue([
+      { workspaceId: "ws-pending", name: "Pending", snapshotId: null, presentation: null },
+    ]);
+
+    let releaseClose!: () => void;
+    const closePromise = new Promise<void>(resolve => { releaseClose = resolve; });
+    const closeSpy = vi.fn(() => closePromise);
+    const controller = new WorkspaceWindowController(
+      { show: vi.fn(), close: closeSpy, fail: vi.fn() },
+      { readyMs: 200, replyMs: 200, saveMs: 200, remoteMs: 200 },
+    );
+    const stop = controller.start();
+
+    try {
+      const dispatchMessage = (data: unknown) => {
+        win.dispatchEvent(Object.assign(new Event("message"), { origin: "http://127.0.0.1", source: win, data }));
+      };
+      dispatchMessage({
+        channel: workspaceWindowChannel,
+        requestId: "req-close-pending",
+        command: { kind: "close", id: "ws-pending" },
+      });
+      await vi.waitFor(() => expect(closeSpy).toHaveBeenCalledWith("ws-pending"));
+
+      dispatchMessage({
+        channel: workspaceWindowChannel,
+        requestId: "req-list-while-closing",
+        command: { kind: "list" },
+      });
+      await vi.waitFor(() => {
+        expect(win.postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ channel: workspaceWindowChannel, requestId: "req-list-while-closing" }),
+          "http://127.0.0.1",
+        );
+      });
+      expect(win.postMessage).not.toHaveBeenCalledWith(
+        expect.objectContaining({ requestId: "req-close-pending" }),
+        "http://127.0.0.1",
+      );
+
+      releaseClose();
+      await vi.waitFor(() => {
+        expect(win.postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ requestId: "req-close-pending" }),
+          "http://127.0.0.1",
+        );
+      });
+    } finally {
+      stop();
+    }
+  });
 });

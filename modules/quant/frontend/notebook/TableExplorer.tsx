@@ -4,7 +4,7 @@ import { useState } from "react";
 import type { Json } from "@talyx/sdk";
 import "./notebook.css";
 
-export interface TableData { shape: [number, number]; columns: { name: string; type: "int" | "float" | "bool" | "date" | "text"; missing: number; hist?: number[] }[]; rows: Json[][]; size: number | null }
+export interface TableData { offset?: number; nextCursor?: string | null; shape: [number, number]; columns: { name: string; type: "int" | "float" | "bool" | "date" | "text"; missing: number; hist?: number[] }[]; rows: Json[][]; size: number | null }
 
 const grouped = (value: number) => value.toLocaleString("en-US");
 const sizeText = (bytes: number | null) => bytes === null ? "—" : bytes < 1024 ? `${bytes} B` : bytes < 1024 ** 2 ? t("{value} KB", { value: Math.round(bytes / 1024) }) : t("{value} MB", { value: (bytes / 1024 ** 2).toFixed(1) });
@@ -23,7 +23,7 @@ export function TableExplorer({ table }: { table: TableData }) {
   });
   const digits = table.columns.map((column, index) => column.type === "float" ? floatDigits(table.rows.map(row => row[index])) : 0);
   return <div className="qv-notebook-explorer">
-    <div className="qv-notebook-meta"><span>{t.rich("{rows} rows × {columns} columns", { rows: <b>{grouped(table.shape[0])}</b>, columns: <b>{table.shape[1]}</b> })}</span>{table.rows.length < table.shape[0] && <span>{t("first {rowsCount}", { rowsCount: table.rows.length })}</span>}<span className="tx-spacer" /><span>{sizeText(table.size)}</span></div>
+    <div className="qv-notebook-meta"><span>{t.rich("{rows} rows × {columns} columns", { rows: <b>{grouped(table.shape[0])}</b>, columns: <b>{table.shape[1]}</b> })}</span>{table.rows.length < table.shape[0] && <span>{t("Rows {first}–{last}", { first: (table.offset ?? 0) + 1, last: (table.offset ?? 0) + table.rows.length })}</span>}<span className="tx-spacer" /><span>{sizeText(table.size)}</span></div>
     <div className="qv-notebook-explorerbody"><table className="qv-table"><thead><tr>{table.columns.map((column, index) =>
       <th key={index} className={column.type === "float" || column.type === "int" ? undefined : "l"} onClick={() => setSort({ column: index, direction: sort?.column === index ? (sort.direction === 1 ? -1 : 1) : -1 })}>
         {column.name}{sort?.column === index ? (sort.direction > 0 ? " ↑" : " ↓") : ""}<span className="qv-notebook-coltype">{t("{type}, {missing} missing", { type: column.type, missing: column.missing })}</span>

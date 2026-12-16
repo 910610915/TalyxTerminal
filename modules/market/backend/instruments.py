@@ -13,8 +13,9 @@ from talyx_sdk.i18n import t
 from vocabulary.instruments import MarketInstrument
 
 from .codes import MARKET_CALENDARS, fx_canonical, market_codes, parse_typed
-from .common import MarketError, now_ns
+from .common import DAY_NS, MarketError, now_ns
 from .display import place_name, presented
+from .identity import FAR
 from .network import localize_problem
 from .routing import in_worker
 
@@ -54,12 +55,12 @@ class Instruments:
         for source_id, entry in self.market.registry.entries.items():
             if "catalog" not in entry.descriptor["supports"] or not self.market.registry.usable(entry):
                 continue
-            for item in entry.coverage["rows"]:
-                scope = item["scope"]
-                for venue in scope.get("venues", []):
+            for item in ((entry.coverage or {}).get("rows") or ()):
+                scope = item.get("scope") or {}
+                for venue in (scope.get("venues") or ()):
                     found.append((source_id, venue, "contracts"))
                 if item["kind"] == "listings":
-                    for market in scope.get("markets", []):
+                    for market in (scope.get("markets") or ()):
                         family = entry.source.catalog_family
                         found.append((source_id, market, family))
         return sorted(set(found))
@@ -138,7 +139,7 @@ class Instruments:
         query = value["query"].strip()
         limit = value.get("limit", 50)
         offset = _uncursor(value.get("cursor")).get("offset", 0)
-        environment = value.get("environment", "production")
+        environment = value.get("environment") or "production"
         constraint = value.get("constraint")
         if constraint:
             environment = constraint["environment"]
@@ -164,6 +165,7 @@ class Instruments:
             if value.get("venues") and venue.lower() not in value["venues"]:
                 return {"results": [], "venues": self.venue_states(value), "nextCursor": None}
             query, value = rest.strip(), {**value, "venues": [venue.lower()]}
+            await self._ensure_venue_catalog(venue.lower())
         elif rest and venue.upper() in MARKET_CALENDARS:
             market = venue.upper()
             if value.get("markets") and market not in value["markets"]:
@@ -297,6 +299,22 @@ class Instruments:
                 hits.extend(await in_worker(self.ingest, listings, source_id, names="fill"))
         return hits
 
+    async def _ensure_venue_catalog(self, venue: str) -> None:
+        """Load an external extension source's contract catalog on demand if not yet ready."""
+        from .sources.extension import ExtensionSource
+
+        low = venue.lower()
+        states = {(c["venue"].lower(), c["family"]): c for c in self.identity.catalogs()}
+        for source_id, v, family in self.directories():
+            if family != "contracts" or v.lower() != low:
+                continue
+            entry = self.market.registry.entries.get(source_id)
+            if entry is None or not isinstance(entry.source, ExtensionSource):
+                continue
+            state = states.get((low, family))
+            if state is None or state["state"] == "loading":
+                await self.load(source_id, v, family)
+
     async def _ensure_catalog(self, market: str) -> None:
         """Load a listing market's directory (including cold-start ``mt5:*``) if not yet ready."""
         low = market.lower()
@@ -314,7 +332,7 @@ class Instruments:
     async def resolve(self, value: dict) -> dict:
         text = value["text"].strip()
         at = int(value["at"]) if value.get("at") else None
-        environment = value.get("environment", "production")
+        environment = value.get("environment") or "production"
         if ":" in text and not text.lower().startswith("mt5:") and text.split(":", 1)[0].lower() not in {m.lower() for m in MARKET_CALENDARS}:
             venue, symbol = text.split(":", 1)
             return await self._resolve_contract(venue.lower(), symbol.upper(), environment)
@@ -455,10 +473,198 @@ class Instruments:
         self.identity.alias(instrument_id, local[0]["instrumentId"], record)
         return {"kind": "alias", "id": local[0]["instrumentId"]}
 
+    def accept_records_bulk(
+        self,
+        records: list[dict],
+        aliases: dict[str, str] | None = None,
+    ) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
+        """Align many exported instrument records in a single SQLite transaction with exact ``accept_record`` rules.
+
+        Returns ``(id_map, missing_items[(symbol, market)], invalid_ids)``.
+        """
+        id_map: dict[str, str] = {}
+        missing_items: list[tuple[str, str]] = []
+        invalid_ids: list[str] = []
+
+        with self.identity._write:
+            db = self.identity.db()
+            merged: dict[str, str] = {
+                str(iid): str(target)
+                for iid, target in db.execute("select id, merged_into from instruments where merged_into is not null")
+            }
+            raw_records: dict[str, str | dict] = {
+                str(iid): raw for iid, raw in db.execute("select id, record from instruments")
+            }
+            codes_by_key: dict[tuple[str, str], set[str]] = {}
+            existing_code_ids: set[str] = set()
+            for mkt, code, iid in db.execute("select market, code, id from codes"):
+                iid_s = str(iid)
+                codes_by_key.setdefault((str(mkt), str(code).upper()), set()).add(iid_s)
+                existing_code_ids.add(iid_s)
+
+            def survivor(iid: str) -> str | None:
+                if iid not in raw_records and iid not in merged:
+                    return None
+                cur = iid
+                seen: set[str] = {cur}
+                while cur in merged and merged[cur] not in seen:
+                    cur = merged[cur]
+                    seen.add(cur)
+                return cur
+
+            def record_of(iid: str) -> dict | None:
+                sid = survivor(iid)
+                if sid is None or sid not in raw_records:
+                    return None
+                val = raw_records[sid]
+                if isinstance(val, str):
+                    val = json.loads(val)
+                    raw_records[sid] = val
+                return val
+
+            now = now_ns()
+            touched_markets: set[str] = set()
+            alias_rows: list[tuple] = []
+            mutated = False
+
+            def queue_alias(alias_id: str, survivor_id: str, base_rec: dict, fallback_asset: str | None = None) -> None:
+                nonlocal mutated
+                alias_rec = {**base_rec, "instrumentId": alias_id}
+                alias_rows.append((
+                    alias_id, "listing", base_rec["venueId"], alias_rec["symbol"], alias_rec.get("name"),
+                    alias_rec.get("assetClass") or fallback_asset,
+                    0 if alias_rec.get("active") is False else 1, survivor_id,
+                    json.dumps(alias_rec), now,
+                ))
+                merged[alias_id] = survivor_id
+                touched_markets.add(base_rec["venueId"])
+                mutated = True
+
+            db.execute("begin")
+            try:
+                for record in records:
+                    if not isinstance(record, dict):
+                        continue
+                    old_id = record.get("instrumentId")
+                    if not isinstance(old_id, str) or not old_id:
+                        continue
+                    existing = survivor(old_id)
+                    if existing is not None:
+                        if existing != old_id:
+                            id_map[old_id] = existing
+                        continue
+
+                    iv = record.get("identityVersion")
+                    if iv == 1:
+                        venue = record.get("venueId")
+                        if not isinstance(venue, str) or venue.upper() in MARKET_CALENDARS:
+                            invalid_ids.append(old_id)
+                            continue
+                        try:
+                            checked = MarketInstrument.from_wire(
+                                {**record, "identityVersion": 1, "instrumentId": None}
+                            ).wire_dict()
+                        except (MarketError, ValueError, KeyError, TypeError):
+                            invalid_ids.append(old_id)
+                            continue
+                        cid = checked["instrumentId"]
+                        self.identity._put(db, checked, kind="contract", market=checked["venueId"], code=checked["symbol"])
+                        if cid not in existing_code_ids:
+                            until = int(checked["retiredAt"]) + DAY_NS if checked.get("retiredAt") else None
+                            db.execute(
+                                "insert into codes(market, code, start, end, id, name) values(?,?,?,?,?,?)",
+                                (checked["venueId"], checked["symbol"], -FAR, until, cid, checked.get("name")),
+                            )
+                            existing_code_ids.add(cid)
+                            codes_by_key.setdefault((checked["venueId"], checked["symbol"].upper()), set()).add(cid)
+                        raw_records[cid] = checked
+                        mutated = True
+                        if cid != old_id:
+                            id_map[old_id] = cid
+                        continue
+
+                    if iv != 2 or not isinstance(record.get("venueId"), str) or not isinstance(record.get("symbol"), str):
+                        invalid_ids.append(old_id)
+                        continue
+
+                    market, code = record["venueId"], record["symbol"]
+                    candidates = codes_by_key.get((market, code.upper()), set())
+                    local_by_id: dict[str, dict] = {}
+                    for cand in candidates:
+                        other = record_of(cand)
+                        if other is None or other["symbol"].upper() != code.upper():
+                            continue
+                        if record.get("listedFrom") and other.get("listedFrom") and record["listedFrom"] != other["listedFrom"]:
+                            continue
+                        local_by_id[other["instrumentId"]] = other
+
+                    if not local_by_id:
+                        if candidates:
+                            missing_items.append((code, market))
+                            continue
+                        try:
+                            checked = MarketInstrument.from_wire(record).wire_dict()
+                        except (MarketError, ValueError, KeyError, TypeError):
+                            invalid_ids.append(old_id)
+                            continue
+                        self.identity._put(db, checked, kind="listing", market=market, code=checked["symbol"])
+                        start = int(checked["listedFrom"]) if checked.get("listedFrom") else now
+                        until = int(checked["delistedAt"]) if checked.get("delistedAt") else None
+                        self.identity._add_code(
+                            db, checked["instrumentId"], market, checked["symbol"], start, until, checked.get("name"), now
+                        )
+                        raw_records[checked["instrumentId"]] = checked
+                        codes_by_key.setdefault((market, checked["symbol"].upper()), set()).add(checked["instrumentId"])
+                        existing_code_ids.add(checked["instrumentId"])
+                        touched_markets.add(market)
+                        mutated = True
+                        continue
+
+                    if len(local_by_id) > 1:
+                        missing_items.append((code, market))
+                        continue
+
+                    target = next(iter(local_by_id.values()))
+                    target_id = target["instrumentId"]
+                    queue_alias(old_id, target_id, record, target.get("assetClass"))
+                    id_map[old_id] = target_id
+
+                if isinstance(aliases, dict):
+                    for old_id, src_survivor in sorted(aliases.items()):
+                        if not isinstance(old_id, str) or not isinstance(src_survivor, str) or not old_id or not src_survivor:
+                            continue
+                        target_id = id_map.get(src_survivor) or survivor(src_survivor)
+                        if not target_id or old_id == target_id:
+                            continue
+                        if survivor(old_id) is None:
+                            target_rec = record_of(target_id)
+                            if target_rec is not None and target_rec.get("identityVersion") == 2:
+                                queue_alias(old_id, target_id, target_rec)
+                        id_map[old_id] = target_id
+
+                if alias_rows:
+                    db.executemany(
+                        "insert into instruments(id, kind, market, code, name, asset_class, active, merged_into, record, created) "
+                        "values(?,?,?,?,?,?,?,?,?,?) on conflict(id) do update set "
+                        "code=excluded.code, name=excluded.name, asset_class=excluded.asset_class, "
+                        "active=excluded.active, merged_into=excluded.merged_into, record=excluded.record",
+                        alias_rows,
+                    )
+                for mkt in sorted(touched_markets):
+                    self.identity._bump_identity_revision(db, mkt)
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+
+        if mutated:
+            self.identity._bump_revision()
+        return id_map, missing_items, invalid_ids
+
     # ── catalog ─────────────────────────────────────────────────────────────
 
     async def catalog(self, value: dict) -> dict:
-        venue, environment = value["venueId"], value.get("environment", "production")
+        venue, environment = value["venueId"], value.get("environment") or "production"
         cursor, limit = _uncursor(value.get("cursor")), value["limit"]
         products = value.get("products")
         if environment != "production":

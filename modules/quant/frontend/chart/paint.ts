@@ -9,7 +9,7 @@ export interface PlotFigure { data?: unknown[]; layout?: Record<string, unknown>
  * its colour, its width and the name at its end, never by dots or dashes (those stay for straight reference lines). Four colours are told apart from the
  * white main line and from each other, also by colour-blind eyes: blue, a dark orange, purple and grey.
  * main: the text colour, the widest line; benchmark: the first blue, the second dark orange, the third purple, any further grey (one without hover is a
- * reference: zero, a mean, a faint dotted line); compare (another run): grey; earlier, the same thing at an earlier moment drawn beside it (as it was
+ * reference: zero, a mean, a faint dotted line); compare (another run): a stable dashed series colour; earlier, the same thing at an earlier moment drawn beside it (as it was
  * published), a dim grey; group, ordered groups (`meta.index` of `meta.of`): as lines cold to warm from the lowest to the highest, the two ends wider, as
  * bars, boxes and heatmap cells (ordered steps such as 1D, 5D, 10D, a size) one blue from deep to light whose deepest end still reads on the panel;
  * watch amber (worth a look, nothing to do yet); part one part of a whole (the groups of an allocation, stacked): the data colour `meta.index` names in
@@ -22,8 +22,8 @@ export type PlotRole = "main" | "benchmark" | "compare" | "earlier" | "group" | 
 /** The data colours (`--tx-series-1…`) in order: the parts of one whole (the draft's allocation groups) by `meta.index`, and the lines told apart as series. */
 export const SERIES = ["--tx-series-1", "--tx-series-2", "--tx-series-3", "--tx-series-4", "--tx-series-5"] as const;
 /** The colour of one part, by `meta.index`; `meta.shade` (-1 to 1) lightens or darkens it to tell apart the members of a group. */
-export function partColour(index: number, shade = 0): string {
-  const base = tokenValue(SERIES[((Math.round(index) % SERIES.length) + SERIES.length) % SERIES.length]);
+export function partColour(index: number, shade = 0, token = tokenValue): string {
+  const base = token(SERIES[((Math.round(index) % SERIES.length) + SERIES.length) % SERIES.length]);
   if (!shade) return base;
   const [r, g, b] = rgba(base)!;
   const move = (value: number) => shade < 0 ? value * (1 + shade) : value + (255 - value) * shade;
@@ -115,6 +115,11 @@ export function paintFigure(figure: PlotFigure, token: (name: string) => string)
   const ember = token("--tx-ember"), watch = token("--tx-watch"), card = token("--tx-card");
   const others = LINE_COLOURS.map(name => token(name));
   const [blue, , , grey] = others;
+  const comparisonColour = (trace: Trace) => {
+    const identity = trace.meta?.key ?? String(trace.name ?? "");
+    const index = Array.from(identity).reduce((value, char) => (31 * value + char.charCodeAt(0)) >>> 0, 0);
+    return token(SERIES[index % SERIES.length]);
+  };
   const ladder = ORDER_COLOURS.map(name => token(name));
   // One blue from deep to light, through the blue itself: the deep end the blue toward the panel as far as it still reads at a contrast of 3 there,
   // the light end the blue 40% of the way to the text colour. Every step stays a blue, so 1D, 5D and 10D read as one thing growing, not as greys.
@@ -167,17 +172,17 @@ export function paintFigure(figure: PlotFigure, token: (name: string) => string)
     if (!reference && role !== "watch" && role !== "attention") line.dash = "solid";   // a series is never dotted or dashed; a threshold keeps its own
     if (reference) { colour = fade(text, .3); line.width = LINE_WIDTH.reference; line.dash = "dot"; }
     else if (role === "benchmark") { colour = others[Math.min(benchmarks++, others.length - 1)]; line.width = LINE_WIDTH.benchmark; }
-    else if (role === "compare") { colour = grey; line.width = LINE_WIDTH.compare; }
+    else if (role === "compare") { colour = comparisonColour(trace); line.width = LINE_WIDTH.compare; line.dash = "dash"; }
     else if (role === "earlier") { colour = text4; line.width = LINE_WIDTH.compare; }
     else if (role === "group" && ordered) { colour = ramp(step(trace.meta)); line.width = LINE_WIDTH.group; }
     else if (role === "group") { colour = ranked(trace.meta) ? coldToWarm(step(trace.meta)) : grey; line.width = end(trace.meta) ? LINE_WIDTH.group : LINE_WIDTH.middle; }
     else if (role === "drawdown") { colour = down; line.width = LINE_WIDTH.underwater; out.fill = "tozeroy"; }
-    else if (role === "part") { colour = partColour(trace.meta?.index ?? 0, trace.meta?.shade ?? 0); line.width = 0; }
+    else if (role === "part") { colour = partColour(trace.meta?.index ?? 0, trace.meta?.shade ?? 0, token); line.width = 0; }
     else if (role === "attention") { colour = ember; line.width = LINE_WIDTH.attention; }
     else if (role === "watch") { colour = watch; line.width = LINE_WIDTH.attention; }
     else if (role === "detail") { colour = fade(text, .16); line.width = LINE_WIDTH.detail; }
     else if (role === "main") { line.width = LINE_WIDTH.main; }
-    else if (role === "series") { colour = others[Math.min(order - 1, others.length - 1)]; line.width = LINE_WIDTH.series; }
+    else if (role === "series") { colour = comparisonColour(trace); line.width = LINE_WIDTH.series; }
     const sided = trace.meta?.role === "updown" || role === "updown" ? trace.meta?.side : undefined;
     if (role === "updown") {
       // The value is along x on a horizontal bar (categories on y), along y otherwise.

@@ -19,7 +19,7 @@ function Block({section:s,title,children}: {section:Section;title:string;childre
 
 function Entry({r,onStock}: {r:Row;onStock?:(s:string)=>void}) {
   if (r.url) return <a href={r.url} target="_blank" rel="noopener noreferrer">{r.title}</a>;
-  if (r.symbol && onStock) return <button type="button" className="mi-stock-link" onClick={()=>onStock(r.symbol!)}>{r.title}</button>;
+  if (r.symbol && onStock) return <TxButton variant="quiet" type="button" className="mi-stock-link" onClick={()=>onStock(r.symbol!)}>{r.title}</TxButton>;
   return <span>{r.title}</span>;
 }
 
@@ -57,11 +57,11 @@ export function BuyersBoard({section:s,onStock}: {section:Section;onStock:(s:str
   const peak=Math.max(1,...measured.map(r=>Math.abs(r.amount!)));
   return <div className="mf-page"><FeedHeading title="主力买什么" meta={source(s)}/>
     {s.note && <p className="mi-notice" role="status">{s.note}{s.rows.length?" · 显示已缓存记录":""}</p>}
-    <div className="mf-filters">{groups.map((g,i)=><button type="button" aria-pressed={filter===i} key={g.name} onClick={()=>setFilter(i)}>
-      <span>{g.name}</span><b>{g.rows.length}<small> 只</small></b><i style={{width:100*g.rows.length/Math.max(1,s.rows.length)+"%"}}/></button>)}</div>
+    <div className="mf-filters">{groups.map((g,i)=><TxButton variant="quiet" type="button" aria-pressed={filter===i} key={g.name} onClick={()=>setFilter(i)}>
+      <span>{g.name}</span><b>{g.rows.length}<small> 只</small></b><i style={{width:100*g.rows.length/Math.max(1,s.rows.length)+"%"}}/></TxButton>)}</div>
     <div className="mf-buy-grid"><section className="mf-card mf-focus"><small>{s.source.includes("样本")?"热门股样本":"当前上榜股票"}</small><h2>资金动向聚合</h2>
-      <div className="mi-leaders mf-cluster">{measured.slice(0,5).map(r=><button type="button" key={r.symbol??r.title} disabled={!r.symbol} onClick={()=>onStock(r.symbol!)}
-        style={{flexGrow:Math.sqrt(Math.abs(r.amount!)/peak)+.7}}><span className="mf-bubble" style={{width:(62+36*Math.sqrt(Math.abs(r.amount!)/peak))+"%"}} data-tone={tone(r.amount)}><strong>{r.title}</strong></span><b data-tone={tone(r.amount)}>{money(r.amount)}</b></button>)}</div>
+      <div className="mi-leaders mf-cluster">{measured.slice(0,5).map(r=><TxButton variant="quiet" type="button" key={r.symbol??r.title} disabled={!r.symbol} onClick={()=>onStock(r.symbol!)}
+        style={{flexGrow:Math.sqrt(Math.abs(r.amount!)/peak)+.7}}><span className="mf-bubble" style={{width:(62+36*Math.sqrt(Math.abs(r.amount!)/peak))+"%"}} data-tone={tone(r.amount)}><strong>{r.title}</strong></span><b data-tone={tone(r.amount)}>{money(r.amount)}</b></TxButton>)}</div>
       {!measured.length && <p className="mf-muted">当前筛选暂无资金记录</p>}</section>
       <section className="mf-card"><small>按当前筛选统计</small><h2>净流入集中度</h2>
       <div className="mf-number">{total?(top/total*100).toFixed(1)+"%":"—"}</div><div className="mf-meter"><i style={{width:(total?100*top/total:0)+"%"}}/></div>
@@ -94,7 +94,7 @@ export function NewsBoard({sections,onStock}: {sections:Section[];onStock:(s:str
     </form>
     {trends && <section className="mf-card mf-focus mf-topics"><small>{trends.source}</small><h2>热议话题</h2>
       {trends.note && <p className="mi-notice">{trends.note}{topics.length?" · 显示已缓存记录":""}</p>}
-      <div className="mf-orbit">{topics.map((r,i)=><button type="button" aria-pressed={active===r} key={r.url??r.title} onClick={()=>setSelected(r.title)}><small>热搜 {i+1}</small><span>{r.title}</span></button>)}</div>
+      <div className="mf-orbit">{topics.map((r,i)=><TxButton variant="quiet" type="button" aria-pressed={active===r} key={r.url??r.title} onClick={()=>setSelected(r.title)}><small>热搜 {i+1}</small><span>{r.title}</span></TxButton>)}</div>
       {active?<div className="mf-topic-detail"><div><small>当前话题</small><h2>{active.title}</h2>{active.detail && <p>{active.detail}</p>}
       {active.url && <a href={active.url} target="_blank" rel="noopener noreferrer">查看话题原文 ↗</a>}</div><div><small>来源热度</small><strong>{active.score?.toLocaleString("zh-CN")??"—"}</strong></div></div>:<p>暂无财经相关热搜</p>}</section>}
     {policy && <EventList section={policy} heading="政策动态"/>}
@@ -136,7 +136,7 @@ export function FlowBoard({sections}: {sections:Section[]}) {
   const intervals=(intra?.rows??[]).filter(r=>r.title.startsWith(date??"") && /[05]$/.test(r.title) && r.five!=null);
   const moves=[...intervals].sort((a,b)=>Math.abs(b.five!)-Math.abs(a.five!)).slice(0,4);
   return <div className="mf-page"><div className="mf-flow-summary"><section className="mf-card mf-focus"><small>历史每日主力净额 · 按天计数</small><h2>近期资金倾向</h2>
-    <div className="mf-period">{[5,10,20].map(n=><button type="button" aria-pressed={period===n} onClick={()=>setPeriod(n)} key={n}>近 {n} 日</button>)}</div>
+    <div className="mf-period">{[5,10,20].map(n=><TxButton variant="quiet" type="button" aria-pressed={period===n} onClick={()=>setPeriod(n)} key={n}>近 {n} 日</TxButton>)}</div>
     <div className="mf-distribution"><div className="mf-ring" role="img" aria-label={`净流入 ${up} 天，净流出 ${down} 天，持平 ${sample.length-up-down} 天`} style={{background:`conic-gradient(var(--tx-up) 0 ${100*up/denom}%,var(--tx-down) 0 ${100*(up+down)/denom}%,var(--tx-line) 0)`}}><b>{sample.length}<small>有数据天数</small></b></div>
       <div><span className="mf-tag" data-tone="pos">净流入 {up} 天</span><span className="mf-tag" data-tone="neg">净流出 {down} 天</span><small>持平 {sample.length-up-down} 天</small>
       <p>样本累计 <b data-tone={sample.length?tone(netSum(sample)):undefined}>{sample.length?money(netSum(sample)):"—"}</b></p></div></div>

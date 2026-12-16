@@ -61,4 +61,19 @@ async def write(input: dict, call=None) -> dict:
 
 
 async def invoke(request: dict, call) -> dict:
+    if request.get("capability") == "entry" and request.get("command") == "open":
+        entry_id = (request.get("target") or {}).get("entryId")
+        if entry_id != "indicator_script":
+            raise ContractError("not_found", t("Unknown Chart creation entry."))
+        directories = await call.process.ctx.platform.storage()
+        indicators_dir = Path(directories["userDir"]) / "indicators"
+        indicators_dir.mkdir(parents=True, exist_ok=True)
+        py_files = sorted(
+            (p for p in indicators_dir.iterdir() if p.is_file() and p.suffix.lower() == ".py"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if py_files:
+            return {"openTarget": {"module": "developer", "panelType": "main", "objectId": "file:" + py_files[0].resolve().as_uri()}}
+        return {"openTarget": {"module": "developer", "panelType": "main", "objectId": "folder:" + str(indicators_dir.resolve())}}
     raise ContractError("unknown_capability", t("Chart's indicator support only lists documentation."))

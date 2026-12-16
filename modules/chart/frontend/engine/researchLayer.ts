@@ -4,7 +4,7 @@ import { AreaSeries, LineSeries, LineStyle, LineType, createSeriesMarkers, creat
   type ISeriesApi, type ITextWatermarkPluginApi, type SeriesMarker, type SeriesType } from "lightweight-charts";
 import type { ResearchLayer, ResearchMarker, ResearchPoint } from "../../public/ts/types";
 import { failure } from "@talyx/sdk";
-import type { Pane, SavedLayer } from "../wire";
+import type { Display, Pane, SavedLayer } from "../wire";
 import type { ChartView } from "./ChartView";
 import { chartColors, withAlpha, type ChartColors } from "./theme";
 import { upperBound } from "./timeMap";
@@ -59,7 +59,7 @@ export function alignedMarkers(times: readonly number[], markers: ResearchMarker
     const instant = Date.parse(marker.time);
     if (instant < start || instant > effectiveEnd) return [];
     const index = upperBound(times, instant) - 1;
-    return index < 0 ? [] : [{ open: times[index], instant, marker }];
+    return index < 0 ? [] : [{ open: times[index], index, instant, marker }];
   }).sort((a, b) => a.instant - b.instant);
 }
 
@@ -93,12 +93,57 @@ export function lookupResearchValue(
   return unhovered ? entries[entries.length - 1].value : undefined;
 }
 
+type FillPoint = { time: number; index: number; side: ResearchMarker["side"] };
+
+/** One glyph per side per bar, even for partial fills. Keep the full readout separately. */
+export function tradeGlyphs(points: readonly FillPoint[], colors: Pick<ChartColors, "up" | "down">,
+  preference: Display["tradeMarkers"], labelGap: number): SeriesMarker<number>[] {
+  const size = preference?.size === 1 || preference?.size === 2 ? preference.size : 1.6;
+  const last = { buy: -Infinity, sell: -Infinity };
+  const labeled = { buy: -Infinity, sell: -Infinity };
+  const result: SeriesMarker<number>[] = [];
+  for (const { time, index, side } of points) {
+    if (last[side] === index) continue;
+    last[side] = index;
+    const buy = side === "buy";
+    const glyph: SeriesMarker<number> = { time, position: buy ? "belowBar" : "aboveBar",
+      shape: buy ? "arrowUp" : "arrowDown", color: buy ? colors.up : colors.down, size };
+    if (preference?.labels !== "off" && index - labeled[side] >= labelGap) {
+      glyph.text = preference?.labels === "zh" ? (buy ? "买入" : "卖出") : (buy ? "Buy" : "Sell");
+      labeled[side] = index;
+    }
+    result.push(glyph);
+  }
+  return result;
+}
+
+function attachFills(view: ChartView, points: FillPoint[], palette: ChartColors, preference: Display["tradeMarkers"]) {
+  if (!points.length) return;
+  points.sort((a, b) => a.time - b.time);
+  const scale = view.chart.timeScale();
+  const minBars = () => Math.ceil(Math.max(36, palette.fontSize * 3) / Math.max(0.1, view.barSpacing()));
+  let gap = minBars();
+  const plugin = createSeriesMarkers(view.main, tradeGlyphs(points, palette, preference, gap));
+  // Panning does not change label spacing. Only rebuild when zoom changes the minimum separation.
+  const refresh = () => {
+    const next = minBars();
+    if (gap === next) return;
+    gap = next;
+    plugin.setMarkers(tradeGlyphs(points, palette, preference, gap));
+  };
+  if (preference?.labels !== "off") scale.subscribeVisibleLogicalRangeChange(refresh);
+  return () => {
+    if (preference?.labels !== "off") scale.unsubscribeVisibleLogicalRangeChange(refresh);
+    plugin.detach();
+  };
+}
+
 /** Render supplied values without recomputing them. The embed and document use this same overlay. */
-export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pane[], times: readonly number[], closeTimes?: readonly number[], colors?: ChartColors) {
+export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pane[], times: readonly number[], closeTimes?: readonly number[], colors?: ChartColors, preference?: Display["tradeMarkers"]) {
   const indexes = new Map(panes.map((pane, index) => [pane.id, index]));
   const palette = colors ?? chartColors(), outputs: ISeriesApi<SeriesType, number>[] = [];
   const labelStyle = { color: palette.text, fontSize: palette.fontSize, fontFamily: tokenValue("--tx-font") };
-  const fills = new Map<number, string[]>(), markers: SeriesMarker<number>[] = [];
+  const fills = new Map<number, string[]>(), markers: FillPoint[] = [];
   const legends = new Map<string, { title: string; names: string[]; entries: ResearchReadoutEntry[][] }>();
   const watermarks: ITextWatermarkPluginApi<number>[] = [];
   for (const layer of layers) {
@@ -128,16 +173,15 @@ export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pa
       }
       legend.entries.push(definedEntries);
     }
-    for (const { open, marker } of alignedMarkers(times, layer.markers, start, end, closeTimes)) {
+    for (const { open, index, marker } of alignedMarkers(times, layer.markers, start, end, closeTimes)) {
       const buy = marker.side === "buy";
-      markers.push({ time: open, position: buy ? "belowBar" : "aboveBar", shape: buy ? "arrowUp" : "arrowDown",
-        color: buy ? palette.up : palette.down });
+      markers.push({ time: open, index, side: marker.side });
       const details = fills.get(open) ?? [];
       details.push(`${buy ? t("Buy") : t("Sell")} ${marker.quantity} @ ${marker.price}`);
       fills.set(open, details);
     }
   }
-  const plugin = markers.length ? createSeriesMarkers(view.main, markers.sort((a, b) => a.time - b.time)) : null;
+  const detachFills = attachFills(view, markers, palette, preference);
   if (fills.size && !legends.has("price")) legends.set("price", { title: "", names: [], entries: [] });
   const updates = [...legends].map(([id, legend]) => {
     const mark = createTextWatermark(view.chart.panes()[indexes.get(id)!], {
@@ -167,5 +211,5 @@ export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pa
   };
   show(null);
   const stop = view.onReadout(show);
-  return () => { stop(); plugin?.detach(); watermarks.forEach(mark => mark.detach()); outputs.forEach(series => view.removeSeries(series)); };
+  return () => { stop(); detachFills?.(); watermarks.forEach(mark => mark.detach()); outputs.forEach(series => view.removeSeries(series)); };
 }

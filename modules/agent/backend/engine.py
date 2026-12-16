@@ -106,6 +106,18 @@ class ConversationEngine:
         if conversation.get("planMode"):
             system_prompt += "\nPlan mode is active. Research with read tools, then present a proposed implementation plan."
         personal = memory_tools(service, turn) if service.memory.enabled(conversation["id"]) else []
+        if not bot and "market.read_monitor_snapshot" in executor.tools:
+            try:
+                from .stock422.integration import register
+                stock_tools, guide = register(service, turn, conversation, executor, lease)
+                if stock_tools:
+                    from .stock422.direct import SingleStock
+                    middleware.append(SingleStock(turn, executor, stock_tools[0]))
+                personal.extend(stock_tools)
+                system_prompt += guide
+            except Exception as error:
+                import logging
+                logging.getLogger(__name__).warning("Stock research unavailable (%s)", type(error).__name__)
         graph = await asyncio.to_thread(create_deep_agent, lease.model, tools=[*shared_tools, *personal, *bot_tools(service, turn)], system_prompt=system_prompt, backend=backend,
             state_schema=AgentState, checkpointer=self.checkpointer, middleware=middleware, subagents=[child],
             skills=skills)

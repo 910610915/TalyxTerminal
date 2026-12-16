@@ -5,13 +5,13 @@ ran (p50, p99, longest; a trivial request every 5 ms on a kept-alive connection)
 its own process; its own loop lag is in the Host's log (talyx.stall, "quant loop lag").
 
     python -B -m scripts.quant_scenario <scenario> --mcp http://127.0.0.1:8031/mcp/workspaces/<id> [options]
-    python -B -m scripts.quant_scenario call --mcp ... --tool quant_list_objects --args "{\"all\": true}"
+    python -B -m scripts.quant_scenario call --mcp ... --tool quant_list_objects --args "{\"scope\": \"all\"}"
 
 Scenarios (each picks its object by --object, or by name or preset in the Host's data directory):
-    topn         a stock Top N strategy (S&P 500): run it on the data it has, or on --since/--until/--names for a small first look
-    btc          the BTC breakout preset as it comes (funding rates on)
+    topn         a cross-sectional momentum strategy: run it on the data it has, or on --since/--until/--symbols for a small first look
+    btc          the perpetual trend & funding strategy preset
     strategy     any strategy object as it is (--object), e.g. one whose data has bad bars
-    factor       a factor run, then the same factor with only the formula changed (the second run's data stage is the number to watch)
+    signal       a signal run, then the same signal with only the formula changed (the second run's freeze reuse is the number to watch)
     runs         open a strategy's run list and its newest run, three times each
 """
 
@@ -107,6 +107,30 @@ class Session:
             raise RuntimeError(f"{tool}: {text[:2000]}")
         return body, took
 
+    async def wait_task(self, task_id, every=0.5, limit=7200):
+        """Poll a task=True action via platform_tasks_get until terminal state."""
+        started, stages, last = time.perf_counter(), [], None
+        while True:
+            state, _ = await self.call("platform_tasks_get", {"taskId": task_id}, quiet=True)
+            progress = state.get("progress") if isinstance(state.get("progress"), dict) else {}
+            key = (state.get("state"), progress.get("stage"))
+            if key != last:
+                stages.append({"at": round(time.perf_counter() - started, 1), "state": state.get("state"), "stage": progress.get("stage"), "clock": time.time()})
+                self.log(f"  +{time.perf_counter() - started:7.1f}s {state.get('state')} {progress.get('stage') or ''}")
+                last = key
+            if state.get("state") in FINAL:
+                if state.get("state") != "completed":
+                    return {"runId": progress.get("runId"), "state": state.get("state"), "error": state.get("error")}, stages
+                result = state.get("result") or {}
+                if not isinstance(result, dict):
+                    result = {"result": result}
+                if not result.get("runId") and progress.get("runId"):
+                    result = {**result, "runId": progress["runId"]}
+                return result, stages
+            if time.perf_counter() - started > limit:
+                raise TimeoutError(f"task {task_id} still {state.get('state')} after {limit} s")
+            await asyncio.sleep(every)
+
     async def wait(self, run_id, every=1.0, limit=7200):
         """Poll the run until it ends; returns the run summary and the moments its stage changed."""
         started, stages, last = time.perf_counter(), [], None
@@ -142,18 +166,21 @@ async def find_object(s, kind, args, *, name=None, preset=None):
 async def one_run(s, object_id, start_args, report):
     started = time.perf_counter()
     if start_args:
-        await s.call("quant_update_object", {"objectId":object_id,**start_args})
-    started_run,took = await s.call("quant_start_run", {"objectId":object_id})
+        await s.call("quant_update_object", {"objectId": object_id, **start_args})
+    started_run, took = await s.call("quant_start_run", {"mode": "single", "objectId": object_id})
     report.setdefault("startCallSeconds", []).append(round(took, 2))
-    run, stages = await s.wait(started_run["runId"])
-    entry = {"runId": run["runId"], "state": run["state"], "seconds": round(time.perf_counter() - started, 1), "stages": stages,
+    if isinstance(started_run, dict) and "taskId" in started_run and "runId" not in started_run:
+        run, stages = await s.wait_task(started_run["taskId"])
+    else:
+        run, stages = await s.wait(started_run["runId"])
+    entry = {"runId": run.get("runId"), "state": run.get("state"), "seconds": round(time.perf_counter() - started, 1), "stages": stages,
              "materialsSeconds": run.get("materialsSeconds"), "timings": run.get("timings"), "message": run.get("message"), "error": run.get("error")}
     report.setdefault("runs", []).append(entry)
     return run
 
 
 def strategy_numbers(read):
-    stats = read["numbers"]
+    stats = read.get("metrics") or read.get("numbers") or {}
     keep = ("cagr", "sharpe", "sortino", "maxDrawdown", "volatility", "turnover", "costsAYear", "trades", "rejected", "rebalances", "skippedRebalances")
     return {key: stats[key] for key in keep if key in stats}
 
@@ -161,8 +188,7 @@ def strategy_numbers(read):
 async def scenario_strategy(s, args, report, object_id):
     """One run of the strategy. With --since/--until/--symbols the data settings are changed for this run and put back afterwards."""
     current, _ = await s.call("quant_read_object", {"objectId": object_id}, quiet=True)
-    original = current["settings"]["data"]
-    held = current["settings"]["run"].get("heldOutFrom")
+    original = (current.get("settings") or {}).get("data") or {}
     small = dict(original)
     small.update({key: value for key, value in (("start", args.since), ("end", args.until)) if value})
     if args.symbols:
@@ -177,25 +203,25 @@ async def scenario_strategy(s, args, report, object_id):
     finally:
         if changed:
             await s.call("quant_update_object", {"objectId": object_id, "data": {**dict.fromkeys(small.keys() - original.keys()), **original}})
-            await s.call("quant_update_object", {"objectId": object_id, "run": {**(current["settings"].get("run") or {}), "heldOutFrom": held}})
-    if run["state"] == "completed":
-        work, _ = await s.call("quant_read_run", {"runId": run["runId"]})
+    if run.get("state") == "completed" and run.get("runId"):
+        work, _ = await s.call("quant_read_run", {"runId": run["runId"], "part": "summary"})
         report["key"] = strategy_numbers(work)
 
 
-async def scenario_factor(s, args, report, object_id):
+async def scenario_signal(s, args, report, object_id):
     first = await one_run(s, object_id, {}, report)
     current, _ = await s.call("quant_read_object", {"objectId": object_id}, quiet=True)
-    formula = current.get("formula") or "$close / Ref($close, 20) - 1"
+    settings = current.get("settings") or {}
+    formula = settings.get("formula") or current.get("formula") or "CSRank($close / Ref($close, 20) - 1)"
     changed = formula + " + 0" if not formula.endswith(" + 0") else formula[:-4]
     try:
         second = await one_run(s, object_id, {"formula": changed}, report)
     finally:
-        await s.call("quant_update_object", {"objectId": object_id, "formula": current["formula"]})
+        await s.call("quant_update_object", {"objectId": object_id, "formula": settings.get("formula") or current.get("formula")})
     for run in (first, second):
-        if run["state"] == "completed":
-            work, _ = await s.call("quant_read_run", {"runId": run["runId"]}, quiet=True)
-            report.setdefault("key", []).append(work["numbers"])
+        if run.get("state") == "completed" and run.get("runId"):
+            work, _ = await s.call("quant_read_run", {"runId": run["runId"], "part": "summary"}, quiet=True)
+            report.setdefault("key", []).append(work.get("metrics") or work.get("numbers") or {})
 
 
 async def scenario_runs(s, args, report, object_id):
@@ -231,13 +257,13 @@ async def main_async(args):
             began = time.time()
             started = time.perf_counter()
             if args.scenario == "topn":
-                await scenario_strategy(s, args, report, await find_object(s, "strategy", args, preset="top_n"))
+                await scenario_strategy(s, args, report, await find_object(s, "strategy", args, preset="strategy_momentum"))
             elif args.scenario == "btc":
-                await scenario_strategy(s, args, report, await find_object(s, "strategy", args, name="BTC breakout"))
+                await scenario_strategy(s, args, report, await find_object(s, "strategy", args, preset="strategy_funding_carry"))
             elif args.scenario == "strategy":
                 await scenario_strategy(s, args, report, await find_object(s, "strategy", args))
-            elif args.scenario == "factor":
-                await scenario_factor(s, args, report, await find_object(s, "factor", args))
+            elif args.scenario in ("signal", "factor"):
+                await scenario_signal(s, args, report, await find_object(s, "signal", args))
             elif args.scenario == "runs":
                 await scenario_runs(s, args, report, await find_object(s, "strategy", args))
             report["seconds"] = round(time.perf_counter() - started, 1)
@@ -259,7 +285,7 @@ async def main_async(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("scenario", choices=("topn", "btc", "strategy", "factor", "runs", "call"))
+    parser.add_argument("scenario", choices=("topn", "btc", "strategy", "signal", "factor", "runs", "call"))
     parser.add_argument("--mcp", required=True, help="the Host's MCP address for an open workspace")
     parser.add_argument("--object", help="the object to use")
     parser.add_argument("--since", help="data from this day (small first look)")

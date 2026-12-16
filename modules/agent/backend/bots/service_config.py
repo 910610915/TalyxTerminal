@@ -214,10 +214,35 @@ def validate_change(bots, ws, key, change):
     return change
 
 
+def reset_bot_routines_on_resume(bots, ws: str, bot_id: str) -> bool:
+    """Reset active routines' cursors/errors/schedules when a bot transitions out of paused state."""
+    changed = False
+    for routine in decode_rows(
+        bots.db.execute("SELECT value FROM bot_routines WHERE workspace=? AND bot=?", (ws, bot_id))
+    ):
+        if routine.get("active"):
+            bots.write_routine(ws, bots.resume_routine(ws, routine))
+            if routine.get("kind") == "event":
+                bots.worker.clear_routine_backoff(ws, routine["id"])
+            changed = True
+    return changed
+
+
+def _budget_paused(bots, key: str) -> bool:
+    try:
+        return bool(bots.agent.usage.group_status(key)["paused"])
+    except ContractError as exc:
+        if exc.code == "target_gone":
+            return False
+        raise
+
+
 def apply_write(bots, ws, key, change):
     with bots.store.transaction():
         data = bots.entry(ws, key)
         group = "members" in data
+        rolled_over = not group and bots.agent.usage.consume_rolled_over_group(key)
+        was_paused = not group and (bool(data.get("paused")) or _budget_paused(bots, key) or rolled_over)
         if "limit" in change:
             status = bots.agent.usage.group_status(key)
             bots.agent.usage.configure_group(
@@ -229,17 +254,13 @@ def apply_write(bots, ws, key, change):
                 for rule in bots.agent.permissions.list(row[0]):
                     if rule["action"] not in remaining:
                         bots.agent.permissions.revoke(row[0], rule["id"])
-        if change.get("paused") is False:
-            if not group:
-                bots.agent.usage.resume_group(key)
-            if data["paused"]:
-                data["failures"] = 0
-                for routine in decode_rows(
-                    bots.db.execute("SELECT value FROM bot_routines WHERE bot=?", (key,))
-                ):
-                    if routine["active"]:
-                        bots.write_routine(ws, bots.resume_routine(ws, routine))
+        if change.get("paused") is False and not group:
+            bots.agent.usage.resume_group(key)
         data.update(change)
+        now_paused = not group and (bool(data.get("paused")) or _budget_paused(bots, key))
+        if was_paused and not now_paused:
+            data["failures"] = 0
+            reset_bot_routines_on_resume(bots, ws, key)
         bots.put(ws, "group" if group else "bot", data)
         if group:
             for member in data["members"]:
@@ -280,6 +301,8 @@ def update_section(bots, ws, old, new):
 async def delete_entry(bots, ws, key):
     item = bots.entry(ws, key)
     await bots.stop(ws, key, bot_scope="members" not in item)
+    if "members" not in item:
+        await bots.worker.cancel_bot_subscriptions(ws, key)
     lines = bots.db.execute(
         "SELECT conversation FROM bot_lines WHERE bot=? OR line=?", (key, key)
     ).fetchall()

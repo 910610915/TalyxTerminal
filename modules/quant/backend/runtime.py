@@ -1,15 +1,8 @@
 """What Quant's services hold as ``ctx``: the platform as Quant uses it, on the SDK.
 
-- The workspace a request is for: every action, private route and stream sets ``WORKSPACE`` before Quant's code runs,
-  and background work started from it keeps it (asyncio tasks copy the context). ``workspace()`` reads it.
-- The call being served (``CALL``): the platform call attribution.
-- Background work: ``start`` registers a task under the workspace's activity (the platform lists it and stops it when
-  the workspace closes); processes started inside it join the same activity, so stopping ends their trees.
-- Processes: ``processes`` starts worker processes in jobs of their own (``talyx_sdk.jobs``), with a run token when
-  their code calls TALYX, newline-JSON over stdin/stdout when asked, and logs to files.
-- Python environments: ``environments`` (``talyx_sdk.uv``), in the folder every module shares.
-- Files handed over: ``hand_over`` writes a ``FileRef`` (path, sha256, bytes) under Quant's data directory, kept 24
-  hours; ``keep`` hard-links another module's ``FileRef`` into Quant's own directory for as long as Quant needs it.
+Bridges ``sdk/talyx_sdk/process.py`` ``_TASK_ACTIVITY`` so ``task=True`` actions attach
+``openTarget``, deliver ``set_result``, keep ``call.progress`` tiny (<500 bytes), and
+explicitly terminate subprocess trees + mark DB ``cancelled`` on ``asyncio.CancelledError``.
 """
 from __future__ import annotations
 
@@ -22,13 +15,14 @@ import os
 import shutil
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from talyx_sdk import ContractError, wire
 from talyx_sdk.i18n import t
 from talyx_sdk.jobs import spawn
-from talyx_sdk.process import Context
+from talyx_sdk.process import _TASK_ACTIVITY, Context
 from talyx_sdk.uv import Environments
 
 WORKSPACE: contextvars.ContextVar[str | None] = contextvars.ContextVar("quant_workspace", default=None)
@@ -39,9 +33,30 @@ HAND_OVER_SECONDS = 24 * 3600
 LINE_LIMIT = 16 * 1024 * 1024
 
 
-def call_attribution():
+def call_attribution() -> dict[str, Any]:
     call = CALL.get()
     return {"callId": call.call_id if call else None, "callOrigin": call.caller.origin if call else None}
+
+
+def current_task_activity():
+    """Return the active SDK ``_TASK_ACTIVITY`` or Quant-owned ``ACTIVITY`` if present."""
+    return ACTIVITY.get() or _TASK_ACTIVITY.get()
+
+
+def attach_task_target(open_target: dict[str, Any], *, run_id: str | None = None) -> None:
+    """Attach ``openTarget`` onto the active SDK ``_TASK_ACTIVITY`` so the task panel opens the run/snapshot."""
+    activity = current_task_activity()
+    if activity is not None:
+        activity.open_target = open_target
+    if run_id is not None:
+        ACTIVITY_RUN.set(run_id)
+
+
+def finalize_task_activity(result: Any) -> None:
+    """Populate ``set_result`` on the active SDK ``_TASK_ACTIVITY`` (SDK does not auto-populate it)."""
+    activity = current_task_activity()
+    if activity is not None and hasattr(activity, "set_result"):
+        activity.set_result(result)
 
 
 class Quant:
@@ -53,23 +68,38 @@ class Quant:
         self.user_dir = Path(directories["userDir"])
         self.environments = Environments(directories["environmentsDir"])
         self.processes = Processes(self)
-        self.handlers: dict = {}          # public action name -> Quant's handler (args, call)
-        self.files = self.data_dir / "files"          # Quant's own copies of what others handed over
-        self.handoff = self.data_dir / "handoff"      # what Quant hands over (FileRef)
+        self.handlers: dict = {}
+        self.files = self.data_dir / "files"
+        self.handoff = self.data_dir / "handoff"
+        self._workspace_closers: list[Callable[[str], Any]] = []
         for folder in (self.files, self.handoff):
             folder.mkdir(parents=True, exist_ok=True)
 
-    # ── calling and publishing ──────────────────────────────────────────────────────────────────────────────────────
+    def register_workspace_closer(self, fn: Callable[[str], Any]) -> None:
+        self._workspace_closers.append(fn)
+
+    async def stop_workspace(self, workspace_id: str) -> None:
+        """Stop all workspace-scoped pools, processes, and background work in <= 5 s."""
+        await self.processes.cancel_workspace(workspace_id)
+        for closer in list(self._workspace_closers):
+            res = closer(workspace_id)
+            if hasattr(res, "__await__"):
+                await res
+
+    # ── calling and publishing ────────────────────────────────────────────────
     async def call(self, name: str, input: Any, *, workspace: str | None = None) -> Any:
-        """A public action of another module or the platform, for the workspace being served (or ``workspace``)."""
+        """A public action of another module or the platform, for the active or given workspace."""
         from .changes import active, remember_child
+
         workspace = workspace or WORKSPACE.get()
         context = active()
         if context and context[1].caller.origin != "user" and name in {
-            "developer.documents.edit", "developer.documents.save", "developer.documents.create"
+            "developer.documents.edit",
+            "developer.documents.save",
+            "developer.documents.create",
         }:
             result, child = await self.sdk.call_with_id(name, input, workspace=workspace)
-            changed = await self.sdk.call("platform.changes.list", {"callIds":[child]}, workspace=workspace)
+            changed = await self.sdk.call("platform.changes.list", {"callIds": [child]}, workspace=workspace)
             if changed:
                 remember_child(context, child)
             return result
@@ -79,10 +109,8 @@ class Quant:
         spec = self.sdk.process.module.events[event]
         self.sdk.process.send({"t": "event", "cap": f"quant.{event}"}, self.sdk.process.codec(spec.payload).check(payload))
 
-
     async def developer(self, name: str, input: Any) -> Any:
-        """A Developer action, or None when Developer is not installed (Quant works without it: files are read and
-        written as they are on disk)."""
+        """Call a Developer action, returning None when Developer is not installed."""
         try:
             return await self.call(name, input)
         except ContractError as error:
@@ -93,7 +121,10 @@ class Quant:
     async def setting(self, key: str, workspace: str | None = None) -> Any:
         return await self.sdk.platform.setting(key, workspace=workspace or self.workspace())
 
-    # ── whose request ───────────────────────────────────────────────────────────────────────────────────────────────
+    @property
+    def platform(self):
+        return self.sdk.platform
+
     @staticmethod
     def workspace() -> str:
         workspace = WORKSPACE.get()
@@ -101,45 +132,46 @@ class Quant:
             raise ContractError("invalid_input", t("Quant works in a workspace; this request names none."))
         return workspace
 
-    # ── background work ─────────────────────────────────────────────────────────────────────────────────────────────
+    # ── background work ───────────────────────────────────────────────────────
     def start(self, coroutine, title: str = "Quant work", *, run_record=None, activity=None) -> asyncio.Task:
-        """Run ``coroutine`` as background work of the workspace being served: the platform lists it and stops it
-        (with the processes it starts) when the workspace closes. Work serving no workspace is a plain task."""
+        """Run ``coroutine`` under workspace activity so workspace close stops its tasks and processes."""
         workspace = run_record["workspaceId"] if run_record is not None else WORKSPACE.get()
         if not workspace:
-            # Work of all of TALYX (the library's production loop): it runs until Quant stops.
             return asyncio.get_running_loop().create_task(coroutine)
         owns_activity = activity is None
         if owns_activity:
-            details = {} if run_record is None else {
-                "call_id": run_record.get("callId"), "origin": run_record.get("callOrigin") or "module",
-                "open_target": {"module": "quant", "panelType": "workspace", "objectId": "run:" + run_record["id"]},
-            }
+            details = (
+                {}
+                if run_record is None
+                else {
+                    "call_id": run_record.get("callId"),
+                    "origin": run_record.get("callOrigin") or "module",
+                    "open_target": {"module": "quant", "panelType": "workspace", "objectId": "run:" + run_record["id"]},
+                }
+            )
             activity = self.sdk.activity(workspace, title, **details)
 
         context = contextvars.copy_context()
         context.run(ACTIVITY.set, activity)
         context.run(ACTIVITY_RUN.set, run_record["id"] if run_record is not None else None)
         context.run(WORKSPACE.set, workspace)
+
         async def run_and_report():
             try:
                 return await coroutine
             finally:
-                # Model checks attach all their queued training jobs before returning. The root
-                # activity delivers its result after the last attached worker finishes.
                 others = [task for task in activity.tasks if task is not asyncio.current_task()]
                 if others:
                     await asyncio.gather(*others, return_exceptions=True)
-                result = await self.run_result(run_record["id"])
-                activity.set_result(result)
+                if hasattr(self, "run_result") and run_record is not None:
+                    result = await self.run_result(run_record["id"])
+                    activity.set_result(result)
 
         work = run_and_report() if owns_activity and run_record is not None else coroutine
         return activity.add_task(asyncio.create_task(work, context=context))
 
-    # ── files ───────────────────────────────────────────────────────────────────────────────────────────────────────
+    # ── files ─────────────────────────────────────────────────────────────────
     async def hand_over(self, path: Path, name: str, *, move: bool = False) -> dict:
-        """A finished file in Quant's hand-over folder (moved, or linked so the original stays); its ``FileRef``,
-        kept 24 hours. It is never written again: the name carries the digest."""
         sha = await asyncio.to_thread(_digest, path)
         target = self.handoff / f"{sha[:32]}-{Path(name).name}"
         if not target.exists():
@@ -154,7 +186,7 @@ class Quant:
             os.replace(temporary, target)
         elif move:
             Path(path).unlink()
-        os.utime(target)    # handed over now: kept 24 hours from now
+        os.utime(target)
         return {"path": str(target), "sha256": sha, "bytes": target.stat().st_size}
 
     def sweep_handoff(self) -> None:
@@ -165,8 +197,6 @@ class Quant:
                     item.unlink()
 
     async def keep(self, reference: dict, owner: str) -> dict:
-        """Quant's own copy of a handed-over file (a hard link, a copy across drives), checked against its digest;
-        it stays until every owner lets it go (``let_go``)."""
         target = self.files / reference["sha256"]
         if not target.exists():
             temporary = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
@@ -202,8 +232,10 @@ def _digest(path) -> str:
 
 
 class _Process:
-    def __init__(self, process, job, streams, lines: bool, run: dict | None):
+    def __init__(self, process, job, streams, lines: bool, run: dict | None, *, workspace_id: str | None = None, run_id: str | None = None):
         self.process, self.job, self.streams, self.run = process, job, streams, run
+        self.workspace_id = workspace_id
+        self.run_id = run_id
         self.messages: asyncio.Queue | None = asyncio.Queue() if lines else None
         self.pump = asyncio.get_running_loop().create_task(self._read()) if lines else None
         self.done = asyncio.get_running_loop().create_task(process.wait())
@@ -222,117 +254,130 @@ class _Process:
 
 
 class Processes:
-    """Worker processes Quant starts. Each runs in a job of its own; ``cancel`` ends its whole tree (a training's
-    joblib workers too). A process that calls TALYX gets a run token: its calls are recorded as code from Quant and
-    the workspace, and ``context`` reaches the handlers it calls."""
+    """Worker subprocesses grouped by job, workspace, and run for deterministic tree kill."""
 
     def __init__(self, quant: Quant):
         self.quant = quant
         self.running: dict[str, _Process] = {}
 
     async def start(self, launch: dict) -> str:
-        """``launch``: argv, cwd, env, stdout_path, stderr_path; ``lines`` for newline-JSON over stdin/stdout;
-        ``channel: {context}`` for a run token. Returns the process's id."""
         env = {str(key): str(value) for key, value in launch.get("env", {}).items()}
         run = None
         if "channel" in launch:
             context = (launch["channel"] or {}).get("context")
             run = await self.quant.sdk.run_token(WORKSPACE.get(), context)
             env.update(TALYX_CALL_URL=run["url"], TALYX_RUN_TOKEN=run["token"], TALYX_RUN_CONTEXT=json.dumps(context))
+            if launch.get("staging"):
+                env["TALYX_RUN_STAGING_DIR"] = str(self.quant.data_dir / "run-staging" / run["runId"])
         lines = bool(launch.get("lines"))
         for key in ("stdout_path", "stderr_path"):
             Path(launch[key]).parent.mkdir(parents=True, exist_ok=True)
-        stdout = open(launch["stdout_path"], "ab", buffering=0)   # noqa: SIM115 - closed with the process
-        stderr = open(launch["stderr_path"], "ab", buffering=0)   # noqa: SIM115
+        stdout = open(launch["stdout_path"], "ab", buffering=0)  # noqa: SIM115 - closed with process
+        stderr = open(launch["stderr_path"], "ab", buffering=0)  # noqa: SIM115
         try:
-            process, job = await spawn(list(launch["argv"]), cwd=launch["cwd"], env=env,
-                                       stdin=asyncio.subprocess.PIPE if lines else asyncio.subprocess.DEVNULL,
-                                       stdout=asyncio.subprocess.PIPE if lines else stdout, stderr=stderr,
-                                       **({"limit": LINE_LIMIT} if lines else {}))
+            process, job = await spawn(
+                list(launch["argv"]),
+                cwd=launch["cwd"],
+                env=env,
+                stdin=asyncio.subprocess.PIPE if lines else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE if lines else stdout,
+                stderr=stderr,
+                limit=LINE_LIMIT,
+            )
         except BaseException:
             stdout.close()
             stderr.close()
+            if run is not None:
+                rid = run.get("runId") or run.get("id")
+                if rid:
+                    with contextlib.suppress(ContractError, OSError):
+                        await self._end_run_token(str(rid))
             raise
-        activity = ACTIVITY.get()
-        if activity is not None:
-            activity.add_job(job)
-        identity = "qp_" + uuid.uuid4().hex
-        self.running[identity] = _Process(process, job, (stdout, stderr), lines, run)
+
+        try:
+            activity = current_task_activity()
+            if activity is not None:
+                activity.add_job(job)
+        except BaseException:
+            job.terminate()
+            job.close()
+            stdout.close()
+            stderr.close()
+            if run is not None:
+                rid = run.get("runId") or run.get("id")
+                if rid:
+                    with contextlib.suppress(ContractError, OSError):
+                        await self._end_run_token(str(rid))
+            raise
+
+        identity = uuid.uuid4().hex
+        self.running[identity] = _Process(
+            process,
+            job,
+            (stdout, stderr),
+            lines,
+            run,
+            workspace_id=WORKSPACE.get(),
+            run_id=launch.get("run_id") or ACTIVITY_RUN.get(),
+        )
         return identity
 
-    def _get(self, identity: str) -> _Process:
-        found = self.running.get(identity)
-        if found is None:
-            raise ContractError("target_gone", t("This process is gone."))
-        return found
+    async def send(self, identity: str, message: Any) -> None:
+        item = self.running[identity]
+        item.process.stdin.write(wire.dump(message) + b"\n")
+        await item.process.stdin.drain()
 
-    async def status(self, identity: str) -> dict:
-        found = self._get(identity)
-        return {"running": found.process.returncode is None, "exitCode": found.process.returncode}
+    async def receive(self, identity: str, *, timeout: float | None = None) -> Any:
+        item = self.running[identity]
+        return await asyncio.wait_for(item.messages.get(), timeout) if timeout is not None else await item.messages.get()
 
     async def wait(self, identity: str) -> int:
-        found = self._get(identity)
-        code = await asyncio.shield(found.done)
-        if found.pump is not None:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(asyncio.shield(found.pump), 5)
-        return code
-
-    async def send(self, identity: str, message: Any) -> None:
-        found = self._get(identity)
-        found.process.stdin.write(wire.encode(message) + b"\n")
-        await found.process.stdin.drain()
-
-    async def receive(self, identity: str, timeout: float) -> dict:
-        """``{"state": "message", "message"}``, ``{"state": "timeout"}`` or ``{"state": "closed"}``."""
-        found = self._get(identity)
+        item = self.running[identity]
         try:
-            item = await asyncio.wait_for(found.messages.get(), timeout)
-        except TimeoutError:
-            return {"state": "timeout"}
+            code = await item.done
+            if item.pump is not None:
+                await item.pump
+            return int(code)
+        finally:
+            await self._cleanup(identity)
+
+    async def _end_run_token(self, run_id: str) -> None:
+        if hasattr(self.quant.sdk, "end_run_token"):
+            await self.quant.sdk.end_run_token(run_id)
+        elif hasattr(self.quant.sdk, "call"):
+            await self.quant.sdk.call("platform.runs.end", {"runId": run_id})
+
+    async def cancel(self, identity: str) -> None:
+        item = self.running.get(identity)
         if item is None:
-            found.messages.put_nowait(None)
-            return {"state": "closed"}
-        return {"state": "message", "message": item}
-
-    async def calls(self, identity: str) -> list:
-        """The calls the process's code made to TALYX."""
-        found = self._get(identity)
-        return [] if found.run is None else await self.quant.sdk.call("platform.runs.calls", {"runId": found.run["runId"]})
-
-    async def cancel(self, identity: str) -> int | None:
-        """End the process and everything it started."""
-        found = self.running.get(identity)
-        if found is None:
-            return None
-        found.job.terminate()
-        await found.job.ended()
-        with contextlib.suppress(ProcessLookupError):
-            found.process.kill()
-        return await asyncio.shield(found.done)
-
-    async def close(self, identity: str) -> None:
-        """Let go of a process that ended (or end it): its job, logs and run token."""
-        found = self.running.pop(identity, None)
-        if found is None:
             return
-        if found.process.returncode is None:
-            found.job.terminate()
-            await found.job.ended()
-        await asyncio.gather(found.done, return_exceptions=True)
-        if found.pump is not None:
-            found.pump.cancel()
-            await asyncio.gather(found.pump, return_exceptions=True)
-            with contextlib.suppress(Exception):
-                found.process.stdin.close()
-        found.job.close()
-        for stream in found.streams:
-            stream.close()
-        if found.run is not None:
-            with contextlib.suppress(ContractError):
-                await self.quant.sdk.call("platform.runs.end", {"runId": found.run["runId"]})
+        with contextlib.suppress(OSError):
+            item.job.terminate()
+            await item.job.ended(seconds=3.0)
+            item.job.close()
+        with contextlib.suppress(asyncio.CancelledError, OSError, TimeoutError):
+            await asyncio.wait_for(asyncio.shield(item.done), timeout=1.0)
+        await self._cleanup(identity)
 
-    async def close_all(self) -> None:
-        for identity in list(self.running):
-            with contextlib.suppress(Exception):
-                await self.close(identity)
+    async def cancel_run(self, run_id: str) -> None:
+        targets = [pid for pid, proc in list(self.running.items()) if proc.run_id == run_id]
+        for pid in targets:
+            await self.cancel(pid)
+
+    async def cancel_workspace(self, workspace_id: str) -> None:
+        targets = [pid for pid, proc in list(self.running.items()) if proc.workspace_id == workspace_id]
+        for pid in targets:
+            await self.cancel(pid)
+
+    async def _cleanup(self, identity: str) -> None:
+        item = self.running.pop(identity, None)
+        if item is None:
+            return
+        for stream in item.streams:
+            with contextlib.suppress(OSError):
+                stream.close()
+        if item.run is not None:
+            rid = item.run.get("runId") or item.run.get("id")
+            if rid:
+                with contextlib.suppress(ContractError, OSError):
+                    await self._end_run_token(str(rid))

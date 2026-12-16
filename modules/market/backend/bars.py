@@ -8,6 +8,7 @@ The same aggregation serves stored history and the forming live bar.
 
 from __future__ import annotations
 
+import json
 import math
 from concurrent.futures import ThreadPoolExecutor
 
@@ -16,11 +17,12 @@ import orjson
 import pyarrow as pa
 import pyarrow.compute as pc
 from talyx_sdk.columns import TextColumn
+from talyx_sdk.i18n import t
 
 from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
 
 from . import calendars
-from .common import DAY_NS
+from .common import DAY_NS, MarketError
 
 BAR_COLUMNS = ("time", "close_time", "open", "high", "low", "close", "volume")
 OPTIONAL_BAR_COLUMNS = ("turnover", "buyVolume", "sellVolume", "delta", "poc", "spread")
@@ -28,6 +30,13 @@ ALL_BAR_COLUMNS = (*BAR_COLUMNS, *OPTIONAL_BAR_COLUMNS)
 PRICE_COLUMNS = ("open", "high", "low", "close")
 FUNDING_COLUMNS = ("time", "rate", "intervalHours")
 OPEN_INTEREST_COLUMNS = ("time", "value", "valueQuote")
+DERIVED_VALUE_COLUMNS = ("time", "value")
+RATIO_KINDS = frozenset({
+    "long_short_account_ratio",
+    "top_trader_account_ratio",
+    "top_trader_position_ratio",
+    "taker_volume",
+})
 RAW_PRICE_DECIMALS = 4
 Columns = dict[str, np.ndarray]
 
@@ -48,6 +57,37 @@ def funding_intervals(times: np.ndarray) -> np.ndarray:
 
 def empty(columns=BAR_COLUMNS) -> Columns:
     return {name: np.empty(0, dtype=np.int64 if name in ("time", "close_time") else np.float64) for name in columns}
+
+
+def empty_for_kind(kind: str) -> Columns:
+    """Empty columnar structure with exact dtypes for ``kind``."""
+    if kind in ("bars", "ohlcv"):
+        return empty(BAR_COLUMNS)
+    if kind == "derived_value":
+        return {"time": np.empty(0, dtype=np.int64), "value": np.empty(0, dtype=np.float64)}
+    if kind == "trades":
+        return {
+            "time": np.empty(0, dtype=np.int64),
+            "price": np.empty(0, dtype=np.float64),
+            "size": np.empty(0, dtype=np.float64),
+            "side": np.empty(0, dtype=np.int8),
+        }
+    if kind == "quotes":
+        return {
+            "time": np.empty(0, dtype=np.int64),
+            "bid": np.empty(0, dtype=np.float64),
+            "ask": np.empty(0, dtype=np.float64),
+            "flags": np.empty(0, dtype=np.int32),
+        }
+    if kind == "order_book":
+        return {"time": np.empty(0, dtype=np.int64), "levels": np.empty(0, dtype=object)}
+    if kind == "funding_rate":
+        return empty(FUNDING_COLUMNS)
+    if kind == "open_interest":
+        return empty(OPEN_INTEREST_COLUMNS)
+    if kind in RATIO_KINDS:
+        return {"time": np.empty(0, dtype=np.int64), "ratio": np.empty(0, dtype=np.float64)}
+    return {"time": np.empty(0, dtype=np.int64)}
 
 
 def length(columns: Columns) -> int:
@@ -453,6 +493,39 @@ def to_wire(columns: Columns, *, encoded: bool = False) -> dict[str, list | Text
     return dict(zip(keys, texts, strict=True))
 
 
+def _parse_int64_times(values: list, *, source_id: str | None = None) -> np.ndarray:
+    parsed: list[int] = []
+    for raw in values:
+        if isinstance(raw, bool) or raw is None:
+            raise MarketError("source_unavailable", t("Invalid timestamp value in source history"), source_id=source_id)
+        try:
+            ts = int(raw) if isinstance(raw, int) else int(str(raw).strip())
+        except (TypeError, ValueError) as exc:
+            raise MarketError("source_unavailable", t("Invalid timestamp value in source history"), source_id=source_id) from exc
+        parsed.append(ts)
+    return np.asarray(parsed, dtype=np.int64)
+
+
+def _parse_float64(values: list, *, field: str, source_id: str | None = None, allow_null: bool = True) -> np.ndarray:
+    parsed: list[float] = []
+    for raw in values:
+        if raw is None or raw == "":
+            if not allow_null:
+                raise MarketError("source_unavailable", t("Illegal null value in column {name}", name=field), source_id=source_id)
+            parsed.append(math.nan)
+            continue
+        if isinstance(raw, bool):
+            raise MarketError("source_unavailable", t("Illegal non-numeric value in column {name}", name=field), source_id=source_id)
+        try:
+            num = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise MarketError("source_unavailable", t("Illegal non-numeric value in column {name}", name=field), source_id=source_id) from exc
+        if not allow_null and not math.isfinite(num):
+            raise MarketError("source_unavailable", t("Illegal non-finite value in column {name}", name=field), source_id=source_id)
+        parsed.append(num)
+    return np.asarray(parsed, dtype=np.float64)
+
+
 def from_wire(columns: dict[str, list]) -> Columns:
     out = {}
     for key, values in columns.items():
@@ -461,4 +534,116 @@ def from_wire(columns: dict[str, list]) -> Columns:
             out[name] = np.array([int(v) for v in values], dtype=np.int64)
         else:
             out[name] = parse_decimal(values)
+    return out
+
+
+def from_wire_for_kind(kind: str, columns: dict[str, list] | None, *, source_id: str = "") -> Columns:
+    """Deserialize wire history columns according to ``kind`` without corrupting non-float columns."""
+    if not columns:
+        return empty_for_kind(kind)
+    if not isinstance(columns, dict):
+        raise MarketError("source_unavailable", t("History columns must be an object"), source_id=source_id or None)
+    if "time" not in columns:
+        if not any(columns.values()):
+            return empty_for_kind(kind)
+        raise MarketError("source_unavailable", t("Missing columns for {capability}: {missing}", capability=kind, missing="time"), source_id=source_id or None)
+    n = len(columns["time"])
+    if n == 0:
+        return empty_for_kind(kind)
+    for col_name, col_vals in columns.items():
+        if not isinstance(col_vals, list) or len(col_vals) != n:
+            raise MarketError(
+                "source_unavailable",
+                t("Column {name} length does not match time column", name=col_name),
+                source_id=source_id or None,
+            )
+
+    sid = source_id or None
+    if kind == "derived_value":
+        if "value" not in columns:
+            raise MarketError(
+                "source_unavailable",
+                t("Missing columns for {capability}: {missing}", capability="derived_value", missing="value"),
+                source_id=sid,
+            )
+        return {
+            "time": _parse_int64_times(columns["time"], source_id=sid),
+            "value": _parse_float64(columns["value"], field="value", source_id=sid, allow_null=False),
+        }
+
+    if kind == "trades":
+        from .microstructure_calc import normalize_trade_side
+
+        size_key = "size" if "size" in columns else ("amount" if "amount" in columns else None)
+        missing = [c for c in ("price",) if c not in columns]
+        if size_key is None:
+            missing.append("size")
+        if missing:
+            raise MarketError(
+                "source_unavailable",
+                t("Missing columns for {capability}: {missing}", capability="trades", missing=", ".join(missing)),
+                source_id=sid,
+            )
+        raw_sides = columns.get("side")
+        if raw_sides is not None:
+            sides = np.asarray(
+                [normalize_trade_side(source_id, v, normalized_taker=True)[0] for v in raw_sides],
+                dtype=np.int8,
+            )
+        else:
+            sides = np.zeros(n, dtype=np.int8)
+        out = {
+            "time": _parse_int64_times(columns["time"], source_id=sid),
+            "price": _parse_float64(columns["price"], field="price", source_id=sid, allow_null=False),
+            "size": _parse_float64(columns[size_key], field="size", source_id=sid, allow_null=False),
+            "side": sides,
+        }
+        for id_col in ("trade_id", "id"):
+            if id_col in columns:
+                out[id_col] = np.asarray(["" if v is None else str(v) for v in columns[id_col]], dtype=object)
+        return out
+
+    if kind == "quotes":
+        missing = [c for c in ("bid", "ask") if c not in columns]
+        if missing:
+            raise MarketError(
+                "source_unavailable",
+                t("Missing columns for {capability}: {missing}", capability="quotes", missing=", ".join(missing)),
+                source_id=sid,
+            )
+        raw_flags = columns.get("flags")
+        if raw_flags is not None:
+            try:
+                flags = np.asarray([0 if v is None else int(v) for v in raw_flags], dtype=np.int32)
+            except (TypeError, ValueError) as exc:
+                raise MarketError("source_unavailable", t("Illegal non-numeric value in column {name}", name="flags"), source_id=sid) from exc
+        else:
+            flags = np.zeros(n, dtype=np.int32)
+        return {
+            "time": _parse_int64_times(columns["time"], source_id=sid),
+            "bid": _parse_float64(columns["bid"], field="bid", source_id=sid, allow_null=True),
+            "ask": _parse_float64(columns["ask"], field="ask", source_id=sid, allow_null=True),
+            "flags": flags,
+        }
+
+    if kind == "order_book":
+        if "levels" not in columns:
+            raise MarketError(
+                "source_unavailable",
+                t("Missing columns for {capability}: {missing}", capability="order_book", missing="levels"),
+                source_id=sid,
+            )
+        levels = np.asarray(
+            [v if isinstance(v, str) else json.dumps(v, separators=(",", ":")) for v in columns["levels"]],
+            dtype=object,
+        )
+        return {"time": _parse_int64_times(columns["time"], source_id=sid), "levels": levels}
+
+    out = {}
+    for key, values in columns.items():
+        name = "close_time" if key == "closeTime" else key
+        if name in ("time", "close_time") or name.endswith("Time") or name.endswith("_time"):
+            out[name] = _parse_int64_times(values, source_id=sid)
+        else:
+            out[name] = _parse_float64(values, field=name, source_id=sid, allow_null=True)
     return out

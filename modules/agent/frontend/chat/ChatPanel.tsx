@@ -1,3 +1,4 @@
+import { usePanelBack } from "@talyx/sdk";
 import { t } from "../i18n";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
@@ -143,14 +144,36 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
   const current = snapshot && snapshot.conversation.id === selected ? chatFromSnapshot(snapshot,models) : null;
   const refreshSchedules = () => botRequest<Schedule[]>(ctx,"schedules").then(setSchedules);
   useEffect(()=>{run(refreshSchedules());},[ctx,scheduledOpen]);
-  const choose = (id: string | null) => {
-    setSelected(id); onSelect?.(id); setAgentView(null); setEditing(null); setScheduledOpen(false);
+  const [visited, setVisited] = useState<{id: string | null; scheduled: boolean}[]>([]);
+  const choose = (id: string | null, scheduled = false, remember = true) => {
+    if (remember && (id !== selected || scheduled !== scheduledOpen)) {
+      setVisited(stack => [...stack.slice(-39), {id: selected, scheduled: scheduledOpen}]);
+    }
+    setSelected(id); onSelect?.(id); setAgentView(null); setEditing(null); setScheduledOpen(scheduled);
     setPane(value => ({ ...value, focus: null }));
     if (id === null && settings.value) setDraft(newChatChoices(settings.value.defaults, models));
   };
   useAgentNavigation(ctx,{select:choose,reveal:id=>{if(id) document.getElementById(id)?.scrollIntoView({block:"center"});}},
     current ? {kind:"conversation",id:current.id,label:current.title} : null);
-  const openScheduled = () => { choose(null); setScheduledOpen(true); };
+  const openScheduled = () => choose(null, true);
+  const previous = visited.map(page =>
+    (page.id !== selected || page.scheduled !== scheduledOpen) &&
+    (!page.id || list.some(row => row.id === page.id && !row.archived))).lastIndexOf(true);
+  const back = () => {
+    if (agentView) setAgentView(null);
+    else if (listView === "archived") setListView("chats");
+    else if (previous >= 0 || scheduledOpen) {
+      if (editing || renaming || root.current?.querySelector("[data-unsent]")) {
+        toast({title: t("Finish editing or clear the draft before going back."), tone: "info"});
+        return true;
+      }
+      const page = visited[previous];
+      setVisited(previous >= 0 ? visited.slice(0, previous) : []);
+      choose(page?.id ?? null, page?.scheduled ?? false, false);
+    } else return false;
+    return true;
+  };
+  usePanelBack(ctx, back, "section");
   const scheduled = new Set(schedules.map(schedule => schedule.chat));
   const showPane = (open: boolean, focus: { section: PaneSection; n: number } | null = null) => { localStorage.setItem(RAIL_KEY, open ? "1" : "0"); setPane({ open, focus }); };
   useLayoutEffect(() => setPane({ open: !noModels && (root.current?.clientWidth ?? 0) > 1000 && localStorage.getItem(RAIL_KEY) === "1", focus: null }), []);
@@ -250,7 +273,7 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
   const send = (text:string, includeView=true, paths:string[]=[], uploads:File[]=[]) => { const work = (async()=>{
     if(text === "/new"){choose(null);return;}
     const id=selected ?? (await client.create(draft.model)).id;
-    if(!selected) {await client.update(id,chatChoicesUpdate(draft));choose(id);}
+    if(!selected) {await client.update(id,chatChoicesUpdate(draft));choose(id, false, false);}
     if(text==="/plan"){await client.update(id,{planMode:true});return;}
     const attachments=paths.length ? await client.conversation<string[]>("attach_paths",{conversationId:id,paths}) : [];
     for(const file of uploads) attachments.push((await client.upload(id,file)).id);
@@ -324,6 +347,7 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
     </aside>
     <div className="chat-main">
       <div className="chat-head">
+        {!agentView && (scheduledOpen || previous >= 0) && <TxIconButton size="sm" icon="arrow-left" label={t("Back")} onClick={back} />}
         {mode && <span className="chat-head-mode">{mode}</span>}
         <TxIconButton size="sm" icon="sidebar" label={t("Show chats")} className="chat-show-list" onClick={() => setListHidden(false)} />
         {entry && renaming === `head:${entry.id}`
@@ -394,6 +418,7 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
               onQueued={queued=>selected && run(client.conversation("queue",{conversationId:selected,queued}))}
               onSteer={text=>send(text)}
               onStop={stopTurn}
+              onQuantDefaults={() => ctx.platform.settings.open("quant")}
               onManageModels={() => ctx.platform.settings.open("agent.models")} />
           </div>}
         </div>

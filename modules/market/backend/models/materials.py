@@ -203,6 +203,8 @@ class Tax(Model):
     effectiveUntil: str | None
     buyRate: str
     sellRate: str
+    roundUpTo: str | None
+    taxCurrency: str
     evidence: str
 
 
@@ -457,6 +459,8 @@ class CoverageItem1(Model):
     end: TimestampNs | None
     source: SourceRef | None
     problem: Problem | None
+    revision: Annotated[int, Field(ge=0)] = 0
+    identityRevision: Annotated[int, Field(ge=0)] = 0
 
 
 class ResearchReadOutput(Model):

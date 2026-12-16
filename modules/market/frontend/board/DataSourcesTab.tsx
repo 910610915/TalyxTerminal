@@ -479,7 +479,7 @@ export function DataSourcesTab({
           <TxButton size="sm" disabled={busy} onClick={() => void writeSource({ op: "test", sources: [s.source.sourceId] })}>
             <span>{t("Test")}</span>
           </TxButton>
-          {narrow && <TxIconButton size="sm" icon="close" label={t("Close source")} onClick={() => setDrawerOpen(false)} />}
+          {narrow && <TxIconButton size="sm" icon="arrow-left" label={t("Back")} onClick={() => setDrawerOpen(false)} />}
         </div>
         <div className="mkb-f-body">
           {failMessage && <div className="mkb-dp-fail">

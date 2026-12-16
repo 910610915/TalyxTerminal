@@ -128,6 +128,21 @@ class ChannelSecrets:
         self.secrets.write("platform", ref, None)
 
 
+_SCHEMA_SQL = """
+    CREATE TABLE IF NOT EXISTS channels (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, enabled INTEGER NOT NULL,
+        revision INTEGER NOT NULL, settings TEXT NOT NULL, secret_ref TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS notifications (
+        producer TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
+        PRIMARY KEY(producer,id));
+    CREATE TABLE IF NOT EXISTS deliveries (
+        producer TEXT NOT NULL, notification_id TEXT NOT NULL, channel_id TEXT NOT NULL,
+        channel_revision INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT, truncated INTEGER NOT NULL,
+        PRIMARY KEY(producer,notification_id,channel_id));
+"""
+
+
 class NotificationService:
     """The database and the credential store are reached on one thread of their own, never on the event loop."""
 
@@ -138,20 +153,7 @@ class NotificationService:
         self._sender_accepts_headers = _sender_accepts_headers(sender)
         self.db = sqlite3.connect(self.root / "notifications.sqlite", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript("""
-            PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS channels (
-                id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, enabled INTEGER NOT NULL,
-                revision INTEGER NOT NULL, settings TEXT NOT NULL, secret_ref TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS notifications (
-                producer TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
-                PRIMARY KEY(producer,id));
-            CREATE TABLE IF NOT EXISTS deliveries (
-                producer TEXT NOT NULL, notification_id TEXT NOT NULL, channel_id TEXT NOT NULL,
-                channel_revision INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL,
-                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT, truncated INTEGER NOT NULL,
-                PRIMARY KEY(producer,notification_id,channel_id));
-        """)
+        self.db.executescript("PRAGMA journal_mode=WAL;\n" + _SCHEMA_SQL)
         self.changed = asyncio.Event()      # a delivery is waiting to be sent
         self.progressed = asyncio.Event()   # a delivery's status changed
         self.thread = ThreadPoolExecutor(1, thread_name_prefix="notifications")
@@ -174,6 +176,48 @@ class NotificationService:
 
     async def read_delivery(self, producer, notification_id):
         return await self._io(self._read_delivery, producer, notification_id)
+
+    async def export_skeleton(self, dst: Path) -> None:
+        """Write a clean standalone SQLite DB with non-secret channel definitions only (no delivery history or secrets)."""
+        rows = await self._io(
+            lambda: [
+                (
+                    row["id"],
+                    row["kind"],
+                    row["name"],
+                    int(bool(row["enabled"])),
+                    int(row["revision"]),
+                    row["settings"],
+                    row["secret_ref"],
+                )
+                for row in self.db.execute("SELECT * FROM channels ORDER BY id")
+            ]
+        )
+
+        def _write() -> None:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            for target in (dst, *(Path(str(dst) + suffix) for suffix in ("-wal", "-shm", "-journal"))):
+                if target.exists():
+                    target.unlink()
+            conn = sqlite3.connect(str(dst))
+            try:
+                conn.executescript(_SCHEMA_SQL)
+                with conn:
+                    conn.executemany(
+                        "INSERT INTO channels (id, kind, name, enabled, revision, settings, secret_ref) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        rows,
+                    )
+                conn.execute("PRAGMA journal_mode=DELETE")
+                conn.commit()
+            finally:
+                conn.close()
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(str(dst) + suffix)
+                if sidecar.exists():
+                    sidecar.unlink()
+
+        await asyncio.to_thread(_write)
 
     def _channels(self):
         result = []
@@ -383,6 +427,8 @@ class NotificationService:
         self.worker = asyncio.create_task(self._run(), name="notification-delivery")
 
     async def close(self):
+        if self.closed:
+            return
         self.closed = True
         if self.worker is not None:
             self.worker.cancel()

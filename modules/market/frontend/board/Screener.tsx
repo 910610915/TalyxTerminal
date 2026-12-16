@@ -38,13 +38,14 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
   const [retryingSources, setRetryingSources] = useState(false);
   const [activeId, setActiveId] = useState<string>(() => {
     if (selectedId) return selectedId;
+    if (initialMode === "script") return "draft:script";
     if (list === "limit") return "preset:cn_limit_up";
     if (list === "yest") return "preset:cn_yesterday_limit_up";
     if (list === "margin") return "preset:cn_margin_net_buy";
     return "preset:cn_gainers";
   });
   const [savedRevision, setSavedRevision] = useState<number | null>(null);
-  const [title, setTitle] = useState<string>(t("A-shares gainers"));
+  const [title, setTitle] = useState<string>(() => (initialMode === "script" && !selectedId ? t("New screen script") : t("A-shares gainers")));
   const [mode, setMode] = useState<ScreenMode>(initialMode);
   const [marketScope, setMarketScope] = useState<string>("CN");
   const [scopeObj, setScopeObj] = useState<Record<string, unknown>>({ kind: "market", market: "CN" });

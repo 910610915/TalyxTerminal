@@ -1,58 +1,59 @@
-import { ReviewRunButton } from "../shared/ReviewRunButton";
-/* A strategy's page: one row on top (name, data, Run), the settings column (the code's own, then the platform's), Work or Results in the middle, the code area beside, and
-   under Work the runs, the trades or the portfolio's tables and the log. The state of every run comes from the backend; what the page keeps is what the user is looking at. */
-import { RunActivity } from "../RunActivity";
+import { usePanelBack } from "@talyx/sdk";
+import { DraftError } from "../shared/DraftError";
+import { useProjection } from "../shared/projection";
+import { usePanes } from "../shared/panes";
+import { DraftFields, draftFailureMessage, useDraft } from "../shared/draft";
+import { useHistory } from "../shared/history";
 import { t } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { TxButton, TxCompare, TxFailure, TxRunPicker, TxSkeleton, TxTag, TxIcon, TxIconButton, TxMenu, TxRunButton, TxRunProgress, TxSegmented, useTxToast, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
-import { DataSettingsChip, historyBoundary, type HistoryBoundary } from "../DataSettings";
-import { ContractError } from "@talyx/sdk";
+import {
+  ContractError, TxButton, TxDialog, TxFailure, TxIcon, TxInput, TxSegmented, TxSkeleton, useTxToast,
+  type ModuleContext, type TxMenuItem,
+} from "@talyx/sdk";
+import { TxCompare, TxRunButton, TxRunPicker, TxRunProgress } from "../ui";
+import {
+  DraftDiffBadge, WorkbenchHead, dataDiffEntries, refDiffEntries, reviewName, useRunCompletion, useRunIdentity, useRunRestore,
+  type DiffEntry,
+} from "../shared/Workbench";
+import { DataSettingsChip, dateCaption, type DataPanel, historyBoundary, type HistoryBoundary } from "../DataSettings";
 import { FirstRun, NoResultsYet, type FirstLine } from "../shared/FirstRun";
-import { dataReady, openCommonCode, periodText, plain, universeText, useEvent, useThrottled, type Api, type DataDefaults, type LibraryItemSummary, type ObjectDetail, type ParamValue } from "../objects";
-import type { ShellState } from "../QuantShell";
 import { CodeArea, type CodeMark, fileUri } from "../shared/CodeArea";
-import { elapsed, mdy, when } from "../factor/format";
-import { strategyApi, usable, isActive, FETCH_STEPS, type StrategyRun, type ResultsView as ResultsData, type RunSettings, type RunSettingsView, type RunView, type StrategyRunRow, type InputCard, type Trade } from "./api";
+import { RunPrice } from "../shared/RunPrice";
+import { restoreNotice } from "../shared/restored";
+import { elapsed, when } from "../shared/format";
+import {
+  dataReady, openCommonCode, pathUri, runStageText, plain, symbolEntryDisplay, universeText,
+  type Api, type DataDefaults, type LibraryItemSummary, type ObjectDetail, type ParamValue,
+} from "../objects";
+import { createClient as developerClient } from "../../../developer/public/ts/types";
+import type { ShellState } from "../QuantShell";
+import {
+  isActive, strategyApi, usable,
+  type ByYearResult, type CostSensitivityResult, type MonteCarloResult, type RunSettings,
+  type RunSettingsView, type StrategyApi, type StrategyRunRow, type Trade,
+} from "./api";
 import { FailedBlock, FailureLocals } from "./FailedBlock";
 import { Holdings } from "./Holdings";
 import { LogList } from "./LogList";
 import { MultiChart } from "./MultiChart";
-import { RunPrice } from "../shared/RunPrice";
-import { restoreNotice } from "../shared/restored";
-import { ResultsView, dataToText } from "./Results";
-import { SettingsColumn, differing } from "./Settings";
+import { ResultsView, dataToText, type Stretch } from "./Results";
+import { RunsDock } from "./RunsDock";
+import { SettingsColumn, differing, BENCHMARKS, paramLabel } from "./Settings";
 import { TradesTable } from "./TradesTable";
-import { ChecksStrip, KeyNumbersRow, LiveRun, RunsView } from "./Work";
-import { DataNotes } from "../shared/DataNotes";
-import { HeldView } from "./validation/HeldView";
-import { ValidationPane } from "./validation/Pane";
+import { KeyNumbersRow } from "./Work";
+import type { SweepCase } from "./validation/types";
 import { validationApi } from "./validation/api";
+import { ValidationPane } from "./validation/Pane";
 import { useValidation, WALK_DEFAULT, type WalkSettings } from "./validation/useValidation";
-import "../factor/factor.css";
 import "./validation/validation.css";
-import { at, route } from "../types";
 import "./strategy.css";
 
-/** The stored run settings with a patch put in (a group is merged, null removes a value). */
 const UNIT_MS: Record<string, number> = {m: 60_000, h: 3_600_000, d: 86_400_000, w: 7 * 86_400_000};
-/** One bar of a timeframe ("15m", "1d"); an order picked in Results finds its trade within a bar of its time. */
 const barMs = (timeframe: string): number => {
   const found = /^(\d+)([mhdw])$/.exec(timeframe);
-  return found ? Number(found[1]) * UNIT_MS[found[2]] : 3_600_000;
+  return found ? Number(found[1]) * UNIT_MS[found[2]] : 86_400_000;
 };
-/** The button that lets one block fill the work area, and gives the room back. */
-function MaxButton({id, maxed, onMax}: {id: string; maxed: string | null; onMax(id: string | null): void}) {
-  return <TxIconButton size="sm" label={maxed === id ? t("Restore") : t("Fill the work area")} icon={maxed === id ? "restore" : "maximize"} onClick={() => onMax(maxed === id ? null : id)} />;
-}
 
-const INSTRUMENT_TYPES: Record<string, () => string> = {
-  perpetual: () => t("perpetual"),
-  spot: () => t("spot"),
-  cfd: () => t("CFD"),
-  stock: () => t("stock"),
-  equity: () => t("stock"),
-  future: () => t.c("instrument kind", "future"),
-};
 function timeframeLabel(tf: string | undefined): string {
   if (!tf) return "";
   const m = /^(\d+)([mhdw])$/i.exec(tf);
@@ -78,478 +79,1147 @@ export function mergeRun(stored: Record<string, any>, patch: Record<string, any>
   }
   return out;
 }
-/** What the head's run button says, and what a progress bar shows: the stage, how far the simulation is, how many trades so far. */
-/** A walk-forward, or a sweep with no combination picked, has no Results of its own: each window or combination is a run of its own. */
-export const noOwnResults = (run: StrategyRun | null) => run !== null && (run.kind === "sweep" || run.kind === "walk") && run.shownRunId === run.id;
 
-const WORDS: Record<string, string> = {code: t("Saving the code"), data: t("Fetching prices"), environment: t("Preparing the environment"), backtest: t("Backtesting"), run: t("Backtesting"), sweep: t("Running the combinations"), walk: t("Walking forward")};
-
-export function progressText(run: RunView["run"] | null): {stage: string; count?: string; value: number | null} {
-  if (run === null) return {stage: t("Starting"), value: null};
-  const words = WORDS;
-  const progress = run.progress;
-  const fetching = progress?.fetch && (progress.stage ?? run.stage) === "data" ? progress.fetch : null;
-  if (fetching) {
-    // While the data is fetched: which step, how many names of all, and the names left out so far (Market refused them or has no prices).
-    const left = fetching.leftOut.length ? t("{count} left out: {names}{more}", { count: fetching.leftOut.length, names: fetching.leftOut.slice(0, 3).join(", "), more: fetching.leftOut.length > 3 ? ", …" : "" }) : undefined;
-    if (fetching.waitingFor) {
-              const stage = fetching.waitingUntil == null ? t("Waiting for {source}", { source: fetching.waitingFor })
-          : t("Waiting for {source} until {time} UTC", { source: fetching.waitingFor, time: new Date(Number(BigInt(fetching.waitingUntil) / 1_000_000n)).toISOString().slice(11, 16) });
-      return {stage, count: left, value: null};
-    }
-    const step = fetching.message || FETCH_STEPS[fetching.step];
-    return {stage: fetching.total ? t("{step}: {done} of {total}", { step, done: fetching.done, total: fetching.total }) : step, count: left, value: fetching.total ? fetching.done / fetching.total : null};
+/** The public API merges nested keys. Send removals explicitly when clearing an override. */
+function runPatch(base: Record<string, any>, next: Record<string, any>): Record<string, any> {
+  const patch = {...next};
+  for (const [key, value] of Object.entries(base)) {
+    if (!(key in next)) patch[key] = null;
+    else if (value && typeof value === "object" && next[key]) patch[key] = runPatch(value, next[key]);
   }
-  if (progress && run.state === "running" && progress.simulatedTo) return {stage: t("Backtesting to {simulatedTo}", { simulatedTo: mdy(progress.simulatedTo) }), count: t("{count} trades", { count: progress.tradesSoFar }), value: progress.value};
-  return {stage: words[run.stage ?? ""] ?? words[run.message ?? ""] ?? t("Starting"), value: null};
+  return patch;
 }
 
-/** The head while another run is shown: what the going run's row says (its step, and for a sweep how many combinations are done), not "Starting" throughout. */
-export function rowProgress(row: StrategyRunRow | null): {stage: string; count?: string; value: number | null} {
-  if (row === null) return progressText(null);
-  const stage = WORDS[row.stage ?? ""] ?? t("Starting");
-  return row.sweep && row.stage !== "data" && row.stage !== "environment" && row.stage !== "code"
-    ? {stage, count: t("{done} of {total}", { done: row.sweep.done, total: row.sweep.total }), value: row.sweep.total ? row.sweep.done / row.sweep.total : null} : {stage, value: null};
-}
-
-export function StrategyPage({ctx, api, detail, onDetail, state, update, title, menu, onOpenObject}: {
-  ctx: ModuleContext; api: Api; detail: ObjectDetail; onDetail(detail: ObjectDetail): void; state: ShellState; update(patch: Partial<ShellState>): void;
-  title: ReactNode; menu: TxMenuItem[]; onLibrary(versionId: string): void; onOpenObject(id: string): void;
-}) {
-  const sapi = useMemo(() => strategyApi(ctx), [ctx]);
-  const toast = useTxToast();
-  const [error, setError] = useState<string | null>(null);
-  const fail = (reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason));
-  const data = detail.settings.data;
-  // what a run trades decides its account, exchange and costs, so run settings wait for the data (not a crypto account before an index is chosen).
-  const dataChosen = Boolean((data as {index?: unknown}).index || (data as {list?: unknown}).list || ((data as {symbols?: unknown[]}).symbols ?? []).length);
-  const pageView = state.strategyView === "results" ? "results" : "work";
-
-  // ---------------------------------------------------------------- runs: the list polled by change, the selected one's view
-  const [runs, setRuns] = useState<StrategyRunRow[] | null>(null);
-  const since = useRef<number | undefined>(undefined);
-  const loading = useRef<Promise<void> | null>(null), again = useRef(false);
-  const loadRuns = useCallback((full = false): Promise<void> => {
-    if (loading.current) {again.current = true; return loading.current;}
-    const go = async () => {
-      const page = await sapi.runs(detail.id, full ? undefined : since.current);
-      since.current = page.now - 2000;
-      setRuns(current => {
-        if (page.complete || current === null) return page.items;
-        const byId = new Map(current.map(item => [item.id, item]));
-        for (const item of page.items) byId.set(item.id, item);
-        return [...byId.values()].sort((a, b) => b.number - a.number);
-      });
-    };
-    loading.current = go().catch(fail).finally(() => {loading.current = null; if (again.current) {again.current = false; void loadRuns();}});
-    return loading.current;
-  }, [sapi, detail.id]);
-  useEffect(() => {since.current = undefined; setRuns(null); void loadRuns(true);}, [detail.id]);
-  // A running run reports several times a second: the list is read once a second at most. What the user does reads at once.
-  const runsChanged = useThrottled(() => void loadRuns());
-  useEvent(ctx, "quant.object_run_changed", payload => {if ((payload as {objectId?: string}).objectId === detail.id) runsChanged();}, () => void loadRuns(true));
-  const list = runs ?? [];
-  const selected = list.find(item => item.id === state.runId) ?? list[0] ?? null;
-  const active = list.find(isActive) ?? null;
-  const [ticked, setTicked] = useState<Set<string>>(new Set());
-  const [chosen, setChosen] = useState<string[] | null>(null);  // the runs picked in the Compare menu (up to three); an empty list asks for no comparison
-  const previous = selected === null ? null : list.find(item => item.number < selected.number && usable(item)) ?? null;
-  const pickedIds = chosen !== null ? chosen : ticked.size ? [...ticked] : previous ? [previous.id] : [];
-  const comparedRuns = pickedIds.slice(0, 3).map(id => list.find(item => item.id === id && usable(item))).filter((item): item is NonNullable<typeof item> => Boolean(item) && item?.id !== selected?.id);
-  const compared = comparedRuns[0] ?? null;
-  const [view, setView] = useState<RunView | null>(null);
-  const vs = usable(selected) && comparedRuns.length ? comparedRuns.map(item => item.id).join(",") : undefined;
-  // A sweep, walk-forward or cost rerun that ends changes the shown run's checks (its row kept offering "Rerun at 2× costs" until a reload): read it again then.
-  const ended = list.reduce((count, item) => count + (isActive(item) ? 0 : 1), 0);
-  useEffect(() => {
-    let live = true;
-    if (selected === null) {setView(null); return;}
-    // A run that is going shows its progress: read again a second after the last answer, never two reads at once.
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const read = (): Promise<void> => sapi.run(selected.id, vs).then(value => {if (live) setView(value);}, fail)
-      .finally(() => {if (live && isActive(selected)) timer = setTimeout(() => void read(), 1000);});
-    void read();
-    return () => {live = false; if (timer) clearTimeout(timer);};
-  }, [selected?.id, selected?.state, vs, ended]);
-  const run = view !== null && view.run.id === selected?.id ? view.run : null;
-  const ownless = noOwnResults(run);
-  const work = view !== null && view.run.id === selected?.id ? view.work : null;
-
-  // ---------------------------------------------------------------- the platform's settings, as they stand and as edited
-  const [settings, setSettings] = useState<RunSettingsView | null>(null);
-  const settingsKey = JSON.stringify([detail.settings.data, detail.settings.account]);
-  const loadSettings = () => sapi.runSettings(detail.id).then(setSettings, fail);
-  useEffect(() => {void loadSettings();}, [detail.id, settingsKey]);
-  const saving = useRef<{timer: ReturnType<typeof setTimeout>; save(): void} | null>(null);
-  const [stored, setStored] = useState<Record<string, any>>({});
-  useEffect(() => setStored(settings?.stored ?? {}), [settings?.stored && JSON.stringify(settings.stored)]);
-  const edit = (patch: Record<string, unknown>) => {
-    const next = mergeRun(stored, patch);
-    setStored(next);
-    setSettings(current => current === null ? current : {...current, effective: mergeEffective(current.effective, patch)});
-    if (saving.current) clearTimeout(saving.current.timer);
-    const save = () => {saving.current = null; void api.settings(detail.id, {run: next}).then(onDetail, fail).then(loadSettings);};
-    saving.current = {timer: setTimeout(save, 500), save};
-  };
-  const savingParam = useRef<{timer: ReturnType<typeof setTimeout>; save(): void} | null>(null);
-  useEffect(() => () => {saving.current?.save(); savingParam.current?.save();}, []);
-  const [params, setParams] = useState<Record<string, ParamValue>>({...detail.settings.params});
-  const paramsKey = JSON.stringify(detail.settings.params);
-  useEffect(() => {if (!savingParam.current) setParams({...detail.settings.params});}, [detail.id, detail.version, paramsKey]);
-  const editParam = (name: string, value: ParamValue) => {
-    const next = {...params, [name]: value};
-    setParams(next);
-    if (savingParam.current) clearTimeout(savingParam.current.timer);
-    const save = () => {
-      savingParam.current = null;
-      void api.settings(detail.id, {params: Object.fromEntries(Object.entries(next).filter(([key]) => detail.parameters.some(item => item.name === key)))}).then(onDetail, fail);
-    };
-    savingParam.current = {timer: setTimeout(save, 300), save};
-  };
-  const base = run;
-  const changed = useMemo(() => {
-    if (settings === null || base === null) return new Set<string>();
-    // A run still preparing its data does not know what it trades, so its run settings are the defaults of another kind: nothing reads as changed yet.
-    const out = !["queued", "preparing"].includes(base.state) ? differing(settings.effective, base.settings.run) : new Set<string>();
-    if (settings.kind !== "cfd") out.delete("currency");
-    out.delete("exchange.maxLeverage"); out.delete("costs.feeSource");
-    const costs = (settings.effective as {costs?: Record<string, unknown>}).costs ?? {};
-    for (const key of Object.keys(costs)) if (costs[key] === null) out.delete(`costs.${key}`);  // left to Market: the run holds the number it came to
-    for (const item of detail.parameters) if (JSON.stringify(params[item.name] ?? item.default) !== JSON.stringify(base.settings.params[item.name] ?? item.default)) out.add(`param:${item.name}`);
-    return out;
-  }, [settings, base?.id, params, detail.parameters]);
-  const revert = () => {
-    if (base === null) return;
-    saving.current && clearTimeout(saving.current.timer);
-    saving.current = null;
-    savingParam.current && clearTimeout(savingParam.current.timer);
-    savingParam.current = null;
-    setParams({...base.settings.params});
-    void api.settings(detail.id, {run: stored_of(base.settings.run, settings), params: base.settings.params}).then(onDetail, fail).then(loadSettings);
-  };
-  const [inputs, setInputs] = useState<InputCard[]>([]);
-  const loadInputs = () => sapi.inputs(detail.id).then(found => setInputs(found.items), fail);  // a failed read says so
-  useEffect(() => {void loadInputs();}, [detail.id, settingsKey]);
-  const [library, setLibrary] = useState<LibraryItemSummary[] | null>(null);
-  const needsLibrary = detail.parameters.some(item => item.type === "library" || item.type === "pick");
-  useEffect(() => {if (needsLibrary) void api.library().then(value => setLibrary(value.items), fail);}, [needsLibrary]);
-
-  // ---------------------------------------------------------------- Results (read when they are on screen)
-  // Kept with what they were read for: going back to Results on the same run shows them at once, and another run's are never shown as this one's.
-  const [read, setRead] = useState<{key: string; runId: string; value: ResultsData | string} | null>(null);
-  const waitsForRun = selected !== null && (selected.kind === "sweep" || selected.kind === "walk") && run === null;  // only these need the run to know whose report to read
-  const resultsWanted = pageView === "results" && selected !== null && !ownless && !waitsForRun && (selected.state === "completed" || (selected.state === "cancelled" && work !== null));
-  const resultsKey = selected === null ? "" : `${selected.id}|${selected.state}|${vs ?? ""}|${ended}`;  // the Costs section fills from the reruns as they end
-  useEffect(() => {
-    let live = true;
-    if (!resultsWanted || (read?.key === resultsKey && typeof read.value !== "string")) return;
-    const runId = selected!.id;
-    void sapi.results(runId, undefined, comparedRuns.map(item => item.id)).then(value => {
-      if (live) setRead({key: resultsKey, runId, value});
-    }, reason => {
-      if (live) setRead({key: resultsKey, runId, value: reason instanceof Error ? reason.message : String(reason)});
-    });
-    return () => {live = false;};
-  }, [resultsWanted, resultsKey]);
-  const results = read !== null && read.runId === selected?.id && typeof read.value !== "string" ? read.value : null;
-  const readError = read?.key === resultsKey && typeof read.value === "string" ? read.value : null;
-  // While the next run's report is read, the one on screen stays (its own name over its own numbers), so the page neither collapses nor jumps.
-  const shownReport = useRef<{run: StrategyRun; results: ResultsData; picking?: {name: string; to: string | null}[]; multi: boolean} | null>(null);
-  if (run !== null && results !== null) shownReport.current = {run, results, picking: work?.usedToPick, multi: work?.kind === "multi"};
-  const held = resultsWanted && (run === null || results === null) && shownReport.current?.run.objectId === detail.id ? shownReport.current : null;
-  const report: {run: StrategyRun; results: ResultsData | null; picking?: {name: string; to: string | null}[]; multi: boolean} | null = held ?? (run === null ? null : {run, results, picking: work?.usedToPick, multi: work?.kind === "multi"});
-
-  // ---------------------------------------------------------------- the chart: the backend's equity figure; one symbol's run names its instrument
-  const single = work?.kind === "single";
-  const [trade, setTrade] = useState<Trade | null>(null);
-  useEffect(() => setTrade(null), [selected?.id]);
-  const pick = (next: Trade) => {setTrade({...next}); update({strategyTrade: next.id});};
-  // a trade or an order picked on Results opens Work on that trade: the chart moves to it, the trades table and the log follow.
-  // A trade the page asks for by its id or a moment: read from the run's trades, not kept with the run.
-  const findTrade = (runId: string, input: {id?: number; since?: number; until?: number}, match: (item: Trade) => boolean) =>
-    sapi.trades(runId, {...input, limit: 500}).then(page => page.rows.find(match) ?? null);
-  const toTrade = (next: Trade | null, tab?: "log") => {
-    if (next !== null) setTrade(next);
-    update({strategyView: undefined, strategyDrawdown: undefined, strategyTab: tab, ...(next !== null ? {strategyTrade: next.id} : {})});
-  };
-
-  // ---------------------------------------------------------------- the head
-  const [defaults, setDefaults] = useState<{value: DataDefaults | null; error: string | null; boundary: HistoryBoundary | null}>({value: null, error: null, boundary: null});
-  useEffect(() => {
-    let live = true;
-    if (!dataReady(data) || (!(data.symbols ?? []).length && !data.index && !data.list)) {setDefaults({value: null, error: null, boundary: null}); return;}
-    void api.defaults(detail.id).then(value => {if (live) setDefaults({value, error: null, boundary: null});}, reason => {
-      if (live) setDefaults({value: null, error: reason instanceof Error ? reason.message : String(reason), boundary: reason instanceof ContractError ? historyBoundary(reason.code, reason.value.details) : null});
-    });
-    return () => {live = false;};
-  }, [detail.id, settingsKey]);
-  const [dataOpen, setDataOpen] = useState(false);
-  const [codeDirty, setCodeDirty] = useState(false);
-  useEffect(() => setCodeDirty(false), [detail.id]);
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {if (active === null) return; setNow(Date.now()); const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer);}, [active?.id]);
-  const start = async () => {
-    if (!dataReady(data)) {setDataOpen(true); return;}
-    setError(null);
-    if (saving.current) {clearTimeout(saving.current.timer); saving.current.save();}
-    if (savingParam.current) {clearTimeout(savingParam.current.timer); savingParam.current.save();}
-    const row = await sapi.start(detail.id);
-    update({runId: row.id, strategyView: undefined});
-    await loadRuns();
-  };
-  const sapi_use_and_run = async (sweepId: string, index: number) => {
-    await validationApi(ctx).use(sweepId, index);
-    setRanges({});
-    const refreshed = await api.read(detail.id);
-    onDetail(refreshed);
-    setParams({...refreshed.settings.params});
-    await start();
-  };
-  const blocked = !codeDirty && detail.errors.length > 0 ? t("Fix the code error shown next to the settings first") : null;
-  const progress = active !== null && run?.id === active.id ? progressText(run) : rowProgress(active);
-  const fetchStep = active?.stage === "data" && run?.id === active.id ? run.progress?.fetch?.step : undefined;
-  const fetchNext: Partial<Record<keyof typeof FETCH_STEPS, string>> = {
-    members: FETCH_STEPS.indexPrices, indexPrices: FETCH_STEPS.names, names: FETCH_STEPS.prices, prices: FETCH_STEPS.export,
-    export: FETCH_STEPS.terms, terms: FETCH_STEPS.coverage, coverage: FETCH_STEPS.inputs,
-    library: FETCH_STEPS.benchmark, benchmark: FETCH_STEPS.extras,
-  };
-  const goSection = (section: string) => update({strategyView: "results", strategyResults: section});
-  const [ranges, setRanges] = useState<Record<string, string>>({});
-  useEffect(() => setRanges({}), [detail.id]);
-  const [walkSettings, setWalkSettings] = useState<WalkSettings>(WALK_DEFAULT);
-  const staleForValidation = useMemo(() => {
-    if (codeDirty || changed.size > 0) return true;
-    if (!run) return false;
-    const runData = run.settings.data;
-    const sameSymbols = JSON.stringify((data.symbols ?? []).map(item => item.instrument.instrumentId)) === JSON.stringify((runData.symbols ?? []).map((item: any) => item?.instrument?.instrumentId ?? item));
-    const sameUntil = data.until === "latest" || data.until === runData.until;
-    return data.since !== runData.since || !sameUntil || data.timeframe !== runData.timeframe || !sameSymbols
-      || (data.list ?? null) !== ((runData as any).list ?? null) || JSON.stringify(data.index ?? null) !== JSON.stringify((runData as any).index ?? null);
-  }, [codeDirty, changed, run, data]);
-  const validation = useValidation({ctx, walkSettings, sweepSource: run?.of ?? null, objectId: detail.id, parameters: detail.parameters, ranges, selected: run, usable: usable(selected), stale: staleForValidation, currentData: data, backtestId: list.find(item => usable(item))?.id ?? null, update: update as (patch: Record<string, unknown>) => void,
-    reload: () => loadRuns(), fail, onClearError: () => setError(null), showResults: goSection});
-  const setRange = (name: string, text: string | null) => setRanges(current => {const next = {...current}; if (text === null) delete next[name]; else next[name] = text; return next;});
-
-  // ---------------------------------------------------------------- the code area
-  const root = detail.entryUri.slice(0, detail.entryUri.lastIndexOf("/"));
-  const codeShown = state.side === "code";
-  const [codeLine, setCodeLine] = useState<{line: number; request: string} | undefined>(undefined);
-  const goLine = (_file: string | null | undefined, line: number) => {update({side: "code"}); setCodeLine({line, request: `${Date.now()}`});};
-  const marks: CodeMark[] = run?.failure && run.failure.line && run.failure.file ? [{uri: fileUri(root, run.failure.file), line: run.failure.line, message: run.failure.error.split("\n")[0], title: t("Run #") + run.number}] : [];
-  const [dragging, setDragging] = useState<{height?: number; side?: number} | null>(null);
-  const side = dragging?.side ?? state.sideSize ?? .32, botHeight = dragging?.height ?? state.strategyHeight ?? null;
-  const mainBox = useRef<HTMLDivElement>(null);
-  const dragHeight = (event: React.PointerEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const box = mainBox.current!.getBoundingClientRect();
-    const target = event.currentTarget; target.setPointerCapture(event.pointerId);
-    let height: number | null = null;
-    const move = (next: PointerEvent) => {height = Math.round(Math.max(120, Math.min(box.height - 230, box.bottom - next.clientY))); setDragging({height});};
-    const up = () => {target.removeEventListener("pointermove", move); target.removeEventListener("pointerup", up); if (height !== null) update({strategyHeight: height}); setDragging(null);};
-    target.addEventListener("pointermove", move); target.addEventListener("pointerup", up);
-  };
-  const dragSide = (event: React.PointerEvent<HTMLDivElement>) => {
-    const box = (event.currentTarget.parentElement as HTMLElement).getBoundingClientRect();
-    const target = event.currentTarget; target.setPointerCapture(event.pointerId);
-    let size: number | null = null;
-    const move = (next: PointerEvent) => {size = Math.min(.6, Math.max(.22, (box.right - next.clientX) / box.width)); setDragging({side: size});};
-    const up = () => {target.removeEventListener("pointermove", move); target.removeEventListener("pointerup", up); if (size !== null) update({sideSize: size}); setDragging(null);};
-    target.addEventListener("pointermove", move); target.addEventListener("pointerup", up);
-  };
-
-  // ---------------------------------------------------------------- the bottom
-  const tab = state.strategyTab;
-  const [kinds, setKinds] = useState<string[]>([]);
-  const bottomTabs: {id: NonNullable<ShellState["strategyTab"]>; label: string; count?: number}[] = [{id: "rebalances", label: t("Rebalances")}, {id: "trades", label: t("Trades")}, {id: "holdings", label: t("Holdings")}, {id: "contributions", label: t("Contributors")}];
-  const runsTab = tab === "runs";
-  const shownTab = bottomTabs.some(item => item.id === tab) ? tab : "rebalances";
-  const [maxed, setMaxed] = useState<string | null>(null);
-  const runTimeframe = run?.settings.data.timeframe ?? data.timeframe ?? "1h";
-  const bar = barMs(runTimeframe);
-  const liveSymbols = (data.symbols ?? []).map(item => item.instrument as {displaySymbol?: string; symbol?: string; base?: string});
-  const liveName = liveSymbols.length === 1 ? liveSymbols[0].base ?? liveSymbols[0].displaySymbol ?? liveSymbols[0].symbol ?? "" : t("Equity");
-  const instrumentShort = work?.instrument?.symbol ?? liveName;
-  const liveKind = timeframeLabel(data.timeframe);
-  const liveBenchmark = liveSymbols.length === 1 ? t("{name} hold", { name: liveName }) : t("the market");
-  const rawType = work?.instrument?.type ?? "";
-  const typeLabel = rawType ? (INSTRUMENT_TYPES[rawType.toLowerCase()]?.() ?? rawType) : "";
-  const instrumentKind = [typeLabel, timeframeLabel(runTimeframe)].filter(Boolean).join(" · ");
-  const chartTitle = single ? <><h3>{instrumentShort}</h3><span className="fx-t3 qx-s11">{instrumentKind}</span></> : <><h3>{t("Equity and price")}</h3>{work?.multi && <span className="qx-cnt">{t("{rebalancesTotal} rebalances", { rebalancesTotal: work.multi.rebalancesTotal })}</span>}</>;
-  const chartTools = <>{work !== null && run !== null && run.failure === null && <ChecksStrip work={work} go={validation.onCheck} />}
-    <span className="tx-spacer" /><MaxButton id="chart" maxed={maxed} onMax={setMaxed} /></>;
-  const comparePicker = <TxCompare run={comparedRuns.length ? comparedRuns.map(item => `#${item.number}`).join(", ") : null} items={[
-    {id: "none", label: t("No comparison"), checked: comparedRuns.length === 0, onSelect: () => setChosen([])},
-    ...list.filter(item => usable(item) && item.id !== selected?.id).map(item => ({id: item.id, label: `#${item.number}`, detail: when(item.createdAt), checked: comparedRuns.some(other => other.id === item.id), disabled: comparedRuns.length >= 3 && !comparedRuns.some(other => other.id === item.id),
-      onSelect: () => setChosen(comparedRuns.some(other => other.id === item.id) ? comparedRuns.filter(other => other.id !== item.id).map(other => other.id) : [...comparedRuns.map(other => other.id), item.id])}))]} />;
-  const [restored, setRestored] = useState<{id: string; note: string} | null>(null);
-  const useVersion = async (id: string) => {
-    if (saving.current) { clearTimeout(saving.current.timer); saving.current = null; }
-    const next = await api.apply(id, detail.version);
-    setRanges({});
-    onDetail(next);
-    setParams({...next.settings.params});
-    await loadSettings();
-    const note = restoreNotice(next);
-    setRestored({id, note});
-  };
-  const menuItems: TxMenuItem[] = [
-    ...(selected && run?.id === selected.id && run.codeDigest && selected.state === "completed" && !selected.sweep ? [
-      {id: "rerun", label: t("Run with original settings"), onSelect: () => void sapi.start(detail.id, selected.id).then(next => {update({runId: next.id}); void loadRuns();}, fail)},
-      {id: "apply", label: t("Use this version"), onSelect: () => void useVersion(selected.id).catch(fail)}] : []),
-    {id: "common", label: t("Open common code"), icon: "folder", onSelect: () => void openCommonCode(ctx, api).catch(fail)}, ...menu];
-  const mainFigure = work?.figures?.equity;
-  const failedLine = run?.failure && run.failure.line && run.failure.file ? run.failure : null;
-  const codeStatus = <>{run?.environment?.python && <span>{t("Python {python}", { python: run.environment.python })}</span>}{run?.environment?.nautilus && <span>{t("Nautilus {nautilus}", { nautilus: run.environment.nautilus })}</span>}{failedLine ? <span className="attn" role="alert">{t("Line {line}: {error}", { line: failedLine.line ?? "", error: failedLine.error.split("\n")[0].split(":")[0] })}</span> : run ? <span>{t("Code of #{number}", { number: run.number })}</span> : null}
-    <span className="tx-spacer" /><span>{t("Ctrl+Enter runs")}</span></>;
-  const firstLines: FirstLine[] = [
-    {label: t("Names"), value: universeText(data, null) ?? t("Set data"), missing: universeText(data, null) === null, onClick: () => setDataOpen(true)},
-    {label: t("Bars"), value: liveKind || t("Set data"), missing: !liveKind, onClick: () => setDataOpen(true)},
-    {label: t("Period"), value: data.since && data.until ? <>{periodText(data.since, data.until)}{data.heldOutFrom && <span className="fx-t3">{t(", then held out")}</span>}</> : t("Set data"), missing: !(data.since && data.until), onClick: () => setDataOpen(true)},
-    {label: t("Code"), value: blocked ?? detail.entry, missing: blocked !== null, onClick: () => update({side: "code"})},
-  ];
-  return <div className="qx-page fx-page" onKeyDownCapture={event => {
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && blocked === null && !(selected && isActive(selected))) {event.preventDefault(); event.stopPropagation(); validation.run(() => void start().catch(fail));}
-  }}>
-    <div className="tx-panelhead fx-head">
-      {title}<span className="fx-kind">{t("Strategy")}</span>
-      <DataSettingsChip ctx={ctx} api={api} kind="strategy" alsoBuilt={settings?.alsoBuilt ?? null} data={data} defaults={defaults.value} defaultsError={defaults.error} boundary={defaults.boundary} open={dataOpen} onOpenChange={setDataOpen}
-        onSave={async next => onDetail(await api.settings(detail.id, {data: next}))} />
-      <span className="tx-spacer" />
-      {active !== null ? <TxRunProgress run={`#${active.number}`} stage={progress.stage} count={progress.count} value={progress.value} elapsed={elapsed((now - active.createdAt) / 1000)}
-        onStop={() => void sapi.cancel(active.id).then(() => loadRuns(), fail)} />
-        : <TxRunButton label={validation.label} kinds={validation.kinds} onRun={() => validation.run(() => void start().catch(fail))} onKind={validation.onKind} disabled={blocked !== null} title={blocked ?? t("Run backtest (Ctrl+Enter)")} />}
-      <TxSegmented label={t("Work or Results")} value={pageView} options={[{value: "work", label: t("Work")}, {value: "results", label: t("Results")}]} onChange={next => update({strategyView: next === "results" ? "results" : undefined})} />
-      <button type="button" className="tx-codetoggle" aria-pressed={codeShown} onClick={() => update({side: codeShown ? undefined : "code"})}><TxIcon name="code" /><span>{codeShown ? t("Hide code") : t("Show code")}</span></button>
-      <TxMenu label={t("Strategy actions")} align="end" items={menuItems} trigger={<TxIconButton label={t("Strategy actions")} icon="more" />} />
-    </div>
-    {active && progress && <RunActivity current={progress} next={(fetchStep && fetchNext[fetchStep]) ?? (active.state === "queued" || active.stage === "code" ? "prices" : active.stage === "data" ? "environment" : active.stage === "environment" ? "backtest" : "results")} />}
-    {restored?.note && restored.id === selected?.id && <div className="qx-note2" role="status">{restored.note}</div>}
-    {error && <div className="qx-page-error" role="alert"><span>{error}</span><TxButton size="sm" variant="quiet" onClick={() => setError(null)}>{t("Dismiss")}</TxButton></div>}
-    <div className="fx-desk">
-      <div className="fx-view">
-        {pageView === "results"
-            ? <div className="fx-main">{run !== null && run.failure !== null ? <FailedBlock run={run} onLine={goLine} onRetry={() => void api.retryRun(run.id).then(() => loadRuns(), fail)} />
-              : run !== null && selected?.state === "failed" ? <TxFailure title={t("The run failed.")} message={run.message ?? t("This run has no Results yet.")} />
-              : run !== null && (selected?.state === "cancelled" || selected?.state === "interrupted") && work === null ? <p className="fx-empty" role="status">{run.message ?? (run.state === "cancelled" ? t("Stopped before the backtest began") : t("Interrupted before the backtest began"))}</p>
-              : readError !== null && resultsWanted ? <TxFailure title={t("Could not read this run’s results")} message={readError} />
-              : report === null ? runs !== null && selected === null ? <NoResultsYet lines={firstLines} toWork={() => update({strategyView: undefined})} /> : <div className="fx-pad"><TxSkeleton width="40%" /></div>
-            : held === null && ownless ? <p className="fx-empty">{report.run.kind === "walk" ? t("Walk-forward #{number} has no Results of its own; its windows are on Work.", { number: report.run.number }) : t("Sweep #{number} has no Results of its own until one combination is picked on Work.", { number: report.run.number })}</p>
-            : <ResultsView api={sapi} run={report.run} pending={held !== null} parameters={detail.parameters} picking={report.picking} multi={report.multi} compare={usable(selected) ? comparePicker : undefined} onWork={() => update({strategyView: undefined})} picker={<TxRunPicker run={`#${report.run.number}`} items={list.filter(item => usable(item) || item.state === "failed").map(item => ({id: item.id, label: `#${item.number}`, detail: when(item.createdAt), checked: item.id === selected?.id, onSelect: () => update({runId: item.id})}))} />} view={report.results} section={state.strategyResults} onSection={id => update({strategyResults: id})}
-              onStar={() => void sapi.annotate(report.run.id, {starred: !report.run.starred}).then(() => loadRuns(), fail)}
-              onNotebook={() => void route<{notebookId: string}>(ctx, "POST", at`/runs/${report.run.id}/notebook`).then(opened => onOpenObject(opened.notebookId), fail)} onOrder={order => void findTrade(report.run.id, {since: order.time - bar, until: order.time + bar}, item => item.instrument === order.instrument).then(found => toTrade(found, "log"), fail)}
-              onTrade={id => void findTrade(report.run.id, {id}, () => true).then(found => toTrade(found), fail)} onCapacity={() => validation.onKind("costs")} onDrawdown={span => update({strategyView: undefined, strategyDrawdown: span, strategyTrade: undefined, strategyTab: work?.kind === "multi" ? "rebalances" as const : undefined})}
-              onUse={() => void useVersion(report.run.id).catch(fail)} />}</div>
-          : <>
-            <SettingsColumn signalRun={(detail.settings as {signalRun?: {param: string; model: string; number: number; kind?: string}}).signalRun ?? null} entry={detail.entry} since={data.since} view={dataChosen ? settings : null} parameters={detail.parameters} errors={detail.errors} params={params} library={library} base={base} changed={changed} inputs={inputs}
-              riskFreeMean={work?.riskFree.meanPct} onParam={editParam} onRun={edit} onRevert={revert} onLine={(file, line) => goLine(file, line)}
-              ranges={ranges} rangeErrors={validation.plan.errors} combinations={validation.plan.total} onRange={setRange} heldMissing={validation.heldMissing} walk={walkSettings} onWalk={patch => setWalkSettings(current => ({...current, ...patch}))}
-              onSwitch={(name, versionId) => void sapi.switchInput(detail.id, name, versionId).then(found => {setInputs(found.items); toast({title: found.notComparable ? t("Switched; results won't compare with earlier runs") : t("Switched back")});}, fail)}
-              onOpenRun={runId => update({runId})} />
-            <div className="fx-main qx-wmain" ref={mainBox}>
-              <div className="qx-lhead" role="tablist">
-                <button type="button" role="tab" className="qx-ltab" aria-selected={!runsTab} onClick={() => update({strategyTab: undefined})}>{t.c("run record", "Run")}{selected && <b>#{selected.number}</b>}</button>
-                <button type="button" role="tab" className="qx-ltab" aria-selected={runsTab} onClick={() => update({strategyTab: "runs"})}>{t("Runs")}<span className="qx-cnt">{list.length}</span></button>
-                {!runsTab && selected && run && <>
-                  <span className="qx-sep" />
-                  <span className="qx-x5">{when(selected.createdAt)}</span>
-                  <span className="fx-t3 qx-per" title={run.dataTo ? t("Data to {dataTo}", { dataTo: dataToText(run.dataTo) }) : undefined}>{dataToText(run.settings.data.since)} – {dataToText(run.settings.data.until)}</span>
-                  {run.seconds ? <span className="fx-t3 qx-x5">{t("ran {seconds}", { seconds: elapsed(run.seconds) })}</span> : null}
-                  {work !== null && <DataNotes notes={work.dataNotes ?? []} />}
-                  {selected.kind !== "backtest" && <TxTag tone="muted">{selected.kind === "sweep" ? t("Sweep") : selected.kind === "walk" ? t("Walk-forward") : t("Held-out")}</TxTag>}{selected.state === "failed" && <TxTag tone="fix">{t("Failed")}</TxTag>}{(selected.state === "cancelled" || selected.state === "interrupted") && <TxTag tone="muted">{t("Stopped")}</TxTag>}
-                  {usable(selected) && comparePicker}
-                  <span className="tx-spacer" />
-                  {/* The work tab also shows parameter sweeps and walk-forward reports. */}
-                  <ReviewRunButton runId={selected.id} state={selected.state} />
-                  {selected.state === "completed" && !ownless && <TxButton size="sm" variant="quiet" onClick={() => update({strategyView: "results"})}>{t("Results")}<TxIcon name="chevron" /></TxButton>}
-                </>}
-              </div>
-              {runsTab ? <div className="qx-runsfull"><RunsView runs={list} parameters={detail.parameters} selected={selected?.id ?? null} compared={usable(selected) ? compared?.id ?? null : null} ticked={ticked}
-                onSelect={id => update({runId: id})} onOpen={id => update({runId: id, strategyTab: undefined})} onTick={(id, on) => setTicked(current => {const next = new Set(current); if (on) next.add(id); else next.delete(id); return next;})} /></div>
-              : selected === null ? runs === null ? <div className="fx-pad"><TxSkeleton width="40%" /></div> : <FirstRun lines={firstLines} />
-              : <>
-                {run !== null && run.failure !== null ? <FailedBlock run={run} onLine={goLine} onRetry={() => void api.retryRun(run.id).then(() => loadRuns(), fail)} />
-                  : run !== null && (run.kind === "sweep" || run.kind === "walk") ? (run.notes.length > 0 ? <div className="qx-notes" role="status">{run.notes.map((note, index) => <span key={index}>{note}</span>)}</div> : null)
-                  : work !== null ? <KeyNumbersRow work={work} go={goSection} />
-                  : run !== null && isActive(selected) && run.state === "running" && run.kind === "backtest" ? <LiveRun run={run.progress} name={liveName} kind={liveKind} benchmark={liveBenchmark} />
-                  : run !== null && isActive(selected) ? <div className="fx-empty" role="status"><TxIcon name="refresh" />{progress.stage}{progress.count ? ` · ${progress.count}` : ""}</div>
-                  : run !== null && run.state === "completed" ? <p className="fx-empty">{run.notes[0] ?? t("This run has no report")}</p>
-                  : run === null ? <div className="fx-pad"><TxSkeleton width="40%" /></div>
-                  : <p className="fx-empty" role="status">{run.message ?? (run.state === "cancelled" ? t("Stopped before the backtest began") : t("Interrupted before the backtest began"))}</p>}
-                {run !== null && (run.kind === "sweep" || run.kind === "walk")
-                  ? <ValidationPane ctx={ctx} runId={run.id} state={run.state} kind={run.kind} sourceNumber={list.find(item => item.id === run.of)?.number ?? null} onError={fail}
-                    onUsed={() => {setRanges({}); toast({title: t("Values written to the settings")}); void api.read(detail.id).then(refreshed => {onDetail(refreshed); setParams({...refreshed.settings.params});}, fail);}}
-                    onRunValues={(sweepId, index) => void sapi_use_and_run(sweepId, index)}
-                    onWiden={(axis, end) => {
-                      // The range the sweep ran, one more step past the end the best value sat on; the sweep is then one Run away.
-                      const values = axis.values.map(Number).sort((a, b) => a - b);
-                      const step = values.length > 1 ? (end === "largest" ? values[values.length - 1] - values[values.length - 2] : values[1] - values[0]) : Math.abs(values[0]) / 2 || 1;
-                      const next = end === "largest" ? values[values.length - 1] + step : values[0] - step;
-                      const wider = (end === "largest" ? [...values, next] : [next, ...values]).map(value => String(Math.round(value * 1e6) / 1e6)).join(", ");
-                      if (!axis.name.startsWith("@")) setRange(axis.name, wider);
-                    }} />
-                : work !== null && <>
-                  <div className="qx-upper" data-max={maxed ?? undefined} style={botHeight !== null ? {flex: `1 1 auto`} : undefined}>
-                    {work.heldOut ? <div className="qx-blk qx-chartblk"><HeldView number={run?.number ?? 0} of={work.heldOut.of ?? 0} figure={work.heldOut.figure} rows={work.heldOut.rows.map(([name, inSample, heldOut]) => ({name, inSample, heldOut}))} /></div> :
-                    <div className="qx-blk qx-chartblk">
-                      {selected.state === "completed"
-                        ? <div className="qx-mainchart"><RunPrice key={selected.id} runId={selected.id} compareTo={vs} trade={trade} portfolio head={{className: "qx-bh", title: chartTitle, tools: chartTools}} /></div>
-                        : <><div className="qx-bh">{chartTitle}{chartTools}</div>
-                          <div className="qx-mainchart"><MultiChart figure={mainFigure} picking={work?.usedToPick} /></div></>}
-                    </div>}
-                    {run !== null && run.failure !== null && <div className="qx-blk qx-ckcol"><FailureLocals run={run} onNotebook={() => void route<{notebookId: string}>(ctx, "POST", at`/runs/${run.id}/notebook`).then(opened => onOpenObject(opened.notebookId), fail)} /></div>}
-                  </div>
-                  <div className="fx-hgut" role="separator" aria-label={t("Resize")} onPointerDown={dragHeight} onDoubleClick={() => update({strategyHeight: undefined})} />
-                  <div className="qx-lower" data-max={maxed ?? undefined} style={botHeight !== null ? {flex: `0 0 ${botHeight}px`} : undefined}>
-                    <div className="qx-lowleft">{single
-                      ? <TradesTable key={selected.id + ":" + selected.state} api={sapi} runId={selected.id} currency={work.currency} picked={trade?.id ?? state.strategyTrade ?? null} onPick={pick} during={state.strategyDrawdown ?? null} from={work.heldOut?.from ?? null} onClearDuring={() => update({strategyDrawdown: undefined})} extra={<MaxButton id="trades" maxed={maxed} onMax={setMaxed} />} />
-                      : <><div className="fx-btabs" role="tablist">{bottomTabs.map(item => <button key={item.id} type="button" role="tab" className="fx-tab" aria-selected={shownTab === item.id} onClick={() => update({strategyTab: item.id})}>
-                        {item.label}{item.count !== undefined && <span className="fx-cnt">{item.count}</span>}</button>)}</div>
-                        <div className="fx-bsc">{shownTab === "rebalances" ? <Holdings.Rebalances api={sapi} runId={selected.id} during={state.strategyDrawdown ?? null} onClearDuring={() => update({strategyDrawdown: undefined})} />
-                          : shownTab === "trades" ? <TradesTable api={sapi} runId={selected.id} currency={work.currency} picked={trade?.id ?? null} onPick={pick} during={state.strategyDrawdown ?? null} from={work.heldOut?.from ?? null} onClearDuring={() => update({strategyDrawdown: undefined})} />
-                          : shownTab === "holdings" ? <Holdings.Positions work={work} />
-                          : shownTab === "contributions" && work.multi ? <Holdings.Contributions rows={work.multi.byInstrument} currency={work.currency} /> : null}</div></>}</div>
-                    <div className="qx-botlog"><LogList api={sapi} runId={selected.id} from={work.heldOut?.from ?? null} trade={trade?.id ?? state.strategyTrade ?? null} kinds={kinds} onKinds={setKinds} onTrade={id => update({strategyTrade: id})} extra={<MaxButton id="log" maxed={maxed} onMax={setMaxed} />} /></div>
-                  </div>
-                </>}
-              </>}
-            </div></>}
-      </div>
-      {codeShown && <div className="fx-vsplit" role="separator" aria-label={t("Resize the code")} onPointerDown={dragSide} />}
-      {codeShown && <section className="fx-code" aria-label={t("Code")} style={{width: `calc(${side * 100}% + ${state.strategyTree ? 150 : 0}px)`}}>
-        <CodeArea status={codeStatus} ctx={ctx} projectId={detail.developer?.projectId ?? null} rootUri={root} treeTitle={detail.name} entryUri={detail.entryUri} marks={marks} line={codeLine?.line} request={codeLine?.request}
-          tree={state.strategyTree === true} onTree={open => update({strategyTree: open})} onHide={() => update({side: undefined})}
-          onOpenDeveloper={() => void ctx.platform.panels.openTarget({module: "developer", panelType: "main", objectId: `file:${detail.entryUri}`}).catch(fail)} onChanged={change => {setCodeDirty(change.dirty); if (!change.dirty) void api.read(detail.id).then(onDetail, fail);}} />
-      </section>}
-    </div>
-    {validation.confirms}
-  </div>;
-}
-
-/** A patch put into the effective settings as the column shows them while it saves. */
 function mergeEffective(effective: RunSettings, patch: Record<string, any>): RunSettings {
   const next: Record<string, any> = {...effective};
-  for (const [key, value] of Object.entries(patch)) next[key] = (key === "exchange" || key === "costs") && value ? {...(next[key] ?? {}), ...value} : value;
+  for (const [key, value] of Object.entries(patch)) {
+    next[key] = (key === "exchange" || key === "costs") && value ? {...(next[key] ?? {}), ...value} : value;
+  }
   return next as RunSettings;
 }
-/** A run's settings as the layer the object stores: only what differs from the defaults. */
-export function stored_of(run: RunSettings, view: RunSettingsView | null): Record<string, any> {
-  if (view === null) return run as unknown as Record<string, any>;
+
+export function stored_of(run: Partial<RunSettings>, view: RunSettingsView | null): Record<string, any> {
+  if (view === null) return run as Record<string, any>;
   const out: Record<string, any> = {};
-  for (const key of ["capital", "currency", "executionMode", "maxPosition", "fill", "shorting", "halted", "benchmark", "riskFree", "heldOutFrom", "limitThroughTicks", "accounts"] as const) {
-    if (key === "currency" && view.kind !== "cfd") continue;
-    if (key === "executionMode" && view.kind !== "cfd") continue;
-    if (JSON.stringify((run as any)[key]) !== JSON.stringify((view.defaults as any)[key]) && (run as any)[key] !== undefined && (run as any)[key] !== null) out[key] = (run as any)[key];
+  for (const key of ["capital", "currency", "maxPosition", "fill", "shorting", "benchmark", "riskFree", "limitThroughTicks"] as const) {
+    if (JSON.stringify((run as any)[key]) !== JSON.stringify((view.defaults as any)[key]) && (run as any)[key] !== undefined && (run as any)[key] !== null) {
+      out[key] = (run as any)[key];
+    }
   }
-  const marketFeeKeys = new Set(["feePct", "makerPct", "commissionBps"]);
-  const feeSetHere = (run as any)?.costs?.feeSource === "set here";
   for (const group of ["exchange", "costs"] as const) {
-    const part = Object.fromEntries(Object.entries((run as any)[group] ?? {}).filter(([name, value]) => {
-      if (name === "maxLeverage" || name === "feeSource" || value === null) return false;
-      if (group === "costs" && !feeSetHere && marketFeeKeys.has(name)) return false;
-      return JSON.stringify(value) !== JSON.stringify((view.defaults as any)[group]?.[name]);
-    }));
+    const part = Object.fromEntries(
+      Object.entries((run as any)[group] ?? {}).filter(([name, value]) => {
+        if (name === "maxLeverage" || name === "feeSource" || value === null) return false;
+        return JSON.stringify(value) !== JSON.stringify((view.defaults as any)[group]?.[name]);
+      }),
+    );
     if (Object.keys(part).length) out[group] = part;
   }
   return out;
 }
+
+const RUN_FIELD_LABELS: Record<string, string> = {
+  capital: t("Capital"),
+  currency: t("Currency"),
+  maxPosition: t("Position limit"),
+  fill: t("Fill at"),
+  shorting: t("Shorting"),
+  benchmark: t("Benchmark"),
+  "benchmark.kind": t("Benchmark"),
+  "benchmark.symbol": t("Benchmark symbol"),
+  riskFree: t("Risk-free rate"),
+  "riskFree.basis": t("Risk-free"),
+  "riskFree.pct": t("Risk-free rate"),
+  limitThroughTicks: t("Limit fill"),
+  "exchange.leverage": t("Leverage"),
+  "exchange.liquidation": t("Liquidation"),
+  "exchange.maintenancePct": t("Maintenance"),
+  "exchange.shortMaintenancePct": t("Short maintenance"),
+  "exchange.stopTrigger": t("Stop trigger"),
+  "costs.commissionBps": t("Commission"),
+  "costs.feePct": t("Taker fee"),
+  "costs.makerPct": t("Maker fee"),
+  "costs.halfSpreadBps": t("Half spread"),
+  "costs.halfSpreadAbs": t("Half spread"),
+  "costs.slippageBps": t("Slippage"),
+  "costs.impact": t("Price impact"),
+  "costs.volumeCapPct": t("Volume cap"),
+  "costs.funding": t("Funding"),
+  "costs.marginInterestPct": t("Margin interest"),
+  "costs.borrowPct": t("Borrow rate"),
+};
+
+function readRunPath(source: Record<string, any> | undefined, path: string): unknown {
+  if (!source) return undefined;
+  const parts = path.split(".");
+  let cur: any = source;
+  for (const part of parts) {
+    if (cur == null || typeof cur !== "object") return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+function formatRunFieldValue(path: string, value: unknown): string {
+  if (value == null) return "—";
+  if (typeof value === "boolean") return value ? t("On") : t("Off");
+  if (path === "maxPosition" && typeof value === "number") return `${Math.round(value * 100)}%`;
+  if (path === "fill") return value === "nextOpen" ? t("Next bar open") : t("Next bar close");
+  if (path === "shorting") return value === "allowed" ? t("Allowed") : t("Off");
+  if (path === "benchmark.kind" && typeof value === "string") {
+    return Object.hasOwn(BENCHMARKS, value) ? BENCHMARKS[value as keyof typeof BENCHMARKS].label() : value;
+  }
+  if (path === "benchmark" && typeof value === "object") {
+    const b = value as {kind?: string; symbol?: string};
+    return b.kind === "symbol" ? (b.symbol ?? t("Symbol")) : (b.kind && Object.hasOwn(BENCHMARKS, b.kind) ? BENCHMARKS[b.kind as keyof typeof BENCHMARKS].label() : String(b.kind ?? "—"));
+  }
+  if (path === "riskFree.basis" && typeof value === "string") {
+    return value === "zero" ? "0%" : value === "irx" ? t("T-bill") : t("Fixed");
+  }
+  if (path === "riskFree.pct" && typeof value === "number") return `${plain(value, 6)}%`;
+  if (path === "riskFree" && typeof value === "object") {
+    const r = value as {basis?: string; pct?: number};
+    return r.basis === "fixed" ? `${r.pct ?? 0}%` : r.basis === "zero" ? "0%" : t("T-bill");
+  }
+  if (typeof value === "number") return plain(value, 6);
+  if (typeof value === "object") return t("Setting changed");
+  return String(value);
+}
+
+export function StrategyPage({
+  ctx,
+  api,
+  detail,
+  onDetail,
+  state,
+  update,
+  title,
+  menu,
+  onLibrary,
+  onOpenObject,
+}: {
+  ctx: ModuleContext;
+  api: Api;
+  detail: ObjectDetail;
+  onDetail(detail: ObjectDetail): void;
+  state: ShellState;
+  update(patch: Partial<ShellState>): void;
+  title: ReactNode;
+  menu: TxMenuItem[];
+  onLibrary(versionId: string): void;
+  onOpenObject(id: string): void;
+}) {
+  const sapi: StrategyApi = useMemo(() => strategyApi(ctx), [ctx]);
+  const toast = useTxToast();
+  const [error, setError] = useState<string | null>(null);
+  const fail = useCallback((reason: unknown) => setError(draftFailureMessage(reason)), []);
+  const saved = useCallback((next: ObjectDetail) => {
+    setError(null);
+    onDetail(next);
+  }, [onDetail]);
+  const draft = useDraft(detail, api, saved, fail);
+
+  const data = detail.settings.data;
+  const pageView: "work" | "results" = state.view === "results" ? "results" : "work";
+
+  // ── Plan A 3-pane state: Setup (left), Code (right), Chart (fold), Runs (docked bottom) ──
+  const [chartOpen, setChartOpen] = useState(false);
+  const [equityOpen, setEquityOpen] = useState(true);
+  const [runsOpen, setRunsOpen] = useState(false);
+  usePanelBack(ctx, () => {
+    if (!runsOpen) return false;
+    setRunsOpen(false);
+    return true;
+  }, "section");
+  const [codeTree, setCodeTree] = useState(false);
+  const {deskRef, centerRef, dragging, setupWidth, codeRatio, runsHeight,
+    dragSetup, dragCode, dragRuns, overlay, setupOpen, codeOpen, showSetup, showCode} = usePanes(state, update);
+
+  const switchView = (next: "work" | "results") => {
+    update({view: next});
+  };
+
+  // ── Developer project registration for embedded CodeArea ──
+  const [devProjectId, setDevProjectId] = useState<string | null>(detail.developer?.projectId ?? null);
+  useEffect(() => {
+    setDevProjectId(detail.developer?.projectId ?? null);
+    if (!codeOpen || detail.developer?.projectId || !detail.directory) return;
+    let live = true;
+    void developerClient(ctx)["projects.open"]({directory: detail.directory, name: detail.name})
+      .then(opened => {if (live) setDevProjectId(opened.projectId);}, reason => {if (live) fail(reason);});
+    return () => {live = false;};
+  }, [ctx, codeOpen, detail.id, detail.directory, detail.name, detail.developer?.projectId]);
+
+  // ── Runs list & active run state ──
+  const [activeTask, setActiveTask] = useState<{taskId: string; stage: string; pct: number | null; startedAt: number} | null>(null);
+  const {runs, list, selected, compareRow, loadRuns} = useHistory(
+    ctx, detail.id, state, sapi.runs, usable, fail);
+  const activeRow = list.find(isActive) ?? null;
+
+  const activeCell = selected?.kind === "sweep" && selected.id === state.runId ? state.runCell ?? null : null;
+  const summary = useProjection(selected ? JSON.stringify([selected.id, selected.state, activeCell]) : "",
+    () => sapi.runSummary(selected!.id, activeCell), value => isActive(value));
+  const runSummary = summary.value;
+  const cellApi = useMemo(() => validationApi(ctx), [ctx]);
+  const [expanding, setExpanding] = useState<{runId: string; cell: number} | null>(null);
+  const [choosing, setChoosing] = useState<string | null>(null);
+  const [inspectingCell, setInspectingCell] = useState<{runId: string; cell: number} | null>(null);
+  useEffect(() => {
+    setInspectingCell(prev => (prev && prev.runId === selected?.id && prev.cell === activeCell ? prev : null));
+  }, [selected?.id, activeCell]);
+  const cellReport = useProjection(selected && activeCell != null ? JSON.stringify([selected.id, activeCell]) : "",
+    () => sapi.work(selected!.id, activeCell));
+  const preview = cellReport.value?.reportBuilt ? cellReport.value.work : null;
+  const generateCell = async (runId: string, cell: number) => {
+    if (expanding) return;
+    setExpanding({runId, cell});
+    try {
+      await cellApi.expandCell(runId, cell);
+      cellReport.load();
+    } catch (reason) { fail(reason); }
+    finally { setExpanding(null); }
+  };
+
+  const workRead = useProjection(runSummary?.state === "completed" &&
+    (runSummary.kind === "single" || runSummary.kind === "notebook_backtest") ? runSummary.id : "",
+    () => sapi.work(runSummary!.id));
+  const work = workRead.value?.reportBuilt ? workRead.value.work : null;
+  useEffect(() => {
+    if (summary.error || workRead.error) fail(summary.error ?? workRead.error);
+  }, [summary.error, workRead.error, fail]);
+  const run = runSummary && runSummary.id === selected?.id ? runSummary : null;
+  const axes = run?.sweepSummary?.axes as {name: string}[] | undefined;
+  const chosenParams = activeCell != null && axes && run
+    ? axes.map(axis => {
+      const parameter = detail.parameters.find(item => item.name === axis.name);
+      const value = run.settings.params[axis.name];
+      return (parameter ? paramLabel(parameter).label : axis.name) + " " + String(value);
+    }).join(" · ") : null;
+
+  // ── Data defaults & effective RunSettings ──
+  const [defaults, setDefaults] = useState<{value: DataDefaults | null; error: string | null; boundary: HistoryBoundary | null}>({value: null, error: null, boundary: null});
+  const dataKey = JSON.stringify(detail.settings.data);
+  useEffect(() => {
+    let live = true;
+    if (!dataReady(data)) {setDefaults({value: null, error: null, boundary: null}); return;}
+    setDefaults({value: null, error: null, boundary: null});
+    void api.defaults(detail.id).then(
+      value => {if (live) setDefaults({value, error: null, boundary: null});},
+      reason => {
+        if (live) {
+          setDefaults({
+            value: null,
+            error: reason instanceof Error ? reason.message : String(reason),
+            boundary: reason instanceof ContractError ? historyBoundary(reason.code, reason.value.details) : null,
+          });
+        }
+      },
+    );
+    return () => {live = false;};
+  }, [api, detail.id, dataKey]);
+
+  const [storedRun, setStoredRun] = useState<Record<string, any>>(detail.settings.run ?? {});
+  useEffect(() => { if (!draft.dirty) setStoredRun(detail.settings.run ?? {}); }, [detail, draft]);
+  const settingsView = useMemo<RunSettingsView | null>(() => {
+    const view = defaults.value?.strategy;
+    return view ? {...view, objectId: detail.id, stored: storedRun, effective: mergeEffective(view.defaults, storedRun)} : null;
+  }, [detail.id, defaults.value, storedRun]);
+
+  const editRun = (patch: Record<string, unknown>) => {
+    const next = mergeRun(storedRun, patch);
+    setStoredRun(next);
+    draft.change({run: runPatch(detail.settings.run ?? {}, next)});
+  };
+  const [params, setParams] = useState<Record<string, ParamValue>>({...detail.settings.params});
+  useEffect(() => { if (!draft.dirty) setParams({...detail.settings.params}); }, [detail, draft]);
+  const editParam = (name: string, value: ParamValue) => {
+    const next = {...params, [name]: value};
+    setParams(next);
+    draft.change({params: next});
+  };
+
+  const changed = useMemo(() => {
+    if (!run || !settingsView || isActive(run)) return new Set<string>();
+    const out = differing(settingsView.effective, run.settings.run ?? {});
+    out.delete("exchange.maxLeverage");
+    out.delete("costs.feeSource");
+    for (const item of detail.parameters) {
+      if (JSON.stringify(params[item.name] ?? item.default) !== JSON.stringify(run.settings.params[item.name] ?? item.default)) {
+        out.add(`param:${item.name}`);
+      }
+    }
+    return out;
+  }, [settingsView, run, params, detail.parameters]);
+
+  const revertSettings = () => {
+    if (!run) return;
+    const nextRun = stored_of(run.settings.run ?? {}, settingsView);
+    setStoredRun(nextRun);
+    setParams({...run.settings.params});
+    void draft.save({run: runPatch(detail.settings.run ?? {}, nextRun), params: run.settings.params}).then(saved, fail);
+  };
+
+  const [library, setLibrary] = useState<LibraryItemSummary[] | null>(null);
+  const needsLibrary = detail.parameters.some(item => item.type === "library");
+  useEffect(() => {if (needsLibrary) void api.library().then(value => setLibrary(value.items), fail);}, [api, needsLibrary, fail]);
+
+  // ── Sweep & Walk-Forward setup ──
+  const [ranges, setRanges] = useState<Record<string, string>>({});
+  const rangesRef = useRef<Record<string, string>>({});
+  rangesRef.current = ranges;
+  useEffect(() => {
+    rangesRef.current = {};
+    setRanges({});
+  }, [detail.id]);
+  const [walkSettings, setWalkSettings] = useState<WalkSettings>(WALK_DEFAULT);
+  const setRange = (name: string, text: string | null) => {
+    const next = {...rangesRef.current};
+    if (text === null) delete next[name]; else next[name] = text;
+    rangesRef.current = next;
+    setRanges(next);
+  };
+
+  const [codeDirty, setCodeDirty] = useState(false);
+  useEffect(() => setCodeDirty(false), [detail.id]);
+  const runIdentity = useRunIdentity(ctx, run && !isActive(run) ? run.id : null, run?.projectDigest);
+  const codeChanged = Boolean(
+    run && !isActive(run) && (codeDirty || (detail.projectDigest && runIdentity?.projectDigest && detail.projectDigest !== runIdentity.projectDigest)),
+  );
+  const dataDiffs = useMemo(
+    () => (run && !isActive(run) ? dataDiffEntries(data, run.settings.data) : []),
+    [data, run],
+  );
+  const refDiffs = useMemo(
+    () => (run && !isActive(run) ? refDiffEntries(detail.refs, detail.libraryInputs, runIdentity?.bindings) : []),
+    [run, detail.refs, detail.libraryInputs, runIdentity?.bindings],
+  );
+  const settingDiffs = useMemo<DiffEntry[]>(() => {
+    if (!run || !settingsView || isActive(run)) return [];
+    const out: DiffEntry[] = [];
+    for (const key of changed) {
+      if (key.startsWith("param:")) {
+        const name = key.slice("param:".length);
+        const item = detail.parameters.find(p => p.name === name);
+        const label = item ? paramLabel(item).label : name;
+        const before = run.settings.params[name] ?? item?.default;
+        const after = params[name] ?? item?.default;
+        if ((before !== null && typeof before === "object") || (after !== null && typeof after === "object")) {
+          out.push({label, detail: t("Setting changed")});
+        } else {
+          out.push({label, before: formatRunFieldValue(key, before), after: formatRunFieldValue(key, after)});
+        }
+      } else {
+        const label = Object.hasOwn(RUN_FIELD_LABELS, key) ? RUN_FIELD_LABELS[key] : key;
+        const before = readRunPath(run.settings.run as Record<string, any>, key) ?? readRunPath(settingsView.defaults as Record<string, any>, key);
+        const after = readRunPath(settingsView.effective as Record<string, any>, key);
+        out.push({label, before: formatRunFieldValue(key, before), after: formatRunFieldValue(key, after)});
+      }
+    }
+    return out;
+  }, [changed, detail.parameters, params, run, settingsView]);
+  const diffItems = useMemo<DiffEntry[]>(() => [
+    ...settingDiffs,
+    ...dataDiffs,
+    ...(codeChanged ? [{label: t("Code"), detail: t("Project files changed")}] : []),
+    ...refDiffs,
+  ], [settingDiffs, dataDiffs, codeChanged, refDiffs]);
+  const staleForValidation = diffItems.length > 0;
+  const extraChangedCount = dataDiffs.length + (codeChanged ? 1 : 0) + refDiffs.length;
+
+  const notifyOrOpen = useRunCompletion(pageView, state.runId, update, toast);
+  const isRunning = activeRow !== null || activeTask !== null;
+
+  const validation = useValidation({
+    ctx,
+    objectId: detail.id,
+    parameters: detail.parameters,
+    ranges,
+    getRanges: () => rangesRef.current,
+    selected: run,
+    usable: usable(selected),
+    stale: staleForValidation,
+    busy: isRunning,
+    walkSettings,
+    update: patch => update({runId: String(patch.runId)}),
+    reload: loadRuns,
+    revealParameters: () => showSetup(true),
+    startSingle: () => void startSingle().catch(fail),
+    flush: draft.flush,
+    fail,
+    onClearError: () => setError(null),
+    onStarted: label => toast({title: t("Started {label}", { label }), tone: "info"}),
+    onTask: setActiveTask,
+    onDone: (runId, runNumber, launchedFromRunId) => notifyOrOpen(runId, runNumber, launchedFromRunId),
+  });
+
+  // ── Start single backtest (task=True) ──
+  const [dataOpen, setDataOpen] = useState<false | DataPanel>(false);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!isRunning) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [isRunning]);
+
+  const startSingle = async () => {
+    if (isRunning) return;
+    if (!dataReady(data)) {setDataOpen("symbols"); return;}
+    setError(null);
+    const launchedFromRunId = state.runId;
+    const startedAt = Date.now();
+    try {
+      await draft.flush();
+      const {taskId, done} = await sapi.startSingle(detail.id, p => {
+        setActiveTask(prev => ({taskId: p.taskId ?? prev?.taskId ?? "", stage: runStageText(p.stage), pct: p.pct ?? null, startedAt}));
+      });
+      setActiveTask({taskId, stage: t("Starting"), pct: null, startedAt});
+      void loadRuns();
+      const result = await done;
+      const runId = String((result as {runId?: string; id?: string})?.runId ?? (result as {id?: string})?.id ?? "");
+      const runNumber = typeof (result as {number?: unknown})?.number === "number" ? (result as {number: number}).number : undefined;
+      await loadRuns();
+      if (runId) notifyOrOpen(runId, runNumber, launchedFromRunId);
+    } catch (reason) {
+      fail(reason);
+      await loadRuns();
+    } finally {
+      setActiveTask(null);
+    }
+  };
+
+  const stopActive = () => {
+    if (activeRow) void sapi.cancelRun(activeRow.id).then(() => loadRuns(), fail);
+    else if (activeTask) void sapi.cancelTask(activeTask.taskId).then(() => setActiveTask(null), fail);
+  };
+
+  // ── Results + On-demand Analyses (by_year, strategy_cost_sensitivity, monte_carlo, lookahead) ──
+  const [checkingLookaheadId, setCheckingLookaheadId] = useState<string | null>(null);
+  const canReadResults = selected !== null && selected.state === "completed" && (
+    selected.kind === "single" || selected.kind === "notebook_backtest" || preview !== null
+  );
+  const activeCompare = selected && usable(selected) ? compareRow : null;
+  // Keep only the report being inspected mounted during a drill-down. Its lazy
+  // order pages, filters and scroll offsets belong to this run and cell alone.
+  const reportKey = JSON.stringify([selected?.id, activeCell, activeCompare?.id]);
+  const currentReport = useRef("");
+  currentReport.current = pageView === "results" ? reportKey : "";
+  const [drillReport, setDrillReport] = useState<string | null>(null);
+  const keepReport = pageView === "results" || drillReport === reportKey;
+  useEffect(() => { setDrillReport(null); }, [reportKey]);
+  const analysisKey = keepReport && canReadResults && selected
+    ? JSON.stringify([selected.id, activeCell]) : "";
+  const resultsKey = keepReport && canReadResults && selected
+    ? JSON.stringify([selected.id, activeCell, activeCompare?.id]) : "";
+  const {value: currentResults, error: currentResultsError, load: reloadResults} = useProjection(resultsKey,
+    signal => sapi.results(selected!.id, activeCompare ? [activeCompare.id] : undefined, activeCell, signal));
+  const year = useProjection<ByYearResult | null>(analysisKey,
+    () => sapi.readAnalysis<ByYearResult>(selected!.id, "by_year", activeCell));
+  const costs = useProjection<CostSensitivityResult | null>(analysisKey,
+    () => sapi.readAnalysis<CostSensitivityResult>(selected!.id, "strategy_cost_sensitivity", activeCell));
+  const monte = useProjection<MonteCarloResult | null>(analysisKey);
+  const byYear = year.value, byYearBusy = year.busy;
+  const costSens = costs.value, costSensBusy = costs.busy;
+  const monteCarlo = monte.value, monteCarloBusy = monte.busy;
+  const handleRunByYear = () => year.load(async () => {
+    const res = await sapi.analyze({runId: selected!.id, kind: "by_year", cell: activeCell});
+    return res.data as ByYearResult;
+  });
+  const handleRunCostSens = () => costs.load(async () => {
+    const res = await sapi.analyze({runId: selected!.id, kind: "strategy_cost_sensitivity", cell: activeCell});
+    return res.data as CostSensitivityResult;
+  });
+  const handleRunMonteCarlo = () => monte.load(() => sapi.monteCarlo(selected!.id, 500, 42, activeCell));
+  useEffect(() => {
+    const problem = year.error ?? costs.error ?? monte.error;
+    if (problem) fail(problem);
+  }, [year.error, costs.error, monte.error, fail]);
+
+  const handleCheckLookahead = async (target: StrategyRunRow) => {
+    setCheckingLookaheadId(target.id);
+    try {
+      const res = await sapi.analyze({runId: target.id, kind: "lookahead", cell: target.id === selected?.id ? activeCell : null});
+      const status = String((res.data as {status?: string} | undefined)?.status ?? "completed");
+      toast({title: t("Code lookahead check: {status}", { status }), tone: status === "mismatch" ? "failed" : "info"});
+      await loadRuns();
+      if (selected?.id === target.id) {
+        summary.load();
+        if (resultsKey) void reloadResults();
+      }
+    } catch (reason) {
+      fail(reason);
+    } finally {
+      setCheckingLookaheadId(null);
+    }
+  };
+
+  // ── Publish immutable strategy_returns snapshot ──
+  const canPublish = canReadResults || (selected?.state === "completed" && selected.kind === "walk_forward");
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [publishName, setPublishName] = useState("");
+  const [publishNote, setPublishNote] = useState("");
+  const [publishBusy, setPublishBusy] = useState(false);
+  useEffect(() => setPublishOpen(false), [selected?.id, activeCell]);
+  const openPublishDialog = () => {
+    setPublishName(detail.name);
+    setPublishNote("");
+    setPublishOpen(true);
+  };
+  const submitPublish = async () => {
+    if (!selected || !canPublish) return;
+    setPublishBusy(true);
+    try {
+      const res = await sapi.publishSnapshot(selected.id, publishName.trim() || detail.name, publishNote.trim() || undefined, activeCell);
+      setPublishOpen(false);
+      toast({title: t("Published {name} v{version}", { name: res.name, version: res.version }), tone: "info"});
+      await loadRuns();
+    } catch (reason) {
+      fail(reason);
+    } finally {
+      setPublishBusy(false);
+    }
+  };
+
+  // ── Apply run settings / restore notice with commonCodeDiff ──
+  const [restored, setRestored] = useState<{id: string; note: string} | null>(null);
+  const {confirmRestore, restoreDialog} = useRunRestore();
+  const applyRun = async (runId: string, cell?: number | null) => {
+    const res = await draft.apply(runId, cell);
+    setRanges({});
+    const note = restoreNotice(res as {commonCodeDiff?: string[]});
+    setRestored({id: runId, note: note || t("Applied settings and code from run")});
+  };
+
+  const askApply = (row: {id: string; number: number}) =>
+    confirmRestore(reviewName(detail.name, row.number, chosenParams), () => {
+      void applyRun(row.id, activeCell).then(() => update({view: "work"}), fail);
+    });
+
+  // ── Single vs Multi chart & trade/symbol drill-down (supports both single runs and inspected sweep cells) ──
+  const inspecting = Boolean(
+    selected?.kind === "sweep" && activeCell != null && inspectingCell?.runId === selected.id && inspectingCell.cell === activeCell && preview,
+  );
+  const activeWork = inspecting ? preview : work;
+  const activeWorkCell = inspecting ? activeCell : null;
+  const single = activeWork?.kind === "single";
+  const [drillSymbol, setDrillSymbol] = useState<string | null>(null);
+  const [pickedTrade, setPickedTrade] = useState<Trade | null>(null);
+  const [drawdownSpan, setDrawdownSpan] = useState<Stretch | null>(null);
+  const [logKinds, setLogKinds] = useState<string[]>([]);
+  useEffect(() => {setDrillSymbol(null); setPickedTrade(null); setDrawdownSpan(null);}, [selected?.id, activeWorkCell]);
+
+  const pickTrade = (next: Trade, forceSingle?: boolean) => {
+    setPickedTrade({...next});
+    if (!(forceSingle ?? single)) setDrillSymbol(next.instrumentId ?? next.nativeInstrument ?? next.instrument);
+    setChartOpen(true);
+  };
+  const pickSymbol = (instrumentId: string) => {
+    setDrillSymbol(instrumentId);
+    setChartOpen(true);
+  };
+
+  // ── Resize drags (Setup width, Code ratio, Runs dock height) ──
+  const rootUri = detail.directory
+    ? pathUri(detail.directory)
+    : detail.entryUri ? detail.entryUri.slice(0, detail.entryUri.lastIndexOf("/")) : "";
+  const [codeLine, setCodeLine] = useState<{line: number; request: string} | undefined>(undefined);
+  const goLine = (_file: string | null | undefined, line: number) => {
+    showCode(true);
+    setCodeLine({line, request: `${Date.now()}`});
+  };
+  const marks: CodeMark[] = run?.failure && run.failure.line && run.failure.file && rootUri
+    ? [{uri: fileUri(rootUri, run.failure.file), line: run.failure.line, message: run.failure.error.split("\n")[0], title: t("Run #") + run.number}]
+    : [];
+
+  // ── Work detail tabs ──
+  const workTabs = single
+    ? [{id: "trades", label: t("Trades")}, {id: "log", label: t("Log")}]
+    : [{id: "trades", label: t("Trades")}, {id: "rebalances", label: t("Rebalances")}, {id: "contributions", label: t("Contributors")}, {id: "log", label: t("Log")}];
+  const activeWorkTab = workTabs.some(item => item.id === state.tab) ? state.tab! : "trades";
+
+  // ── Overflow menu & FirstRun lines ──
+  const blocked = !codeDirty && detail.errors.length > 0 ? t("Fix the code error shown next to the settings first") : null;
+  const menuItems: TxMenuItem[] = [
+    ...(selected && canReadResults ? [
+      {id: "notebook", label: t("Create notebook from run"), icon: "book" as const, onSelect: () => void sapi.createNotebookFromRun(selected.id, activeCell, reviewName(detail.name, selected.number, chosenParams)).then(created => onOpenObject(created.objectId), fail)},
+      {id: "apply", label: t("Apply run settings"), icon: "refresh" as const, onSelect: () => askApply(selected)},
+    ] : []),
+    {id: "common", label: t("Open common code"), icon: "folder", onSelect: () => void openCommonCode(ctx, api).catch(fail)},
+    ...menu,
+  ];
+
+  const liveKind = timeframeLabel(data.timeframe);
+  const firstLines: FirstLine[] = [
+    {label: t("Symbols"), value: universeText(data, null) ?? t("Set data"), missing: universeText(data, null) === null, onClick: () => setDataOpen("symbols")},
+    {label: t("Interval"), value: liveKind || t("Set data"), missing: !liveKind, onClick: () => setDataOpen("interval")},
+    {label: t("Range"), value: dateCaption(data) || t("Set data"), missing: !(data.since && data.until), onClick: () => setDataOpen("date")},
+    {label: t("Code"), value: blocked ?? detail.entry, missing: blocked !== null, onClick: () => showCode(true)},
+  ];
+
+  if (settingsView) {
+    const {effective: {capital, currency, fill, benchmark, costs}, commission} = settingsView;
+    firstLines.push(
+      {label: t("Capital"), value: capital.toLocaleString() + " " + currency},
+      {label: t("Fill at"), value: fill === "nextOpen" ? t("Next bar open") : t("Next bar close")},
+      {label: t("Benchmark"), value: benchmark.kind === "symbol" ? benchmark.symbol : BENCHMARKS[benchmark.kind].label()},
+    );
+    if (costs.commissionBps != null || commission) firstLines.push({
+      label: t("Commission"), value: costs.commissionBps != null
+        ? costs.commissionBps + " " + t("bps")
+        : t("${rate}/share · ${min} min", {rate: commission!.perShare, min: commission!.minimum}),
+    });
+    if (costs.feePct != null) firstLines.push({label: t("Fees"), value: costs.feePct + "%"});
+    if (costs.halfSpreadBps != null) firstLines.push({label: t("Half spread"), value: costs.halfSpreadBps + " " + t("bps")});
+  }
+
+  const comparePicker = <TxCompare
+    run={compareRow ? `#${compareRow.number}` : null}
+    items={[
+      {id: "none", label: t("No comparison"), checked: !compareRow, onSelect: () => update({compareRunId: undefined})},
+      ...list.filter(item => usable(item) && item.id !== selected?.id).map(item => ({
+        id: item.id,
+        label: `#${item.number}`,
+        detail: item.createdAt ? when(item.createdAt) : "",
+        checked: item.id === compareRow?.id,
+        onSelect: () => update({compareRunId: item.id === compareRow?.id ? undefined : item.id}),
+      })),
+    ]}
+  />;
+
+  const applyParameters = async (row: SweepCase, runAfter: boolean) => {
+    const base = await draft.flush();
+    const refreshed = await draft.save({params: {...base.settings.params, ...row.params}});
+    setRanges({});
+    setParams({...refreshed.settings.params});
+    saved(refreshed);
+    if (runAfter) await startSingle();
+    else toast({title: t("Applied cell parameters to Setup"), tone: "info"});
+  };
+
+  const validationPane = selected && (selected.kind === "sweep" || selected.kind === "walk_forward") ? (
+    <ValidationPane
+      ctx={ctx}
+      runId={selected.id}
+      state={selected.state}
+      kind={selected.kind}
+      key={selected.id}
+      selectedCell={activeCell}
+      preview={preview}
+      pending={!!selected && activeCell != null && (!cellReport.value || cellReport.busy)}
+      expanding={expanding?.runId === selected.id ? expanding.cell : null}
+      onGenerate={cell => void generateCell(selected.id, cell)}
+      onSelect={row => {
+        update({runId: selected.id, runCell: row.state === "completed" ? row.index : undefined});
+        if (row.state === "completed") void cellApi.select(selected.id, row.index).catch(fail);
+      }}
+      onApply={pageView === "work" ? row => void applyParameters(row, false).catch(fail) : undefined}
+      onRunValues={pageView === "work" && !isRunning && !blocked ? row => void applyParameters(row, true).catch(fail) : undefined}
+      onOpenCellResults={cell => {
+        setChoosing(null);
+        update({runId: selected.id, runCell: cell, view: "results"});
+      }}
+      onInspectCell={cell => {
+        setChoosing(null);
+        setInspectingCell({runId: selected.id, cell});
+        update({runId: selected.id, runCell: cell, view: "work"});
+      }}
+      onWiden={pageView === "work" ? (axis, end) => {
+        const values = axis.values.map(Number).filter(Number.isFinite).sort((a, b) => a - b);
+        if (!values.length) return;
+        const step = values.length > 1
+          ? (end === "largest" ? values[values.length - 1] - values[values.length - 2] : values[1] - values[0])
+          : Math.abs(values[0]) / 2 || 1;
+        const next = end === "largest" ? [...values, values.at(-1)! + step] : [values[0] - step, ...values];
+        setRange(axis.name, next.map(v => String(Math.round(v * 1e6) / 1e6)).join(", "));
+        showSetup(true);
+      } : undefined}
+    />
+  ) : null;
+
+  const activeStage = activeTask?.stage ?? runStageText(activeRow?.stage);
+  const activeStarted = activeRow?.createdAt ?? activeTask?.startedAt ?? now;
+  const runTimeframe = (selected ? run?.settings.data.timeframe : data.timeframe) ?? "1d";
+  const bar = barMs(runTimeframe);
+  const displayedSymbols = selected ? run?.settings.data.symbols : data.symbols;
+  const firstSymbolLabel = activeWork?.instrument?.symbol ?? (displayedSymbols?.length ? symbolEntryDisplay(displayedSymbols[0]) : t("Strategy"));
+  const singleParamsSummary = useMemo(() => {
+    if (!run || run.kind === "sweep" || !detail.parameters.length) return null;
+    const parts = detail.parameters.slice(0, 3).map(item => {
+      const val = run.settings.params[item.name] ?? item.default;
+      if (val == null || typeof val === "object") return "";
+      return `${paramLabel(item).label} ${typeof val === "boolean" ? (val ? t("On") : t("Off")) : String(val)}`;
+    }).filter(Boolean);
+    return parts.length ? parts.join(" · ") : null;
+  }, [run, detail.parameters]);
+
+  return <div
+    className="qx-page fx-page"
+    onKeyDownCapture={event => {
+      if (pageView === "work" && event.currentTarget.contains(event.target as Node) && event.key === "Enter" && (event.ctrlKey || event.metaKey) && blocked === null && !isRunning) {
+        event.preventDefault();
+        if (event.target instanceof HTMLInputElement) event.target.blur();
+        event.stopPropagation();
+        validation.run(() => void startSingle().catch(fail));
+      }
+    }}
+  >
+    <DraftFields draft={draft} reveal={() => showSetup(true)}>
+      <WorkbenchHead title={title} view={pageView} onView={view => { setChoosing(null); update({view}); }}
+        actions={t("Strategy actions")} menu={menuItems}
+        runs={{open: runsOpen, toggle: () => setRunsOpen(!runsOpen)}}
+        setup={{open: setupOpen, toggle: () => showSetup(!setupOpen)}}
+        code={{open: codeOpen, toggle: () => showCode(!codeOpen)}}
+        chart={{open: chartOpen, toggle: () => setChartOpen(v => !v)}}
+        progress={isRunning && <TxRunProgress
+            run={activeRow ? `#${activeRow.number}` : t("Run")}
+            stage={activeStage}
+            value={activeTask?.pct ?? null}
+            elapsed={elapsed((now - activeStarted) / 1000)}
+            onStop={stopActive}
+          />}
+        run={<TxRunButton
+            label={validation.label}
+            kinds={validation.kinds}
+            onRun={() => validation.run(() => void startSingle().catch(fail))}
+            onKind={validation.onKind}
+            disabled={blocked !== null}
+            title={blocked ?? t("Run backtest (Ctrl+Enter)")}
+          />}
+        publish={canPublish ? openPublishDialog : undefined}
+      >
+        <DataSettingsChip objectId={detail.id} draft={draft}
+          ctx={ctx}
+          api={api}
+          kind="strategy"
+          data={data}
+          defaults={defaults.value}
+          defaultsError={defaults.error}
+          boundary={defaults.boundary}
+          open={dataOpen}
+          onOpenChange={setDataOpen}
+          onSave={async next => saved(await draft.save({data: next}))}
+        />
+      </WorkbenchHead>
+
+    {cellReport.error && <p role="alert" className="sv-why">{cellReport.error}</p>}
+    {restored?.note && (
+      <div className="qx-note2 qx-restored-bar" role="status">
+        <span>{restored.note}</span>
+        <span className="tx-spacer" />
+        <TxButton size="sm" variant="quiet" onClick={() => setRestored(null)}>{t("Dismiss")}</TxButton>
+      </div>
+    )}
+    {error && <DraftError draft={draft} message={error} reset={() => setError(null)} fail={fail}/>}
+
+    {/* Plan A 3-pane horizontal desk: Left Setup | Center Canvas (+ docked Runs bar) | Right Code */}
+    <div className="qx-desk" ref={deskRef} data-overlay={overlay ? "" : undefined}>
+      <aside hidden={!setupOpen} className="qx-setup-pane" aria-label={t("Setup")} style={{width: dragging?.setup ?? setupWidth}}>
+            <SettingsColumn
+              view={settingsView}
+              parameters={detail.parameters}
+              errors={detail.errors}
+              params={params}
+              library={library}
+              refs={detail.refs ?? []}
+              base={run}
+              changed={changed}
+              extraChangedCount={extraChangedCount}
+              onParam={editParam}
+              onRun={editRun}
+              onRevert={revertSettings}
+              onLine={(file, line) => goLine(file, line)}
+              onSwitchRef={(fromVersionId, toVersionId) =>
+                void draft.flush().then(() => sapi.switchRef(fromVersionId, toVersionId, detail.id)).then(async () => {
+                  onDetail(await api.read(detail.id));
+                  toast({title: t("Switched snapshot reference"), tone: "info"});
+                }, fail)
+              }
+              onOpenLibraryVersion={onLibrary}
+              ranges={ranges}
+              rangeErrors={validation.plan.errors}
+              combinations={validation.plan.total}
+              onRange={setRange}
+              walk={walkSettings}
+              onWalk={patch => setWalkSettings(current => ({...current, ...patch}))}
+            />
+          </aside>
+          {setupOpen && <div className="fx-vsplit" role="separator" aria-label={t("Resize setup")} onPointerDown={dragSetup} />}
+
+      {/* Center canvas + independent docked resizable Runs bottom bar */}
+      <div className="qx-center" ref={centerRef}>
+        <div className="qx-canvas">
+          {keepReport && (
+            <div className="qx-results-wrap" style={pageView !== "results" ? {display: "none"} : undefined}>
+              {run?.failure ? (
+                <FailedBlock run={run} onLine={goLine} />
+              ) : currentResultsError ? (
+                <TxFailure title={t("Could not read this run’s results")} message={currentResultsError} />
+              ) : !selected && runs !== null ? (
+                <NoResultsYet lines={firstLines} toWork={() => switchView("work")} />
+              ) : selected && validationPane && (!canReadResults || choosing === selected.id) ? (
+                <div className="qx-work-scroll">
+                  <div className="qx-work-head"><b>#{selected.number}</b>{when(selected.createdAt)}</div>
+                  {validationPane}
+                </div>
+              ) : selected && !canReadResults ? (
+                <p className="fx-empty" role="status">{t("This run has no Results yet.")}</p>
+              ) : run ? (
+                <ResultsView
+                  api={sapi}
+                  run={run}
+                  cell={activeCell}
+                  cellLabel={chosenParams}
+                  view={currentResults}
+                  section={state.section}
+                  onSection={id => update({section: id})}
+                  parameters={detail.parameters}
+                  multi={currentResults?.work?.kind === "multi"}
+                  compare={usable(selected) ? comparePicker : undefined}
+                  picker={
+                    <>
+                    <TxRunPicker
+                      run={`#${run.number}`}
+                      items={list.map(item => ({
+                        id: item.id,
+                        label: `#${item.number}`,
+                        detail: item.createdAt ? when(item.createdAt) : "",
+                        checked: item.id === selected?.id,
+                        onSelect: () => update({runId: item.id}),
+                      }))}
+                    />
+                    {run.kind === "sweep" && <TxButton size="sm" variant="quiet" onClick={() => setChoosing(run.id)} title={chosenParams || t("Combinations")}><span className="qw-cell-name">{chosenParams || t("Combinations")}</span><TxIcon name="chevron-down" /></TxButton>}
+                    </>
+                  }
+                  onStar={() => void sapi.annotate(run.id, {starred: !run.starred}).then(() => loadRuns(), fail)}
+                  onNotebook={() => void sapi.createNotebookFromRun(run.id, activeCell, reviewName(detail.name, run.number, chosenParams)).then(created => onOpenObject(created.objectId), fail)}
+                  onOrder={order => {
+                    const isSingle = currentResults?.work?.kind === "single";
+                    void sapi.trades(run.id, {since: Number(order.time ?? 0) - bar, until: Number(order.time ?? 0) + bar, cell: activeCell}).then(page => {
+                      if (currentReport.current !== reportKey) return;
+                      const found = page.rows.find(item => item.instrument === order.instrument) ?? page.rows[0] ?? null;
+                      if (run.kind === "sweep" && activeCell != null) setInspectingCell({runId: run.id, cell: activeCell});
+                      if (found) pickTrade(found, isSingle);
+                      setDrillReport(reportKey);
+                      update({view: "work", tab: "log", section: "orders"});
+                    }, fail);
+                  }}
+                  onTrade={id => {
+                    const isSingle = currentResults?.work?.kind === "single";
+                    void sapi.trades(run.id, {id, cell: activeCell}).then(page => {
+                      if (currentReport.current !== reportKey) return;
+                      if (run.kind === "sweep" && activeCell != null) setInspectingCell({runId: run.id, cell: activeCell});
+                      if (page.rows[0]) pickTrade(page.rows[0], isSingle);
+                      setDrillReport(reportKey);
+                      update({view: "work", tab: "trades"});
+                    }, fail);
+                  }}
+                  onDrawdown={span => {
+                    if (run.kind === "sweep" && activeCell != null) setInspectingCell({runId: run.id, cell: activeCell});
+                    setDrillReport(reportKey);
+                    setDrawdownSpan(span);
+                    update({view: "work", tab: (currentResults?.work?.kind ?? activeWork?.kind) === "multi" ? "rebalances" : "trades"});
+                  }}
+                  onUse={() => askApply(run)}
+                  byYear={byYear}
+                  byYearBusy={byYearBusy}
+                  onRunByYear={() => void handleRunByYear()}
+                  costSensitivity={costSens}
+                  costSensitivityBusy={costSensBusy}
+                  onRunCostSensitivity={() => void handleRunCostSens()}
+                  monteCarlo={monteCarlo}
+                  monteCarloBusy={monteCarloBusy}
+                  onRunMonteCarlo={() => void handleRunMonteCarlo()}
+                />
+              ) : (
+                <div className="fx-pad"><TxSkeleton width="40%" /></div>
+              )}
+            </div>
+          )}
+          {pageView === "work" && (
+            <div className="qx-work-scroll">
+              {selected === null ? (
+                runs === null ? <div className="fx-pad"><TxSkeleton width="40%" /></div> : <FirstRun title={t("Backtest inputs")} lines={firstLines} />
+              ) : (
+                <>
+                  {/* Run context header */}
+                  <div className="qx-work-head">
+                    {inspecting && (
+                      <TxButton size="sm" variant="quiet" onClick={() => setInspectingCell(null)}>
+                        <TxIcon name="arrow-left" />{t("Combinations")}
+                      </TxButton>
+                    )}
+                    <b>#{selected.number}</b>
+                    {(chosenParams || singleParamsSummary) && <span>{chosenParams || singleParamsSummary}</span>}
+                    {selected.createdAt > 0 && <span className="fx-t3">{when(selected.createdAt)}</span>}
+                    {run?.settings.data.since && (
+                      <span className="fx-t3 qx-per">
+                        {dataToText(run.settings.data.since)} – {dataToText(run.dataTo ?? run.settings.data.until)}
+                      </span>
+                    )}
+                    {run?.seconds ? <span className="fx-t3">{elapsed(run.seconds)}</span> : null}
+                    {staleForValidation && <DraftDiffBadge runNumber={selected.number} diffs={diffItems} />}
+                    {usable(selected) && comparePicker}
+                    <span className="tx-spacer" />
+                  </div>
+
+                  {/* Failure / Running / Validation / Completed Work */}
+                  {run?.failure ? (
+                    <>
+                      <FailedBlock run={run} onLine={goLine} onRetry={run.kind === "single" && !isRunning && !blocked ? () => void startSingle().catch(fail) : undefined} />
+                      {run.failure.locals.length > 0 && (
+                        <FailureLocals
+                          run={run}
+                          onNotebook={() => void sapi.createNotebookFromRun(run.id, activeCell, reviewName(detail.name, run.number, chosenParams)).then(created => onOpenObject(created.objectId), fail)}
+                        />
+                      )}
+                    </>
+                  ) : (selected.kind === "sweep" || selected.kind === "walk_forward") && !inspecting ? (
+                    validationPane
+                  ) : isActive(selected) ? (
+                    <div className="fx-empty" role="status">
+                      <TxIcon name="refresh" />
+                      <span>{activeStage}</span>
+                    </div>
+                  ) : activeWork ? (
+                    <>
+                      <KeyNumbersRow
+                        work={activeWork}
+                        lookahead={run?.lookaheadBadge ?? selected.lookaheadBadge}
+                        compared={compareRow && !inspecting ? {label: `#${compareRow.number}`, stats: compareRow.stats} : null}
+                        go={section => update({view: "results", section})}
+                      />
+
+                      {!chartOpen && activeWork.figures?.equity && (
+                        <section className="qw-equity">
+                          <TxButton size="sm" variant="quiet" aria-expanded={equityOpen} onClick={() => setEquityOpen(value => !value)}>
+                            <TxIcon name={equityOpen ? "chevron-down" : "chevron"} />{t("Equity and drawdown")}
+                          </TxButton>
+                          {equityOpen && <MultiChart figure={activeWork.figures.equity} />}
+                        </section>
+                      )}
+
+                      {chartOpen && (
+                        <div className="qx-chart-section">
+                          {single || drillSymbol !== null ? (
+                            <div className="qx-mainchart">
+                              <RunPrice
+                                key={`${selected.id}:${activeWorkCell ?? "single"}:${drillSymbol ?? "single"}`}
+                                runId={selected.id}
+                                cell={activeWorkCell}
+                                initialSymbol={drillSymbol ?? activeWork.instrument?.id}
+                                compareTo={inspecting ? undefined : state.compareRunId}
+                                trade={pickedTrade}
+                                portfolio={!single}
+                                head={{
+                                  className: "qx-bh",
+                                  title: (
+                                    <>
+                                      <h3>{drillSymbol ? drillSymbol : firstSymbolLabel}</h3>
+                                      <span className="fx-t3 qx-s11">{timeframeLabel(runTimeframe)}</span>
+                                    </>
+                                  ),
+                                  tools: !single ? (
+                                    <TxButton size="sm" variant="quiet" onClick={() => setDrillSymbol(null)}>
+                                      {t("Portfolio equity")}
+                                    </TxButton>
+                                  ) : undefined,
+                                }}
+                              />
+                            </div>
+                          ) : (
+                            <div className="qx-blk">
+                              <div className="qx-bh">
+                                <h3>{t("Portfolio equity & drawdown")}</h3>
+                                <span className="fx-t3 qx-s11">{t("{count} symbols", { count: activeWork.instrumentCount })}</span>
+                                <span className="tx-spacer" />
+                                {activeWork.instruments && activeWork.instruments.length > 0 && (
+                                  <TxButton size="sm" variant="quiet" onClick={() => pickSymbol(activeWork.instruments![0].instrumentId)}>
+                                    {t("Inspect symbol K-line")}
+                                  </TxButton>
+                                )}
+                              </div>
+                              <div className="qx-mainchart">
+                                <MultiChart figure={activeWork.figures?.equity} />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Detail tabs under chart */}
+                      <div className="qx-work-details">
+                        <div className="qx-detail-bar">
+                          <TxSegmented
+                            label={t("Details")}
+                            size="sm"
+                            value={activeWorkTab}
+                            options={workTabs.map(item => ({value: item.id, label: item.label}))}
+                            onChange={next => update({tab: next})}
+                          />
+                        </div>
+                        <div className="qx-detail-body">
+                          {activeWorkTab === "trades" && (
+                            <TradesTable
+                              key={`${selected.id}:${activeWorkCell ?? "single"}:${selected.state}`}
+                              api={sapi}
+                              runId={selected.id}
+                              cell={activeWorkCell}
+                              currency={activeWork.currency}
+                              multi={!single}
+                              picked={pickedTrade?.id ?? null}
+                              onPick={pickTrade}
+                              during={drawdownSpan}
+                              onClearDuring={() => setDrawdownSpan(null)}
+                            />
+                          )}
+                          {activeWorkTab === "rebalances" && (
+                            <Holdings.Rebalances
+                              api={sapi}
+                              runId={selected.id}
+                              cell={activeWorkCell}
+                              during={drawdownSpan}
+                              onClearDuring={() => setDrawdownSpan(null)}
+                            />
+                          )}
+                          {activeWorkTab === "contributions" && activeWork.multi && (
+                            <Holdings.Contributions
+                              rows={activeWork.multi.byInstrument}
+                              currency={activeWork.currency}
+                              onPickSymbol={pickSymbol}
+                            />
+                          )}
+                          {activeWorkTab === "log" && (
+                            <LogList
+                              api={sapi}
+                              runId={selected.id}
+                              cell={activeWorkCell}
+                              trade={pickedTrade?.id ?? null}
+                              kinds={logKinds}
+                              onKinds={setLogKinds}
+                              onTrade={id => {
+                                void sapi.trades(selected.id, {id, cell: activeWorkCell}).then(page => {
+                                  if (page.rows[0]) pickTrade(page.rows[0]);
+                                }, () => {});
+                              }}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="fx-pad"><TxSkeleton width="40%" /></div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Independent docked resizable Runs bottom bar */}
+        {runsOpen && (
+          <>
+            <div
+              className="fx-hgut"
+              role="separator"
+              aria-label={t("Resize runs bar")}
+              onPointerDown={dragRuns}
+              onDoubleClick={() => update({bottom: undefined})}
+            />
+            <div className="qx-runs-dock-wrap" style={{flex: `0 0 ${dragging?.runs ?? runsHeight}px`}}>
+              <RunsDock
+                runs={list}
+                selectedId={selected?.id ?? null}
+                compareId={compareRow?.id ?? null}
+                checkingLookaheadId={checkingLookaheadId}
+                activeCell={activeCell}
+                onSelect={runId => update({runId})}
+                onCompare={runId => update({compareRunId: runId})}
+                onStar={row => void sapi.annotate(row.id, {starred: !row.starred}).then(() => loadRuns(), fail)}
+                onNote={(row, note) => void sapi.annotate(row.id, {note}).then(() => loadRuns(), fail)}
+                onApply={askApply}
+                onDelete={row => {
+                  void sapi.deleteRun(row.id).then(async () => {
+                    if (state.runId === row.id) update({runId: undefined});
+                    await loadRuns();
+                  }, fail);
+                }}
+                onCheckLookahead={row => void handleCheckLookahead(row)}
+                onClose={() => setRunsOpen(false)}
+              />
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Right Code pane (developer.project_editor) */}
+      {(codeOpen || state.side === "both" || state.side === "code") && (
+          <>
+            {codeOpen && <div className="fx-vsplit" role="separator" aria-label={t("Resize code")} onPointerDown={dragCode} />}
+            <section hidden={!codeOpen} className="fx-code qx-code-pane" aria-label={t("Code")} style={{flexBasis: `${Math.round((dragging?.code ?? codeRatio) * 100)}%`}}>
+            <CodeArea
+              ctx={ctx}
+              projectId={devProjectId}
+              rootUri={rootUri}
+              treeTitle={detail.name}
+              entryUri={detail.entryUri}
+              marks={marks}
+              line={codeLine?.line}
+              request={codeLine?.request}
+              tree={codeTree}
+              onTree={setCodeTree}
+              onHide={() => showCode(false)}
+              onOpenDeveloper={() => {
+                if (detail.entryUri) {
+                  void ctx.platform.panels.openTarget({module: "developer", panelType: "main", objectId: `file:${detail.entryUri}`}).catch(fail);
+                }
+              }}
+              onChanged={change => {
+                setCodeDirty(change.dirty);
+                if (!change.dirty) void api.read(detail.id).then(onDetail, fail);
+              }}
+              status={
+                <>
+                  <span>{detail.entry}</span>
+                  <TxButton size="sm" variant="quiet" onClick={() => void openCommonCode(ctx, api).catch(fail)}>{t("Open common code")}</TxButton>
+                  <span className="tx-spacer" />
+                  <span>{t("Ctrl+Enter runs")}</span>
+                </>
+              }
+            />
+          </section>
+        </>
+      )}
+    </div>
+
+    {/* Publish immutable strategy_returns snapshot dialog */}
+    <TxDialog
+      open={publishOpen}
+      onOpenChange={setPublishOpen}
+      title={t("Publish strategy returns snapshot")}
+      footer={
+        <>
+          <TxButton onClick={() => setPublishOpen(false)}>{t("Cancel")}</TxButton>
+          <TxButton variant="primary" disabled={publishBusy} onClick={() => void submitPublish()}>
+            {publishBusy ? t("Publishing…") : t("Publish snapshot")}
+          </TxButton>
+        </>
+      }
+    >
+      <div className="qx-publish-form">
+        <p className="qx-muted">{t("Creates an immutable strategy_returns snapshot version in the global library from run #{number}.", { number: selected?.number ?? "" })}</p>
+        <p>{[chosenParams, universeText(run?.settings.data ?? {}, null),
+          run?.settings.data.since, run?.dataTo].filter(Boolean).join(" · ")}</p>
+        <div className="qx-data-grid">
+          <span className="qx-data-key">{t("Snapshot name")}</span>
+          <TxInput aria-label={t("Snapshot name")} value={publishName} onChange={e => setPublishName(e.target.value)} />
+          <span className="qx-data-key">{t("Note")}</span>
+          <TxInput aria-label={t("Note")} placeholder={t("Optional release note")} value={publishNote} onChange={e => setPublishNote(e.target.value)} />
+        </div>
+      </div>
+    </TxDialog>
+    {restoreDialog}
+    </DraftFields>
+  </div>;
+}
+
 export { plain };

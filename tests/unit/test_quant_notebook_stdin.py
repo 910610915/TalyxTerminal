@@ -26,7 +26,7 @@ def session():
     item = KernelSession.__new__(KernelSession)
     item.since = 0
     item.panels, item.cells, item.requests, item.inputs = {}, {}, {}, {}
-    item.variables, item.variable_queries, item.table_queries, item.comms = [], set(), {}, {}
+    item.variables, item.loaded, item.variable_queries, item.table_queries = [], [], set(), {}
     item.state, item.message, item.epoch, item.environment, item.record, item.object_id = "idle", None, "e", None, {"settings": {}}, "n1"
     item.client, item.failed, item.ready = Client(), None, asyncio.Event()
     item.ready.set()
@@ -97,7 +97,7 @@ def test_interrupt_while_waiting_for_input():
         ask(item, "m1", "? ")
         await pump(item)
         drain(item, "a")
-        item.interrupt()
+        item.interrupt("e", "m1")
         assert [m for m in drain(item, "a") if m["type"] == "input_done"] == [{"type": "input_done", "cellId": "c1", "text": ""}]
         assert item.inputs == {}
     asyncio.run(go())

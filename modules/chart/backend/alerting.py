@@ -14,7 +14,7 @@ import json
 import logging
 import time
 import uuid
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 
 from talyx_sdk import ContractError
@@ -24,9 +24,16 @@ from vocabulary.identity import normalize_timeframe, series_id
 
 from .alert_drawings import ALERT_TOOLS, CHANNEL_TOOLS, furthest, geometry, prices
 from .alert_health import compute_outdated_map, diagnose_source, validate_latest_indicators
+from .alert_placeholders import (
+    PlaceholderContext,
+    PlotValue,
+    has_ticker_placeholder,
+    render_template,
+)
 from .alert_rules import CHANNEL_OPS, MOVING_OPS, Rule, Values
 from .alert_sound import DEFAULT_DURATION, DEFAULT_SOUND_ID, DEFAULT_VOLUME, SoundPlayer
 from .charts import Charts
+from .derived_native import is_derived_indicator
 from .document import BRICK_TYPES
 from .feeds import Feed, Hub
 from .orderflow import supports_footprint_timeframe
@@ -123,6 +130,19 @@ async def check_spec(spec: dict, watchlists: Watchlists, workspace: str) -> None
                 raise ContractError("invalid_input", t("{value} takes a channel drawing or the two bounds", value=OP_WORDS[op]))
         elif op != "triggered" and not condition.get("right"):
             raise ContractError("invalid_input", t("{value} takes two operands", value=OP_WORDS[op]))
+        for operand in operands(condition):
+            if operand["kind"] == "alertcondition" and is_derived_indicator(operand.get("definition")):
+                raise ContractError("invalid_input", t("External data indicators do not define alert conditions"))
+            if (
+                operand["kind"] == "indicator"
+                and is_derived_indicator(operand.get("definition"))
+                and operand.get("output") != "value"
+            ):
+                raise ContractError(
+                    "invalid_input",
+                    t("Indicator {name} does not produce output '{output}'",
+                      name=operand["definition"]["id"], output=operand.get("output")),
+                )
     target = spec["target"]
     uses_footprint = any(
         (operand.get("definition") or {}).get("source") == "builtin"
@@ -170,6 +190,9 @@ def operand_name(operand: dict | None) -> str:
         return "Drawing"
     if operand["kind"] == "alertcondition":
         return operand["condition"]
+    if is_derived_indicator(operand.get("definition")):
+        label = (operand.get("params") or {}).get("label")
+        return str(label) if isinstance(label, str) and label else operand["definition"]["id"]
     return f"{operand['definition']['id']} {operand['output']}"
 
 
@@ -199,7 +222,21 @@ class Tap:
         self.definition = None  # the pinned code it runs
         self.ready = False
         self.restarting = False
+        self.overlay = False
         self.meta_ids: set[str] | None = None
+        self.plot_meta: list[dict] = []
+
+    def _take_meta(self, message: dict) -> None:
+        if "overlay" in message:
+            self.overlay = bool(message["overlay"])
+        if "meta" not in message:
+            return
+        meta = message["meta"]
+        self.meta_ids = {item["id"] for item in meta if isinstance(item, dict) and "id" in item}
+        self.plot_meta = [
+            dict(item) for item in meta
+            if isinstance(item, dict) and item.get("kind") == "plot" and "id" in item
+        ]
 
     def __call__(self, message: dict) -> None:
         op = message["op"]
@@ -220,8 +257,7 @@ class Tap:
         if op == "replace":
             self.times = list(message["time"])
             self.values = {key: list(value) for key, value in message["values"].items()}
-            if "meta" in message:
-                self.meta_ids = {item["id"] for item in message["meta"] if isinstance(item, dict) and "id" in item}
+            self._take_meta(message)
             self.forming, self.forming_seq, self.ready, self.restarting = None, None, True, False
             self.forming_by_seq.clear()
             self.watching.rebase()
@@ -229,6 +265,7 @@ class Tap:
             return
         if not self.ready:
             return
+        self._take_meta(message)
         if op == "update":
             entry = (message["time"][0], {key: value[0] for key, value in message["values"].items()})
             self.forming = entry
@@ -241,7 +278,10 @@ class Tap:
             return
         incoming_times = message["time"]
         incoming_values = message["values"]
+        prev_last_time = self.times[-1] if self.times else None
         all_keys = self.values.keys() | incoming_values.keys()
+        new_closed_times: list[int] = []
+        revised_historical = False
         for pos, bar_time in enumerate(incoming_times):
             if not self.times or bar_time > self.times[-1]:
                 prev_len = len(self.times)
@@ -250,7 +290,10 @@ class Tap:
                     col = self.values.setdefault(key, [None] * prev_len)
                     vals = incoming_values.get(key)
                     col.append(vals[pos] if vals is not None and pos < len(vals) else None)
+                if prev_last_time is None or bar_time > prev_last_time:
+                    new_closed_times.append(bar_time)
                 continue
+            revised_historical = True
             idx = bisect_left(self.times, bar_time)
             if idx < len(self.times) and self.times[idx] == bar_time:
                 for key in all_keys:
@@ -269,10 +312,15 @@ class Tap:
             del self.times[:drop]
             for col in self.values.values():
                 del col[:drop]
-        self.forming, self.forming_seq = None, None
-        self.forming_by_seq.clear()
-        for bar_time in incoming_times:
-            self.watching.observe(bar_time, True)
+        if revised_historical:
+            refresher = getattr(self.watching, "refresh_history_after_backfill", None)
+            if refresher is not None:
+                refresher(up_to_time=prev_last_time)
+        if new_closed_times:
+            self.forming, self.forming_seq = None, None
+            self.forming_by_seq.clear()
+            for bar_time in new_closed_times:
+                self.watching.observe(bar_time, True)
 
     def seqs_for(self, bar_time: int) -> set[int]:
         """All forming sequences this tap has buffered for ``bar_time``."""
@@ -301,6 +349,27 @@ class Tap:
             return False
         return self.forming[1].get(output)
 
+    def plot_values(self, bar_time: int, closed: bool, seq: int | None = None) -> list[PlotValue]:
+        """Ordered indicator plot values at ``(bar_time, closed, seq)`` for alert placeholders."""
+        items = self.plot_meta
+        if not items:
+            keys = list(self.values.keys())
+            if not keys and self.forming is not None:
+                keys = list(self.forming[1].keys())
+            items = [{"id": key, "title": key} for key in keys if not key.startswith(ALERT_CONDITION)]
+        result: list[PlotValue] = []
+        for item in items:
+            plot_id = item["id"]
+            raw = self.value(plot_id, bar_time, closed, seq)
+            val = None if (raw is False or raw is None or isinstance(raw, bool)) else raw
+            raw_prec = item.get("precision")
+            precision = int(raw_prec) if isinstance(raw_prec, int) and not isinstance(raw_prec, bool) else None
+            fmt = item.get("format") if isinstance(item.get("format"), str) else None
+            title = item.get("title") if isinstance(item.get("title"), str) and item.get("title") else plot_id
+            plot_overlay = bool(item.get("overlay") or item.get("force_overlay") or self.overlay)
+            result.append(PlotValue(id=plot_id, title=title, value=val, precision=precision, format=fmt, overlay=plot_overlay))
+        return result
+
 
 class Watching:
     """One alert on one series (a watchlist alert has one per member)."""
@@ -316,6 +385,7 @@ class Watching:
         self._pending_closed: list[int] = []
         self._last_forming_bar: int | None = None
         self._last_forming_seq: int | None = None
+        self._last_fire_ctx: tuple[bool, int | None] = (True, None)
         for condition in self.conditions:
             for operand in operands(condition):
                 if operand["kind"] in ("indicator", "alertcondition") and tap_key(operand) not in self.taps:
@@ -382,6 +452,7 @@ class Watching:
             self._last_forming_bar = bar_time
             self._last_forming_seq = seq
         if self.rule.observe(bar_time, closed, values, self.watch.feed.realtime, now_ms()):
+            self._last_fire_ctx = (closed, seq)
             self.alerts.fire(self, bar_time, values[0].left)
 
     def from_bars(self) -> bool:
@@ -390,29 +461,60 @@ class Watching:
     def on_indicator_error(self, code: str, message: str, line: int | None = None) -> None:
         self.alerts.schedule_indicator_failed(self.alert_id, code, message, line, watching=self)
 
-    def rebase(self) -> None:
-        if any(not tap.ready for tap in self.taps.values()):
-            return
-        self._pending_closed.clear()
-        self._last_forming_bar = None
-        self._last_forming_seq = None
-        lefts = []
+    def _closed_lefts(self, up_to_time: int | None = None) -> list[list[float | None]]:
+        lefts: list[list[float | None]] = []
         for condition in self.conditions:
             left = condition["left"]
             if condition["op"] not in MOVING_OPS:
                 lefts.append([])
             elif left["kind"] == "price":
                 columns = self.watch.feed.columns
+                col_times = columns["time"]
+                end = bisect_right(col_times, up_to_time) if up_to_time is not None else len(col_times)
                 lefts.append([price({name: columns[name][index] for name in ("open", "high", "low", "close", "volume")},
-                                    left["field"]) for index in range(len(columns["time"]))])
+                                    left["field"]) for index in range(end)])
             elif left["kind"] == "indicator":
-                lefts.append(self.taps[tap_key(left)].values.get(left["output"], []))
+                tap = self.taps[tap_key(left)]
+                col = tap.values.get(left["output"], [])
+                end = bisect_right(tap.times, up_to_time) if up_to_time is not None else len(col)
+                lefts.append(col[:end])
             elif left["kind"] == "value":
                 lefts.append([left["value"]])
             else:
                 lefts.append([])
+        return lefts
+
+    def refresh_history_after_backfill(self, up_to_time: int | None = None) -> None:
+        """Silently refresh moving windows and closed baseline after a historical backfill revision."""
+        if any(not tap.ready for tap in self.taps.values()):
+            return
+        target_time = up_to_time
+        if target_time is None:
+            times = self.watch.feed.columns["time"]
+            target_time = times[-1] if times else None
+        last_closed = self.values(target_time, True) if target_time is not None else None
+        self.rule.refresh_history(self._closed_lefts(up_to_time=target_time), last_closed)
+
+    def rebase(self) -> None:
+        if any(not tap.ready for tap in self.taps.values()):
+            return
+        self._pending_closed.clear()
+        self._last_forming_bar = None
+        self._last_forming_seq = None
         times = self.watch.feed.columns["time"]
-        self.rule.rebase(lefts, self.values(times[-1], True) if times else None)
+        candidates: list[int] = []
+        if times:
+            candidates.append(times[-1])
+        for tap in self.taps.values():
+            if tap.times:
+                candidates.append(tap.times[-1])
+        baseline_time = min(candidates) if candidates else None
+        last_closed = self.values(baseline_time, True) if baseline_time is not None else None
+        self.rule.rebase(
+            self._closed_lefts(up_to_time=baseline_time if last_closed is not None else None),
+            last_closed,
+            last_closed_time=baseline_time if last_closed is not None else None,
+        )
 
 
 class SeriesWatch:
@@ -933,6 +1035,27 @@ class Alerts:
                 self.drop(watching)
             watched = {watching.member["instrumentId"] for watching in watchings}
             to_add = [(inst, ser) for inst, ser in members if inst["instrumentId"] not in watched]
+            if is_watchlist:
+                if not watchings:
+                    self._watchlist_failures.pop(alert_id, None)
+                elif alert_id in self._watchlist_failures:
+                    wanted_syms = {
+                        inst.get("displaySymbol") or inst["instrumentId"]
+                        for inst, _ser in members
+                    }
+                    retrying_syms = {
+                        inst.get("displaySymbol") or inst["instrumentId"]
+                        for inst, _ser in to_add
+                    }
+                    kept = {
+                        sym: msg
+                        for sym, msg in self._watchlist_failures[alert_id].items()
+                        if sym in wanted_syms and sym not in retrying_syms
+                    }
+                    if kept:
+                        self._watchlist_failures[alert_id] = kept
+                    else:
+                        self._watchlist_failures.pop(alert_id, None)
             failures: dict[str, str] = {}
             first_error: Exception | None = None
             sem = asyncio.Semaphore(8)
@@ -1042,10 +1165,14 @@ class Alerts:
                     for watching in failed_watchings:
                         if watching in watchings:
                             self.drop(watching)
-            if is_watchlist and failures:
-                self._watchlist_failures[alert_id] = failures
-                if not watchings and first_error is not None:
-                    raise first_error
+            if is_watchlist:
+                merged_failures = {**(self._watchlist_failures.get(alert_id) or {}), **failures}
+                if merged_failures:
+                    self._watchlist_failures[alert_id] = merged_failures
+                    if not watchings and first_error is not None:
+                        raise first_error
+                else:
+                    self._watchlist_failures.pop(alert_id, None)
             else:
                 self._watchlist_failures.pop(alert_id, None)
             self.source_changed_for(alert_id)
@@ -1140,7 +1267,11 @@ class Alerts:
         workspace, alert = entry
         if alert["state"] != "active":
             return
-        if alert["target"]["kind"] == "watchlist" and watching is not None and code != "script_error":
+        if (
+            alert["target"]["kind"] == "watchlist"
+            and watching is not None
+            and code not in ("script_error", "source_disabled", "source_uninstalled")
+        ):
             running = self.running.get(alert_id, [])
             if watching in running and len(running) > 1:
                 self.drop(watching)
@@ -1293,11 +1424,39 @@ class Alerts:
         stored = self.store.object("alert_fired_bar", alert["id"]) or {"id": alert["id"], "bars": {}}
         stored["bars"][member["instrumentId"]] = bar_time
         symbol = member["displaySymbol"]
-        message = alert["message"] or default_message(alert, symbol)
-        if alert["target"]["kind"] == "watchlist" and alert["message"]:
-            message = f"{symbol}: {message}"
+        timeframe = self._alert_timeframe(alert)
+        closed, seq = watching._last_fire_ctx
+        bar = watching.watch.bar(bar_time, closed, seq=seq)
+        if bar is None and not closed:
+            bar = watching.watch.bar(bar_time, True)
+        plots: list[PlotValue] = []
+        for tap in watching.taps.values():
+            plots.extend(tap.plot_values(bar_time, closed, seq=seq))
+        price_format = watching.watch.feed.price_format or {}
+        raw_prec = price_format.get("precision", 2)
+        price_precision = int(raw_prec) if isinstance(raw_prec, int) and not isinstance(raw_prec, bool) else 2
+        pctx = PlaceholderContext(
+            instrument=member,
+            interval=timeframe or "",
+            bar_time=bar_time,
+            fired_at=fired_at,
+            bar=bar,
+            price_precision=price_precision,
+            plots=tuple(plots),
+        )
+        raw_name = alert.get("name")
+        rendered_name = render_template(raw_name, pctx) if raw_name else None
+        raw_message = alert.get("message") or ""
+        if raw_message:
+            rendered_message = render_template(raw_message, pctx)
+            if alert["target"]["kind"] == "watchlist" and not has_ticker_placeholder(raw_message):
+                message = f"{symbol}: {rendered_message}"
+            else:
+                message = rendered_message
+        else:
+            message = default_message(alert, symbol)
         event = {"id": "fi-" + uuid.uuid4().hex[:12], "alertId": alert["id"],
-                 "alertName": alert.get("name") or None, "timeframe": self._alert_timeframe(alert),
+                 "alertName": rendered_name or None, "timeframe": timeframe,
                  "at": fired_at, "barTime": bar_time,
                  "instrumentId": member["instrumentId"], "symbol": symbol, "message": message, "value": value,
                  "delivered": {}}
@@ -1353,7 +1512,8 @@ class Alerts:
         return {"workspaceId": workspace, "panel": "chart.main", "state": {"objectId": object_id}}
 
     async def notify(self, workspace: str, alert: dict, event: dict) -> None:
-        title = alert["name"] or t("Alert on {symbol}", symbol=event["symbol"])
+        raw_title = event["alertName"] if "alertName" in event else alert.get("name")
+        title = raw_title or t("Alert on {symbol}", symbol=event["symbol"])
         channels = dict(alert["channels"])
         if self.defaults_of is not None:
             defaults = self.defaults_of(workspace)

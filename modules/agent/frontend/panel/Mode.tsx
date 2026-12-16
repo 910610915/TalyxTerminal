@@ -1,3 +1,4 @@
+import { usePanelBack } from "@talyx/sdk";
 import { t } from "../i18n";
 import { useState } from "react";
 import { TxSegmented, type ModuleContext } from "@talyx/sdk";
@@ -29,7 +30,16 @@ export function AgentMode({ctx,initial,onState}: {ctx:ModuleContext;initial:Pane
     if (state.botLineId) setBotLine(state.botLineId);
     onState({ mode: nextMode, conversationId: state.conversationId ?? selected, botLineId: state.botLineId ?? botLine });
   });
-  const control = <ModeSwitch mode={mode} onMode={next => {setMode(next);onState({mode:next,conversationId:selected,botLineId:botLine});}} />;
+  const switchMode = (next: Mode) => {
+    setMode(next);
+    onState({mode:next,conversationId:selected,botLineId:botLine});
+  };
+  usePanelBack(ctx, () => {
+    if (mode !== "bots") return false;
+    switchMode("chats");
+    return true;
+  });
+  const control = <ModeSwitch mode={mode} onMode={switchMode} />;
   return mode === "chats" ? <ChatPanel ctx={ctx} initial={selected} mode={control} onSelect={id => {
     setSelected(id ?? undefined);onState({mode,conversationId:id ?? undefined,botLineId:botLine});
   }} /> : <BotPanel ctx={ctx} mode={control} initialLine={botLine} />;

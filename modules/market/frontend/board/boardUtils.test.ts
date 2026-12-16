@@ -1,7 +1,7 @@
 import type { ModuleContext } from "@talyx/sdk";
 import { describe, expect, it, vi } from "vitest";
 import { panelCall } from "../panel/data";
-import { marketLabel, marketOfVenue } from "./dataPanelShared";
+import { datasetKindLabel, marketLabel, marketOfVenue } from "./dataPanelShared";
 import { formatDisplayCode, resolveInstLabels } from "./cells";
 import {
   clampDailyLastPx,
@@ -238,5 +238,12 @@ describe("Board utilities, charts, polling, formatting & panelCall regressions",
   it("maps Taiwan venue codes to localized label and market key", () => {
     expect(marketLabel("TW")).toBe("Taiwan");
     expect(marketOfVenue("TW")).toBe("tw");
+  });
+
+  it("formats global and asset-level derived_value library labels", () => {
+    expect(marketLabel("global")).toBe("Global");
+    expect(marketLabel("asset:crypto")).toBe("Crypto assets");
+    expect(datasetKindLabel("derived_value", "1d", "last", { provider: "onchain_ext", key: "mvrv_z", metricLabel: "MVRV Z-Score" })).toBe("MVRV Z-Score · 1d");
+    expect(datasetKindLabel("derived_value", null, "last", { provider: "onchain_ext", key: "macro_liq" })).toBe("onchain_ext:macro_liq");
   });
 });

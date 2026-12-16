@@ -1,173 +1,331 @@
-/** Quant home: what to handle first (each row ends in its one action), then what runs and waits beside New, then recently changed objects with
-    their representative run's key number. Weakening and late items only get a link to the library; Home lists what needs a hand now. */
+/* TALYX Quant Home — wired to real Quant backend (`GET /home` + `read_resources(part="presets")`).
+   4 equal-rank vector cover cards (Signal / Allocation / Strategy / Notebook) and Recently changed table.
+   Plain-text status & metadata hierarchy — zero bordered status pills, zero Attention/Queue/Checks columns. */
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  TxButton, TxIcon, TxSearch, TxSegmented, TxTable, TxTd, TxTh, type ModuleContext,
+} from "@talyx/sdk";
 import { t } from "../i18n";
-import { useEffect, useMemo, useState } from "react";
-import { TxButton, TxIcon, TxLive, TxObjectTitle, TxSpacer, TxTag, useTxToast, type ModuleContext } from "@talyx/sdk";
-import { at as at_, route } from "../types";
-import { libraryApi } from "../library/api";
-import { ago } from "../library/format";
-import { type Preset, type Kind, type ObjectList, type ObjectRow, KINDS, useEvent, useThrottled } from "../objects";
-import { ChecksCell, KeyNumberCell, RepCell, whenText } from "./cells";
-import "./objects.css";
+import { route } from "../types";
+import { PEER_KINDS, normalizeObjectSummary, useEvent, useThrottled, type Kind, type LegacyArchiveInfo, type ObjectRow, type Preset, type ResearchKind } from "../objects";
+import { nf, pc, toneClass, when } from "../shared/format";
+import { HomeCoverArt } from "./HomeCovers";
 import "./home.css";
 
-/** One thing to handle (quant_home.attention): why, since when, and the one action that deals with it. */
-export interface AttentionItem {
-  tone: "fix" | "watch"; label: string; state: string; count?: number; why: string; since: number;
-  subject: {kind: "library" | "object"; id: string | null; name: string; version?: number; versionId?: string; itemKind?: string};
-  action: {id: string; label: string; versionId?: string; itemId?: string; objectId?: string; runId?: string};
-}
-export interface QueueJob { subject: {kind: string; id: string | null; name: string; versionId?: string}; what: string; at?: number; state: "running" | "queued"; progress?: number | null; can_stop: boolean; elapsed?: number | string | null; left?: string }
-/** How long a job has run, from when it started (the queue gives that moment): "12:40", or "1:02:05" past an hour. */
-export function elapsedText(value: number | string | null | undefined, now = Date.now()): string {
-  if (typeof value !== "number") return value ?? "";
-  const seconds = Math.max(0, Math.round((now - value) / 1000)), two = (n: number) => String(n).padStart(2, "0");
-  return seconds >= 3600 ? `${Math.floor(seconds / 3600)}:${two(Math.floor(seconds / 60) % 60)}:${two(seconds % 60)}` : `${Math.floor(seconds / 60)}:${two(seconds % 60)}`;
+export interface HomeResponse {
+  scope: "workspace" | "all";
+  workspaceId: string;
+  counts: Record<string, number>;
+  totalObjects: number;
+  libraryCount: number;
+  recent: Record<string, unknown>[];
+  legacyArchive?: LegacyArchiveInfo;
 }
 
-const kindLabel = (kind: string) => (KINDS as Record<string, {label: string}>)[kind]?.label ?? kind.charAt(0).toUpperCase() + kind.slice(1);
-
-export function AttentionSection({items, watch, summary, onAction, onOpen, onLibrary}: {items: AttentionItem[]; watch: number; summary: {onTime: number};
-  onAction(item: AttentionItem): void; onOpen(item: AttentionItem): void; onLibrary(): void}) {
-  return <section className="qv-home-sec">
-    <div className="qv-home-head"><h3>{t("To handle")}</h3>{items.length > 0 && <b className="qv-home-count">{items.length}</b>}<span className="tx-spacer" />
-      {watch > 0 && <button type="button" className="qv-home-link" onClick={onLibrary}>{t("{watch} more to watch in the library", { watch })}</button>}</div>
-    {items.length === 0 ? <div className="qv-home-calm">{t("Nothing to handle")}{summary.onTime > 0 && <> <span className="qv-home-dim">·</span> {summary.onTime === 1 ? t.rich("{count} library item on time", { count: <b>{summary.onTime}</b> }) : t.rich("{count} library items on time", { count: <b>{summary.onTime}</b> })}</>}</div>
-      : <table className="qv-table qv-home-attn"><tbody>{items.map((item, index) => <tr key={index} onClick={() => onOpen(item)}>
-        <td className="l"><span className="qv-home-name"><b title={item.subject.name}>{item.subject.name}</b>{item.subject.version ? <TxTag tone="version">{`v${item.subject.version}`}</TxTag> : null}<span className="qv-home-dim">{kindLabel(item.subject.itemKind ?? item.subject.kind)}</span></span></td>
-        {/* The state as a word in its tone before why; when it only repeats the action at the row's end, the action alone says it. */}
-        <td className="l qv-home-why" title={item.why}>{item.label !== item.action.label && <span className="qv-home-state" data-tone={item.tone}>{item.label + (item.count && item.count > 1 ? ` ×${item.count}` : "")}</span>}{item.why}</td><td className="qv-home-dim" title={new Date(item.since).toLocaleString()}>{ago(item.since)}</td>
-        <td className="qv-home-act"><TxButton size="sm" onClick={event => {event.stopPropagation(); onAction(item);}}>{item.action.label}</TxButton></td></tr>)}</tbody></table>}
-  </section>;
+export interface QuantHomeProps {
+  ctx: ModuleContext;
+  all: boolean;
+  onAll: (value: boolean) => void;
+  presets: Preset[];
+  archiveNotice?: LegacyArchiveInfo | null;
+  onDismissArchiveNotice?: () => void;
+  onOpen: (id: string, runId?: string) => void;
+  onCreate: (kind: Kind, preset?: string) => void;
+  onOpenObjects: () => void;
+  onOpenLibrary: (itemId?: string) => void;
+  onOpenPackages: () => void;
 }
 
-export function QueueSection({jobs, onStop}: {jobs: QueueJob[]; onStop(job: QueueJob): void}) {
-  const running = jobs.filter(job => job.state === "running").length, queued = jobs.filter(job => job.state === "queued").length;
-  return <section className="qv-home-sec"><div className="qv-home-head"><h3>{t("Running and queued")}</h3><span className="qv-home-dim">{t("{running} running, {queued} queued", { running, queued })}</span></div>
-    <table className="qv-table qv-home-jobs"><tbody>{jobs.map((job, index) => <tr key={index}>
-      <td className="l"><span className="qv-home-name"><b>{job.subject.name}</b><span className="qv-home-dim">{kindLabel(job.subject.kind)}</span></span></td>
-      <td className="l">{job.state === "running" && typeof job.progress === "number" ? <TxLive label={job.what} value={job.progress} /> : <span className="qv-home-dim">{job.what}</span>}</td>
-      <td className="qv-home-dim num">{job.state === "running" ? elapsedText(job.elapsed) : ""}</td><td className="qv-home-dim">{job.left ?? ""}</td>
-      <td className="qv-home-act">{job.can_stop ? <TxButton variant="quiet" size="sm" onClick={() => onStop(job)}>{job.state === "queued" ? t("Cancel") : t.c("action", "Stop")}</TxButton> : null}</td></tr>)}</tbody></table></section>;
+const KIND_COPY: Record<ResearchKind, {label: string; blankLabel: string}> = {
+  signal: {label: t("Signal"), blankLabel: t("New signal")},
+  allocation: {label: t("Allocation"), blankLabel: t("New allocation")},
+  strategy: {label: t("Strategy"), blankLabel: t("New strategy")},
+  notebook: {label: t("Notebook"), blankLabel: t("Blank notebook")},
+};
+
+export interface MetricDisplay {
+  label: string;
+  value: string;
+  tone?: "tx-up" | "tx-down";
 }
 
-const BLANK: Partial<Record<Kind, string>> = {factor: t("Blank formula"), model: t("Standard pipeline"), allocation: t("Standard pipeline"), strategy: t("Blank"), notebook: t("Blank")};
-/** New: a column for each kind of object, in the order work flows (a factor feeds a model, a model an allocation or a strategy), each starting blank or
-    from what is ready-made for it; what a ready-made one is shows on hover. */
-/** A small drawing of what a kind of object gives, in the lines its own pages use: a factor's groups fanning out, a model's rolling windows (train,
-    validation, test), an allocation's weights over time, a strategy's equity over its drawdown, a notebook's cells over a chart. */
-export function KindArt({kind}: {kind: Kind}) {
-  const wave = (seed: number, at: number) => Math.sin(at * .9 + seed * 1.7) * 2.2 + Math.sin(at * 2.3 + seed) * 1.1;
-  const path = (points: [number, number][]) => points.map(([x, y], index) => `${index ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
-  const steps = Array.from({length: 25}, (_, index) => index);
-  let body: React.ReactNode = null;
-  if (kind === "factor") {
-    // Five groups from one start: the lowest falls, the highest rises, the middle ones between (cold to warm, as the groups chart draws them).
-    const colours = ["var(--tx-chart-order-1)", "var(--tx-chart-order-2)", "var(--tx-chart-order-3)", "var(--tx-chart-order-4)", "var(--tx-text)"];
-    body = colours.map((colour, group) => <path key={group} d={path(steps.map(at => [20 + at * 8.3, 46 - (group - 2) * at * .62 + wave(group, at) * (at / 24)]))}
-      stroke={colour} strokeWidth={group === 4 ? 1.6 : 1.2} fill="none" strokeLinecap="round" />);
-  } else if (kind === "model") {
-    // Rolling windows: each row trains on a span, validates on the next, tests on the one after; the next row starts later.
-    body = [0, 1, 2, 3].map(row => { const x = 18 + row * 22, y = 19 + row * 15;
-      return <g key={row}><rect x={x} y={y} width={92} height={8} rx={2} fill="var(--tx-white-08)" /><rect x={x + 94} y={y} width={22} height={8} rx={2} fill="var(--tx-white-20)" />
-        <rect x={x + 118} y={y} width={22} height={8} rx={2} fill="var(--tx-text-2)" /></g>; });
-  } else if (kind === "allocation") {
-    // Three weights stacked to the whole, each period a little different.
-    // Bands from edge to edge of the cover; only the lines between them are drawn.
-    const flat = (y: number) => steps.map(at => [20 + at * 8.3, y] as [number, number]);
-    const edge = (band: number) => steps.map(at => [20 + at * 8.3, 16 + band * 20 + wave(band + 3, at) * 1.6] as [number, number]);
-    const fills = ["var(--tx-series-1)", "var(--tx-series-2)", "var(--tx-series-3)"];
-    body = <>{fills.map((fill, band) => { const top = band === 0 ? flat(16) : edge(band), bottom = band === 2 ? flat(76) : edge(band + 1);
-      return <path key={band} d={`${path(top)} ${path([...bottom].reverse()).replace(/^M/, "L")} Z`} fill={fill} fillOpacity={.26} />; })}
-      {[1, 2].map(band => <path key={`e${band}`} d={path(edge(band))} stroke={fills[band]} strokeOpacity={.8} strokeWidth={1.2} fill="none" />)}</>;
-  } else if (kind === "strategy") {
-    // Equity rising with its setbacks; under it, how far each day stood below the last high.
-    let high = -Infinity;
-    const equity = steps.map(at => { const value = at * 1.5 + wave(7, at) * 2.4; return [20 + at * 8.3, 52 - value] as [number, number]; });
-    const under = equity.map(([x, y]) => { high = Math.max(high, 52 - y); return [x, 62 + (high - (52 - y)) * 2.2] as [number, number]; });
-    body = <><path d={`M20 62 ${path(under).replace(/^M/, "L")} L219 62 Z`} fill="var(--tx-down)" fillOpacity={.22} />
-      <path d={path(equity)} stroke="var(--tx-text)" strokeWidth={1.6} fill="none" strokeLinejoin="round" strokeLinecap="round" /></>;
-  } else if (kind === "notebook") {
-    // Cells of code, and the chart one of them drew.
-    body = <>{[[118, 0], [86, 1], [134, 2], [64, 3]].map(([width, row]) => <rect key={row} x={20} y={16 + row * 11} width={width} height={5} rx={2.5} fill={row === 1 ? "var(--tx-white-20)" : "var(--tx-white-10)"} />)}
-      {[10, 18, 13, 24, 20, 30, 27].map((height, index) => <rect key={index} x={164 + index * 8} y={76 - height * 1.6} width={5} height={height * 1.6} rx={1.5} fill="var(--tx-text-3)" />)}</>;
+/** Extract the single primary neutral headline metric for a Quant object row. */
+export function primaryMetricOf(row: ObjectRow): MetricDisplay {
+  const nums = row.keyNumbers ?? (row.representativeRun?.numbers as Record<string, unknown> | undefined) ?? null;
+  if (row.kind === "signal" || row.kind === "factor" || row.kind === "model") {
+    const ic = typeof nums?.rankIc === "number" ? nums.rankIc : typeof nums?.ic === "number" ? nums.ic : null;
+    if (ic !== null) return {label: t("Rank IC"), value: `${ic > 0 ? "+" : ic < 0 ? "−" : ""}${Math.abs(ic).toFixed(4)}`, tone: toneClass(ic)};
+    const spread = typeof nums?.longShortNet === "number"
+      ? nums.longShortNet
+      : typeof nums?.longShort === "number"
+        ? nums.longShort
+        : null;
+    if (spread !== null) return {label: t("Long–Short"), value: pc(spread), tone: toneClass(spread)};
   }
-  return <svg className="qv-home-art" viewBox="0 0 240 90" aria-hidden="true" focusable="false">{body}</svg>;
+  if (row.kind === "strategy" || row.kind === "allocation") {
+    const sharpe = typeof nums?.sharpe === "number" ? nums.sharpe : typeof nums?.dailySharpe === "number" ? nums.dailySharpe : null;
+    if (sharpe !== null) return {label: t("Sharpe"), value: nf(sharpe, 2), tone: toneClass(sharpe)};
+    const total = typeof nums?.totalReturn === "number" ? nums.totalReturn : typeof nums?.cagr === "number" ? nums.cagr : null;
+    if (total !== null) return {label: t("Return"), value: pc(total, 1), tone: toneClass(total)};
+  }
+  if (row.kind === "notebook") {
+    if (typeof row.cells === "number") return {label: t("Cells"), value: String(row.cells)};
+  }
+  const latestState = row.lastRun?.state;
+  if (latestState === "failed") return {label: "", value: t("Failed")};
+  if (latestState === "running" || latestState === "preparing") return {label: "", value: t("Running")};
+  return {label: "", value: "—"};
 }
 
-export function NewSection({kinds, presets, counts = {}, onCreate}: {kinds: Kind[]; presets: Preset[]; counts?: Partial<Record<Kind, number>>; onCreate(kind: Kind, preset?: string): void}) {
-  const order = (["factor", "model", "allocation", "strategy", "notebook"] as Kind[]).filter(kind => kinds.includes(kind));
-  return <section className="qv-home-sec qv-home-new"><div className="qv-home-head"><h3>{t("New")}</h3></div>
-    <div className="qv-home-kinds" style={{["--qv-kinds" as string]: order.length}}>{order.map(kind => {
-      const own = presets.filter(preset => preset.kind === kind);
-      // Each kind a cover with a drawing of what it gives; the cover starts a blank one, as the first row under it does.
-      return <div key={kind} className="qv-home-kind">
-        <div className="qv-home-cover"><KindArt kind={kind} /><TxButton variant="row" aria-label={t("New {label}", { label: KINDS[kind].label.toLowerCase() })} onClick={() => onCreate(kind)} /></div>
-        <h4><span>{KINDS[kind].label}</span>{counts[kind] ? <span className="qv-home-dim">{counts[kind]}</span> : null}</h4>
-        <TxButton variant="row" size="sm" onClick={() => onCreate(kind)}><TxIcon name="plus" />{BLANK[kind]}</TxButton>
-        {own.length > 0 && <ul aria-label={t("Ready-made {plural}", { plural: KINDS[kind].plural.toLowerCase() })}>{own.map(preset => <li key={preset.id}>
-          <TxButton variant="row" size="sm" title={preset.description} onClick={() => onCreate(kind, preset.id)}><span className="qv-home-dim">{preset.label}</span></TxButton></li>)}</ul>}
-      </div>;
-    })}</div></section>;
-}
+export function QuantHome({
+  ctx,
+  all,
+  onAll,
+  presets,
+  archiveNotice,
+  onDismissArchiveNotice,
+  onOpen,
+  onCreate,
+  onOpenObjects,
+  onOpenLibrary,
+  onOpenPackages,
+}: QuantHomeProps) {
+  const [home, setHome] = useState<HomeResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const workspaceId = ctx.workspace.identity.get()?.workspaceId ?? null;
+  const loadSeq = useRef(0);
 
-export function RecentSection({items, total, onOpen, onAll}: {items: ObjectRow[]; total: number; onOpen(row: ObjectRow): void; onAll(): void}) {
-  return <section className="qv-home-sec"><div className="qv-home-head"><h3>{t("Recently changed")}</h3><span className="tx-spacer" /><button type="button" className="qv-home-link" onClick={onAll}>{total === 1 ? t("All objects") : t("All {total} objects", { total })}</button></div>
-    <table className="qv-table qv-home-recent"><thead><tr><th className="l">{t("Name")}</th><th className="l">{t("Kind")}</th><th className="l" title={t("Published run; else the starred one; else the latest successful")}>{t("Representative run")}</th><th className="l">{t("Key number")}</th><th title={t("Checks passed")}>{t("Checks")}</th><th>{t("Changed")}</th></tr></thead>
-      <tbody>{items.map(row => <tr key={row.id} onClick={() => onOpen(row)}><td className="l"><span className="qv-home-name"><b>{row.name}</b>{["factor", "model", "allocation"].includes(row.kind) && !row.library && <TxTag tone="muted">{(row.runsCount ?? 0) === 0 ? t("draft") : t("candidate")}</TxTag>}</span></td>
-        <td className="l qv-home-dim">{KINDS[row.kind].label}</td><td className="l"><RepCell o={row} /></td><td className="l"><KeyNumberCell o={row} /></td><td><ChecksCell o={row} /></td><td className="qv-home-dim">{whenText(row.changedAt)}</td></tr>)}</tbody></table></section>;
-}
-
-/* ---------------------------------------------------------------- the page: what the backend says about now */
-
-export function QuantHome({ctx, list, presets, onOpen, onCreate, onOpenObjects, onOpenLibrary, onOpenVersion}: {ctx: ModuleContext; list: ObjectList | null; presets: Preset[];
-  onOpen(id: string, runId?: string): void; onCreate(kind: Kind, preset?: string): void; onOpenObjects(): void; onOpenLibrary(itemId?: string, versionId?: string): void; onOpenVersion(versionId: string): void}) {
-  const toast = useTxToast();
-  const api = useMemo(() => libraryApi(ctx), [ctx]);
-  const [attention, setAttention] = useState<{items: AttentionItem[]; watchInLibrary: number} | null>(null);
-  const [queue, setQueue] = useState<{jobs: QueueJob[]} | null>(null);
-  const [onTime, setOnTime] = useState(0);
-  const [tick, setTick] = useState(0);
   const load = () => {
-    void route<{items: AttentionItem[]; watchInLibrary: number}>(ctx, "GET", "/quant/attention").then(setAttention, () => undefined);
-    void route<{jobs: QueueJob[]}>(ctx, "GET", "/quant/queue").then(setQueue, () => undefined);
-    void api.list().then(value => setOnTime(value.items.filter(item => item.state === "ok").length), () => undefined);
+    const seq = ++loadSeq.current;
+    return route<HomeResponse>(ctx, "GET", "/home", {scope: all ? "all" : "workspace", limit: 50}).then(
+      value => {
+        if (seq !== loadSeq.current) return;
+        setHome(value);
+        setError(null);
+      },
+      reason => {
+        if (seq !== loadSeq.current) return;
+        setError(reason instanceof Error ? reason.message : String(reason));
+      },
+    );
   };
-  useEffect(load, [tick]);
-  useEffect(() => {const timer = setInterval(() => setTick(value => value + 1), 6000); return () => clearInterval(timer);}, []);
-  useEvent(ctx, "quant.library_changed", () => setTick(value => value + 1));
-  // Runs report several times a second while they go: home reads again once a second at most.
-  const runsChanged = useThrottled(() => setTick(value => value + 1));
-  useEvent(ctx, "quant.object_run_changed", runsChanged);
-  const said = (action: Promise<unknown>, title: string) => action.then(() => {toast({title}); setTick(value => value + 1);}, reason => toast({title: reason instanceof Error ? reason.message : String(reason), tone: "failed"}));
-  const open = (item: AttentionItem) => {
-    if (item.subject.kind === "library") onOpenLibrary(item.subject.id ?? undefined, item.subject.versionId); else if (item.subject.id) onOpen(item.subject.id);
-  };
-  const act = (item: AttentionItem) => {
-    const subject = item.subject, action = item.action;
-    if ((action.id === "retry" || action.id === "check_source") && subject.versionId) void said(api.retry(subject.versionId), t("Retrying {name} v{version} now", { name: subject.name, version: subject.version ?? "" }));
-    else if (action.id === "open_input" && subject.versionId) onOpenVersion(subject.versionId);
-    else if (action.id === "review_period" && action.objectId) onOpen(action.objectId, action.runId);  // the review is in the allocation's Work
-    else if (action.id === "republish" && action.objectId) onOpen(action.objectId, action.runId);  // a failure a retry cannot mend: run it there and publish again
-    else if (action.id === "switch_version" && action.versionId && subject.id) void said(route(ctx, "POST", at_`/objects/${subject.id}/library-version`, {versionId: action.versionId}), t("{name} now pins the newer version; run it again to see the difference", { name: subject.name }));
-    else if (subject.versionId) onOpenVersion(subject.versionId); else open(item);
-  };
-  const stop = (job: QueueJob) => {
-    if (job.subject.kind === "library" && job.subject.versionId) void said(api.cancel(job.subject.versionId), t("Cancelled the update of {name}", { name: job.subject.name }));
-    else if (job.subject.id) void said(route(ctx, "POST", at_`/object-runs/${job.subject.id}/cancel`), t("Stopped {name}", { name: job.subject.name }));
-  };
-  const all = (list?.items ?? []) as ObjectRow[];
-  const recent = useMemo(() => all.filter(row => row.inThisWorkspace !== false).sort((a, b) => (b.changedAt ?? b.updatedAt) - (a.changedAt ?? a.updatedAt)).slice(0, 10), [list]);
-  const kinds = (list?.kinds ?? []).filter(item => item.creatable).map(item => item.kind);
-  const counts = Object.fromEntries((list?.kinds ?? []).map(item => [item.kind, item.count])) as Partial<Record<Kind, number>>;
-  return <div className="qv-home-page">
-    <div className="qx-bar"><TxButton variant="quiet" size="sm" onClick={onOpenObjects}><TxIcon name="list" />{t("All objects")}</TxButton><TxObjectTitle name={t("Quant")} kind={t("Home")} /><TxSpacer />
-      <TxButton variant="quiet" size="sm" onClick={() => onOpenLibrary()}><TxIcon name="bookmark" />{t("Library")}</TxButton></div>
-    <div className="qv-scroll qv-home">
-      <AttentionSection items={attention?.items ?? []} watch={attention?.watchInLibrary ?? 0} summary={{onTime}} onAction={act} onOpen={open} onLibrary={() => onOpenLibrary()} />
-      {(queue?.jobs ?? []).length > 0 && <QueueSection jobs={queue!.jobs} onStop={stop} />}
-      <NewSection kinds={kinds} presets={presets} counts={counts} onCreate={onCreate} />
-      {recent.length > 0 && <RecentSection items={recent} total={all.filter(row => row.inThisWorkspace !== false).length} onOpen={row => onOpen(row.id)} onAll={onOpenObjects} />}
+
+  useEffect(() => {void load();}, [ctx, all]);
+  const refresh = useThrottled(() => void load());
+  useEvent(ctx, "quant.object_changed", refresh);
+  useEvent(ctx, "quant.object_run_changed", refresh);
+  useEvent(ctx, "quant.library_changed", refresh);
+
+  const rows = useMemo(
+    () => (home?.recent ?? []).map(raw => normalizeObjectSummary(raw, workspaceId)),
+    [home, workspaceId],
+  );
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter(row => {
+      const kindLabel = KIND_COPY[row.kind as ResearchKind]?.label ?? row.kind;
+      return (
+        row.name.toLowerCase().includes(q)
+        || kindLabel.toLowerCase().includes(q)
+        || (row.folder ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [rows, query]);
+
+  const totalObjects = home?.totalObjects ?? rows.length;
+  const counts = home?.counts ?? {};
+  const scopeValue = all ? "all" : "workspace";
+
+  return (
+    <div className="qv2-page">
+      <header className="tx-panelhead qv2-head">
+        <div className="qv2-home-brand">{t("Quant")}</div>
+        <span className="tx-spacer" />
+        <nav className="qv2-head-links" aria-label={t("Quant sections")}>
+          <TxButton variant="quiet" size="sm" onClick={onOpenObjects}>{t("All objects")}</TxButton>
+          <TxButton variant="quiet" size="sm" onClick={() => onOpenLibrary()}>{t("Library")}</TxButton>
+          <TxButton variant="quiet" size="sm" onClick={onOpenPackages}>{t("Packages")}</TxButton>
+        </nav>
+      </header>
+      {error && (
+        <div className="qx-page-error" role="alert">
+          <span>{error}</span>
+          <TxButton size="sm" variant="quiet" onClick={() => setError(null)}>{t("Dismiss")}</TxButton>
+        </div>
+      )}
+
+      <div className="qv2-home-scroll">
+        <div className="qv2-home-inner">
+          {archiveNotice?.hasLegacyArchive && (
+            <div className="qv2-archive-notice" role="status">
+              <span>
+                {t("This workspace referenced an older Quant v0.3 object. Previous files were archived to")}{" "}
+                <code>{archiveNotice.archivePath}</code>.
+              </span>
+              {onDismissArchiveNotice && (
+                <TxButton variant="quiet" size="sm" onClick={onDismissArchiveNotice}>{t("Dismiss")}</TxButton>
+              )}
+            </div>
+          )}
+
+          <section className="qv2-home-section">
+            <div className="qv2-section-bar">
+              <h2>{t("New")}</h2>
+              <span className="tx-spacer" />
+              <TxButton size="sm" variant="quiet" onClick={() => ctx.platform.settings.open("quant")}>
+                <TxIcon name="settings" />{t("Quant defaults")}
+              </TxButton>
+            </div>
+
+            <div className="qv2-card-grid">
+              {PEER_KINDS.map(kind => {
+                const copy = KIND_COPY[kind];
+                const kindPresets = presets.filter(item => item.kind === kind);
+                const count = counts[kind] ?? 0;
+                return (
+                  <article key={kind} className="qv2-card">
+                    <div className="qv2-card-cover">
+                      <HomeCoverArt kind={kind} />
+                      <TxButton
+                        variant="row"
+                        className="qv2-cover-hit"
+                        aria-label={copy.blankLabel}
+                        onClick={() => onCreate(kind)}
+                      />
+                    </div>
+
+                    <div className="qv2-card-body">
+                      <div className="qv2-card-title">
+                        <h3>{copy.label}</h3>
+                        <span className="tx-num qv2-card-count">{count}</span>
+                      </div>
+
+                      <div className="qv2-card-actions">
+                        <TxButton
+                          variant="row"
+                          size="sm"
+                          className="qv2-card-blank"
+                          onClick={() => onCreate(kind)}
+                        >
+                          <TxIcon name="plus" />
+                          <span>{copy.blankLabel}</span>
+                        </TxButton>
+
+                        {kindPresets.length > 0 && (
+                          <div className="qv2-card-presets">
+                            <span className="qv2-preset-heading">{t("Presets")}</span>
+                            {kindPresets.slice(0, 3).map(preset => (
+                              <TxButton
+                                key={preset.id}
+                                variant="row"
+                                size="sm"
+                                className="qv2-card-preset"
+                                title={preset.description}
+                                onClick={() => onCreate(kind, preset.id)}
+                              >
+                                <span>{preset.label || preset.name || preset.id}</span>
+                              </TxButton>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="qv2-home-section">
+            <div className="qv2-section-bar">
+              <h2>{t("Recently changed")}</h2>
+              <TxSegmented
+                label={t("Workspace scope")}
+                size="sm"
+                value={scopeValue}
+                onChange={value => onAll(value === "all")}
+                options={[
+                  {value: "workspace", label: t("This workspace")},
+                  {value: "all", label: t("All workspaces")},
+                ]}
+              />
+              <span className="tx-spacer" />
+              <TxSearch
+                className="qv2-home-search"
+                value={query}
+                onValueChange={setQuery}
+                placeholder={t("Filter objects")}
+                aria-label={t("Filter recently changed objects")}
+              />
+              <TxButton variant="quiet" size="sm" onClick={onOpenObjects}>
+                {totalObjects === 1 ? t("All objects") : t("All {total} objects", {total: totalObjects})}
+              </TxButton>
+            </div>
+
+            <div className="qv2-home-table-wrap">
+              <TxTable className="qv2-recent-table">
+                <thead>
+                  <tr>
+                    <TxTh>{t("Name")}</TxTh>
+                    <TxTh>{t("Kind")}</TxTh>
+                    <TxTh className="qv2-col-folder">{t("Folder")}</TxTh>
+                    <TxTh numeric>{t("Key metric")}</TxTh>
+                    <TxTh align="right">{t("Updated")}</TxTh>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map(row => {
+                    const kindLabel = KIND_COPY[row.kind as ResearchKind]?.label ?? row.kind;
+                    const metric = primaryMetricOf(row);
+                    const repNumber = row.representative.number;
+                    const repVersion = row.representative.version;
+                    return (
+                      <tr
+                        key={row.id}
+                        className="qv2-clickable-row"
+                        onClick={() => onOpen(row.id, row.representative.run ?? undefined)}
+                      >
+                        <TxTd>
+                          <span className="qv2-obj-cell">
+                            <span className="qv2-obj-name">{row.name}</span>
+                            {repVersion ? <span className="qv2-obj-meta">{repVersion}</span> : repNumber !== null ? <span className="qv2-obj-meta">#{repNumber}</span> : null}
+                            {all && !row.inThisWorkspace && <span className="qv2-obj-meta">{t("Other workspace")}</span>}
+                          </span>
+                        </TxTd>
+                        <TxTd className="tx-muted">{kindLabel}</TxTd>
+                        <TxTd className="tx-muted qv2-col-folder">{row.folder ?? "—"}</TxTd>
+                        <TxTd numeric>
+                          <span className="qv2-metric-cell">
+                            {metric.label && <span className="qv2-metric-label">{metric.label}</span>}
+                            <span className={metric.tone}>{metric.value}</span>
+                          </span>
+                        </TxTd>
+                        <TxTd align="right" className="tx-muted">
+                          {row.updatedAt ? when(row.updatedAt) : "—"}
+                        </TxTd>
+                      </tr>
+                    );
+                  })}
+                  {filtered.length === 0 && (
+                    <tr>
+                      <TxTd colSpan={5} className="qv2-table-empty">
+                        {query.trim()
+                          ? t("No matching objects in this view.")
+                          : all
+                            ? t("No Quant objects yet. Start from a card above.")
+                            : t("No objects in this workspace yet. Start from a card above.")}
+                      </TxTd>
+                    </tr>
+                  )}
+                </tbody>
+              </TxTable>
+            </div>
+          </section>
+        </div>
+      </div>
     </div>
-  </div>;
+  );
 }

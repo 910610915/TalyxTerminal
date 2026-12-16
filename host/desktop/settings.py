@@ -67,7 +67,7 @@ class PowerRequest:
         self.execute = execute
         self.queue = queue.Queue()
         self.requested = False
-        self.thread = threading.Thread(target=self._run, name="desktop-power")
+        self.thread = threading.Thread(target=self._run, name="desktop-power", daemon=True)
         self.thread.start()
 
     def _run(self):
