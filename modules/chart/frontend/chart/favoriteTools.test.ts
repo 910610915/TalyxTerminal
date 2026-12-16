@@ -32,6 +32,7 @@ describe("favorite tools & layout normalization", () => {
       favorites: { timeframes: ["1h"], chartTypes: ["candles"], indicators: [] },
     } as unknown as Layout;
     const normalized = withLayoutDefaults(legacy);
+    expect(normalized.sync.drawings).toBe(false);
     expect(normalized.favorites.drawingTools).toEqual(DEFAULT_FAVORITES.drawingTools);
     expect(normalized.magnet).toBe("off");
     expect(normalized.weakRange).toBe(30);
@@ -64,7 +65,7 @@ describe("favorite tools & layout normalization", () => {
   it("syncs kept UI fields into layout without false dirtying on identical values", () => {
     const base = withLayoutDefaults({
       arrangement: "1", charts: ["c1", "c2"], active: "c1",
-      sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false },
+      sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false, drawings: false },
       favorites: { ...DEFAULT_FAVORITES },
     });
     store.setState({ layouts: { p1: base }, ui: { p1: newPanelUi(base) } });

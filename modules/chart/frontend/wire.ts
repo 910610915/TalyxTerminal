@@ -81,12 +81,13 @@ export interface ChartDocument {
 export type SavedLayer = Omit<ResearchLayer, "markers" | "series"> & { visible: boolean; version: string; symbol: string };
 
 export interface ChartState { chartId: string; revision: number; document: ChartDocument; drawingGroup: string; canUndo: boolean; canRedo: boolean }
+export interface ChartMutationState extends ChartState { syncedCharts?: ChartState[] }
 
 export type Command =
   | { type: "layer.visible"; id: string; visible: boolean }
   | { type: "layer.delete"; id: string }
   | { type: "drawing.add"; value: Drawing }
-  | { type: "drawing.update"; id: string; patch: Partial<Pick<Drawing, "points" | "paneId" | "text" | "style" | "settings" | "visibility" | "locked" | "visible" | "name">> }
+  | { type: "drawing.update"; id: string; patch: Partial<Pick<Drawing, "points" | "paneId" | "text" | "style" | "settings" | "visibility" | "locked" | "visible" | "name" | "sync">> }
   | { type: "drawing.delete"; id: string }
   | { type: "drawing.bulk"; ids?: string[] | null; locked?: boolean; visible?: boolean; remove?: true }
   | { type: "drawing.duplicate"; ids: string[] }
@@ -164,9 +165,9 @@ export interface Routes {
   /** Which chart of this workspace stands for each chart a panel names (a copied workspace's panels name the original's). */
   "/charts/adopt": [{ chartIds: string[] }, { charts: Record<string, string> }];
   "/charts/create": [{ instrumentId?: string; timeframe?: string; priceBasis?: "last" | "mark" | "index"; importId?: string; copyOf?: string }, ChartState];
-  "/charts/commit": [{ chartId: string; baseRevision: number; commands: Command[] }, ChartState];
-  "/charts/undo": [{ chartId: string }, ChartState];
-  "/charts/redo": [{ chartId: string }, ChartState];
+  "/charts/commit": [{ chartId: string; baseRevision: number; commands: Command[]; syncChartIds?: string[] }, ChartMutationState];
+  "/charts/undo": [{ chartId: string; syncChartIds?: string[] }, ChartMutationState];
+  "/charts/redo": [{ chartId: string; syncChartIds?: string[] }, ChartMutationState];
   "/charts/save": [{ charts: { chartId: string; revision: number }[] }, Empty];
   "/charts/backfill": [{ chartId: string; to?: number; bars?: number }, { loaded: number; reachedStart: boolean; limitReached: boolean }];
   /** The visible range for indicators that read it: first and last visible bar times, or the newest `bars` while the
@@ -186,7 +187,10 @@ export interface Routes {
   "/alerts/update-latest": [{ alertId: string; revision: number }, Alert];
   "/alerts/check-health": [Empty, Empty];
   "/alerts/state": [{ alertId: string; revision: number; state: "active" | "paused" }, Alert];
+  "/alerts/pause-all": [Empty, { paused: number }];
+  "/alerts/restart-inactive": [Empty, { restarted: number; skippedExpired: number; failed: number }];
   "/alerts/delete": [{ alertId: string }, Empty];
+  "/alerts/delete-inactive": [Empty, { deleted: number }];
   "/alerts/log": [{ alertId?: string; before?: number; limit?: number }, { events: Fired[]; next: number | null }];
   "/alerts/log/clear": [{ id?: string | null }, { cleared: number }];
   "/sounds/list": [Empty, { sounds: SoundEntry[] }];
@@ -224,7 +228,7 @@ export interface PanelCommand {
   arrangement?: string;
   charts?: string[];
   activeChartId?: string;
-  sync?: Partial<{ symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean }>;
+  sync?: Partial<{ symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean; drawings: boolean }>;
   lockedCharts?: Record<string, boolean>;
   dom?: boolean;
   rightPanel?: "watchlist" | "alerts" | "objects" | null;

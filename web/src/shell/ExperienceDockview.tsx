@@ -1,18 +1,17 @@
 import { displayedPanelTitle } from "./workspaceSummary";
 import { t } from "./i18n";
 import { failure, TxTooltipProvider } from "@talyx/sdk";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef } from "react";
+import { type ReactNode, useCallback, useEffect, useRef } from "react";
 import { type IDockviewReactProps, type DockviewGroupPanel, DockviewReact, type DockviewApi, type DockviewReadyEvent, type SerializedDockview } from "dockview-react";
 import "dockview-react/dist/styles/dockview.css";
 import "./ExperienceDockview.css";
 
-import { useThemePolarity } from "../design/theme";
 import type { PanelArrangeInput, PanelLayoutInfo, PanelPosition } from "../kernel/registry";
 import type { ShellPanel } from "./workspaceChanges";
 import type { ShellModuleChoice } from "./shellChrome";
 import { panelRects, planDrop, planResize, sameArrangement, type DropPlan, type DropTarget } from "./dockLayout";
 import { arrangement, FREE, planFor, useDividers, usePanelDrag, withoutDeclaredMinimums } from "./dockDrag";
-import { DockEmptyWatermark, DockGroupAdd, DockGroupRestore, DockModuleTab, DockPreviewContext, dockComponents, noTabMenu, talyxDockThemeFor } from "./dockParts";
+import { DockEmptyWatermark, DockGroupAdd, DockGroupRestore, DockModuleTab, DockPreviewContext, dockComponents, noTabMenu, talyxDockTheme } from "./dockParts";
 
 export interface DockController {
   panelLayout(panelId: string): PanelLayoutInfo | null;
@@ -98,8 +97,6 @@ export function ExperienceDockview({
   modules = [],
   onAddModuleKind,
 }: ExperienceDockviewProps) {
-  const polarity = useThemePolarity();
-  const dockTheme = useMemo(() => talyxDockThemeFor(polarity), [polarity]);
   const apiRef = useRef<DockviewApi | null>(null);
   const disposablesRef = useRef<Array<{ dispose: () => void }>>([]);
   const layoutTimerRef = useRef<number | null>(null);
@@ -371,6 +368,48 @@ export function ExperienceDockview({
     apiRef.current = null;
   }, []);
 
+  // When a workspace frame (or ancestor) is hidden with `display: none`, Dockview's own ResizeObservers ignore the 0×0
+  // transition and skip re-layout when returning at the same size, leaving any overlay positioned while hidden stuck at
+  // 0×0. Force a layout pass once the host returns from hidden to visible.
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host || typeof ResizeObserver === "undefined") return;
+    let wasHidden = !host.offsetParent || host.clientWidth === 0 || host.clientHeight === 0;
+    let frame = 0;
+    const cancel = () => {
+      if (frame) {
+        window.cancelAnimationFrame(frame);
+        frame = 0;
+      }
+    };
+    const observer = new ResizeObserver(entries => {
+      const entry = entries[entries.length - 1];
+      const width = Math.round(entry?.contentRect.width ?? host.clientWidth);
+      const height = Math.round(entry?.contentRect.height ?? host.clientHeight);
+      if (!host.offsetParent || width === 0 || height === 0) {
+        wasHidden = true;
+        cancel();
+        return;
+      }
+      if (!wasHidden) return;
+      wasHidden = false;
+      cancel();
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        if (!host.offsetParent) return;
+        const rect = host.getBoundingClientRect();
+        const w = Math.round(rect.width);
+        const h = Math.round(rect.height);
+        if (w > 0 && h > 0) apiRef.current?.layout(w, h, true);
+      });
+    });
+    observer.observe(host);
+    return () => {
+      cancel();
+      observer.disconnect();
+    };
+  }, []);
+
   // Ctrl+Tab steps through the panels of the current group, Ctrl+Shift+Tab back.
   useEffect(() => {
     const step = (event: KeyboardEvent) => {
@@ -406,7 +445,7 @@ export function ExperienceDockview({
           rightHeaderActionsComponent={DockGroupRestore}
           watermarkComponent={DockEmptyWatermark}
           onReady={onReady}
-          theme={dockTheme}
+          theme={talyxDockTheme}
           defaultRenderer="always"
           singleTabMode="default"
           dndStrategy="pointer"

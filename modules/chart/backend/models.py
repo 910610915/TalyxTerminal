@@ -164,6 +164,7 @@ class ChartChange(Model):
     settings: dict[str, Any] | None = None
     visibility: dict[str, Any] | None = None
     locked: bool | None = None
+    sync: Literal["layout"] | None = None
     scale: Literal["same_percent", "new_left", "new_right"] | None = None
     color: Annotated[str | None, Field(min_length=1)] = None
 
@@ -271,6 +272,7 @@ class PanelSyncPatch(Model):
     crosshair: bool | None = None
     time: bool | None = None
     dateRange: bool | None = None
+    drawings: bool | None = None
 
 
 class ChartSlotId(RootModel[str]):

@@ -25,6 +25,7 @@ export interface Drawing {
   locked: boolean;
   visible: boolean;
   name?: string | null;
+  sync?: "layout" | null;
 }
 
 /** The geometry's point: a time in ms and a value on the pane's scale. */

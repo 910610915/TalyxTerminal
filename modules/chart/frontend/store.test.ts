@@ -27,7 +27,9 @@ import {
   settleCharts,
   store,
   switchSymbol,
+  syncPeersOf,
   toggleChartLock,
+  undo,
   watchWorkspace,
   workspaceChartCount,
   type ChartEntry,
@@ -296,7 +298,7 @@ describe("Chart store streaming, reconnect, layouts, and workspace caps", () => 
           arrangement: "1",
           charts: ["c1"],
           active: "c1",
-          sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false },
+          sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false, drawings: false },
           favorites: DEFAULT_FAVORITES,
         },
       },
@@ -539,7 +541,7 @@ describe("Chart store streaming, reconnect, layouts, and workspace caps", () => 
       arrangement: String(charts.length),
       charts,
       active: charts[0],
-      sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false },
+      sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false, drawings: false },
       favorites: { timeframes: [], chartTypes: [], indicators: [] },
     });
     store.setState({
@@ -615,7 +617,7 @@ describe("Chart store streaming, reconnect, layouts, and workspace caps", () => 
       arrangement: "2h",
       charts: ["c1", "c2"],
       active: "c1",
-      sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false },
+      sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false, drawings: false },
       favorites: DEFAULT_FAVORITES,
       lockedCharts: { c1: true },
     };
@@ -727,7 +729,7 @@ describe("Chart store streaming, reconnect, layouts, and workspace caps", () => 
           arrangement: "2h",
           charts: ["c1", "c2"],
           active: "c1",
-          sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false },
+          sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false, drawings: false },
           favorites: DEFAULT_FAVORITES,
           lockedCharts: { c1: true },
         },
@@ -788,5 +790,164 @@ describe("Chart store streaming, reconnect, layouts, and workspace caps", () => 
     setPricePointer("c1", { y: 10, price: 1 });
     expect("c1" in store.getState().hoverByChart).toBe(false);
     expect("c1" in store.getState().pricePointerByChart).toBe(false);
+  });
+
+  it("forwards syncChartIds for drawing commits and undo/redo in multi-chart layouts and adopts syncedCharts immediately", async () => {
+    const doc1 = makeDoc({ id: "c1" });
+    const doc2 = makeDoc({ id: "c2" });
+    const syncedDoc2 = makeDoc({
+      id: "c2",
+      drawings: {
+        g: [{ id: "d1", tool: "hline", points: [{ time: 1000, price: 100 }], paneId: "price", style: {}, settings: {}, visibility: {}, locked: false, visible: true, sync: "layout" }],
+      },
+    });
+    store.setState({
+      layouts: {
+        p1: {
+          arrangement: "2h",
+          charts: ["c1", "c2"],
+          active: "c1",
+          sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false, drawings: true },
+          favorites: DEFAULT_FAVORITES,
+        },
+      },
+      charts: {
+        c1: { chart: { chartId: "c1", revision: 1, document: doc1, drawingGroup: "g", canUndo: false, canRedo: false }, feed: new ChartFeed() } as ChartEntry,
+        c2: { chart: { chartId: "c2", revision: 1, document: doc2, drawingGroup: "g", canUndo: false, canRedo: false }, feed: new ChartFeed() } as ChartEntry,
+      },
+    });
+    expect(syncPeersOf("c1")).toEqual(["c2"]);
+
+    const requests: { path: string; body: Record<string, unknown> }[] = [];
+    const ctx = {
+      routes: {
+        fetch: vi.fn(async (path: string, init: { body: string }) => {
+          const body = JSON.parse(init.body) as Record<string, unknown>;
+          requests.push({ path, body });
+          if (path === "/charts/commit" && (body.commands as Command[])[0].type === "display.update") {
+            return { ok: true, json: async () => ({ chartId: "c1", revision: 2, document: doc1, drawingGroup: "g", canUndo: true, canRedo: false }) };
+          }
+          if (path === "/charts/commit") {
+            return {
+              ok: true,
+              json: async () => ({
+                chartId: "c1", revision: 3, document: doc1, drawingGroup: "g", canUndo: true, canRedo: false,
+                syncedCharts: [{ chartId: "c2", revision: 2, document: syncedDoc2, drawingGroup: "g", canUndo: false, canRedo: false }],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              chartId: "c1", revision: 4, document: doc1, drawingGroup: "g", canUndo: true, canRedo: true,
+              syncedCharts: [{ chartId: "c2", revision: 3, document: doc2, drawingGroup: "g", canUndo: false, canRedo: false }],
+            }),
+          };
+        }),
+      },
+    } as unknown as ModuleContext;
+
+    // Non-drawing commands do not attach syncChartIds.
+    await commit(ctx, "c1", [{ type: "display.update", patch: { precision: 2 } }]);
+    expect(requests[0].body.syncChartIds).toBeUndefined();
+
+    // Drawing commands attach peer chart ids and immediately apply syncedCharts to c2.
+    await commit(ctx, "c1", [{
+      type: "drawing.add",
+      value: { id: "d1", tool: "hline", points: [{ time: 1000, price: 100 }], paneId: "price", style: {}, settings: {}, visibility: {}, locked: false, visible: true, sync: "layout" },
+    }]);
+    expect(requests[1].body.syncChartIds).toEqual(["c2"]);
+    expect(chartEntry("c2").chart!.revision).toBe(2);
+    expect(chartEntry("c2").chart!.document.drawings.g).toHaveLength(1);
+
+    // Undo also forwards syncChartIds and adopts syncedCharts immediately.
+    await undo(ctx, "c1", false);
+    expect(requests[2]).toEqual({ path: "/charts/undo", body: { chartId: "c1", syncChartIds: ["c2"] } });
+    expect(chartEntry("c2").chart!.revision).toBe(3);
+    expect(chartEntry("c2").chart!.document.drawings).toEqual({});
+  });
+
+  it("serializes concurrent drawing commits and undo across peer charts in the same layout", async () => {
+    const doc1 = makeDoc({ id: "c1" });
+    const doc2 = makeDoc({ id: "c2" });
+    store.setState({
+      layouts: {
+        p1: {
+          arrangement: "2h",
+          charts: ["c1", "c2"],
+          active: "c1",
+          sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false, drawings: true },
+          favorites: DEFAULT_FAVORITES,
+        },
+      },
+      charts: {
+        c1: { chart: { chartId: "c1", revision: 1, document: doc1, drawingGroup: "g", canUndo: false, canRedo: false }, feed: new ChartFeed() } as ChartEntry,
+        c2: { chart: { chartId: "c2", revision: 1, document: doc2, drawingGroup: "g", canUndo: false, canRedo: false }, feed: new ChartFeed() } as ChartEntry,
+      },
+    });
+
+    const sent: { path: string; chartId: string; baseRevision?: number }[] = [];
+    const gates: (() => void)[] = [];
+    const ctx = {
+      routes: {
+        fetch: vi.fn((path: string, init: { body: string }) => {
+          const body = JSON.parse(init.body) as { chartId: string; baseRevision?: number };
+          sent.push({ path, chartId: body.chartId, baseRevision: body.baseRevision });
+          return new Promise(resolve => {
+            gates.push(() => {
+              const rev1 = chartEntry("c1").chart!.revision + 1;
+              const rev2 = chartEntry("c2").chart!.revision + 1;
+              const primary = body.chartId === "c1"
+                ? { chartId: "c1", revision: rev1, document: doc1, drawingGroup: "g", canUndo: true, canRedo: false }
+                : { chartId: "c2", revision: rev2, document: doc2, drawingGroup: "g", canUndo: true, canRedo: false };
+              const peer = body.chartId === "c1"
+                ? { chartId: "c2", revision: rev2, document: doc2, drawingGroup: "g", canUndo: false, canRedo: false }
+                : { chartId: "c1", revision: rev1, document: doc1, drawingGroup: "g", canUndo: false, canRedo: false };
+              resolve({ ok: true, json: async () => ({ ...primary, syncedCharts: [peer] }) });
+            });
+          });
+        }),
+      },
+    } as unknown as ModuleContext;
+
+    // Fire drawing commit on c1, then immediately drawing commit on c2, then undo on c1 without awaiting.
+    const first = commit(ctx, "c1", [{
+      type: "drawing.add",
+      value: { id: "d1", tool: "hline", points: [{ time: 1000, price: 100 }], paneId: "price", style: {}, settings: {}, visibility: {}, locked: false, visible: true, sync: "layout" },
+    }]);
+    const second = commit(ctx, "c2", [{
+      type: "drawing.update", id: "d1", patch: { locked: true },
+    }]);
+    const third = undo(ctx, "c1", false);
+    const settled = settleCharts(["c1", "c2"]);
+    let allSettled = false;
+    void settled.then(() => { allSettled = true; });
+
+    await new Promise(resolve => setTimeout(resolve));
+    expect(sent).toEqual([{ path: "/charts/commit", chartId: "c1", baseRevision: 1 }]);
+    expect(allSettled).toBe(false);
+
+    gates[0]();
+    await new Promise(resolve => setTimeout(resolve));
+    // c2's commit must wait for c1 and see c2's synced revision (2), never stale revision 1.
+    expect(sent).toEqual([
+      { path: "/charts/commit", chartId: "c1", baseRevision: 1 },
+      { path: "/charts/commit", chartId: "c2", baseRevision: 2 },
+    ]);
+
+    gates[1]();
+    await new Promise(resolve => setTimeout(resolve));
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toEqual({ path: "/charts/undo", chartId: "c1", baseRevision: undefined });
+    expect(allSettled).toBe(false);
+
+    gates[2]();
+    expect(await first).toBe(true);
+    expect(await second).toBe(true);
+    await third;
+    await settled;
+    expect(allSettled).toBe(true);
+    expect(chartEntry("c1").chart!.revision).toBe(4);
+    expect(chartEntry("c2").chart!.revision).toBe(4);
   });
 });

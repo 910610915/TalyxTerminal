@@ -3,8 +3,8 @@ import type { Instrument } from "@talyx/vocab";
 import { formatInstrumentTitle } from "../chart/Legend";
 import { isDrawingVisibleOnTimeframe } from "../chart/timeframes";
 import type { Alert, ChartDocument, Fired } from "../wire";
-import { formatAlertLogEntry } from "../rail/AlertsPanel";
-import { normalizeAlertTimeframe, parseExpiryInput, replacePrimaryCondition, supportsFootprintAlertTimeframe } from "./AlertDialog";
+import { alertPrimaryAction, buildAlertContextMenuItems, buildBatchAlertMenuItems, formatAlertLogEntry, formatRestartInactiveNotice, resolveAlertChartId } from "../rail/AlertsPanel";
+import { alertHasDrawingOperand, cloneAlertSpec, normalizeAlertTimeframe, parseExpiryInput, replacePrimaryCondition, supportsFootprintAlertTimeframe } from "./AlertDialog";
 import { encodeAudioBufferToWav } from "./audioEncode";
 import { resolveRangeTimeframe } from "./BottomBar";
 import { matchOperandSource, type Sources } from "./conditions";
@@ -164,5 +164,136 @@ describe("Chart panel pure helpers: alerts, conditions, timeframes, audio, range
       primary: "XAUUSD.cn 已触发",
       detail: null,
     });
+  });
+
+  it("maps alert states to primary actions, builds clone specs safely, and structures alert context & batch menus", () => {
+    const now = 1_700_000_000_000;
+    expect(alertPrimaryAction({ state: "active", reason: null, expiresAt: null }, now)).toEqual({
+      kind: "pause", icon: "pause", label: "Pause",
+    });
+    expect(alertPrimaryAction({ state: "paused", reason: null, expiresAt: null }, now)).toEqual({
+      kind: "resume", icon: "play", label: "Resume",
+    });
+    expect(alertPrimaryAction({ state: "paused", reason: { code: "source_failed", message: "Offline" }, expiresAt: null }, now)).toEqual({
+      kind: "retry", icon: "refresh", label: "Retry",
+    });
+    expect(alertPrimaryAction({ state: "triggered", reason: null, expiresAt: null }, now)).toEqual({
+      kind: "restart", icon: "play", label: "Restart",
+    });
+    expect(alertPrimaryAction({ state: "expired", reason: null, expiresAt: now - 1000 }, now)).toEqual({
+      kind: "edit-expired", icon: "play", label: "Restart",
+    });
+    // A paused alert whose expiration passed should also route to editing expiration.
+    expect(alertPrimaryAction({ state: "paused", reason: null, expiresAt: now - 1000 }, now)).toEqual({
+      kind: "edit-expired", icon: "play", label: "Restart",
+    });
+
+    const baseAlert: Alert = {
+      id: "al-1",
+      revision: 3,
+      state: "expired",
+      reason: null,
+      source: null,
+      outdated: false,
+      createdAt: now - 5000,
+      updatedAt: now - 1000,
+      lastFiredAt: null,
+      fireCount: 0,
+      target: {
+        kind: "series",
+        instrument: { displaySymbol: "BTC/USDT", instrumentId: "btc" } as Instrument,
+        series: { timeframe: "1h" } as ChartDocument["series"],
+        chartId: "c1",
+      },
+      conditions: [{ left: { kind: "price", field: "close" }, op: "crossing_up", right: { kind: "value", value: 100 } }],
+      frequency: "once",
+      expiresAt: now - 500,
+      message: "Crossed 100",
+      name: "BTC Break",
+      channels: { toast: true, sound: true, mobile: true, soundId: "chime", soundDuration: 5, soundVolume: 70 },
+    };
+
+    // Past expiration is cleared on clone; future expiration is preserved.
+    const clonedExpired = cloneAlertSpec(baseAlert, now);
+    expect(clonedExpired.expiresAt).toBeNull();
+    expect(clonedExpired.name).toBe("BTC Break");
+    expect(clonedExpired.channels).toEqual(baseAlert.channels);
+    expect(clonedExpired.channels).not.toBe(baseAlert.channels);
+
+    const clonedFuture = cloneAlertSpec({ ...baseAlert, state: "paused", expiresAt: now + 60_000 }, now);
+    expect(clonedFuture.expiresAt).toBe(now + 60_000);
+    // An alert already marked expired also clears expiresAt on clone even if clock shifted.
+    const clonedExpiredState = cloneAlertSpec({ ...baseAlert, state: "expired", expiresAt: now + 60_000 }, now);
+    expect(clonedExpiredState.expiresAt).toBeNull();
+
+    // Resolving chartId for edit/clone handles closed original charts, matching open charts, and empty workspace cleanly.
+    const openCharts = {
+      cEth: { chart: { document: { instrument: { instrumentId: "eth" } } } },
+      cBtc: { chart: { document: { instrument: { instrumentId: "btc" } } } },
+    };
+    expect(resolveAlertChartId(baseAlert, { c1: { chart: { document: { instrument: { instrumentId: "btc" } } } }, ...openCharts }, "cEth")).toBe("c1");
+    expect(resolveAlertChartId(baseAlert, openCharts, "cEth")).toBe("cBtc");
+    expect(resolveAlertChartId(baseAlert, { cEth: openCharts.cEth }, "cEth")).toBe("cEth");
+    expect(resolveAlertChartId(baseAlert, {}, undefined)).toBe("");
+    expect(resolveAlertChartId({ target: { kind: "watchlist", watchlistId: "wl-1", timeframe: "1h" } }, openCharts, "cEth")).toBe("cEth");
+
+    expect(alertHasDrawingOperand(baseAlert)).toBe(false);
+    expect(alertHasDrawingOperand({
+      conditions: [{ left: { kind: "price", field: "close" }, op: "crossing", right: { kind: "drawing", chartId: "c1", drawingId: "d1" } }],
+    })).toBe(true);
+
+    // Batch restart notice formatting.
+    expect(formatRestartInactiveNotice({ restarted: 2, skippedExpired: 0, failed: 0 })).toBeNull();
+    expect(formatRestartInactiveNotice({ restarted: 1, skippedExpired: 1, failed: 0 })).toContain("1 expired alert");
+    expect(formatRestartInactiveNotice({ restarted: 1, skippedExpired: 2, failed: 0 })).toContain("2 expired alerts");
+    expect(formatRestartInactiveNotice({ restarted: 1, skippedExpired: 0, failed: 1 })).toContain("1 alert");
+    expect(formatRestartInactiveNotice({ restarted: 0, skippedExpired: 0, failed: 3 })).toContain("3 alerts");
+    expect(formatRestartInactiveNotice({ restarted: 1, skippedExpired: 2, failed: 1 })).toContain("2 expired");
+
+    // Context menu structure: 4 per-alert actions + separated 3 batch actions with accurate disabled flags.
+    const noop = () => undefined;
+    const items = buildAlertContextMenuItems(
+      { state: "triggered", reason: null, expiresAt: null },
+      {
+        nowMs: now,
+        hasActive: false,
+        hasInactive: true,
+        busy: false,
+        onPrimary: noop,
+        onEdit: noop,
+        onClone: noop,
+        onDelete: noop,
+        onRestartInactive: noop,
+        onPauseAll: noop,
+        onRemoveInactive: noop,
+      },
+    );
+    expect(items.map(item => ({
+      id: item.id,
+      label: item.label,
+      icon: item.icon,
+      tone: item.tone,
+      separated: Boolean(item.separated),
+      disabled: Boolean(item.disabled),
+    }))).toEqual([
+      { id: "primary", label: "Restart", icon: "play", tone: undefined, separated: false, disabled: false },
+      { id: "edit", label: "Edit…", icon: "edit", tone: undefined, separated: false, disabled: false },
+      { id: "clone", label: "Clone", icon: "copy", tone: undefined, separated: false, disabled: false },
+      { id: "delete", label: "Delete", icon: "trash", tone: "danger", separated: false, disabled: false },
+      { id: "restart-all", label: "Restart all inactive", icon: "play", tone: undefined, separated: true, disabled: false },
+      { id: "pause-all", label: "Pause all", icon: "pause", tone: undefined, separated: false, disabled: true },
+      { id: "remove-inactive", label: "Remove all inactive alerts", icon: "trash", tone: "danger", separated: false, disabled: false },
+    ]);
+
+    const headerBusy = buildBatchAlertMenuItems({
+      hasActive: true,
+      hasInactive: true,
+      busy: true,
+      onRestartInactive: noop,
+      onPauseAll: noop,
+      onRemoveInactive: noop,
+    });
+    expect(headerBusy.every(item => item.disabled)).toBe(true);
+    expect(headerBusy[0].separated).toBeFalsy();
   });
 });

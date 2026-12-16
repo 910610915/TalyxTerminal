@@ -46,6 +46,11 @@ class ChartState(Model):
     canRedo: bool
 
 
+class ChartMutationState(ChartState):
+    """Result of a commit, undo or redo, plus any peer charts updated by layout drawing sync."""
+    syncedCharts: list[ChartState] = []
+
+
 class ChartOpen(Model):
     chartId: Id
 
@@ -87,10 +92,15 @@ class ChartCommit(Model):
     chartId: Id
     baseRevision: int
     commands: Commands
+    syncChartIds: Annotated[list[Id], Field(max_length=8)] = []
 
 
 class ChartTarget(Model):
     chartId: Id
+
+
+class ChartStep(ChartTarget):
+    syncChartIds: Annotated[list[Id], Field(max_length=8)] = []
 
 
 class ChartIndicatorRetry(Model):
@@ -374,6 +384,20 @@ class AlertTargetId(Model):
     alertId: Id
 
 
+class AlertBatchPauseResult(Model):
+    paused: int
+
+
+class AlertBatchRestartResult(Model):
+    restarted: int
+    skippedExpired: int
+    failed: int
+
+
+class AlertBatchDeleteResult(Model):
+    deleted: int
+
+
 class SoundEntry(Model):
     id: str
     name: str
@@ -479,9 +503,9 @@ ROUTES = {
     "/layers/history": (LayerHistory, dict),
     "/charts/adopt": (ChartAdopt, ChartAdoption),
     "/charts/create": (ChartCreate, ChartState),
-    "/charts/commit": (ChartCommit, ChartState),
-    "/charts/undo": (ChartTarget, ChartState),
-    "/charts/redo": (ChartTarget, ChartState),
+    "/charts/commit": (ChartCommit, ChartMutationState),
+    "/charts/undo": (ChartStep, ChartMutationState),
+    "/charts/redo": (ChartStep, ChartMutationState),
     "/charts/save": (ChartSave, Empty),
     "/charts/backfill": (Backfill, BackfillResult),
     "/charts/view": (VisibleRange, Empty),
@@ -498,7 +522,10 @@ ROUTES = {
     "/alerts/update-latest": (AlertUpdateLatest, Alert),
     "/alerts/check-health": (Empty, Empty),
     "/alerts/state": (AlertState, Alert),
+    "/alerts/pause-all": (Empty, AlertBatchPauseResult),
+    "/alerts/restart-inactive": (Empty, AlertBatchRestartResult),
     "/alerts/delete": (AlertTargetId, Empty),
+    "/alerts/delete-inactive": (Empty, AlertBatchDeleteResult),
     "/alerts/log": (AlertLog, AlertLogPage),
     "/alerts/log/clear": (AlertLogClear, AlertLogCleared),
     "/sounds/list": (Empty, SoundList),

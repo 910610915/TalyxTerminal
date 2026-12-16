@@ -1,4 +1,8 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { installLanguage, type Dictionary } from "@talyx/sdk";
+import { t } from "../i18n";
+import { chartTypeName } from "../panel/ChartTypeMenu";
 
 import {
   buildOverlayGeometry,
@@ -245,5 +249,29 @@ describe("TALYX professional overlay geometry", () => {
     expect(figures.filter(f => f.key?.startsWith("bin:1")).length).toBeGreaterThan(0);
     expect(figures.find(f => f.key === "poc")).toBeUndefined();
     expect(figures.find(f => f.type === "text")).toBeUndefined();
+  });
+
+  it("disambiguates zh-CN Stop/Target position labels and Range chart type from generic UI words", () => {
+    const zhCN = JSON.parse(readFileSync(new URL("../../locales/zh-CN.json", import.meta.url), "utf8")) as Dictionary;
+    installLanguage("zh-CN", { chart: zhCN });
+    try {
+      expect(t("Stop")).toBe("停止");
+      expect(chartTypeName("range")).toBe("等幅图");
+      const posPoints: OverlayPoint[] = [
+        { timestamp: 1_000, value: 100 },
+        { timestamp: 86_401_000, value: 120 },
+        { timestamp: 86_401_000, value: 90 },
+      ];
+      const posPixels = [{ x: 40, y: 100 }, { x: 160, y: 60 }, { x: 160, y: 140 }];
+      const runtime = buildOverlayRuntimeData("long_position", posPoints, [], undefined, { showPriceLabels: true });
+      const labels = buildOverlayGeometry("long_position", posPixels, { width: 400, height: 300 }, runtime)
+        .filter(f => f.type === "text")
+        .map(f => String(f.attrs.text));
+      expect(labels.some(text => text.startsWith("入场价 "))).toBe(true);
+      expect(labels.some(text => text.startsWith("目标价 "))).toBe(true);
+      expect(labels.some(text => text.startsWith("止损价 "))).toBe(true);
+    } finally {
+      installLanguage("en", {});
+    }
   });
 });

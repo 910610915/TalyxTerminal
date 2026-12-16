@@ -17,10 +17,12 @@ from talyx_sdk.i18n import t
 from . import research
 from .commands import CommandError, apply
 from .document import (
+    BRICK_TYPES,
     MAX_UNDO,
     PRICE_PANE,
     ChartDocument,
     ComparisonAdd,
+    Drawing,
     DrawingAdd,
     DrawingsReplace,
     Indicator,
@@ -51,6 +53,182 @@ from .store import Store
 
 DEFAULT_INSTRUMENT = "okx:BTC/USDT"  # Market's exact form for a spot pair: VENUE:BASE/QUOTE
 MAX_CHARTS_PER_WORKSPACE = 8
+MAX_DRAWINGS_PER_GROUP = 2000
+
+
+def _is_brick_group(group: str) -> bool:
+    return any(group.endswith(f":{bt}") for bt in BRICK_TYPES)
+
+
+@dataclass(frozen=True)
+class _SyncedGroupDelta:
+    """Layout-synced drawing changes in one non-brick symbol group:
+    - ``added``: drawings that became layout-synced (created, promoted, or redone).
+    - ``updated``: drawings already layout-synced whose geometry/style/state changed.
+    - ``removed``: drawing ids that were layout-synced and are now deleted or unsynced.
+    - ``order``: relative z-order of synced drawings when reordered or restored mid-stack.
+    """
+    added: tuple[Drawing, ...]
+    updated: tuple[Drawing, ...]
+    removed: frozenset[str]
+    order: tuple[str, ...] | None = None
+
+
+def _synced_deltas(before: ChartDocument, after: ChartDocument) -> dict[str, _SyncedGroupDelta]:
+    deltas: dict[str, _SyncedGroupDelta] = {}
+    for group in set(before.drawings) | set(after.drawings):
+        if _is_brick_group(group):
+            continue
+        before_items = [
+            item
+            for item in before.drawings.get(group, ())
+            if item.sync == "layout" and item.paneId == PRICE_PANE
+        ]
+        before_synced = {item.id: item for item in before_items}
+        after_items = [
+            item
+            for item in after.drawings.get(group, ())
+            if item.sync == "layout" and item.paneId == PRICE_PANE
+        ]
+        after_synced = {item.id: item for item in after_items}
+        added = tuple(item for item in after_items if item.id not in before_synced)
+        updated = tuple(
+            item for item in after_items if item.id in before_synced and before_synced[item.id] != item
+        )
+        removed = frozenset(before_synced.keys() - after_synced.keys())
+        surviving_before = [item.id for item in before_items if item.id in after_synced]
+        surviving_after = [item.id for item in after_items if item.id in before_synced]
+        order = (
+            tuple(item.id for item in after_items)
+            if len(after_items) >= 2 and (surviving_before != surviving_after or bool(added))
+            else None
+        )
+        if added or updated or removed or order is not None:
+            deltas[group] = _SyncedGroupDelta(added=added, updated=updated, removed=removed, order=order)
+    return deltas
+
+
+def _reorder_synced(existing: list[Drawing], order: tuple[str, ...]) -> list[Drawing] | None:
+    """Reorder only layout-synced drawings in ``order`` within the slots they already occupy,
+    leaving every unsynced local drawing at its exact z-order index."""
+    rank = {drawing_id: idx for idx, drawing_id in enumerate(order)}
+    slots = [
+        idx for idx, item in enumerate(existing)
+        if item.sync == "layout" and item.paneId == PRICE_PANE and item.id in rank
+    ]
+    if len(slots) < 2:
+        return None
+    current_items = [existing[idx] for idx in slots]
+    ordered_items = sorted(current_items, key=lambda item: rank[item.id])
+    if ordered_items == current_items:
+        return None
+    reordered = list(existing)
+    for slot, item in zip(slots, ordered_items, strict=True):
+        reordered[slot] = item
+    return reordered
+
+
+def _disambiguate_local_id(base_id: str, used: set[str]) -> str:
+    prefix = base_id[:116]
+    candidate = f"{prefix}-local"
+    if candidate not in used:
+        return candidate
+    index = 2
+    while True:
+        suffix = f"-local-{index}"
+        candidate = f"{base_id[:128 - len(suffix)]}{suffix}"
+        if candidate not in used:
+            return candidate
+        index += 1
+
+
+def _apply_synced_deltas(
+    document: ChartDocument,
+    deltas: dict[str, _SyncedGroupDelta],
+    *,
+    history: bool = False,
+) -> ChartDocument | None:
+    """Apply layout-synced deltas to one peer document (or one of its history snapshots).
+
+    In live documents (``history=False``), ``added`` and ``updated`` upsert into the group.
+    In history snapshots (``history=True``), ``updated`` only updates drawings that already
+    exist as synced in that snapshot so earlier undo steps (before a drawing was created)
+    remain intact.
+    """
+    if not deltas:
+        return None
+    next_drawings: dict[str, list[Drawing]] | None = None
+    for group, delta in deltas.items():
+        existing = list(document.drawings.get(group, ()))
+        group_changed = False
+        if delta.removed:
+            kept = [item for item in existing if not (item.id in delta.removed and item.sync == "layout")]
+            if len(kept) != len(existing):
+                existing = kept
+                group_changed = True
+        by_id = {item.id: idx for idx, item in enumerate(existing)}
+        used_ids = set(by_id)
+        for is_added, items in ((True, delta.added), (False, delta.updated)):
+            for incoming in items:
+                incoming_copy = incoming.model_copy(deep=True)
+                if incoming.id in by_id:
+                    idx = by_id[incoming.id]
+                    current = existing[idx]
+                    if current.sync == "layout":
+                        if current != incoming_copy:
+                            existing[idx] = incoming_copy
+                            group_changed = True
+                    elif not history or is_added:
+                        # Collision with an unsynced local copy (for example, from an earlier copyOf split):
+                        # promote in place if unchanged, otherwise preserve the peer's local edit under a distinct id.
+                        if current.model_copy(update={"sync": "layout"}) == incoming_copy:
+                            existing[idx] = incoming_copy
+                            group_changed = True
+                        elif len(existing) < MAX_DRAWINGS_PER_GROUP:
+                            local_id = _disambiguate_local_id(current.id, used_ids)
+                            used_ids.add(local_id)
+                            existing[idx] = current.model_copy(update={"id": local_id})
+                            by_id[local_id] = idx
+                            by_id[incoming.id] = len(existing)
+                            existing.append(incoming_copy)
+                            group_changed = True
+                elif not history or is_added:
+                    if len(existing) < MAX_DRAWINGS_PER_GROUP:
+                        by_id[incoming.id] = len(existing)
+                        used_ids.add(incoming.id)
+                        existing.append(incoming_copy)
+                        group_changed = True
+        if delta.order is not None:
+            reordered = _reorder_synced(existing, delta.order)
+            if reordered is not None:
+                existing = reordered
+                group_changed = True
+        if group_changed:
+            if next_drawings is None:
+                next_drawings = dict(document.drawings)
+            if existing:
+                next_drawings[group] = existing
+            else:
+                next_drawings.pop(group, None)
+    if next_drawings is None:
+        return None
+    return document.model_copy(update={"drawings": next_drawings})
+
+
+def _sync_history_stack(
+    stack: list[ChartDocument],
+    current: ChartDocument,
+    deltas: dict[str, _SyncedGroupDelta],
+) -> list[ChartDocument]:
+    synced: list[ChartDocument] = []
+    for snapshot in stack:
+        next_snapshot = _apply_synced_deltas(snapshot, deltas, history=True) or snapshot
+        if synced and synced[-1] == next_snapshot:
+            continue
+        synced.append(next_snapshot)
+    while synced and synced[-1] == current:
+        synced.pop()
+    return synced
 
 
 @dataclass
@@ -200,16 +378,18 @@ class Charts:
             resolved.append(value)
         return resolved
 
-    async def commit(self, workspace: str, chart_id: str, base_revision: int, commands: list) -> dict:
+    async def commit(self, workspace: str, chart_id: str, base_revision: int, commands: list,
+                     *, sync_chart_ids: Sequence[str] = ()) -> dict:
         entry = self.entry(workspace, chart_id)
         if base_revision != entry.revision:
             raise ContractError("conflict", t("The chart changed meanwhile"), {"revision": entry.revision})
         resolved = await self.resolve(entry.document, commands)
         if base_revision != entry.revision:
             raise ContractError("conflict", t("The chart changed meanwhile"), {"revision": entry.revision})
-        return self.commit_resolved(entry, resolved)
+        return self.commit_resolved(entry, resolved, sync_chart_ids=sync_chart_ids)
 
-    def commit_resolved(self, entry: Entry, resolved: list[dict]) -> dict:
+    def commit_resolved(self, entry: Entry, resolved: list[dict],
+                        *, sync_chart_ids: Sequence[str] = ()) -> dict:
         try:
             document = apply(entry.document, resolved)
         except (CommandError, ValueError) as error:
@@ -220,10 +400,10 @@ class Charts:
             entry.undo = [*entry.undo, previous][-MAX_UNDO:]
             entry.redo = []
 
-        self.set(entry, document, on_commit=_update_history)
-        return self.state(entry)
+        return self._commit_with_sync(entry, document, on_commit=_update_history, sync_chart_ids=sync_chart_ids)
 
-    def step(self, workspace: str, chart_id: str, back: bool) -> dict:
+    def step(self, workspace: str, chart_id: str, back: bool,
+             *, sync_chart_ids: Sequence[str] = ()) -> dict:
         entry = self.entry(workspace, chart_id)
         source, target = (entry.undo, entry.redo) if back else (entry.redo, entry.undo)
         if not source:
@@ -234,8 +414,67 @@ class Charts:
             source.pop()
             target.append(current)
 
-        self.set(entry, source[-1], on_commit=_update_history)
-        return self.state(entry)
+        return self._commit_with_sync(entry, source[-1], on_commit=_update_history, sync_chart_ids=sync_chart_ids)
+
+    def _commit_with_sync(
+        self,
+        entry: Entry,
+        document: ChartDocument,
+        *,
+        on_commit: Callable[[], None] | None,
+        sync_chart_ids: Sequence[str],
+    ) -> dict:
+        deltas = _synced_deltas(entry.document, document) if sync_chart_ids else {}
+        peer_updates: list[tuple[Entry, ChartDocument, ChartDocument, list[ChartDocument], list[ChartDocument]]] = []
+        if deltas:
+            seen: set[str] = {entry.id}
+            for peer_id in sync_chart_ids:
+                if peer_id in seen:
+                    continue
+                seen.add(peer_id)
+                try:
+                    peer = self.entry(entry.workspace, peer_id)
+                except ContractError:
+                    continue
+                next_peer = _apply_synced_deltas(peer.document, deltas)
+                if next_peer is None:
+                    continue
+                next_undo = _sync_history_stack(peer.undo, next_peer, deltas)
+                next_redo = _sync_history_stack(peer.redo, next_peer, deltas)
+                peer_updates.append((peer, peer.document, next_peer, next_undo, next_redo))
+        if not peer_updates:
+            self.set(entry, document, on_commit=on_commit)
+            return self.state(entry)
+
+        previous, revision = entry.document, entry.revision + 1
+        with self.store.transaction():
+            self.store.put_chart(entry.id, entry.workspace, revision, document.model_dump(mode="json", by_alias=True))
+            for peer, _peer_prev, next_peer, _peer_undo, _peer_redo in peer_updates:
+                self.store.put_chart(
+                    peer.id,
+                    peer.workspace,
+                    peer.revision + 1,
+                    next_peer.model_dump(mode="json", by_alias=True),
+                )
+        entry.document, entry.revision = document, revision
+        if on_commit is not None:
+            on_commit()
+        for peer, _peer_prev, next_peer, next_undo, next_redo in peer_updates:
+            peer.document = next_peer
+            peer.revision += 1
+            peer.undo = next_undo
+            peer.redo = next_redo
+        self._notify(entry, previous)
+        for peer, peer_prev, _next_peer, _peer_undo, _peer_redo in peer_updates:
+            self._notify(peer, peer_prev)
+        return {**self.state(entry), "syncedCharts": [self.state(peer) for peer, *_ in peer_updates]}
+
+    def _notify(self, entry: Entry, previous: ChartDocument) -> None:
+        self.published(entry)
+        if previous.drawings != entry.document.drawings:
+            self.drawings_changed(entry.workspace, entry.id, entry.document)
+        for listener in self.listeners.get(entry.id, ()):
+            listener(entry, previous)
 
     def delete(self, workspace: str, chart_id: str) -> dict:
         """Delete one chart document from the workspace, notify alerts and mounted panels."""
@@ -254,11 +493,7 @@ class Charts:
         entry.document, entry.revision = document, revision
         if on_commit is not None:
             on_commit()
-        self.published(entry)
-        if previous.drawings != document.drawings:
-            self.drawings_changed(entry.workspace, entry.id, document)
-        for listener in self.listeners.get(entry.id, ()):
-            listener(entry, previous)
+        self._notify(entry, previous)
 
     def drawings_changed(self, workspace: str, chart_id: str, document: ChartDocument | None) -> None:
         for listener in self.changed:

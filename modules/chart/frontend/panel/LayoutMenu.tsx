@@ -7,7 +7,14 @@ import { ARRANGEMENTS, type Arrangement } from "../chart/layouts";
 import { MAX_WORKSPACE_CHARTS, closeChart, createChart, chartAction, setLayout, setUi, store, useStore, workspaceChartCount, type SyncOptions } from "../store";
 import { ChartGlyph } from "../chart/icons";
 
-const SYNC: [keyof SyncOptions, string][] = [["symbol", t("Symbol")], ["interval", t("Interval")], ["crosshair", t("Crosshair")], ["time", t("Time")], ["dateRange", t("Date range")]];
+const SYNC: [keyof SyncOptions, string][] = [
+  ["symbol", t("Symbol")],
+  ["interval", t("Interval")],
+  ["crosshair", t("Crosshair")],
+  ["time", t("Time")],
+  ["dateRange", t("Date range")],
+  ["drawings", t("Drawings")],
+];
 
 const arrangingPanels = new Set<string>();
 

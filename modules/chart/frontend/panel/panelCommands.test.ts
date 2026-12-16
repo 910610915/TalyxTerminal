@@ -79,7 +79,7 @@ function mkLayout(charts: string[], arrangement = "1"): Layout {
     arrangement,
     charts,
     active: charts[0],
-    sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false },
+    sync: { symbol: false, interval: false, crosshair: true, time: false, dateRange: false, drawings: false },
     favorites: DEFAULT_FAVORITES,
   };
 }
@@ -129,7 +129,7 @@ describe("executePanelCommand", () => {
     const ctx = mkCtx(() => "c-copy");
     const result = await executePanelCommand(ctx, "p1", {
       arrangement: "2h",
-      sync: { symbol: true, interval: true },
+      sync: { symbol: true, interval: true, drawings: true },
       lockedCharts: { c1: true },
       dom: true,
       rightPanel: "alerts",
@@ -140,7 +140,7 @@ describe("executePanelCommand", () => {
       arrangement: "2h",
       charts: ["c1", "c-copy"],
       activeChartId: "c1",
-      sync: { symbol: true, interval: true, crosshair: true, time: false, dateRange: false },
+      sync: { symbol: true, interval: true, crosshair: true, time: false, dateRange: false, drawings: true },
       lockedCharts: { c1: true },
       dom: true,
       rightPanel: "alerts",

@@ -11,7 +11,7 @@ import type { Magnet } from "./drawings/controller";
 import { clampMagnetRange, DEFAULT_STRONG_RANGE, DEFAULT_WEAK_RANGE, MAX_MAGNET_RANGE } from "./drawings/magnet";
 import type { OverlayType } from "./drawings/registry";
 import { PRICE_PANE } from "./wire";
-import type { Alert, AlertDefaults, CatalogEntry, ChartItem, ChartState, Command, Fired, Health, IndicatorRef, MarketProblem, MarketState, PanelCommand, Template, Watchlist, WorkspaceItem } from "./wire";
+import type { Alert, AlertDefaults, CatalogEntry, ChartItem, ChartMutationState, ChartState, Command, Fired, Health, IndicatorRef, MarketProblem, MarketState, PanelCommand, Template, Watchlist, WorkspaceItem } from "./wire";
 import type { ContractTypes as MarketTypes } from "../../market/public/ts/types";
 
 export interface InstrumentCapabilities {
@@ -71,7 +71,7 @@ export interface ChartEntry {
 /** `seriesId` / `instrumentId`: wait for that target's bars so an old symbol never consumes a pending focus. */
 export type Focus = ({ at: number } | { from: number; to: number | null }) & { seriesId?: string; instrumentId?: string };
 
-export interface SyncOptions { symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean }
+export interface SyncOptions { symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean; drawings: boolean }
 /** Starred timeframes sit on the top bar; starred chart types head the chart type menu; starred drawing tools float. */
 export interface Favorites { timeframes: string[]; chartTypes: string[]; indicators: string[]; drawingTools: string[] }
 /** The floating favorite-tools toolbar's position in its chart area (top-left, pixels) and whether it is hidden. */
@@ -128,8 +128,17 @@ export function withLayoutDefaults(layout: Layout): Layout {
     drawingTools: Array.isArray(rawFavorites.drawingTools) ? rawFavorites.drawingTools : [...DEFAULT_FAVORITES.drawingTools],
   };
   const place = layout.favoriteTools;
+  const rawSync = layout.sync as Partial<SyncOptions> | undefined;
   return {
     ...layout,
+    sync: {
+      symbol: Boolean(rawSync?.symbol),
+      interval: Boolean(rawSync?.interval),
+      crosshair: rawSync?.crosshair !== false,
+      time: Boolean(rawSync?.time),
+      dateRange: Boolean(rawSync?.dateRange),
+      drawings: Boolean(rawSync?.drawings),
+    },
     favorites,
     magnet: magnetOf(layout.magnet),
     ...magnetRanges(layout.weakRange, layout.strongRange),
@@ -179,7 +188,7 @@ export type Overlay =
   | { kind: "indicators" }
   | { kind: "indicatorSettings"; chartId: string; indicatorId: string }
   | { kind: "drawingSettings"; chartId: string; drawingId: string; tab?: "text" }
-  | { kind: "alert"; chartId: string; alertId?: string; price?: number; drawingId?: string }
+  | { kind: "alert"; chartId: string; alertId?: string; cloneFromAlertId?: string; initialError?: string; price?: number; drawingId?: string }
   | { kind: "settings"; chartId: string }
   | { kind: "goto"; chartId: string };
 
@@ -714,6 +723,25 @@ function receive(ctx: ModuleContext, chartId: string, item: ChartItem): void {
   }
 }
 
+/** Peer chart ids sharing a panel layout with `chartId`, for layout drawing sync. */
+export function syncPeersOf(chartId: string): string[] {
+  const peers = new Set<string>();
+  for (const layout of Object.values(store.getState().layouts)) {
+    if (!layout.charts.includes(chartId) || layout.charts.length < 2) continue;
+    for (const id of layout.charts) {
+      if (id !== chartId) peers.add(id);
+    }
+  }
+  return [...peers];
+}
+
+function takeChartMutation(chartId: string, result: ChartMutationState): void {
+  takeChart(chartId, result);
+  if (result.syncedCharts) {
+    for (const peer of result.syncedCharts) takeChart(peer.chartId, peer);
+  }
+}
+
 /** Whether these commands make the chart load a different series (including changing the adjustment anchor). */
 function loadsAnotherSeries(commands: Command[]): boolean {
   return commands.some(command => command.type === "selection.set"
@@ -725,41 +753,66 @@ function loadsAnotherSeries(commands: Command[]): boolean {
       || command.adjustmentAnchor !== undefined));
 }
 
-/** One group of commands on the chart's current revision; changes of one chart go one after another. A refused change
-    is shown on the chart and resolves false. `field` names a value the user is typing: a change of that field still
-    waiting its turn takes the newer value instead of queueing one change per keystroke. */
+function touchesDrawings(commands: Command[]): boolean {
+  return commands.some(command => command.type.startsWith("drawing"));
+}
+
+/** Serialize an async chart mutation across all chart ids it can update (one chart, or the whole layout for drawing
+    commits and undo/redo) so concurrent edits on synced peers never race on stale base revisions. */
+function enqueueChartOp<T>(chartIds: readonly string[], run: () => Promise<T>): Promise<T> {
+  const keys = [...new Set(chartIds)];
+  const pending: Promise<unknown>[] = [];
+  for (const key of keys) {
+    const prev = commitQueues.get(key);
+    if (prev && !pending.includes(prev)) pending.push(prev);
+  }
+  const after = pending.length ? Promise.allSettled(pending) : Promise.resolve();
+  const done = after.then(run);
+  const settled = done.then(() => undefined, () => undefined);
+  for (const key of keys) commitQueues.set(key, settled);
+  void settled.finally(() => {
+    for (const key of keys) {
+      if (commitQueues.get(key) === settled) commitQueues.delete(key);
+    }
+  });
+  return done;
+}
+
+/** One group of commands on the chart's current revision; changes of one chart (and drawing changes across a synced
+    layout) go one after another. A refused change is shown on the chart and resolves false. `field` names a value the
+    user is typing: a change of that field still waiting its turn takes the newer value instead of queueing one change
+    per keystroke. */
 export function commit(ctx: ModuleContext, chartId: string, commands: Command[], field?: string): Promise<boolean> {
   const slot = field === undefined ? null : `${chartId}\n${field}`;
   const waiting = slot === null ? undefined : waitingCommits.get(slot);
   if (waiting) { waiting.commands = commands; return waiting.done; }
   const change: { commands: Command[]; done: Promise<boolean> } = { commands, done: Promise.resolve(true) };
-  const previous = commitQueues.get(chartId) ?? Promise.resolve(true);
-  const done = previous.then(async () => {
+  const keys = touchesDrawings(commands) ? [chartId, ...syncPeersOf(chartId)] : [chartId];
+  const done = enqueueChartOp(keys, async () => {
+    if (slot !== null) waitingCommits.delete(slot);
+    const current = chartEntry(chartId)?.chart;
+    if (!current) return false;
+    const otherSeries = loadsAnotherSeries(change.commands);
+    if (otherSeries) setDataLoading(chartId, "series");
     try {
-      if (slot !== null) waitingCommits.delete(slot);
-      const current = chartEntry(chartId)?.chart;
-      if (!current) return false;
-      const otherSeries = loadsAnotherSeries(change.commands);
-      if (otherSeries) setDataLoading(chartId, "series");
-      try {
-        const next = await post(ctx, "/charts/commit", { chartId, baseRevision: current.revision, commands: change.commands });
-        lastSyncErrors.delete(chartId);
-        takeChart(chartId, next);
-        return true;
-      } catch (error) {
-        lastSyncErrors.set(chartId, error instanceof Error ? error : new Error(message(error)));
-        reportChartError(chartId, message(error), () => { void commit(ctx, chartId, change.commands, field); });
-        return false;
-      } finally {
-        if (otherSeries) clearDataLoading(chartId, "series");
-      }
+      const syncChartIds = touchesDrawings(change.commands) ? syncPeersOf(chartId) : [];
+      const body = syncChartIds.length
+        ? { chartId, baseRevision: current.revision, commands: change.commands, syncChartIds }
+        : { chartId, baseRevision: current.revision, commands: change.commands };
+      const next = await post(ctx, "/charts/commit", body);
+      lastSyncErrors.delete(chartId);
+      takeChartMutation(chartId, next);
+      return true;
+    } catch (error) {
+      lastSyncErrors.set(chartId, error instanceof Error ? error : new Error(message(error)));
+      reportChartError(chartId, message(error), () => { void commit(ctx, chartId, change.commands, field); });
+      return false;
     } finally {
-      if (commitQueues.get(chartId) === done) commitQueues.delete(chartId);
+      if (otherSeries) clearDataLoading(chartId, "series");
     }
   });
   change.done = done;
   if (slot !== null) waitingCommits.set(slot, change);
-  commitQueues.set(chartId, done);
   return done;
 }
 
@@ -795,8 +848,13 @@ export function switchSymbol(ctx: ModuleContext, panelId: string, instrumentId: 
   for (const chartId of targets) void commit(ctx, chartId, [{ type: "selection.set", instrumentId }], "selection.symbol");
 }
 
-export async function undo(ctx: ModuleContext, chartId: string, redo = false): Promise<void> {
-  takeChart(chartId, await post(ctx, redo ? "/charts/redo" : "/charts/undo", { chartId }));
+export function undo(ctx: ModuleContext, chartId: string, redo = false): Promise<void> {
+  const keys = [chartId, ...syncPeersOf(chartId)];
+  return enqueueChartOp(keys, async () => {
+    const syncChartIds = syncPeersOf(chartId);
+    const body = syncChartIds.length ? { chartId, syncChartIds } : { chartId };
+    takeChartMutation(chartId, await post(ctx, redo ? "/charts/redo" : "/charts/undo", body));
+  });
 }
 
 export async function createChart(ctx: ModuleContext, input: { instrumentId?: string; timeframe?: string; priceBasis?: "last" | "mark" | "index"; importId?: string; copyOf?: string }): Promise<string> {

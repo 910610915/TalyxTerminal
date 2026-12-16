@@ -84,6 +84,16 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
     return () => host.removeEventListener("talyx-desktop-ready", ready);
   }, []);
 
+  const unsavedOpen = useMemo(() => open.filter(record => record.snapshotId === null), [open]);
+
+  const shownUnsaved = useMemo(() => {
+    const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    return unsavedOpen.filter(record => {
+      const name = record.name || t("Untitled");
+      return words.every(word => name.toLowerCase().includes(word));
+    });
+  }, [unsavedOpen, query]);
+
   const all = useMemo<Row[]>(() => {
     if (phase !== "ready") return [];
     return saved.map((item): Row => ({
@@ -117,15 +127,34 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
     }
   };
 
+  const openUnsaved = async (record: OpenWorkspace) => {
+    const name = record.name || t("Untitled");
+    try {
+      await workspaceWindowCommand({ kind: "select", id: record.workspaceId });
+    } catch (reason) {
+      toast({ title: t("Couldn't open {name}", { name }), detail: reason instanceof Error ? reason.message : String(reason), tone: "failed" });
+    }
+  };
+
+  const closeWorkspace = async (workspaceId: string, name: string) => {
+    try {
+      await workspaceWindowCommand({ kind: "close", id: workspaceId });
+      onRetry();
+    } catch (reason) {
+      toast({ title: t("Couldn't close {name}", { name }), detail: reason instanceof Error ? reason.message : String(reason), tone: "failed" });
+    }
+  };
+
   const menu = (row: Row): TxMenuItem[] => [
     { id: "open", label: t("Open"), icon: "external", onSelect: () => onOpen(row.item) },
     { id: "rename", label: t("Rename"), icon: "edit", onSelect: () => onRename(row.item) },
     { id: "duplicate", label: t("Duplicate"), icon: "copy", onSelect: () => void duplicate(row) },
     ...(desktop && row.openId ? [{ id: "folder", label: t("Show folder"), icon: "folder" as const, onSelect: () => void showFolder(row) }] : []),
+    ...(row.openId ? [{ id: "close", label: t("Close workspace"), icon: "close" as const, onSelect: () => void closeWorkspace(row.openId!, row.item.name) }] : []),
     { id: "delete", label: t("Delete"), icon: "trash", tone: "danger", separated: true, onSelect: () => onDelete(row.item) },
   ];
 
-  const nothingSaved = phase === "ready" && !error && all.length === 0;
+  const nothingSaved = phase === "ready" && !error && all.length === 0 && unsavedOpen.length === 0;
 
   return <div className="ws-shell">
     {nothingSaved
@@ -137,7 +166,7 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
         <div className="ws-main">
           <header className="ws-head">
             <h1>{t("Workspaces")}</h1>
-            {phase === "ready" && <span className="ws-count">{shown.length}</span>}
+            {phase === "ready" && <span className="ws-count">{shownUnsaved.length + shown.length}</span>}
             <div className="ws-tools">
               <TxSearch className="ws-search" value={query} onValueChange={setQuery} aria-label={t("Search workspaces")} placeholder={t("Search workspaces")} />
               <TxSegmented size="sm" label={t("Sort")} value={sort} onChange={setSort} options={[
@@ -147,7 +176,7 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
             </div>
           </header>
 
-          <div className="ws-table" role="table" aria-label={t("Saved workspaces")}>
+          <div className="ws-table" role="table" aria-label={t("Workspaces")}>
             <div className="ws-table-head" role="row">
               <span role="columnheader" className="ws-col-name">{t("Name")}</span>
               <span role="columnheader">{t("Modified")}</span>
@@ -166,6 +195,25 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
                 </TxAlert>
               </div>}
               {phase === "ready" && error && <TxAlert title={t("Some saved workspaces could not be read")}>{error}</TxAlert>}
+              {phase !== "loading" && shownUnsaved.map(record => {
+                const name = record.name || t("Untitled");
+                return <div key={record.workspaceId} className="ws-row" role="row">
+                  <button type="button" className="ws-hit" aria-label={t("Open {name}", { name })} onClick={() => void openUnsaved(record)} />
+                  <Sketch tiles={null} />
+                  <span className="ws-name" role="cell">
+                    <span className="ws-name-line">
+                      <strong title={name}>{name}</strong>
+                    </span>
+                    <span className="ws-sub">{t("Unsaved")}</span>
+                  </span>
+                  <span role="cell" className="ws-when" />
+                  <span role="cell" className="ws-actions">
+                    <TxButton size="sm" onClick={() => void openUnsaved(record)}>{t("Open")}</TxButton>
+                    <TxIconButton size="sm" icon="close" label={t("Close workspace")}
+                      onClick={() => void closeWorkspace(record.workspaceId, name)} />
+                  </span>
+                </div>;
+              })}
               {shown.map(row => {
                 const when = savedWhen(row.item.savedAt);
                 return <div key={row.item.snapshotId} className="ws-row" role="row">
@@ -186,7 +234,7 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
                   </span>
                 </div>;
               })}
-              {phase === "ready" && !shown.length && <div className="ws-nothing">{t("No workspace matches “{query}”", { query: query.trim() })}</div>}
+              {phase === "ready" && !shown.length && !shownUnsaved.length && Boolean(query.trim()) && <div className="ws-nothing">{t("No workspace matches “{query}”", { query: query.trim() })}</div>}
             </div>
           </div>
         </div>

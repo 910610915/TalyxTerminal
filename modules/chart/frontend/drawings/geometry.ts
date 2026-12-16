@@ -715,7 +715,7 @@ export function buildOverlayGeometry(
         { type: "rect", attrs: { x: left, y: Math.min(a.y, c.y), width: right - left, height: Math.abs(c.y - a.y) }, styles: { color: stopColor, ...border } },
         line([{ x: left, y: a.y }, { x: right, y: a.y }]),
         ...(runtime.settings?.showStatistics!==false?positionReadoutFigure(runtime, text.readoutX, a.y-(runtime.settings?.showPriceLabels?20:0), text.align):[]),
-        ...(runtime.settings?.showPriceLabels?[[t("Entry"),a],[t("Target"),b],[t("Stop"),c]].map(([name,point],index)=>({ type: "text" as const, attrs: { x: text.x, y: (point as OverlayPixelPoint).y, text: `${name} ${compact(Number(runtime.readout?.values[["entry","target","stop"][index]]??0))}`, align: text.align, baseline: "bottom" } })):[]),
+        ...(runtime.settings?.showPriceLabels?[[t("Entry"),a],[t.c("position", "Target"),b],[t.c("position", "Stop"),c]].map(([name,point],index)=>({ type: "text" as const, attrs: { x: text.x, y: (point as OverlayPixelPoint).y, text: `${name} ${compact(Number(runtime.readout?.values[["entry","target","stop"][index]]??0))}`, align: text.align, baseline: "bottom" } })):[]),
       ];
     }
     case "volume_profile": {

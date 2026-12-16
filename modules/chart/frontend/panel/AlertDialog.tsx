@@ -2,10 +2,10 @@ import { t } from "../i18n";
 /* Create or edit an alert (TradingView's alert dialog): Condition (the symbol's price, an indicator output on the
    chart, or a drawing; against a value or another source), Trigger, Expiration, Message and Notifications. A watchlist
    can stand in for the symbol: one alert watches every member. Delivery is the platform's notifications + local sound. */
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Platform, TxButton, TxCheckbox, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxPopover, TxSelect, TxSlider, TxTextarea, type ModuleContext } from "@talyx/sdk";
 import { post } from "../api";
-import { chartEntry, message, openOverlay, useStore } from "../store";
+import { message, openOverlay, useStore } from "../store";
 import { derivedOperandLabel } from "../indicatorText";
 import { overlayTool } from "../drawings/registry";
 import { timeframeLabel, timeframeMs } from "../chart/timeframes";
@@ -13,7 +13,7 @@ import { useInstrumentCapabilities } from "../chart/capabilities";
 import { isChartWatchlistEligible, watchlistAlertLabel, watchlistDisplayName } from "../rail/watchlists";
 import { BRICK_TYPES, type Alert, type AlertSpec, type Condition, type Frequency, type Operand, type Scalar, type SoundEntry } from "../wire";
 import { ConditionFields, NumericDraftInput, OPS, indicatorSources, matchOperandSource, type Sources } from "./conditions";
-import { buildAlertPlaceholderGroups, insertPlaceholderAtCursor } from "./alertPlaceholders";
+import { buildAlertPlaceholderGroups, insertPlaceholderAtCursor, type AlertPlaceholderGroup } from "./alertPlaceholders";
 import { fileToWavBase64 } from "./audioEncode";
 
 const FREQUENCIES: { value: Frequency; label: string }[] = [
@@ -78,6 +78,30 @@ export const ALERT_TOOLS: string[] = ["trendline", "ray", "extended_line", "hlin
 /** The fields of an alert that are its spec: an update takes these and nothing else. */
 const specOf = ({ target, conditions, frequency, expiresAt, message, name, channels }: Alert): AlertSpec =>
   ({ target, conditions, frequency, expiresAt, message, name, channels: { ...channels } });
+
+/** Build a creation spec cloned from an existing alert, clearing any past expiration so the clone starts active. */
+export function cloneAlertSpec(alert: Alert, nowMs = Date.now()): AlertSpec {
+  const spec = specOf(alert);
+  const expiresAt = alert.state === "expired" || (spec.expiresAt != null && spec.expiresAt <= nowMs)
+    ? null
+    : (spec.expiresAt ?? null);
+  return {
+    ...spec,
+    target: spec.target.kind === "series"
+      ? { ...spec.target, series: { ...spec.target.series } }
+      : { ...spec.target },
+    conditions: spec.conditions.map(cond => ({ ...cond })),
+    expiresAt,
+    channels: { ...spec.channels },
+  };
+}
+
+/** Whether any alert condition references a chart drawing. */
+export function alertHasDrawingOperand(alert: Pick<Alert, "conditions">): boolean {
+  return alert.conditions.some(cond =>
+    cond.left.kind === "drawing" || cond.right?.kind === "drawing" || cond.right2?.kind === "drawing",
+  );
+}
 
 /** Footprint alerts support intraday and daily timeframes (<= 1 day). */
 export function supportsFootprintAlertTimeframe(timeframe: string): boolean {
@@ -202,24 +226,93 @@ function useSources(ctx: ModuleContext, chartId: string, existing: Alert | undef
 
 const wallOf = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 
-export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }: { ctx: ModuleContext; panelId: string; chartId: string; alertId?: string; price?: number; drawingId?: string }) {
-  const chart = useStore(state => state.charts[chartId]?.chart);
+function PlaceholderMenu({ groups, onSelect }: { groups: AlertPlaceholderGroup[]; onSelect: (token: string) => void }) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const [cue, setCue] = useState({ up: false, down: false });
+  const itemCount = groups.reduce((sum, group) => sum + group.items.length, 0);
+  const syncCue = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const up = el.scrollTop > 2;
+    const down = el.scrollTop + el.clientHeight < el.scrollHeight - 2;
+    setCue(prev => (prev.up === up && prev.down === down ? prev : { up, down }));
+  }, []);
+  useEffect(() => {
+    syncCue();
+    const el = listRef.current;
+    if (!el) return;
+    const frame = requestAnimationFrame(syncCue);
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncCue) : null;
+    observer?.observe(el);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer?.disconnect();
+    };
+  }, [itemCount, syncCue]);
+  return <div className="chart-placeholder-wrap" data-scroll-up={cue.up ? "" : undefined} data-scroll-down={cue.down ? "" : undefined}>
+    <div ref={listRef} className="chart-placeholder-menu" onScroll={syncCue}>
+      {groups.map(group => (
+        <div key={group.id} className="chart-placeholder-group">
+          <div className="chart-placeholder-head">{group.label}</div>
+          {group.items.map(item => (
+            <div key={`${group.id}:${item.token}:${item.secondaryToken ?? ""}`} className="chart-placeholder-row">
+              <TxButton variant="row" size="sm" type="button" className="chart-placeholder-btn" onClick={() => onSelect(item.token)}>
+                <span className="chart-placeholder-label">{item.label}</span>
+                <code className="chart-placeholder-code">{item.token}</code>
+              </TxButton>
+              {item.secondaryToken && (
+                <TxButton variant="quiet" size="sm" type="button" className="chart-placeholder-alt" onClick={() => onSelect(item.secondaryToken!)}>
+                  <code>{item.secondaryToken}</code>
+                </TxButton>
+              )}
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+    {cue.down && <span className="chart-placeholder-more" aria-hidden="true"><TxIcon name="chevron-down" width={12} height={12} /></span>}
+  </div>;
+}
+
+export function AlertDialog({ ctx, panelId, chartId, alertId, cloneFromAlertId, initialError, price, drawingId }: {
+  ctx: ModuleContext;
+  panelId: string;
+  chartId: string;
+  alertId?: string;
+  cloneFromAlertId?: string;
+  initialError?: string;
+  price?: number;
+  drawingId?: string;
+}) {
   const existing = useStore(state => alertId ? state.alerts[alertId] : undefined);
+  const cloneSource = useStore(state => !alertId && cloneFromAlertId ? state.alerts[cloneFromAlertId] : undefined);
+  const templateAlert = existing ?? cloneSource;
+  const preferredChartId = templateAlert?.target.kind === "series" && templateAlert.target.chartId
+    ? templateAlert.target.chartId
+    : chartId;
+  const entry = useStore(state => state.charts[preferredChartId] ?? state.charts[chartId]);
+  const chart = entry?.chart;
   const alertsLoaded = useStore(state => state.health !== null || Object.keys(state.alerts).length > 0);
   const defaults = useStore(state => state.alertDefaults);
   const watchlists = useStore(state => state.watchlists);
   const catalog = useStore(state => state.catalog);
-  const entry = chartEntry(chartId);
-  const feed = entry?.feed, last = feed?.bars.close[feed.bars.close.length - 1] ?? 0;
+  const templateInstrumentId = templateAlert?.target.kind === "series"
+    ? templateAlert.target.instrument.instrumentId
+    : undefined;
+  const initialMatchingEntry = !templateInstrumentId || chart?.document.instrument.instrumentId === templateInstrumentId
+    ? entry
+    : undefined;
+  const initialLast = initialMatchingEntry?.feed.bars.close[initialMatchingEntry.feed.bars.close.length - 1] ?? 0;
 
   const [spec, setSpec] = useState<AlertSpec | null>(() => {
     if (alertId) return existing ? specOf(existing) : null;
+    if (cloneFromAlertId) return cloneSource ? cloneAlertSpec(cloneSource) : null;
     if (!chart) return null;
     const isBrick = BRICK_TYPES.includes(chart.document.chartType);
     const useDrawing = Boolean(drawingId && !isBrick);
     return {
       target: { kind: "series", instrument: chart.document.instrument, series: chart.document.series, chartId },
-      conditions: [{ left: useDrawing ? { kind: "drawing", chartId, drawingId: drawingId! } : { kind: "price", field: "close" }, op: "crossing", right: useDrawing ? { kind: "price", field: "close" } : { kind: "value", value: price ?? last } }],
+      conditions: [{ left: useDrawing ? { kind: "drawing", chartId, drawingId: drawingId! } : { kind: "price", field: "close" }, op: "crossing", right: useDrawing ? { kind: "price", field: "close" } : { kind: "value", value: price ?? initialLast } }],
       frequency: "once", expiresAt: null, message: "", name: null,
       channels: {
         toast: defaults?.toast ?? true,
@@ -231,14 +324,21 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
       },
     };
   });
-  const [openEnded, setOpenEnded] = useState<boolean>(() => !existing?.expiresAt);
-  const [expiryDraft, setExpiryDraft] = useState<string>(() => existing?.expiresAt ? wallOf(existing.expiresAt) : "");
+  const targetInstrumentId = spec?.target.kind === "series"
+    ? spec.target.instrument.instrumentId
+    : templateInstrumentId;
+  const matchingEntry = !targetInstrumentId || chart?.document.instrument.instrumentId === targetInstrumentId
+    ? entry
+    : undefined;
+  const last = matchingEntry?.feed.bars.close[matchingEntry.feed.bars.close.length - 1] ?? 0;
+  const [openEnded, setOpenEnded] = useState<boolean>(() => !spec?.expiresAt);
+  const [expiryDraft, setExpiryDraft] = useState<string>(() => spec?.expiresAt ? wallOf(spec.expiresAt) : "");
   const [sounds, setSounds] = useState<SoundEntry[]>([]);
   const [uploading, setUploading] = useState(false);
   const [playingPreview, setPlayingPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() => initialError ?? null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messageRef = useRef<HTMLTextAreaElement | null>(null);
@@ -251,11 +351,11 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
   const resolvedMobileRef = useRef<boolean | null>(null);
   const draftTfForSources = spec
     ? (spec.target.kind === "series" ? (spec.target.series.timeframe ?? chart?.document.series.timeframe ?? "1d") : spec.target.timeframe)
-    : existing
-      ? (existing.target.kind === "series" ? (existing.target.series.timeframe ?? "1d") : existing.target.timeframe)
+    : templateAlert
+      ? (templateAlert.target.kind === "series" ? (templateAlert.target.series.timeframe ?? "1d") : templateAlert.target.timeframe)
       : (chart?.document.series.timeframe ?? "1d");
-  const draftIsWatchlist = spec ? spec.target.kind === "watchlist" : existing?.target.kind === "watchlist";
-  const sources = useSources(ctx, chartId, existing, draftTfForSources, Boolean(draftIsWatchlist));
+  const draftIsWatchlist = spec ? spec.target.kind === "watchlist" : templateAlert?.target.kind === "watchlist";
+  const sources = useSources(ctx, chartId, templateAlert, draftTfForSources, Boolean(draftIsWatchlist));
   const clearPreviewTimer = () => {
     if (previewTimerRef.current !== null) {
       window.clearTimeout(previewTimerRef.current);
@@ -273,7 +373,13 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
       setSpec(next);
       setOpenEnded(!next.expiresAt);
       setExpiryDraft(next.expiresAt ? wallOf(next.expiresAt) : "");
-    } else if (!alertId && chart) {
+    } else if (!alertId && cloneFromAlertId && cloneSource) {
+      initializedRef.current = true;
+      const next = cloneAlertSpec(cloneSource);
+      setSpec(next);
+      setOpenEnded(!next.expiresAt);
+      setExpiryDraft(next.expiresAt ? wallOf(next.expiresAt) : "");
+    } else if (!alertId && !cloneFromAlertId && chart) {
       initializedRef.current = true;
       const isBrick = BRICK_TYPES.includes(chart.document.chartType);
       const useDrawing = Boolean(drawingId && !isBrick);
@@ -291,10 +397,10 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
         },
       });
     }
-  }, [alertId, existing, chart, chartId, drawingId, price, last, defaults]);
+  }, [alertId, cloneFromAlertId, cloneSource, existing, chart, chartId, drawingId, price, last, defaults]);
 
   useEffect(() => {
-    if (alertId) return;
+    if (alertId || cloneFromAlertId) return;
     let cancelled = false;
     const workspaceId = ctx.workspace.identity.get()?.workspaceId ?? "global";
     const platform = Platform.createClient(ctx);
@@ -310,7 +416,7 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
         : cur);
     }, () => undefined);
     return () => { cancelled = true; };
-  }, [ctx, alertId]);
+  }, [ctx, alertId, cloneFromAlertId]);
 
   useEffect(() => {
     setConfirmDelete(false);
@@ -330,14 +436,15 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
     openOverlay(panelId, null);
   };
 
-  if (alertId && !existing) {
+  if ((alertId && !existing) || (cloneFromAlertId && !spec && !cloneSource)) {
+    const missingTitle = alertId ? t("Edit alert") : t("Alert");
     if (!alertsLoaded) {
-      return <TxDialog open onOpenChange={open => { if (!open) close(); }} title={t("Edit alert")}
+      return <TxDialog open onOpenChange={open => { if (!open) close(); }} title={missingTitle}
         footer={<TxButton size="sm" onClick={close}>{t("Cancel")}</TxButton>}>
         <p className="chart-muted">{t("Loading…")}</p>
       </TxDialog>;
     }
-    return <TxDialog open onOpenChange={open => { if (!open) close(); }} title={t("Edit alert")}
+    return <TxDialog open onOpenChange={open => { if (!open) close(); }} title={missingTitle}
       footer={<TxButton size="sm" onClick={close}>{t("Close")}</TxButton>}>
       <p className="chart-alert-error" role="alert">{t("Alert was not found")}</p>
     </TxDialog>;
@@ -359,8 +466,8 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
     : [targetTfNorm, ...ALERT_TIMEFRAMES];
   const autoMessage = `${targetSymbol} ${shape.label}`;
   const isWatchlist = spec.target.kind === "watchlist";
-  const seriesOptionLabel = existing?.target.kind === "series"
-    ? existing.target.instrument.displaySymbol
+  const seriesOptionLabel = templateAlert?.target.kind === "series"
+    ? templateAlert.target.instrument.displaySymbol
     : (chart?.document.instrument.displaySymbol ?? targetSymbol);
 
   const rawSoundId = spec.channels.soundId ?? defaults?.soundId ?? "default";
@@ -414,6 +521,7 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
   };
 
   const save = () => {
+    if (busy || deleting) return;
     setBusy(true); setError(null);
     const expiresAt = openEnded ? null : parseExpiryInput(expiryDraft);
     if (!openEnded && expiresAt === null) {
@@ -437,7 +545,7 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
 
   // Deleting takes a second click on the button (the first asks for confirmation), matching TradingView's chart alert flow.
   const remove = () => {
-    if (!existing) return;
+    if (!existing || busy || deleting) return;
     if (!confirmDelete) { setConfirmDelete(true); return; }
     setDeleting(true); setError(null);
     post(ctx, "/alerts/delete", { alertId: existing.id }).then(close, failed => { setDeleting(false); setError(message(failed)); });
@@ -445,8 +553,8 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
 
   const eligibleWatchlists = Object.values(watchlists).filter(isChartWatchlistEligible);
   const watchlistId = spec.target.kind === "watchlist" ? spec.target.watchlistId : "";
-  const seriesTargetForRevert = existing?.target.kind === "series"
-    ? existing.target
+  const seriesTargetForRevert = templateAlert?.target.kind === "series"
+    ? templateAlert.target
     : chart ? { kind: "series" as const, instrument: chart.document.instrument, series: chart.document.series, chartId } : null;
 
   return <TxDialog open onOpenChange={open => { if (!open) close(); }}
@@ -479,7 +587,7 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
         </TxSelect>
       </TxField>}
       <TxField label={t("Condition")} layout="inline">
-        <ConditionFields condition={condition} sources={sources} last={last} onChange={next => setSpec({ ...spec, conditions: replacePrimaryCondition(spec.conditions, next) })} />
+        <ConditionFields condition={condition} sources={sources} last={last} onChange={next => { setError(null); setSpec({ ...spec, conditions: replacePrimaryCondition(spec.conditions, next) }); }} />
         {spec.conditions.length > 1 && <span className="chart-muted">{t("+{count} additional condition(s) preserved", { count: spec.conditions.length - 1 })}</span>}
       </TxField>
       <TxField label={t("Interval")} layout="inline">
@@ -505,6 +613,7 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
       </TxField>
       <TxField label={t("Expiration")} layout="inline"><div className="chart-style-row">
         <TxCheckbox label={t("Open-ended")} checked={openEnded} onCheckedChange={checked => {
+          setError(null);
           setOpenEnded(checked);
           if (checked) {
             setSpec({ ...spec, expiresAt: null });
@@ -516,6 +625,7 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
         }} />
         {!openEnded && <TxInput type="datetime-local" aria-label={t("Expires")} value={expiryDraft} onChange={event => {
           const raw = event.target.value;
+          setError(null);
           setExpiryDraft(raw);
           const parsed = parseExpiryInput(raw);
           if (parsed !== null) setSpec({ ...spec, expiresAt: parsed });
@@ -545,41 +655,24 @@ export function AlertDialog({ ctx, panelId, chartId, alertId, price, drawingId }
             messageSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
           }} />
         <div className="chart-placeholder-bar">
-          <TxPopover open={placeholdersOpen} onOpenChange={setPlaceholdersOpen} label={t("Insert placeholder")} align="start"
+          <TxPopover open={placeholdersOpen} onOpenChange={setPlaceholdersOpen} label={t("Insert placeholder")} align="start" className="chart-placeholder-pop"
             trigger={<TxButton size="sm" variant="quiet" type="button" aria-label={t("Insert placeholder")}>{t("Insert placeholder")}<TxIcon name="chevron-down" width={12} height={12} /></TxButton>}>
-            <div className="chart-placeholder-menu">
-              {buildAlertPlaceholderGroups(spec.conditions, entry, catalog).map(group => (
-                <div key={group.id} className="chart-placeholder-group">
-                  <div className="chart-placeholder-head">{group.label}</div>
-                  {group.items.map(item => {
-                    const applyToken = (token: string) => {
-                      const next = insertPlaceholderAtCursor(spec.message, token, messageSelectionRef.current);
-                      messageSelectionRef.current = { start: next.cursor, end: next.cursor };
-                      setSpec(cur => cur ? { ...cur, message: next.value } : cur);
-                      setPlaceholdersOpen(false);
-                      requestAnimationFrame(() => {
-                        const el = messageRef.current;
-                        if (el) {
-                          el.focus();
-                          el.setSelectionRange(next.cursor, next.cursor);
-                        }
-                      });
-                    };
-                    return <div key={`${group.id}:${item.token}:${item.secondaryToken ?? ""}`} className="chart-placeholder-row">
-                      <TxButton variant="row" size="sm" type="button" className="chart-placeholder-btn" onClick={() => applyToken(item.token)}>
-                        <span className="chart-placeholder-label">{item.label}</span>
-                        <code className="chart-placeholder-code">{item.token}</code>
-                      </TxButton>
-                      {item.secondaryToken && (
-                        <TxButton variant="quiet" size="sm" type="button" className="chart-placeholder-alt" onClick={() => applyToken(item.secondaryToken!)}>
-                          <code>{item.secondaryToken}</code>
-                        </TxButton>
-                      )}
-                    </div>;
-                  })}
-                </div>
-              ))}
-            </div>
+            <PlaceholderMenu
+              groups={buildAlertPlaceholderGroups(spec.conditions, matchingEntry, catalog)}
+              onSelect={token => {
+                const next = insertPlaceholderAtCursor(spec.message, token, messageSelectionRef.current);
+                messageSelectionRef.current = { start: next.cursor, end: next.cursor };
+                setSpec(cur => cur ? { ...cur, message: next.value } : cur);
+                setPlaceholdersOpen(false);
+                requestAnimationFrame(() => {
+                  const el = messageRef.current;
+                  if (el) {
+                    el.focus();
+                    el.setSelectionRange(next.cursor, next.cursor);
+                  }
+                });
+              }}
+            />
           </TxPopover>
         </div>
       </div></TxField>

@@ -3,7 +3,7 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { TxButton, TxDialog, TxField, TxIcon, TxInput, TxSearch, type IconName } from "@talyx/sdk";
 
 import { ShellTopBar } from "./ShellTopBar";
-import { below, ShellNameDialog, WorkspaceMenu } from "./ShellMenus";
+import { below, ShellNameDialog, WorkspaceMenu, WorkspaceTabMenu } from "./ShellMenus";
 import { ModuleIcon } from "./ModuleIcon";
 import type { ShellAttention, ShellModuleChoice, ShellWorkspaceTab } from "./shellChrome";
 import { stopWorkspaceAI } from "./workspaceActivityData";
@@ -25,6 +25,8 @@ interface WorkspaceCommandHeaderProps {
   onSelectWorkspace: (tab: ShellWorkspaceTab) => void;
   onOpenNewWindow: () => void;
   onCloseWorkspace: () => void;
+  onOpenTabInNewWindow: (tab: ShellWorkspaceTab) => void;
+  onCloseTab: (tab: ShellWorkspaceTab) => void;
   onError: (message: string) => void;
   onNotice: (message: string) => void;
   name: string;
@@ -132,6 +134,7 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
   latest.current = props;
   const [folder, setFolder] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [tabMenu, setTabMenu] = useState<{ tab: ShellWorkspaceTab; x: number; y: number } | null>(null);
   const tabAnchor = () => document.querySelector<HTMLElement>(".talyx-ws-tab[aria-pressed='true']");
   const stopAiWork = () => {
     void stopWorkspaceAI(workspaceId).then(() => onNotice(t("AI work in this workspace stopped"))).catch(error => onError(String(error)));
@@ -175,7 +178,17 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
         onCommunity={props.onCommunity}
         onFault={props.onFault}
         onSelectWorkspace={props.onSelectWorkspace}
-        onWorkspaceMenu={anchor => setMenu(below(anchor))}
+        onWorkspaceMenu={anchor => { setTabMenu(null); setMenu(below(anchor)); }}
+        onWorkspaceContextMenu={(tab, point) => {
+          if (tab.id === workspaceId) {
+            setTabMenu(null);
+            setMenu(point);
+          } else {
+            setMenu(null);
+            setTabMenu({ tab, ...point });
+          }
+        }}
+        onCloseWorkspaceTab={props.onCloseTab}
         addWorkspace={props.addWorkspace}
       />
       <WorkspaceMenu name={name} point={menu} onOpenChange={open => { if (!open) setMenu(null); }} actions={{
@@ -197,6 +210,17 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
         onOpenNewWindow: props.onOpenNewWindow,
         onClose: props.onCloseWorkspace,
       }} />
+      {(() => {
+        const liveTab = tabMenu ? props.tabs.find(tab => tab.id === tabMenu.tab.id) ?? null : null;
+        return <WorkspaceTabMenu
+          tab={liveTab}
+          point={liveTab && tabMenu ? { x: tabMenu.x, y: tabMenu.y } : null}
+          onOpenChange={open => { if (!open) setTabMenu(null); }}
+          onSelect={() => { if (liveTab) props.onSelectWorkspace(liveTab); }}
+          onOpenNewWindow={() => { if (liveTab) props.onOpenTabInNewWindow(liveTab); }}
+          onClose={() => { if (liveTab) props.onCloseTab(liveTab); }}
+        />;
+      })()}
       <ShellNameDialog open={props.nameMode !== null} mode={props.nameMode ?? "save"} value={props.nameInput} busy={saving || props.nameBusy}
         error={props.nameError} onValue={props.onNameInput} onCancel={props.onCancelName} onCommit={props.onCommitName} />
       {folder && <FolderDialog workspaceId={workspaceId} name={name} onClose={() => setFolder(false)} />}

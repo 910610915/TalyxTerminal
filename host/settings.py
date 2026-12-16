@@ -12,11 +12,13 @@ from __future__ import annotations
 import asyncio
 import functools
 from collections.abc import AsyncIterator, Callable
+from fractions import Fraction
 from pathlib import Path
 
 import orjson
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
+from jsonschema.validators import extend
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 
@@ -82,7 +84,7 @@ class Settings:
             try:
                 validator(orjson.dumps({**spec["schema"], "$defs": definitions})).validate(value)
             except ValidationError as exc:
-                raise ContractError("invalid_input", exc.message, {"key": key}) from exc
+                raise ContractError("invalid_input", format_validation_error(exc), {"key": key}) from exc
         for check in self.validators:
             check(module, workspace_id, values)
 
@@ -133,7 +135,103 @@ class Settings:
             self.listeners.discard(queue)
 
 
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _format_number(value: int | float) -> str:
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def format_validation_error(exc: ValidationError) -> str:
+    """Turn a jsonschema ValidationError into a concise localized user-facing message."""
+    kind = exc.validator
+    expected = exc.validator_value
+    schema = exc.schema if isinstance(exc.schema, dict) else {}
+
+    if kind == "anyOf" and exc.instance is not None and isinstance(expected, list):
+        non_null_branches = [branch for branch in expected if branch != {"type": "null"}]
+        if len(non_null_branches) == 1:
+            non_null_errors = [sub for sub in exc.context if sub.schema != {"type": "null"}]
+            if non_null_errors:
+                return format_validation_error(non_null_errors[0])
+
+    if kind in ("minimum", "maximum") and _is_number(expected):
+        lo, hi = schema.get("minimum"), schema.get("maximum")
+        if _is_number(lo) and _is_number(hi):
+            if schema.get("type") == "integer":
+                return t("Must be a whole number between {min} and {max}.",
+                         min=_format_number(lo), max=_format_number(hi))
+            return t("Must be between {min} and {max}.",
+                     min=_format_number(lo), max=_format_number(hi))
+        if kind == "minimum":
+            return t("Must be at least {min}.", min=_format_number(expected))
+        return t("Must be at most {max}.", max=_format_number(expected))
+
+    if kind == "exclusiveMinimum" and _is_number(expected):
+        return t("Must be greater than {min}.", min=_format_number(expected))
+
+    if kind == "exclusiveMaximum" and _is_number(expected):
+        return t("Must be less than {max}.", max=_format_number(expected))
+
+    if kind == "multipleOf" and _is_number(expected):
+        return t("Must be a multiple of {step}.", step=_format_number(expected))
+
+    if kind == "type":
+        if isinstance(expected, list):
+            non_null = [item for item in expected if item != "null"]
+            if len(non_null) == 1:
+                expected = non_null[0]
+        if expected == "integer":
+            return t("Must be a whole number.")
+        if expected == "number":
+            return t("Must be a number.")
+        if expected == "string":
+            return t("Must be text.")
+        if expected == "boolean":
+            return t("Must be true or false.")
+        if expected == "object":
+            return t("Must be an object.")
+        if expected == "array":
+            return t("Must be a list.")
+
+    if kind == "enum" and isinstance(expected, list) and expected:
+        options = ", ".join(str(option) for option in expected)
+        return t("Must be one of: {options}.", options=options)
+
+    if kind == "minLength" and isinstance(expected, int) and not isinstance(expected, bool):
+        if expected == 1:
+            return t("Cannot be empty.")
+        return t("Must be at least {min} characters.", min=expected)
+
+    if kind == "maxLength" and isinstance(expected, int) and not isinstance(expected, bool):
+        if expected == 1:
+            return t("Must be at most 1 character.")
+        return t("Must be at most {max} characters.", max=expected)
+
+    if kind == "pattern":
+        return t("Value does not match the required format.")
+
+    return exc.message
+
+
+def _decimal_multiple_of(validator, divisor_raw, instance, schema):
+    if not validator.is_type(instance, "number"):
+        return
+    try:
+        divisor = Fraction(str(divisor_raw))
+        if divisor <= 0 or (Fraction(str(instance)) / divisor).denominator != 1:
+            yield ValidationError(f"{instance!r} is not a multiple of {divisor_raw}")
+    except (ValueError, ZeroDivisionError):
+        yield ValidationError(f"{instance!r} is not a multiple of {divisor_raw}")
+
+
+_SettingsValidator = extend(Draft202012Validator, {"multipleOf": _decimal_multiple_of})
+
+
 @functools.lru_cache(maxsize=512)
 def validator(schema: bytes) -> Draft202012Validator:
     """One validator per declared schema, built once."""
-    return Draft202012Validator(orjson.loads(schema))
+    return _SettingsValidator(orjson.loads(schema))

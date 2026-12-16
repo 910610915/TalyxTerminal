@@ -18,7 +18,7 @@ const DEFAULT_TIMEOUTS = { readyMs: 5000, replyMs: 10000, saveMs: 60000, remoteM
 export class WorkspaceWindowController {
   private view: View = { opened: [], owned: [], active: null };
   private frames = new Map<string, HTMLIFrameElement>();
-  private frameRemoval = new Map<string, () => void>();
+  private frameRemoval = new Map<string, Set<() => void>>();
   private releases = new Map<string, () => void>();
   private readyFrames = new Set<string>();
   private failedFrames = new Map<string, string>();
@@ -57,12 +57,19 @@ export class WorkspaceWindowController {
     this.settleWaiters(id, new Error(message));
   }
 
+  private resolveFrameRemoval(id: string): void {
+    const waiters = this.frameRemoval.get(id);
+    if (!waiters) return;
+    this.frameRemoval.delete(id);
+    for (const resolve of waiters) resolve();
+  }
+
   frame(id: string, element: HTMLIFrameElement | null): void {
     if (element) { this.frames.set(id, element); return; }
     this.frames.delete(id);
     this.failedFrames.delete(id);
     this.settleWaiters(id, new Error(t("Workspace frame closed.")));
-    this.frameRemoval.get(id)?.(); this.frameRemoval.delete(id);
+    this.resolveFrameRemoval(id);
   }
   /** The open workspaces, again; each frame and the home window are told. */
   async refresh(): Promise<OpenWorkspace[]> {
@@ -112,14 +119,43 @@ export class WorkspaceWindowController {
     this.releases.get(id)?.(); this.releases.delete(id);
     if (this.view.active === id) this.select(null);
   }
+  private broadcastDetach(id: string): Promise<boolean> {
+    return new Promise<boolean>(resolve => {
+      const requestId = crypto.randomUUID();
+      const finish = (ok: boolean) => {
+        clearTimeout(timer);
+        this.navigation.removeEventListener("message", receive);
+        resolve(ok);
+      };
+      const receive = (event: MessageEvent) => {
+        if (event.data?.requestId !== requestId || event.data?.detachWorkspaceId) return;
+        finish(Boolean(event.data?.detached));
+      };
+      const timer = setTimeout(() => finish(false), this.timeouts.remoteMs);
+      this.navigation.addEventListener("message", receive);
+      this.navigation.postMessage({ detachWorkspaceId: id, requestId });
+    });
+  }
+
   /** Lets a workspace go and waits until its frame is gone: before it shows in another window, and before it closes
       (the Host refuses a closed workspace's calls, and a frame still running would go on making them). */
   async removeFrame(id: string): Promise<void> {
-    this.letGo(id);
+    if (!this.releases.has(id) && !this.frames.has(id)) {
+      if (await this.lockedElsewhere(id)) await this.broadcastDetach(id);
+      return;
+    }
+    if (this.releases.has(id)) this.letGo(id);
     if (this.frames.has(id)) await new Promise<void>(resolve => {
-      this.frameRemoval.set(id, resolve);
-      this.set({ owned: this.view.owned.filter(item => item !== id) });
+      let waiters = this.frameRemoval.get(id);
+      if (!waiters) { waiters = new Set(); this.frameRemoval.set(id, waiters); }
+      waiters.add(resolve);
+      if (this.view.owned.includes(id)) {
+        this.set({ owned: this.view.owned.filter(item => item !== id) });
+      }
     });
+    else if (this.view.owned.includes(id)) {
+      this.set({ owned: this.view.owned.filter(item => item !== id) });
+    }
   }
   private handleNotification(command: { kind: "ready"; id: string } | { kind: "failed"; id: string; reason?: string } | { kind: "dirty"; id: string; dirty: boolean }): OpenWorkspace[] {
     if (command.kind === "ready") {
@@ -164,10 +200,17 @@ export class WorkspaceWindowController {
     } else if (command.kind === "close") await this.ui.close(command.id);
     else if (command.kind === "home") this.select(null);
     else if (command.kind === "new-window") {
+      if (!this.releases.has(command.id) && await this.lockedElsewhere(command.id)) {
+        if (window.talyxDesktop) await window.talyxDesktop.openWorkspaceWindow(command.id);
+        else await this.broadcastFocus(command.id);
+        return this.refresh();
+      }
       if (this.readyFrames.has(command.id)) {
         await this.reveal(command.id, { flush: true }).catch(() => undefined);
       }
-      await this.removeFrame(command.id);
+      if (this.releases.has(command.id) || this.frames.has(command.id)) {
+        await this.removeFrame(command.id);
+      }
       const url = new URL(location.href); url.searchParams.set("workspaceId", command.id);
       if (window.talyxDesktop) await window.talyxDesktop.openWorkspaceWindow(command.id);
       else window.open(url.href, "_blank");
@@ -415,11 +458,18 @@ export class WorkspaceWindowController {
       void this.refresh().catch(reason => this.fail(reason));
     });
     this.navigation.onmessage = event => {
-      const data = event.data as { id?: string; request?: FrameRequest; requestId?: string; focusWorkspaceId?: string };
+      const data = event.data as { id?: string; request?: FrameRequest; requestId?: string; focusWorkspaceId?: string; detachWorkspaceId?: string };
       if (data.focusWorkspaceId && data.requestId) {
         if (!this.releases.has(data.focusWorkspaceId)) return;
         this.select(data.focusWorkspaceId);
         this.navigation.postMessage({ requestId: data.requestId, focused: true });
+        return;
+      }
+      if (data.detachWorkspaceId && data.requestId) {
+        if (!this.releases.has(data.detachWorkspaceId) && !this.frames.has(data.detachWorkspaceId)) return;
+        void this.removeFrame(data.detachWorkspaceId).finally(() => {
+          this.navigation.postMessage({ requestId: data.requestId, detached: true });
+        });
         return;
       }
       const { id, request, requestId } = data;
@@ -500,6 +550,7 @@ export class WorkspaceWindowController {
       for (const subscription of subscriptions) void subscription.then(value => value.close());
       for (const release of this.releases.values()) release();
       this.releases.clear();
+      for (const id of [...this.frameRemoval.keys()]) this.resolveFrameRemoval(id);
     };
   }
 }

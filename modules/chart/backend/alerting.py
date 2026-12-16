@@ -857,6 +857,21 @@ class Alerts:
     def set_state(self, workspace: str, alert_id: str, revision: int, state: str) -> dict:
         current = self.checked_revision(workspace, alert_id, revision)
         if state == "active":
+            expires_at = current.get("expiresAt")
+            if current["state"] == "expired" or (expires_at is not None and expires_at <= now_ms()):
+                raise ContractError(
+                    "invalid_input",
+                    t("This alert has expired; edit its expiration date to restart it"),
+                )
+            if (
+                current["target"]["kind"] == "watchlist"
+                and (current.get("reason") or {}).get("code") == "watchlist_deleted"
+                and not any(item["id"] == current["target"]["watchlistId"] for item in self.watchlists.all(workspace))
+            ):
+                raise ContractError(
+                    "invalid_input",
+                    t("The watchlist was deleted"),
+                )
             stored = self.store.object("alert_drawings", alert_id) or {"shapes": {}}
             needed = [drawing_key(operand) for condition in current["conditions"]
                       for operand in operands(condition) if operand["kind"] == "drawing"]
@@ -868,10 +883,54 @@ class Alerts:
                     t("The drawing was deleted; edit the alert to pick another"),
                 )
         self.stop(alert_id)
-        alert = self.put(workspace, {**current, "revision": revision + 1, "state": state, "reason": None,
-                                     "source": None})
+        updated = {**current, "revision": revision + 1, "state": state, "reason": None, "source": None}
+        if state == "active":
+            with self.store.transaction():
+                self.store.delete_object("alert_fired_bar", alert_id)
+                self.store.put_object("alert", {"id": alert_id, "value": updated}, workspace)
+            self.records[alert_id] = (workspace, updated)
+            self.publish(workspace, {"type": "alert", "value": updated})
+            alert = updated
+        else:
+            alert = self.put(workspace, updated)
         self.follow(workspace, alert, retry=state == "active")
         return self.records[alert_id][1]
+
+    def pause_all(self, workspace: str) -> dict:
+        paused = 0
+        for alert in self.all(workspace):
+            if alert["state"] != "active":
+                continue
+            self.set_state(workspace, alert["id"], alert["revision"], "paused")
+            paused += 1
+        return {"paused": paused}
+
+    def restart_inactive(self, workspace: str) -> dict:
+        restarted = 0
+        skipped_expired = 0
+        failed = 0
+        for alert in self.all(workspace):
+            if alert["state"] == "active":
+                continue
+            expires_at = alert.get("expiresAt")
+            if alert["state"] == "expired" or (expires_at is not None and expires_at <= now_ms()):
+                skipped_expired += 1
+                continue
+            try:
+                self.set_state(workspace, alert["id"], alert["revision"], "active")
+                restarted += 1
+            except ContractError:
+                failed += 1
+        return {"restarted": restarted, "skippedExpired": skipped_expired, "failed": failed}
+
+    def delete_inactive(self, workspace: str) -> dict:
+        deleted = 0
+        for alert in self.all(workspace):
+            if alert["state"] == "active":
+                continue
+            self.delete(workspace, alert["id"])
+            deleted += 1
+        return {"deleted": deleted}
 
     def delete(self, workspace: str, alert_id: str) -> None:
         self.get(workspace, alert_id)

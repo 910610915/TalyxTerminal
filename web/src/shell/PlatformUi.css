@@ -109,6 +109,7 @@ body:has([data-platform-controls]) { background: var(--tx-bg); }
 .talyx-settings-blank .tx-empty-title { color: var(--tx-text-2); font-weight: var(--tx-weight-medium); }
 
 .talyx-tip-target { display: inline-flex; cursor: default; }
+.talyx-setting-number { width: calc(var(--tx-control) * 4); }
 .talyx-settings-attention .tx-settings-card { border-color: var(--tx-ember-line); background: var(--tx-ember-select); }
 
 /* Appearance controls: unified contrast & layout-scale sliders and two custom color slots. */

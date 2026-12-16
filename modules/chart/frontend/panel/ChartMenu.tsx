@@ -7,7 +7,7 @@ import { chartEntry, commit, openOverlay, removeObjects, setAutoScale, setUi, us
 import type { ChartView, ScaleMode } from "../engine/ChartView";
 import { overlayTool } from "../drawings/registry";
 import { formatPrice, shownFormat } from "../engine/precision";
-import { BRICK_TYPES } from "../wire";
+import { BRICK_TYPES, PRICE_PANE } from "../wire";
 import { ALERT_TOOLS } from "./AlertDialog";
 
 export interface ChartMenuAt { chartId: string; x: number; y: number; drawingId?: string; price?: number | null; scale?: true }
@@ -19,6 +19,7 @@ export function setAuto(view: ChartView, chartId: string, auto: boolean): void {
 
 export function ChartMenu({ ctx, panelId, at, onClose, view }: { ctx: ModuleContext; panelId: string; at: ChartMenuAt; onClose(): void; view(chartId: string): ChartView | null }) {
   const chart = useStore(state => state.charts[at.chartId]?.chart);
+  const multiChart = useStore(state => (state.layouts[panelId]?.charts.length ?? 1) > 1);
   if (!chart) return null;
   const { chartId } = at, document = chart.document;
   let items: TxMenuItem[];
@@ -40,10 +41,18 @@ export function ChartMenu({ ctx, panelId, at, onClose, view }: { ctx: ModuleCont
       { id: "settings", label: t("More settings…"), icon: "settings", separated: true, onSelect: () => openOverlay(panelId, { kind: "settings", chartId }) },
     ];
   } else if (drawing) {
+    const canSync = multiChart && drawing.paneId === PRICE_PANE && !BRICK_TYPES.includes(document.chartType);
     items = [
       { id: "settings", label: t("Settings…"), icon: "settings", onSelect: () => openOverlay(panelId, { kind: "drawingSettings", chartId, drawingId: drawing.id }) },
       ...(!BRICK_TYPES.includes(document.chartType) && ALERT_TOOLS.includes(drawing.tool) ? [{ id: "alert", label: t("Add alert on {value}…", { value: drawing.name || overlayTool(drawing.tool).label }), icon: "bell" as const, onSelect: () => openOverlay(panelId, { kind: "alert", chartId, drawingId: drawing.id }) }] : []),
-      { id: "lock", label: drawing.locked ? t("Unlock") : t("Lock"), icon: "lock", separated: true, onSelect: () => void commit(ctx, chartId, [{ type: "drawing.update", id: drawing.id, patch: { locked: !drawing.locked } }]) },
+      ...(canSync ? [{
+        id: "sync",
+        label: drawing.sync === "layout" ? t("Stop syncing") : t("Sync in layout"),
+        icon: "link" as const,
+        separated: true,
+        onSelect: () => void commit(ctx, chartId, [{ type: "drawing.update", id: drawing.id, patch: { sync: drawing.sync === "layout" ? null : "layout" } }]),
+      }] : []),
+      { id: "lock", label: drawing.locked ? t("Unlock") : t("Lock"), icon: "lock", separated: !canSync, onSelect: () => void commit(ctx, chartId, [{ type: "drawing.update", id: drawing.id, patch: { locked: !drawing.locked } }]) },
       { id: "hide", label: t("Hide"), icon: "eye-off", onSelect: () => void commit(ctx, chartId, [{ type: "drawing.update", id: drawing.id, patch: { visible: false } }]) },
       { id: "remove", label: t("Remove"), icon: "trash", tone: "danger", separated: true, onSelect: () => void commit(ctx, chartId, [{ type: "drawing.delete", id: drawing.id }]) },
     ];

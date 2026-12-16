@@ -64,7 +64,9 @@ def _apply(doc: dict, value: dict) -> None:
         drawings.append(value["value"])
     elif kind == "drawing.update":
         index = _find(drawings, value["id"], "drawing")
-        _patch(drawings[index], value["patch"], nullable=("text", "name"))
+        _patch(drawings[index], value["patch"], nullable=("text", "name", "sync"))
+        if drawings[index].get("paneId", PRICE_PANE) != PRICE_PANE and "sync" not in value["patch"]:
+            drawings[index].pop("sync", None)
     elif kind == "drawing.delete":
         drawings.pop(_find(drawings, value["id"], "drawing"))
     elif kind == "drawing.bulk":

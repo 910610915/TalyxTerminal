@@ -533,7 +533,7 @@ async def edit_commands(app, document, changes: list[dict]) -> tuple[list[dict],
                 raw_layer = loaded.model_dump(mode="json", by_alias=True)
             commands.append({"type": "layer.set", "layer": raw_layer})
         elif kind == "drawing":
-            fields = {key: change[key] for key in ("text", "style", "settings", "visibility", "locked", "visible", "paneId")
+            fields = {key: change[key] for key in ("text", "style", "settings", "visibility", "locked", "visible", "paneId", "sync")
                       if key in change}
             if "label" in change:
                 fields["name"] = change["label"]

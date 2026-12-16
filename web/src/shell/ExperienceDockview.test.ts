@@ -11,16 +11,20 @@ import { createServer, type ViteDevServer } from "vite";
    highlight was drawn. */
 
 const fixturePath = "/__dock_frame__";
+const hostPath = "/__dock_host__";
+const hostPage = `<!doctype html><style>html,body,iframe{margin:0;width:100%;height:100%;border:0;overflow:hidden}</style><iframe id="ws" src="${fixturePath}"></iframe>`;
 const fixture = `<style>html,body{margin:0;overflow:hidden}#root{position:fixed;inset:0}</style><div id="root"></div>
 <script type="module">
 import React from "react";
 import { createRoot } from "react-dom/client";
+import { applyTheme } from "/src/design/theme.ts";
 import { platformRuntime } from "/src/kernel/runtime.ts";
 import { ExperienceDockview } from "/src/shell/ExperienceDockview.tsx";
 const kernel = platformRuntime().kernel;
 kernel.setDefinitions([["chart", "chart"], ["agent", "message"], ["trade", "bolt"]].map(([id, icon]) =>
   ({ id, name: id, enabled: true, state: "ready", source: "official", manifest: { id, name: id, panels: { main: { title: id, icon } } } })));
 let root = null, reader = null, mounts = 0, props = null;
+window.applyTheme = applyTheme;
 window.published = [];
 window.durable = () => reader();
 window.openPanel = panel => {
@@ -76,6 +80,10 @@ beforeAll(async () => {
       name: "dock-frame-fixture",
       enforce: "pre",
       configureServer(devServer) {
+        devServer.middlewares.use(hostPath, (_request, response) => {
+          response.setHeader("Content-Type", "text/html");
+          response.end(hostPage);
+        });
         devServer.middlewares.use(fixturePath, async (request, response) => {
           response.setHeader("Content-Type", "text/html");
           response.end(await devServer.transformIndexHtml(request.originalUrl ?? fixturePath, fixture));
@@ -309,5 +317,124 @@ describe("a panel opened from another one", () => {
     expect(placed.C.views).toEqual(["B", "C"]);
     near(placed.C, { x: 450, y: 0, width: 450, height: 760 });
     near(placed.A, { x: 0, y: 0, width: 450, height: 760 });
+  }, 60_000);
+});
+
+describe("hidden workspace iframe transitions", () => {
+  async function openHostedFrame(width: number, height: number) {
+    const host = await browser.newPage({ viewport: { width, height } });
+    host.setDefaultTimeout(15_000);
+    await host.goto(`${origin}${hostPath}`, { waitUntil: "commit" });
+    const frame = host.frameLocator("#ws");
+    await host.waitForFunction(() => {
+      const iframe = document.getElementById("ws") as HTMLIFrameElement | null;
+      return Boolean((iframe?.contentWindow as unknown as { ready?: boolean } | null)?.ready);
+    });
+    const waitFrames = (count = 4) => host.evaluate(n => new Promise<void>(resolve => {
+      const step = (left: number) => left === 0 ? resolve() : requestAnimationFrame(() => step(left - 1));
+      step(n);
+    }), count);
+    const setVisible = async (visible: boolean) => {
+      await host.evaluate(shown => {
+        (document.getElementById("ws") as HTMLIFrameElement).style.display = shown ? "block" : "none";
+      }, visible);
+      await waitFrames(4);
+    };
+    const inspect = () => host.evaluate(() => {
+      const doc = (document.getElementById("ws") as HTMLIFrameElement).contentDocument!;
+      const probe = doc.querySelector<HTMLElement>("[data-probe]")?.getBoundingClientRect();
+      const overlays = [...doc.querySelectorAll<HTMLElement>(".dv-render-overlay")].map(el => ({
+        styleWidth: el.style.width,
+        styleHeight: el.style.height,
+        rect: el.getBoundingClientRect().toJSON(),
+        visible: el.style.visibility !== "hidden",
+      }));
+      const floating = doc.querySelector<HTMLElement>(".dv-floating-overlay-host")?.getBoundingClientRect().toJSON() ?? null;
+      const published = ((document.getElementById("ws") as HTMLIFrameElement).contentWindow as unknown as { published: unknown[] }).published.length;
+      return { probe: probe?.toJSON() ?? null, overlays, floating, published };
+    });
+    return { host, frame, waitFrames, setVisible, inspect };
+  }
+
+  it("keeps overlays sized when switching dark/light theme while the workspace iframe is display:none", async () => {
+    const { host, frame, waitFrames, setVisible, inspect } = await openHostedFrame(1280, 752);
+    try {
+      const saved = layoutOf(branch([leaf("g1", ["A"], 1280)], 752), 1280, 752, ["A"]);
+      await host.evaluate(([value, layout]) => {
+        const win = (document.getElementById("ws") as HTMLIFrameElement).contentWindow as unknown as {
+          mount(p: unknown, l: unknown): void;
+          applyTheme(raw: { preset: "dark" | "light" }): void;
+        };
+        win.applyTheme({ preset: "dark" });
+        win.mount(value, layout);
+      }, [[panel("A")], saved] as const);
+      await frame.locator('[data-probe="A"]').waitFor({ state: "visible" });
+      await waitFrames(4);
+
+      for (const preset of ["light", "dark"] as const) {
+        await setVisible(false);
+        await host.evaluate(next => {
+          const win = (document.getElementById("ws") as HTMLIFrameElement).contentWindow as unknown as {
+            applyTheme(raw: { preset: "dark" | "light" }): void;
+          };
+          win.applyTheme({ preset: next });
+        }, preset);
+        await waitFrames(4);
+        await setVisible(true);
+        const after = await inspect();
+        expect(after.published).toBe(0);
+        expect(after.overlays).toHaveLength(1);
+        expect(after.overlays[0].rect.width).toBe(1280);
+        expect(after.overlays[0].rect.height).toBe(752);
+        expect(after.probe?.width).toBe(1280);
+        expect(after.probe?.height).toBe(752);
+        expect(after.floating?.width).toBe(1280);
+        expect(after.floating?.height).toBe(752);
+      }
+    } finally {
+      await host.close();
+    }
+  }, 60_000);
+
+  it("re-lays out overlays when a panel is added while the workspace iframe is display:none and later shown at the same size", async () => {
+    const { host, frame, waitFrames, setVisible, inspect } = await openHostedFrame(1280, 752);
+    try {
+      const saved = layoutOf(branch([leaf("g1", ["A"], 1280)], 752), 1280, 752, ["A"]);
+      await host.evaluate(([value, layout]) => {
+        const win = (document.getElementById("ws") as HTMLIFrameElement).contentWindow as unknown as {
+          mount(p: unknown, l: unknown): void;
+        };
+        win.mount(value, layout);
+      }, [[panel("A")], saved] as const);
+      await frame.locator('[data-probe="A"]').waitFor({ state: "visible" });
+      await waitFrames(4);
+
+      await setVisible(false);
+      await host.evaluate(added => {
+        const win = (document.getElementById("ws") as HTMLIFrameElement).contentWindow as unknown as {
+          openPanel(p: unknown): void;
+        };
+        win.openPanel(added);
+      }, panel("B", "agent"));
+      await waitFrames(6);
+
+      await setVisible(true);
+      await waitFrames(4);
+      const probeB = await host.evaluate(() => {
+        const doc = (document.getElementById("ws") as HTMLIFrameElement).contentDocument!;
+        return doc.querySelector<HTMLElement>('[data-probe="B"]')?.getBoundingClientRect().toJSON() ?? null;
+      });
+      const after = await inspect();
+      const visibleOverlays = after.overlays.filter(item => item.visible);
+      expect(visibleOverlays.length).toBeGreaterThanOrEqual(1);
+      for (const overlay of visibleOverlays) {
+        expect(overlay.rect.width).toBeGreaterThan(200);
+        expect(overlay.rect.height).toBeGreaterThan(200);
+      }
+      expect(probeB?.width).toBeGreaterThan(200);
+      expect(probeB?.height).toBeGreaterThan(200);
+    } finally {
+      await host.close();
+    }
   }, 60_000);
 });

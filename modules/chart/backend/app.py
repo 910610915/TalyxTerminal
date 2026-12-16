@@ -231,13 +231,15 @@ class ChartApp:
                                         price_basis=body.priceBasis)
 
     async def commit(self, workspace, body):
-        return await self.charts.commit(workspace, body.chartId, body.baseRevision, body.commands)
+        return await self.charts.commit(
+            workspace, body.chartId, body.baseRevision, body.commands, sync_chart_ids=body.syncChartIds,
+        )
 
     async def undo(self, workspace, body):
-        return self.charts.step(workspace, body.chartId, back=True)
+        return self.charts.step(workspace, body.chartId, back=True, sync_chart_ids=getattr(body, "syncChartIds", ()))
 
     async def redo(self, workspace, body):
-        return self.charts.step(workspace, body.chartId, back=False)
+        return self.charts.step(workspace, body.chartId, back=False, sync_chart_ids=getattr(body, "syncChartIds", ()))
 
     async def save(self, workspace, body):
         self.charts.save(workspace, [item.model_dump() for item in body.charts])
@@ -427,9 +429,18 @@ class ChartApp:
     async def set_alert_state(self, workspace, body):
         return self.alerts.set_state(workspace, body.alertId, body.revision, body.state)
 
+    async def pause_all_alerts(self, workspace, body):
+        return self.alerts.pause_all(workspace)
+
+    async def restart_inactive_alerts(self, workspace, body):
+        return self.alerts.restart_inactive(workspace)
+
     async def delete_alert(self, workspace, body):
         self.alerts.delete(workspace, body.alertId)
         return {}
+
+    async def delete_inactive_alerts(self, workspace, body):
+        return self.alerts.delete_inactive(workspace)
 
     async def alert_log(self, workspace, body):
         return self.alerts.log(workspace, body.alertId, body.before, body.limit)
@@ -467,7 +478,9 @@ class ChartApp:
                 "/indicators/catalog": self.catalog_entries, "/indicators/reload": self.reload_indicators,
                 "/alerts/create": self.create_alert, "/alerts/update": self.update_alert,
                 "/alerts/update-latest": self.update_alert_latest, "/alerts/check-health": self.check_alert_health,
-                "/alerts/state": self.set_alert_state, "/alerts/delete": self.delete_alert, "/alerts/log": self.alert_log,
+                "/alerts/state": self.set_alert_state, "/alerts/pause-all": self.pause_all_alerts,
+                "/alerts/restart-inactive": self.restart_inactive_alerts, "/alerts/delete": self.delete_alert,
+                "/alerts/delete-inactive": self.delete_inactive_alerts, "/alerts/log": self.alert_log,
                 "/alerts/log/clear": self.clear_alert_log,
                 "/sounds/list": self.list_sounds, "/sounds/upload": self.upload_sound,
                 "/sounds/delete": self.delete_sound, "/sounds/preview": self.preview_sound, "/sounds/stop": self.stop_sound,

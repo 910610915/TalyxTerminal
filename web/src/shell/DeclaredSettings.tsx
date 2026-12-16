@@ -1,7 +1,7 @@
 /* Settings a module (or the platform) declares, drawn by the platform from the declaration: one row per setting, in
    the global layer or one workspace's. A workspace shows each setting as following global or as its own value with
    "Reset to global"; global-only settings follow global there and cannot be changed. */
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   normalizeHexColor, tokenValue, translator, TxButton, TxColorInput, TxInput, TxRow, TxSegmented, TxSelect, TxSlider,
   TxSettingsGroup, TxSettingsNote, TxStatus, TxSwitch, TxTooltip, useThemeVersion, type Json, type Platform, type Translate,
@@ -19,14 +19,265 @@ export function declaredSettings(moduleId: string): [string, SettingDeclaration]
   return Object.entries(platformRuntime().kernel.definitions.get(moduleId)?.contract.settings ?? {}) as [string, SettingDeclaration][];
 }
 
+export interface NumericInputProps {
+  min?: number;
+  max?: number;
+  step: number | "any";
+}
+
+export type NumericValidationResult =
+  | { ok: true; value: number }
+  | { ok: false; error: string };
+
+export interface DraftState {
+  draft: string;
+  error: string | null;
+}
+
+export interface CommitDecision {
+  state: DraftState;
+  commitValue?: Json;
+}
+
+interface NumericBounds {
+  isInteger: boolean;
+  minimum?: number;
+  maximum?: number;
+  exclusiveMinimum?: number;
+  exclusiveMaximum?: number;
+  multipleOf?: number;
+}
+
+function finiteNumber(value: Json | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function readNumericBounds(schema: Record<string, Json>): NumericBounds {
+  const multiple = finiteNumber(schema.multipleOf);
+  return {
+    isInteger: schema.type === "integer",
+    minimum: finiteNumber(schema.minimum),
+    maximum: finiteNumber(schema.maximum),
+    exclusiveMinimum: finiteNumber(schema.exclusiveMinimum),
+    exclusiveMaximum: finiteNumber(schema.exclusiveMaximum),
+    multipleOf: multiple !== undefined && multiple > 0 ? multiple : undefined,
+  };
+}
+
+function decimalParts(value: number): { digits: bigint; scale: number } {
+  const text = value.toString().toLowerCase();
+  const [mantissa, expPart] = text.split("e");
+  const exp = expPart ? Number.parseInt(expPart, 10) : 0;
+  const dot = mantissa.indexOf(".");
+  const frac = dot === -1 ? 0 : mantissa.length - dot - 1;
+  const digits = BigInt(mantissa.replace(".", ""));
+  const scale = frac - exp;
+  if (scale >= 0) return { digits, scale };
+  return { digits: digits * (10n ** BigInt(-scale)), scale: 0 };
+}
+
+function isMultipleOf(value: number, step: number): boolean {
+  if (!Number.isFinite(value) || !Number.isFinite(step) || step <= 0) return false;
+  if (Number.isInteger(value) && Number.isInteger(step)) return value % step === 0;
+  const a = decimalParts(value);
+  const b = decimalParts(step);
+  const scale = Math.max(a.scale, b.scale);
+  const scaledA = a.digits * (10n ** BigInt(scale - a.scale));
+  const scaledB = b.digits * (10n ** BigInt(scale - b.scale));
+  return scaledB !== 0n && scaledA % scaledB === 0n;
+}
+
+/** Derives HTML `<input type="number">` min/max/step attributes from a declared JSON Schema. */
+export function numericInputProps(schema: Record<string, Json>): NumericInputProps {
+  const { isInteger, minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf } = readNumericBounds(schema);
+  let min: number | undefined;
+  let max: number | undefined;
+  if (isInteger) {
+    const lowMin = minimum !== undefined ? Math.ceil(minimum) : undefined;
+    const lowEx = exclusiveMinimum !== undefined ? Math.floor(exclusiveMinimum) + 1 : undefined;
+    min = lowMin !== undefined && lowEx !== undefined ? Math.max(lowMin, lowEx) : (lowMin ?? lowEx);
+    const highMax = maximum !== undefined ? Math.floor(maximum) : undefined;
+    const highEx = exclusiveMaximum !== undefined ? Math.ceil(exclusiveMaximum) - 1 : undefined;
+    max = highMax !== undefined && highEx !== undefined ? Math.min(highMax, highEx) : (highMax ?? highEx);
+  } else {
+    min = minimum !== undefined && exclusiveMinimum !== undefined
+      ? Math.max(minimum, exclusiveMinimum)
+      : (minimum ?? exclusiveMinimum);
+    max = maximum !== undefined && exclusiveMaximum !== undefined
+      ? Math.min(maximum, exclusiveMaximum)
+      : (maximum ?? exclusiveMaximum);
+  }
+  let step: number | "any";
+  if (isInteger) {
+    step = multipleOf !== undefined && Number.isInteger(multipleOf) ? multipleOf : 1;
+  } else if (multipleOf !== undefined) {
+    step = multipleOf;
+  } else if (min !== undefined && max !== undefined && max > min && max - min <= 10) {
+    step = max - min < 1 ? 0.01 : 0.1;
+  } else {
+    step = "any";
+  }
+  return { ...(min !== undefined ? { min } : {}), ...(max !== undefined ? { max } : {}), step };
+}
+
+/** Validates raw user input against a numeric setting's JSON Schema before committing. */
+export function validateNumericSetting(raw: string, schema: Record<string, Json>): NumericValidationResult {
+  const { isInteger, minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf } = readNumericBounds(schema);
+  const trimmed = raw.trim();
+  const parsed = trimmed ? Number(trimmed) : Number.NaN;
+  const hasInclusiveRange = minimum !== undefined && maximum !== undefined;
+
+  if (!trimmed || !Number.isFinite(parsed)) {
+    if (isInteger) {
+      return {
+        ok: false,
+        error: hasInclusiveRange
+          ? t("Must be a whole number between {min} and {max}.", { min: minimum, max: maximum })
+          : t("Must be a whole number."),
+      };
+    }
+    return {
+      ok: false,
+      error: hasInclusiveRange
+        ? t("Must be between {min} and {max}.", { min: minimum, max: maximum })
+        : t("Must be a number."),
+    };
+  }
+
+  const value = parsed === 0 ? 0 : parsed;
+  if (isInteger && !Number.isInteger(value)) {
+    return { ok: false, error: t("Must be a whole number.") };
+  }
+  if ((minimum !== undefined && value < minimum) || (maximum !== undefined && value > maximum)) {
+    if (hasInclusiveRange) {
+      return {
+        ok: false,
+        error: isInteger
+          ? t("Must be a whole number between {min} and {max}.", { min: minimum, max: maximum })
+          : t("Must be between {min} and {max}.", { min: minimum, max: maximum }),
+      };
+    }
+    if (minimum !== undefined && value < minimum) {
+      return { ok: false, error: t("Must be at least {min}.", { min: minimum }) };
+    }
+    return { ok: false, error: t("Must be at most {max}.", { max: maximum! }) };
+  }
+  if (exclusiveMinimum !== undefined && value <= exclusiveMinimum) {
+    return { ok: false, error: t("Must be greater than {min}.", { min: exclusiveMinimum }) };
+  }
+  if (exclusiveMaximum !== undefined && value >= exclusiveMaximum) {
+    return { ok: false, error: t("Must be less than {max}.", { max: exclusiveMaximum }) };
+  }
+  if (multipleOf !== undefined && !isMultipleOf(value, multipleOf)) {
+    return { ok: false, error: t("Must be a multiple of {step}.", { step: multipleOf }) };
+  }
+  return { ok: true, value };
+}
+
+function validateStringSetting(raw: string, schema: Record<string, Json>): { ok: true; value: string } | { ok: false; error: string } {
+  const length = [...raw].length;
+  const minLength = finiteNumber(schema.minLength);
+  if (minLength !== undefined && Number.isInteger(minLength) && length < minLength) {
+    return {
+      ok: false,
+      error: minLength === 1 ? t("Cannot be empty.") : t("Must be at least {min} characters.", { min: minLength }),
+    };
+  }
+  const maxLength = finiteNumber(schema.maxLength);
+  if (maxLength !== undefined && Number.isInteger(maxLength) && length > maxLength) {
+    return {
+      ok: false,
+      error: maxLength === 1 ? t("Must be at most 1 character.") : t("Must be at most {max} characters.", { max: maxLength }),
+    };
+  }
+  if (typeof schema.pattern === "string" && schema.pattern) {
+    try {
+      if (!new RegExp(schema.pattern).test(raw)) {
+        return { ok: false, error: t("Value does not match the required format.") };
+      }
+    } catch {
+      // Let backend jsonschema handle Python-specific regex syntax.
+    }
+  }
+  return { ok: true, value: raw };
+}
+
+/** Updates a setting input draft and clears any existing inline error as soon as the value becomes valid. */
+export function editSettingDraft(
+  nextDraft: string,
+  currentError: string | null,
+  savedValue: Json,
+  schema: Record<string, Json>,
+): DraftState {
+  if (!currentError) return { draft: nextDraft, error: null };
+  if (nextDraft === String(savedValue ?? "")) return { draft: nextDraft, error: null };
+  const numeric = schema.type === "integer" || schema.type === "number";
+  if (numeric) {
+    const check = validateNumericSetting(nextDraft, schema);
+    return { draft: nextDraft, error: check.ok ? null : currentError };
+  }
+  if (schema.type === "string") {
+    const check = validateStringSetting(nextDraft, schema);
+    return { draft: nextDraft, error: check.ok ? null : currentError };
+  }
+  return { draft: nextDraft, error: null };
+}
+
+/** Validates a draft on blur/Enter; returns `commitValue` only when valid and changed. */
+export function commitSettingDraft(
+  draft: string,
+  savedValue: Json,
+  schema: Record<string, Json>,
+): CommitDecision {
+  const savedText = String(savedValue ?? "");
+  const numeric = schema.type === "integer" || schema.type === "number";
+  if (draft === savedText) {
+    return { state: { draft, error: null } };
+  }
+  if (numeric) {
+    const check = validateNumericSetting(draft, schema);
+    if (!check.ok) {
+      return { state: { draft, error: check.error } };
+    }
+    if (check.value === savedValue) {
+      return { state: { draft: savedText, error: null } };
+    }
+    return { state: { draft: String(check.value), error: null }, commitValue: check.value };
+  }
+  if (schema.type === "string") {
+    const check = validateStringSetting(draft, schema);
+    if (!check.ok) {
+      return { state: { draft, error: check.error } };
+    }
+  }
+  return { state: { draft, error: null }, commitValue: draft };
+}
+
+/** Reverts a setting draft to the last saved value and clears any validation error. */
+export function revertSettingDraft(savedValue: Json): DraftState {
+  return { draft: String(savedValue ?? ""), error: null };
+}
+
 const label = (value: string) => { const words = value.replace(/[-_]+/g, " "); return words.charAt(0).toUpperCase() + words.slice(1); };
 
-function Control({ name, spec, words, value, disabled, onChange }: {
-  name: string; spec: SettingDeclaration; words: Translate; value: Json; disabled: boolean; onChange: (value: Json) => void;
+function Control({ name, spec, words, value, disabled, error, errorId, resetKey, onChange, onErrorChange }: {
+  name: string;
+  spec: SettingDeclaration;
+  words: Translate;
+  value: Json;
+  disabled: boolean;
+  error?: string | null;
+  errorId?: string;
+  resetKey: string;
+  onChange: (value: Json) => void;
+  onErrorChange?: (error: string | null) => void;
 }) {
   const schema = spec.schema;
   const [draft, setDraft] = useState(String(value ?? ""));
-  useEffect(() => setDraft(String(value ?? "")), [value]);
+  useEffect(() => {
+    setDraft(String(value ?? ""));
+    onErrorChange?.(null);
+  }, [value, resetKey, onErrorChange]);
   const options = Array.isArray(schema.enum) ? schema.enum as Json[] : null;
   // What a value reads as: the declaration's words for it, else the value in words; in the declaring module's language.
   const optionLabel = (option: Json) => {
@@ -45,22 +296,98 @@ function Control({ name, spec, words, value, disabled, onChange }: {
     </TxSelect>;
   }
   const numeric = schema.type === "integer" || schema.type === "number";
+  const numProps = numeric ? numericInputProps(schema) : null;
   const commit = () => {
-    if (draft === String(value ?? "")) return;
-    if (numeric) {
-      const trimmed = draft.trim();
-      const parsed = Number(trimmed);
-      if (!trimmed || !Number.isFinite(parsed) || (schema.type === "integer" && !Number.isInteger(parsed))) {
-        setDraft(String(value ?? ""));
-        return;
-      }
-      onChange(parsed);
-      return;
-    }
-    onChange(draft);
+    const decision = commitSettingDraft(draft, value, schema);
+    setDraft(decision.state.draft);
+    onErrorChange?.(decision.state.error);
+    if (decision.commitValue !== undefined) onChange(decision.commitValue);
   };
-  return <TxInput aria-label={name} type={numeric ? "number" : "text"} value={draft} disabled={disabled}
-    onChange={event => setDraft(event.target.value)} onBlur={commit} onKeyDown={event => { if (event.key === "Enter") commit(); }} />;
+  return <TxInput
+    aria-label={name}
+    aria-invalid={error ? true : undefined}
+    aria-describedby={error && errorId ? errorId : undefined}
+    className={numeric ? "talyx-setting-number" : undefined}
+    numeric={numeric}
+    type={numeric ? "number" : "text"}
+    min={numProps?.min}
+    max={numProps?.max}
+    step={numProps?.step}
+    value={draft}
+    disabled={disabled}
+    onChange={event => {
+      const next = editSettingDraft(event.target.value, error ?? null, value, schema);
+      setDraft(next.draft);
+      if (next.error !== (error ?? null)) onErrorChange?.(next.error);
+    }}
+    onBlur={commit}
+    onKeyDown={event => {
+      if (event.key === "Enter") {
+        commit();
+      } else if (event.key === "Escape" && (draft !== String(value ?? "") || Boolean(error))) {
+        event.preventDefault();
+        event.stopPropagation();
+        const reverted = revertSettingDraft(value);
+        setDraft(reverted.draft);
+        onErrorChange?.(reverted.error);
+      }
+    }}
+  />;
+}
+
+function DeclaredSettingRow({ settingKey, name, spec, current, words, inWorkspace, scopeKey, onWrite, onReset }: {
+  settingKey: string;
+  name: ReactNode;
+  spec: SettingDeclaration;
+  current: Value;
+  words: Translate;
+  inWorkspace: boolean;
+  scopeKey: string;
+  onWrite: (value: Json) => void;
+  onReset: () => void;
+}) {
+  const errorId = useId();
+  const [fieldError, setFieldError] = useState<string | null>(null);
+  const [resetSeq, setResetSeq] = useState(0);
+  const own = inWorkspace && current.source === "workspace";
+  const title = words(spec.title);
+  const baseDetail = inWorkspace ? (own ? undefined : spec.globalOnly ? t("Global only") : t("Following global")) : undefined;
+  const resetKey = `${scopeKey}:${resetSeq}`;
+
+  return <TxRow
+    title={name}
+    tone={fieldError ? "failed" : undefined}
+    detail={fieldError ? <span id={errorId} role="alert">{fieldError}</span> : baseDetail}
+  >
+    <div className="tx-row tx-nowrap talyx-setting-control" data-setting={settingKey} data-source={current.source}>
+      {own && (
+        <TxButton
+          size="sm"
+          variant="quiet"
+          onMouseDown={event => event.preventDefault()}
+          onClick={() => {
+            setFieldError(null);
+            setResetSeq(seq => seq + 1);
+            onReset();
+          }}
+        >
+          {t("Reset to global")}
+        </TxButton>
+      )}
+      <Control
+        name={title}
+        spec={spec}
+        words={words}
+        value={current.value}
+        disabled={inWorkspace && spec.globalOnly}
+        error={fieldError}
+        errorId={errorId}
+        resetKey={resetKey}
+        onChange={onWrite}
+        onErrorChange={setFieldError}
+      />
+    </div>
+  </TxRow>;
 }
 
 /** One module's declared settings as they apply in `workspaceId` ("global" for the global layer), under the
@@ -87,13 +414,14 @@ export function DeclaredSettings({ moduleId, workspaceId, excludeGroups }: {
   }, []);
   const reason = (failure: unknown) => failure instanceof Error ? failure.message : String(failure);
 
-  const read = useCallback(async () => {
+  const read = useCallback(async (clearError = true) => {
     const reqId = ++reqIdRef.current;
     const key = `${moduleId}:${workspaceId}`;
     try {
       const result = await runtime.bridge.call("platform.settings.read", { module: moduleId, workspaceId }) as { values: Record<string, Value> };
       if (!mountedRef.current || reqId !== reqIdRef.current) return;
-      setValues(result.values); setLoadedKey(key); setError(null);
+      setValues(result.values); setLoadedKey(key);
+      if (clearError) setError(null);
     } catch (failure) {
       if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setError(reason(failure));
@@ -118,7 +446,7 @@ export function DeclaredSettings({ moduleId, workspaceId, excludeGroups }: {
     let ok = true;
     try { await runtime.bridge.call("platform.settings.write", { module: moduleId, workspaceId, values: { [key]: value } }); setError(null); }
     catch (failure) { ok = false; setError(reason(failure)); }
-    await read();
+    await read(ok);
     return ok;
   };
   const writeMany = async (patch: Record<string, Json>) => {
@@ -130,19 +458,22 @@ export function DeclaredSettings({ moduleId, workspaceId, excludeGroups }: {
       }
       return next;
     });
+    let ok = true;
     try { await runtime.bridge.call("platform.settings.write", { module: moduleId, workspaceId, values: patch }); setError(null); }
-    catch (failure) { setError(reason(failure)); }
-    await read();
+    catch (failure) { ok = false; setError(reason(failure)); }
+    await read(ok);
   };
   const reset = async (key: string) => {
+    let ok = true;
     try { await runtime.bridge.call("platform.settings.reset", { module: moduleId, workspaceId, keys: [key] }); setError(null); }
-    catch (failure) { setError(reason(failure)); }
-    await read();
+    catch (failure) { ok = false; setError(reason(failure)); }
+    await read(ok);
   };
   const resetMany = async (keys: string[]) => {
+    let ok = true;
     try { await runtime.bridge.call("platform.settings.reset", { module: moduleId, workspaceId, keys }); setError(null); }
-    catch (failure) { setError(reason(failure)); }
-    await read();
+    catch (failure) { ok = false; setError(reason(failure)); }
+    await read(ok);
   };
 
   if (!declared.length) return null;
@@ -224,16 +555,18 @@ export function DeclaredSettings({ moduleId, workspaceId, excludeGroups }: {
         onCommit={next => write(key, next)} />;
     }
     if (moduleId === "platform" && key === "themeAccent") return null;
-    const own = inWorkspace && current.source === "workspace";
-    const title = words(spec.title);
-    const name = tipTitle(spec);
-    return <TxRow key={key} title={name} detail={inWorkspace ? (own ? undefined : spec.globalOnly ? t("Global only") : t("Following global")) : undefined}>
-      <div className="tx-row tx-nowrap talyx-setting-control" data-setting={key} data-source={current.source}>
-        {own && <TxButton size="sm" variant="quiet" onClick={() => void reset(key)}>{t("Reset to global")}</TxButton>}
-        <Control name={title} spec={spec} words={words} value={current.value} disabled={inWorkspace && spec.globalOnly}
-          onChange={value => void write(key, value)} />
-      </div>
-    </TxRow>;
+    return <DeclaredSettingRow
+      key={key}
+      settingKey={key}
+      name={tipTitle(spec)}
+      spec={spec}
+      current={current}
+      words={words}
+      inWorkspace={inWorkspace}
+      scopeKey={scopeKey}
+      onWrite={value => void write(key, value)}
+      onReset={() => void reset(key)}
+    />;
   };
   if (!values || loadedKey !== scopeKey) return <TxSettingsGroup>{error ? <TxSettingsNote tone="error">{error}</TxSettingsNote> : <TxSettingsNote>{t("Loading…")}</TxSettingsNote>}</TxSettingsGroup>;
   return <>
@@ -453,7 +786,11 @@ function NetworkProxyGroup({ title, inWorkspace, words }: { title: string; inWor
           <TxInput
             aria-label={words("Port")}
             className="talyx-proxy-port"
+            numeric
             type="number"
+            min={1}
+            max={65535}
+            step={1}
             placeholder="7890"
             disabled={controlsLocked}
             value={port}

@@ -14,7 +14,7 @@ const fixture = `<div id="root"></div><script type="module">
   import { WorkspaceCloseFlow } from "/src/shell/WorkspaceCloseFlow.tsx";
   window.exits = [];
   window.talyxDesktop = {
-    onExitRequested: callback => { window.requestExit = () => callback(exitRequest); return () => undefined; },
+    onExitRequested: callback => { window.requestExit = req => callback(req ?? exitRequest); return () => undefined; },
     cancelExit: async id => { window.exits.push("cancel " + id); },
     confirmExit: async id => { window.exits.push("confirm " + id); },
   };
@@ -23,10 +23,16 @@ const fixture = `<div id="root"></div><script type="module">
     { workspace: { workspaceId: "C", name: "Quiet C", snapshotId: null }, activities: [] },
   ] } };
   window.order = [];
+  window.dirtyMap = { U: true };
+  window.previewMap = {};
   window.closeFlow = React.createRef();
   createRoot(document.getElementById("root")).render(React.createElement(WorkspaceCloseFlow, {
     ref: window.closeFlow, onClosing: async id => { window.order.push("frame gone " + id); },
-    onClosed: async () => { window.order.push("closed"); }, onWorkspaceAction: async (id, action) => { if (action === "save-derived") window.order.push("save-derived " + id); return action === "status" && id === "U"; }, onError: reason => { throw reason; },
+    onClosed: async () => { window.order.push("closed"); }, onWorkspaceAction: async (id, action) => {
+      if (action === "save-derived") window.order.push("save-derived " + id);
+      if (action === "flush") window.order.push("flush " + id);
+      return action === "status" && Boolean(window.dirtyMap[id]);
+    }, onError: reason => { throw reason; },
   }));
 </script>`;
 
@@ -62,8 +68,9 @@ describe("Exiting TALYX", () => {
                 { workspaceId: "U", name: "Unsaved U", snapshotId: null },
               ],
               "activity.list": async () => ({ activities: [] }),
-              "workspace.delete_preview": async () => [],
+              "workspace.delete_preview": async ({ workspaceId }) => window.previewMap?.[workspaceId] ?? [],
               "workspace.close": async ({ workspaceId }) => { window.order.push("host closes " + workspaceId); },
+              "workspace.open": async ({ snapshotId, workspaceId }) => { window.order.push("host opens " + (snapshotId ?? workspaceId)); },
             } });`;
         },
         // Ahead of Vite's own HTML fallback, which would serve the application.
@@ -152,5 +159,50 @@ describe("Exiting TALYX", () => {
     await dialog.waitFor({ state: "hidden", timeout: 3_000 });
     await page.waitForFunction(() => (window as unknown as { closeDone: boolean }).closeDone === true);
     expect(await page.evaluate(() => (window as unknown as { order: string[] }).order)).toEqual(["frame gone U", "host closes U", "closed"]);
+  }, 180_000);
+
+  it("prompts for unnamed workspaces with module data on desktop exit and discards dirty/unnamed workspaces on Don't save", async () => {
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    await page.goto(`${origin}${fixturePath}`, { waitUntil: "commit" });
+    await page.waitForFunction(() => typeof (window as unknown as { requestExit?: unknown }).requestExit === "function", null, { timeout: 120_000 });
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        order: string[];
+        exits: string[];
+        dirtyMap: Record<string, boolean>;
+        previewMap: Record<string, string[]>;
+        requestExit(req: unknown): void;
+      };
+      w.order = [];
+      w.exits = [];
+      w.dirtyMap = { S_DIRTY: true };
+      w.previewMap = { UNNAMED_DATA: ["Chart · BTC/USDT"] };
+      w.requestExit({
+        requestId: "exit-dont-save",
+        preview: {
+          workspaces: [
+            { workspace: { workspaceId: "S_CLEAN", name: "Clean Saved", snapshotId: "snap-clean" }, activities: [] },
+            { workspace: { workspaceId: "S_DIRTY", name: "Dirty Saved", snapshotId: "snap-dirty" }, activities: [] },
+            { workspace: { workspaceId: "UNNAMED_DATA", name: "Untitled", snapshotId: null }, activities: [] },
+            { workspace: { workspaceId: "UNNAMED_EMPTY", name: "Untitled", snapshotId: null }, activities: [] },
+          ],
+        },
+      });
+    });
+
+    const dialog = page.getByRole("dialog", { name: "Exit TALYX?", exact: true });
+    await dialog.waitFor({ state: "visible", timeout: 5_000 });
+    await expect(dialog.innerText()).resolves.toMatch(/2 workspaces have unsaved changes/);
+    await dialog.getByRole("button", { name: "Don't save", exact: true }).click();
+    await dialog.waitFor({ state: "hidden", timeout: 3_000 });
+
+    expect(await page.evaluate(() => (window as unknown as { order: string[] }).order)).toEqual([
+      "frame gone UNNAMED_DATA", "host closes UNNAMED_DATA",
+      "frame gone UNNAMED_EMPTY", "host closes UNNAMED_EMPTY",
+      "frame gone S_DIRTY", "host closes S_DIRTY", "host opens snap-dirty",
+      "flush S_CLEAN",
+    ]);
+    expect(await page.evaluate(() => (window as unknown as { exits: string[] }).exits)).toEqual(["confirm exit-dont-save"]);
   }, 180_000);
 });

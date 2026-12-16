@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { displayedPanelTitle } from "./workspaceSummary";
-import { TxContextMenu, TxIcon, type ThemePolarity, type TxMenuItem } from "@talyx/sdk";
+import { TxContextMenu, TxIcon, type TxMenuItem } from "@talyx/sdk";
 import { createContext, type CSSProperties, type FunctionComponent, type ReactNode, useContext, useEffect, useState } from "react";
 import type { DockviewApi, DockviewTheme, IDockviewHeaderActionsProps, IDockviewPanel, IDockviewPanelHeaderProps, IDockviewPanelProps } from "dockview-react";
 import type { ShellPanel } from "./workspaceChanges";
@@ -30,23 +30,21 @@ export const DockPreviewContext = createContext<DockPreviewContextValue | null>(
 export const ModulePresentationContext = createContext<{ visible: boolean; active: boolean }>({ visible: true, active: false });
 
 /* Groups meet on a 1px line (the separator); the sashes only light up while hovered or dragged. Dockview's own drop
-   overlays are never shown: the frame draws the one place a drop lands (see the drag below). */
-export function talyxDockThemeFor(colorScheme: ThemePolarity): DockviewTheme {
-  return {
-    name: "talyx",
-    className: "talyx-dock-theme",
-    colorScheme,
-    gap: 0,
-    dndOverlayMounting: "absolute",
-    dndPanelOverlay: "group",
-    dndTabIndicator: "line",
-    dndOverlayBorder: "none",
-    tabGroupIndicator: "none",
-    tabAnimation: "default",
-  };
-}
-
-export const talyxDockTheme: DockviewTheme = talyxDockThemeFor("dark");
+   overlays are never shown: the frame draws the one place a drop lands (see the drag below). One constant object for
+   the life of the page: all colours come from `:root[data-theme]` CSS tokens, and passing a new theme object on theme
+   switches forces Dockview's `updateOptions` to re-layout (which collapses overlays to 0×0 inside a `display: none`
+   workspace iframe). */
+export const talyxDockTheme: DockviewTheme = {
+  name: "talyx",
+  className: "talyx-dock-theme",
+  gap: 0,
+  dndOverlayMounting: "absolute",
+  dndPanelOverlay: "group",
+  dndTabIndicator: "line",
+  dndOverlayBorder: "none",
+  tabGroupIndicator: "none",
+  tabAnimation: "default",
+};
 
 // Tabs have no context menu. One function for the life of the page: a new one on each render makes dockview apply its options again and lay out the whole dock.
 export const noTabMenu = () => [];

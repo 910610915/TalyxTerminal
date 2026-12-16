@@ -60,6 +60,7 @@ export interface DrawingOptions {
   strongRange?: number;
   keepDrawing: boolean;
   defaults?: DrawingDefaultsSource;
+  syncDrawings?: boolean | (() => boolean);
 }
 
 /** What a press took hold of: a point anchor, one resizable edge of a position tool, or the whole drawing (null). */
@@ -246,11 +247,15 @@ export class DrawingController {
       }
       const defaults = typeof this.options.defaults === "function" ? this.options.defaults() : this.options.defaults;
       const preset = defaults?.[tool];
+      const syncLayout = typeof this.options.syncDrawings === "function"
+        ? this.options.syncDrawings()
+        : Boolean(this.options.syncDrawings);
       const drawing: Drawing = {
         id: newId(), tool, points, paneId: hit.paneId,
         text: contract.textMode === "required" ? DEFAULT_TEXT : null,
         style: { ...(preset?.style ?? {}) }, settings: { ...(preset?.settings ?? {}) },
         visibility: {}, locked: false, visible: true,
+        ...(syncLayout && hit.paneId === PRICE_PANE ? { sync: "layout" as const } : {}),
       };
       const stroke = continuous ? { samples: [{ x: hit.x, y: hit.y }], points: [firstPoint] } : null;
       this.making = { layer, pane: hit, drawing, placed: 1, pressed, stroke };
