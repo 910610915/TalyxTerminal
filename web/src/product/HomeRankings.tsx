@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { intlLocale, language } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
-import { t } from "./i18n";
+import { t } from "../i18n";
 
 type Market = "cn" | "crypto";
 type Snapshot = { asOf: string; rows: { symbol: string; name: string; price: number; pct: number }[] };
@@ -53,7 +53,7 @@ function Ranking({ market, onChart }: RankingProps & { market: Market }) {
 
   const cn = market === "cn";
   const title = cn ? t("A-share gainers") : t("Crypto gainers");
-  const scope = cn ? t("Shanghai · Shenzhen · Beijing / vs previous close") : t("OKX · USDT spot / 24h");
+  const scope = cn ? t("Shanghai · Shenzhen · Beijing / vs previous close") : t("{venue} · USDT spot / 24h", { venue: "OKX" });
   const stamp = data && (cn ? data.asOf : new Date(data.asOf).toLocaleTimeString(intlLocale(), { hour12: false }));
   return <section className="talyx-home-card talyx-home-rank" aria-label={title}>
     <header className="talyx-rank-head">

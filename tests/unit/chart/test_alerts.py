@@ -162,7 +162,9 @@ def test_a_price_alert_fires_once_on_real_time_bars_and_is_logged(tmp_path):
         while len(items) < 6:
             items.append(await asyncio.wait_for(anext(stream), 5))
         assert [item["type"] for item in items].count("fired") == 2  # the fire, then what was delivered
-        assert session.closed  # a triggered alert watches nothing
+        assert alert["id"] not in app.alerts.running  # stop removes the watcher synchronously
+        # The feed hub releases the last subscription in a separate task, independent of delivery.
+        await settle(lambda: session.closed, timeout=5)
         await app.close()
     asyncio.run(main())
 

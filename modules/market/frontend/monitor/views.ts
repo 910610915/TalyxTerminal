@@ -1,6 +1,8 @@
-import type { LayoutSyncOptions } from "@talyx/sdk";
+import type { LayoutSyncOptions as SharedSync } from "@talyx/sdk";
 import { grid, leaves, type Layout } from "./layout";
 import { periods, type Period } from "./periods";
+
+export type LayoutSyncOptions = SharedSync & { symbol: boolean; interval: boolean };
 
 export type Views = {
   single: boolean;

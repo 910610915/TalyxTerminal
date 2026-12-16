@@ -118,7 +118,7 @@ jobs:
           npm ci --no-audit --no-fund
           npx --no-install playwright install chromium
           node scripts/typecheck.mjs
-          node scripts/test.mjs src/kernel/registry.test.ts src/shell/ExperienceDockview.test.ts --no-file-parallelism
+          node scripts/test.mjs src/kernel/registry.test.ts src/product/desktop.test.ts src/shell/ExperienceDockview.test.ts src/shell/shellWidgets.test.ts --no-file-parallelism
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
@@ -128,6 +128,8 @@ jobs:
           tests/unit/test_market_cn.py
           tests/platform/test_desktop.py::test_windowless_desktop_passes_its_log_to_the_owned_host
           tests/platform/test_quant_defaults.py
+          tests/platform/test_platform_words.py
+          tests/governance/test_boundaries.py
           tests/unit/test_agent_stock422_regression.py
           tests/unit/test_market_fundamentals.py
           tests/unit/test_quant_local_cn_costs.py

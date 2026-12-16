@@ -1,3 +1,4 @@
+import { useProduct } from "../productExtensions";
 import { displayedPanelTitle } from "./workspaceSummary";
 import { t } from "./i18n";
 import { failure, TxTooltipProvider } from "@talyx/sdk";
@@ -98,6 +99,7 @@ export function ExperienceDockview({
   modules = [],
   onAddModuleKind,
 }: ExperienceDockviewProps) {
+  const { groupSheets } = useProduct();
   const polarity = useThemePolarity();
   const dockTheme = useMemo(() => talyxDockThemeFor(polarity), [polarity]);
   const apiRef = useRef<DockviewApi | null>(null);
@@ -317,14 +319,14 @@ export function ExperienceDockview({
         const explicitRef = placement?.referencePanelId ? api.getPanel(placement.referencePanelId) : undefined;
         let tabAnchor = panel.tabBeside ? api.getPanel(panel.tabBeside) : undefined;
         const target = (panel.state as { state?: { objectId?: string } } | null)?.state?.objectId;
-        if (!placement && panel.kind === "module:chart" && (tabAnchor || (typeof target === "string" && target.startsWith("chart:")))) {
-          // Prefer the existing chart strip even if an older result left a lone chart in another split.
-          // Equally populated strips retain the kernel's most recently focused chart.
-          const chartsIn = (group: DockviewGroupPanel) => group.panels.filter(p => p.params?.panel?.kind === panel.kind);
-          let count = tabAnchor ? chartsIn(tabAnchor.group).length : 0;
+        if (!placement && groupSheets?.(panel.kind, !!tabAnchor, target)) {
+          // Prefer the existing tab strip even if an older result left a lone sheet in another split.
+          // Equally populated strips retain the kernel's most recently focused sheet.
+          const sheetsIn = (group: DockviewGroupPanel) => group.panels.filter(p => p.params?.panel?.kind === panel.kind);
+          let count = tabAnchor ? sheetsIn(tabAnchor.group).length : 0;
           for (const group of api.groups) {
-            const charts = chartsIn(group);
-            if (charts.length > count) { tabAnchor = charts[0]; count = charts.length; }
+            const sheets = sheetsIn(group);
+            if (sheets.length > count) { tabAnchor = sheets[0]; count = sheets.length; }
           }
         }
         const referencePanel = explicitRef ?? tabAnchor ?? api.activePanel ?? api.panels[api.panels.length - 1];

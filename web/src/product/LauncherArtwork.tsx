@@ -113,7 +113,7 @@ const illustrations = new Map<string, ComponentType>([
 export function LauncherArtwork({ module }: { module: string }) {
   const Artwork = illustrations.get(module);
   if (!Artwork) return null;
-  const scene = module === "market" || module === "chart" ? "scene-" + module : "talyx-launcher-vignette";
+  const scene = module === "market" ? "scene-tiles" : module === "chart" ? "scene-series" : "talyx-launcher-vignette";
   return <span className="talyx-launcher-art" aria-hidden="true">
     <svg className={`talyx-launcher-scene ${scene}`} viewBox="0 0 146 104" focusable="false">
       <Artwork />

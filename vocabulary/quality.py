@@ -55,7 +55,7 @@ def evidence(published, available, observed, asof):
 
 
 def membership(start, end, known, decision):
-    """Inclusive interval, as stored by Quant, at the actual decision time."""
+    """Inclusive interval, as stored in the research dataset, at the actual decision time."""
     if not all(map(valid_ms, (start, end, known, decision))) or start > end:
         return issue("invalid_membership", "universe")
     if not start <= decision <= end:

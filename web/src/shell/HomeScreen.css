@@ -90,7 +90,7 @@
   transform: translateY(-50%) perspective(520px) rotateX(35deg) rotateZ(-19deg);
   transition: transform var(--talyx-home-drift) var(--tx-ease), opacity var(--talyx-home-brighten) var(--tx-ease);
 }
-.talyx-launcher-scene.scene-chart { opacity: .42; transform: translateY(-50%) perspective(520px) rotateX(18deg) rotateZ(-6deg); }
+.talyx-launcher-scene.scene-series { opacity: .42; transform: translateY(-50%) perspective(520px) rotateX(18deg) rotateZ(-6deg); }
 .talyx-launcher-crosshair { opacity: 0; transition: transform var(--talyx-home-drift) var(--tx-ease), opacity var(--talyx-home-brighten) var(--tx-ease); }
 .talyx-launcher-scene.talyx-launcher-vignette {
   opacity: .5; transform: translateY(-50%) perspective(520px) rotateX(24deg) rotateZ(-12deg);
@@ -112,16 +112,16 @@
   .talyx-typing-dots circle:nth-child(3) { --typing-delay: .28s; }
   .talyx-home-launcher:is(:hover, :focus-visible) .talyx-terminal-input { clip-path: inset(0 0 0 0) fill-box; transition: clip-path .8s steps(5, end); }
   .talyx-home-launcher:is(:hover, :focus-visible) .talyx-terminal-caret { transform: translateX(29px); transition: transform .8s steps(5, end); }
-  .talyx-home-launcher:is(:hover, :focus-visible) .scene-market { opacity: .93; transform: translate(-5px, -54%) perspective(520px) rotateX(29deg) rotateZ(-16deg); }
-  .talyx-home-launcher:is(:hover, :focus-visible) .scene-chart { opacity: .63; transform: translate(-4px, -52%) perspective(520px) rotateX(13deg) rotateZ(-4deg); }
+  .talyx-home-launcher:is(:hover, :focus-visible) .scene-tiles { opacity: .93; transform: translate(-5px, -54%) perspective(520px) rotateX(29deg) rotateZ(-16deg); }
+  .talyx-home-launcher:is(:hover, :focus-visible) .scene-series { opacity: .63; transform: translate(-4px, -52%) perspective(520px) rotateX(13deg) rotateZ(-4deg); }
   .talyx-home-launcher:is(:hover, :focus-visible) .talyx-launcher-crosshair { opacity: .95; transform: translateX(26px); }
-  .talyx-home-launcher:is(:hover, :focus-visible) .scene-market rect:is(:nth-child(4), :nth-child(7), :nth-child(8)) {
-    animation: talyx-market-tick 1s var(--tx-ease) 1;
+  .talyx-home-launcher:is(:hover, :focus-visible) .scene-tiles rect:is(:nth-child(4), :nth-child(7), :nth-child(8)) {
+    animation: talyx-tile-tick 1s var(--tx-ease) 1;
   }
-  .talyx-home-launcher:is(:hover, :focus-visible) .scene-market rect:nth-child(4) { animation-delay: .12s; }
-  .talyx-home-launcher:is(:hover, :focus-visible) .scene-market rect:nth-child(8) { animation-delay: .24s; }
+  .talyx-home-launcher:is(:hover, :focus-visible) .scene-tiles rect:nth-child(4) { animation-delay: .12s; }
+  .talyx-home-launcher:is(:hover, :focus-visible) .scene-tiles rect:nth-child(8) { animation-delay: .24s; }
 }
-@keyframes talyx-market-tick { 45% { fill-opacity: .48; } }
+@keyframes talyx-tile-tick { 45% { fill-opacity: .48; } }
 @keyframes talyx-typing-dot { 45% { opacity: 1; transform: translateY(-2px); } }
 @media (prefers-reduced-motion: reduce) {
   .talyx-launcher-scene, .talyx-launcher-crosshair { transition: none; }
@@ -246,7 +246,7 @@
   #talyx-layout-manager-candidate .talyx-home-card { min-height: 220px; }
 }
 
-/* The clock and the two market lists share the space above the launcher cards. */
+/* The clock and the two rankings share the space above the launcher cards. */
 .talyx-home-top { display: grid; grid-template-columns: var(--talyx-home-clock-width) minmax(0, 1fr); gap: var(--tx-space-5); flex: 1 0 auto; min-height: 222px; }
 .talyx-home-clock { align-self: start; }
 .talyx-home-rankings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr); gap: var(--tx-space-2); min-width: 0; min-height: 0; }

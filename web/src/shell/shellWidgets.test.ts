@@ -144,6 +144,8 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
     import {TxRoot, TxToastProvider, TxTooltipProvider, installLanguage} from "@talyx/sdk";
     import {installDesignSystem} from "/src/design/installDesignSystem.ts";
     import {PlatformControls, openPlatformSettings} from "/src/shell/PlatformControls.tsx";
+    import {ProductContext} from "/src/productExtensions.ts";
+    import {desktop} from "/src/product/desktop.tsx";
     import "/src/shell/PlatformUi.css";
     import {Composer} from "../modules/agent/frontend/chat/Composer.tsx";
     import "../modules/agent/frontend/chat/chat.css";
@@ -172,7 +174,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
       workspace:{identity:{get:()=>null}},events:{subscribe:async()=>({close:async()=>{}})},
       routes:{fetch:async()=>new Response(JSON.stringify({items:[],counts:{}}))}};
     createRoot(document.getElementById("root")).render(h(TxRoot,null,h(TxTooltipProvider,null,h(TxToastProvider,null,
-      h(PlatformControls),
+      h(ProductContext.Provider,{value:desktop},h(PlatformControls)),
       h("div",{style:{height:370}},h(QuantHome,{ctx,all:false,presets:[]})),
       h("div",{className:"chat-panel",style:{width:400,height:170}},h(Composer,{
         choices:{permission:"auto",plan:false,model:"",thinking:"high"},models:[],commands:[],queued:[],allowedCount:0,

@@ -2,9 +2,8 @@ import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState } 
 import { useBackShortcut } from "./workspaceBack";
 import { intlLocale, language, TxIcon, useTxToast } from "@talyx/sdk";
 import { ExperienceShellStyles } from "./ExperienceShellStyles";
-import { HomeRankings } from "./HomeRankings";
+import { useProduct, type OpenModule } from "../productExtensions";
 import { HomeStone } from "./HomeStone";
-import { LauncherArtwork } from "./LauncherArtwork";
 import { ModuleIcon } from "./ModuleIcon";
 import { ShellHomeBar, type HomeBarTarget } from "./ShellTopBar";
 import { MigrationReportModal } from "./MigrationReportDialog";
@@ -30,17 +29,6 @@ function moduleTiles(): { id: string; name: string }[] {
   return [...platformRuntime().kernel.definitions.values()]
     .filter(item => item.id !== "platform" && Object.values(item.manifest.panels ?? {}).some(panel => panel.launcher))
     .map(item => ({ id: item.id, name: moduleName(item.id) })).sort((a, b) => a.name.localeCompare(b.name));
-}
-
-function homeEntries(modules: ReturnType<typeof moduleTiles>) {
-  const order = ["market", "chart", "market.intelligence", "quant", "agent", "developer", "market.monitor"];
-  const entries = modules.map(({ id, name }) => ({ id, owner: id, name: id === "quant" ? t("Quant & backtests") : name }));
-  if (platformRuntime().kernel.panelType("market.intelligence"))
-    entries.push({ id: "market.intelligence", owner: "market", name: t("Market intelligence") });
-  if (platformRuntime().kernel.panelType("market.monitor"))
-    entries.push({ id: "market.monitor", owner: "market", name: t("Stock monitor") });
-  const rank = (id: string) => order.includes(id) ? order.indexOf(id) : order.length;
-  return entries.sort((a, b) => rank(a.id) - rank(b.id));
 }
 
 function Miniature({ workspaceId, tiles }: { workspaceId: string; tiles: LayoutTile[] | null }) {
@@ -148,15 +136,16 @@ function Clock() {
   </section>;
 }
 
-function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunity, onModule, onChart }: {
-  recent: WorkspaceEntry | null; onOpenRecent: () => void; onNew: () => void; onOpenLayouts: () => void; onOpenCommunity: () => void; onModule: (id: string) => void; onChart: (symbol: string) => void;
+function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunity, onModule }: {
+  recent: WorkspaceEntry | null; onOpenRecent: () => void; onNew: () => void; onOpenLayouts: () => void; onOpenCommunity: () => void; onModule: OpenModule;
 }) {
+  const { homeEntries, Overview, Artwork } = useProduct();
   const modules = moduleTiles();
   const tiles = recent?.tiles ?? null;
   const saved = recent?.saved && savedWhen(recent.saved.savedAt);
   return <div className="talyx-home">
     <HomeStone />
-    <div className="talyx-home-top"><Clock /><HomeRankings onChart={onChart} /></div>
+    <div className="talyx-home-top"><Clock />{Overview && <Overview open={onModule} />}</div>
     <div className="talyx-home-cards">
       <section className="talyx-home-card" aria-label={recent ? t("Recent workspace") : t("Workspaces")}>
         <button type="button" className="talyx-home-head" onClick={onOpenLayouts}>
@@ -179,10 +168,10 @@ function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunit
           </button>}
       </section>
       <nav className="talyx-home-launchers" aria-label={t("Modules")}>
-        {homeEntries(modules).map(({ id, owner, name }) =>
+        {homeEntries(modules).map(({ id, owner, name, icon }) =>
           <button type="button" key={id} className="talyx-home-card talyx-home-launcher" onClick={() => onModule(id)}>
-            <LauncherArtwork module={id} />
-            {id === "market.monitor" ? <TxIcon name="bell" /> : <ModuleIcon module={owner} />}<span>{name}</span><TxIcon name="arrow-up-right" />
+            {Artwork && <Artwork module={id} />}
+            {icon ? <TxIcon name={icon} /> : <ModuleIcon module={owner} />}<span>{name}</span><TxIcon name="arrow-up-right" />
           </button>)}
       </nav>
       <button type="button" className="talyx-home-card talyx-home-community" aria-label={t("Open Community")} onClick={onOpenCommunity}>
@@ -267,35 +256,28 @@ export function HomeWindow() {
     if (row.open) void workspaceWindowCommand({ kind: "select", id: row.workspaceId }).catch(reason => say(String(reason), true));
     else if (row.saved) openSaved(row.saved);
   };
-  const openModule = (id: string, chartSymbol?: string) => {
+  const { homeEntries, resolveSheet } = useProduct();
+  const openModule: OpenModule = (id, item) => {
     const entry = homeEntries(moduleTiles()).find(item => item.id === id);
     if (!entry) return;
     const workspaceId = homeModuleId(id);
     void navigator.locks.request(workspaceId + ":open", async () => {
-      let chartTarget: string | undefined;
-      if (chartSymbol) {
-        const { items } = await platformRuntime().bridge.call("market.instruments.get", { symbols: [chartSymbol] }) as {
-          items: { status: string; instrument?: { instrumentId: string } | null }[];
-        };
-        const match = items[0];
-        if (!match?.instrument || !["found", "redirect"].includes(match.status)) throw new Error(t("Unknown instrument {symbol}", { symbol: chartSymbol }));
-        chartTarget = `instrument:${match.instrument.instrumentId}/1d`;
-      }
+      const sheet = item && resolveSheet ? await resolveSheet(id, item) : undefined;
       const records = await workspaceWindowCommand({ kind: "list" });
       if (records.some(record => record.workspaceId === workspaceId)) {
-        if (!chartTarget) await workspaceWindowCommand({ kind: "select", id: workspaceId });
+        if (!sheet) await workspaceWindowCommand({ kind: "select", id: workspaceId });
       } else {
         const panel = freshPanel(entry.owner, entry.name);
         panel.id = workspaceId + "-main";
-        if (id === "market.intelligence" || id === "market.monitor") panel.state = { panelType: id, state: null };
-        if (chartTarget) panel.state = { panelType: "chart.main", state: { objectId: chartTarget } };
+        if (entry.panelType) panel.state = { panelType: entry.panelType, state: null };
+        if (sheet) panel.state = { panelType: sheet.panelType, state: { objectId: sheet.objectId } };
         await workspaceWindowCommand({ kind: "open", snapshotId: null, name: entry.name, presentation: {
           workspaceId, snapshotId: null, snapshotRevision: null, name: entry.name, panels: [panel],
           activePanelId: panel.id, dockLayout: null, changes: 0, savedChanges: 0,
         } });
         return;
       }
-      if (chartTarget) await workspaceWindowCommand({ kind: "chart-sheet", id: workspaceId, chartTarget });
+      if (sheet) await workspaceWindowCommand({ kind: "chart-sheet", id: workspaceId, chartTarget: sheet.objectId });
     }).catch(reason => say(t("Module not opened: {reason}", { reason: reason instanceof Error ? reason.message : String(reason) }), true));
   };
   const openFault = (item: ShellAttention) => openCommunity(item.id);
@@ -321,7 +303,7 @@ export function HomeWindow() {
       <main>
         <section className={`screen${screen === "home" ? " is-active" : ""}`}>
           <HomeScreen recent={recent ?? null} onOpenLayouts={goManager} onOpenCommunity={goCommunity}
-            onModule={openModule} onChart={symbol => openModule("chart", symbol)} onOpenRecent={() => { if (recent) openEntry(recent); }} onNew={() => openNew(t("Untitled"))} />
+            onModule={openModule} onOpenRecent={() => { if (recent) openEntry(recent); }} onNew={() => openNew(t("Untitled"))} />
         </section>
         <section className={`screen${screen === "manager" ? " is-active" : ""}`}>
           {screen === "manager" && <Suspense fallback={null}>

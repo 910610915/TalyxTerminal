@@ -1,3 +1,4 @@
+import { useProduct } from "../productExtensions";
 /* Settings a module (or the platform) declares, drawn by the platform from the declaration: one row per setting, in
    the global layer or one workspace's. A workspace shows each setting as following global or as its own value with
    "Reset to global"; global-only settings follow global there and cannot be changed. */
@@ -72,6 +73,7 @@ export function DeclaredSettings({ moduleId, workspaceId, excludeGroups }: {
   excludeGroups?: readonly string[];
 }) {
   useThemeVersion();
+  const { projectDefaultsOwner } = useProduct();
   const runtime = platformRuntime();
   const excluded = excludeGroups?.length ? new Set(excludeGroups) : null;
   const declared = declaredSettings(moduleId).filter(([, spec]) => !excluded?.has(spec.group));
@@ -232,7 +234,7 @@ export function DeclaredSettings({ moduleId, workspaceId, excludeGroups }: {
       <div className="tx-row tx-nowrap talyx-setting-control" data-setting={key} data-source={current.source}>
         {own && <TxButton size="sm" variant="quiet" onClick={() => void reset(key)}>{t("Reset to global")}</TxButton>}
         <Control name={title} spec={spec} words={words} value={current.value} disabled={inWorkspace && spec.globalOnly}
-          preferSelect={moduleId === "quant" && key.startsWith("default")}
+          preferSelect={moduleId === projectDefaultsOwner && key.startsWith("default")}
           onChange={value => void write(key, value)} />
       </div>
     </TxRow>;
@@ -245,7 +247,7 @@ export function DeclaredSettings({ moduleId, workspaceId, excludeGroups }: {
         ? <NetworkProxyGroup key={group} title={words(group)} inWorkspace={inWorkspace} words={words} />
         : <TxSettingsGroup key={group} title={group ? words(group) : undefined}>
             {entries.map(row)}
-            {!inWorkspace && moduleId === "quant" && entries.every(([, spec]) => spec.globalOnly) &&
+            {!inWorkspace && moduleId === projectDefaultsOwner && entries.every(([, spec]) => spec.globalOnly) &&
               <TxRow title={t("Saved automatically for new projects only")}>
                 <TxButton size="sm" variant="quiet" disabled={entries.every(([key, spec]) => values[key]?.value === spec.default)}
                   onClick={() => void writeMany(Object.fromEntries(entries.map(([key, spec]) => [key, spec.default])))}>

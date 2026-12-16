@@ -17,7 +17,12 @@ import { followTheme } from "./design/theme";
 import { followLayoutScale } from "./design/layoutScale";
 import { workspaceFrameId } from "./shell/workspaceWindows";
 
-const App = lazy(() => import("./shell/App"));
+import { ProductContext } from "./productExtensions";
+
+const App = lazy(async () => {
+  const [{ default: Shell }, { desktop }] = await Promise.all([import("./shell/App"), import("./product/desktop")]);
+  return { default: () => <ProductContext.Provider value={desktop}><Shell /></ProductContext.Provider> };
+});
 
 const DesignSystemPage = lazy(() => import("./shell/DesignSystemPage"));
 

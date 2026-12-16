@@ -1,7 +1,7 @@
 import { usePanelBack } from "@talyx/sdk";
 import { TxButton, TxSelect, TxInput, TxSplit } from "@talyx/sdk";
 import { useEffect, useRef, useState } from "react";
-import { TxIcon, TxPopover, TxSwitch, type LayoutSyncOptions, type ModuleContext } from "@talyx/sdk";
+import { TxIcon, TxPopover, TxSwitch, type ModuleContext } from "@talyx/sdk";
 import { panelCall } from "../panel/data";
 import { Editor } from "./Editor";
 import { Sheets, stale } from "./Sheets";
@@ -9,7 +9,7 @@ import { grid, group, leaves, mapGroups, reconcile, type Layout } from "./layout
 import { AlertHistory } from "./AlertHistory";
 import { pct, tone, type Config, type Snapshot } from "./types";
 import { styles } from "./styles";
-import { restoreViews, setPeriod, syncOptions, type Views, type SavedLayout } from "./views";
+import { restoreViews, setPeriod, syncOptions, type LayoutSyncOptions, type Views, type SavedLayout } from "./views";
 
 const switches: [keyof LayoutSyncOptions, string, string][] = [
   ["symbol", "代码", "开启同股多周期，切换股票时所有分屏一起切换。关闭后恢复多股布局。"],

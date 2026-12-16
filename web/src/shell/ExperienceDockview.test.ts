@@ -17,6 +17,8 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { platformRuntime } from "/src/kernel/runtime.ts";
 import { ExperienceDockview } from "/src/shell/ExperienceDockview.tsx";
+import { ProductContext } from "/src/productExtensions.ts";
+import { desktop } from "/src/product/desktop.tsx";
 const kernel = platformRuntime().kernel;
 kernel.setDefinitions([["chart", "chart"], ["agent", "message"], ["trade", "bolt"]].map(([id, icon]) =>
   ({ id, name: id, enabled: true, state: "ready", source: "official", manifest: { id, name: id, panels: { main: { title: id, icon } } } })));
@@ -25,7 +27,7 @@ window.published = [];
 window.durable = () => reader();
 window.openPanel = panel => {
   props = { ...props, panels: [...props.panels, panel], activePanelId: panel.id };
-  root.render(React.createElement(ExperienceDockview, props));
+  root.render(React.createElement(ProductContext.Provider, { value: desktop }, React.createElement(ExperienceDockview, props)));
 };
 window.mount = (panels, layout) => {
   root?.unmount();
@@ -39,7 +41,7 @@ window.mount = (panels, layout) => {
     registerLayoutReader: value => { if (value) reader = value; },
     onAddModule() {},
   };
-  root.render(React.createElement(ExperienceDockview, props));
+  root.render(React.createElement(ProductContext.Provider, { value: desktop }, React.createElement(ExperienceDockview, props)));
 };
 window.ready = true;
 </script>`;

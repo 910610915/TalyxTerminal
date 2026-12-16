@@ -1,5 +1,5 @@
 /* Multi-chart layout sync dispatch: crosshair, date range (pan/zoom), clicked time (point jump), and jump-to-latest. */
-export interface LayoutSyncOptions { symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean }
+export interface LayoutSyncOptions { crosshair: boolean; time: boolean; dateRange: boolean }
 interface CrosshairSync { time: number; price: number | null; priceKey: string }
 interface VisibleTimeRange { fromTime: number; toTime: number; centerTime: number }
 

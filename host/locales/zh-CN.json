@@ -1222,14 +1222,14 @@
   "A-share gainers": "A 股涨幅榜",
   "Crypto gainers": "数字货币涨幅榜",
   "Shanghai · Shenzhen · Beijing / vs previous close": "沪深北 · 较昨收",
-  "OKX · USDT spot / 24h": "OKX · USDT 现货 · 24 小时",
+  "{venue} · USDT spot / 24h": "{venue} · USDT 现货 · 24 小时",
   "Quotes unavailable · retrying": "行情暂不可用，正在重试",
   "No gainers": "暂无上涨品种",
   "Go back (Alt+Left)": "返回上一页（Alt + ←）",
-  "Market intelligence": "信息差",
+  "Insights": "信息差",
   "Stock monitor": "盯盘",
-  "Quant & backtests": "量化与回测",
+  "Quantitative research & simulations": "量化与回测",
   "Not saved": "未保存快照",
-  "Unknown instrument {symbol}": "未知品种 {symbol}",
+  "Unknown security {code}": "未知品种 {code}",
   "Saved automatically for new projects only": "修改自动保存，仅用于新建项目"
 }
