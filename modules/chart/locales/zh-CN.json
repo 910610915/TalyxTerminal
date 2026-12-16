@@ -1040,7 +1040,6 @@
   "Volume footprint stacked imbalance alert source.": "足迹图连续失衡警报条件源。",
   "Volume of each bar.": "每根 K 线的成交量。",
   "Volume profile": "成交量分布",
-  "Volume relative to its trailing median.": "当前成交量相对于滚动窗口内成交量中位数的比值。",
   "Volume-weighted money flow index.": "按成交量加权的资金流量指标。",
   "Volume-weighted moving average over a trailing bar window.": "在滚动 K 线窗口内按成交量加权的移动平均。",
   "Waiting for order book updates…": "等待盘口更新…",

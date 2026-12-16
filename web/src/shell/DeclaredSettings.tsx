@@ -246,7 +246,7 @@ export function DeclaredSettings({ moduleId, workspaceId, excludeGroups }: {
         : <TxSettingsGroup key={group} title={group ? words(group) : undefined}>
             {entries.map(row)}
             {!inWorkspace && moduleId === "quant" && entries.every(([, spec]) => spec.globalOnly) &&
-              <TxRow title={words("Saved automatically for new projects only")}>
+              <TxRow title={t("Saved automatically for new projects only")}>
                 <TxButton size="sm" variant="quiet" disabled={entries.every(([key, spec]) => values[key]?.value === spec.default)}
                   onClick={() => void writeMany(Object.fromEntries(entries.map(([key, spec]) => [key, spec.default])))}>
                   {t("Restore defaults")}

@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
 from pydantic import Field
+from talyx_sdk.i18n import mark
 
 from ..native.strategy_presets import DEFAULT_PRESET_ID, PRESETS
 
@@ -30,8 +31,8 @@ def declare(module):
     module.setting("backtestMonths", Literal[1, 3, 6, 12, 24, 36, 60, 120], 24,
                    title="Backtest period", group=BACKTEST, global_only=True,
                    description="Count back from creation time, ending at the latest available data. Explicit dates take precedence.",
-                   options={"1": "1 month", "3": "3 months", "6": "6 months", "12": "1 year",
-                            "24": "2 years", "36": "3 years", "60": "5 years", "120": "10 years"})
+                   options={"1": mark("1 month"), "3": mark("3 months"), "6": mark("6 months"), "12": mark("1 year"),
+                            "24": mark("2 years"), "36": mark("3 years"), "60": mark("5 years"), "120": mark("10 years")})
     module.setting("backtestCapital", Annotated[float, Field(gt=0, allow_inf_nan=False)], 100000.0,
                    title="Starting capital", group=BACKTEST, global_only=True,
                    description="In the account currency. Press Enter or leave the field to save.")

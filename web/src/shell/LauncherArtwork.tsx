@@ -90,7 +90,7 @@ function TerminalWindow() {
     <path d="m39 43 5 4-5 4 M51 47h22m5 0h13 M49 57h17m6 0h12" strokeOpacity=".44" strokeWidth="2" />
     <path d="m39 66 5 4-5 4 M52 70h12" strokeWidth="2" />
     <text className="talyx-terminal-input" x="69" y="73" textLength="27" lengthAdjust="spacingAndGlyphs"
-      fill="currentColor" stroke="none" fontFamily="monospace" fontSize="10">run()</text>
+      fill="currentColor" stroke="none" fontFamily="monospace" fontSize="10">run()</text>{/* i18n-ignore: sample function call in the terminal artwork */}
     <path className="talyx-terminal-caret" d="M69 66v8" strokeWidth="2" />
   </g>;
 }

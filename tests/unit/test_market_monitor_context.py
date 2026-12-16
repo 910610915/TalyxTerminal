@@ -1,10 +1,11 @@
 """Offline regressions for fund search and smart-watch context."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
-from modules.market.backend.intel_alerts import Explanations
+from modules.market.backend.intel_alerts import Explanations, describe
 from modules.market.backend.monitor import Monitor
 from modules.market.backend.monitor_delivery import match_key
 from modules.market.backend.monitor_references import INDEX, five
@@ -12,6 +13,20 @@ from vocabulary.quality import evidence, instant, membership
 
 CODE = "000710.SZ"
 T = instant("2026-12-11 10:00")
+
+
+def test_failed_sector_feeds_leave_price_evidence_intact():
+    def offline(feed):
+        raise TimeoutError(feed)
+
+    view = SimpleNamespace(
+        t=T, status=lambda *_: {"stale": False}, records=lambda *_, **__: [], board=offline,
+    )
+    hub = SimpleNamespace(view=lambda _: nullcontext(view))
+    result = describe(hub, CODE, T, {CODE: "贝瑞基因"}, {CODE: 2.5}, {CODE: "C27"})
+    assert "+2.50%" in result["lines"][0]
+    assert "政策、市场快讯" in result["lines"][-1]
+    assert "不可用" in result["verdict"] and not result["clues"]
 
 
 def test_fund_search_resolves_mixed_input_without_duplicates():

@@ -112,7 +112,7 @@ function TradeMarkerPage({ value = {}, onChange }: {
           const labels = event.target.value;
           onChange({ ...value, labels: labels === "off" || labels === "zh" ? labels : "en" });
         }}>
-        <option value="en">Buy / Sell</option>
+        <option value="en">Buy / Sell</option>{/* i18n-ignore: literal preview of the English marker labels */}
         <option value="zh">买入 / 卖出</option>
         <option value="off">{t("Arrows only")}</option>
       </TxSelect>

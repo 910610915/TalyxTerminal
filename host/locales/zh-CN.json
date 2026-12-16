@@ -1027,7 +1027,6 @@
   "{module} is starting and too many calls are waiting for it": "{module} 正在启动，等待的调用过多",
   "{module} restarted while the task ran; whether it finished is unknown": "{module} 在任务运行期间重启，任务完成情况未知",
   "{module} was stopped": "{module} 已停止",
-  "{module} workspace": "{module} 工作区",
   "{name} actions": "{name} 的操作",
   "{name} comes with TALYX and cannot be uninstalled": "{name} 随 TALYX 提供，无法卸载",
   "{name} couldn't start": "{name} 无法启动",
@@ -1230,5 +1229,7 @@
   "Market intelligence": "信息差",
   "Stock monitor": "盯盘",
   "Quant & backtests": "量化与回测",
-  "Not saved": "未保存快照"
+  "Not saved": "未保存快照",
+  "Unknown instrument {symbol}": "未知品种 {symbol}",
+  "Saved automatically for new projects only": "修改自动保存，仅用于新建项目"
 }

@@ -129,7 +129,9 @@ def check_history(frame, selection):
             name = instrument.get("displaySymbol", instrument.get("instrumentId", ""))
             details = "，".join(f"{key} {count} 行（首条 {pd.Timestamp(at, unit='ms', tz='UTC')}）"
                                for key, (count, at) in issues.items())
-            raise ContractError("conflict", f"{name} 数据质量检查未通过，{details}。请刷新对应行情后重试。")
+            raise ContractError("conflict", t(
+                "Data quality check failed for {name}. {details}. Refresh the market data and try again.",
+                name=name, details=details))
 
 
 def read_selection(selection, files=None):

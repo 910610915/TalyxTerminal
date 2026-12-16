@@ -8,6 +8,8 @@ import time
 from bisect import bisect_right
 from functools import lru_cache
 
+from talyx_sdk.i18n import t
+
 from vocabulary.quality import minute_rows, quote_decision
 
 from .monitor_delivery import Delivery
@@ -286,7 +288,8 @@ class Monitor:
         try:
             await self.market.ctx.call("platform.notifications.toast", {
                 "title": f'盯盘 · {event["name"]} {event["symbol"]}',
-                "message": f'{event["rule"]} · 最新价 {event["price"]:.2f}', "silent": not sound})
+                "message": t("{rule} · Last price {price}", rule=event["rule"], price=f'{event["price"]:.2f}'),
+                "silent": not sound})
         except Exception:
             LOG.warning("Monitor notification failed", exc_info=True)
             event["failed"] = True

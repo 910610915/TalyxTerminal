@@ -21,21 +21,21 @@ export const OPS: { op: ConditionOp; label: string; right: 0 | 1 | 2; amount?: b
 /** The sources a condition can pick, keyed for a select. */
 export type Sources = Map<string, { label: string; operand: Operand }>;
 
-const operatorHelp: Record<ConditionOp, string> = {
-  crossing: "The value crosses the reference in either direction. Touching it alone does not trigger.",
-  crossing_up: "The previous value was at or below the reference and the new value is above it.",
-  crossing_down: "The previous value was at or above the reference and the new value is below it.",
-  greater: "The current value is above the reference. It need not cross it first.",
-  less: "The current value is below the reference. It need not cross it first.",
-  entering_channel: "The value moves from outside or on a boundary to strictly between the two bounds.",
-  exiting_channel: "The value moves from strictly inside the bounds to a boundary or beyond.",
-  inside_channel: "The current value lies strictly between the two bounds.",
-  outside_channel: "The current value is at or below the lower bound, or at or above the upper bound.",
-  moving_up: "The value has risen by at least the set amount from N bars ago, in the source's own units.",
-  moving_down: "The value has fallen by at least the set amount from N bars ago, in the source's own units.",
-  moving_up_percent: "The increase from N bars ago reaches the set percentage. A zero starting value cannot trigger.",
-  moving_down_percent: "The decrease from N bars ago reaches the set percentage. A zero starting value cannot trigger.",
-  triggered: "The indicator's own alert condition is true.",
+const operatorHelp: Record<ConditionOp, () => string> = {
+  crossing: () => t("The value crosses the reference in either direction. Touching it alone does not trigger."),
+  crossing_up: () => t("The previous value was at or below the reference and the new value is above it."),
+  crossing_down: () => t("The previous value was at or above the reference and the new value is below it."),
+  greater: () => t("The current value is above the reference. It need not cross it first."),
+  less: () => t("The current value is below the reference. It need not cross it first."),
+  entering_channel: () => t("The value moves from outside or on a boundary to strictly between the two bounds."),
+  exiting_channel: () => t("The value moves from strictly inside the bounds to a boundary or beyond."),
+  inside_channel: () => t("The current value lies strictly between the two bounds."),
+  outside_channel: () => t("The current value is at or below the lower bound, or at or above the upper bound."),
+  moving_up: () => t("The value has risen by at least the set amount from N bars ago, in the source's own units."),
+  moving_down: () => t("The value has fallen by at least the set amount from N bars ago, in the source's own units."),
+  moving_up_percent: () => t("The increase from N bars ago reaches the set percentage. A zero starting value cannot trigger."),
+  moving_down_percent: () => t("The decrease from N bars ago reaches the set percentage. A zero starting value cannot trigger."),
+  triggered: () => t("The indicator's own alert condition is true."),
 };
 
 function OperatorPicker({ choices, value, onChange }: {
@@ -46,7 +46,7 @@ function OperatorPicker({ choices, value, onChange }: {
   const selected = choices.find(item => item.op === value)!;
   return <TxPopover label={t("Operator")} open={open} onOpenChange={next => { setPreview(value); setOpen(next); }}
     className="chart-operator-picker"
-    trigger={<TxButton className="chart-operator-trigger" size="sm" aria-label={`${t("Operator")} · ${selected.label}`} title={t(operatorHelp[value])}>
+    trigger={<TxButton className="chart-operator-trigger" size="sm" aria-label={`${t("Operator")} · ${selected.label}`} title={operatorHelp[value]()}>
       {selected.label}<TxIcon name="chevron-down" />
     </TxButton>}>
     <div className="chart-operator-choices" onKeyDown={event => {
@@ -58,10 +58,10 @@ function OperatorPicker({ choices, value, onChange }: {
       buttons[(index + step + buttons.length) % buttons.length]?.focus();
     }}>
       {choices.map(item => <TxButton variant="quiet" key={item.op} type="button" className="tx-menu-item" aria-pressed={item.op === value}
-        aria-description={t(operatorHelp[item.op])} onMouseEnter={() => setPreview(item.op)} onFocus={() => setPreview(item.op)}
+        aria-description={operatorHelp[item.op]()} onMouseEnter={() => setPreview(item.op)} onFocus={() => setPreview(item.op)}
         onClick={() => { onChange(item.op); setOpen(false); }}>{item.label}{item.op === value && <TxIcon name="check" />}</TxButton>)}
     </div>
-    <div className="chart-operator-help">{t(operatorHelp[preview])}</div>
+    <div className="chart-operator-help">{operatorHelp[preview]()}</div>
   </TxPopover>;
 }
 
