@@ -94,7 +94,7 @@ class Evidence:
                         rows=await asyncio.wait_for(collect(),9.0)
                         if rows:self.b["intelligence"][key]=rows
                     except Exception:
-                        pass
+                        self.context[key] = "市场背景数据暂不可用，本次分析未引用该栏目"
                 elif key == "intel":
                     await self.intel(topics)
                 else:

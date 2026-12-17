@@ -294,3 +294,19 @@ def test_paged_agent_membership_and_duplicates():
     e = Evidence("000425.SZ", None, call, market_context=True)
     asyncio.run(e.load(["market_context"]))
     assert len(e.b["intelligence"]["market_context"]) == n
+
+
+def test_agent_market_context_failure_is_visible_without_partial_evidence():
+    from modules.agent.backend.stock422.evidence import Evidence
+
+    async def call(name, q):
+        if q.get("cursor"):
+            raise RuntimeError("sensitive provider detail")
+        row = dict(title="partial", at=1700000000000, availableAt=1700000000000, provider="test")
+        return dict(kind="market_context", symbol=q["symbol"], rows=[row], nextCursor="next")
+
+    e = Evidence("000425.SZ", None, call, market_context=True)
+    asyncio.run(e.load(["market_context"]))
+    assert "market_context" not in e.b["intelligence"]
+    assert "暂不可用" in e.context["market_context"]
+    assert "sensitive provider detail" not in str(e.b)
