@@ -229,6 +229,7 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
   };
   const plots = meta.filter(item => item.kind === "plot" || item.kind === "hline" || item.kind === "fill" || item.kind === "bgcolor" || item.kind === "candle" || item.kind === "bar");
   return <TxDialog open dim={false} onOpenChange={open => { if (!open) cancel(); }} title={indicatorDisplayName(indicator, definition)} draggable
+    tabs={<TxTabs value={tab} onChange={setTab} label={t("Indicator settings")} options={[{ value: "inputs", label: t("Inputs") }, { value: "style", label: t("Style") }]} />}
     footer={<>
       <TxMenu label={t("Defaults")} items={[{ id: "reset", label: t("Reset settings"), onSelect: resetParams }]}
         trigger={<TxButton size="sm">{t("Defaults")}</TxButton>} />
@@ -236,7 +237,6 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
       <TxButton size="sm" onClick={cancel}>{t("Cancel")}</TxButton>
       <TxButton size="sm" variant="primary" onClick={close}>{t("Ok")}</TxButton>
     </>}>
-    <TxTabs value={tab} onChange={setTab} label={t("Indicator settings")} options={[{ value: "inputs", label: t("Inputs") }, { value: "style", label: t("Style") }]} />
     <div className="chart-form chart-settings-form">
       {tab === "inputs" && (inputs.length ? inputs.map((input, index) => <Fragment key={input.id}>
         {/* A group's title above its first input (Pine's input group). */}

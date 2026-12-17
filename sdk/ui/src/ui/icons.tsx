@@ -24,7 +24,7 @@
 
    Added when the shell's own icon set was folded in, Lucide drawings:
    verified = badge-check, shield-check, keyhole = lock-keyhole, messages = messages-square, cloud-off, sigma,
-   workflow, file-search, line-chart = chart-no-axes-combined, code-slash = code-xml, arrow-up-right.
+   workflow, file-search, line-chart = chart-no-axes-combined, code-slash = code-xml, arrow-up-right, link.
    routes (two routes meeting at one point) is TALYX's own drawing.
 
    Lucide — ISC License. Copyright (c) 2026 Lucide Icons and Contributors.
@@ -71,7 +71,7 @@ export type IconName =
   | "send" | "paperclip" | "wrench" | "terminal" | "filter" | "sort" | "chevron-down" | "calendar" | "sliders"
   | "minus" | "loader" | "user" | "message" | "check-circle" | "x-circle"
   | "verified" | "shield-check" | "keyhole" | "messages" | "cloud-off" | "sigma" | "routes" | "workflow" | "file-search"
-  | "line-chart" | "code-slash" | "arrow-up-right";
+  | "line-chart" | "code-slash" | "arrow-up-right" | "link";
 
 const paths: Record<IconName, JSX.Element> = {
   search: <><path d="m21 21-4.34-4.34" /><circle cx="11" cy="11" r="8" /></>,
@@ -167,6 +167,7 @@ const paths: Record<IconName, JSX.Element> = {
   "line-chart": <path d="M12 16v5M16 14v7M20 10v11M22 3l-8.646 8.646a.5.5 0 0 1-.708 0L9.354 8.354a.5.5 0 0 0-.707 0L2 15M4 18v3M8 14v7" />,
   "code-slash": <path d="m18 16 4-4-4-4M6 8l-4 4 4 4M14.5 4l-5 16" />,
   "arrow-up-right": <path d="M7 7h10v10M7 17 17 7" />,
+  link: <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />,
 };
 
 /** Every icon name, in the set's order; the sample page shows them all. */

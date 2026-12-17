@@ -46,6 +46,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
     crosshair: sync => syncDispatch.crosshair(chartId, sync),
     visibleRange: range => syncDispatch.visibleRange(chartId, range),
     timeClick: time => syncDispatch.timeClick(chartId, time),
+    syncDrawings: () => Boolean(current.current && current.current.charts.length > 1 && current.current.sync.drawings),
   }), [panelId, syncDispatch]);
   const activeChartId = layout?.active ?? "";
   const document = useStore(state => (activeChartId ? state.charts[activeChartId]?.chart?.document : undefined));

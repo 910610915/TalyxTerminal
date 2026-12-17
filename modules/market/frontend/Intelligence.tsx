@@ -1,7 +1,7 @@
 import {usePageBack} from "./usePageBack";
 import {EventList} from "./Events22";
 import {useEffect, useState} from "react";
-import {TxButton, TxTabs, type Json, type ModuleContext} from "@talyx/sdk";
+import {TxButton, TxSearch, TxTabs, type Json, type ModuleContext} from "@talyx/sdk";
 import {createClient, type IntelligenceResult, type IntelligenceSection, type IntelligenceRow} from "../public/ts/types";
 
 import { BuyersBoard, FeedHeading, FlowBoard, NewsBoard, moment, money, tone } from "./IntelligenceBoard";
@@ -26,7 +26,7 @@ const css = `
 .mi .fy-grid>div{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:8px 0;border-top:1px solid var(--tx-line);font-variant-numeric:tabular-nums}
 .mi .fy-grid small{display:block;margin-top:2px}
 .mi .fy-grid span:last-child{text-align:right;white-space:nowrap}
-.mi .fy-tabs summary:hover {color:var(--tx-accent)}
+.mi .fy-tabs summary:hover {color:var(--tx-text);text-decoration:underline;text-underline-offset:3px}
 .mi .fy-tabs details[open] {flex-basis:100%;order:1}
 .mi .fy-tabs section {max-height:55vh;overflow:auto}
 .mi .fy-tabs .mi-detail {white-space:normal;overflow-wrap:anywhere}
@@ -79,8 +79,8 @@ function SectorList({section}:{section:IntelligenceSection}) {
     <div className="fy-action">
       <TxTabs label="板块类别" value={filter} onChange={v=>{setFilter(v);setSize(30);}}
         options={["全部","行业","概念"].map(value=>({value,label:value}))}/>
-      <input aria-label="搜索板块" placeholder="搜索板块名称或代码" value={term}
-        onChange={e=>{setTerm(e.target.value);setSize(30);}}/>
+      <TxSearch aria-label="搜索板块" placeholder="搜索板块名称或代码" value={term}
+        onValueChange={value=>{setTerm(value);setSize(30);}}/>
       <TxButton size="sm" variant="quiet" onClick={()=>setAscending(!ascending)}>涨跌幅 {ascending?"↑":"↓"}</TxButton>
       <small>{rows.length} 个 · {section.source}</small>
     </div>

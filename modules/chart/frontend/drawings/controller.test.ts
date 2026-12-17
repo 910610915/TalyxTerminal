@@ -57,6 +57,7 @@ function makeHarness(options: {
   strongRange?: number;
   bars?: { time: number; open: number; high: number; low: number; close: number; volume: number }[];
   hitResult?: { drawing: Drawing; hit: OverlayInteractionHit } | null;
+  syncDrawings?: boolean | (() => boolean);
 } = {}) {
   const docTarget = fakeTarget();
   globalThis.document = docTarget as unknown as Document;
@@ -119,6 +120,7 @@ function makeHarness(options: {
     weakRange: options.weakRange ?? 30,
     strongRange: options.strongRange ?? 120,
     keepDrawing: false,
+    syncDrawings: options.syncDrawings,
   });
 
   return {
@@ -272,5 +274,28 @@ describe("DrawingController bug fixes & new behaviors", () => {
     const stagUpd = h.commits[2][0] as { patch: { points: Point[] } };
     expect(stagUpd.patch.points[0].time).toBe(2000);
     h.controller.dispose();
+  });
+
+  it("stamps sync='layout' on new price-pane drawings when syncDrawings is active, and never on subpanes", () => {
+    let syncOn = true;
+    const priceHarness = makeHarness({ paneId: "price", syncDrawings: () => syncOn });
+    priceHarness.controller.arm("hline");
+    priceHarness.element.emit("mousedown", { clientX: 100, clientY: 100 });
+    expect(priceHarness.commits).toHaveLength(1);
+    expect((priceHarness.commits[0][0] as { type: "drawing.add"; value: Drawing }).value.sync).toBe("layout");
+
+    syncOn = false;
+    priceHarness.controller.arm("hline");
+    priceHarness.element.emit("mousedown", { clientX: 100, clientY: 120 });
+    expect(priceHarness.commits).toHaveLength(2);
+    expect((priceHarness.commits[1][0] as { type: "drawing.add"; value: Drawing }).value.sync).toBeUndefined();
+    priceHarness.controller.dispose();
+
+    const subpaneHarness = makeHarness({ paneId: "pane-rsi", syncDrawings: true });
+    subpaneHarness.controller.arm("hline");
+    subpaneHarness.element.emit("mousedown", { clientX: 100, clientY: 100 });
+    expect(subpaneHarness.commits).toHaveLength(1);
+    expect((subpaneHarness.commits[0][0] as { type: "drawing.add"; value: Drawing }).value.sync).toBeUndefined();
+    subpaneHarness.controller.dispose();
   });
 });

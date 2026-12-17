@@ -8,6 +8,7 @@ export const TX_ROOT_CLASS = "tx-root";
 export const TX_SCOPE_SELECTOR = ":host";
 
 const elements = new WeakMap<Document | ShadowRoot, HTMLStyleElement>();
+const scrollHintRoots = new WeakSet<Document | ShadowRoot>();
 let scoped: string | null = null;
 
 /**
@@ -50,59 +51,294 @@ export function installUiStyles(root: Document | ShadowRoot | HTMLElement): void
   installScrollHint(target);
 }
 
+export interface ScrollRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface ScrollMetrics {
+  scrollTop: number;
+  scrollLeft: number;
+  scrollHeight: number;
+  scrollWidth: number;
+  clientHeight: number;
+  clientWidth: number;
+}
+
+export interface ScrollHintGeometry {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ScrollClipElement {
+  parentElement: ScrollClipElement | null;
+  getRootNode?(): unknown;
+  getBoundingClientRect(): ScrollRect;
+}
+
+export interface ScrollClipStyle {
+  overflow?: string;
+  overflowX?: string;
+  overflowY?: string;
+  position?: string;
+  transform?: string;
+  translate?: string;
+  rotate?: string;
+  scale?: string;
+  perspective?: string;
+  filter?: string;
+  backdropFilter?: string;
+  contain?: string;
+  willChange?: string;
+}
+
+/** CSS root zoom scale in plain-browser dev preview (1 in native WebView2 where ZoomFactor scales the viewport). */
+export function documentZoomScale(doc: Pick<Document, "documentElement"> | null | undefined): number {
+  const root = doc?.documentElement;
+  if (!root?.hasAttribute("data-ui-scale")) return 1;
+  const parsed = Number.parseFloat(root.style.getPropertyValue("--tx-ui-scale"));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
+/** Converts a viewport-space rect (`getBoundingClientRect`) into root-local CSS pixels under CSS `zoom`. */
+export function scaleRect(rect: ScrollRect, zoom: number): ScrollRect {
+  const factor = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  if (factor === 1) return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+  return {
+    left: rect.left / factor,
+    top: rect.top / factor,
+    right: rect.right / factor,
+    bottom: rect.bottom / factor,
+  };
+}
+
+/** Intersection of two rects, or `null` when they do not overlap with positive area. */
+export function intersectRects(a: ScrollRect, b: ScrollRect): ScrollRect | null {
+  const left = Math.max(a.left, b.left);
+  const top = Math.max(a.top, b.top);
+  const right = Math.min(a.right, b.right);
+  const bottom = Math.min(a.bottom, b.bottom);
+  if (right <= left || bottom <= top) return null;
+  return { left, top, right, bottom };
+}
+
+function parentAcrossShadow(node: ScrollClipElement): ScrollClipElement | null {
+  if (node.parentElement) return node.parentElement;
+  const root = node.getRootNode?.();
+  if (!root || typeof root !== "object") return null;
+  if (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot) return root.host;
+  if ("host" in root && root.host && typeof (root.host as ScrollClipElement).getBoundingClientRect === "function") {
+    return root.host as ScrollClipElement;
+  }
+  return null;
+}
+
+function createsFixedContainingBlock(style: ScrollClipStyle): boolean {
+  if (style.transform && style.transform !== "none") return true;
+  if (style.translate && style.translate !== "none") return true;
+  if (style.rotate && style.rotate !== "none") return true;
+  if (style.scale && style.scale !== "none") return true;
+  if (style.perspective && style.perspective !== "none") return true;
+  if (style.filter && style.filter !== "none") return true;
+  if (style.backdropFilter && style.backdropFilter !== "none") return true;
+  if (style.contain && /\b(?:paint|layout|strict|content)\b/.test(style.contain)) return true;
+  if (style.willChange && /\b(?:transform|translate|rotate|scale|perspective|filter|backdrop-filter)\b/.test(style.willChange)) return true;
+  return false;
+}
+
+function createsAbsoluteContainingBlock(style: ScrollClipStyle): boolean {
+  return Boolean((style.position && style.position !== "static") || createsFixedContainingBlock(style));
+}
+
+function clipsAxis(value: string | undefined): boolean {
+  return Boolean(value && value !== "visible");
+}
+
+function containmentMode(position: string | undefined): "none" | "absolute" | "fixed" {
+  if (position === "fixed") return "fixed";
+  if (position === "absolute") return "absolute";
+  return "none";
+}
+
+/**
+ * Computes the visible clipping rectangle for `element` in root-local CSS pixels by intersecting `viewport`
+ * with every clipping ancestor (crossing Shadow DOM host boundaries) and skipping ancestors that cannot
+ * clip `position: fixed` or `position: absolute` descendants because they do not establish their containing block.
+ */
+export function computeScrollClipRect(
+  element: ScrollClipElement,
+  viewport: ScrollRect,
+  zoom: number,
+  getStyle: (el: ScrollClipElement) => ScrollClipStyle,
+  rootElements?: ReadonlySet<ScrollClipElement | null | undefined>,
+): ScrollRect | null {
+  let clip: ScrollRect = { ...viewport };
+  if (clip.right <= clip.left || clip.bottom <= clip.top) return null;
+  let skipUntil = containmentMode(getStyle(element).position);
+  let ancestor = parentAcrossShadow(element);
+  while (ancestor) {
+    if (rootElements?.has(ancestor)) {
+      ancestor = parentAcrossShadow(ancestor);
+      continue;
+    }
+    const style = getStyle(ancestor);
+    if (skipUntil === "fixed") {
+      if (createsFixedContainingBlock(style)) skipUntil = "none";
+      else {
+        ancestor = parentAcrossShadow(ancestor);
+        continue;
+      }
+    } else if (skipUntil === "absolute") {
+      if (createsAbsoluteContainingBlock(style)) skipUntil = "none";
+      else {
+        ancestor = parentAcrossShadow(ancestor);
+        continue;
+      }
+    }
+    const clipsX = clipsAxis(style.overflowX || style.overflow);
+    const clipsY = clipsAxis(style.overflowY || style.overflow);
+    if (clipsX || clipsY) {
+      const rect = scaleRect(ancestor.getBoundingClientRect(), zoom);
+      const next: ScrollRect = {
+        left: clipsX ? Math.max(clip.left, rect.left) : clip.left,
+        top: clipsY ? Math.max(clip.top, rect.top) : clip.top,
+        right: clipsX ? Math.min(clip.right, rect.right) : clip.right,
+        bottom: clipsY ? Math.min(clip.bottom, rect.bottom) : clip.bottom,
+      };
+      if (next.right <= next.left || next.bottom <= next.top) return null;
+      clip = next;
+    }
+    skipUntil = containmentMode(style.position);
+    ancestor = parentAcrossShadow(ancestor);
+  }
+  return clip;
+}
+
+/**
+ * Computes the scroll-hint thumb rectangle in root-local CSS pixels, clipped against `clip`.
+ * Returns `null` when the scrollable element or its thumb is clipped completely out of view.
+ */
+export function computeScrollHintGeometry(
+  box: ScrollRect,
+  clip: ScrollRect | null,
+  metrics: ScrollMetrics,
+  axis: "vertical" | "horizontal",
+  options: { thickness: number; minLength: number; inset?: number },
+): ScrollHintGeometry | null {
+  if (!clip) return null;
+  const boxWidth = box.right - box.left;
+  const boxHeight = box.bottom - box.top;
+  if (boxWidth <= 0 || boxHeight <= 0) return null;
+  const inset = options.inset ?? 2;
+  const { thickness, minLength } = options;
+  let thumbRect: ScrollRect;
+  if (axis === "vertical") {
+    const maxScroll = metrics.scrollHeight - metrics.clientHeight;
+    if (maxScroll <= 1 || metrics.scrollHeight <= 0) return null;
+    const h = Math.min(boxHeight, Math.max(minLength, boxHeight * metrics.clientHeight / metrics.scrollHeight));
+    const ratio = Math.min(1, Math.max(0, metrics.scrollTop / maxScroll));
+    const left = Math.max(box.left, box.right - thickness - inset);
+    const top = box.top + (boxHeight - h) * ratio;
+    thumbRect = { left, top, right: Math.min(box.right, left + thickness), bottom: top + h };
+  } else {
+    const maxScroll = metrics.scrollWidth - metrics.clientWidth;
+    if (maxScroll <= 1 || metrics.scrollWidth <= 0) return null;
+    const w = Math.min(boxWidth, Math.max(minLength, boxWidth * metrics.clientWidth / metrics.scrollWidth));
+    const ratio = Math.min(1, Math.max(0, metrics.scrollLeft / maxScroll));
+    const left = box.left + (boxWidth - w) * ratio;
+    const top = Math.max(box.top, box.bottom - thickness - inset);
+    thumbRect = { left, top, right: left + w, bottom: Math.min(box.bottom, top + thickness) };
+  }
+  const clipped = intersectRects(thumbRect, clip);
+  if (!clipped) return null;
+  const width = clipped.right - clipped.left;
+  const height = clipped.bottom - clipped.top;
+  if (width < 1 || height < 1) return null;
+  return { x: clipped.left, y: clipped.top, width, height };
+}
+
 /**
  * The only scroll cue in TALYX (native scrollbars are hidden everywhere): while something
  * scrolls, a thin dark thumb shows over its edge, then fades. It takes no room and never
  * catches the pointer. One listener per root, because scroll events do not cross a shadow
- * boundary; one thumb element per root, positioned in viewport coordinates.
+ * boundary; one thumb element per root, positioned in root-local viewport coordinates and
+ * clipped against ancestor overflow containers and the viewport.
  */
 function installScrollHint(root: Document | ShadowRoot): void {
+  if (scrollHintRoots.has(root)) return;
   const doc = root instanceof Document ? root : root.ownerDocument;
   const view = doc.defaultView;
   if (!view) return;
+  scrollHintRoots.add(root);
   let thumb: HTMLElement | null = null;
   let hide = 0, frame = 0, pending: Element | null = null;
   const last = new WeakMap<Element, { top: number; left: number }>();
+  const hideThumb = () => {
+    view.clearTimeout(hide);
+    thumb?.removeAttribute("data-on");
+  };
   const draw = () => {
     frame = 0;
     const element = pending;
     pending = null;
-    if (!element) return;
+    if (!element || !element.isConnected) {
+      hideThumb();
+      return;
+    }
     const { scrollTop, scrollLeft, scrollHeight, scrollWidth, clientHeight, clientWidth } = element;
     const before = last.get(element) ?? { top: scrollTop, left: scrollLeft };
     last.set(element, { top: scrollTop, left: scrollLeft });
     const vertical = scrollHeight > clientHeight + 1 && (scrollTop !== before.top || scrollLeft === before.left);
     const horizontal = !vertical && scrollWidth > clientWidth + 1;
-    if (!vertical && !horizontal) return;
+    if (!vertical && !horizontal) {
+      hideThumb();
+      return;
+    }
     if (!thumb?.isConnected) {
+      const host = root instanceof Document ? doc.body : root;
+      if (!host) return;
       thumb = doc.createElement("div");
       thumb.className = "tx-scrollhint";
       thumb.setAttribute("aria-hidden", "true");
-      (root instanceof Document ? doc.body : root).append(thumb);
+      host.append(thumb);
     }
+    const zoom = documentZoomScale(doc);
+    const viewport: ScrollRect = { left: 0, top: 0, right: view.innerWidth / zoom, bottom: view.innerHeight / zoom };
     const page = element === doc.scrollingElement;
-    const box = page ? { left: 0, top: 0, right: view.innerWidth, bottom: view.innerHeight } : element.getBoundingClientRect();
+    const box = page ? viewport : scaleRect(element.getBoundingClientRect(), zoom);
+    const clip = page
+      ? viewport
+      : computeScrollClipRect(
+        element,
+        viewport,
+        zoom,
+        el => view.getComputedStyle(el as Element),
+        new Set<ScrollClipElement | null | undefined>([doc.documentElement, doc.body]),
+      );
     const styles = view.getComputedStyle(thumb);
     const width = parseFloat(styles.getPropertyValue("--tx-scroll-hint-width")) || 3;
     const shortest = parseFloat(styles.getPropertyValue("--tx-scroll-hint-min")) || 24;
     const fade = parseFloat(styles.getPropertyValue("--tx-scroll-hint-fade")) || 700;
-    thumb.style.transform = "none";
-    const origin = thumb.getBoundingClientRect();
-    let x: number, y: number, w: number, h: number;
-    if (vertical) {
-      h = Math.max(shortest, clientHeight * clientHeight / scrollHeight);
-      w = width;
-      x = box.right - width - 2;
-      y = box.top + (clientHeight - h) * scrollTop / (scrollHeight - clientHeight);
-    } else {
-      w = Math.max(shortest, clientWidth * clientWidth / scrollWidth);
-      h = width;
-      x = box.left + (clientWidth - w) * scrollLeft / (scrollWidth - clientWidth);
-      y = box.bottom - width - 2;
+    const geometry = computeScrollHintGeometry(
+      box,
+      clip,
+      { scrollTop, scrollLeft, scrollHeight, scrollWidth, clientHeight, clientWidth },
+      vertical ? "vertical" : "horizontal",
+      { thickness: width, minLength: shortest },
+    );
+    if (!geometry) {
+      hideThumb();
+      return;
     }
-    thumb.style.width = `${w}px`;
-    thumb.style.height = `${h}px`;
-    thumb.style.transform = `translate(${x - origin.left}px, ${y - origin.top}px)`;
+    thumb.style.transform = "none";
+    const origin = scaleRect(thumb.getBoundingClientRect(), zoom);
+    thumb.style.width = `${geometry.width}px`;
+    thumb.style.height = `${geometry.height}px`;
+    thumb.style.transform = `translate(${geometry.x - origin.left}px, ${geometry.y - origin.top}px)`;
     thumb.setAttribute("data-on", "");
     view.clearTimeout(hide);
     hide = view.setTimeout(() => thumb?.removeAttribute("data-on"), fade);

@@ -91,6 +91,15 @@ function WorkspacePage({ entries: all, phase, error, onOpen, onCreate, onRetry, 
     }
   };
 
+  const closeWorkspace = async (workspaceId: string, name: string) => {
+    try {
+      await workspaceWindowCommand({ kind: "close", id: workspaceId });
+      onRetry();
+    } catch (reason) {
+      toast({ title: t("Couldn't close {name}", { name }), detail: reason instanceof Error ? reason.message : String(reason), tone: "failed" });
+    }
+  };
+
   const menu = (row: Row): TxMenuItem[] => {
     const item = row.saved;
     const items: TxMenuItem[] = [{ id: "open", label: t("Open"), icon: "external", onSelect: () => onOpen(row) }];
@@ -98,9 +107,9 @@ function WorkspacePage({ entries: all, phase, error, onOpen, onCreate, onRetry, 
       { id: "rename", label: t("Rename"), icon: "edit", onSelect: () => onRename(item) },
       { id: "duplicate", label: t("Duplicate"), icon: "copy", onSelect: () => void duplicate(item) });
     if (desktop && row.open) items.push({ id: "folder", label: t("Show folder"), icon: "folder", onSelect: () => void showFolder(row) });
+    if (row.open) items.push({ id: "close", label: t("Close workspace"), icon: "close",
+      onSelect: () => void closeWorkspace(row.workspaceId, row.name) });
     if (item) items.push({ id: "delete", label: t("Delete"), icon: "trash", tone: "danger", separated: true, onSelect: () => onDelete(item) });
-    else items.push({ id: "close", label: t("Close workspace"), icon: "close", separated: true,
-      onSelect: () => { void workspaceWindowCommand({ kind: "close", id: row.workspaceId }).catch(reason => toast({ title: String(reason), tone: "failed" })); } });
     return items;
   };
 
@@ -126,7 +135,7 @@ function WorkspacePage({ entries: all, phase, error, onOpen, onCreate, onRetry, 
             </div>
           </header>
 
-          <div className="ws-table" role="table" aria-label={t("Saved workspaces")}>
+          <div className="ws-table" role="table" aria-label={t("Workspaces")}>
             <div className="ws-table-head" role="row">
               <span role="columnheader" className="ws-col-name">{t("Name")}</span>
               <span role="columnheader">{t("Modified")}</span>

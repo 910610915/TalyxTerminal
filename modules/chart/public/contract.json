@@ -1894,6 +1894,19 @@
      "default": null,
      "title": "Locked"
     },
+    "sync": {
+     "anyOf": [
+      {
+       "const": "layout",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sync"
+    },
     "scale": {
      "anyOf": [
       {
@@ -3287,6 +3300,18 @@
      ],
      "default": null,
      "title": "Daterange"
+    },
+    "drawings": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Drawings"
     }
    },
    "title": "PanelSyncPatch",

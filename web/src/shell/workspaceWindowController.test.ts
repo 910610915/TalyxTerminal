@@ -7,6 +7,9 @@ const { mockPlatform, mockBridge } = vi.hoisted(() => ({
   mockPlatform: {
     "workspace.list_open": vi.fn(async () => []),
     "workspace.register_shell": vi.fn(async () => ({})),
+    "workspace.delete_preview": vi.fn(async () => []),
+    "workspace.close": vi.fn(async () => ({})),
+    "workspace.open": vi.fn(async () => ({})),
   },
   mockBridge: {
     onHostRestart: () => undefined,
@@ -28,6 +31,9 @@ vi.mock("../kernel/runtime", () => ({
 afterEach(() => {
   mockPlatform["workspace.list_open"].mockReset().mockResolvedValue([]);
   mockPlatform["workspace.register_shell"].mockReset().mockResolvedValue({});
+  mockPlatform["workspace.delete_preview"].mockReset().mockResolvedValue([]);
+  mockPlatform["workspace.close"].mockReset().mockResolvedValue({});
+  mockPlatform["workspace.open"].mockReset().mockResolvedValue({});
   mockBridge.subscribe.mockReset().mockResolvedValue({ id: "sub-1", close: vi.fn(async () => undefined) });
   mockBridge.onReconnect.mockReset().mockReturnValue(() => undefined);
   mockBridge.windowActions = {};
@@ -63,6 +69,287 @@ describe("WorkspaceWindowController and desktop exit orchestration", () => {
       },
     });
     expect(order).toEqual(["save:w2:Saved W2", "flush:w1", "flush:w2", "confirm:req-1"]);
+  });
+
+  it("checkExitUnsaved detects unnamed workspaces with module data via delete_preview and finalizeDesktopExit discards dirty/unnamed workspaces on Don't save", async () => {
+    const workspaces = [
+      { workspace: { workspaceId: "clean-saved", name: "Clean", snapshotId: "snap-clean" }, activities: [] },
+      { workspace: { workspaceId: "dirty-saved", name: "Dirty", snapshotId: "snap-dirty" }, activities: [] },
+      { workspace: { workspaceId: "dirty-unnamed", name: "Untitled", snapshotId: null }, activities: [] },
+      { workspace: { workspaceId: "data-unnamed", name: "Untitled", snapshotId: null }, activities: [] },
+      { workspace: { workspaceId: "empty-unnamed", name: "Untitled", snapshotId: null }, activities: [] },
+    ];
+
+    const unsavedIds = await checkExitUnsaved(
+      workspaces,
+      async (id, action) => action === "status" && (id === "dirty-saved" || id === "dirty-unnamed"),
+      async id => (id === "data-unnamed" ? ["Chart · BTC/USDT"] : []),
+    );
+    expect(unsavedIds).toEqual(["dirty-saved", "dirty-unnamed", "data-unnamed"]);
+
+    // 1. User chooses "Don't save" (save: false):
+    //    - All unnamed workspaces (dirty, data-only, empty) tear down frames and close on Host (never flushed)
+    //    - Dirty saved workspaces tear down frames and reset via close+open snapshot (never flushed)
+    //    - Clean saved workspaces flush as before
+    const order: string[] = [];
+    mockPlatform["workspace.close"].mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+      order.push(`host-close:${workspaceId}`);
+      return {};
+    });
+    mockPlatform["workspace.open"].mockImplementation(async ({ snapshotId, show }: { snapshotId: string; show: boolean }) => {
+      order.push(`host-open:${snapshotId}:show=${show}`);
+      return {};
+    });
+
+    await finalizeDesktopExit(workspaces, unsavedIds, "req-dont-save", {
+      save: false,
+      onWorkspaceAction: async (id, action) => {
+        order.push(`${action}:${id}`);
+        return false;
+      },
+      onClosing: async id => {
+        order.push(`frame-gone:${id}`);
+      },
+      confirmExit: async reqId => {
+        order.push(`confirm:${reqId}`);
+      },
+    });
+    expect(order).toEqual([
+      "frame-gone:dirty-unnamed", "host-close:dirty-unnamed",
+      "frame-gone:data-unnamed", "host-close:data-unnamed",
+      "frame-gone:empty-unnamed", "host-close:empty-unnamed",
+      "frame-gone:dirty-saved", "host-close:dirty-saved", "host-open:snap-dirty:show=false",
+      "flush:clean-saved",
+      "confirm:req-dont-save",
+    ]);
+
+    // 2. User chooses "Save and exit" (save: true):
+    //    - All unsavedIds are saved (with provided names) and flushed
+    //    - Untouched empty unnamed workspace is torn down and closed instead of lingering
+    order.length = 0;
+    await finalizeDesktopExit(workspaces, unsavedIds, "req-save", {
+      save: true,
+      names: { "dirty-unnamed": "Research", "data-unnamed": "Charts" },
+      onWorkspaceAction: async (id, action, name) => {
+        order.push(name ? `${action}:${id}:${name}` : `${action}:${id}`);
+        return false;
+      },
+      onClosing: async id => {
+        order.push(`frame-gone:${id}`);
+      },
+      confirmExit: async reqId => {
+        order.push(`confirm:${reqId}`);
+      },
+    });
+    expect(order).toEqual([
+      "save:dirty-saved",
+      "save:dirty-unnamed:Research",
+      "save:data-unnamed:Charts",
+      "frame-gone:empty-unnamed", "host-close:empty-unnamed",
+      "flush:clean-saved", "flush:dirty-saved", "flush:dirty-unnamed", "flush:data-unnamed",
+      "confirm:req-save",
+    ]);
+  });
+
+  it("removeFrame broadcasts detachWorkspaceId to a peer window holding the workspace lock", async () => {
+    const win = new EventTarget() as EventTarget & { postMessage: ReturnType<typeof vi.fn> };
+    win.postMessage = vi.fn();
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/" });
+    vi.stubGlobal("history", { replaceState: vi.fn() });
+
+    const channels: Array<{ onmessage: ((event: MessageEvent) => void) | null; listeners: Set<(event: MessageEvent) => void> }> = [];
+    class FakeBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      listeners = new Set<(event: MessageEvent) => void>();
+      constructor() { channels.push(this); }
+      addEventListener(_type: string, fn: (event: MessageEvent) => void) { this.listeners.add(fn); }
+      removeEventListener(_type: string, fn: (event: MessageEvent) => void) { this.listeners.delete(fn); }
+      postMessage(data: unknown) {
+        const event = { data } as MessageEvent;
+        for (const peer of channels) {
+          if (peer === this) continue;
+          peer.onmessage?.(event);
+          for (const listener of [...peer.listeners]) listener(event);
+        }
+      }
+      close() {
+        const idx = channels.indexOf(this);
+        if (idx >= 0) channels.splice(idx, 1);
+      }
+    }
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
+
+    const held = new Set<string>(["talyx-workspace:ws-other"]);
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: vi.fn(),
+        query: vi.fn(async () => ({ held: [...held].map(name => ({ name })) })),
+      },
+    });
+
+    const controller = new WorkspaceWindowController(
+      { show: vi.fn(), close: vi.fn(), fail: vi.fn() },
+      { readyMs: 200, replyMs: 200, saveMs: 200, remoteMs: 200 },
+    );
+    const peer = new FakeBroadcastChannel();
+    const detached: string[] = [];
+    peer.onmessage = event => {
+      if (event.data?.detachWorkspaceId && event.data?.requestId) {
+        detached.push(event.data.detachWorkspaceId);
+        held.delete("talyx-workspace:" + event.data.detachWorkspaceId);
+        peer.postMessage({ requestId: event.data.requestId, detached: true });
+      }
+    };
+    try {
+      await controller.removeFrame("ws-other");
+      expect(detached).toEqual(["ws-other"]);
+    } finally {
+      peer.close();
+    }
+  });
+
+  it("checkExitUnsaved treats delete_preview module failures conservatively as unsaved, and finalizeDesktopExit tolerates retries", async () => {
+    const workspaces = [
+      { workspace: { workspaceId: "u-unavailable", name: "Untitled", snapshotId: null }, activities: [] },
+      { workspace: { workspaceId: "u-gone", name: "Untitled", snapshotId: null }, activities: [] },
+      { workspace: { workspaceId: "s-dirty", name: "Dirty", snapshotId: "snap-dirty" }, activities: [] },
+    ];
+    const unsavedIds = await checkExitUnsaved(
+      workspaces,
+      async () => false,
+      async id => {
+        if (id === "u-unavailable") throw Object.assign(new Error("Start Chart to delete this workspace."), { code: "unavailable" });
+        if (id === "u-gone") throw Object.assign(new Error("Not found"), { code: "target_gone" });
+        return [];
+      },
+    );
+    expect(unsavedIds).toEqual(["u-unavailable"]);
+
+    // Retrying Don't save after an earlier close already removed the workspace tolerates target_gone.
+    const order: string[] = [];
+    mockPlatform["workspace.close"].mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+      order.push(`close:${workspaceId}`);
+      if (workspaceId === "u-unavailable") throw Object.assign(new Error("Already closed"), { code: "target_gone" });
+      return {};
+    });
+    mockPlatform["workspace.open"].mockImplementation(async ({ snapshotId }: { snapshotId: string }) => {
+      order.push(`open:${snapshotId}`);
+      return {};
+    });
+    await finalizeDesktopExit(
+      [workspaces[0], workspaces[2]],
+      ["u-unavailable", "s-dirty"],
+      "req-retry",
+      {
+        save: false,
+        onWorkspaceAction: async () => false,
+        confirmExit: async reqId => { order.push(`confirm:${reqId}`); },
+      },
+    );
+    expect(order).toEqual(["close:u-unavailable", "close:s-dirty", "open:snap-dirty", "confirm:req-retry"]);
+
+    // A workspace already saved in a prior partial Save-and-exit attempt is flushed, not closed, on subsequent Don't save.
+    order.length = 0;
+    const savedCallbacks: string[] = [];
+    await finalizeDesktopExit(
+      [workspaces[0]],
+      ["u-unavailable"],
+      "req-saved-partial",
+      {
+        save: false,
+        savedIds: new Set(["u-unavailable"]),
+        onWorkspaceSaved: id => savedCallbacks.push(id),
+        onWorkspaceAction: async (id, action) => { order.push(`${action}:${id}`); return false; },
+        confirmExit: async reqId => { order.push(`confirm:${reqId}`); },
+      },
+    );
+    expect(savedCallbacks).toEqual([]);
+    expect(order).toEqual(["flush:u-unavailable", "confirm:req-saved-partial"]);
+  });
+
+  it("new-window command focuses a workspace already held by another window instead of detaching it, and concurrent removeFrame calls both resolve", async () => {
+    const win = new EventTarget() as EventTarget & { postMessage: ReturnType<typeof vi.fn>; open: ReturnType<typeof vi.fn> };
+    win.postMessage = vi.fn();
+    win.open = vi.fn();
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/" });
+    vi.stubGlobal("history", { replaceState: vi.fn() });
+
+    const channels: Array<{ onmessage: ((event: MessageEvent) => void) | null; listeners: Set<(event: MessageEvent) => void> }> = [];
+    class FakeBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      listeners = new Set<(event: MessageEvent) => void>();
+      constructor() { channels.push(this); }
+      addEventListener(_type: string, fn: (event: MessageEvent) => void) { this.listeners.add(fn); }
+      removeEventListener(_type: string, fn: (event: MessageEvent) => void) { this.listeners.delete(fn); }
+      postMessage(data: unknown) {
+        const event = { data } as MessageEvent;
+        for (const peer of channels) {
+          if (peer === this) continue;
+          peer.onmessage?.(event);
+          for (const listener of [...peer.listeners]) listener(event);
+        }
+      }
+      close() {
+        const idx = channels.indexOf(this);
+        if (idx >= 0) channels.splice(idx, 1);
+      }
+    }
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
+
+    const held = new Set<string>(["talyx-workspace:ws-peer"]);
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: vi.fn((name: string, _opts: unknown, cb: (lock: object | null) => Promise<void> | void) => {
+          if (held.has(name)) { void cb(null); return Promise.resolve(); }
+          held.add(name);
+          void cb({});
+          return Promise.resolve();
+        }),
+        query: vi.fn(async () => ({ held: [...held].map(name => ({ name })) })),
+      },
+    });
+    mockPlatform["workspace.list_open"].mockResolvedValue([
+      { workspaceId: "ws-peer", name: "Peer", snapshotId: null, presentation: null },
+      { workspaceId: "ws-local", name: "Local", snapshotId: null, presentation: null },
+    ]);
+
+    const controller = new WorkspaceWindowController(
+      { show: vi.fn(), close: vi.fn(), fail: vi.fn() },
+      { readyMs: 200, replyMs: 200, saveMs: 200, remoteMs: 200 },
+    );
+    const stop = controller.start();
+    const peer = new FakeBroadcastChannel();
+    const events: string[] = [];
+    peer.onmessage = event => {
+      if (event.data?.focusWorkspaceId && event.data?.requestId) {
+        events.push(`focus:${event.data.focusWorkspaceId}`);
+        peer.postMessage({ requestId: event.data.requestId, focused: true });
+      }
+      if (event.data?.detachWorkspaceId && event.data?.requestId) {
+        events.push(`detach:${event.data.detachWorkspaceId}`);
+        peer.postMessage({ requestId: event.data.requestId, detached: true });
+      }
+    };
+    try {
+      const dispatch = (data: unknown) => {
+        win.dispatchEvent(Object.assign(new Event("message"), { origin: "http://127.0.0.1", source: win, data }));
+      };
+      dispatch({ channel: workspaceWindowChannel, requestId: "req-nw", command: { kind: "new-window", id: "ws-peer" } });
+      await vi.waitFor(() => expect(events).toEqual(["focus:ws-peer"]));
+      expect(win.open).not.toHaveBeenCalled();
+
+      // Concurrent removeFrame calls on a locally mounted frame both resolve when the frame unmounts.
+      controller.frame("ws-local", { contentWindow: { postMessage: vi.fn() } } as unknown as HTMLIFrameElement);
+      const r1 = controller.removeFrame("ws-local");
+      const r2 = controller.removeFrame("ws-local");
+      controller.frame("ws-local", null);
+      await Promise.all([r1, r2]);
+    } finally {
+      peer.close();
+      stop();
+    }
   });
 
   it("never deadlocks closing an iframe that failed to load or timed out, and checks unowned dirty state without claiming", async () => {

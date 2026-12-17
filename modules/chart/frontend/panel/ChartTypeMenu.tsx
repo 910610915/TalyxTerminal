@@ -12,7 +12,7 @@ export function chartTypeName(type: ChartType): string {
   const names: Record<ChartType, string> = {
     bars: t("Bars"), candles: t("Candles"), hollow_candles: t("Hollow candles"), columns: t("Columns"), line: t("Line"), line_markers: t("Line with markers"),
     step_line: t("Step line"), area: t("Area"), hlc_area: t("HLC area"), baseline: t("Baseline"), high_low: t("High-low"), heikin_ashi: t("Heikin Ashi"), renko: t("Renko"),
-    line_break: t("Line break"), kagi: t("Kagi"), point_figure: t("Point & figure"), range: t("Range"), footprint: t("Volume footprint"),
+    line_break: t("Line break"), kagi: t("Kagi"), point_figure: t("Point & figure"), range: t.c("chart_type", "Range"), footprint: t("Volume footprint"),
   };
   return names[type];
 }

@@ -75,11 +75,13 @@ function useSlidingRow(currentId: string | null, count: number) {
 
 /** One workspace in the row. The tooltip only says something the tab can't: the whole name when it is cut, or what
     its mark means. */
-function WorkspaceTab({ tab, current, onSelect, onMenu }: {
+function WorkspaceTab({ tab, current, onSelect, onMenu, onContextMenu, onCloseTab }: {
   tab: ShellWorkspaceTab;
   current: boolean;
   onSelect: (tab: ShellWorkspaceTab) => void;
   onMenu?: (anchor: HTMLElement) => void;
+  onContextMenu?: (tab: ShellWorkspaceTab, point: { x: number; y: number }, anchor: HTMLElement) => void;
+  onCloseTab?: (tab: ShellWorkspaceTab) => void;
 }) {
   const name = useRef<HTMLSpanElement>(null);
   const [cut, setCut] = useState(false);
@@ -92,7 +94,22 @@ function WorkspaceTab({ tab, current, onSelect, onMenu }: {
   const button = <button type="button" className="talyx-ws-tab" aria-pressed={current} aria-haspopup={current && onMenu ? "menu" : undefined}
     aria-label={label} data-dirty={tab.dirty || undefined}
     onClick={event => { if (current) onMenu?.(event.currentTarget); else onSelect(tab); }}
-    onContextMenu={event => { if (!current || !onMenu) return; event.preventDefault(); onMenu(event.currentTarget); }}>
+    onMouseDown={event => { if (event.button === 1 && onCloseTab) event.preventDefault(); }}
+    onAuxClick={event => { if (event.button === 1 && onCloseTab) { event.preventDefault(); onCloseTab(tab); } }}
+    onContextMenu={event => {
+      if (onContextMenu) {
+        event.preventDefault();
+        const rect = event.currentTarget.getBoundingClientRect();
+        const point = event.clientX === 0 && event.clientY === 0
+          ? { x: Math.round(rect.left), y: Math.round(rect.bottom + 6) }
+          : { x: event.clientX, y: event.clientY };
+        onContextMenu(tab, point, event.currentTarget);
+        return;
+      }
+      if (!current || !onMenu) return;
+      event.preventDefault();
+      onMenu(event.currentTarget);
+    }}>
     <span ref={name} className="talyx-ws-name">{tab.name}</span>
     {tab.running
       ? <span className="talyx-ws-mark" data-status="running" aria-hidden="true" />
@@ -104,18 +121,20 @@ function WorkspaceTab({ tab, current, onSelect, onMenu }: {
 
 /** The open workspaces as the library's pill switch, "+" its last item. The current one opens its menu; a name is
     followed by a spinner while something runs there. */
-function WorkspaceRow({ tabs, currentId, onSelect, onMenu, add }: {
+function WorkspaceRow({ tabs, currentId, onSelect, onMenu, onContextMenu, onCloseTab, add }: {
   tabs: ShellWorkspaceTab[];
   currentId: string | null;
   onSelect: (tab: ShellWorkspaceTab) => void;
   onMenu?: (anchor: HTMLElement) => void;
+  onContextMenu?: (tab: ShellWorkspaceTab, point: { x: number; y: number }, anchor: HTMLElement) => void;
+  onCloseTab?: (tab: ShellWorkspaceTab) => void;
   add?: ReactNode;
 }) {
   const row = useSlidingRow(currentId, tabs.length);
   return <div className="tx-seg talyx-capsule talyx-ws-row" role="group" aria-label={t("Open workspaces")} data-size="md" data-variant="pill">
     <div ref={row.clip} className="talyx-ws-clip" data-fade={row.fade} onWheel={row.onWheel}>
       <div ref={row.track} className="talyx-ws-track" style={{ transform: `translateX(${-row.offset}px)` }}>
-    {tabs.map(tab => <WorkspaceTab key={tab.id} tab={tab} current={tab.id === currentId} onSelect={onSelect} onMenu={onMenu} />)}
+    {tabs.map(tab => <WorkspaceTab key={tab.id} tab={tab} current={tab.id === currentId} onSelect={onSelect} onMenu={onMenu} onContextMenu={onContextMenu} onCloseTab={onCloseTab} />)}
       </div>
     </div>
     {add}
@@ -193,7 +212,7 @@ function BackButton({go}: {go?: () => void}) {
   </TxButton> : null;
 }
 
-export function ShellTopBar({ onNavigateBack, tabs, currentId, attention, settingsAlert, onHome, onCommunity, onFault, onSelectWorkspace, onWorkspaceMenu, addWorkspace }: {
+export function ShellTopBar({ onNavigateBack, tabs, currentId, attention, settingsAlert, onHome, onCommunity, onFault, onSelectWorkspace, onWorkspaceMenu, onWorkspaceContextMenu, onCloseWorkspaceTab, addWorkspace }: {
   onNavigateBack?: () => void;
   tabs: ShellWorkspaceTab[];
   currentId: string | null;
@@ -205,6 +224,10 @@ export function ShellTopBar({ onNavigateBack, tabs, currentId, attention, settin
   onSelectWorkspace: (tab: ShellWorkspaceTab) => void;
   /** Opens the current workspace's menu under its tab. */
   onWorkspaceMenu?: (anchor: HTMLElement) => void;
+  /** Opens a context menu for any workspace tab (current or inactive) at the pointer. */
+  onWorkspaceContextMenu?: (tab: ShellWorkspaceTab, point: { x: number; y: number }, anchor: HTMLElement) => void;
+  /** Closes a workspace tab directly (middle-click). */
+  onCloseWorkspaceTab?: (tab: ShellWorkspaceTab) => void;
   /** The "+" after the workspaces: a new workspace or a saved one. */
   addWorkspace?: ReactNode;
 }) {
@@ -217,7 +240,7 @@ export function ShellTopBar({ onNavigateBack, tabs, currentId, attention, settin
       <ShellLogo attention={attention} places onHome={onHome} onCommunity={onCommunity} onFault={onFault} />
       <BackButton go={onNavigateBack} />
       <nav className="talyx-topbar-workspaces" aria-label={t("Workspaces")}>
-        <WorkspaceRow tabs={tabs} currentId={currentId} onSelect={onSelectWorkspace} onMenu={onWorkspaceMenu} add={addWorkspace} />
+        <WorkspaceRow tabs={tabs} currentId={currentId} onSelect={onSelectWorkspace} onMenu={onWorkspaceMenu} onContextMenu={onWorkspaceContextMenu} onCloseTab={onCloseWorkspaceTab} add={addWorkspace} />
       </nav>
       <div className="talyx-topbar-drag" aria-hidden="true" />
       <BarEnd settingsAlert={settingsAlert} desktop={desktop} maximized={maximized} />

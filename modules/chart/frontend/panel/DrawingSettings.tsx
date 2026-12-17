@@ -130,6 +130,7 @@ export function DrawingSettings({ ctx, panelId, chartId, drawingId, tab: opened 
   const tabs: { value: Tab; label: string }[] = [{ value: "style", label: t("Style") }, ...(tool.textMode !== "none" && tool.textMode !== "generated" ? [{ value: "text" as const, label: t("Text") }] : []),
     { value: "coordinates", label: t("Coordinates") }, { value: "visibility", label: t("Visibility") }];
   return <TxDialog open dim={false} onOpenChange={open => { if (!open) cancel(); }} title={tool.label} draggable
+    tabs={<TxTabs value={tab} onChange={setTab} label={t("Drawing settings")} options={tabs} />}
     footer={<>
       {/* A drawing template is one tool's look: style and settings, not its points or text. */}
       <TemplateMenu ctx={ctx} chartId={chartId} kind="drawing" matches={template => template.content.tool === drawing.tool}
@@ -137,7 +138,6 @@ export function DrawingSettings({ ctx, panelId, chartId, drawingId, tab: opened 
         apply={content => { const nextStyle = content.style as DrawingStyle, nextSettings = content.settings as OverlaySettings; refine({ style: nextStyle, settings: nextSettings }, nextStyle, nextSettings); }} />
       <TxButton size="sm" disabled={!hasDrawingDefaults(display, drawing.tool)} onClick={restoreDefaults}>{t("Restore defaults")}</TxButton>
       <span className="chart-tb-spacer" /><TxButton size="sm" onClick={cancel}>{t("Cancel")}</TxButton><TxButton size="sm" variant="primary" onClick={close}>{t("Ok")}</TxButton></>}>
-    <TxTabs value={tab} onChange={setTab} label={t("Drawing settings")} options={tabs} />
     <div className="chart-form chart-settings-form">
       {tab === "style" && <>
         <TxField label={t("Line")} layout="inline"><div className="chart-style-row">

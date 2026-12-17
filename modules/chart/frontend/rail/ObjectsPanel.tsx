@@ -9,7 +9,7 @@ import { TxIconButton, TxTabs, type ModuleContext } from "@talyx/sdk";
 import { commit, removeComparison, shownZone, useStore, type ChartEntry } from "../store";
 import { overlayTool } from "../drawings/registry";
 import { formatCompact, formatPrice, formatValue, shownFormat } from "../engine/precision";
-import { PRICE_PANE } from "../wire";
+import { BRICK_TYPES, PRICE_PANE } from "../wire";
 import { isDailyOrLonger, timeframeLabel } from "../chart/timeframes";
 import { clockText, dateText } from "../engine/timeZone";
 import { useFeedVersion } from "../chart/feedVersion";
@@ -18,6 +18,7 @@ import { matchesLayer } from "../engine/researchLayer";
 export function ObjectsPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const [tab, setTab] = useState<"tree" | "data">("tree");
   const chartId = useStore(state => state.layouts[panelId]?.active);
+  const multiChart = useStore(state => (state.layouts[panelId]?.charts.length ?? 1) > 1);
   const entry = useStore(state => chartId ? state.charts[chartId] : undefined);
   const back = () => {
     if (tab !== "data") return false;
@@ -27,14 +28,15 @@ export function ObjectsPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: st
   usePanelBack(ctx, back, "detail");
   return <div className="chart-rail-panel">
     <div className="chart-rail-head"><TxTabs value={tab} onChange={setTab} label={t("Objects")} options={[{ value: "tree", label: t("Object tree") }, { value: "data", label: t("Data window") }]} /></div>
-    {entry?.chart && (tab === "tree" ? <ObjectTree ctx={ctx} chartId={chartId!} entry={entry} /> : <DataWindow entry={entry} />)}
+    {entry?.chart && (tab === "tree" ? <ObjectTree ctx={ctx} chartId={chartId!} entry={entry} multiChart={multiChart} /> : <DataWindow entry={entry} />)}
   </div>;
 }
 
-function ObjectTree({ ctx, chartId, entry }: { ctx: ModuleContext; chartId: string; entry: ChartEntry }) {
+function ObjectTree({ ctx, chartId, entry, multiChart }: { ctx: ModuleContext; chartId: string; entry: ChartEntry; multiChart: boolean }) {
   const catalog = useStore(state => state.catalog);
   const { document, drawingGroup } = entry.chart!;
   const drawings = document.drawings[drawingGroup] ?? [];
+  const isBrick = BRICK_TYPES.includes(document.chartType);
   const run = (command: Parameters<typeof commit>[2][number]) => void commit(ctx, chartId, [command]);
   return <div className="chart-rail-list" role="tree" aria-label={t("Object tree")}>
     {document.panes.map((pane, index) => {
@@ -72,6 +74,13 @@ function ObjectTree({ ctx, chartId, entry }: { ctx: ModuleContext; chartId: stri
         {paneDrawings.map(item => <div key={item.id} className="chart-tree-row" role="treeitem" data-hidden={!item.visible || undefined}>
           <span>{item.name || overlayTool(item.tool).label}</span>
           <span className="chart-tree-actions">
+            {multiChart && item.paneId === PRICE_PANE && !isBrick && (
+              <TxIconButton size="sm" icon="link"
+                label={item.sync === "layout" ? t("Stop syncing") : t("Sync in layout")}
+                tone={item.sync === "layout" ? "active" : "default"}
+                aria-pressed={item.sync === "layout"}
+                onClick={() => run({ type: "drawing.update", id: item.id, patch: { sync: item.sync === "layout" ? null : "layout" } })} />
+            )}
             <TxIconButton size="sm" icon={item.visible ? "eye" : "eye-off"} label={item.visible ? t("Hide") : t("Show")} onClick={() => run({ type: "drawing.update", id: item.id, patch: { visible: !item.visible } })} />
             <TxIconButton size="sm" icon="lock" label={item.locked ? t("Unlock") : t("Lock")} aria-pressed={item.locked} onClick={() => run({ type: "drawing.update", id: item.id, patch: { locked: !item.locked } })} />
             <TxIconButton size="sm" icon="trash" label={t("Remove")} onClick={() => run({ type: "drawing.delete", id: item.id })} />

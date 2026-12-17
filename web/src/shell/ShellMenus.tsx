@@ -60,6 +60,24 @@ export function WorkspaceMenu({ name, point, onOpenChange, actions }: {
   return <TxContextMenu open={point !== null} onOpenChange={onOpenChange} point={point ?? { x: 0, y: 0 }} label={t("{name} workspace", { name })} items={items} />;
 }
 
+/** Compact context menu for an inactive workspace tab in the top bar. */
+export function WorkspaceTabMenu({ tab, point, onOpenChange, onSelect, onOpenNewWindow, onClose }: {
+  tab: { id: string; name: string } | null;
+  point: { x: number; y: number } | null;
+  onOpenChange: (open: boolean) => void;
+  onSelect: () => void;
+  onOpenNewWindow: () => void;
+  onClose: () => void;
+}) {
+  const items: TxMenuItem[] = tab ? [
+    { id: "switch", label: t("Switch to"), icon: "grid", onSelect },
+    { id: "window", label: t("Open in new window"), icon: "external", onSelect: onOpenNewWindow },
+    { id: "close", label: t("Close workspace"), icon: "close", separated: true, onSelect: onClose },
+  ] : [];
+  return <TxContextMenu open={tab !== null && point !== null} onOpenChange={onOpenChange}
+    point={point ?? { x: 0, y: 0 }} label={tab ? t("{name} workspace", { name: tab.name }) : t("Workspace")} items={items} />;
+}
+
 /* ── Adding a module in place ────────────────────────────────────────────────────────────────── */
 
 /** The modules that can be added, under the control that asked; never leaves the workspace. A list of rows in a

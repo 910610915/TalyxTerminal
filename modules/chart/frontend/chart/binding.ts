@@ -14,7 +14,7 @@ import { drawingDefaults } from "../drawings/defaults";
 import { positionUnits } from "../drawings/positionMetrics";
 import { post } from "../api";
 import { chartAction, chartEntry, commit, message, selectDrawing, setAtStart, setAutoScale, setExchangeZone, setHover, setPricePointer, setViewReady, store, upsertAlert, type PanelUi } from "../store";
-import type { ChartDocument, ChartState } from "../wire";
+import { BRICK_TYPES, type ChartDocument, type ChartState } from "../wire";
 import { isDailyOrLonger, timeframeLabel } from "./timeframes";
 import { keepsCenterOnTimeframe, visibleCenterTime } from "./timeframeCenter";
 import type { FeedEvent } from "../feed";
@@ -74,6 +74,8 @@ export interface BindingEvents {
   visibleRange?(range: VisibleTimeRange): void;
   /** The user clicked a time point on the plot or bottom time scale (for multi-chart Time sync). */
   timeClick?(time: number): void;
+  /** Whether newly drawn price-pane drawings should carry `sync: "layout"`. */
+  syncDrawings?(): boolean;
 }
 
 /** Max pointer travel (px) between pointerdown and click before treating the gesture as a pan/drag instead of a click. */
@@ -679,6 +681,11 @@ export class ChartBinding {
       strongRange: this.ui.strongRange,
       keepDrawing: this.ui.keepDrawing,
       defaults: () => drawingDefaults(this.document?.display),
+      syncDrawings: () => Boolean(
+        this.events.syncDrawings?.()
+        && this.document
+        && !BRICK_TYPES.includes(this.document.chartType),
+      ),
     };
   }
 

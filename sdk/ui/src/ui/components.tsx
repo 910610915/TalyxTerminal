@@ -21,7 +21,7 @@ import * as TabsPrimitive from "@radix-ui/react-tabs";
 import * as ToastPrimitive from "@radix-ui/react-toast";
 import * as TooltipPrimitive from "@radix-ui/react-tooltip";
 import { TxIcon, type IconName } from "./icons";
-import { installUiStyles } from "./inject";
+import { documentZoomScale as readDocumentZoomScale, installUiStyles } from "./inject";
 import { findOverlayRoot, TxOverlayProvider, useOverlayContainer, useModalContainer } from "./overlay";
 import { useDialogFocus } from "./focus";
 import { tokenValue } from "./theme";
@@ -304,7 +304,7 @@ export function TxPopover({ open, onOpenChange, trigger, anchor, children, label
   return <PopoverPrimitive.Root open={open} onOpenChange={onOpenChange}>
     {anchor ? <PopoverPrimitive.Anchor virtualRef={{ current: anchor }} /> : <PopoverPrimitive.Trigger asChild>{trigger}</PopoverPrimitive.Trigger>}
     <PopoverPrimitive.Portal container={container}><PopoverPrimitive.Content {...focus} className={join("tx-root tx-popover tx-glass", className)}
-      aria-label={label} data-size={size} side={side} align={align} sideOffset={4} tabIndex={-1}
+      aria-label={label} data-size={size} side={side} align={align} sideOffset={4} collisionPadding={8} tabIndex={-1}
       onCloseAutoFocus={event => { if (anchor) { event.preventDefault(); anchor.focus(); } else focus.onCloseAutoFocus?.(event); }}>{children}</PopoverPrimitive.Content></PopoverPrimitive.Portal>
   </PopoverPrimitive.Root>;
 }
@@ -866,11 +866,7 @@ function dragOnControl(target: EventTarget | null): boolean {
 
 /** CSS root zoom scale in browser dev preview (1 in native WebView2 where ZoomFactor scales the viewport). */
 function documentZoomScale(): number {
-  if (typeof document === "undefined") return 1;
-  const root = document.documentElement;
-  if (!root.hasAttribute("data-ui-scale")) return 1;
-  const parsed = Number.parseFloat(root.style.getPropertyValue("--tx-ui-scale"));
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+  return typeof document === "undefined" ? 1 : readDocumentZoomScale(document);
 }
 
 /** The title row of a draggable dialog carries the pointer handlers and a drag-handle marker (CSS gives it the grab
@@ -981,14 +977,15 @@ function useDialogDrag(enabled: boolean, open: boolean) {
 }
 
 /** The same surface is used in Radix overlays and the design specimen. */
-export function TxDialogSurface({ title, children, footer, headProps, headRef }: {
-  title: ReactNode; children?: ReactNode; footer?: ReactNode;
+export function TxDialogSurface({ title, tabs, children, footer, headProps, headRef }: {
+  title: ReactNode; tabs?: ReactNode; children?: ReactNode; footer?: ReactNode;
   /** Attributes of the title row: a draggable dialog puts its pointer handlers and the drag-handle marker here. */
   headProps?: HTMLAttributes<HTMLDivElement>;
   headRef?: Ref<HTMLDivElement>;
 }) {
   return <>
     <div ref={headRef} className="tx-dialog-head" {...headProps}>{title}</div>
+    {tabs && <div className="tx-dialog-tabs">{tabs}</div>}
     <div className="tx-dialog-body">{children}</div>
     <div className="tx-dialog-foot">{footer}</div>
   </>;
@@ -1005,12 +1002,14 @@ export function TxSheetSurface({ title, actions, close, tabs, footer, children }
   </>;
 }
 
-export function TxDialog({ open, onOpenChange, title, children, footer, label, className, style, size = "compact", preview = false, dim = true, draggable = false }: {
+export function TxDialog({ open, onOpenChange, title, tabs, children, footer, label, className, style, size = "compact", preview = false, dim = true, draggable = false }: {
   open: boolean;
   /** false: the page behind stays as it is (settings dialogs whose changes preview on the chart behind). */
   dim?: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
+  /** Pinned tab strip between the title row and the scrolling body. */
+  tabs?: ReactNode;
   children?: ReactNode;
   footer?: ReactNode;
   /** Accessible name when no visible title is rendered. */
@@ -1031,7 +1030,7 @@ export function TxDialog({ open, onOpenChange, title, children, footer, label, c
   const dragging = draggable && drag.dragging;
   if (preview) return open ? <div className={join("tx-root tx-dialog tx-glass", className)} style={frameStyle} data-size={size} data-preview=""
     data-draggable={draggable ? "" : undefined} data-dragging={dragging ? "" : undefined} aria-label={title}>
-    <TxDialogSurface title={title} footer={footer} headProps={drag.headProps} headRef={drag.headRef}>{children}</TxDialogSurface>
+    <TxDialogSurface title={title} tabs={tabs} footer={footer} headProps={drag.headProps} headRef={drag.headRef}>{children}</TxDialogSurface>
   </div> : null;
   return <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
     {ready && <DialogPrimitive.Portal container={container}>
@@ -1043,6 +1042,7 @@ export function TxDialog({ open, onOpenChange, title, children, footer, label, c
         aria-label={title || label} aria-describedby={undefined}>
         <TxOverlayProvider container={container ?? null}>
           <TxDialogSurface title={<DialogPrimitive.Title>{title}</DialogPrimitive.Title>}
+            tabs={tabs}
             footer={footer ?? <DialogPrimitive.Close asChild><TxButton variant="primary" size="sm">{t("Close")}</TxButton></DialogPrimitive.Close>}
             headProps={drag.headProps} headRef={drag.headRef}
           >{children}</TxDialogSurface>

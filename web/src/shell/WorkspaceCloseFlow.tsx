@@ -10,11 +10,21 @@ import type {} from "../../../host/desktop/preload";
 
 type Confirmation = { workspaces: WorkspaceActivities[] } & (
   | { mode: "close"; unsaved: boolean; deletions: string[] }
-  | { mode: "exit"; desktopRequestId: string; unsavedIds: string[] }
+  | { mode: "exit"; desktopRequestId: string; unsavedIds: string[]; savedIds: string[] }
 );
 export interface WorkspaceCloseHandle { close(id: string): Promise<void> }
 
 const moduleName = (id: string) => platformRuntime().kernel.definitions.get(id)?.name ?? id;
+
+function errorCode(reason: unknown): string | undefined {
+  return typeof reason === "object" && reason !== null && "code" in reason && typeof (reason as { code?: unknown }).code === "string"
+    ? (reason as { code: string }).code
+    : undefined;
+}
+
+function sameConfirmation(a: Confirmation | null, b: Confirmation): boolean {
+  return a === b || (a?.mode === "exit" && b.mode === "exit" && a.desktopRequestId === b.desktopRequestId);
+}
 
 export type WorkspaceCloseAction = (
   id: string,
@@ -26,11 +36,26 @@ export type WorkspaceCloseAction = (
 export async function checkExitUnsaved(
   workspaces: readonly WorkspaceActivities[],
   onWorkspaceAction: WorkspaceCloseAction,
+  deletePreview: (workspaceId: string) => Promise<string[]> = workspaceId =>
+    platformRuntime().platform["workspace.delete_preview"]({ workspaceId }),
 ): Promise<string[]> {
   const checks = await Promise.all(
     workspaces.map(async ({ workspace }) => {
       const dirty = await onWorkspaceAction(workspace.workspaceId, "status", undefined, { claimIfUnowned: false }).catch(() => false);
-      return dirty ? workspace.workspaceId : null;
+      if (dirty) return workspace.workspaceId;
+      if (workspace.snapshotId === null) {
+        try {
+          const deletions = await deletePreview(workspace.workspaceId);
+          if (deletions.length > 0) return workspace.workspaceId;
+        } catch (reason) {
+          const code = errorCode(reason);
+          if (code === "target_gone" || code === "not_found") return null;
+          // If module deletion preview cannot run (e.g. a module is stopped), do not treat an unnamed
+          // workspace as empty or silently discard it; prompt the user so they can save or cancel.
+          return workspace.workspaceId;
+        }
+      }
+      return null;
     }),
   );
   return checks.filter((id: string | null): id is string => id !== null);
@@ -43,19 +68,71 @@ export async function finalizeDesktopExit(
   options: {
     save: boolean;
     names?: Record<string, string>;
+    savedIds?: ReadonlySet<string>;
+    onWorkspaceSaved?: (id: string) => void;
     onWorkspaceAction: WorkspaceCloseAction;
+    onClosing?: (id: string) => Promise<void>;
+    closeWorkspace?: (id: string) => Promise<void>;
+    discardWorkspace?: (workspace: WorkspaceActivities["workspace"]) => Promise<void>;
     confirmExit: (requestId: string) => Promise<void>;
   },
 ): Promise<void> {
+  const unsavedSet = new Set(unsavedIds);
+  const savedSet = new Set(options.savedIds);
+  const closeIfOpen = async (id: string) => {
+    try {
+      await platformRuntime().platform["workspace.close"]({ workspaceId: id });
+    } catch (reason) {
+      if (errorCode(reason) !== "target_gone") throw reason;
+    }
+  };
+  const closeWorkspace = options.closeWorkspace ?? closeIfOpen;
+  const discardWorkspace = options.discardWorkspace ?? (async workspace => {
+    await closeIfOpen(workspace.workspaceId);
+    await platformRuntime().platform["workspace.open"]({ snapshotId: workspace.snapshotId!, show: false });
+  });
+
   if (options.save) {
     for (const id of unsavedIds) {
+      if (savedSet.has(id)) continue;
       await options.onWorkspaceAction(id, "save", options.names?.[id], { claimIfUnowned: true });
+      savedSet.add(id);
+      options.onWorkspaceSaved?.(id);
     }
   }
-  // Flush any debounced live state in open frames before tearing down the desktop process.
+
+  const toCloseUnnamed: string[] = [];
+  const toDiscardSaved: WorkspaceActivities["workspace"][] = [];
+  const toFlush: string[] = [];
+  for (const { workspace } of workspaces) {
+    const id = workspace.workspaceId;
+    const isUnnamed = workspace.snapshotId === null;
+    const wasUnsaved = unsavedSet.has(id);
+    const savedNow = savedSet.has(id);
+    if (isUnnamed) {
+      if (savedNow || (options.save && wasUnsaved)) toFlush.push(id);
+      else toCloseUnnamed.push(id);
+    } else if (!options.save && wasUnsaved && !savedNow) {
+      toDiscardSaved.push(workspace);
+    } else {
+      toFlush.push(id);
+    }
+  }
+
+  // Tear down live frames before closing or discarding on Host so a running frame cannot re-push dirty state.
+  for (const id of toCloseUnnamed) {
+    await options.onClosing?.(id);
+    await closeWorkspace(id);
+  }
+  for (const workspace of toDiscardSaved) {
+    await options.onClosing?.(workspace.workspaceId);
+    await discardWorkspace(workspace);
+  }
+
+  // Flush any debounced live state in remaining open clean/saved frames before tearing down the desktop process.
   await Promise.all(
-    workspaces.map(({ workspace }) =>
-      options.onWorkspaceAction(workspace.workspaceId, "flush", undefined, { claimIfUnowned: false }).catch(() => false),
+    toFlush.map(id =>
+      options.onWorkspaceAction(id, "flush", undefined, { claimIfUnowned: false }).catch(() => false),
     ),
   );
   await options.confirmExit(requestId);
@@ -77,7 +154,7 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
   const settlePending = useCallback((request?: Confirmation) => {
     const entry = pendingResolve.current;
     if (!entry) return;
-    if (request && entry.request !== request) return;
+    if (request && !sameConfirmation(entry.request, request)) return;
     pendingResolve.current = null;
     entry.resolve();
   }, []);
@@ -93,7 +170,7 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
         if (save) {
           await onWorkspaceAction(workspaceId, "save", typeof names === "string" ? names : undefined);
         } else if (!request.unsaved && request.workspaces[0].workspace.snapshotId !== null) {
-          await onWorkspaceAction(workspaceId, "save-derived").catch(() => false);
+          await onWorkspaceAction(workspaceId, "save-derived", undefined, { claimIfUnowned: false }).catch(() => false);
         }
         await onClosing(workspaceId);
         await platformRuntime().platform["workspace.close"]({ workspaceId });
@@ -102,12 +179,24 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
         await finalizeDesktopExit(request.workspaces, request.unsavedIds, request.desktopRequestId, {
           save,
           names: typeof names === "object" && names ? names : undefined,
+          savedIds: new Set(request.savedIds),
+          onWorkspaceSaved: savedId => {
+            setConfirmation(current => {
+              if (!current || !sameConfirmation(current, request) || current.mode !== "exit") return current;
+              return {
+                ...current,
+                unsavedIds: current.unsavedIds.filter(item => item !== savedId),
+                savedIds: current.savedIds.includes(savedId) ? current.savedIds : [...current.savedIds, savedId],
+              };
+            });
+          },
           onWorkspaceAction,
+          onClosing,
           confirmExit: id => window.talyxDesktop!.confirmExit(id),
         });
         activeExitId.current = null;
       }
-      setConfirmation(current => current === request ? null : current);
+      setConfirmation(current => sameConfirmation(current, request) ? null : current);
       settlePending(request);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -137,7 +226,7 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
     const workspace = (await platform["workspace.list_open"]({})).find(record => record.workspaceId === id);
     if (!workspace) throw new Error(t("This workspace is closed already."));
     const { activities } = await platform["activity.list"]({ workspaceId: id });
-    const unsaved = await onWorkspaceAction(id, "status");
+    const unsaved = await onWorkspaceAction(id, "status", undefined, { claimIfUnowned: false });
     const deletions = workspace.snapshotId === null ? await platform["workspace.delete_preview"]({ workspaceId: id }) : [];
     await present({ mode: "close", workspaces: [{ workspace, activities }], unsaved: unsaved || deletions.length > 0, deletions });
   } }), [present, onWorkspaceAction]);
@@ -156,9 +245,11 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
             workspaces: request.preview.workspaces,
             desktopRequestId: request.requestId,
             unsavedIds,
+            savedIds: [],
           });
         })().catch(reason => {
           activeExitId.current = null;
+          void window.talyxDesktop?.cancelExit(request.requestId).catch(() => undefined);
           onError(reason);
         });
       });
@@ -173,7 +264,7 @@ export const WorkspaceCloseFlow = forwardRef<WorkspaceCloseHandle, {
       await window.talyxDesktop!.cancelExit(request.desktopRequestId);
       activeExitId.current = null;
     }
-    setConfirmation(current => current === request ? null : current);
+    setConfirmation(current => sameConfirmation(current, request) ? null : current);
     settlePending(request);
   };
 

@@ -109,8 +109,8 @@ export const chartStyles = `
 .chart-alert-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--tx-text); }
 .chart-alert-tags { flex: none; display: inline-flex; gap: var(--tx-space-1); }
 .chart-alert-actions { flex: none; display: none; }
-.chart-alert-item:hover .chart-alert-tags { display: none; }
-.chart-alert-item:hover .chart-alert-actions { display: inline-flex; }
+.chart-alert-item:hover .chart-alert-tags, .chart-alert-item:focus-within .chart-alert-tags { display: none; }
+.chart-alert-item:hover .chart-alert-actions, .chart-alert-item:focus-within .chart-alert-actions { display: inline-flex; }
 .chart-alert-time { flex: none; font-variant-numeric: tabular-nums; }
 .chart-alert-log-actions { flex: none; display: none; }
 .chart-alert-log-item:hover .chart-alert-time, .chart-alert-log-item:focus-within .chart-alert-time { display: none; }
@@ -178,8 +178,8 @@ export const chartStyles = `
 .chart-layouts-sync { display: flex; flex-direction: column; gap: var(--tx-space-1); margin-top: var(--tx-space-1); padding-top: var(--tx-space-1); border-top: var(--tx-hairline) solid var(--tx-line); }
 .chart-form { display: flex; flex-direction: column; gap: var(--tx-space-2); padding-top: var(--tx-space-2); }
 .chart-form > * { flex: none; }
-.chart-settings-form { min-width: 380px; max-height: 60vh; overflow-y: auto; padding-bottom: var(--tx-space-2); }
-.chart-alert-form { max-height: 62vh; overflow-y: auto; padding-right: var(--tx-space-1); padding-bottom: var(--tx-space-2); }
+.chart-settings-form { min-width: min(380px, 100%); padding-bottom: var(--tx-space-2); }
+.chart-alert-form { padding-bottom: var(--tx-space-2); }
 .chart-sound-row { display: flex; align-items: center; gap: var(--tx-space-1-half); flex-wrap: nowrap; min-width: 0; }
 .chart-sound-row > .tx-select { flex: 1 1 auto; min-width: 0; width: auto; }
 .chart-sound-row > .tx-btn, .chart-sound-row > .tx-icon-btn { flex: none; }
@@ -205,11 +205,18 @@ export const chartStyles = `
 .chart-operator-help { flex: none; min-height: 4.5em; padding: var(--tx-space-2); border-top: 1px solid var(--tx-line); line-height: 1.5; }
 .chart-message-field { display: flex; flex-direction: column; gap: var(--tx-space-1); width: 100%; }
 .chart-placeholder-bar { display: flex; align-items: center; }
-.chart-placeholder-menu { display: flex; flex-direction: column; gap: var(--tx-space-1-half); min-width: 280px; max-height: 300px; overflow-y: auto; padding: var(--tx-space-1); }
-.chart-placeholder-group { display: flex; flex-direction: column; gap: 2px; }
-.chart-placeholder-head { padding: 2px var(--tx-space-2); font-size: var(--tx-size-xs); color: var(--tx-text-3); font-weight: var(--tx-weight-medium); }
+.tx-popover.chart-placeholder-pop { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+.chart-placeholder-wrap { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.chart-placeholder-menu { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: var(--tx-space-1); min-width: min(280px, 100%); overflow-y: auto; overflow-x: hidden; padding: var(--tx-space-1-half); }
+.chart-placeholder-wrap[data-scroll-down] > .chart-placeholder-menu { -webkit-mask-image: linear-gradient(to bottom, var(--tx-text) calc(100% - var(--tx-space-6)), var(--tx-clear)); mask-image: linear-gradient(to bottom, var(--tx-text) calc(100% - var(--tx-space-6)), var(--tx-clear)); }
+.chart-placeholder-wrap[data-scroll-up] > .chart-placeholder-menu { -webkit-mask-image: linear-gradient(to bottom, var(--tx-clear), var(--tx-text) var(--tx-space-4)); mask-image: linear-gradient(to bottom, var(--tx-clear), var(--tx-text) var(--tx-space-4)); }
+.chart-placeholder-wrap[data-scroll-up][data-scroll-down] > .chart-placeholder-menu { -webkit-mask-image: linear-gradient(to bottom, var(--tx-clear), var(--tx-text) var(--tx-space-4), var(--tx-text) calc(100% - var(--tx-space-6)), var(--tx-clear)); mask-image: linear-gradient(to bottom, var(--tx-clear), var(--tx-text) var(--tx-space-4), var(--tx-text) calc(100% - var(--tx-space-6)), var(--tx-clear)); }
+.chart-placeholder-more { position: absolute; left: 0; right: 0; bottom: 0; height: var(--tx-space-4); display: flex; align-items: center; justify-content: center; pointer-events: none; color: var(--tx-text-3); }
+.chart-placeholder-more > .tx-icon { width: 12px; height: 12px; }
+.chart-placeholder-group { display: flex; flex-direction: column; gap: 1px; }
+.chart-placeholder-head { padding: var(--tx-space-half) var(--tx-space-2); font-size: var(--tx-size-xs); line-height: 1.25; color: var(--tx-text-3); font-weight: var(--tx-weight-medium); }
 .chart-placeholder-row { display: flex; align-items: center; gap: var(--tx-space-1); }
-.chart-placeholder-btn { flex: 1 1 auto; justify-content: space-between; gap: var(--tx-space-2); min-width: 0; }
+.chart-placeholder-menu .chart-placeholder-row > .chart-placeholder-btn { flex: 1 1 auto; justify-content: space-between; gap: var(--tx-space-2); min-width: 0; height: auto; min-height: var(--tx-button-sm); padding: var(--tx-space-half) var(--tx-space-2); }
 .chart-placeholder-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chart-placeholder-code { font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); color: var(--tx-text-3); flex: none; }
 .chart-placeholder-alt { flex: none; padding: 0 var(--tx-space-1-half); font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); color: var(--tx-text-3); }

@@ -1348,3 +1348,162 @@ def test_alert_fired_log_snapshots_name_and_timeframe_and_enriches_legacy_entrie
         await app.close()
 
     asyncio.run(main())
+
+
+def test_restarting_triggered_and_paused_alerts_clears_fired_bar_and_rejects_expired(tmp_path, monkeypatch):
+    """Restarting a triggered or paused alert clears its bar dedup state so it can fire again on the current
+    forming bar, while restarting an expired alert is rejected with invalid_input."""
+    from modules.chart.backend import alerting
+    clock = {"now": 10_000_000}
+    monkeypatch.setattr(alerting, "now_ms", lambda: clock["now"])
+
+    async def main():
+        market = FakeMarket()
+        app = make(tmp_path, market)
+        app.workspace_opened("w1")
+        once_alert = await app.create_alert("w1", series_alert(BTC, op="crossing_up", frequency="once"))
+        bar_alert = await app.create_alert("w1", series_alert(BTC, op="crossing_up", frequency="once_per_bar"))
+        expiring_alert = await app.create_alert(
+            "w1",
+            series_alert(BTC, op="crossing_up", value=500.0, frequency="once", expiresAt=clock["now"] + 60_000),
+        )
+        session = await market.session(BTC["instrumentId"])
+        rows = flat(60)
+        session.replace(rows[:50])
+        session.status("live")
+
+        # Cross up on forming bar 50: both once_alert and bar_alert fire.
+        session.update({**rows[50], "close": 95.0})
+        session.update({**rows[50], "close": 105.0})
+        await settle(
+            lambda: app.alerts.get("w1", once_alert["id"])["state"] == "triggered"
+            and len(app.store.fired("w1", bar_alert["id"], None, 10)) == 1
+        )
+        assert app.store.object("alert_fired_bar", once_alert["id"]) is not None
+        assert app.store.object("alert_fired_bar", bar_alert["id"]) is not None
+
+        # Restart triggered once_alert and pause->restart bar_alert on the SAME bar 50.
+        once_cur = app.alerts.get("w1", once_alert["id"])
+        restarted_once = await app.set_alert_state("w1", AlertState(alertId=once_alert["id"], revision=once_cur["revision"], state="active"))
+        assert restarted_once["state"] == "active"
+        assert app.store.object("alert_fired_bar", once_alert["id"]) is None
+
+        bar_cur = app.alerts.get("w1", bar_alert["id"])
+        paused_bar = await app.set_alert_state("w1", AlertState(alertId=bar_alert["id"], revision=bar_cur["revision"], state="paused"))
+        restarted_bar = await app.set_alert_state("w1", AlertState(alertId=bar_alert["id"], revision=paused_bar["revision"], state="active"))
+        assert restarted_bar["state"] == "active"
+        assert app.store.object("alert_fired_bar", bar_alert["id"]) is None
+
+        await settle(
+            lambda: once_alert["id"] in app.alerts.running and bar_alert["id"] in app.alerts.running
+            and not app.alerts.starting
+        )
+        # Re-cross on the SAME forming bar 50: both fire again because alert_fired_bar was cleared!
+        session.update({**rows[50], "close": 95.0})
+        session.update({**rows[50], "close": 106.0})
+        await settle(
+            lambda: len(app.store.fired("w1", once_alert["id"], None, 10)) == 2
+            and len(app.store.fired("w1", bar_alert["id"], None, 10)) == 2
+        )
+
+        # Advance clock past expiration and verify restarting expired alert is rejected without mutating state/revision.
+        clock["now"] += 120_000
+        app.alerts.expire("w1", expiring_alert["id"])
+        expired = app.alerts.get("w1", expiring_alert["id"])
+        assert expired["state"] == "expired"
+        with pytest.raises(ContractError) as exc:
+            await app.set_alert_state("w1", AlertState(alertId=expired["id"], revision=expired["revision"], state="active"))
+        assert exc.value.code == "invalid_input"
+        after_reject = app.alerts.get("w1", expired["id"])
+        assert after_reject["state"] == "expired" and after_reject["revision"] == expired["revision"]
+        # Even if wall clock moves back before expiresAt, an already-expired alert cannot be restarted via set_state.
+        clock["now"] -= 100_000
+        with pytest.raises(ContractError) as exc_skew:
+            await app.set_alert_state("w1", AlertState(alertId=expired["id"], revision=expired["revision"], state="active"))
+        assert exc_skew.value.code == "invalid_input"
+        assert app.alerts.get("w1", expired["id"])["state"] == "expired"
+        await app.close()
+
+    asyncio.run(main())
+
+
+def test_batch_alert_operations_pause_restart_and_delete_inactive(tmp_path, monkeypatch):
+    """pause_all pauses only active alerts; restart_inactive restarts paused/triggered alerts while skipping
+    expired and tolerating per-alert failures; delete_inactive removes all non-active alerts."""
+    from modules.chart.backend import alerting
+    clock = {"now": 20_000_000}
+    monkeypatch.setattr(alerting, "now_ms", lambda: clock["now"])
+
+    async def main():
+        market = FakeMarket()
+        app = make(tmp_path, market)
+        app.workspace_opened("w1")
+        active_1 = await app.create_alert("w1", series_alert(BTC, op="crossing_up", frequency="once_per_bar"))
+        paused_2 = await app.create_alert("w1", series_alert(BTC, op="crossing_down", frequency="once_per_bar"))
+        paused_2 = await app.set_alert_state("w1", AlertState(alertId=paused_2["id"], revision=paused_2["revision"], state="paused"))
+        triggered_3 = await app.create_alert("w1", series_alert(BTC, op="greater", value=100.0, frequency="once"))
+        expired_4 = await app.create_alert("w1", series_alert(BTC, op="less", value=50.0, frequency="once", expiresAt=clock["now"] + 10_000))
+
+        # Create a drawing alert and then delete its drawing so restarting it raises ContractError.
+        chart = await app.create_chart("w1", ChartCreate(instrumentId=BTC["instrumentId"], timeframe="1m"))
+        await app.commit("w1", flow_commit(chart["chartId"], chart["revision"], {
+            "type": "drawing.add",
+            "value": {"id": "d-line", "tool": "hline", "paneId": "price", "points": [{"time": 60_000, "price": 100.0}]},
+        }))
+        broken_5 = await app.create_alert("w1", AlertCreate.model_validate({"spec": {
+            "target": {"kind": "series", "instrument": BTC, "series": series_of(BTC), "chartId": chart["chartId"]},
+            "conditions": [{"left": {"kind": "price", "field": "close"}, "op": "crossing",
+                            "right": {"kind": "drawing", "chartId": chart["chartId"], "drawingId": "d-line"}}],
+            "frequency": "once",
+        }}))
+        latest_chart = app.charts.entry("w1", chart["chartId"])
+        await app.commit("w1", flow_commit(chart["chartId"], latest_chart.revision, {"type": "drawing.delete", "id": "d-line"}))
+        assert app.alerts.get("w1", broken_5["id"])["state"] == "paused"
+        assert app.alerts.get("w1", broken_5["id"])["reason"]["code"] == "drawing_deleted"
+
+        # Create a watchlist alert and then delete its watchlist so restarting it fails synchronously too.
+        wl = market.add_watchlist("w1", "GoneList", [{"id": "s1", "name": "", "members": [{"instrument": BTC}]}])
+        wl_broken_6 = await app.create_alert("w1", AlertCreate.model_validate({"spec": {
+            "target": {"kind": "watchlist", "watchlistId": wl["id"], "timeframe": "1m"},
+            "conditions": [{"left": {"kind": "price", "field": "close"}, "op": "greater", "right": {"kind": "value", "value": 999.0}}],
+            "frequency": "once",
+        }}))
+        await settle(lambda: wl["id"] in [item["id"] for item in app.watchlists.all("w1")])
+        market.delete_watchlist("w1", wl["id"])
+        await settle(lambda: app.alerts.get("w1", wl_broken_6["id"])["state"] == "paused")
+        assert app.alerts.get("w1", wl_broken_6["id"])["reason"]["code"] == "watchlist_deleted"
+
+        # Trigger triggered_3 and expire expired_4.
+        session = await market.session(BTC["instrumentId"])
+        rows = flat(60)
+        session.replace(rows[:50])
+        session.status("live")
+        session.update({**rows[50], "close": 105.0})
+        await settle(lambda: app.alerts.get("w1", triggered_3["id"])["state"] == "triggered")
+        clock["now"] += 20_000
+        app.alerts.expire("w1", expired_4["id"])
+
+        # 1. Pause all: only active_1 is currently active.
+        paused_res = await app.pause_all_alerts("w1", wire.Empty())
+        assert paused_res == {"paused": 1}
+        assert app.alerts.get("w1", active_1["id"])["state"] == "paused"
+
+        # 2. Restart all inactive: active_1, paused_2, triggered_3 restart; expired_4 skipped; broken_5 & wl_broken_6 fail cleanly.
+        restart_res = await app.restart_inactive_alerts("w1", wire.Empty())
+        assert restart_res == {"restarted": 3, "skippedExpired": 1, "failed": 2}
+        assert app.alerts.get("w1", active_1["id"])["state"] == "active"
+        assert app.alerts.get("w1", paused_2["id"])["state"] == "active"
+        assert app.alerts.get("w1", triggered_3["id"])["state"] == "active"
+        assert app.alerts.get("w1", expired_4["id"])["state"] == "expired"
+        assert app.alerts.get("w1", broken_5["id"])["state"] == "paused"
+        assert app.alerts.get("w1", wl_broken_6["id"])["state"] == "paused"
+        assert app.alerts.get("w1", wl_broken_6["id"])["reason"]["code"] == "watchlist_deleted"
+
+        # 3. Delete all inactive: removes expired_4, broken_5, wl_broken_6, keeps the 3 active alerts intact.
+        deleted_res = await app.delete_inactive_alerts("w1", wire.Empty())
+        assert deleted_res == {"deleted": 3}
+        remaining_ids = {item["id"] for item in app.alerts.all("w1")}
+        assert remaining_ids == {active_1["id"], paused_2["id"], triggered_3["id"]}
+        await app.close()
+
+    asyncio.run(main())

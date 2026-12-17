@@ -420,11 +420,13 @@ def test_update_validates_before_stopping_and_expired_set_state_returns_expired(
         assert alert["id"] in app.alerts.running
         assert app.alerts.get("w1", alert["id"])["state"] == "active"
 
-        # Resuming an alert whose expiresAt already passed returns state="expired" immediately.
+        # Resuming an alert whose expiresAt already passed fails with invalid_input and leaves it expired.
         expired_alert = await app.create_alert("w1", series_alert(BTC, expiresAt=1))
         assert expired_alert["state"] == "expired"
-        resumed = await app.set_alert_state("w1", AlertState(alertId=expired_alert["id"], revision=expired_alert["revision"], state="active"))
-        assert resumed["state"] == "expired"
+        with pytest.raises(ContractError) as expired_err:
+            await app.set_alert_state("w1", AlertState(alertId=expired_alert["id"], revision=expired_alert["revision"], state="active"))
+        assert expired_err.value.code == "invalid_input"
+        assert app.alerts.get("w1", expired_alert["id"])["state"] == "expired"
         await app.close()
 
     asyncio.run(scenario())

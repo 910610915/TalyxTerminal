@@ -602,7 +602,7 @@ img.cm-avatar { object-fit: cover; background: none; }
 .cm-preview-warnings p { margin: 0; }
 .cm-logs-body { display: flex; flex-direction: column; gap: var(--tx-space-2-half); }
 .cm-logs-meta { margin: 0; font-size: var(--tx-size-xs); }
-.cm-logs-pre { max-height: 60vh; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
+.cm-logs-pre { overflow: visible; white-space: pre-wrap; word-break: break-word; }
 .cm-mods-list { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--tx-space-half); padding-bottom: var(--tx-space-8); }
 .cm-mod-row.tx-btn { min-height: calc(var(--tx-row) + var(--tx-space-3)); gap: var(--tx-space-2-half); padding: var(--tx-space-1) var(--tx-space-2); }
 .cm-mod-row .cm-tile { width: var(--tx-control); height: var(--tx-control); }
