@@ -69,7 +69,7 @@ def decode(answer):
 
 
 async def analyze(question, symbol, run_id, call, ask):
-    d = Evidence(symbol, run_id, call)
+    d = Evidence(symbol, run_id, call, market_context=True)
     result = await research(
         question, symbol, d.today, d.b, list(TOOLS), d.extra.__getitem__, ask, HEADER, d.load
     )

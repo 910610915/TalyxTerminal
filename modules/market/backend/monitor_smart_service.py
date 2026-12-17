@@ -151,6 +151,13 @@ class SmartService:
                     "events": self.saved.get("events", []),
                 }
         valid = {s for s in enabled if s.endswith((".SZ", ".SH"))}
+        if valid and len(grid)>120 and (ms < grid[119] + 2 * MINUTE or ms >= grid[120] - MINUTE):
+            try:
+                context = getattr(getattr(self.market, "intelligence", None), "fuyao", None)
+                if context is not None:
+                    context.kick(valid)
+            except Exception:
+                LOG.debug("Optional market context unavailable", exc_info=True)
         for s in (set(self.lanes) | set(self.pending)) - valid:
             if s in self.pending:
                 self.pending.pop(s).cancel()

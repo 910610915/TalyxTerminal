@@ -18,7 +18,8 @@ def scale(v, divisor):
 
 
 class Evidence:
-    def __init__(self, symbol, run_id, call):
+    def __init__(self, symbol, run_id, call, *, market_context=False):
+        self.market_context=market_context
         self.call = call
         self.symbol = symbol
         self.run_id = run_id
@@ -39,6 +40,9 @@ class Evidence:
             finance={},
             context=self.context,
         )
+
+        if market_context:
+            self.b["market_context_enabled"]=True
 
     async def load(self, topics):
         groups = []
@@ -66,6 +70,31 @@ class Evidence:
             try:
                 if key == "watch":
                     await self.watch("W" in topics)
+                elif key == "market_context":
+                    try:
+                        async def collect():
+                            cursor=None
+                            rows=[]
+                            seen=set()
+                            while True:
+                                page=await self.stock("intelligence_page",kind=key,limit=24,**({"cursor":cursor} if cursor else {}))
+                                if page.get("kind")!=key:
+                                    raise ValueError("栏目不一致")
+                                if page.get("note"):
+                                    self.context[key]=page["note"]
+                                now=datetime.now(CN).timestamp()*1000
+                                rows.extend(dict(背景=r["title"][:320],采样=local_time(r["at"]),收录=local_time(r["availableAt"]),来源=r["provider"])
+                                            for r in page["rows"] if 0<r["at"]<=now and 0<r["availableAt"]<=now)
+                                cursor=page.get("nextCursor")
+                                if not cursor:
+                                    return rows
+                                if cursor in seen or len(seen)>=64:
+                                    raise ValueError("分页游标异常")
+                                seen.add(cursor)
+                        rows=await asyncio.wait_for(collect(),9.0)
+                        if rows:self.b["intelligence"][key]=rows
+                    except Exception:
+                        pass
                 elif key == "intel":
                     await self.intel(topics)
                 else:
@@ -74,6 +103,9 @@ class Evidence:
                 self.context[key] = "数据未取得或未通过核对"
             self.done.add(key)
 
+        if self.market_context and set(topics) & {"W","day","news","market_context"} and "market_context" not in self.done:
+            self.done.add("market_context")
+            groups.append("market_context")
         await asyncio.gather(*(one(k) for k in groups))
         intel = self.b["intelligence"]
         if intel.get("flowDate") and intel["flowDate"] != self.b["monitor"]["day"]:

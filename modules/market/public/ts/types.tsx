@@ -1472,7 +1472,7 @@ row: IntelligenceRow
 }
 export interface IntelligencePageQuery {
 symbol: string
-kind: ("news" | "filings" | "daily" | "intraday")
+kind: ("news" | "filings" | "daily" | "intraday" | "market_context")
 asOf?: (string | null)
 limit?: number
 cursor?: (string | null)

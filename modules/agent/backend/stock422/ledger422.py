@@ -134,6 +134,11 @@ class Ledger:
             selected["flow"] = b["intelligence"]["basis"]
         if "news" in self.facts:
             selected["events"] = b["intelligence"]["events"]
+        if b["intelligence"].get("market_context"):
+            rows=b["intelligence"]["market_context"]
+            selected["市场背景（仅供参考，解读不证明因果，未命中不等于未发生）"]=rows
+            selected["已匹配的同花顺指数名称（按股票代码逐项命中成分名单，仅此数组可作为groups，新闻关键词不算）"]=[
+                r["背景"].split(" · ")[1] for r in rows if r["背景"].startswith("行业概念 · ")]
         if "M" in self.facts:
             selected["资金日序列万元"] = self.extra["M"]["近五个有数日净额万元"]
         if "W" in self.facts:

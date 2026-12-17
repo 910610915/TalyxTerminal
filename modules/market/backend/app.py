@@ -62,7 +62,8 @@ class Market:
         calendars.set_cache_dir(root / "calendar-cache")
         self.egress = egress or Egress()
         from .intelligence import Intelligence
-        self.intelligence = Intelligence(root, self.egress)
+        from .fuyao_live import Live
+        self.intelligence = Intelligence(root, self.egress, fuyao=Live(self) if ctx is not None else None)
         self.identity = IdentityStore(root / "identity.sqlite")
         self.workspace_store = WorkspaceStore(root / "workspace.sqlite")
         self.store = SeriesStore(root)
@@ -428,6 +429,8 @@ class Market:
         return applied
 
     async def close(self) -> None:
+        if self.intelligence.fuyao is not None:
+            self.intelligence.fuyao.close()
         if self.workspace_watch is not None:
             changes, watcher = self.workspace_watch
             watcher.cancel()

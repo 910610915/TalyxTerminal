@@ -60,7 +60,8 @@ GROUPS={"news":("news","search"),"filings":("filings","emAnn")}
 
 
 class Intelligence:
-    def __init__(self, root, egress):
+    def __init__(self, root, egress, *, fuyao=None):
+        self.fuyao=fuyao
         self.path = root / "market-intelligence.sqlite"
         self.egress = egress
         self.locks = {}
@@ -200,6 +201,20 @@ class Intelligence:
         feeds = STOCK if symbol else FUND_BOARD if market_funds else BOARD
         if symbol and market_funds:
             feeds = (*STOCK, *INCREASE_FEEDS)
+        job=None
+        if cutoff is None and not market_funds and stock_feed in (None,"market_context") and hasattr(self.fuyao,"kick"):
+            job=self.fuyao.kick([scope]) if symbol else self.fuyao.kick()
+        if stock_feed=="market_context" and symbol and not market_funds:
+            if job:await self.fuyao.ready(job)
+            from .fuyao import safe, SOURCE
+            t=now_ms() if cutoff is None else cutoff
+            if t>now_ms():
+                raise ContractError("invalid_input","历史查询不能晚于当前时间")
+            rows=safe(self,scope,t,"stock")
+            return dict(symbol=symbol,asOf=as_of,sections=[dict(kind=stock_feed,source=SOURCE,rows=rows,
+                asAt=max((r["at"] for r in rows),default=None),
+                note=("成分数据未齐，板块关联可能不完整" if hasattr(self.fuyao,"coverage") and (not self.fuyao.index_ids or self.fuyao.coverage()[0]<len(self.fuyao.index_ids) or self.fuyao.failed)
+                      else None if rows else "当前快照无匹配，不能判断未发生异动"))])
         if stock_feed is not None:
             if not symbol or market_funds or stock_feed not in STOCK:
                 raise ContractError("invalid_input", "无效的个股栏目")
@@ -218,6 +233,21 @@ class Intelligence:
         elif cutoff>now_ms():
             raise ContractError("invalid_input","历史查询不能晚于当前时间")
         sections=await asyncio.to_thread(self._result,scope,feeds,cutoff if cutoff is not None else now_ms(),issues,cutoff is not None)
+        if job:await self.fuyao.ready(job)
+        if stock_feed is None and (symbol or not market_funds) and self.fuyao is not None:
+            from .fuyao import safe
+            extra=safe(self,scope if symbol else None,cutoff if cutoff is not None else now_ms(),"sections")
+            if not symbol and cutoff is None and getattr(self.fuyao,"enabled",None):
+                if hasattr(self.fuyao,"coverage"):
+                    have,total=self.fuyao.coverage()
+                    for sec in extra:
+                        if sec["kind"]=="fy_indices":
+                            sec["note"]=f"成分名单 {have}/{total} · 盘中全量约 4 分钟，重点板块约 1 分钟"
+                    if have<total and self.fuyao.loader and not self.fuyao.loader.done():
+                        extra.append(dict(kind="fy_status",source="同花顺金融数据 API",rows=[],asAt=None,note=f"板块成分同步中 {have}/{total}，个股关联暂不完整。"))
+                if not extra or self.fuyao.failed:
+                    extra.append(dict(kind="fy_status",source="同花顺金融数据 API",rows=[],asAt=None,note="扶摇部分数据暂缺，稍后自动重试。"))
+            sections.extend(extra)
         return dict(symbol=symbol,asOf=as_of,sections=sections)
 
     def _project(self, db, scope, source, stamp, records):

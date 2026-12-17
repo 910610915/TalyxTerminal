@@ -548,6 +548,13 @@ class Explanations:
                 continue
             try:
                 detail=await asyncio.to_thread(describe,self.info.hub,*args)
+                if getattr(self.info,"fuyao",None) is not None:
+                    from .fuyao import safe, stamp, SOURCE
+                    rows=safe(self.info,key[0],key[1],"stock")
+                    if rows:
+                        detail["lines"].append(SOURCE+" · 以下为同期背景，不能确认因果")
+                        for row in rows:
+                            detail["lines"].append(stamp(row['at']).strftime("%H:%M:%S")+" · "+row["title"][:128])
                 if len(self.cache)>=500:
                     self.cache.pop(next(iter(self.cache)))
                 self.cache[key]=(detail,args[3].get(key[0]))

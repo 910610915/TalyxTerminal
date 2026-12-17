@@ -195,8 +195,22 @@ async def research(q, symbol, day, b, available, fetch, ask, header="", load=Non
                 return proof
         except (ValueError, LookupError, SyntaxError, ArithmeticError, TypeError):
             pass
-    raw = await ask("scope", PLAN, request(q, b))
+    market_question=bool(b.get("market_context_enabled") and re.search(r"热榜|人气榜|热度排名|飙升榜|涨停|炸板|开板|板块|行业|概念|异动",q))
+    if market_question and load:
+        await load(["market_context"])
+    has_market=market_question and bool(b.get("intelligence",{}).get("market_context"))
+    rule="已接入同花顺小时热榜、日热榜、小时飙升榜、涨停炸板、成分名单和异动解读。仅问这些时用news。rank仅指量化因子排名，不是热榜。用户未指定其他平台时按同花顺说明具体窗口，不要追问平台。" if has_market else ""
+    raw = await ask("scope", PLAN+rule, request(q, b))
     p = choose(q, raw)
+    if has_market and not re.search("因子|量化|动量|策略|回测|选股|收益率排名|涨幅排名|其他平台|东方财富|雪球",q):
+        for part in [p,*p["parts"]]:
+            part["topics"]=list(dict.fromkeys("news" if k=="rank" else k for k in part["topics"]))
+        if "news" not in p["topics"]:
+            p["topics"].append("news")
+        if not p["parts"]:
+            p["parts"]=[{"ask":q,"topics":["news"]}]
+        if re.search("热榜|人气榜|同花顺",p["clarify"]) and not re.search("哪天|哪年|时间范围",p["clarify"]):
+            p["clarify"]=""
     if not p["topics"]:
         return dict(text=p["clarify"] + p["why"], plan=p, mode="先澄清", reads={})
     if load:
@@ -209,6 +223,8 @@ async def research(q, symbol, day, b, available, fetch, ask, header="", load=Non
         if k not in book.links:
             book.add(k, "补核")
     sys = header + "\n" + guide(p) + "\n" + RULE
+    if has_market:
+        sys+="\n"+rule+"成分核验只接受已匹配名单，关键词不是成分证据。给出匹配指数名称。采样与收录时间分开，禁止把盘后证据倒推为盘中原因。"
     msg = {
         "原问": q,
         "行情及报告口径": b.get("context", {}),

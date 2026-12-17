@@ -95,7 +95,7 @@ class MarketClient:
         return await self.ctx.call("market.read_intelligence_archive", input, workspace=workspace)
 
     async def read_intelligence_page(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Read one compact stock feed newest first. Prefer this for AI calls. Use nextCursor Returns the result."""
+        """Read one compact stock feed newest first. Use market_context for THS popularity ranks, Returns the result."""
         return await self.ctx.call("market.read_intelligence_page", input, workspace=workspace)
 
     async def read_monitor_snapshot(self, input: dict, *, workspace: str | None = None) -> Any:

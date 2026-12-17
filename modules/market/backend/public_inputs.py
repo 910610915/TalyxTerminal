@@ -41,7 +41,7 @@ class IntelligenceQuery(Model):
 
 class IntelligencePageQuery(Model):
     symbol: Annotated[str, Field(pattern=r"^[0-9]{6}\.(SZ|SH|BJ)$")]
-    kind: Literal["news", "filings", "daily", "intraday"]
+    kind: Literal["news", "filings", "daily", "intraday", "market_context"]
     asOf: Moment | None = None
     limit: Annotated[int, Field(ge=1, le=24)] = 8
     cursor: Annotated[str, Field(pattern=r"^[0-9]{1,5}-[a-f0-9]{32}$")] | None = None
