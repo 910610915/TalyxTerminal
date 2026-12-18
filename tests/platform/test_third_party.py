@@ -221,3 +221,128 @@ def test_an_uninstall_that_cannot_remove_the_folder_keeps_the_module_to_uninstal
         assert catalog.get("echo").directory == module
     catalog.uninstall("echo")
     assert "echo" not in catalog.modules and not module.exists()
+
+
+def test_legacy_disabled_official_module_is_auto_enabled_and_disable_is_refused(tmp_path):
+    from host.app import Host, HostConfig
+    from host.catalog import Catalog
+    from host.secrets import MemorySecrets
+
+    official = prepare(tmp_path / "official", ("echo",))
+    installed = prepare(tmp_path / "user" / "installed-modules", ("late",))
+    state_path = tmp_path / "data" / "platform" / "modules.json"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text(
+        json.dumps({"disabled": ["echo", "late"], "thirdPartyWarningAccepted": True}),
+        encoding="utf-8",
+    )
+
+    catalog = Catalog(official, installed, state_path, tmp_path / "data" / "platform" / "environments")
+    catalog.discover()
+    assert catalog.get("echo").enabled is True
+    assert catalog.get("late").enabled is False
+    assert "echo" not in catalog.disabled
+    assert "late" in catalog.disabled
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted == {"disabled": ["late"], "thirdPartyWarningAccepted": True}
+
+    async def scenario():
+        host = Host(
+            HostConfig(
+                data_dir=tmp_path / "data",
+                user_dir=tmp_path / "user",
+                official_root=official,
+                secrets_store=MemorySecrets(),
+            )
+        )
+        host.catalog.discover()
+        with pytest.raises(ContractError) as denied:
+            await host.disable("echo")
+        assert denied.value.code == "permission_denied"
+        await host.notifications.close()
+        await host.signals.close()
+
+    run(scenario())
+
+
+def test_environment_marker_validates_python_version_and_bounded_subprocess_kills_tree(tmp_path):
+    import os
+    import time
+
+    from host.module_lifecycle import (
+        ENV_READY_MARKER,
+        _environment_ready,
+        _shared_site_packages,
+        run_bounded_subprocess,
+    )
+
+    env_dir = tmp_path / "env"
+    python_path = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    python_path.parent.mkdir(parents=True)
+    python_path.write_bytes(b"")
+    marker = env_dir / ENV_READY_MARKER
+    reqs = ["example==1.0"]
+
+    base_marker = {
+        "requirements": reqs,
+        "basePython": sys.executable,
+        "pythonVersion": sys.version,
+        "shared": _shared_site_packages(),
+    }
+    marker.write_text(json.dumps(base_marker), encoding="utf-8")
+    assert _environment_ready(env_dir, python_path, reqs) is True
+
+    # Missing or changed pythonVersion must invalidate cached venv
+    marker.write_text(json.dumps({**base_marker, "pythonVersion": "3.13.0-old"}), encoding="utf-8")
+    assert _environment_ready(env_dir, python_path, reqs) is False
+
+    # Changed shared site-packages path must invalidate cached venv
+    marker.write_text(json.dumps({**base_marker, "shared": [str(tmp_path / "old-site")]}), encoding="utf-8")
+    assert _environment_ready(env_dir, python_path, reqs) is False
+
+    # Bounded subprocess timeout kills both parent and spawned grandchild process
+    child_pid_file = tmp_path / "grandchild.pid"
+    script = (
+        "import subprocess, sys, time; "
+        "from pathlib import Path; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+
+    def _pid_alive(pid: int) -> bool:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            handle = k32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            try:
+                code = wintypes.DWORD()
+                return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+            finally:
+                k32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    async def scenario():
+        with pytest.raises(TimeoutError):
+            await run_bounded_subprocess([sys.executable, "-c", script], timeout=1.5, cwd=tmp_path)
+
+    run(scenario())
+    assert child_pid_file.is_file(), "grandchild did not spawn before timeout"
+    grandchild_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 3.0
+    while _pid_alive(grandchild_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _pid_alive(grandchild_pid), f"grandchild PID {grandchild_pid} leaked after timeout"

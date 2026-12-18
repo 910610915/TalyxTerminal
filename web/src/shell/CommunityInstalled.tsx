@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { TxAlert, TxButton, TxDetails, TxIcon, TxSearch, TxSkeleton, TxStatus, TxTooltip } from "@talyx/sdk";
+import { TxAlert, TxButton, TxDetails, TxDisclosure, TxIcon, TxSearch, TxSkeleton, TxStatus, TxTooltip } from "@talyx/sdk";
 import { openPlatformSettings } from "./PlatformControls";
 import { useSavedWorkspaces, workspacesUsing, type ModuleEntry } from "./communityData";
 import { InstallDialog, ModuleLogsDialog, StopDialog, useModuleManagement } from "./communityManage";
@@ -143,7 +143,7 @@ function ModuleDetail({ item, used, manage, onOpenUpgrade, onOpenLogs }: {
         {item.readable && (item.enabled
           ? <>
             <TxButton loading={mine} disabled={busy} onClick={() => void manage.reload(item)}><TxIcon name="refresh" />{t("Reload")}</TxButton>
-            <NeededBy item={item}><TxButton disabled={busy || item.dependents.length > 0} onClick={() => void manage.askStop(item, "disable")}>{t("Disable…")}</TxButton></NeededBy>
+            {!item.official && <NeededBy item={item}><TxButton disabled={busy || item.dependents.length > 0} onClick={() => void manage.askStop(item, "disable")}>{t("Disable…")}</TxButton></NeededBy>}
           </>
           : <TxButton variant="primary" loading={mine} disabled={busy} onClick={() => void manage.enable(item)}>{t("Enable")}</TxButton>)}
         {!item.official && <NeededBy item={item}>
@@ -157,16 +157,6 @@ function ModuleDetail({ item, used, manage, onOpenUpgrade, onOpenLogs }: {
       <h2>{t("Panels")}<span className="cm-count">{item.panels.length || ""}</span></h2>
       {item.panels.length
         ? <div className="cm-chips">{item.panels.map(panel => <span key={panel} className="cm-chip"><TxIcon name="columns" />{panel}</span>)}</div>
-        : <p className="cm-faint">{t("None")}</p>}
-    </section>
-
-    <section className="cm-mod-section" aria-label={t("AI actions")}>
-      <h2>{t("AI actions")}<span className="cm-count">{item.actions.length || ""}</span></h2>
-      {item.actions.length
-        ? <div className="cm-actions">{item.actions.map(action => <div key={action.name} className="cm-action">
-          <code>{action.name}</code>
-          <span>{action.title}</span>
-        </div>)}</div>
         : <p className="cm-faint">{t("None")}</p>}
     </section>
 
@@ -186,6 +176,23 @@ function ModuleDetail({ item, used, manage, onOpenUpgrade, onOpenLogs }: {
         {item.requires.length > 0 && <div><dt>{t("Needs")}</dt><dd>{item.requires.join(", ")}</dd></div>}
         <div><dt>{t("Used in")}</dt><dd>{used ? used === 1 ? t("1 saved workspace") : t("{used} saved workspaces", { used }) : t("No saved workspace")}</dd></div>
       </dl>
+    </section>
+
+    <section className="cm-mod-section" aria-label={t("AI actions")}>
+      {item.actions.length > 0
+        ? <TxDisclosure
+          className="cm-actions-disclosure"
+          label={<><span className="cm-actions-label">{t("AI actions")}</span><span className="cm-count">{item.actions.length}</span></>}
+        >
+          <div className="cm-actions">{item.actions.map(action => <div key={action.name} className="cm-action">
+            <code>{action.name}</code>
+            <span>{action.title}</span>
+          </div>)}</div>
+        </TxDisclosure>
+        : <>
+          <h2>{t("AI actions")}</h2>
+          <p className="cm-faint">{t("None")}</p>
+        </>}
     </section>
   </section>;
 }

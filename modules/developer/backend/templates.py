@@ -6,9 +6,11 @@ window, so the module needs no build step."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path, PurePosixPath
@@ -16,8 +18,10 @@ from uuid import uuid4
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import mark, t
+from talyx_sdk.jobs import spawn
 
 PLATFORM = Path(__file__).resolve().parents[3]
+CONTRACT_GENERATE_TIMEOUT = 60.0
 
 
 MODULE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -260,11 +264,59 @@ def validate_rendered_files(rendered: dict[str, str]) -> dict[str, str]:
 
 async def generate_contract(directory: Path) -> None:
     """Write the module's contract and clients from its declarations (what reloading it does too)."""
-    done = await asyncio.create_subprocess_exec(
-        sys.executable, "-B", "-X", "utf8", str(PLATFORM / "scripts" / "contracts" / "generate.py"), "--module-dir", str(directory),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, cwd=str(PLATFORM))
-    output, _ = await done.communicate()
-    if done.returncode != 0:
+    options: dict[str, object] = {
+        "stdin": asyncio.subprocess.DEVNULL,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.STDOUT,
+        "cwd": str(PLATFORM),
+    }
+    if sys.platform == "win32":
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        proc, job = await spawn(
+            [
+                sys.executable,
+                "-B",
+                "-X",
+                "utf8",
+                str(PLATFORM / "scripts" / "contracts" / "generate.py"),
+                "--module-dir",
+                str(directory),
+            ],
+            **options,
+        )
+    except OSError as exc:
+        raise ContractError("unavailable", "Its contract could not be generated: " + str(exc)) from exc
+    try:
+        try:
+            output, _ = await asyncio.wait_for(proc.communicate(), timeout=CONTRACT_GENERATE_TIMEOUT)
+        except TimeoutError as exc:
+            raise ContractError(
+                "unavailable",
+                "Its contract could not be generated: timed out after " + str(int(CONTRACT_GENERATE_TIMEOUT)) + " s.",
+            ) from exc
+    finally:
+        async def _reap_tree() -> None:
+            await job.ended()
+            if proc.returncode is None:
+                with contextlib.suppress(TimeoutError, OSError):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+        try:
+            job.terminate()
+            reap_task = asyncio.create_task(_reap_tree())
+            cancelled = False
+            while not reap_task.done():
+                try:
+                    await asyncio.shield(reap_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            reap_task.result()
+            if cancelled:
+                raise asyncio.CancelledError
+        finally:
+            job.close()
+    if proc.returncode != 0:
         raise ContractError("invalid_module", "Its contract could not be generated:\n" + output.decode("utf-8", errors="replace")[-3000:])
 
 

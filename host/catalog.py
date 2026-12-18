@@ -223,6 +223,7 @@ class Catalog:
     def discover(self) -> None:
         self.modules.clear()
         self.skipped.clear()
+        cleared_official_disabled = False
         for source, root in (("official", self.official_root), ("installed", self.installed_root)):
             if not root.exists():
                 continue
@@ -235,10 +236,15 @@ class Catalog:
                     manifest = read_manifest(directory)
                     item = self.load(directory, source, manifest=manifest)
                     self.register(item)
+                    if source == "official" and item.id in self.disabled:
+                        self.disabled.discard(item.id)
+                        cleared_official_disabled = True
                 except ContractError as exc:
                     failed = UnreadableModule(directory, source, manifest["name"] if manifest else directory.name,
                                               exc.message)
                     self.skipped[failed.key] = failed
+        if cleared_official_disabled:
+            self.save_state()
 
     def register(self, item: Installed) -> None:
         if item.id in self.modules:
@@ -268,7 +274,7 @@ class Catalog:
         # Give the whole asset tree fresh URLs on each load without crawling the user's project.
         digest = uuid4().hex if source == "installed" else _digest(directory, manifest, contract)
         item = Installed(manifest["id"], directory, manifest, contract, source, digest,
-                         enabled=manifest["id"] not in self.disabled)
+                         enabled=True if source == "official" else manifest["id"] not in self.disabled)
         if item.enabled and "ai" in manifest:
             item.guide = read_guide(directory, manifest["ai"]["guide"])
             item.docs = read_docs(directory, manifest["ai"].get("docs", []))

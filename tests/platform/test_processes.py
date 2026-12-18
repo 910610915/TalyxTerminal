@@ -9,7 +9,7 @@ import time
 import pytest
 from talyx_sdk.errors import ContractError
 
-from tests.platform.harness import real_chart, run, running, until, write_contract
+from tests.platform.harness import prepare, real_chart, run, running, until, write_contract
 
 
 def test_a_crashed_module_restarts_and_nobody_else_notices(tmp_path):
@@ -42,17 +42,29 @@ def test_a_crashed_module_restarts_and_nobody_else_notices(tmp_path):
 
 def test_module_state_reports_the_interpreter_pid_across_reload_and_disable(tmp_path):
     async def scenario():
+        prepare(tmp_path / "user" / "installed-modules", ("late",))
         async with running(tmp_path, test_modules=("echo",)) as platform:
-            async def current_pid():
-                state, = await platform.call("platform.modules.list")
-                assert state["pid"] == (await platform.call("echo.whoami"))["pid"]
+            async def current_pid(module_id: str, action: str):
+                states = {item["id"]: item for item in await platform.call("platform.modules.list")}
+                state = states[module_id]
+                if action:
+                    assert state["pid"] == (await platform.call(action))["pid"]
                 return state["pid"]
 
-            first = await current_pid()
+            first_echo = await current_pid("echo", "echo.whoami")
             await platform.call("platform.modules.reload", {"id": "echo"})
             await platform.ready("echo")
-            assert await current_pid() != first
-            stopped = await platform.call("platform.modules.disable", {"id": "echo"})
+            assert await current_pid("echo", "echo.whoami") != first_echo
+            with pytest.raises(ContractError) as denied:
+                await platform.call("platform.modules.disable", {"id": "echo"})
+            assert denied.value.code == "permission_denied"
+
+            first_late = await current_pid("late", "")
+            assert first_late is not None
+            await platform.call("platform.modules.reload", {"id": "late"})
+            await platform.ready("late")
+            assert await current_pid("late", "") != first_late
+            stopped = await platform.call("platform.modules.disable", {"id": "late"})
             assert stopped["state"] == "stopped" and stopped["pid"] is None
 
     run(scenario())
@@ -228,3 +240,60 @@ def test_long_module_log_lines_do_not_interrupt_exit_handling():
         module.supervisor.changed.assert_called_once_with(module)
 
     asyncio.run(scenario())
+
+
+def test_reload_stopped_early_recovers_failed_state_and_uninstall_failure_broadcasts(tmp_path, monkeypatch):
+    from host import module_lifecycle
+
+    async def scenario():
+        installed_dir = prepare(tmp_path / "user" / "installed-modules", ("late",)) / "late"
+        manifest_path = installed_dir / "talyx.module.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["python"] = {"requirements": ["dummy-req==1.0"]}
+
+        async with running(tmp_path, test_modules=()) as platform:
+            host = platform.host
+            # Pretend prepare_environment succeeds quickly while run_bounded_subprocess fails after stopped_early=True.
+            async def fake_prepare(item):
+                item.environment_problem = None
+                item.python = host.catalog.get("late").python
+
+            monkeypatch.setattr(host, "prepare_environment", fake_prepare)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            # 1) TimeoutError during contract generation after stop_module -> failed state + catalog_version bump
+            async def raise_timeout(*args, **kwargs):
+                raise TimeoutError("timed out")
+
+            monkeypatch.setattr(module_lifecycle, "run_bounded_subprocess", raise_timeout)
+            version_before = host.catalog_version
+            with pytest.raises(ContractError) as timed:
+                await host.reload("late")
+            assert timed.value.code == "unavailable"
+            state = host.module_state(host.catalog.get("late"))
+            assert state["enabled"] is True and state["state"] == "failed" and state["problem"]
+            assert host.catalog_version > version_before
+
+            # 2) CancelledError during contract generation after stop_module -> failed state + catalog_version bump
+            async def raise_cancel(*args, **kwargs):
+                raise asyncio.CancelledError
+
+            monkeypatch.setattr(module_lifecycle, "run_bounded_subprocess", raise_cancel)
+            version_before_cancel = host.catalog_version
+            with pytest.raises(asyncio.CancelledError):
+                await host.reload("late")
+            state_cancel = host.module_state(host.catalog.get("late"))
+            assert state_cancel["enabled"] is True and state_cancel["state"] == "failed" and state_cancel["problem"]
+            assert host.catalog_version > version_before_cancel
+
+            # 3) Host.uninstall failing during catalog.uninstall still broadcasts modules_changed()
+            def fail_uninstall(module_id: str) -> None:
+                raise ContractError("unavailable", "folder is locked")
+
+            monkeypatch.setattr(host.catalog, "uninstall", fail_uninstall)
+            version_before_uninstall = host.catalog_version
+            with pytest.raises(ContractError, match="folder is locked"):
+                await host.uninstall("late")
+            assert host.catalog_version > version_before_uninstall
+
+    run(scenario())

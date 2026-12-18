@@ -10,6 +10,7 @@ import functools
 import itertools
 import json
 import logging
+import os
 import secrets
 import shutil
 import sys
@@ -921,6 +922,11 @@ class Host:
     async def disable(self, module_id: str) -> dict:
         async with self._module_lock(module_id):
             item = self.catalog.get(module_id)
+            if item.source == "official":
+                raise ContractError(
+                    "permission_denied",
+                    t("{module_id} comes with TALYX and cannot be disabled.", module_id=module_id),
+                )
             dependents = self.catalog.dependents(module_id)
             if dependents:
                 raise ContractError("conflict", t("{value} cannot work without {module_id}", value=', '.join(dependents), module_id=module_id))
@@ -947,10 +953,14 @@ class Host:
             await process.stop()
             self.tasks.module_gone(module_id)
 
+    def _is_packaged_install(self) -> bool:
+        return bool(os.environ.get("TALYX_RELEASE_LAUNCHER")) or not (self.config.platform_root / "web/node_modules").is_dir()
+
     async def reload(self, module_id: str) -> dict:
         """Regenerate the contract from the code, then restart only this module; other modules keep running. The
         environment its manifest asks for now is prepared first, and the contract is generated in it: the code that
-        declares the module imports what the module runs with."""
+        declares the module imports what the module runs with. Packaged official modules skip contract regeneration
+        and reload directly from shipped declarations."""
         async with self._module_lock(module_id):
             if failed := self.catalog.skipped.get(module_id):
                 try:
@@ -969,6 +979,19 @@ class Host:
                                          environment_problem=None)
             self.catalog.check_dependencies(module_id, staged.manifest.get("requires", {}), require_enabled=item.enabled)
             stopped_early = False
+            skip_contract_gen = item.source == "official" and self._is_packaged_install()
+
+            def _mark_stopped_early_failed(problem: str) -> None:
+                if stopped_early and item.enabled:
+                    backend_entry = item.manifest.get("entries", {}).get("backend")
+                    if backend_entry:
+                        failed_proc = ModuleProcess(
+                            self.supervisor, item.id, item.directory, item.package, backend_entry, item.contract, staged.python
+                        )
+                        failed_proc.state, failed_proc.problem = "failed", problem
+                        self.supervisor.add(failed_proc)
+                    self.modules_changed()
+
             try:
                 if staged.manifest.get("python", {}).get("requirements"):
                     # Stop the running process first so Windows releases any loaded .pyd/.dll locks before uv installs.
@@ -978,27 +1001,22 @@ class Host:
                     await self.prepare_environment(staged)
                     if staged.environment_problem:
                         raise ContractError("invalid_module", staged.environment_problem)
-                done = await asyncio.create_subprocess_exec(
-                    staged.python, "-B", "-X", "utf8", str(self.config.platform_root / "scripts/contracts/generate.py"), "--module-dir",
-                    str(item.directory), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-                    env=self._child_env(item))
-                output, _ = await done.communicate()
-                if done.returncode != 0:
-                    raw = output.decode("utf-8", "replace")[-3000:].strip()
-                    lines = [line.strip() for line in raw.splitlines() if line.strip()]
-                    summary = lines[-1] if lines else "contract generation failed"
-                    raise ContractError("invalid_module", t("Its contract could not be generated: {summary}", summary=summary), {"output": raw})
+                if not skip_contract_gen:
+                    await module_lifecycle.run_contract_generator(
+                        staged.python,
+                        self.config.platform_root,
+                        item.directory,
+                        env=self._child_env(item),
+                    )
                 fresh = self.catalog.load(item.directory, item.source)
             except ContractError as exc:
-                if stopped_early and item.enabled:
-                    backend_entry = item.manifest.get("entries", {}).get("backend")
-                    if backend_entry:
-                        failed_proc = ModuleProcess(
-                            self.supervisor, item.id, item.directory, item.package, backend_entry, item.contract, staged.python
-                        )
-                        failed_proc.state, failed_proc.problem = "failed", exc.message
-                        self.supervisor.add(failed_proc)
-                    self.modules_changed()
+                _mark_stopped_early_failed(exc.message)
+                raise
+            except asyncio.CancelledError:
+                _mark_stopped_early_failed(t("Reload was cancelled"))
+                raise
+            except BaseException as exc:
+                _mark_stopped_early_failed(str(exc) or type(exc).__name__)
                 raise
             if not stopped_early:
                 await self.stop_module(module_id, "reload")
@@ -1009,7 +1027,6 @@ class Host:
             return self.module_state(fresh)
 
     def _child_env(self, item: catalog_module.Installed) -> dict:
-        import os
         root = self.config.platform_root
         return {**os.environ, "PYTHONPATH": os.pathsep.join([str(root), str(root / "sdk"),
                                                              str(item.directory.parents[item.package.count(".")])])}
@@ -1073,7 +1090,11 @@ class Host:
             if dependents:
                 raise ContractError("conflict", t("{value} cannot work without {module_id}", value=', '.join(dependents), module_id=module_id))
             await self.stop_module(module_id, "uninstall")
-            await asyncio.to_thread(self.catalog.uninstall, module_id)
+            try:
+                await asyncio.to_thread(self.catalog.uninstall, module_id)
+            except BaseException:
+                self.modules_changed()
+                raise
             self.module_sources.remove(module_id)
             self.modules_changed()
 

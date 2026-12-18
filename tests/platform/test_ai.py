@@ -144,7 +144,7 @@ def test_enabling_module_rechecks_its_guide_before_changing_state(tmp_path):
     from tests.platform.harness import prepare
 
     async def scenario():
-        root = prepare(tmp_path / "modules", ("echo",))
+        root = prepare(tmp_path / "user" / "installed-modules", ("echo",))
         manifest = root / "echo" / "talyx.module.json"
         declaration = json.loads(manifest.read_text(encoding="utf-8"))
         declaration["ai"] = {"guide":"ABOUT.md"}
@@ -152,7 +152,7 @@ def test_enabling_module_rechecks_its_guide_before_changing_state(tmp_path):
         guide = root / "echo" / "ABOUT.md"
         header = "---\nname: Echo\ndescription: Echo module\n---\n"
         guide.write_text(header + "short", encoding="utf-8")
-        async with running(tmp_path, ("echo",), official_root=root) as platform:
+        async with running(tmp_path, test_modules=()) as platform:
             await platform.host.disable("echo")
             guide.write_text(header + "字" * 2501, encoding="utf-8")
             with pytest.raises(ContractError, match="2500"):
@@ -554,7 +554,7 @@ def test_mcp_instructions_include_workspace_rules_and_enabled_module_guides_and_
     from tests.platform.harness import prepare
 
     async def scenario():
-        root = prepare(tmp_path / "modules", ("echo",))
+        root = prepare(tmp_path / "user" / "installed-modules", ("echo",))
         manifest = root / "echo" / "talyx.module.json"
         declaration = json.loads(manifest.read_text(encoding="utf-8"))
         declaration["ai"] = {
@@ -566,7 +566,7 @@ def test_mcp_instructions_include_workspace_rules_and_enabled_module_guides_and_
         (root / "echo" / "docs").mkdir()
         (root / "echo" / "docs" / "indicators.md").write_text("# Indicators\nGuide text", encoding="utf-8")
 
-        async with running(tmp_path, ("echo",), official_root=root) as platform:
+        async with running(tmp_path, test_modules=()) as platform:
             url = f"http://127.0.0.1:{platform.port}/mcp"
             async with streamablehttp_client(url) as (read, write, _), ClientSession(read, write) as session:
                 init = await session.initialize()

@@ -39,6 +39,7 @@ Type: filesandordirs; Name: "{app}\contracts"
 Type: filesandordirs; Name: "{app}\scripts"
 Type: filesandordirs; Name: "{app}\web"
 Type: filesandordirs; Name: "{app}\examples"
+Type: filesandordirs; Name: "{app}\docs"
 Type: filesandordirs; Name: "{app}\python"
 Type: filesandordirs; Name: "{app}\.venv"
 #endif
@@ -64,7 +65,7 @@ Filename: "{app}\.venv\Scripts\python.exe"; Parameters: "-B -X utf8 ""{app}\laun
 const
   // The program's folders, the dependencies inside them (left as they are) and the project's own entries in the
   // environment (replaced with the rest of the program); build.py names the last two.
-  ProgramFolders = 'host;kernel;modules;sdk;vocabulary;contracts;scripts;web;examples';
+  ProgramFolders = 'host;kernel;modules;sdk;vocabulary;contracts;scripts;web;examples;docs';
   Kept = '{#Kept}';
   Project = '{#Project}';
 

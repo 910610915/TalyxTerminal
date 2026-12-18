@@ -6,9 +6,9 @@ import asyncio
 import contextlib
 import logging
 import mimetypes
+import os
 import re
 import secrets
-import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -519,15 +519,40 @@ def run(host: Host, port: int, *, stop_on_stdin_close: bool = False) -> None:
     stdin_closed = False
 
     if stop_on_stdin_close:
-        def watch() -> None:
-            nonlocal stdin_closed
-            while sys.stdin.buffer.read(65536):
-                pass
-            stdin_closed = True
-            srv = active_server
-            if srv is not None:
-                srv.should_exit = True
-        threading.Thread(target=watch, name="desktop-stdin", daemon=True).start()
+        dup_fd: int | None = None
+        try:
+            dup_fd = os.dup(0)
+            os.set_inheritable(dup_fd, False)
+            devnull = os.open(os.devnull, os.O_RDONLY)
+            try:
+                os.dup2(devnull, 0)
+            finally:
+                os.close(devnull)
+        except OSError as exc:
+            log.warning("Cannot isolate desktop stdin (fd 0 unavailable: %s); skipping stdin watcher", exc)
+            if dup_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(dup_fd)
+                dup_fd = None
+        if dup_fd is not None:
+            def watch(fd: int = dup_fd) -> None:
+                nonlocal stdin_closed
+                try:
+                    while True:
+                        try:
+                            chunk = os.read(fd, 65536)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    stdin_closed = True
+                    srv = active_server
+                    if srv is not None:
+                        srv.should_exit = True
+            threading.Thread(target=watch, name="desktop-stdin", daemon=True).start()
 
     while True:
         active_host.config.port = port

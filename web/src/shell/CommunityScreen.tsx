@@ -13,20 +13,32 @@ type Half = "discover" | "installed";
 export default function CommunityScreen({ onOpenModule, initialFocus }: { onOpenModule: (id: string) => void; initialFocus: string | null }) {
   const [half, setHalf] = useState<Half>(initialFocus ? "installed" : "discover");
   const [focus, setFocus] = useState(initialFocus);
+  const [discoverReset, setDiscoverReset] = useState(0);
   const { modules, error, reload } = useModules();
+
+  const handleHalfChange = (next: Half) => {
+    if (next === "discover" && half === "discover") setDiscoverReset(count => count + 1);
+    setHalf(next);
+  };
 
   return <TxRoot className="cm-root">
     <TxToastProvider>
       <TxTooltipProvider>
         <div className="cm-shell">
           <header className="cm-head">
-            <Glass><TxSegmented label={t("Community")} value={half} onChange={setHalf} options={[
+            <Glass><TxSegmented label={t("Community")} value={half} onChange={handleHalfChange} options={[
               { value: "discover", label: t("Discover") },
               { value: "installed", label: t("Installed") },
             ]} /></Glass>
           </header>
           <div className="cm-body" hidden={half !== "discover"}>
-            <Discover modules={modules ?? []} onOpenOfficial={onOpenModule} onManage={id => { setFocus(id); setHalf("installed"); }} />
+            <Discover
+              modules={modules ?? []}
+              active={half === "discover"}
+              resetSignal={discoverReset}
+              onOpenOfficial={onOpenModule}
+              onManage={id => { setFocus(id); setHalf("installed"); }}
+            />
           </div>
           <div className="cm-body" hidden={half !== "installed"}>
             <Installed key={focus ?? ""} modules={modules} error={error} onChanged={reload} focus={focus} />

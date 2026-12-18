@@ -3,7 +3,6 @@
 import asyncio
 import mimetypes
 import shutil
-import subprocess
 import weakref
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -18,6 +17,7 @@ from deepagents.middleware.filesystem import (
 from langchain_core.messages import ToolMessage
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.jobs import spawn_detached
 from wcmatch import glob as wcglob
 
 ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024
@@ -170,7 +170,7 @@ class Files:
             target = implementations[0]
             return await ctx.call_extension("open_file", target["moduleId"], target["id"], "open",
                                             {"path": str(path)}, workspace=workspace)
-        await asyncio.to_thread(subprocess.Popen, ["explorer.exe", "/select,", str(path)])
+        await asyncio.to_thread(spawn_detached, ["explorer.exe", "/select,", str(path)])
         return {}
 
     async def mount(self, turn):

@@ -5,11 +5,13 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from talyx_sdk import ContractError
 from talyx_sdk.atomic import read_text_shared, write_text_atomic
 from talyx_sdk.i18n import t
+from talyx_sdk.jobs import spawn_detached
 
 PREFIX = "TALYX: "
 
@@ -69,5 +71,5 @@ def open_folder(root: Path):
     command = shutil.which("code")
     if command is None:
         raise ContractError("unavailable", t("VS Code's code command was not found. Install VS Code and enable 'Add to PATH', then retry."))
-    subprocess.Popen([command, str(root)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    spawn_detached([command, str(root)], **options)

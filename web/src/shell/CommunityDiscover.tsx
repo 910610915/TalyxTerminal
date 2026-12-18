@@ -27,7 +27,15 @@ export interface DiscoverActions {
   onManage: (id: string) => void;
 }
 
-export function Discover({ modules, ...actions }: DiscoverActions & { modules: ModuleEntry[] }) {
+function hasOpenOverlay(doc: Document): boolean {
+  return Boolean(doc.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], dialog[open], .tx-dialog, .tx-sheet, .tx-popover'));
+}
+
+export function Discover({ modules, active = true, resetSignal = 0, ...actions }: DiscoverActions & {
+  modules: ModuleEntry[];
+  active?: boolean;
+  resetSignal?: number;
+}) {
   const official = useMemo(() => modules.filter(item => item.official).sort((a, b) => a.name.localeCompare(b.name)), [modules]);
   const [section, setSection] = useState<Section>("all");
   const [opened, setOpened] = useState<string | null>(null);
@@ -37,6 +45,10 @@ export function Discover({ modules, ...actions }: DiscoverActions & { modules: M
   const typed = useRef(false);
   const search = (value: string) => { typed.current = true; setQuery(value); };
   const go = (next: Section) => { typed.current = false; setSection(next); setOpened(null); setQuery(""); };
+  // Clicking the already-selected Discover segment returns from a detail page to the list.
+  useEffect(() => {
+    if (resetSignal > 0) setOpened(null);
+  }, [resetSignal]);
   // Every change of page starts at the top.
   useEffect(() => { main.current?.scrollTo({ top: 0 }); }, [section, opened]);
 
@@ -45,6 +57,23 @@ export function Discover({ modules, ...actions }: DiscoverActions & { modules: M
     <TxIcon name={ICONS[value]} /><span>{titles()[value]}</span>{count !== undefined && <span className="cm-rail-count">{count}</span>}
   </TxButton>;
   const item = opened ? official.find(entry => entry.id === opened) ?? null : null;
+
+  // Esc exits an open detail page unless a dialog, menu, popover, or editable control owns the key.
+  useEffect(() => {
+    if (!active || !item) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.repeat) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (!main.current || main.current.getClientRects().length === 0) return;
+      if (hasOpenOverlay(document)) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
+      event.preventDefault();
+      setOpened(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [active, item]);
 
   return <div className="cm-discover">
     <nav className="cm-rail" aria-label={t("Sections")}>
@@ -55,7 +84,7 @@ export function Discover({ modules, ...actions }: DiscoverActions & { modules: M
       {railItem("forum")}
     </nav>
 
-    <div className="cm-main" ref={main}>
+    <div className="cm-main" ref={main} data-detail={item ? "true" : undefined}>
       {item
         ? <ModulePage key={item.id} item={item} back={query.trim() ? t("Results for “{query}”", { query: query.trim() }) : titles()[section]} onBack={() => setOpened(null)} {...actions} />
         : section === "all" && !query.trim()
@@ -186,7 +215,14 @@ function ModulePage({ item, back, onBack, onOpenOfficial, onManage }: DiscoverAc
     [t("Works with"), item.requires.length ? item.requires.join(", ") : t("Nothing else")],
   ];
   return <div className="cm-item-page">
-    <TxButton size="sm" variant="quiet" className="cm-back" onClick={onBack}><TxIcon name="arrow-left" />{back}</TxButton>
+    <div className="cm-back-bar">
+      <TxButton size="sm" variant="quiet" className="cm-back" onClick={onBack}>
+        <TxIcon name="arrow-left" />
+        <span className="cm-back-label">{t("Back")}</span>
+        <span className="cm-back-sep" aria-hidden="true">·</span>
+        <span className="cm-back-dest">{back}</span>
+      </TxButton>
+    </div>
     <Cover seed={item.id} module={item.id} size="banner"><span className="cm-cover-label">{t("Official")}</span></Cover>
     <header className="cm-item-head">
       <div className="cm-item-title">

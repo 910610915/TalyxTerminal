@@ -1551,30 +1551,30 @@ async def _test_inspect_import_does_not_skip_disabled_or_failed_module_validatio
         zip_path,
     )
 
-    # Case 1: Official module disabled at startup (no running process) while enabled in archive -> compatible=False
-    data_dir = tmp_path / "data_disabled"
-    user_dir = tmp_path / "user_disabled"
-    host_disabled = Host(
+    # Case 1: Official module stopped (no running process) while enabled in archive -> compatible=False
+    data_dir = tmp_path / "data_stopped"
+    user_dir = tmp_path / "user_stopped"
+    host_stopped = Host(
         HostConfig(data_dir=data_dir, user_dir=user_dir, official_root=official_root, secrets_store=MemorySecrets(), signal_port=0)
     )
-    host_disabled.catalog.disabled.add("dep_mod")
-    host_disabled.catalog.save_state()
-    await host_disabled.start()
+    await host_stopped.start()
     try:
-        await _wait_ready(host_disabled, "base_mod")
-        assert host_disabled.catalog.modules["dep_mod"].enabled is False
-        assert "dep_mod" not in host_disabled.supervisor.processes
+        await _wait_ready(host_stopped, "base_mod")
+        await _wait_ready(host_stopped, "dep_mod")
+        await host_stopped.stop_module("dep_mod", "test")
+        assert host_stopped.catalog.modules["dep_mod"].enabled is True
+        assert "dep_mod" not in host_stopped.supervisor.processes
 
-        preview = await host_disabled.migration.inspect_import(str(zip_path))
+        preview = await host_stopped.migration.inspect_import(str(zip_path))
         assert preview["compatible"] is False
         dep_preview = next(m for m in preview["modules"] if m["id"] == "dep_mod")
         assert dep_preview["warnings"]
-        assert any("disabled" in w.lower() for w in dep_preview["warnings"])
+        assert any("not running" in w.lower() for w in dep_preview["warnings"])
         with pytest.raises(ContractError) as exc:
-            await host_disabled.migration.apply_import(preview["stagingToken"])
+            await host_stopped.migration.apply_import(preview["stagingToken"])
         assert exc.value.code == "invalid_input"
     finally:
-        await host_disabled.close()
+        await host_stopped.close()
 
     # Case 2: Enabled module whose process failed to start -> compatible=False
     data_failed = tmp_path / "data_failed"

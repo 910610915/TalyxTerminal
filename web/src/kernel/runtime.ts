@@ -170,11 +170,11 @@ export class PlatformRuntime {
     this.language = read.values.language.value as Language;
     await this.refresh();
   }
-  /** Starts a module again: its process when that failed or it is disabled, then its frontend here. */
+  /** Starts a module again: its process when that failed, stopped, or is disabled, then its frontend here. */
   async retry(owner: string): Promise<void> {
     const definition = this.kernel.definitions.get(owner);
     if (definition && !definition.enabled) await this.platform["modules.enable"]({ id: owner });
-    else if (!definition || definition.state === "failed") await this.platform["modules.reload"]({ id: owner });
+    else if (!definition || definition.state === "failed" || definition.state === "stopped") await this.platform["modules.reload"]({ id: owner });
     if (this.kernel.modules.has(owner)) await this.kernel.disable(owner);
     this.loaded.delete(owner);
     await this.refresh();

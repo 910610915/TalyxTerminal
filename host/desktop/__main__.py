@@ -65,18 +65,23 @@ def main(on_ready=None):
             raise SystemExit(desktop.run(args.workspace_id, on_ready=on_ready))
         ui_url = args.ui_url
         if ui_url is None:
+            vite_bin = ROOT / "web/node_modules/vite/bin/vite.js"
             if (ROOT / "web/dist/index.html").is_file() and (
-                args.node is None or os.environ.get("TALYX_RELEASE_LAUNCHER")
+                args.node is None
+                or os.environ.get("TALYX_RELEASE_LAUNCHER")
+                or not vite_bin.is_file()
             ):
                 ui_url = f"http://127.0.0.1:{args.backend_port}/"
             else:
                 if args.node is None:
                     raise RuntimeError("Node.js is not installed")
+                if not vite_bin.is_file():
+                    raise RuntimeError(f"Development frontend entry not found: {vite_bin}")
                 ui_url = f"http://127.0.0.1:{args.frontend_port}/"
                 frontend = subprocess.Popen(
                     [
                         str(Path(args.node).resolve()),
-                        str(ROOT / "web/node_modules/vite/bin/vite.js"),
+                        str(vite_bin),
                         "--host",
                         "127.0.0.1",
                         "--port",

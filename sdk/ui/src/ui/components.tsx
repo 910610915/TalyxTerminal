@@ -682,7 +682,7 @@ export function TxMenu({ label, trigger, items, align = "start", preview = false
         onClick={() => { setOpen(false); cancelClose(); item.onSelect(); }}><MenuItemContent item={item} /></button>
     </Fragment>)}</PopoverPrimitive.Content></PopoverPrimitive.Portal>
   </PopoverPrimitive.Root>;
-  return <DropdownMenuPrimitive.Root open={open} modal={false} onOpenChange={value => { cancelClose(); setOpen(value); if (!value) pinned.current = false; }}>
+  return <DropdownMenuPrimitive.Root open={open} modal={false} onOpenChange={value => { cancelClose(); setOpen(value); if (!value) { pinned.current = false; openedByKeyboard.current = false; } }}>
     <MenuCatcher open={open} container={container} />
     <DropdownMenuPrimitive.Trigger
       ref={opener}
@@ -697,6 +697,7 @@ export function TxMenu({ label, trigger, items, align = "start", preview = false
         ref={content} className="tx-root tx-menu tx-glass" align={align} sideOffset={floatGap()} aria-label={label} aria-labelledby={undefined}
         onPointerEnter={cancelClose}
         onPointerLeave={closeLater}
+        onPointerMove={() => { openedByKeyboard.current = false; }}
         // Focus goes back to the button however the menu closed, a press outside included (Radix gives it back only when
         // nothing outside was touched), unless the chosen item moved it on (a dialog it opened has its field focused).
         onCloseAutoFocus={event => {
@@ -705,14 +706,16 @@ export function TxMenu({ label, trigger, items, align = "start", preview = false
           if (!active || active === document.body || content.current?.contains(active)) opener.current?.focus({ preventScroll: true });
         }}
         onFocus={event => {
-          // Radix focuses the menu on open and, when it was opened from the
-          // keyboard, moves on to the first row with its shadow-unaware
-          // helper. Taking that step here (and preventing Radix's) gives the
-          // same result inside a shadow root.
-          const first = menuRows(content.current)[0];
-          if (event.target !== event.currentTarget || !openedByKeyboard.current || !first) return;
+          // Radix focuses the menu on open and again when the pointer leaves an
+          // item (crossing separators, disabled rows, padding, or leaving the
+          // menu). Prevent Radix's shadow-unaware RovingFocusGroup entry helper
+          // every time, and only advance to the first row once when opened from
+          // the keyboard.
+          if (event.target !== event.currentTarget) return;
           event.preventDefault();
-          first.focus({ preventScroll: true });
+          if (!openedByKeyboard.current) return;
+          openedByKeyboard.current = false;
+          menuRows(content.current)[0]?.focus({ preventScroll: true });
         }}
         onKeyDown={event => { if (event.target === event.currentTarget) moveMenuFocus(event, -1); }}
       >
@@ -783,9 +786,13 @@ export function TxContextMenu({ open, onOpenChange, point, label, items }: TxCon
       <DropdownMenuPrimitive.Content ref={content} className="tx-root tx-menu tx-glass"
         aria-label={label} aria-labelledby={undefined} align="start" sideOffset={0}
         onFocus={event => {
-          if (event.target !== event.currentTarget) return;
-          const first = menuRows(content.current)[0];
-          if (first) { event.preventDefault(); first.focus({ preventScroll: true }); }
+          // Keep focus on the menu container on open and when Radix's
+          // onItemLeave returns focus to it (crossing separators, disabled
+          // rows, padding, or leaving the menu). Preventing Radix's
+          // RovingFocusGroup entry helper avoids both highlight jumps back to
+          // item 0 and its shadow-unaware focusFirst loop; keyboard navigation
+          // enters via moveMenuFocus below.
+          if (event.target === event.currentTarget) event.preventDefault();
         }}
         onKeyDown={event => { if (event.target === event.currentTarget) moveMenuFocus(event, -1); }}
         onCloseAutoFocus={event => {

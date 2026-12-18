@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { intlLocale, translator, TxButton, TxIconButton, type Json, type Platform, type Subscription } from "@talyx/sdk";
+import { TxButton, TxIconButton, type Json, type Platform, type Subscription } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
 import { t } from "./i18n";
 import type { PanelNavigation } from "./workspaceWindows";
@@ -234,12 +234,6 @@ export function nextExpiryDelayMs(state: BannerQueueState): number | null {
   return Number.isFinite(min) ? Math.max(0, min) : null;
 }
 
-function formatBannerTime(iso: string): string {
-  const parsed = Date.parse(iso);
-  if (!Number.isFinite(parsed)) return "";
-  return new Date(parsed).toLocaleTimeString(intlLocale(), { hour: "2-digit", minute: "2-digit" });
-}
-
 function createWindowGate(): ActiveBannerWindowGate {
   const windowId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
@@ -353,82 +347,87 @@ export function InAppNotificationBanner({ onNavigate }: { onNavigate: (target: P
 
   const visible = queue.expanded ? queue.items : queue.items.slice(0, 1);
   const extraCount = queue.items.length - 1;
+  const regionLabel = queue.expanded
+    ? t("{count} notifications", { count: queue.items.length })
+    : t("Notifications");
 
   return (
     <aside
       className="tx-root talyx-banner-stack"
       role="region"
-      aria-label={t("Notifications")}
+      aria-label={regionLabel}
       data-expanded={queue.expanded ? "true" : "false"}
       onMouseEnter={() => setQueue(current => setBannerHovered(current, true, Date.now()))}
       onMouseLeave={() => setQueue(current => setBannerHovered(current, false, Date.now()))}
     >
-      {queue.expanded && (
-        <div className="talyx-banner-bar tx-glass">
-          <span className="talyx-banner-count">{t("{count} notifications", { count: queue.items.length })}</span>
-          <div className="talyx-banner-bar-actions">
-            <TxButton size="sm" variant="quiet" onClick={() => setQueue(current => setBannerExpanded(current, false, Date.now()))}>
+      <div className="talyx-banner-surface tx-glass">
+        {queue.expanded && (
+          <div className="talyx-banner-head">
+            <TxButton
+              size="sm"
+              variant="quiet"
+              className="talyx-banner-action"
+              onClick={() => setQueue(current => setBannerExpanded(current, false, Date.now()))}
+            >
               {t("Collapse")}
             </TxButton>
-            <TxButton size="sm" variant="quiet" onClick={handleDismissAll}>
+            <TxButton
+              size="sm"
+              variant="quiet"
+              className="talyx-banner-action"
+              onClick={handleDismissAll}
+            >
               {t("Dismiss all")}
             </TxButton>
           </div>
+        )}
+        <div className="talyx-banner-list" data-scrollable={queue.expanded ? "true" : undefined}>
+          {visible.map(({ banner }, index) => {
+            const clickable = Boolean(banner.navigation);
+            const showMore = !queue.expanded && index === 0 && extraCount > 0;
+            const content = <>
+              <div className="talyx-banner-title" title={banner.title}>{banner.title}</div>
+              {banner.message && <div className="talyx-banner-message" title={banner.message}>{banner.message}</div>}
+            </>;
+            return (
+              <div
+                key={banner.id}
+                className="talyx-banner-item"
+                data-clickable={clickable ? "true" : undefined}
+                data-module={banner.module}
+              >
+                {clickable ? (
+                  <button type="button" className="talyx-banner-body" onClick={() => handleOpen(banner)}>
+                    {content}
+                  </button>
+                ) : (
+                  <div className="talyx-banner-body">{content}</div>
+                )}
+                <div className="talyx-banner-aside">
+                  {showMore && (
+                    <TxButton
+                      size="sm"
+                      variant="quiet"
+                      className="talyx-banner-more"
+                      aria-expanded={false}
+                      onClick={() => setQueue(current => setBannerExpanded(current, true, Date.now()))}
+                    >
+                      +{extraCount}
+                    </TxButton>
+                  )}
+                  <TxIconButton
+                    className="talyx-banner-close"
+                    size="sm"
+                    icon="close"
+                    label={t("Dismiss")}
+                    onClick={() => handleDismiss(banner.id)}
+                  />
+                </div>
+              </div>
+            );
+          })}
         </div>
-      )}
-      <div className="talyx-banner-list" data-scrollable={queue.expanded ? "true" : undefined}>
-        {visible.map(({ banner }) => {
-          const moduleLabel = translator(banner.module)(banner.moduleName);
-          const timeText = formatBannerTime(banner.createdAt);
-          const clickable = Boolean(banner.navigation);
-          const content = <>
-            <div className="talyx-banner-meta">
-              <span className="talyx-banner-module">{moduleLabel}</span>
-              {timeText && <span className="talyx-banner-time">{timeText}</span>}
-            </div>
-            <div className="talyx-banner-title" title={banner.title}>{banner.title}</div>
-            {banner.message && <div className="talyx-banner-message" title={banner.message}>{banner.message}</div>}
-          </>;
-          return (
-            <div
-              key={banner.id}
-              className="talyx-banner-card tx-glass"
-              data-clickable={clickable ? "true" : undefined}
-              data-module={banner.module}
-            >
-              {clickable ? (
-                <button type="button" className="talyx-banner-body" onClick={() => handleOpen(banner)}>
-                  {content}
-                </button>
-              ) : (
-                <div className="talyx-banner-body">{content}</div>
-              )}
-              <TxIconButton
-                className="talyx-banner-close"
-                size="sm"
-                icon="close"
-                label={t("Dismiss")}
-                onClick={() => handleDismiss(banner.id)}
-              />
-            </div>
-          );
-        })}
       </div>
-      {!queue.expanded && extraCount > 0 && (
-        <div className="talyx-banner-bar tx-glass">
-          <TxButton
-            size="sm"
-            variant="quiet"
-            aria-expanded={false}
-            onClick={() => setQueue(current => setBannerExpanded(current, true, Date.now()))}
-          >
-            +{extraCount}
-          </TxButton>
-          <TxButton size="sm" variant="quiet" onClick={handleDismissAll}>
-            {t("Dismiss all")}
-          </TxButton>
-        </div>
-      )}
     </aside>
   );
 }

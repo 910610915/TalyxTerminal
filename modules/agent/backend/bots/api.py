@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.jobs import spawn_detached
 
 from ..skills import SkillsService
 from .records import decode_rows, humanize_source, stamp
@@ -655,15 +656,14 @@ async def dispatch(bots, ws, operation, args):
     if operation == "experience_rollback":
         return await bots.experience.rollback(ws, args["id"], args.get("backupId"))
     if operation == "experience_open_folder":
-        import subprocess
         bot_def = bots.entry(ws, args["id"], "bot")
         exp_dir, _ = await bots.experience.resolve_dir(ws, bot_def)
         exp_dir.mkdir(parents=True, exist_ok=True)
         file_kind = args.get("file")
         target_path = exp_dir / f"{file_kind}.md" if file_kind in {"lessons", "ledger"} else exp_dir
         if target_path.is_file():
-            await asyncio.to_thread(subprocess.Popen, ["explorer.exe", "/select,", str(target_path)])
+            await asyncio.to_thread(spawn_detached, ["explorer.exe", "/select,", str(target_path)])
         else:
-            await asyncio.to_thread(subprocess.Popen, ["explorer.exe", str(exp_dir)])
+            await asyncio.to_thread(spawn_detached, ["explorer.exe", str(exp_dir)])
         return {}
     raise ContractError("invalid_input", t("Unknown bot operation"))

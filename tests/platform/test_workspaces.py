@@ -226,13 +226,13 @@ def test_delete_and_discard_clean_the_modules_and_preserve_the_bound_folder(tmp_
                 args = {"snapshotId": snapshot["snapshotId"], "expectedRevision": snapshot["revision"]}
             else:
                 action, args = "platform.workspace.close", {"workspaceId": ws}
-            await platform.call("platform.modules.disable", {"id": "chart"})
+            await platform.host.stop_module("chart", "test")
             with pytest.raises(ContractError, match="Start Chart") as refused:
                 await platform.call(action, args)
             assert refused.value.code == "unavailable" and platform.host.workspaces.is_open(ws)
             if saved:
                 assert (await platform.call("platform.workspace.load", {"snapshotId": args["snapshotId"]}))["name"] == "Delete trial"
-            await platform.call("platform.modules.enable", {"id": "chart"})
+            await platform.host.start_module(platform.host.catalog.get("chart"))
             await platform.ready("chart")
             await platform.call(action, args)
             assert not platform.host.workspaces.is_open(ws) and ws not in platform.host.workspaces.folders

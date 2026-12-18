@@ -137,6 +137,7 @@ export class ChartBinding {
   private pointerInside = false;
   private pointerCrosshairActive = false;
   private syncedCrosshair = false;
+  private badgeCursorOwned = false;
   /** Stream items only mark what changed; the engine is touched once per frame, never inside the stream's callback. */
   private pending = createPendingFeedBatch();
   private flushQueued = 0;
@@ -282,7 +283,11 @@ export class ChartBinding {
     if (toolChanged) this.controller?.arm(ui.tool);
     this.controller?.setOptions(this.drawingOptions());
     this.view?.setAlertEditing(ui.tool === null && !chartEntry(this.chartId)?.replay?.active);
-    if (ui.tool !== null) this.onLabelHover?.(null);
+    if (ui.tool !== null) {
+      this.badgeCursorOwned = false;
+      this.onLabelHover?.(null);
+      this.eventCallbacks?.onHover(null);
+    }
     if (this.document) this.orderFlow?.sync(this.document, ui.dom && this.activePane);
     if (hiddenChanged) this.showDrawings();
   }
@@ -445,6 +450,7 @@ export class ChartBinding {
     this.lastCoastRangeAt = 0;
     this.clickGesture = null;
     this.syncedCrosshair = false;
+    this.badgeCursorOwned = false;
     this.onLabelHover?.(null);
     if (this.pointerCrosshairActive) {
       this.pointerCrosshairActive = false;
@@ -611,11 +617,22 @@ export class ChartBinding {
       if (this.pointerInside) {
         setPricePointer(this.chartId, at && price !== null ? { y: at.y, price } : null);
       }
+      const drawingBusy = this.ui.tool !== null || Boolean(this.controller?.isInteracting());
       let badgeHit = false;
       if (this.eventCallbacks) {
-        const badge = at && this.pointerInside && at.paneIndex === view.pricePane ? this.eventMarks.badgeAt(at.x, at.y) : null;
+        const badge = !drawingBusy && at && this.pointerInside && at.paneIndex === view.pricePane
+          ? this.eventMarks.badgeAt(at.x, at.y)
+          : null;
         badgeHit = Boolean(badge);
-        if (!view.alertLineOwnsCursor()) this.element.style.cursor = badge ? "pointer" : "";
+        if (!view.alertLineOwnsCursor() && !drawingBusy) {
+          this.element.style.cursor = badge ? "pointer" : "";
+          this.badgeCursorOwned = Boolean(badge);
+        } else if (this.badgeCursorOwned) {
+          this.badgeCursorOwned = false;
+          if (!view.alertLineOwnsCursor() && this.ui.tool === null && this.element.style.cursor === "pointer") {
+            this.element.style.cursor = "";
+          }
+        }
         this.eventCallbacks.onHover(badge);
       }
       if (this.onLabelHover) {
@@ -624,8 +641,7 @@ export class ChartBinding {
           && at
           && this.pointerInside
           && !this.pointerPressed
-          && this.ui.tool === null
-          && !this.controller?.isInteracting()
+          && !drawingBusy
         ) {
           const paneId = view.paneIdAt(at.paneIndex);
           const matched = paneId ? this.series.hitLabel(at.paneIndex, at.x, at.y) : null;

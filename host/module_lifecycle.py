@@ -7,10 +7,12 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import sysconfig
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -18,6 +20,7 @@ from uuid import uuid4
 from talyx_sdk.atomic import write_json_atomic
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.jobs import spawn
 from talyx_sdk.uv import uv_environment
 
 from . import catalog as catalog_module
@@ -48,6 +51,103 @@ log = logging.getLogger("talyx.module_lifecycle")
 UPGRADE_READY_SECONDS = 30.0
 ENV_READY_MARKER = ".talyx-env-ready.json"
 MAX_LOG_CHARS_HARD_CAP = 16_000
+CONTRACT_GENERATE_TIMEOUT = 60.0
+UV_VENV_TIMEOUT = 60.0
+SYSCONFIG_PROBE_TIMEOUT = 30.0
+UV_PIP_INSTALL_TIMEOUT = 300.0
+_PURELIB_MARKER = "__TALYX_PURELIB__:"
+
+
+def resolve_uv_executable() -> str | None:
+    """Locate bundled uv beside the active interpreter first, falling back to PATH."""
+    bundled = Path(sys.executable).with_name("uv.exe" if sys.platform == "win32" else "uv")
+    if bundled.is_file():
+        return str(bundled)
+    return shutil.which("uv")
+
+
+async def run_bounded_subprocess(
+    args: Sequence[str],
+    *,
+    timeout: float,
+    env: dict[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> tuple[int, str]:
+    """Run a child process in its own Job Object with DEVNULL stdin, timeout, and full-tree cleanup."""
+    options: dict[str, Any] = {
+        "stdin": asyncio.subprocess.DEVNULL,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.STDOUT,
+        "env": env,
+        "cwd": str(cwd) if cwd is not None else None,
+    }
+    if sys.platform == "win32":
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW
+    proc, job = await spawn(args, **options)
+    try:
+        output_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        returncode = 0 if proc.returncode is None else proc.returncode
+        return returncode, output_bytes.decode("utf-8", "replace")
+    finally:
+        async def _reap_tree() -> None:
+            await job.ended()
+            if proc.returncode is None:
+                with contextlib.suppress(TimeoutError, OSError):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+        try:
+            job.terminate()
+            await finish_before_cancel(_reap_tree())
+        finally:
+            job.close()
+
+
+async def run_contract_generator(
+    python_exe: str,
+    platform_root: Path,
+    module_dir: Path,
+    *,
+    env: dict[str, str],
+) -> None:
+    """Run ``scripts/contracts/generate.py`` for ``module_dir`` in a bounded Job Object."""
+    try:
+        returncode, output = await run_bounded_subprocess(
+            [
+                python_exe,
+                "-B",
+                "-X",
+                "utf8",
+                str(platform_root / "scripts/contracts/generate.py"),
+                "--module-dir",
+                str(module_dir),
+            ],
+            timeout=CONTRACT_GENERATE_TIMEOUT,
+            env=env,
+            cwd=platform_root,
+        )
+    except TimeoutError as exc:
+        raise ContractError(
+            "unavailable",
+            t("Generating the contract timed out after {seconds} s.", seconds=int(CONTRACT_GENERATE_TIMEOUT)),
+        ) from exc
+    except OSError as exc:
+        raise ContractError(
+            "unavailable",
+            t("Could not run contract generator ({exc}).", exc=exc),
+        ) from exc
+    if returncode != 0:
+        raw = output[-3000:].strip()
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        summary = lines[-1] if lines else "contract generation failed"
+        raise ContractError(
+            "invalid_module",
+            t("Its contract could not be generated: {summary}", summary=summary),
+            {"output": raw},
+        )
+
+
+def _shared_site_packages() -> list[str]:
+    return list(dict.fromkeys(p for p in (sysconfig.get_path("purelib"), sysconfig.get_path("platlib")) if p))
 
 
 def _source_record_for_local(manifest: dict[str, Any]) -> SourceRecord:
@@ -65,7 +165,12 @@ def _environment_ready(folder: Path, python: Path, requirements: list[str]) -> b
         data = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return data.get("requirements") == list(requirements) and data.get("basePython") == sys.executable
+    return (
+        data.get("requirements") == list(requirements)
+        and data.get("basePython") == sys.executable
+        and data.get("pythonVersion") == sys.version
+        and data.get("shared") == _shared_site_packages()
+    )
 
 
 async def ensure_environment_for(host: Host, module_id: str, requirements: list[str]) -> tuple[Path, str | None]:
@@ -76,58 +181,125 @@ async def ensure_environment_for(host: Host, module_id: str, requirements: list[
         return python, None
     if folder.exists():
         await asyncio.to_thread(rmtree_with_retry, folder, ignore_errors=True)
-    uv_env = await asyncio.to_thread(uv_environment)
-    done = await asyncio.to_thread(
-        subprocess.run,
-        ["uv", "venv", "--python", sys.executable, str(folder)],
-        env=uv_env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if done.returncode != 0:
-        await asyncio.to_thread(rmtree_with_retry, folder, ignore_errors=True)
-        return python, f"Its Python environment could not be created:\n{done.stderr[-3000:]}"
+    uv_bin = resolve_uv_executable()
+    if uv_bin is None:
+        return python, "Its Python environment could not be created: uv was not found."
+    safe_cwd = folder.parent
     try:
-        found = await asyncio.to_thread(
-            subprocess.run,
-            [str(python), "-X", "utf8", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
-        )
-        shared = [sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
-        await asyncio.to_thread(
-            (Path(found.stdout.strip()) / "talyx-platform.pth").write_text,
-            "".join(f"import site; site.addsitedir({path!r})\n" for path in dict.fromkeys(shared)),
-            encoding="utf-8",
-        )
-    except (OSError, subprocess.CalledProcessError) as exc:
-        await asyncio.to_thread(rmtree_with_retry, folder, ignore_errors=True)
-        return python, f"Its Python environment could not be configured:\n{exc}"
-    done = await asyncio.to_thread(
-        subprocess.run,
-        ["uv", "pip", "install", "--python", str(python), *requirements],
-        env=uv_env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if done.returncode != 0:
-        await asyncio.to_thread(rmtree_with_retry, folder, ignore_errors=True)
-        return python, (
-            "Its packages could not be installed (" + ", ".join(requirements) + "):\n" + done.stderr[-3000:]
-        )
-    await asyncio.to_thread(
-        write_json_atomic,
-        folder / ENV_READY_MARKER,
-        {"requirements": list(requirements), "basePython": sys.executable},
-    )
-    return python, None
+        await asyncio.to_thread(safe_cwd.mkdir, parents=True, exist_ok=True)
+    except OSError as exc:
+        return python, f"Its Python environment could not be created:\n{exc}"
+    uv_env = await asyncio.to_thread(uv_environment)
+    ready = False
+    try:
+        try:
+            code, output = await run_bounded_subprocess(
+                [
+                    uv_bin,
+                    "--no-config",
+                    "venv",
+                    "--no-project",
+                    "--link-mode",
+                    "copy",
+                    "--python",
+                    sys.executable,
+                    str(folder),
+                ],
+                timeout=UV_VENV_TIMEOUT,
+                env=uv_env,
+                cwd=safe_cwd,
+            )
+        except TimeoutError:
+            return python, f"Its Python environment could not be created: timed out after {int(UV_VENV_TIMEOUT)} s."
+        except OSError as exc:
+            return python, f"Its Python environment could not be created:\n{exc}"
+        if code != 0:
+            return python, f"Its Python environment could not be created:\n{output[-3000:]}"
+
+        try:
+            code, output = await run_bounded_subprocess(
+                [
+                    str(python),
+                    "-B",
+                    "-X",
+                    "utf8",
+                    "-c",
+                    f"import sysconfig; print({_PURELIB_MARKER!r} + sysconfig.get_path('purelib'))",
+                ],
+                timeout=SYSCONFIG_PROBE_TIMEOUT,
+                cwd=safe_cwd,
+            )
+            if code != 0:
+                return python, f"Its Python environment could not be configured:\n{output[-3000:]}"
+            purelib_line = next(
+                (
+                    line.removeprefix(_PURELIB_MARKER).strip()
+                    for line in reversed(output.splitlines())
+                    if line.startswith(_PURELIB_MARKER)
+                ),
+                "",
+            )
+            if not purelib_line:
+                return python, f"Its Python environment could not be configured:\n{output[-3000:]}"
+            shared = _shared_site_packages()
+            await asyncio.to_thread(
+                (Path(purelib_line) / "talyx-platform.pth").write_text,
+                "".join(f"import site; site.addsitedir({path!r})\n" for path in shared),
+                encoding="utf-8",
+            )
+        except TimeoutError:
+            return python, f"Its Python environment could not be configured: timed out after {int(SYSCONFIG_PROBE_TIMEOUT)} s."
+        except OSError as exc:
+            return python, f"Its Python environment could not be configured:\n{exc}"
+
+        try:
+            code, output = await run_bounded_subprocess(
+                [
+                    uv_bin,
+                    "--no-config",
+                    "pip",
+                    "install",
+                    "--link-mode",
+                    "copy",
+                    "--python",
+                    str(python),
+                    *requirements,
+                ],
+                timeout=UV_PIP_INSTALL_TIMEOUT,
+                env=uv_env,
+                cwd=safe_cwd,
+            )
+        except TimeoutError:
+            return python, (
+                "Its packages could not be installed ("
+                + ", ".join(requirements)
+                + f"): timed out after {int(UV_PIP_INSTALL_TIMEOUT)} s."
+            )
+        except OSError as exc:
+            return python, "Its packages could not be installed (" + ", ".join(requirements) + f"):\n{exc}"
+        if code != 0:
+            return python, (
+                "Its packages could not be installed (" + ", ".join(requirements) + "):\n" + output[-3000:]
+            )
+
+        try:
+            await asyncio.to_thread(
+                write_json_atomic,
+                folder / ENV_READY_MARKER,
+                {
+                    "requirements": list(requirements),
+                    "basePython": sys.executable,
+                    "pythonVersion": sys.version,
+                    "shared": shared,
+                },
+            )
+        except OSError as exc:
+            return python, f"Its Python environment could not be configured:\n{exc}"
+        ready = True
+        return python, None
+    finally:
+        if not ready and folder.exists():
+            await finish_before_cancel(asyncio.to_thread(rmtree_with_retry, folder, ignore_errors=True))
 
 
 async def generate_contract_for_dir(
@@ -136,6 +308,7 @@ async def generate_contract_for_dir(
     *,
     python_override: str | None = None,
     module_id: str | None = None,
+    locked: bool = False,
 ) -> dict[str, Any]:
     """Generate ``public/contract.json`` (and Python client) using the target module's own Python environment."""
     resolved = directory.expanduser().resolve()
@@ -149,93 +322,81 @@ async def generate_contract_for_dir(
               id=manifest["id"]),
         )
     mid = module_id or manifest["id"]
-    requirements = list(manifest.get("python", {}).get("requirements") or [])
-    if python_override is not None:
-        python_exe = python_override
-    elif requirements:
-        python_path, problem = await ensure_environment_for(host, mid, requirements)
-        if problem:
-            raise ContractError("invalid_module", problem)
-        python_exe = str(python_path)
-    else:
-        python_exe = sys.executable
+    lock_cm = contextlib.nullcontext() if locked else host._module_lock(mid)
+    async with lock_cm:
+        requirements = list(manifest.get("python", {}).get("requirements") or [])
+        if python_override is not None:
+            python_exe = python_override
+        elif requirements:
+            python_path, problem = await ensure_environment_for(host, mid, requirements)
+            if problem:
+                raise ContractError("invalid_module", problem)
+            python_exe = str(python_path)
+        else:
+            python_exe = sys.executable
 
-    # scripts/contracts/generate.py:module_at() imports ``<dir.name>.<backend>``.
-    # When a project folder has a different name (e.g. a GitHub repo clone), run in a temporary
-    # two-layer ``<id>`` folder and copy the generated ``public/`` outputs back cleanly.
-    temp_stage: Path | None = None
-    run_dir = resolved
-    official_root = host.config.official_root.resolve()
-    if resolved.parent != official_root and resolved.name != manifest["id"]:
-        staged = await asyncio.to_thread(
-            stage_to_two_layer,
-            host.catalog.installed_root,
-            source_path=resolved,
-            source_record=_source_record_for_local(manifest),
-            source_display=str(resolved),
-        )
-        temp_stage = staged.stage_container
-        run_dir = staged.module_dir
-
-    try:
-        root = host.config.platform_root
-        import_parent = root if run_dir.parent == official_root else run_dir.parent
-        env = {
-            **os.environ,
-            "PYTHONPATH": os.pathsep.join([str(root), str(root / "sdk"), str(import_parent)]),
-        }
-        proc = await asyncio.create_subprocess_exec(
-            python_exe,
-            "-B",
-            "-X",
-            "utf8",
-            str(root / "scripts/contracts/generate.py"),
-            "--module-dir",
-            str(run_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=env,
-        )
-        output, _ = await proc.communicate()
-        if proc.returncode != 0:
-            raw = output.decode("utf-8", "replace")[-3000:].strip()
-            lines = [line.strip() for line in raw.splitlines() if line.strip()]
-            summary = lines[-1] if lines else "contract generation failed"
-            raise ContractError(
-                "invalid_module",
-                t("Its contract could not be generated: {summary}", summary=summary),
-                {"output": raw},
+        # scripts/contracts/generate.py:module_at() imports ``<dir.name>.<backend>``.
+        # When a project folder has a different name (e.g. a GitHub repo clone), run in a temporary
+        # two-layer ``<id>`` folder and copy the generated ``public/`` outputs back cleanly.
+        temp_stage: Path | None = None
+        run_dir = resolved
+        official_root = host.config.official_root.resolve()
+        if resolved.parent != official_root and resolved.name != manifest["id"]:
+            staged = await asyncio.to_thread(
+                stage_to_two_layer,
+                host.catalog.installed_root,
+                source_path=resolved,
+                source_record=_source_record_for_local(manifest),
+                source_display=str(resolved),
             )
-        if temp_stage is not None:
-            for rel in (Path("public") / "contract.json", Path("public") / "python" / "client.py"):
-                src_file = run_dir / rel
-                if src_file.is_file():
-                    dst_file = resolved / rel
-                    dst_file.parent.mkdir(parents=True, exist_ok=True)
-                    await asyncio.to_thread(dst_file.write_bytes, src_file.read_bytes())
-        contract_path = resolved / "public" / "contract.json"
+            temp_stage = staged.stage_container
+            run_dir = staged.module_dir
+
         try:
-            contract = json.loads(contract_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ContractError(
-                "invalid_module",
-                t("{id}: the contract cannot be read ({exc})", id=manifest["id"], exc=exc),
-            ) from exc
-        if contract.get("module") != manifest["id"]:
-            raise ContractError(
-                "invalid_module",
-                t("{id}: the contract belongs to {value}", id=manifest["id"], value=contract.get("module")),
-            )
-        return {
-            "moduleId": manifest["id"],
-            "contractPath": str(contract_path),
-            "actions": len(contract.get("actions", {})),
-            "streams": len(contract.get("streams", {})),
-            "events": len(contract.get("events", {})),
-        }
-    finally:
-        if temp_stage is not None:
-            await asyncio.to_thread(rmtree_with_retry, temp_stage, ignore_errors=True)
+            root = host.config.platform_root
+            import_parent = root if run_dir.parent == official_root else run_dir.parent
+            env = {
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join([str(root), str(root / "sdk"), str(import_parent)]),
+            }
+            await run_contract_generator(python_exe, root, run_dir, env=env)
+            if temp_stage is not None:
+                try:
+                    for rel in (Path("public") / "contract.json", Path("public") / "python" / "client.py"):
+                        src_file = run_dir / rel
+                        if src_file.is_file():
+                            dst_file = resolved / rel
+                            await asyncio.to_thread(dst_file.parent.mkdir, parents=True, exist_ok=True)
+                            data = await asyncio.to_thread(src_file.read_bytes)
+                            await asyncio.to_thread(dst_file.write_bytes, data)
+                except OSError as exc:
+                    raise ContractError(
+                        "unavailable",
+                        t("{id}: could not write generated contract files ({exc})", id=manifest["id"], exc=exc),
+                    ) from exc
+            contract_path = resolved / "public" / "contract.json"
+            try:
+                contract = json.loads(contract_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ContractError(
+                    "invalid_module",
+                    t("{id}: the contract cannot be read ({exc})", id=manifest["id"], exc=exc),
+                ) from exc
+            if contract.get("module") != manifest["id"]:
+                raise ContractError(
+                    "invalid_module",
+                    t("{id}: the contract belongs to {value}", id=manifest["id"], value=contract.get("module")),
+                )
+            return {
+                "moduleId": manifest["id"],
+                "contractPath": str(contract_path),
+                "actions": len(contract.get("actions", {})),
+                "streams": len(contract.get("streams", {})),
+                "events": len(contract.get("events", {})),
+            }
+        finally:
+            if temp_stage is not None:
+                await finish_before_cancel(asyncio.to_thread(rmtree_with_retry, temp_stage, ignore_errors=True))
 
 
 async def _stage_from_source(host: Host, source: str, *, allow_remote: bool) -> StagedPackage:
@@ -407,65 +568,77 @@ async def install_module(
             manifest = await asyncio.to_thread(catalog_module.read_manifest, source_path)
             module_id = manifest["id"]
             async with host._module_lock(module_id):
-                if module_id in host.catalog.modules:
-                    existing = host.catalog.modules[module_id]
-                    if existing.source == "official":
-                        raise ContractError("permission_denied", t("{module_id} comes with TALYX and cannot be replaced by an external package.", module_id=module_id))
-                    raise ContractError("conflict", t("{id} is already installed; uninstall it first", id=module_id))
-                if module_id != source_path.name:
-                    raise ContractError("invalid_module", t("The folder of module {id} must be named {id}", id=module_id))
-                _validate_manifest_basics(host, manifest, source_path)
-                host.catalog.check_dependencies(module_id, manifest.get("requires", {}), require_enabled=True)
-                if not (source_path / "public" / "contract.json").is_file():
-                    await generate_contract_for_dir(host, source_path, module_id=module_id)
-                item = await asyncio.to_thread(host.catalog.load, source_path, "installed", manifest=manifest)
-                host.catalog.register(item)
-                host.module_sources.set(module_id, _source_record_for_local(manifest))
-                await host.start_module(item)
-                host.modules_changed()
-                return host.module_state(item)
+                created_env: Path | None = None
+                try:
+                    if module_id in host.catalog.modules:
+                        existing = host.catalog.modules[module_id]
+                        if existing.source == "official":
+                            raise ContractError("permission_denied", t("{module_id} comes with TALYX and cannot be replaced by an external package.", module_id=module_id))
+                        raise ContractError("conflict", t("{id} is already installed; uninstall it first", id=module_id))
+                    if module_id != source_path.name:
+                        raise ContractError("invalid_module", t("The folder of module {id} must be named {id}", id=module_id))
+                    _validate_manifest_basics(host, manifest, source_path)
+                    host.catalog.check_dependencies(module_id, manifest.get("requires", {}), require_enabled=True)
+                    reqs = list(manifest.get("python", {}).get("requirements") or [])
+                    if not (source_path / "public" / "contract.json").is_file():
+                        env_dir = host.catalog.environment_folder(module_id, reqs) if reqs else None
+                        if env_dir is not None and not env_dir.exists():
+                            created_env = env_dir
+                        await generate_contract_for_dir(host, source_path, module_id=module_id, locked=True)
+                    item = await asyncio.to_thread(host.catalog.load, source_path, "installed", manifest=manifest)
+                    host.catalog.register(item)
+                    host.module_sources.set(module_id, _source_record_for_local(manifest))
+                    created_env = None  # env is now owned by the installed module
+                    await host.start_module(item)
+                    host.modules_changed()
+                    return host.module_state(item)
+                except BaseException:
+                    if created_env is not None:
+                        await finish_before_cancel(asyncio.to_thread(rmtree_with_retry, created_env, ignore_errors=True))
+                    raise
 
     pkg = await _acquire_staged_package(host, path=path, staging_token=staging_token, source_kind=source_kind)
 
     module_id = pkg.manifest["id"]
-    created_env: Path | None = None
     try:
         async with host._module_lock(module_id):
-            existing = host.catalog.modules.get(module_id)
-            if existing is not None:
-                if existing.source == "official":
-                    raise ContractError("permission_denied", t("{module_id} comes with TALYX and cannot be replaced by an external package.", module_id=module_id))
-                raise ContractError("conflict", t("{id} is already installed; uninstall it first", id=module_id))
-            _validate_manifest_basics(host, pkg.manifest, pkg.module_dir)
-            host.catalog.check_dependencies(module_id, pkg.manifest.get("requires", {}), require_enabled=True)
-            reqs = list(pkg.manifest.get("python", {}).get("requirements") or [])
-            if not (pkg.module_dir / "public" / "contract.json").is_file():
-                env_dir = host.catalog.environment_folder(module_id, reqs) if reqs else None
-                if env_dir is not None and not env_dir.exists():
-                    created_env = env_dir
-                await generate_contract_for_dir(host, pkg.module_dir, module_id=module_id)
-            item = await asyncio.to_thread(host.catalog.load, pkg.module_dir, "installed", manifest=pkg.manifest)
-            target = host.catalog.installed_root / module_id
-            skipped_key = f"installed:{target.name}"
-            if target.exists() and skipped_key in host.catalog.skipped:
-                await asyncio.to_thread(catalog_module.remove_code, target, host.catalog.skipped[skipped_key].name)
-                host.catalog.skipped.pop(skipped_key, None)
-            elif target.exists():
-                raise ContractError("conflict", t("{id} is already installed; uninstall it first", id=module_id))
-            await asyncio.to_thread(rename_with_retry, pkg.module_dir, target)
-            item.directory = target
-            host.catalog.register(item)
-            host.module_sources.set(module_id, pkg.source_record)
-            created_env = None  # env is now owned by the installed module
-            await host.start_module(item)
-            host.modules_changed()
-            return host.module_state(item)
-    except BaseException:
-        if created_env is not None:
-            await asyncio.to_thread(rmtree_with_retry, created_env, ignore_errors=True)
-        raise
+            created_env = None
+            try:
+                existing = host.catalog.modules.get(module_id)
+                if existing is not None:
+                    if existing.source == "official":
+                        raise ContractError("permission_denied", t("{module_id} comes with TALYX and cannot be replaced by an external package.", module_id=module_id))
+                    raise ContractError("conflict", t("{id} is already installed; uninstall it first", id=module_id))
+                _validate_manifest_basics(host, pkg.manifest, pkg.module_dir)
+                host.catalog.check_dependencies(module_id, pkg.manifest.get("requires", {}), require_enabled=True)
+                reqs = list(pkg.manifest.get("python", {}).get("requirements") or [])
+                if not (pkg.module_dir / "public" / "contract.json").is_file():
+                    env_dir = host.catalog.environment_folder(module_id, reqs) if reqs else None
+                    if env_dir is not None and not env_dir.exists():
+                        created_env = env_dir
+                    await generate_contract_for_dir(host, pkg.module_dir, module_id=module_id, locked=True)
+                item = await asyncio.to_thread(host.catalog.load, pkg.module_dir, "installed", manifest=pkg.manifest)
+                target = host.catalog.installed_root / module_id
+                skipped_key = f"installed:{target.name}"
+                if target.exists() and skipped_key in host.catalog.skipped:
+                    await asyncio.to_thread(catalog_module.remove_code, target, host.catalog.skipped[skipped_key].name)
+                    host.catalog.skipped.pop(skipped_key, None)
+                elif target.exists():
+                    raise ContractError("conflict", t("{id} is already installed; uninstall it first", id=module_id))
+                await asyncio.to_thread(rename_with_retry, pkg.module_dir, target)
+                item.directory = target
+                host.catalog.register(item)
+                host.module_sources.set(module_id, pkg.source_record)
+                created_env = None  # env is now owned by the installed module
+                await host.start_module(item)
+                host.modules_changed()
+                return host.module_state(item)
+            except BaseException:
+                if created_env is not None:
+                    await finish_before_cancel(asyncio.to_thread(rmtree_with_retry, created_env, ignore_errors=True))
+                raise
     finally:
-        await asyncio.to_thread(rmtree_with_retry, pkg.stage_container, ignore_errors=True)
+        await finish_before_cancel(asyncio.to_thread(rmtree_with_retry, pkg.stage_container, ignore_errors=True))
 
 
 async def upgrade_module(
@@ -483,7 +656,6 @@ async def upgrade_module(
     pkg = await _acquire_staged_package(host, path=path, staging_token=staging_token, source_kind=source_kind)
 
     module_id = pkg.manifest["id"]
-    created_new_env: Path | None = None
     try:
         if expected_id is not None and expected_id != module_id:
             raise ContractError(
@@ -491,173 +663,177 @@ async def upgrade_module(
                 t("Package module id {actual} does not match target module {expected}.", actual=module_id, expected=expected_id),
             )
         async with host._module_lock(module_id):
-            existing = host.catalog.modules.get(module_id)
-            if existing is None:
-                raise ContractError("not_found", t("No module {module_id} is installed", module_id=module_id))
-            if existing.source != "installed":
-                raise ContractError("permission_denied", t("{module_id} comes with TALYX and cannot be replaced by an external package.", module_id=module_id))
-            old_version = existing.manifest["version"]
-            new_version = pkg.manifest["version"]
-            if compare_versions(new_version, old_version) < 0 and not allow_downgrade:
-                raise ContractError(
-                    "conflict",
-                    t("Version {new} is older than installed {old}; confirm downgrade to proceed.", new=new_version, old=old_version),
-                )
-            _validate_manifest_basics(host, pkg.manifest, pkg.module_dir)
-            host.catalog.check_dependencies(module_id, pkg.manifest.get("requires", {}), require_enabled=existing.enabled)
-
-            # Step 1: Prepare new version-addressed venv and contract BEFORE stopping the running old module.
-            old_reqs = list(existing.manifest.get("python", {}).get("requirements") or [])
-            new_reqs = list(pkg.manifest.get("python", {}).get("requirements") or [])
-            old_env_dir = host.catalog.environment_folder(module_id, old_reqs) if old_reqs else None
-            new_env_dir = host.catalog.environment_folder(module_id, new_reqs) if new_reqs else None
-            new_python = sys.executable
-            if new_reqs:
-                assert new_env_dir is not None
-                was_absent = not new_env_dir.exists()
-                python_path, env_problem = await ensure_environment_for(host, module_id, new_reqs)
-                if env_problem:
-                    raise ContractError("invalid_module", env_problem)
-                if was_absent and (old_env_dir is None or new_env_dir.resolve() != old_env_dir.resolve()):
-                    created_new_env = new_env_dir
-                new_python = str(python_path)
-            if not (pkg.module_dir / "public" / "contract.json").is_file():
-                await generate_contract_for_dir(host, pkg.module_dir, python_override=new_python, module_id=module_id)
-            # Validate staged contract & metadata before stopping the old process.
-            await asyncio.to_thread(host.catalog.load, pkg.module_dir, "installed", manifest=pkg.manifest)
-
-            # Step 2: Stop old module cleanly (respects window onBeforeStop guards).
-            was_enabled = existing.enabled
-            if was_enabled:
-                await host.stop_module(module_id, "upgrade")
-
-            # Step 3: Same-volume atomic directory swap with Windows lock retries.
-            target_dir = host.catalog.installed_root / module_id
-            backup_dir = host.catalog.installed_root / f".backup-{module_id}-{uuid4().hex}"
-
-            async def _rollback(reason_text: str, *, restart: bool = True) -> None:
-                log.warning("Upgrade of %s to %s failed (%s); rolling back to %s", module_id, new_version, reason_text, old_version)
-                failed_proc = host.supervisor.processes.pop(module_id, None)
-                if failed_proc is not None:
-                    with contextlib.suppress(Exception):
-                        await failed_proc.stop()
-                failed_dir = host.catalog.installed_root / f".stage-failed-{uuid4().hex}"
-                if target_dir.exists():
-                    await asyncio.to_thread(rename_with_retry, target_dir, failed_dir)
-                if backup_dir.exists():
-                    await asyncio.to_thread(rename_with_retry, backup_dir, target_dir)
-                restored = await asyncio.to_thread(host.catalog.load, target_dir, "installed", manifest=existing.manifest)
-                restored.enabled = was_enabled
-                host.catalog.modules[module_id] = restored
-                if failed_dir.exists():
-                    await asyncio.to_thread(rmtree_with_retry, failed_dir, ignore_errors=True)
-                if restart and was_enabled:
-                    restored_proc = await host.start_module(restored)
-                    await _wait_process_ready(restored_proc, timeout=15.0)
-                host.modules_changed()
-
-            async def _swap_backup_in() -> None:
-                await asyncio.to_thread(rename_with_retry, target_dir, backup_dir)
-
-            async def _swap_new_in() -> None:
-                await asyncio.to_thread(rename_with_retry, pkg.module_dir, target_dir)
-
+            created_new_env: Path | None = None
             try:
-                try:
-                    await finish_before_cancel(_swap_backup_in())
-                except OSError as exc:
-                    if was_enabled and not getattr(host, "_closing", False):
-                        await host.start_module(existing)
-                        host.modules_changed()
+                existing = host.catalog.modules.get(module_id)
+                if existing is None:
+                    raise ContractError("not_found", t("No module {module_id} is installed", module_id=module_id))
+                if existing.source != "installed":
+                    raise ContractError("permission_denied", t("{module_id} comes with TALYX and cannot be replaced by an external package.", module_id=module_id))
+                old_version = existing.manifest["version"]
+                new_version = pkg.manifest["version"]
+                if compare_versions(new_version, old_version) < 0 and not allow_downgrade:
                     raise ContractError(
-                        "unavailable",
-                        t("Could not replace {name} because its folder is in use ({exc}). Close programs using it and try again.",
-                          name=existing.manifest["name"], exc=exc),
-                    ) from exc
-
-                try:
-                    await finish_before_cancel(_swap_new_in())
-                except OSError as exc:
-                    await finish_before_cancel(
-                        _rollback(str(exc), restart=was_enabled and not getattr(host, "_closing", False))
+                        "conflict",
+                        t("Version {new} is older than installed {old}; confirm downgrade to proceed.", new=new_version, old=old_version),
                     )
-                    raise ContractError(
-                        "unavailable",
-                        t("Could not move the upgraded files of {name} into place ({exc}); restored previous version.",
-                          name=existing.manifest["name"], exc=exc),
-                    ) from exc
-            except asyncio.CancelledError:
-                should_restart = was_enabled and not getattr(host, "_closing", False)
-                if backup_dir.exists() or not target_dir.exists():
-                    with contextlib.suppress(Exception):
-                        await finish_before_cancel(_rollback("upgrade cancelled", restart=should_restart))
-                elif should_restart:
-                    with contextlib.suppress(Exception):
-                        await finish_before_cancel(host.start_module(existing))
-                        host.modules_changed()
-                raise
+                _validate_manifest_basics(host, pkg.manifest, pkg.module_dir)
+                host.catalog.check_dependencies(module_id, pkg.manifest.get("requires", {}), require_enabled=existing.enabled)
 
-            # Step 4: Load new version (preserving enabled/disabled state) and verify startup if enabled.
-            try:
-                new_item = await asyncio.to_thread(host.catalog.load, target_dir, "installed", manifest=pkg.manifest)
-                new_item.enabled = was_enabled
-                host.catalog.modules[module_id] = new_item
+                # Step 1: Prepare new version-addressed venv and contract BEFORE stopping the running old module.
+                old_reqs = list(existing.manifest.get("python", {}).get("requirements") or [])
+                new_reqs = list(pkg.manifest.get("python", {}).get("requirements") or [])
+                old_env_dir = host.catalog.environment_folder(module_id, old_reqs) if old_reqs else None
+                new_env_dir = host.catalog.environment_folder(module_id, new_reqs) if new_reqs else None
+                new_python = sys.executable
+                if new_reqs:
+                    assert new_env_dir is not None
+                    was_absent = not new_env_dir.exists()
+                    if was_absent and (old_env_dir is None or new_env_dir.resolve() != old_env_dir.resolve()):
+                        created_new_env = new_env_dir
+                    python_path, env_problem = await ensure_environment_for(host, module_id, new_reqs)
+                    if env_problem:
+                        raise ContractError("invalid_module", env_problem)
+                    new_python = str(python_path)
+                if not (pkg.module_dir / "public" / "contract.json").is_file():
+                    await generate_contract_for_dir(
+                        host, pkg.module_dir, python_override=new_python, module_id=module_id, locked=True
+                    )
+                # Validate staged contract & metadata before stopping the old process.
+                await asyncio.to_thread(host.catalog.load, pkg.module_dir, "installed", manifest=pkg.manifest)
+
+                # Step 2: Stop old module cleanly (respects window onBeforeStop guards).
+                was_enabled = existing.enabled
                 if was_enabled:
-                    process = await host.start_module(new_item)
-                    ok, reason = await _wait_process_ready(process, timeout=UPGRADE_READY_SECONDS)
-                    if not ok:
-                        await finish_before_cancel(_rollback(reason or "startup failed"))
+                    await host.stop_module(module_id, "upgrade")
+
+                # Step 3: Same-volume atomic directory swap with Windows lock retries.
+                target_dir = host.catalog.installed_root / module_id
+                backup_dir = host.catalog.installed_root / f".backup-{module_id}-{uuid4().hex}"
+
+                async def _rollback(reason_text: str, *, restart: bool = True) -> None:
+                    log.warning("Upgrade of %s to %s failed (%s); rolling back to %s", module_id, new_version, reason_text, old_version)
+                    failed_proc = host.supervisor.processes.pop(module_id, None)
+                    if failed_proc is not None:
+                        with contextlib.suppress(Exception):
+                            await failed_proc.stop()
+                    failed_dir = host.catalog.installed_root / f".stage-failed-{uuid4().hex}"
+                    if target_dir.exists():
+                        await asyncio.to_thread(rename_with_retry, target_dir, failed_dir)
+                    if backup_dir.exists():
+                        await asyncio.to_thread(rename_with_retry, backup_dir, target_dir)
+                    restored = await asyncio.to_thread(host.catalog.load, target_dir, "installed", manifest=existing.manifest)
+                    restored.enabled = was_enabled
+                    host.catalog.modules[module_id] = restored
+                    if failed_dir.exists():
+                        await asyncio.to_thread(rmtree_with_retry, failed_dir, ignore_errors=True)
+                    if restart and was_enabled:
+                        restored_proc = await host.start_module(restored)
+                        await _wait_process_ready(restored_proc, timeout=15.0)
+                    host.modules_changed()
+
+                async def _swap_backup_in() -> None:
+                    await asyncio.to_thread(rename_with_retry, target_dir, backup_dir)
+
+                async def _swap_new_in() -> None:
+                    await asyncio.to_thread(rename_with_retry, pkg.module_dir, target_dir)
+
+                try:
+                    try:
+                        await finish_before_cancel(_swap_backup_in())
+                    except OSError as exc:
+                        if was_enabled and not getattr(host, "_closing", False):
+                            await host.start_module(existing)
+                            host.modules_changed()
+                        raise ContractError(
+                            "unavailable",
+                            t("Could not replace {name} because its folder is in use ({exc}). Close programs using it and try again.",
+                              name=existing.manifest["name"], exc=exc),
+                        ) from exc
+
+                    try:
+                        await finish_before_cancel(_swap_new_in())
+                    except OSError as exc:
+                        await finish_before_cancel(
+                            _rollback(str(exc), restart=was_enabled and not getattr(host, "_closing", False))
+                        )
+                        raise ContractError(
+                            "unavailable",
+                            t("Could not move the upgraded files of {name} into place ({exc}); restored previous version.",
+                              name=existing.manifest["name"], exc=exc),
+                        ) from exc
+                except asyncio.CancelledError:
+                    should_restart = was_enabled and not getattr(host, "_closing", False)
+                    if backup_dir.exists() or not target_dir.exists():
+                        with contextlib.suppress(Exception):
+                            await finish_before_cancel(_rollback("upgrade cancelled", restart=should_restart))
+                    elif should_restart:
+                        with contextlib.suppress(Exception):
+                            await finish_before_cancel(host.start_module(existing))
+                            host.modules_changed()
+                    raise
+
+                # Step 4: Load new version (preserving enabled/disabled state) and verify startup if enabled.
+                try:
+                    new_item = await asyncio.to_thread(host.catalog.load, target_dir, "installed", manifest=pkg.manifest)
+                    new_item.enabled = was_enabled
+                    host.catalog.modules[module_id] = new_item
+                    if was_enabled:
+                        process = await host.start_module(new_item)
+                        ok, reason = await _wait_process_ready(process, timeout=UPGRADE_READY_SECONDS)
+                        if not ok:
+                            await finish_before_cancel(_rollback(reason or "startup failed"))
+                            raise ContractError(
+                                "invalid_module",
+                                t("Upgrade to {version} failed and was rolled back to {old} (module data was preserved): {reason}",
+                                  version=new_version, old=old_version, reason=reason or ""),
+                            )
+                except ContractError as exc:
+                    if backup_dir.exists():
+                        await finish_before_cancel(_rollback(exc.message))
                         raise ContractError(
                             "invalid_module",
                             t("Upgrade to {version} failed and was rolled back to {old} (module data was preserved): {reason}",
-                              version=new_version, old=old_version, reason=reason or ""),
-                        )
-            except ContractError as exc:
-                if backup_dir.exists():
-                    await finish_before_cancel(_rollback(exc.message))
+                              version=new_version, old=old_version, reason=exc.message),
+                        ) from exc
+                    raise
+                except asyncio.CancelledError:
+                    if backup_dir.exists():
+                        with contextlib.suppress(Exception):
+                            await finish_before_cancel(
+                                _rollback("upgrade cancelled", restart=was_enabled and not getattr(host, "_closing", False))
+                            )
+                    raise
+                except Exception as exc:  # noqa: BLE001 -- any failure after swap must roll back cleanly
+                    if backup_dir.exists():
+                        await finish_before_cancel(_rollback(str(exc)))
                     raise ContractError(
                         "invalid_module",
                         t("Upgrade to {version} failed and was rolled back to {old} (module data was preserved): {reason}",
-                          version=new_version, old=old_version, reason=exc.message),
+                          version=new_version, old=old_version, reason=str(exc)),
                     ) from exc
-                raise
-            except asyncio.CancelledError:
-                if backup_dir.exists():
-                    with contextlib.suppress(Exception):
-                        await finish_before_cancel(
-                            _rollback("upgrade cancelled", restart=was_enabled and not getattr(host, "_closing", False))
-                        )
-                raise
-            except Exception as exc:  # noqa: BLE001 -- any failure after swap must roll back cleanly
-                if backup_dir.exists():
-                    await finish_before_cancel(_rollback(str(exc)))
-                raise ContractError(
-                    "invalid_module",
-                    t("Upgrade to {version} failed and was rolled back to {old} (module data was preserved): {reason}",
-                      version=new_version, old=old_version, reason=str(exc)),
-                ) from exc
 
-            # Step 6: Commit cleanup & metadata update.
-            async def _commit_upgrade() -> dict[str, Any]:
-                nonlocal created_new_env
-                created_new_env = None
-                await asyncio.to_thread(rmtree_with_retry, backup_dir, ignore_errors=True)
-                await asyncio.to_thread(host.catalog.cleanup_old_environments, module_id, keep=new_env_dir)
-                prev_source = host.module_sources.get(module_id)
-                next_source = pkg.source_record
-                if next_source.sourceType == "local" and not next_source.repo and prev_source and prev_source.repo:
-                    next_source.repo = prev_source.repo
-                host.module_sources.set(module_id, next_source)
-                host.modules_changed()
-                return host.module_state(new_item)
+                # Step 6: Commit cleanup & metadata update.
+                async def _commit_upgrade() -> dict[str, Any]:
+                    nonlocal created_new_env
+                    created_new_env = None
+                    await asyncio.to_thread(rmtree_with_retry, backup_dir, ignore_errors=True)
+                    await asyncio.to_thread(host.catalog.cleanup_old_environments, module_id, keep=new_env_dir)
+                    prev_source = host.module_sources.get(module_id)
+                    next_source = pkg.source_record
+                    if next_source.sourceType == "local" and not next_source.repo and prev_source and prev_source.repo:
+                        next_source.repo = prev_source.repo
+                    host.module_sources.set(module_id, next_source)
+                    host.modules_changed()
+                    return host.module_state(new_item)
 
-            return await finish_before_cancel(_commit_upgrade())
-    except BaseException:
-        if created_new_env is not None:
-            await asyncio.to_thread(rmtree_with_retry, created_new_env, ignore_errors=True)
-        raise
+                return await finish_before_cancel(_commit_upgrade())
+            except BaseException:
+                if created_new_env is not None:
+                    await finish_before_cancel(asyncio.to_thread(rmtree_with_retry, created_new_env, ignore_errors=True))
+                raise
     finally:
-        await asyncio.to_thread(rmtree_with_retry, pkg.stage_container, ignore_errors=True)
+        await finish_before_cancel(asyncio.to_thread(rmtree_with_retry, pkg.stage_container, ignore_errors=True))
 
 
 def _has_newer_version(latest: str | None, current: str) -> bool:
