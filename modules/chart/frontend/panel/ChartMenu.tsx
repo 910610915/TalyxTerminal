@@ -2,8 +2,10 @@ import { t } from "../i18n";
 /* The chart's right-click menus (TradingView): on a drawing, its settings, lock, hide, an alert on it and remove; on the
    chart, an alert at the price under the pointer, reset view, the object tree, remove objects and settings; on the price
    scale, Auto, invert, the scale mode, which side it is on, its labels and lines. */
+import { useRef } from "react";
 import { TxContextMenu, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
-import { chartEntry, commit, openOverlay, removeObjects, setAutoScale, setUi, useStore } from "../store";
+import { post } from "../api";
+import { chartAction, chartEntry, commit, openOverlay, removeObjects, replaySyncPeersOf, setAutoScale, setUi, useStore } from "../store";
 import type { ChartView, ScaleMode } from "../engine/ChartView";
 import { overlayTool } from "../drawings/registry";
 import { formatPrice, shownFormat } from "../engine/precision";
@@ -17,16 +19,24 @@ const MODES: { id: ScaleMode; label: string }[] = [{ id: "regular", label: t("Re
 /** Auto on or off: the view fits the price scale, the store shows it. */
 export function setAuto(view: ChartView, chartId: string, auto: boolean): void { view.setScale({ auto }); setAutoScale(chartId, auto); }
 
-export function ChartMenu({ ctx, panelId, at, onClose, view }: { ctx: ModuleContext; panelId: string; at: ChartMenuAt; onClose(): void; view(chartId: string): ChartView | null }) {
-  const chart = useStore(state => state.charts[at.chartId]?.chart);
+export function ChartMenu({ open, ctx, panelId, at, onClose, view }: { open: boolean; ctx: ModuleContext; panelId: string; at: ChartMenuAt | null; onClose(): void; view(chartId: string): ChartView | null }) {
+  // Keep the last open anchor mounted while closing so SDK MenuCatcher's click-through shield stays active.
+  const lastAt = useRef<ChartMenuAt | null>(at);
+  if (at) lastAt.current = at;
+  const activeAt = at ?? lastAt.current;
+  const chart = useStore(state => (activeAt ? state.charts[activeAt.chartId]?.chart : undefined));
+  const replaying = useStore(state => Boolean(activeAt && state.charts[activeAt.chartId]?.replay?.active));
   const multiChart = useStore(state => (state.layouts[panelId]?.charts.length ?? 1) > 1);
-  if (!chart) return null;
-  const { chartId } = at, document = chart.document;
+  if (!activeAt || !chart) {
+    return <TxContextMenu open={false} onOpenChange={() => undefined} point={{ x: 0, y: 0 }} label={t("Chart")} items={[]} />;
+  }
+  const { chartId } = activeAt, document = chart.document;
   let items: TxMenuItem[];
   const scale = chart.document.display.scale ?? {}, scales = chart.document.display.scales ?? {};
   const display = (patch: Record<string, unknown>) => void commit(ctx, chartId, [{ type: "display.update", patch }]);
-  const drawing = at.drawingId ? (document.drawings[chart.drawingGroup] ?? []).find(item => item.id === at.drawingId) : undefined;
-  const shown = at.scale ? view(chartId) : null;
+  const drawing = activeAt.drawingId ? (document.drawings[chart.drawingGroup] ?? []).find(item => item.id === activeAt.drawingId) : undefined;
+  const chartView = view(chartId);
+  const shown = activeAt.scale ? chartView : null;
   if (shown) {
     const auto = chartEntry(chartId).autoScale, side = scale.side ?? "right";
     const scaleItem = (key: keyof typeof scales, label: string, group?: string) =>
@@ -44,7 +54,7 @@ export function ChartMenu({ ctx, panelId, at, onClose, view }: { ctx: ModuleCont
     const canSync = multiChart && drawing.paneId === PRICE_PANE && !BRICK_TYPES.includes(document.chartType);
     items = [
       { id: "settings", label: t("Settings…"), icon: "settings", onSelect: () => openOverlay(panelId, { kind: "drawingSettings", chartId, drawingId: drawing.id }) },
-      ...(!BRICK_TYPES.includes(document.chartType) && ALERT_TOOLS.includes(drawing.tool) ? [{ id: "alert", label: t("Add alert on {value}…", { value: drawing.name || overlayTool(drawing.tool).label }), icon: "bell" as const, onSelect: () => openOverlay(panelId, { kind: "alert", chartId, drawingId: drawing.id }) }] : []),
+      ...(!replaying && !BRICK_TYPES.includes(document.chartType) && ALERT_TOOLS.includes(drawing.tool) ? [{ id: "alert", label: t("Add alert on {value}…", { value: drawing.name || overlayTool(drawing.tool).label }), icon: "bell" as const, onSelect: () => openOverlay(panelId, { kind: "alert", chartId, drawingId: drawing.id }) }] : []),
       ...(canSync ? [{
         id: "sync",
         label: drawing.sync === "layout" ? t("Stop syncing") : t("Sync in layout"),
@@ -59,15 +69,47 @@ export function ChartMenu({ ctx, panelId, at, onClose, view }: { ctx: ModuleCont
   } else {
     const drawings = (document.drawings[chart.drawingGroup] ?? []).length, indicators = document.indicators.length;
     const precision = shownFormat(chartEntry(chartId).feed.priceFormat, document.display.precision).precision;
+    const clickTime = open && chartView && typeof chartView.timeAtClient === "function"
+      ? chartView.timeAtClient(activeAt.x, activeAt.y)
+      : null;
+    const stopReplay = () => {
+      const syncChartIds = replaySyncPeersOf(chartId);
+      return chartAction(chartId, () => post(ctx, "/replay/stop", syncChartIds.length ? { chartId, syncChartIds } : { chartId }));
+    };
+    const replayItems: TxMenuItem[] = replaying
+      ? [
+          {
+            id: "replay-pick",
+            label: t("Select replay bar"),
+            onSelect: () => { void stopReplay().then(ok => { if (ok) setUi(panelId, { replayPick: chartId }); }); },
+          },
+          {
+            id: "replay-stop",
+            label: t("Stop replay"),
+            onSelect: () => { void stopReplay(); },
+          },
+        ]
+      : clickTime !== null
+        ? [{
+            id: "replay-from-here",
+            label: t("Replay from here"),
+            onSelect: () => {
+              const syncChartIds = replaySyncPeersOf(chartId);
+              void chartAction(chartId, () => post(ctx, "/replay/start", syncChartIds.length ? { chartId, at: clickTime, syncChartIds } : { chartId, at: clickTime }));
+            },
+          }]
+        : [];
+    const hasAlertItem = !replaying && activeAt.price !== undefined && activeAt.price !== null;
     items = [
-      ...(at.price !== undefined && at.price !== null ? [{ id: "alert", label: t("Add alert on {displaySymbol} at {formatPrice}", { displaySymbol: document.instrument.displaySymbol, formatPrice: formatPrice(at.price, precision) }), icon: "bell" as const,
-        onSelect: () => openOverlay(panelId, { kind: "alert", chartId, price: Number(at.price!.toFixed(precision)) }) }] : []),
-      { id: "reset", label: t("Reset chart view"), icon: "restore", separated: at.price !== undefined && at.price !== null, onSelect: () => { const shownView = view(chartId); if (shownView) { shownView.resetView(); setAutoScale(chartId, true); } } },
+      ...(hasAlertItem ? [{ id: "alert", label: t("Add alert on {displaySymbol} at {formatPrice}", { displaySymbol: document.instrument.displaySymbol, formatPrice: formatPrice(activeAt.price!, precision) }), icon: "bell" as const,
+        onSelect: () => openOverlay(panelId, { kind: "alert", chartId, price: Number(activeAt.price!.toFixed(precision)) }) }] : []),
+      ...replayItems.map((item, idx) => (idx === 0 && hasAlertItem ? { ...item, separated: true } : item)),
+      { id: "reset", label: t("Reset chart view"), icon: "restore", separated: hasAlertItem || replayItems.length > 0, onSelect: () => { if (chartView) { chartView.resetView(); setAutoScale(chartId, true); } } },
       { id: "tree", label: t("Object tree"), icon: "layers", onSelect: () => setUi(panelId, { rightPanel: "objects" }) },
       ...(drawings ? [{ id: "drawings", label: drawings === 1 ? t("Remove 1 drawing") : t("Remove {count} drawings", { count: drawings }), icon: "trash" as const, separated: true, onSelect: () => void removeObjects(ctx, chartId, "drawings") }] : []),
       ...(indicators ? [{ id: "indicators", label: indicators === 1 ? t("Remove 1 indicator") : t("Remove {count} indicators", { count: indicators }), icon: "trash" as const, separated: !drawings, onSelect: () => void removeObjects(ctx, chartId, "indicators") }] : []),
       { id: "settings", label: t("Settings…"), icon: "settings", separated: true, onSelect: () => openOverlay(panelId, { kind: "settings", chartId }) },
     ];
   }
-  return <TxContextMenu open onOpenChange={open => { if (!open) onClose(); }} point={{ x: at.x, y: at.y }} label={shown ? t("Price scale") : drawing ? t("Drawing") : t("Chart")} items={items} />;
+  return <TxContextMenu open={open} onOpenChange={nextOpen => { if (!nextOpen) onClose(); }} point={{ x: activeAt.x, y: activeAt.y }} label={shown ? t("Price scale") : drawing ? t("Drawing") : t("Chart")} items={items} />;
 }

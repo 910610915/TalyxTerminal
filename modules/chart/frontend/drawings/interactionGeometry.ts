@@ -37,6 +37,8 @@ export interface OverlayControlHandle {
   point: OverlayPixelPoint;
   /** Set on a derived handle that resizes one edge of a position tool. */
   edge?: OverlayEdge;
+  /** Set on a derived corner handle of a rectangle: `xIndex` owns horizontal time, `yIndex` owns vertical price. */
+  corner?: { xIndex: number; yIndex: number };
   /** The edge's two ends, so a press anywhere along it grabs the edge, not only its midpoint. */
   segment?: readonly [OverlayPixelPoint, OverlayPixelPoint];
 }
@@ -46,6 +48,8 @@ export interface OverlayInteractionSurface {
   figures: readonly OverlayGeometryFigure[];
   handles: readonly OverlayControlHandle[];
   tolerance: number;
+  /** Optional handle hit radius (defaults to `tolerance`); keeps visual handle rings clickable out to their rim. */
+  handleTolerance?: number;
   /** Optional bounding-box hit regions; when non-empty, hit testing checks these in O(1) instead of scanning `figures`. */
   hitRegions?: readonly OverlayHitRegion[];
 }
@@ -323,6 +327,24 @@ export function overlayControlHandles(
     role: continuous ? (index === 0 ? "stroke start" : "stroke end") : roles[index] ?? (overlayTool(type).points.kind === "minimum" ? `vertex ${index + 1}` : `point ${index + 1}`),
     point: { ...point },
   }));
+  if (type === "rect" && coordinates.length >= 2) {
+    handles.push(
+      {
+        id: "derived:corner:0-1",
+        kind: "derived",
+        role: "corner",
+        point: { x: coordinates[0].x, y: coordinates[1].y },
+        corner: { xIndex: 0, yIndex: 1 },
+      },
+      {
+        id: "derived:corner:1-0",
+        kind: "derived",
+        role: "corner",
+        point: { x: coordinates[1].x, y: coordinates[0].y },
+        corner: { xIndex: 1, yIndex: 0 },
+      },
+    );
+  }
   if (["rect", "ellipse", "date_price_range"].includes(type) && coordinates.length >= 2) {
     handles.push({
       id: "derived:center",
@@ -342,13 +364,14 @@ export function hitTestOverlayInteractionSurface(
   pointer: OverlayPixelPoint,
 ): OverlayInteractionHit | null {
   if (![pointer.x, pointer.y].every(Number.isFinite)) return null;
+  const handleTolerance = surface.handleTolerance ?? surface.tolerance;
   let nearestHandle: OverlayInteractionHit | null = null;
   for (const handle of surface.handles) {
     // An edge handle is grabbable along its whole segment; a point handle only near its point.
     const distance = handle.segment
       ? pointSegmentDistance(pointer, handle.segment[0], handle.segment[1])
       : Math.hypot(pointer.x - handle.point.x, pointer.y - handle.point.y);
-    if (distance > surface.tolerance ||
+    if (distance > handleTolerance ||
         (nearestHandle?.kind === "handle" && distance >= nearestHandle.distance)) continue;
     nearestHandle = { kind: "handle", handle, distance };
   }

@@ -194,7 +194,9 @@ export class WorkspaceWindowController {
       });
       await this.claim(record.workspaceId);
     } else if (command.kind === "select") await this.claim(command.id);
-    else if (command.kind === "detach") {
+    else if (command.kind === "reorder") {
+      await platform["workspace.reorder"]({ workspaceIds: command.workspaceIds });
+    } else if (command.kind === "detach") {
       await this.removeFrame(command.id);
       return this.view.opened;
     } else if (command.kind === "close") await this.ui.close(command.id);
@@ -517,6 +519,13 @@ export class WorkspaceWindowController {
       const records = await this.refresh();
       if (stopped) return;
       subscriptions.push(runtime.bridge.subscribe("platform.workspace.changes", {}, () => { void this.refresh().catch(reason => this.fail(reason)); }));
+      subscriptions.push(runtime.bridge.subscribe("platform.workspace.windows", {}, value => {
+        const workspaces = (value as { workspaces?: { workspaceId: string; name: string | null }[] })?.workspaces;
+        if (!Array.isArray(workspaces)) return;
+        const nextSig = workspaces.map(item => `${item.workspaceId}\0${item.name ?? ""}`).join("\n");
+        const currentSig = this.view.opened.map(item => `${item.workspaceId}\0${item.name ?? ""}`).join("\n");
+        if (nextSig !== currentSig) void this.refresh().catch(reason => this.fail(reason));
+      }));
       subscriptions.push(runtime.bridge.subscribe("platform.settings.changes", {}, value => {
         const change = value as { module: string; keys: string[] };
         if (change.module === "platform" && change.keys.includes("language")) void this.reloadKeepingUnsaved();

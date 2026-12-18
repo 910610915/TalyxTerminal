@@ -3,7 +3,7 @@ import { t } from "../i18n";
    It shares Developer's document model with the full editor; the embedding module caches no text, it only hears `changed`. */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { TxButton, TxIcon, TxIconButton, TxTabs, type Json, type ModuleContext } from "@talyx/sdk";
+import { TxButton, TxIcon, TxIconButton, TxTabs, type Json, type ModuleContext, type Subscription } from "@talyx/sdk";
 import type { ContractTypes } from "../../public/ts/types";
 import { privateRequest } from "../api";
 import { documents } from "./service";
@@ -29,6 +29,8 @@ export function marksByFile(markers: Mark[] | undefined): Map<string, Mark[]> {
 function ProjectEditor({ ctx, props, viewId, onEmit }: { ctx: ModuleContext; props: Props; viewId: string; onEmit(name: "changed" | "opened", value: Json): void }) {
   const tree = Boolean(props.tree);
   const [children, setChildren] = useState(new Map<string, Entry[]>()), [open, setOpen] = useState(new Set<string>()), [error, setError] = useState<string | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
   const [tabs, setTabs] = useState<{ documentId: string; uri: string; name: string }[]>([]);
   const [active, setActive] = useState<string | null>(null);
   const [, redraw] = useState(0);
@@ -55,6 +57,31 @@ function ProjectEditor({ ctx, props, viewId, onEmit }: { ctx: ModuleContext; pro
     setChildren(previous => new Map(previous).set(path, found.entries.filter(entry => !hidden.has(baseName(entry.path)))));
   };
   useEffect(() => { setChildren(new Map()); setOpen(new Set()); void load("").catch(reason => setError(reason instanceof Error ? reason.message : String(reason))); }, [props.projectId, props.rootUri]);
+  useEffect(() => {
+    const subscribe = ctx.events?.subscribe?.bind(ctx.events);
+    if (!subscribe || !props.projectId) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (disposed || timer !== null) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (!disposed) void Promise.all(["", ...openRef.current].map(load)).catch(() => undefined);
+      }, 100);
+    };
+    const subs: Promise<Subscription | null>[] = [
+      Promise.resolve(subscribe("developer.projects_changed", () => scheduleRefresh())).catch(() => null),
+      Promise.resolve(subscribe("developer.document_changed", raw => {
+        const ev = raw as { kind?: string; externalState?: string } | null;
+        if (ev?.kind === "opened" || ev?.kind === "saved" || ev?.externalState === "deleted") scheduleRefresh();
+      })).catch(() => null),
+    ];
+    return () => {
+      disposed = true;
+      if (timer !== null) clearTimeout(timer);
+      for (const sub of subs) void sub.then(s => s?.close()).catch(() => undefined);
+    };
+  }, [ctx, props.projectId]);
   const showDocument = (snapshot: { documentId: string; uri: string; name: string }, position?: { line: number; column?: number }) => {
     setTabs(current => current.some(tab => tab.documentId === snapshot.documentId) ? current : [...current, { documentId: snapshot.documentId, uri: snapshot.uri, name: snapshot.name }]);
     setActive(snapshot.documentId);
@@ -148,11 +175,11 @@ function ProjectEditor({ ctx, props, viewId, onEmit }: { ctx: ModuleContext; pro
       <div className="developer-tree-rows">{rows("", 0)}</div>
     </nav>}
     <div className="developer-editor-pane">
-      <div className="developer-tabs">
+      {(tree || tabs.length > 1) && <div className="developer-tabs">
         <TxTabs label={t("Open files")} value={active ?? ""} onChange={setActive} options={tabs.map(tab => ({
           value: tab.documentId, label: tab.name, title: tab.uri, dirty: documents.isDirty(tab.documentId), marked: count(tab.uri) > 0 ? t("Has marks") : undefined,
         }))} />
-      </div>
+      </div>}
       {error && <div className="developer-editor-notice" role="alert">{error}</div>}
       <div ref={host} className="developer-editor-host" hidden={!active} />
     </div>

@@ -38,6 +38,33 @@ INTERACTIVE, LIVE, QUOTES, JOBS = range(4)
 PRIORITY: contextvars.ContextVar[int] = contextvars.ContextVar("market_priority", default=INTERACTIVE)
 BILLING: contextvars.ContextVar[str] = contextvars.ContextVar("market_billing", default="free")
 LIVE_KINDS = {"quotes", "trades", "order_book"}
+_STREAMABLE_KINDS = frozenset({
+    "bars",
+    "quotes",
+    "trades",
+    "order_book",
+    "funding_rate",
+    "open_interest",
+    "long_short_account_ratio",
+    "top_trader_account_ratio",
+    "top_trader_position_ratio",
+    "taker_volume",
+    "option_metrics",
+    "liquidations",
+    "derived_value",
+})
+_HISTORY_PERIOD_KINDS = frozenset({
+    "bars",
+    "trades",
+    "order_book",
+    "funding_rate",
+    "open_interest",
+    "long_short_account_ratio",
+    "top_trader_account_ratio",
+    "top_trader_position_ratio",
+    "taker_volume",
+    "option_metrics",
+})
 # A request or live stream that did not get through (the source down, refusing, or the network gone); rate limits, rejected
 # keys and plans have their own states, and an answer that a symbol or kind is not there is an answer.
 UNREACHED = {"source_unavailable", "network_unreachable"}
@@ -140,11 +167,45 @@ def local_date(text: str, zone: str) -> int:
     return ns_of_date(date.fromisoformat(text)) - zone_offset(zone)
 
 
+_REACH_END = 2**62
+
+
+def period_reach_spans(period: dict, price_basis: str, now: int) -> list[tuple[int, int]]:
+    """Merged ``[start, end)`` spans reachable for ``period`` and ``price_basis`` (API + matching archives)."""
+    spans: list[tuple[int, int]] = [(depth_start(period["depth"], now), _REACH_END)]
+    for item in (period.get("archives") or ()):
+        if price_basis not in (item.get("priceBases") or ()):
+            continue
+        lo = local_date(item["from"], item["dayZone"])
+        hi = local_date(item["until"], item["dayZone"]) if item.get("until") else _REACH_END
+        if hi > lo:
+            spans.append((lo, hi))
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for a, b in spans:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
 def period_start(period: dict, price_basis: str, now: int) -> int:
-    """The earliest instant a declared period reaches for a price basis: its API's depth or its oldest files."""
-    starts = [local_date(item["from"], item["dayZone"]) for item in (period.get("archives") or ())
-              if price_basis in (item.get("priceBases") or ())]
-    return min([depth_start(period["depth"], now), *starts])
+    """The earliest instant continuously reachable back from ``now`` for a price basis.
+
+    Respects each archive's ``until`` bound: a discontinued archive (e.g. Gate Spot 1m/5m stopping
+    at 2024-04) that leaves a gap before the API's depth does NOT inflate continuous recent reach.
+    """
+    merged = period_reach_spans(period, price_basis, now)
+    for lo, hi in reversed(merged):
+        if hi >= now:
+            return lo
+    return merged[0][0] if merged else depth_start(period["depth"], now)
+
+
+def period_reaches(period: dict, price_basis: str, target_start: int, now: int) -> bool:
+    """True when ``target_start`` falls inside any reachable span (API or archive) of ``period``."""
+    return any(lo <= target_start < hi for lo, hi in period_reach_spans(period, price_basis, now))
 
 
 def duration_ns(text: str | None) -> int:
@@ -254,8 +315,6 @@ class Registry:
         """Whether all required credentials and required non-secret settings without defaults are present."""
         if entry.descriptor["credentials"] == "required" and not entry.source.key_configured:
             return False
-        if entry.descriptor.get("localGateway"):
-            return True
         values = getattr(entry.source, "settings", {})
         for spec in entry.descriptor.get("settings") or ():
             if spec.get("required") and not spec.get("secret"):
@@ -345,12 +404,13 @@ class Registry:
             resolved = self.resolve_derived(instrument, provider, key, timeframe, include_unusable=include_unusable)
             if resolved is None:
                 return []
-            if history and resolved.row.get("historyRole") == "recent_only":
+            if not history and resolved.live == "none":
                 return []
             return [(resolved.source_id, resolved.row)]
         any_intraday = timeframe == "intraday"
         daily = not any_intraday and (timeframe is None or not _intraday(timeframe))
         target_ns = None if (daily or any_intraday or timeframe is None) else timeframe_nanoseconds(timeframe)
+        billing_mode = BILLING.get()
         candidates = []
         now = now_ns()
         for source_id, entry in self.entries.items():
@@ -363,6 +423,8 @@ class Registry:
             for item in (coverage.get("rows") or ()):
                 if item["kind"] != kind or not _in_scope(item.get("scope") or {}, instrument):
                     continue
+                if not history and kind in _STREAMABLE_KINDS and item.get("live", "none") == "none":
+                    continue
                 item_periods = item.get("periods") or ()
                 if any_intraday:
                     periods = [p for p in item_periods if _intraday(p["timeframe"])]
@@ -373,30 +435,36 @@ class Registry:
                         p for p in item_periods
                         if _intraday(p["timeframe"]) and _divides_intraday(p["timeframe"], target_ns)
                     ]
-                if kind == "bars" and not periods:
+                if history and kind in _HISTORY_PERIOD_KINDS and not periods:
                     continue
                 if instrument.get("delistedAt") and kind in ("bars", "actions") and not item.get("delisted"):
                     continue
                 if kind in entry.denied_kinds:
                     continue
-                if history and item.get("historyRole") == "recent_only" and kind not in LIVE_KINDS:
-                    continue
                 first = min((period_start(p, "last", now) for p in periods), default=now)
                 live = {"realtime": 2, "delayed": 1, "none": 0}[item["live"]]
+                is_paid = bool(entry.descriptor.get("paid"))
+                key_configured = bool(getattr(entry.source, "key_configured", False))
+                usage_billed = bool(getattr(entry.source, "usage_billed", False))
                 unkeyed_paid = bool(
-                    entry.descriptor.get("paid")
+                    is_paid
                     and entry.descriptor.get("credentials") == "optional"
-                    and not getattr(entry.source, "key_configured", False)
+                    and not key_configured
                 )
+                defer_usage_billed = bool(usage_billed and billing_mode != "paid")
+                paid_active = bool(is_paid and not unkeyed_paid and not defer_usage_billed)
+                recent_only = bool(history and item.get("historyRole") == "recent_only" and kind not in LIVE_KINDS)
                 key = (
                     0 if usable else 1,
+                    1 if defer_usage_billed else 0,
                     1 if unkeyed_paid else 0,
-                    first,
+                    1 if recent_only else 0,
+                    0 if paid_active else 1,
                     0 if item.get("delisted") or item.get("pointInTime") else 1,
+                    first,
                     -live if kind in LIVE_KINDS or not history else 0,
                     0 if "bulk" in entry.descriptor["supports"] else 1,
                     -(coverage.get("requestsPerMinute") or 10**6),
-                    0 if entry.descriptor.get("paid") else 1,
                     source_id,
                 )
                 candidates.append((key, source_id, item))

@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 
 from ..common import DAY_NS, NS, MarketError
@@ -75,9 +74,8 @@ def is_excluded_crypto_record(
 
 
 def _resolve_watchlist_scope(market: Any, scope: dict[str, Any], workspace: str | None) -> list[dict[str, Any]]:
-    if not workspace:
-        raise ContractError("invalid_input", t("Watchlist scope requires a workspace"))
-    wl = market.watchlists.get(workspace, scope["watchlistId"])
+    _ = workspace
+    wl = market.watchlists.get(scope["watchlistId"])
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for sec in wl.get("sections") or []:

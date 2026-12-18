@@ -39,6 +39,8 @@ export class ChartFeed {
   private forming: Bar | null = null;
   private hasForming = false;
   get completeWindow(): boolean { return this.loaded && this.bars.time.length >= this.windowRows; }
+  get isForming(): boolean { return this.hasForming; }
+  get formingTime(): number | null { return this.hasForming && this.forming ? this.forming.time : null; }
   readonly indicators = new Map<string, IndicatorData>();
   readonly comparisons = new Map<string, ComparisonData>();
   private readonly listeners = new Set<(event: FeedEvent) => void>();

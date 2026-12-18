@@ -79,11 +79,10 @@ const marginRow = (r: BoardInstrument): SlotRow => ({
   ],
 });
 
-export function Overview({ start, keys, go, sourceFailed = false, refreshNonce = 0, onSelectScreen, onSelectWatchlist }: {
+export function Overview({ start, keys, go, refreshNonce = 0, onSelectScreen, onSelectWatchlist }: {
   start: OverviewStart;
   keys: Keys;
   go: Go;
-  sourceFailed?: boolean;
   refreshNonce?: number;
   onSelectScreen?: (id: string) => void;
   onSelectWatchlist?: (id: string) => void;
@@ -169,9 +168,20 @@ export function Overview({ start, keys, go, sourceFailed = false, refreshNonce =
   }));
 
   const errorsMap = data?.errors ?? {};
-  const leftErr = loadErr || errorsMap.cn_margin || (benchmarks.length === 0 ? Object.values(errorsMap)[0] || null : null);
-  const mapErr = errorsMap.cn_csi300 || null;
-  const listsErr = errorsMap.cn_pools || errorsMap.cn_boards || null;
+  const hasLeftData = benchmarks.length > 0 || breadth.total > 0;
+  const leftErr = !hasLeftData ? (loadErr || errorsMap.cn_margin || Object.values(errorsMap)[0] || null) : null;
+  const mapErr = mapGroups.length === 0 ? (errorsMap.cn_csi300 || null) : null;
+  const pools = data?.pools;
+  const hasListData = Boolean(
+    (pools?.limit_up?.length ?? 0) > 0
+    || (pools?.broken?.length ?? 0) > 0
+    || (pools?.limit_down?.length ?? 0) > 0
+    || (pools?.yesterday_limit_up?.length ?? 0) > 0
+    || (data?.movers.gainers?.length ?? 0) > 0
+    || (data?.movers.losers?.length ?? 0) > 0
+    || (data?.movers.active?.length ?? 0) > 0,
+  );
+  const listsErr = !hasListData ? (errorsMap.cn_pools || errorsMap.cn_boards || null) : null;
 
   const pickInst = (item: Partial<BoardInstrument> & { name: string; code?: string }) => {
     setPicked({
@@ -188,7 +198,6 @@ export function Overview({ start, keys, go, sourceFailed = false, refreshNonce =
     });
   };
 
-  const pools = data?.pools;
   const poolTab = (rows: CnPoolRow[], label: string) => ({
     label,
     count: rows.length,
@@ -295,11 +304,7 @@ export function Overview({ start, keys, go, sourceFailed = false, refreshNonce =
         onOpenDynamic={openDynamic} loading={loading}
         picked={picked?.code ?? picked?.name ?? null}
         onPick={row => pickInst({ name: row.name, code: row.code, instrumentId: row.instrumentId, pct: row.pct, industry: row.industry })}
-        menuOpen={start.listsMenu} dim={sourceFailed}
-        before={sourceFailed && <div className="mkb-fail">
-          <span className="mkb-fixing mkb-fail-text">{t("One or more sources failed. Check Sources.")}</span>
-          <TxButton size="sm" onClick={() => go({ area: "data", data: "sources" })}>{t("Sources")}</TxButton>
-        </div>} />
+        menuOpen={start.listsMenu} />
       <div className="mkb-rule" />
       <div className="mkb-h">
         <TxSegmented size="sm" value={kind} onChange={next => { userPickedKind.current = true; setKind(next); }} options={[{ value: "concepts", label: t("Concepts") }, { value: "industries", label: t("Industries") }]} />

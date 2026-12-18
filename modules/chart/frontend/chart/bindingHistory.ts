@@ -4,6 +4,7 @@ import type { ModuleContext } from "@talyx/sdk";
 import { createClient as marketClient } from "../../../market/public/ts/types";
 import type { ChartView } from "../engine/ChartView";
 import type { FutureBars } from "../engine/timeMap";
+import { upperBound } from "../engine/timeMap";
 import { post } from "../api";
 import { chartAction, chartEntry, clearDataLoading, focusChart, message, reportChartError, setDataLoading, type Focus } from "../store";
 import type { ChartDocument } from "../wire";
@@ -12,7 +13,17 @@ import { timeframeMs } from "./timeframes";
 const NON_NEGATIVE_ASSET_CLASSES = new Set(["equity", "tokenized_equity", "fund", "crypto", "fx", "precious_metal", "index"]);
 
 export const FUTURE_BARS = 600;
+/** Refill threshold: when live bars consume future calendar slots below this count, page more future bars in. */
+export const FUTURE_LOW_WATER = 200;
+/** Page size per `calendar.bar_times` call (contract max is 5000). */
+export const CALENDAR_PAGE_LIMIT = 2000;
+/** Upper safety bound on cached future calendar bars per chart. */
+export const MAX_FUTURE_BARS = 20_000;
 export const BACKFILL_BARS = 5000;
+const DAY_MS = 86_400_000;
+/** Minimum calendar lookahead span so 1m charts never stall inside a 48h weekend or multi-day holiday closure. */
+const MIN_FUTURE_SPAN_MS = 14 * DAY_MS;
+const MAX_FUTURE_SPAN_MS = 366 * DAY_MS;
 
 /** Whether prices for this asset class are strictly non-negative so Y-axis auto margins should not show negative ticks. */
 export function isNonNegativeAsset(assetClass?: string | null): boolean {
@@ -133,38 +144,182 @@ export interface CalendarLoadResult {
   future: FutureBars;
   anchoredOnBars: boolean;
   last: number;
+  /** True when Market's calendar returned no further bars up to the requested horizon / `coveredUntil`. */
+  exhausted: boolean;
 }
 
-/** Future bar times and the exchange's zone, from Market's calendar (24/7 markets step by the timeframe). */
+export interface CalendarLoadOptions {
+  anchorMs?: number;
+  /** Furthest future drawing timestamp (ms) that must be covered when within Market's calendar range. */
+  minUntilMs?: number | null;
+  /** Previously loaded calendar bars to extend incrementally without re-fetching from scratch. */
+  existing?: FutureBars | null;
+  existingZone?: string;
+  drawingGroup?: string;
+}
+
+/** Furthest point timestamp across the chart's drawings (in the active group if given, else all groups). */
+export function maxDrawingFutureTime(document: Pick<ChartDocument, "drawings">, drawingGroup?: string): number | null {
+  const groups = drawingGroup !== undefined
+    ? [document.drawings[drawingGroup] ?? []]
+    : Object.values(document.drawings);
+  let furthest: number | null = null;
+  for (const list of groups) {
+    for (const drawing of list) {
+      if (!drawing.visible) continue;
+      for (const point of drawing.points) {
+        if (Number.isFinite(point.time) && (furthest === null || point.time > furthest)) {
+          furthest = point.time;
+        }
+      }
+    }
+  }
+  return furthest;
+}
+
+/** Merge two sorted calendar future slices while pruning bars already superseded by `lastLoadedMs`. */
+export function mergeCalendarFuture(
+  existing: Extract<FutureBars, { kind: "calendar" }> | null,
+  incoming: { open: readonly number[]; close: readonly number[]; coveredUntil: number },
+  lastLoadedMs: number,
+): Extract<FutureBars, { kind: "calendar" }> {
+  const open: number[] = [];
+  const close: number[] = [];
+  if (existing) {
+    const start = upperBound(existing.open, lastLoadedMs);
+    for (let index = start; index < existing.open.length; index++) {
+      open.push(existing.open[index]);
+      close.push(existing.close[index]);
+    }
+  }
+  let tail = open.length > 0 ? open[open.length - 1] : lastLoadedMs;
+  for (let index = 0; index < incoming.open.length; index++) {
+    const tOpen = incoming.open[index];
+    if (tOpen <= tail) continue;
+    open.push(tOpen);
+    close.push(incoming.close[index]);
+    tail = tOpen;
+  }
+  const coveredUntil = existing ? Math.max(existing.coveredUntil, incoming.coveredUntil) : incoming.coveredUntil;
+  return { kind: "calendar", open, close, coveredUntil };
+}
+
+/** Future bar times and the exchange's zone, from Market's calendar (24/7 markets step by the timeframe).
+    Dynamically pages past weekends/holidays and extends to cover the furthest future drawing endpoint. */
 export async function loadCalendarFuture(
   ctx: ModuleContext,
   chartId: string,
   document: ChartDocument,
-  anchorMs?: number,
+  anchorOrOptions?: number | CalendarLoadOptions,
 ): Promise<CalendarLoadResult> {
+  const options: CalendarLoadOptions = typeof anchorOrOptions === "number"
+    ? { anchorMs: anchorOrOptions }
+    : (anchorOrOptions ?? {});
   const seriesId = document.series.seriesId, step = timeframeMs(document.series.timeframe!);
-  const entry = chartEntry(chartId), bars = entry.feed.bars;
-  const barLast = bars.time[bars.time.length - 1];
-  const last = anchorMs ?? (entry.replay?.active && entry.replay.at !== null ? entry.replay.at : barLast ?? Date.now());
-  const anchoredOnBars = anchorMs !== undefined || barLast !== undefined;
-  let future: FutureBars, zone = "UTC";
+  const entry = chartEntry(chartId), bars = entry?.feed.bars;
+  const barLast = bars?.time[bars.time.length - 1];
+  const last = options.anchorMs ?? (entry?.replay?.active && entry.replay.at !== null ? entry.replay.at : barLast ?? Date.now());
+  const anchoredOnBars = options.anchorMs !== undefined || barLast !== undefined;
   if (document.instrument.calendarId === "24_7") {
-    future = { kind: "continuous", step };
-  } else {
-    const start = last + 1, end = Math.min(start + step * FUTURE_BARS * 3, start + 366 * 86_400_000);
-    const page = await marketClient(ctx)["calendar.bar_times"]({
-      calendarId: document.instrument.calendarId, timeframe: document.series.timeframe!, sessionScope: document.series.sessionScope,
-      start: `${start}000000`, end: `${end - 1}999999`, limit: FUTURE_BARS,
-    });
-    zone = page.timezone ?? "UTC";
-    future = {
-      kind: "calendar",
-      open: page.open.map(ns => Math.round(Number(ns) / 1e6)),
-      close: page.close.map(ns => Math.round(Number(ns) / 1e6)),
-      coveredUntil: page.coveredUntil === null ? end : Date.parse(`${page.coveredUntil}T00:00:00Z`) + 86_400_000,
+    return { seriesId, zone: "UTC", future: { kind: "continuous", step }, anchoredOnBars, last, exhausted: true };
+  }
+
+  const existingCalendar = options.existing?.kind === "calendar" ? options.existing : null;
+  let zone = options.existingZone ?? "UTC";
+  const drawingMax = options.minUntilMs !== undefined
+    ? options.minUntilMs
+    : maxDrawingFutureTime(document, options.drawingGroup ?? entry?.chart?.drawingGroup);
+  const baseHorizon = last + Math.max(step * FUTURE_BARS * 3, MIN_FUTURE_SPAN_MS);
+  const drawingHorizon = drawingMax !== null && drawingMax > last
+    ? drawingMax + Math.max(step * 60, 2 * DAY_MS)
+    : last;
+  const maxEnd = last + MAX_FUTURE_SPAN_MS;
+  let targetEnd = Math.min(maxEnd, Math.max(baseHorizon, drawingHorizon));
+
+  const keptOpen: number[] = [];
+  const keptClose: number[] = [];
+  if (existingCalendar) {
+    const startIdx = upperBound(existingCalendar.open, last);
+    for (let index = startIdx; index < existingCalendar.open.length; index++) {
+      keptOpen.push(existingCalendar.open[index]);
+      keptClose.push(existingCalendar.close[index]);
+    }
+  }
+  const hasEnough = (opens: readonly number[]) => {
+    if (opens.length >= MAX_FUTURE_BARS) return true;
+    const countOk = opens.length >= FUTURE_BARS;
+    const drawingOk = drawingMax === null || drawingMax <= last || (opens.length > 0 && opens[opens.length - 1] >= drawingMax);
+    return countOk && drawingOk;
+  };
+  if (existingCalendar && hasEnough(keptOpen)) {
+    return {
+      seriesId,
+      zone,
+      future: { kind: "calendar", open: keptOpen, close: keptClose, coveredUntil: existingCalendar.coveredUntil },
+      anchoredOnBars,
+      last,
+      exhausted: false,
     };
   }
-  return { seriesId, zone, future, anchoredOnBars, last };
+
+  const client = marketClient(ctx);
+  let queryStart = keptOpen.length > 0 ? Math.max(last + 1, keptOpen[keptOpen.length - 1] + 1) : last + 1;
+  let coveredUntil = existingCalendar?.coveredUntil ?? targetEnd;
+  let exhausted = false;
+  const fetchedOpen: number[] = [];
+  const fetchedClose: number[] = [];
+  const totalCount = () => keptOpen.length + fetchedOpen.length;
+  const lastLoadedOpen = () => (fetchedOpen.length > 0 ? fetchedOpen[fetchedOpen.length - 1] : keptOpen[keptOpen.length - 1] ?? last);
+
+  while (queryStart < maxEnd && totalCount() < MAX_FUTURE_BARS) {
+    let after: string | undefined;
+    let windowEnd = Math.min(maxEnd, Math.max(targetEnd, queryStart + MIN_FUTURE_SPAN_MS));
+    let hitCalendarCeiling = false;
+    while (true) {
+      const remainingBudget = Math.max(1, MAX_FUTURE_BARS - totalCount());
+      const pageLimit = Math.min(CALENDAR_PAGE_LIMIT, remainingBudget);
+      const page = await client["calendar.bar_times"]({
+        calendarId: document.instrument.calendarId,
+        timeframe: document.series.timeframe!,
+        sessionScope: document.series.sessionScope,
+        start: `${queryStart}000000`,
+        end: `${windowEnd - 1}999999`,
+        ...(after ? { after } : {}),
+        limit: pageLimit,
+      });
+      if (page.timezone) zone = page.timezone;
+      const pageCovered = page.coveredUntil === null ? windowEnd : Date.parse(`${page.coveredUntil}T00:00:00Z`) + DAY_MS;
+      coveredUntil = existingCalendar ? Math.max(coveredUntil, pageCovered) : pageCovered;
+      for (let index = 0; index < page.open.length; index++) {
+        const tOpen = Math.round(Number(page.open[index]) / 1e6);
+        const tClose = Math.round(Number(page.close[index]) / 1e6);
+        if (tOpen <= lastLoadedOpen()) continue;
+        fetchedOpen.push(tOpen);
+        fetchedClose.push(tClose);
+      }
+      if (page.coveredUntil !== null && windowEnd >= pageCovered) hitCalendarCeiling = true;
+      const allOpenSatisfied = totalCount() >= FUTURE_BARS
+        && (drawingMax === null || drawingMax <= last || (totalCount() > 0 && lastLoadedOpen() >= drawingMax));
+      if (allOpenSatisfied || totalCount() >= MAX_FUTURE_BARS) {
+        break;
+      }
+      if (!page.next) break;
+      after = page.next;
+    }
+    const satisfied = totalCount() >= FUTURE_BARS
+      && (drawingMax === null || drawingMax <= last || (totalCount() > 0 && lastLoadedOpen() >= drawingMax));
+    if (satisfied || totalCount() >= MAX_FUTURE_BARS) break;
+    if (hitCalendarCeiling || windowEnd >= maxEnd) {
+      exhausted = true;
+      break;
+    }
+    // Extended closure (e.g. long holiday) or sparse timeframe (1d/1w): widen the horizon and continue paging.
+    queryStart = Math.max(windowEnd, lastLoadedOpen() + 1);
+    targetEnd = Math.min(maxEnd, windowEnd + Math.max(30 * DAY_MS, step * FUTURE_BARS * 3));
+  }
+
+  const future = mergeCalendarFuture(existingCalendar, { open: fetchedOpen, close: fetchedClose, coveredUntil }, last);
+  return { seriesId, zone, future, anchoredOnBars, last, exhausted };
 }
 
 export type ViewSyncPayload =
@@ -195,6 +350,7 @@ export class ChartViewSync {
   private sent = "";
   private next: ViewSyncPayload | null = null;
   private posting = false;
+  private timer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly ctx: ModuleContext,
@@ -202,20 +358,40 @@ export class ChartViewSync {
     private readonly isDisposed: () => boolean,
   ) {}
 
-  send(view: ChartView | null): void {
+  dispose(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.next = null;
+  }
+
+  send(view: ChartView | null, immediate = false): void {
     const shown = view?.visibleBars();
     const times = view?.barTimes?.() ?? chartEntry(this.chartId)?.feed.bars.time;
     if (!shown || !times || times.length === 0) return;
     const payload = buildViewSyncPayload(shown, times);
     if (!payload) return;
     this.next = payload;
-    this.postNext();
+    if (immediate) {
+      if (this.timer !== null) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      this.postNext();
+      return;
+    }
+    if (this.timer !== null) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.postNext();
+    }, 120);
   }
 
   /** A new window (or a new stream behind it): the range goes again, whatever was sent before. */
   resend(view: ChartView | null): void {
     this.sent = "";
-    this.send(view);
+    this.send(view, true);
   }
 
   private postNext(): void {

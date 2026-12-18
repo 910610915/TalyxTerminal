@@ -367,6 +367,17 @@ def test_tushare_takes_a_share_daily_when_configured_with_one_request_for_the_da
         market = await open_cn(tmp_path / "tushare", egress)
         try:
             await market.registry.entry("tushare").source.configure("tushare", {"token": "test-token"})
+            baostock_client = market.registry.entry("baostock").source.client
+            orig_query = baostock_client.query
+
+            async def _query_with_synthetic_actions(name, *args):
+                # BaostockReplay("cn") only records adjust factors for sh.600519; Tushare bulk now also
+                # fills corporate actions for all bulk members, so provide empty actions for the other two.
+                if name == "query_adjust_factor" and args and args[0] in ("sz.000001", "sh.600036"):
+                    return [], []
+                return await orig_query(name, *args)
+
+            monkeypatch.setattr(baostock_client, "query", _query_with_synthetic_actions)
             records = [await stock(market, code) for code in ("600519.SH", "000001.SZ", "600036.SH")]
             assert market.registry.rank(records[0], "bars", "1d")[0][0] == "tushare"
             assert market.registry.rank(records[0], "bars", "1h")[0][0] == "baostock"

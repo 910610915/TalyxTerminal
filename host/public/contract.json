@@ -1812,6 +1812,25 @@
     "unavailable"
    ]
   },
+  "workspace.reorder": {
+   "description": "Reorder open workspaces in the top bar; unlisted open workspaces keep their relative order at the end.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ReorderWorkspacesInput"
+   },
+   "output": {
+    "type": "array",
+    "items": {
+     "$ref": "#/$defs/OpenRecord"
+    }
+   }
+  },
   "workspace.rollback_save": {
    "description": "Restore the prior workspace snapshot after a failed module save, or remove an unfinished first-save snapshot.",
    "effects": [
@@ -7010,6 +7029,26 @@
     "savedAt"
    ],
    "title": "RenamedWorkspace",
+   "type": "object"
+  },
+  "ReorderWorkspacesInput": {
+   "additionalProperties": false,
+   "properties": {
+    "workspaceIds": {
+     "description": "Open workspace IDs in their desired display order.",
+     "items": {
+      "maxLength": 200,
+      "minLength": 1,
+      "type": "string"
+     },
+     "title": "Workspaceids",
+     "type": "array"
+    }
+   },
+   "required": [
+    "workspaceIds"
+   ],
+   "title": "ReorderWorkspacesInput",
    "type": "object"
   },
   "RevertChange": {

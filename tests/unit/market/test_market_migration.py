@@ -564,12 +564,17 @@ def test_older_format_v2_archive_upgrades_via_sdk_then_runs_post_import(tmp_path
 
     steps = {ver: (lambda fn=fn: fn(ctx)) for ver, fn in entry.module.format_steps.items()}
     ran_versions = run(upgrade.bring_up_to_date(target_data, entry.module.format_version, steps))
-    assert ran_versions == [3, 4, 5, 6]
+    assert ran_versions == list(range(3, entry.module.format_version + 1))
 
     upgraded = SourceSettings(target_data).saved["databento"]
     assert upgraded["settings"]["dataset"] == "EQUS.MINI"
 
-    report = run(market_migration.post_import(ctx, PostImportContext(archiveFormatVersion=2, currentFormatVersion=6)))
+    report = run(
+        market_migration.post_import(
+            ctx,
+            PostImportContext(archiveFormatVersion=2, currentFormatVersion=entry.module.format_version),
+        )
+    )
     assert any(item.title == "Databento" and item.settingsTarget == "market.sources" for item in report.missingSecrets)
 
 

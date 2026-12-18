@@ -469,6 +469,35 @@ class MigrationService:
                     mod_summary = str(checked["summary"])
                 will_upgrade = bool(checked.get("willUpgrade", will_upgrade))
                 mod_warnings = [str(w) for w in (checked.get("warnings") or [])]
+            else:
+                compatible = False
+                if not installed.enabled:
+                    mod_warnings.append(
+                        t(
+                            "{name} is currently disabled and not running; enable it before importing so its archive data can be validated.",
+                            name=installed.manifest["name"],
+                        )
+                    )
+                else:
+                    state_label = proc.state if proc is not None else "stopped"
+                    problem = (proc.problem if proc is not None else None) or ""
+                    if problem:
+                        mod_warnings.append(
+                            t(
+                                "{name} is not running ({state}: {problem}); fix or restart it before importing so its archive data can be validated.",
+                                name=installed.manifest["name"],
+                                state=state_label,
+                                problem=problem,
+                            )
+                        )
+                    else:
+                        mod_warnings.append(
+                            t(
+                                "{name} is not running ({state}); fix or restart it before importing so its archive data can be validated.",
+                                name=installed.manifest["name"],
+                                state=state_label,
+                            )
+                        )
 
             module_specs[mod_id] = {
                 "replacePaths": list(mig_decl.get("replacePaths") or []),

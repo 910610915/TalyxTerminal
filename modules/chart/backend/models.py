@@ -416,6 +416,14 @@ class ReadIndicatorInput(Model):
     category: Annotated[str | None, Field(min_length=1)] = None
     includeSource: bool = False
     file: Annotated[str | None, Field(min_length=1)] = None
+    startChar: Annotated[int | None, Field(ge=0)] = None
+    """
+    Starting character offset into sourceCode when view=one with includeSource=true or file
+    """
+    maxChars: Annotated[int | None, Field(ge=1, le=20_000)] = None
+    """
+    Maximum sourceCode characters to return in one page (bounded by the 20,000-character response limit)
+    """
     cursor: str | None = None
     """
     nextCursor of the previous page

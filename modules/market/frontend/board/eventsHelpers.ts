@@ -18,6 +18,12 @@ export interface ProviderSwitch {
   enabled: boolean;
 }
 
+export interface EventsWatchlistOption {
+  id: string;
+  name: string;
+  count: number;
+}
+
 export interface EventsPayload {
   now: string;
   syncingCalendar?: boolean;
@@ -25,6 +31,7 @@ export interface EventsPayload {
   calendar: BoardEventRow[];
   stream: BoardEventRow[];
   providers: ProviderSwitch[];
+  watchlists?: EventsWatchlistOption[];
   errors?: Record<string, string>;
 }
 

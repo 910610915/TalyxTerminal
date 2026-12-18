@@ -737,3 +737,88 @@ def test_footprint_session_seeds_forming_bar_and_reconnects(tmp_path: Path):
             await market.close()
 
     asyncio.run(main())
+
+
+def test_footprint_reconnect_backfill_dedupes_buffered_overlap_without_dropping_duplicate_live_prints(tmp_path: Path):
+    async def main():
+        now = now_ns()
+        bucket_open = now - (now % (60 * NS))
+        overlap_ts = bucket_open + 1_000
+        missed_ts = overlap_ts + 1_000
+
+        class GapSource:
+            id = "binance"
+            source_ids = ("binance",)
+            descriptor = {"name": "Binance", "sourceIds": ["binance"], "kinds": ["trades"], "assetClasses": ["crypto"], "credentials": "none", "paid": False, "supports": ["live"]}
+            key_configured = True
+
+            def __init__(self):
+                self.calls = 0
+                self.settings: dict[str, Any] = {}
+
+            async def load_secrets(self, source_id: str) -> None:
+                return
+
+            async def describe(self, source_id: str) -> dict:
+                return {
+                    "concurrency": 2,
+                    "requestsPerMinute": 120,
+                    "rows": [{"scope": {"venues": ["binance"], "assetClasses": ["crypto"]}, "kind": "trades", "live": "realtime", "historyRole": "full", "periods": []}],
+                }
+
+            async def live(self, source_id, target, kind, timeframe, price_basis, depth):
+                self.calls += 1
+                if self.calls == 1:
+                    yield {"type": "subscribed"}
+                    # Two legitimate identical live prints at different IDs must both be preserved (2 x 1.5 = 3.0).
+                    yield {"type": "trade", "id": "t1", "time": overlap_ts, "price": 60_000.0, "size": 1.5, "side": "buy"}
+                    yield {"type": "trade", "id": "t2", "time": overlap_ts, "price": 60_000.0, "size": 1.5, "side": "buy"}
+                    gap_emitted["on"] = True
+                    yield {"type": "gap", "problem": {"code": "source_unavailable", "message": "drop"}}
+                    return
+                yield {"type": "subscribed"}
+                await asyncio.sleep(10)
+
+            async def close(self) -> None:
+                return
+
+        gap_emitted = {"on": False}
+        market = Market(None, tmp_path / "m_bf", sources=[GapSource()])
+        market.microstructure._reconnect_backoff = (0.01,)
+        try:
+            await market.registry.refresh("binance")
+            btc_id = _pf_seed_crypto_perp(market, "binance", "BTC", closes=[60_000.0])
+            btc_rec = market.identity.record(btc_id)
+
+            async def fake_ensure(record, start, end, **_kwargs):
+                if not gap_emitted["on"]:
+                    return
+                # Flush overlapping buffered trade (1.5) + missed outage trade (4.0) into store.
+                market.microstructure.write_trades(
+                    record,
+                    {
+                        "time": np.asarray([overlap_ts, missed_ts], dtype=np.int64),
+                        "price": np.asarray([60_000.0, 60_000.0], dtype=np.float64),
+                        "size": np.asarray([1.5, 4.0], dtype=np.float64),
+                        "side": np.asarray([1, 1], dtype=np.int8),
+                    },
+                    source="binance",
+                )
+
+            market.microstructure.ensure_footprint_trades = fake_ensure
+
+            seen: list[dict[str, Any]] = []
+            stream = market.microstructure.footprint_session({"instrument": btc_rec, "timeframe": "1m", "priceStep": 10.0})
+            async for ev in stream:
+                seen.append(ev)
+                if ev.get("type") == "status" and ev.get("state") == "subscribed" and len([x for x in seen if x["type"] == "bar"]) >= 2:
+                    break
+            await stream.aclose()
+
+            bars_seen = [x["bar"] for x in seen if x["type"] == "bar"]
+            assert [round(b["volume"], 6) for b in bars_seen] == [1.5, 3.0, 7.0]
+        finally:
+            await market.close()
+
+    asyncio.run(main())
+

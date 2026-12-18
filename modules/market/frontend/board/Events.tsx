@@ -2,15 +2,15 @@
    and clean delegation to EventsCalendar and EventsReaderPane. */
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { language, ModuleContextProvider } from "@talyx/sdk";
-import { createClient } from "../../public/ts/types";
+import { createClient, type ContractTypes } from "../../public/ts/types";
 import { errorText, panelCall } from "../panel/data";
 import { openInstrumentInChart } from "./Detail";
 import { EventsCalendar } from "./EventsCalendar";
 import {
   eventCodeKind, eventMs, formatDayLabel, formatProviderName, formatRegion, isMajorCalendarRow,
   localDayKey, localDayKeyFromDate, matchesRegionFilter, matchesStreamMarket, patchProviderEnabled,
-  type DayGroup, type EventsPayload, type ImportanceMode, type ProviderSwitch, type RangeMode,
-  type ReaderState, type RegionFilter,
+  type DayGroup, type EventsPayload, type EventsWatchlistOption, type ImportanceMode, type ProviderSwitch,
+  type RangeMode, type ReaderState, type RegionFilter,
 } from "./eventsHelpers";
 import { EventsReaderPane } from "./EventsReader";
 import type { EventsKindFilter, EventsMarketFilter, Keys } from "./nav";
@@ -44,6 +44,8 @@ export function Events({
   const [streamKind, setStreamKind] = useState<"all" | "F" | "N">("all");
   const [streamQuery, setStreamQuery] = useState("");
   const [mine, setMine] = useState(false);
+  const [watchlistId, setWatchlistId] = useState<string>("");
+  const [liveWatchlists, setLiveWatchlists] = useState<EventsWatchlistOption[] | null>(null);
   const [openInst, setOpenInst] = useState<BoardInstrument | null>(null);
   const [reader, setReader] = useState<ReaderState | null>(null);
 
@@ -56,6 +58,36 @@ export function Events({
   useEffect(() => { setOnly(initialKind); }, [initialKind]);
   useEffect(() => { setStreamMarket(initialMarket); }, [initialMarket]);
 
+  // Subscribe to global watchlists stream so the Events watchlist selector stays synced across workspaces.
+  useEffect(() => {
+    let disposed = false;
+    type WatchlistsStreamItem = ContractTypes["stream:watchlists"]["item"];
+    const toOpt = (w: { id: string; name: string; sections: { members: unknown[] }[] }): EventsWatchlistOption => ({
+      id: w.id,
+      name: w.name,
+      count: w.sections.reduce((acc, s) => acc + s.members.length, 0),
+    });
+    const opened = ctx.streams.subscribe("market.watchlists", {}, item => {
+      if (disposed) return;
+      const ev = item as unknown as WatchlistsStreamItem;
+      if (ev.type === "snapshot") {
+        setLiveWatchlists(ev.watchlists.map(toOpt));
+      } else if (ev.type === "watchlist") {
+        const nextOpt = toOpt(ev.value);
+        setLiveWatchlists(prev => {
+          const base = prev ?? [];
+          return base.some(w => w.id === nextOpt.id)
+            ? base.map(w => (w.id === nextOpt.id ? nextOpt : w))
+            : [...base, nextOpt];
+        });
+      } else if (ev.type === "watchlist_removed") {
+        setLiveWatchlists(prev => (prev ?? []).filter(w => w.id !== ev.id));
+        setWatchlistId(prev => (prev === ev.id ? "" : prev));
+      }
+    }).then(sub => sub, () => null);
+    return () => { disposed = true; void opened.then(sub => sub?.close()); };
+  }, [ctx]);
+
   const reload = useCallback((force = false, silent = false) => {
     const seq = ++reqId.current;
     if (force) syncPollCount.current = 0;
@@ -66,6 +98,7 @@ export function Events({
     void panelCall<EventsPayload>(ctx, "board_events", {
       language: uiLang,
       onlyWatchlists: mine,
+      ...(mine && watchlistId ? { watchlistId } : {}),
       start: startYesterday.toISOString(),
       end: end7d.toISOString(),
       ...(force ? { force: true } : {}),
@@ -79,7 +112,7 @@ export function Events({
       setRpcErr(errorText(err));
       setLoading(false);
     });
-  }, [ctx, mine, uiLang]);
+  }, [ctx, mine, watchlistId, uiLang]);
 
   useEffect(() => {
     syncPollCount.current = 0;
@@ -313,6 +346,7 @@ export function Events({
   }, [streamItems, todayKey, tomorrowKey, yesterdayKey]);
 
   const providers = data?.providers ?? [];
+  const watchlists = liveWatchlists ?? data?.watchlists ?? [];
 
   const resetCalendarFilters = () => {
     didAutoScrollRef.current = false;
@@ -387,7 +421,7 @@ export function Events({
         onQueryChange={setCalQuery}
         onRetry={() => reload(true, false)}
         onResetFilters={resetCalendarFilters}
-        onResetMineAndFilters={() => { setMine(false); resetCalendarFilters(); }}
+        onResetMineAndFilters={() => { setMine(false); setWatchlistId(""); resetCalendarFilters(); }}
         onOpenSymbol={openSymbol}
         onCloseInst={() => setOpenInst(null)}
       />
@@ -396,6 +430,8 @@ export function Events({
         streamMarket={streamMarket}
         streamQuery={streamQuery}
         mine={mine}
+        watchlistId={watchlistId}
+        watchlists={watchlists}
         providers={providers}
         loading={loading}
         syncingStream={Boolean(data?.syncingStream)}
@@ -408,11 +444,12 @@ export function Events({
         onStreamKindChange={setStreamKind}
         onStreamMarketChange={setStreamMarket}
         onStreamQueryChange={setStreamQuery}
-        onMineChange={setMine}
+        onMineChange={v => { setMine(v); if (!v) setWatchlistId(""); }}
+        onWatchlistIdChange={setWatchlistId}
         onToggleProvider={p => void toggleProvider(p)}
         onRefresh={() => reload(true, false)}
         onResetFilters={resetStreamFilters}
-        onResetMineAndFilters={() => { setMine(false); resetStreamFilters(); }}
+        onResetMineAndFilters={() => { setMine(false); setWatchlistId(""); resetStreamFilters(); }}
         onOpenBody={ev => void openBody(ev)}
         onOpenSymbol={openSymbol}
         onCloseReader={() => setReader(null)}

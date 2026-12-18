@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 from collections import deque
 from dataclasses import replace as dc_replace
 
@@ -41,49 +40,62 @@ from vocabulary.identity import timeframe_nanoseconds
 from vocabulary.instruments import MarketSeries
 
 from . import bar_gaps, bars, calendars
-from .common import DAY_NS, MarketError, now_ns
+from .common import DAY_NS, NS, MarketError, now_ns
 from .data import WINDOW_FILL_LIMIT, Fill, Plan
+from .live_parts import (
+    APPEND_BYTES as APPEND_BYTES,
+)
+from .live_parts import (
+    APPEND_ROWS as APPEND_ROWS,
+)
+from .live_parts import (
+    BACKOFF as BACKOFF,
+)
+from .live_parts import (
+    CATCH_UP_REQUESTS as CATCH_UP_REQUESTS,
+)
+from .live_parts import (
+    FATAL as FATAL,
+)
+from .live_parts import (
+    GRACE as GRACE,
+)
+from .live_parts import (
+    ROW_BYTES as ROW_BYTES,
+)
+from .live_parts import (
+    WRITE_EVERY as WRITE_EVERY,
+)
+from .live_parts import (
+    QuoteBarDriver,
+    fill_holes,
+    lacking_all,
+    lacking_for,
+    mend_loop,
+    poll_history_loop,
+    record_missed_spans,
+)
+from .live_parts import (
+    _merge_spans as _merge_spans,
+)
+from .live_parts import (
+    _row_columns as _row_columns,
+)
+from .live_parts import (
+    _same_rows as _same_rows,
+)
+from .live_parts import (
+    _wire_row as _wire_row,
+)
+from .live_parts import (
+    live_periods as live_periods,
+)
+from .live_parts import (
+    log as log,
+)
 from .routing import LIVE, PRIORITY, in_worker
+from .sources.mt5_helpers import mt5_uses_24_5_gap_calendar
 from .store import SeriesKey
-
-GRACE = 10.0
-APPEND_ROWS = 500
-APPEND_BYTES = 1_000_000
-ROW_BYTES = 120
-BACKOFF = (1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
-CATCH_UP_REQUESTS = 200
-WRITE_EVERY = 2.0
-log = logging.getLogger(__name__)
-FATAL = {"not_found", "unsupported", "unauthorized", "forbidden"}
-
-
-def _wire_row(rows: bars.Columns, index: int = -1) -> dict:
-    wire = bars.to_wire(bars.take(rows, slice(index, None if index == -1 else index + 1)))
-    return {name: values[0] for name, values in wire.items()}
-
-
-def _row_columns(row: dict) -> bars.Columns:
-    return {name: np.asarray([value], dtype=np.int64 if name in ("time", "close_time") else np.float64)
-            for name, value in row.items()}
-
-
-def live_periods(row: dict | None) -> list[str]:
-    if not row:
-        return []
-    if row.get("livePeriods") is not None:
-        return list(row["livePeriods"])
-    return [period["timeframe"] for period in (row.get("periods") or ())]
-
-
-def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    merged: list[tuple[int, int]] = []
-    for a, b in sorted(spans):
-        if merged and a <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-        else:
-            merged.append((a, b))
-    return merged
-
 
 # ── consumer ───────────────────────────────────────────────────────────────
 
@@ -103,8 +115,8 @@ class Consumer:
                 item = next((entry for entry in self.items if entry["type"] == "_replace" and "fill" in entry), item)
             self.items.clear()
             self.pending_rows = 0
-        elif any(entry["type"] == "_replace" for entry in self.items) and kind == "append":
-            return  # the replace built at send time will carry these rows
+        elif any(entry["type"] == "_replace" for entry in self.items) and kind in ("append", "update"):
+            return  # the replace built at send time carries latest rows and forming state (no stale update flash-back)
         elif kind == "update":
             if self.items and self.items[-1]["type"] == "update":
                 self.items.pop()
@@ -246,6 +258,17 @@ class WindowFill:
                 upstream.last_closed = last_stored if upstream.last_closed is None else max(upstream.last_closed, last_stored)
         self.done.set()
         session.broadcast({"type": "_replace", "fill": result.wire()})
+        # If a bar closed on the boundary while WindowFill was running and Upstream already subscribed,
+        # catch up the missed boundary bar immediately so startup rollover never leaves a gap.
+        upstream = getattr(session, "upstream", None)
+        if upstream is not None and getattr(upstream, "subscribed", False):
+            need = session.need_from() if callable(getattr(session, "need_from", None)) else None
+            if need is not None and upstream.plan.base:
+                closed_now = data.closed_until(
+                    session.instrument, upstream.plan.base, data.published_through(upstream.plan, now_ns()),
+                )
+                if need < closed_now:
+                    session.market.track_task(asyncio.ensure_future(upstream.catch_up()))
         if (
             effective_problem is not None
             and not has_rows
@@ -286,6 +309,7 @@ class SeriesSession:
         self.state, self.problem, self.since = "connecting", None, now_ns()
         self._empty_fill_problem: dict | None = None
         self._poller: asyncio.Task | None = None
+        self._quote_driver: QuoteBarDriver | None = None
         self.window = WindowFill(self, self.missed)
         self.sent: bars.Columns = bars.empty()  # bars built from another base's live rows and sent (see the module)
         self.holes: list[tuple[int, int]] = []  # spans of the window the source did not give, asked for again
@@ -402,17 +426,36 @@ class SeriesSession:
 
     # lifecycle
 
+    def _start_history_only(self) -> None:
+        self.set_status("history_only")
+        if self._poller is None or self._poller.done():
+            self._poller = asyncio.ensure_future(self._poll_history())
+        if self._quote_driver is None:
+            driver = QuoteBarDriver(self)
+            if driver.start():
+                self._quote_driver = driver
+
+    def _stop_history_only(self) -> None:
+        if self._quote_driver is not None:
+            self._quote_driver.stop()
+            self._quote_driver = None
+        if self._poller is not None:
+            self._poller.cancel()
+            self._poller = None
+
     async def begin(self) -> None:
         upstream = self.live.upstream_for(self)
         if upstream is None:
-            self.set_status("history_only")
-            self._poller = asyncio.ensure_future(self._poll_history())
+            self._start_history_only()
             return
         self.upstream = upstream
         self.live_plan = upstream.plan
         await upstream.attach(self)
 
     async def end(self) -> None:
+        if self._quote_driver is not None:
+            self._quote_driver.stop()
+            self._quote_driver = None
         for task in (self._poller, self._mender, self.closer):
             if task is not None:
                 task.cancel()
@@ -423,13 +466,8 @@ class SeriesSession:
             self.upstream.detach(self)
 
     async def _poll_history(self) -> None:
-        """No live source: fill the tail at each bar close."""
-        while True:
-            await self.on_filled(fill_self=True)
-            step = timeframe_nanoseconds(self.plan.base or self.target) or 86_400 * 10**9
-            now = now_ns()
-            wait = max(5.0, min(300.0, ((now // step + 1) * step - now) / 1e9 + 2))
-            await asyncio.sleep(wait)
+        """No live source: fill the tail at each bar close (exception-protected)."""
+        await poll_history_loop(self)
 
     # building items
 
@@ -458,8 +496,16 @@ class SeriesSession:
             last = int(times[-1])
             self.last_closed = last if self.last_closed is None else max(self.last_closed, last)
             self._clear_empty_fill_problem()
+            if self._quote_driver is not None:
+                self._quote_driver.reconcile(self.last_closed)
         self.revision = page["revision"]
-        page["forming"] = self.forming or page["forming"]
+        # Drop stale forming bar whose open timestamp is already covered by closed bars in page/last_closed.
+        if self.forming is not None and self.last_closed is not None and int(self.forming["time"]) <= self.last_closed:
+            self.forming = None
+        forming = self.forming or page["forming"]
+        if forming is not None and self.last_closed is not None and int(forming["time"]) <= self.last_closed:
+            forming = None
+        page["forming"] = forming
         if page["forming"]:
             self._clear_empty_fill_problem()
         return page
@@ -538,6 +584,10 @@ class SeriesSession:
             return
         self.last_closed = int(rows["time"][-1])
         self._clear_empty_fill_problem()
+        if self._quote_driver is not None:
+            self._quote_driver.reconcile(self.last_closed)
+        if self.forming is not None and int(self.forming["time"]) <= self.last_closed:
+            self.forming = None
         if not self.same_base():
             sent = bars.merge(self.sent, rows)
             self.sent = bars.take(sent, slice(max(bars.length(sent) - self.warmup, 0), None))
@@ -559,6 +609,12 @@ class SeriesSession:
         if self.same_timeframe():
             self._append(self._render(_row_columns(row)))
             return
+        if self.period is not None and row["time"] >= self.period[1]:
+            # Finalize and emit the previous aggregated period before switching to the new period
+            # so a missing midnight/closing tail bar never drops the entire completed higher-TF bar.
+            if bars.length(self.period_rows):
+                self._append(self._render(self.period_rows))
+            self.period, self.period_rows, self.forming, self._forming_base = None, bars.empty(), None, None
         if self.period is None or row["time"] >= self.period[1] or row["time"] < self.period[0]:
             await self._load_period(row["time"])
         if self._forming_base is not None and row["time"] >= self._forming_base["time"]:
@@ -575,6 +631,10 @@ class SeriesSession:
         if self.same_timeframe():
             self._update(self._render(_row_columns(row)))
             return
+        if self.period is not None and row["time"] >= self.period[1]:
+            if bars.length(self.period_rows):
+                self._append(self._render(self.period_rows))
+            self.period, self.period_rows, self.forming, self._forming_base = None, bars.empty(), None, None
         if self.period is None or row["time"] >= self.period[1] or row["time"] < self.period[0]:
             await self._load_period(row["time"])
         self._forming_base = dict(row)
@@ -624,67 +684,13 @@ class SeriesSession:
     def _adjusted(self) -> bool:
         return self.series.adjustment in ("split", "split_dividend")
 
-    # holes
+    # holes (delegated to live_parts.poller)
 
-    def missed(self, start: int, end: int, *, live: bool = False) -> None:
-        """[start, end) of the window or live base was asked for and not all given (refused, a failed request, or a
-        dropped live bar): it is asked for again until held. For aggregated timeframes whose stored base differs from
-        the live base, mid-period gaps mend ``live_plan`` directly so ``period_rows`` and the forming bar stay
-        accurate while already-closed target bars mend ``self.plan``."""
-        if start >= end:
-            return
-        now = now_ns()
-        holes = self.holes
-        live_holes = self.live_holes
-        if live and not self.same_base() and self.live_plan is not None:
-            cur_start, cur_end = self.period_of(now)
-            if self.period is not None:
-                cur_start = min(cur_start, self.period[0])
-                cur_end = max(cur_end, self.period[1])
-            if start < cur_start:
-                closed_end = min(end, cur_start)
-                p_start = max(self.period_of(start)[0], self.window_start(now))
-                p_end = self.period_of(closed_end - 1)[1]
-                if p_start < p_end:
-                    holes = _merge_spans([*holes, (p_start, p_end)])
-            if end > cur_start:
-                l_start = max(start, cur_start)
-                l_end = min(end, cur_end)
-                if l_start < l_end:
-                    live_holes = _merge_spans([*live_holes, (l_start, l_end)])
-        else:
-            start = max(start, self.window_start(now))
-            if start >= end:
-                return
-            holes = _merge_spans([*holes, (start, end)])
-        changed = holes != self.holes or live_holes != self.live_holes
-        self.holes = holes
-        self.live_holes = live_holes
-        if not self.holes and not self.live_holes:
-            return
-        if self._mender is None or self._mender.done():
-            self._mender = asyncio.ensure_future(self._mend())
-            self.market.track_task(self._mender)
-        elif changed:
-            self._mend_wake.set()
+    def missed(self, start: int, end: int, *, live: bool = False, current_period: tuple[int, int] | None = None) -> None:
+        record_missed_spans(self, start, end, live=live, current_period=current_period)
 
     async def _fill_holes(self, plan: Plan, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
-        """Fill missing spans on ``plan`` and return only spans where stored rows actually changed."""
-        data = self.market.data
-        store = self.market.store
-        changed: list[tuple[int, int]] = []
-        for start, end in spans:
-            before = await in_worker(store.read, plan.key, start, end)
-            try:
-                result = await data.fill(plan, start, end, limit=None)
-            except MarketError:
-                continue
-            if result.state not in ("done", "partial"):
-                continue
-            after = await in_worker(store.read, plan.key, start, end)
-            if bars.length(after) and not _same_rows(before, after):
-                changed.append((start, end))
-        return changed
+        return await fill_holes(self, plan, spans)
 
     async def _reload_forming_period(self) -> None:
         """Reload in-memory ``period_rows`` after mending live-base rows and recompute the forming bar."""
@@ -720,108 +726,17 @@ class SeriesSession:
             self._update(self._render(self.period_rows))
 
     async def _mend(self) -> None:
-        attempt = 0
-        while True:
-            self._mend_wake.clear()
-            asked = list(self.holes)
-            asked_live = list(self.live_holes)
-            left, left_live, retry_at = await in_worker(self._lacking_all, asked, asked_live)
-            self.holes = _merge_spans([*left, *(hole for hole in self.holes if hole not in asked)])
-            self.live_holes = _merge_spans([*left_live, *(hole for hole in self.live_holes if hole not in asked_live)])
-            if not self.holes and not self.live_holes:
-                return
-            wait = BACKOFF[min(attempt, len(BACKOFF) - 1)] if retry_at is None else (retry_at - now_ns()) / 1e9
-            if wait > 0:
-                try:
-                    await asyncio.wait_for(self._mend_wake.wait(), wait)
-                    attempt = 0
-                    continue
-                except TimeoutError:
-                    pass
-            token = PRIORITY.set(LIVE)
-            try:
-                changed_main = await self._fill_holes(self.plan, list(self.holes)) if self.holes else []
-                changed_live = (
-                    await self._fill_holes(self.live_plan, list(self.live_holes))
-                    if self.live_holes and self.live_plan is not None
-                    else []
-                )
-            finally:
-                PRIORITY.reset(token)
-            need_replace = False
-            reload_forming = False
-            if changed_main:
-                if not self.same_timeframe() and self.same_base():
-                    for s, e in changed_main:
-                        if self.period is not None and s < self.period[1] and e > self.period[0]:
-                            reload_forming = True
-                        if self.period is None or s < self.period[0]:
-                            need_replace = True
-                else:
-                    need_replace = True
-            if changed_live and self.live_plan is not None:
-                now = now_ns()
-                cur_start, cur_end = self.period if self.period is not None else self.period_of(now)
-                closed_periods: set[tuple[int, int]] = set()
-                for s, e in changed_live:
-                    if s < cur_end and e > cur_start:
-                        reload_forming = True
-                    if s < cur_start:
-                        p_limit = min(e, cur_start)
-                        if s < p_limit:
-                            p_start, p_end = self.period_of(s)
-                            while p_start < p_limit and p_end > p_start:
-                                if p_end <= cur_start and p_end <= now:
-                                    closed_periods.add((p_start, p_end))
-                                p_start, p_end = self.period_of(p_end)
-                if closed_periods:
-                    for p_start, p_end in sorted(closed_periods):
-                        raw = await in_worker(self.market.store.read, self.live_plan.key, p_start, p_end)
-                        unwritten = self.upstream.unwritten if self.upstream else None
-                        if unwritten is not None and bars.length(unwritten):
-                            raw = bars.merge(raw, bars.window(unwritten, p_start, p_end))
-                        if bars.length(raw):
-                            rebuilt = self._render(raw)
-                            if bars.length(rebuilt):
-                                sent = bars.merge(self.sent, rebuilt)
-                                self.sent = bars.take(sent, slice(max(bars.length(sent) - self.warmup, 0), None))
-                    need_replace = True
-            if reload_forming:
-                await self._reload_forming_period()
-            if need_replace:
-                self.broadcast({"type": "_replace"})
-            if changed_main or changed_live:
-                attempt = 0
-            else:
-                attempt += 1
+        await mend_loop(self)
 
     def _lacking_for(self, plan: Plan, holes: list[tuple[int, int]]) -> tuple[list[tuple[int, int]], int | None, bool]:
-        data, now = self.market.data, now_ns()
-        pointer = self.market.store.pointer(plan.key)
-        waiting = pointer.get("unavailable", []) if pointer else []
-        left, retries, due = [], [], False
-        for start, end in holes:
-            closed = end <= data.reach_end(plan, end, now)
-            if closed and not data.missing(plan, start, end, retry_unavailable=True, now=now):
-                continue
-            left.append((start, end))
-            due = due or not closed or bool(data.missing(plan, start, end, now=now))
-            retries += [int(retry) for a, b, retry, _problem in waiting if a < end and start < b and int(retry) > now]
-        return left, (min(retries) if retries else None), due
+        return lacking_for(self, plan, holes)
 
     def _lacking_all(
         self,
         holes: list[tuple[int, int]],
         live_holes: list[tuple[int, int]],
     ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], int | None]:
-        left, retry_main, due_main = self._lacking_for(self.plan, holes) if holes else ([], None, False)
-        if live_holes and self.live_plan is not None:
-            left_live, retry_live, due_live = self._lacking_for(self.live_plan, live_holes)
-        else:
-            left_live, retry_live, due_live = [], None, False
-        retries = [r for r in (retry_main, retry_live) if r is not None]
-        retry_at = None if (due_main or due_live or not retries) else min(retries)
-        return left, left_live, retry_at
+        return lacking_all(self, holes, live_holes)
 
     def _lacking(self, holes: list[tuple[int, int]]) -> tuple[list[tuple[int, int]], int | None]:
         """The holes not wholly held yet, and when to ask again: the earliest retry time of the spans the source
@@ -980,6 +895,8 @@ class Upstream:
         base = self.plan.base
         if not base or curr_open <= prev_closed:
             return None
+        if not mt5_uses_24_5_gap_calendar(self.instrument):
+            return None
         step = timeframe_nanoseconds(base)
         if step is not None and step < DAY_NS:
             if curr_open - prev_closed <= step:
@@ -1002,14 +919,21 @@ class Upstream:
             prev_closed = self.last_closed
             self.last_closed = row["time"]
             self.unwritten = bars.merge(self.unwritten, _row_columns(row))
+            # Advance sessions (finalizing any completed higher-TF period) BEFORE scheduling gap holes
+            # so a missing midnight/tail bar never leaves session.period stale and drops the daily bar.
+            # Preserve prev_period when this bar closed that period cleanly so mid-period drops still
+            # heal on live_plan and rebuild session.sent.
+            sessions_snap = tuple(self.sessions)
+            prev_periods = {s: s.period for s in sessions_snap}
+            for session in sessions_snap:
+                await session.on_closed(row)
             if prev_closed is not None and self.subscribed:
                 gap = await self._missed_live_gap(prev_closed, row["time"])
                 if gap is not None:
                     for session in tuple(self.sessions):
-                        if session.window.done.is_set():
-                            session.missed(gap[0], gap[1], live=True)
-            for session in tuple(self.sessions):
-                await session.on_closed(row)
+                        prev_p = prev_periods.get(session)
+                        cur_p = prev_p if (prev_p is not None and row["time"] < prev_p[1]) else None
+                        session.missed(gap[0], gap[1], live=True, current_period=cur_p)
         else:
             if self.last_closed is not None and row["time"] <= self.last_closed:
                 return
@@ -1065,10 +989,10 @@ class Upstream:
         # Rows not yet past the publish cutoff are stored but not counted as fetched: once past it, the next read
         # fetches them from history and the final values replace them.
         cutoff = self.market.data.published_through(self.plan, now_ns())
-        # Coinbase's WebSocket supplies trades, and a subscription can begin partway into a minute.
-        # Only REST can declare that minute final, even when the next trade arrives after its close.
+        # Coinbase WebSocket builds 1m from trades (may start mid-minute); Dukascopy live builds 1m from
+        # Swissquote BBO (volume=0). Keep both provisional so official REST / daily .bi5 archives always replace them.
         provisional = rows["close_time"] > cutoff
-        if self.source_id == "coinbase" and self.plan.base == "1m":
+        if (self.source_id == "coinbase" or self.source_id == "dukascopy") and self.plan.base == "1m":
             provisional[:] = True
         spans = [(int(a), int(b)) for a, b in zip(rows["time"][~provisional], rows["close_time"][~provisional], strict=True)]
         def write():  # the revision lists the instrument's stored series (a directory): in the worker too
@@ -1084,17 +1008,24 @@ class Upstream:
 
     async def settle(self) -> dict | None:
         """Rows sent before the source published them are fetched again once it has (Yahoo's daily bar four hours
-        after the close, the Hong Kong closing auction): when the final values differ from what went out, every
-        session gets a replace. A fetch that fails keeps the rows for the next settle and returns its problem."""
+        after the close, the Hong Kong closing auction, Dukascopy's next-day .bi5 bundle): when the final values
+        differ from what went out, every session gets a replace."""
         rows = self.provisional
         if not bars.length(rows):
             return None
         data = self.market.data
-        due = rows["close_time"] <= data.published_through(self.plan, now_ns())
+        now = now_ns()
+        if self.source_id == "dukascopy" and self.plan.base == "1m":
+            # Dukascopy publishes a UTC day's .bi5 archive ~2h after UTC midnight.
+            day_publish = (((rows["close_time"] - 1) // DAY_NS) + 1) * DAY_NS + 2 * 3600 * NS
+            due = day_publish <= now
+        else:
+            due = rows["close_time"] <= data.published_through(self.plan, now)
         if not due.any():
             return None
         sent = bars.take(rows, due)
-        start, end = int(sent["time"][0]), int(sent["time"][-1]) + 1
+        # Cover the full [open, close_time) span so settle never leaves 59.999s fragment holes between bars.
+        start, end = int(sent["time"][0]), int(sent["close_time"][-1])
         fill = await data.fill(self.plan, start, end, limit=None)
         if fill.problem is not None:
             return fill.problem
@@ -1104,12 +1035,6 @@ class Upstream:
             for session in tuple(self.sessions):
                 session.broadcast({"type": "_replace"})
         return None
-
-
-def _same_rows(a: bars.Columns, b: bars.Columns) -> bool:
-    if not b or bars.length(a) != bars.length(b) or not np.array_equal(a["time"], b["time"]):
-        return False
-    return all(np.array_equal(a[name], b[name], equal_nan=True) for name in bars.BAR_COLUMNS[2:])
 
 
 # ── the manager ────────────────────────────────────────────────────────────
@@ -1299,11 +1224,37 @@ class Sessions:
                     session.live_plan = None
                 fresh = self.upstream_for(session)
                 if fresh is not None:
+                    session._stop_history_only()
                     session.upstream = fresh
                     session.live_plan = fresh.plan
                     self.market.track_task(asyncio.ensure_future(fresh.attach(session)))
                 else:
-                    session.set_status("history_only")
+                    session._start_history_only()
+            session.revision = None
+            session.broadcast({"type": "_replace"})
+
+    def notify_history_updated(self, series_keys) -> None:
+        """Notify online bar and auxiliary sessions that stored history for ``series_keys`` was updated
+        (e.g. by background ``auto_update_once``) so active charts refresh immediately."""
+        from .live_aux import AuxSession
+
+        keys = {series_keys} if isinstance(series_keys, SeriesKey) else set(series_keys or ())
+        if not keys:
+            return
+        for session in list(self.sessions.values()):
+            if isinstance(session, AuxSession):
+                plan_key = session.storage_key or (session.plan.key if session.plan is not None else None)
+                if plan_key in keys:
+                    session.broadcast({"type": "_replace"})
+                    wake = getattr(session, "_follow_wake", None)
+                    if wake is not None:
+                        wake.set()
+                continue
+            plan = getattr(session, "plan", None)
+            live_plan = getattr(session, "live_plan", None)
+            matched = (plan is not None and plan.key in keys) or (live_plan is not None and live_plan.key in keys)
+            if not matched:
+                continue
             session.revision = None
             session.broadcast({"type": "_replace"})
 

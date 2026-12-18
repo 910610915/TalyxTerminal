@@ -76,8 +76,8 @@ class YahooSource(Source):
             row(SCOPE, "quotes", live="delayed"),
             row({"markets": ["US", "HK"]}, "actions", [("1d", "1962-01-02", 100000)]),
             row({"markets": ["CN"]}, "actions", [("1d", "1990-12-19", 100000)]),
-            row({"markets": ["US"]}, "classification"),
-            row({"markets": ["US"]}, "shares", [("1d", "2015-10-01", 100000)]),
+            row({"markets": ["US", "HK"]}, "classification"),
+            row({"markets": ["US", "HK"]}, "shares", [("1d", "2015-10-01", 100000)]),
         ], concurrency=8, rpm=None)
 
     # ── search ──────────────────────────────────────────────────────────────
@@ -150,6 +150,8 @@ class YahooSource(Source):
             return await self._actions(symbol, calendar, start, end)
         if kind != "bars":
             raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
+        if price_basis != "last":
+            raise MarketError("unsupported", t("{Source} only provides last price bars", Source=self.descriptor["name"]), source_id=self.id)
         interval = _INTERVAL.get(timeframe)
         if interval is None:
             raise MarketError("unsupported", t("Yahoo has no {timeframe} bars", timeframe=timeframe), source_id=self.id)
@@ -312,10 +314,29 @@ class YahooSource(Source):
                 announced = True
                 yield {"type": "subscribed", "mode": "delayed", "delayMinutes": data["meta"].get("exchangeDataDelayedBy")}
             now = now_ns()
-            for i in range(bars.length(columns)):
+            meta = data.get("meta") or {}
+            delay_min = max(0, int(meta.get("exchangeDataDelayedBy") or 0))
+            effective_now = now - delay_min * 60 * NS
+            market_ts = int(meta["regularMarketTime"]) * NS if meta.get("regularMarketTime") else None
+            total = bars.length(columns)
+            for i in range(total):
                 row_value = {name: (int(values[i]) if name in ("time", "close_time") else float(values[i]))
                              for name, values in columns.items()}
-                yield {"type": "bar", "row": row_value, "closed": row_value["close_time"] <= now}
+                if i < total - 1:
+                    is_closed = row_value["close_time"] <= now
+                else:
+                    is_closed = row_value["close_time"] <= effective_now
+                    if (
+                        is_closed
+                        and intraday
+                        and market_ts is not None
+                        and row_value["time"] <= market_ts < row_value["close_time"]
+                        and now - market_ts < 30 * 60 * NS
+                    ):
+                        # Yahoo's own latest trade timestamp is still inside this delayed intraday bar:
+                        # keep it forming instead of freezing for 30 minutes on the first poll.
+                        is_closed = False
+                yield {"type": "bar", "row": row_value, "closed": is_closed}
             await asyncio.sleep(self._pause(calendar))
 
     def _pause(self, calendar: str) -> float:

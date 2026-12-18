@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -14,6 +15,7 @@ import orjson
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 
+from ..secrets import redact_text
 from .models import (
     AI_PAGE_BUDGET_CHARS,
     AI_SINGLE_PAYLOAD_CHARS,
@@ -29,6 +31,44 @@ from .models import (
 _SWEEP_WRITE_INTERVAL = 200
 _AUDIT_FOLD_WINDOW_MS = 60_000
 _FOLDABLE_AUDIT_OUTCOMES = frozenset({"rejected", "error", "reconnecting"})
+
+_SENSITIVE_HEADER_NAME_RE = re.compile(
+    r"(?:^|[-_])(?:authorization|auth|token|secret|apikey|api[-_]?key|access[-_]?key|private[-_]?key|"
+    r"password|passwd|pwd|credential|credentials|cookie|session|signature)(?:$|[-_])|"
+    r"(?:token|secret|apikey|password|passwd|credential)$",
+    re.IGNORECASE,
+)
+_AUTH_SCHEME_VALUE_RE = re.compile(r"^(?:Bearer|Basic|Token|ApiKey)\s+\S+", re.IGNORECASE)
+
+
+def _redact_export_config_json(config_json: str) -> str:
+    """Redact sensitive custom outbound header values before writing a portable migration skeleton."""
+    try:
+        config = json.loads(config_json)
+    except ValueError:
+        return config_json
+    if not isinstance(config, dict):
+        return config_json
+    headers = config.get("headers")
+    if not isinstance(headers, dict) or not headers:
+        return config_json
+    sanitized: dict[str, Any] = {}
+    changed = False
+    for raw_key, raw_value in headers.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_value, str):
+            sanitized[raw_key] = raw_value
+            continue
+        if raw_value and (_SENSITIVE_HEADER_NAME_RE.search(raw_key) or _AUTH_SCHEME_VALUE_RE.match(raw_value.strip())):
+            sanitized[raw_key] = "[REDACTED]"
+            changed = True
+        else:
+            redacted = redact_text(raw_value)
+            if redacted != raw_value:
+                changed = True
+            sanitized[raw_key] = redacted
+    if not changed:
+        return config_json
+    return json.dumps({**config, "headers": sanitized}, ensure_ascii=False)
 
 
 _SCHEMA_SQL = """
@@ -116,7 +156,7 @@ class SignalStore:
                 row["name"],
                 row["kind"],
                 int(bool(row["enabled"])),
-                row["config_json"],
+                _redact_export_config_json(row["config_json"]),
                 row["created_at"],
                 row["updated_at"],
                 int(row["revision"]),

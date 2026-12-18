@@ -187,22 +187,38 @@ class InstrumentDetailService:
             return []
         by_period: dict[tuple[str, str], dict[str, Any]] = {}
         for r in fin_doc["rows"]:
+            raw_met = str(r.get("metric") or "").strip().lower()
+            if ":" in raw_met:
+                prefix, _, met = raw_met.partition(":")
+                if prefix == "dei":
+                    continue
+            else:
+                met = raw_met
+            val = _opt_float(r.get("value"))
+            if val is None:
+                continue
+            is_rev = met in _REV_METRICS
+            is_rev_yoy = met in _REV_YOY_METRICS
+            is_net = met in _NET_METRICS
+            is_net_yoy = met in _NET_YOY_METRICS
+            if not (is_rev or is_rev_yoy or is_net or is_net_yoy):
+                continue
             p_end = iso_of_ns(int(r["periodEnd"]))[:10] if str(r.get("periodEnd", "")).isdigit() else str(r.get("periodEnd") or "")[:10]
+            if not p_end:
+                continue
             scope = "single_quarter" if str(r.get("periodKind") or "FQ") == "FQ" else "cumulative"
             slot = by_period.setdefault((p_end, scope), {
                 "periodEnd": p_end, "periodLabel": p_end, "periodScope": scope,
                 "reportedDate": iso_of_ns(int(r["knownAt"]))[:10] if str(r.get("knownAt", "")).isdigit() else p_end,
                 "revenue": None, "revenueYoY": None, "netIncome": None, "netIncomeYoY": None,
             })
-            met = str(r.get("metric") or "").lower()
-            val = _opt_float(r.get("value"))
-            if met in _REV_METRICS and (slot["revenue"] is None or met in ("revenue", "revenues")):
+            if is_rev and (slot["revenue"] is None or met in ("revenue", "revenues")):
                 slot["revenue"] = val
-            elif met in _REV_YOY_METRICS:
+            elif is_rev_yoy:
                 slot["revenueYoY"] = val
-            elif met in _NET_METRICS and (slot["netIncome"] is None or met in ("net_income", "netincomeloss")):
+            elif is_net and (slot["netIncome"] is None or met in ("net_income", "netincomeloss")):
                 slot["netIncome"] = val
-            elif met in _NET_YOY_METRICS:
+            elif is_net_yoy:
                 slot["netIncomeYoY"] = val
         return sorted(by_period.values(), key=lambda x: x["periodEnd"], reverse=True)[:8]
 

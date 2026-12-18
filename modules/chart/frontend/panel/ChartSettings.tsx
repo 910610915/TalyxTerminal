@@ -4,7 +4,7 @@ import { t } from "../i18n";
    live in the chart's display (the backend stores it and never reads it); a chart template keeps them under a name. */
 import { useRef, useState } from "react";
 import { TxButton, TxCheckbox, TxColorInput, TxDialog, TxField, TxSelect, type ModuleContext } from "@talyx/sdk";
-import { commit, openOverlay, setUi, useStore, type PanelUi } from "../store";
+import { commit, openOverlay, setUi, timeZoneSyncPeersOf, useStore, type PanelUi } from "../store";
 import { DocumentInput } from "./DocumentField";
 import { clampMagnetRange, MAX_MAGNET_RANGE } from "../drawings/magnet";
 import { TemplateMenu } from "./TemplateMenu";
@@ -35,7 +35,14 @@ export function ChartSettings({ ctx, panelId, chartId }: { ctx: ModuleContext; p
   const [page, setPage] = useState<Page>("symbol");
   const close = () => openOverlay(panelId, null);
   if (!display || !document || !ui) return null;
-  const update = (patch: Partial<Display>) => void commit(ctx, chartId, [{ type: "display.update", patch }]);
+  const update = (patch: Partial<Display>) => {
+    void commit(ctx, chartId, [{ type: "display.update", patch }]);
+    if (patch.timeZone !== undefined) {
+      for (const peerId of timeZoneSyncPeersOf(chartId)) {
+        void commit(ctx, peerId, [{ type: "display.update", patch: { timeZone: patch.timeZone } }]);
+      }
+    }
+  };
   const setAnchor = (adjustmentAnchor: "latest" | "earliest") => void commit(ctx, chartId, [{ type: "selection.set", adjustmentAnchor }]);
   const cancel = () => {
     if (JSON.stringify(original.current) !== JSON.stringify(display)) void commit(ctx, chartId, [{ type: "display.replace", display: original.current! }]);

@@ -1,7 +1,7 @@
 /* Shared types and pure formatting/capability helpers for Market's Data panel tabs. */
 import type { Instrument } from "@talyx/vocab";
 import { t } from "../i18n";
-import type { CoverageRow, FetchKind, SourceRow } from "../panel/data";
+import { listOf, type CoverageRow, type FetchInput, type FetchKind, type SourceRow } from "../panel/data";
 
 export interface Mt5TerminalInfo {
   path: string;
@@ -59,20 +59,36 @@ export interface RecordingRow {
   kind: "trades" | "order_book";
   active: boolean;
   rows: number;
+  bytes?: number;
+  gaps?: number;
+  calendarId?: string;
+  marketOpen?: boolean;
+  stalled?: boolean;
   createdAt?: string;
   lastAt?: string | null;
   error?: string | null;
 }
 
+export type CapabilityGroupId = "bars" | "orderflow" | "derivatives" | "fundamentals";
+
 export interface DownloadCapability {
   id: string;
+  group?: CapabilityGroupId;
   fetchKind: FetchKind;
   label: string;
   sourceId: string;
   sourceName: string;
   depthLabel: string;
   maxDays?: number | null;
+  earliestNs?: number | null;
+  coveredBy?: string | null;
   paid?: boolean;
+  usageBilled?: boolean;
+  paidSources?: string[];
+  priceBases?: string[];
+  applicableCount?: number;
+  totalCount?: number;
+  scopeLabel?: string | null;
 }
 
 export interface RecordCapability {
@@ -81,11 +97,30 @@ export interface RecordCapability {
   sourceId: string;
   sourceName: string;
   note: string;
+  applicableCount?: number;
+  totalCount?: number;
+  scopeLabel?: string | null;
+}
+
+export interface CapabilityGroup {
+  id: CapabilityGroupId;
+  label: string;
+  items: DownloadCapability[];
+  priceBases?: string[];
+  priceBasisCounts?: Record<string, number>;
+  priceBasisLabels?: Record<string, string | null>;
 }
 
 export interface MarketCapabilities {
   downloadKinds: DownloadCapability[];
+  groups?: CapabilityGroup[];
   recordKinds: RecordCapability[];
+  priceBases?: string[];
+  priceBasisCounts?: Record<string, number>;
+  priceBasisLabels?: Record<string, string | null>;
+  supportsDelisted?: boolean;
+  totalCount?: number;
+  mixed?: boolean;
 }
 
 export interface MarketListEntry {
@@ -124,8 +159,19 @@ export interface GetListsPayload {
     items?: WatchlistMemberItem[];
     venue?: string;
     marketType?: string;
+    supportsDelisted?: boolean;
+    capabilities?: MarketCapabilities;
   }[];
-  screens: { id: string; name: string; market: string; targetMarket?: string | null; symbols?: string[] | null }[];
+  screens: {
+    id: string;
+    name: string;
+    market: string;
+    targetMarket?: string | null;
+    symbols?: string[] | null;
+    venue?: string;
+    marketType?: string;
+    capabilities?: MarketCapabilities;
+  }[];
   indices: { id: string; name: string; symbol: string; count: number; market: string }[];
   equityMarkets?: MarketListEntry[];
   cryptoMarkets?: MarketListEntry[];
@@ -147,11 +193,12 @@ export interface PickedList {
   supportsDelisted?: boolean;
   venue?: string;
   marketType?: string;
+  capabilities?: MarketCapabilities;
 }
 
 export type GetMode = "history" | "record";
 export type TargetTab = "symbols" | "lists";
-export type PriceBasisOption = "last" | "mark" | "index";
+export type PriceBasisOption = "last" | "mark" | "index" | "premium";
 
 export const VENUE_LABELS: Record<string, string> = {
   binance: "Binance",
@@ -170,6 +217,14 @@ export const VENUE_LABELS: Record<string, string> = {
   okx: "OKX",
 };
 
+const EMPTY_CAPS: MarketCapabilities = {
+  downloadKinds: [],
+  groups: [],
+  recordKinds: [],
+  priceBases: ["last"],
+  supportsDelisted: false,
+};
+
 export function marketLabel(venue: string): string {
   if (!venue) return "—";
   if (venue === "CN") return t("A-shares");
@@ -183,7 +238,7 @@ export function marketLabel(venue: string): string {
   if (venue.startsWith("asset:")) return `${t("Assets")} · ${venue.slice(6)}`;
   const low = venue.toLowerCase();
   if (low in VENUE_LABELS) return VENUE_LABELS[low]!;
-  if (low === "mt5:*") return t("MetaTrader 5");
+  if (low === "mt5" || low === "mt5:*") return t("MetaTrader 5");
   if (low.startsWith("mt5:")) return `MT5 · ${venue.slice(4)}`;
   return venue;
 }
@@ -211,9 +266,12 @@ export function datasetKindLabel(
     base = timeframe ? `${label} · ${timeframe}` : label;
   } else if (kind === "ohlcv" || kind === "bars") {
     if (timeframe === "1d") base = t("Daily bars");
-    else if (timeframe === "1m") base = t("1-minute bars");
-    else if (timeframe === "5m") base = t("5-minute bars");
+    else if (timeframe === "4h") base = t("4-hour bars");
     else if (timeframe === "1h") base = t("1-hour bars");
+    else if (timeframe === "30m") base = t("30-minute bars");
+    else if (timeframe === "15m") base = t("15-minute bars");
+    else if (timeframe === "5m") base = t("5-minute bars");
+    else if (timeframe === "1m") base = t("1-minute bars");
     else base = timeframe ?? t("Bars");
   } else {
     switch (kind) {
@@ -239,10 +297,10 @@ export function datasetKindLabel(
       case "option_chain": base = t("Option chain"); break;
       case "option_metrics": base = t("Option metrics"); break;
       case "index_weights": base = t("Index weights"); break;
-      case "long_short_account_ratio": base = t("Long/short ratio"); break;
-      case "top_trader_account_ratio": base = t("Top trader accounts"); break;
-      case "top_trader_position_ratio": base = t("Top trader positions"); break;
-      case "taker_volume": base = t("Taker volume"); break;
+      case "long_short_account_ratio": base = t("Long/short account ratio"); break;
+      case "top_trader_account_ratio": base = t("Top trader account ratio"); break;
+      case "top_trader_position_ratio": base = t("Top trader position ratio"); break;
+      case "taker_volume": base = t("Taker buy/sell volume"); break;
       default: base = kind.replaceAll("_", " "); break;
     }
   }
@@ -282,26 +340,37 @@ export function dateYearsAgo(years: number): string {
   return d.toISOString().slice(0, 10);
 }
 
+/** True when both dates are empty or startDate <= endDate (ISO YYYY-MM-DD comparison). */
+export function isValidDateRange(startDate: string, endDate: string): boolean {
+  const lo = startDate.trim();
+  const hi = endDate.trim();
+  if (!lo || !hi) return true;
+  return lo <= hi;
+}
+
 export function marketOfVenue(venueId: string): string {
   if (venueId === "CN") return "cn";
   if (venueId === "US") return "us";
   if (venueId === "HK") return "hk";
   if (venueId === "TW") return "tw";
-  if (venueId === "FX" || venueId.startsWith("mt5:")) return "fx";
+  if (venueId === "FX") return "fx";
+  if (venueId.toLowerCase().startsWith("mt5:")) return "mt5";
   return "crypto";
+}
+
+export function normalizeMarketType(rawMarketType: string | null | undefined): string | undefined {
+  const rawMt = (rawMarketType || "").toLowerCase();
+  if (rawMt === "swap" || rawMt === "perpetual" || rawMt === "perp") return "swap";
+  if (rawMt === "future" || rawMt === "futures") return "future";
+  if (rawMt === "option") return "option";
+  if (rawMt === "spot") return "spot";
+  return undefined;
 }
 
 export function instrumentToSymbol(inst: Instrument): InitialDownloadSymbol {
   const isCrypto = inst.identityVersion === 1;
   const mkt = marketOfVenue(inst.venueId);
-  const rawMt = (inst.marketType || "").toLowerCase();
-  const mt = rawMt === "swap" || rawMt === "perpetual"
-    ? "swap"
-    : rawMt === "future" || rawMt === "futures"
-      ? "futures"
-      : rawMt === "spot"
-        ? "spot"
-        : undefined;
+  const mt = normalizeMarketType(inst.marketType);
   const sym = inst.displaySymbol || inst.symbol;
   const label = inst.identityVersion === 2
     ? `${inst.symbol}${inst.name ? ` · ${inst.name}` : ""}`
@@ -312,7 +381,7 @@ export function instrumentToSymbol(inst: Instrument): InitialDownloadSymbol {
     label,
     market: mkt,
     venue: inst.venueId,
-    marketType: isCrypto ? mt : (mt === "futures" ? mt : undefined),
+    marketType: isCrypto ? mt : (mt === "future" ? mt : undefined),
   };
 }
 
@@ -320,55 +389,134 @@ export function symbolVenueBadge(sym: InitialDownloadSymbol): string {
   if (sym.market === "crypto") {
     const base = marketLabel(sym.venue || "COIN");
     if (sym.marketType === "swap") return `${base} · ${t("Perpetual")}`;
-    if (sym.marketType === "futures") return `${base} · ${t("Futures")}`;
+    if (sym.marketType === "future" || sym.marketType === "futures") return `${base} · ${t("Futures")}`;
+    if (sym.marketType === "option") return `${base} · ${t("Options")}`;
     if (sym.marketType === "spot") return `${base} · ${t("Spot")}`;
     return base;
   }
   return marketLabel(sym.venue || sym.market.toUpperCase());
 }
 
+/** Synthesize the 4 canonical UI groups from a MarketCapabilities object when backend ``groups`` is absent. */
+export function groupsOfCapabilities(caps: MarketCapabilities): CapabilityGroup[] {
+  if (caps.groups && caps.groups.length > 0) return caps.groups;
+  const order: [CapabilityGroupId, string][] = [
+    ["bars", t("Market bars")],
+    ["orderflow", t("Order flow & high-frequency")],
+    ["derivatives", t("Derivatives")],
+    ["fundamentals", t("Fundamentals & research")],
+  ];
+  const inferGroup = (item: DownloadCapability): CapabilityGroupId => {
+    if (item.group) return item.group;
+    if (item.id.startsWith("bars:")) return "bars";
+    if (item.id === "trades" || item.id === "quotes" || item.id === "order_book") return "orderflow";
+    if (
+      item.id === "funding_rate"
+      || item.id === "open_interest"
+      || item.id.includes("ratio")
+      || item.id === "taker_volume"
+      || item.id === "option_metrics"
+    ) return "derivatives";
+    return "fundamentals";
+  };
+  const out: CapabilityGroup[] = [];
+  for (const [gid, label] of order) {
+    const items = caps.downloadKinds.filter(item => inferGroup(item) === gid);
+    if (items.length > 0) {
+      out.push({
+        id: gid,
+        label,
+        items,
+        ...(gid === "bars" ? {
+          priceBases: caps.priceBases ?? ["last"],
+          priceBasisCounts: caps.priceBasisCounts,
+          priceBasisLabels: caps.priceBasisLabels,
+        } : {}),
+      });
+    }
+  }
+  return out;
+}
+
 export function capabilitiesFor(lists: GetListsPayload | null, picked: PickedList | null): MarketCapabilities {
+  if (!picked) return EMPTY_CAPS;
+  if (picked.capabilities) return picked.capabilities;
   const map = lists?.capabilities;
-  if (!map || !picked) return { downloadKinds: [], recordKinds: [] };
+  if (!map) return EMPTY_CAPS;
   if (picked.venue) {
+    if (picked.venue.toLowerCase().startsWith("mt5:")) {
+      return map[picked.venue] ?? map.mt5 ?? EMPTY_CAPS;
+    }
     const venueKey = picked.venue.toLowerCase();
     if (picked.marketType) {
-      const exact = map[`crypto:${venueKey}:${picked.marketType.toLowerCase()}`];
+      const mtNorm = picked.marketType.toLowerCase() === "futures" ? "future" : picked.marketType.toLowerCase();
+      const exact = map[`crypto:${venueKey}:${mtNorm}`];
       if (exact) return exact;
     }
     const byVenue = map[`crypto:${venueKey}`];
     if (byVenue) return byVenue;
   }
-  return map[picked.market] ?? map.mixed ?? { downloadKinds: [], recordKinds: [] };
+  if (picked.id && map[picked.id]) return map[picked.id]!;
+  return map[picked.market] ?? EMPTY_CAPS;
 }
 
 export function capabilitiesForSymbol(lists: GetListsPayload | null, sym: InitialDownloadSymbol): MarketCapabilities {
   const map = lists?.capabilities;
-  if (!map) return { downloadKinds: [], recordKinds: [] };
+  if (!map) return EMPTY_CAPS;
+  if (sym.venue && sym.venue.toLowerCase().startsWith("mt5:")) {
+    return map[sym.venue] ?? map.mt5 ?? EMPTY_CAPS;
+  }
   if (sym.market === "crypto" && sym.venue) {
     const venueKey = sym.venue.toLowerCase();
     if (sym.marketType) {
-      const exact = map[`crypto:${venueKey}:${sym.marketType.toLowerCase()}`];
+      const mtNorm = sym.marketType.toLowerCase() === "futures" ? "future" : sym.marketType.toLowerCase();
+      const exact = map[`crypto:${venueKey}:${mtNorm}`];
       if (exact) return exact;
     }
     const byVenue = map[`crypto:${venueKey}`];
     if (byVenue) return byVenue;
   }
-  return map[sym.market] ?? map.mixed ?? { downloadKinds: [], recordKinds: [] };
+  return map[sym.market] ?? EMPTY_CAPS;
 }
 
 export function mergeCapabilities(capsList: MarketCapabilities[]): MarketCapabilities {
   const dl = new Map<string, DownloadCapability>();
   const rec = new Map<string, RecordCapability>();
+  const bases = new Set<string>(["last"]);
+  let anyDelisted = false;
   for (const caps of capsList) {
+    if (caps.supportsDelisted) anyDelisted = true;
+    for (const b of caps.priceBases ?? []) bases.add(b);
     for (const item of caps.downloadKinds) {
-      if (!dl.has(item.id)) dl.set(item.id, item);
+      const existing = dl.get(item.id);
+      if (!existing) {
+        dl.set(item.id, item);
+      } else {
+        const mergedPaidSources = [
+          ...(existing.paidSources ?? ((existing.usageBilled || existing.paid) && existing.sourceName ? [existing.sourceName] : [])),
+          ...(item.paidSources ?? ((item.usageBilled || item.paid) && item.sourceName ? [item.sourceName] : [])),
+        ];
+        dl.set(item.id, {
+          ...existing,
+          paid: Boolean(existing.paid || item.paid),
+          usageBilled: Boolean(existing.usageBilled || item.usageBilled),
+          ...(mergedPaidSources.length > 0 ? { paidSources: [...new Set(mergedPaidSources)] } : {}),
+        });
+      }
     }
     for (const item of caps.recordKinds) {
       if (!rec.has(item.id)) rec.set(item.id, item);
     }
   }
-  return { downloadKinds: [...dl.values()], recordKinds: [...rec.values()] };
+  const downloadKinds = [...dl.values()];
+  const priceBases = [...bases];
+  const baseCaps: MarketCapabilities = {
+    downloadKinds,
+    recordKinds: [...rec.values()],
+    priceBases,
+    supportsDelisted: anyDelisted,
+  };
+  return { ...baseCaps, groups: groupsOfCapabilities(baseCaps) };
 }
 
 /** Build ordered search query candidates so slash/hyphen pairs like "BTC/USDT" or "BTC / USDT" always match. */
@@ -381,7 +529,6 @@ export function buildRecordingSearchQueries(raw: string): string[] {
   if (stripped && stripped.toLowerCase() !== compactSlash.toLowerCase()) {
     out.push(stripped);
   }
-  // If user typed "BTC/USDT:USDT", also try base/quote before colon.
   if (compactSlash.includes(":")) {
     const beforeColon = compactSlash.split(":")[0]!.trim();
     if (beforeColon && !out.includes(beforeColon)) out.push(beforeColon);
@@ -389,21 +536,21 @@ export function buildRecordingSearchQueries(raw: string): string[] {
   return out;
 }
 
-/** True when a history download target includes perpetual/swap or futures contracts supporting mark/index price basis. */
-export function supportsPriceBasis(
-  targetTab: TargetTab,
-  pickedSymbols: ReadonlyArray<InitialDownloadSymbol>,
-  pickedList: PickedList | null,
-): boolean {
-  const isDerivType = (mt?: string | null) => {
-    const low = (mt ?? "").toLowerCase();
-    return low === "swap" || low === "perpetual" || low === "future" || low === "futures";
-  };
-  if (targetTab === "symbols") {
-    return pickedSymbols.some(s => isDerivType(s.marketType) || /:usdt|:usd|-perp|perp$/i.test(s.symbol));
+/** Return the price bases supported by the active capabilities (driven strictly by backend capabilities, never list-name regex). */
+export function availablePriceBases(caps: MarketCapabilities | null | undefined): PriceBasisOption[] {
+  const raw = caps?.priceBases ?? ["last"];
+  const allowed: PriceBasisOption[] = [];
+  for (const b of raw) {
+    if (b === "last" || b === "mark" || b === "index" || b === "premium") {
+      if (!allowed.includes(b)) allowed.push(b);
+    }
   }
-  if (!pickedList) return false;
-  return isDerivType(pickedList.marketType) || /perp|swap|futures/i.test(pickedList.label);
+  return allowed.length > 0 ? allowed : ["last"];
+}
+
+/** True when active capabilities declare multiple price bases (e.g. perpetual/swap mark/index/premium). */
+export function supportsPriceBasisFromCaps(caps: MarketCapabilities | null | undefined): boolean {
+  return availablePriceBases(caps).length > 1;
 }
 
 /** Attach selected priceBasis onto bar/OHLCV FetchKind entries when downloading derivatives history. */
@@ -418,6 +565,78 @@ export function applyPriceBasisToKinds(kinds: ReadonlyArray<FetchKind>, basis: P
     }
     return k;
   });
+}
+
+/** Compute dynamic year axis [startYear, endYear] and tick marks from local library entries (no hardcoded 1990..2027). */
+export function computeLibraryYearAxis(
+  entries: ReadonlyArray<{ first?: string | null; last?: string | null; recording?: unknown }>,
+  currentYear: number = new Date().getUTCFullYear(),
+): { startYear: number; endYear: number; ticks: number[]; pctOf: (iso: string) => number } {
+  let minY = currentYear;
+  let maxY = currentYear;
+  for (const e of entries) {
+    if (e.recording) continue;
+    const fY = e.first ? Number(e.first.slice(0, 4)) : NaN;
+    const lY = e.last ? Number(e.last.slice(0, 4)) : NaN;
+    if (Number.isFinite(fY) && fY >= 1900 && fY <= currentYear + 1) minY = Math.min(minY, fY);
+    if (Number.isFinite(lY) && lY >= 1900 && lY <= currentYear + 1) maxY = Math.max(maxY, lY);
+  }
+  const endYear = Math.max(maxY + 1, currentYear + 1);
+  const startYear = Math.min(minY, endYear - 2);
+  const span = Math.max(1, endYear - startYear);
+  const step = span > 25 ? 10 : span > 10 ? 5 : span > 5 ? 2 : 1;
+  const firstTick = Math.ceil(startYear / step) * step;
+  const ticks: number[] = [];
+  for (let y = firstTick; y < endYear; y += step) {
+    ticks.push(y);
+  }
+  if (ticks.length === 0) ticks.push(startYear);
+  const pctOf = (iso: string) => {
+    const y = Number(iso.slice(0, 4)) + (Number(iso.slice(5, 7) || 1) - 1) / 12;
+    if (!Number.isFinite(y)) return 0;
+    return Math.max(0, Math.min(100, ((y - startYear) / span) * 100));
+  };
+  return { startYear, endYear, ticks, pctOf };
+}
+
+/** Extract canonical capability ID matching backend ``DownloadCapability.id`` from a ``FetchKind``. */
+export function fetchKindId(kind: FetchKind): string {
+  if (typeof kind === "string") return kind;
+  return kind.kind === "bars" ? `bars:${kind.timeframe || "1d"}` : kind.kind;
+}
+
+/** Partition each fetch batch into separate free vs usage-billed sub-batches so free kinds never run under billing="paid". */
+export function splitBatchKindsByBilling(
+  batches: ReadonlyArray<FetchInput>,
+  downloadKinds: ReadonlyArray<DownloadCapability>,
+): FetchInput[] {
+  const usageById = new Map(downloadKinds.map(k => [k.id, Boolean(k.usageBilled)]));
+  const out: FetchInput[] = [];
+  for (const batch of batches) {
+    const rawData = Array.isArray(batch.data) ? batch.data : [];
+    const freeKinds = rawData.filter(k => !usageById.get(fetchKindId(k)));
+    const paidKinds = rawData.filter(k => usageById.get(fetchKindId(k)));
+    if (freeKinds.length > 0 && paidKinds.length > 0) {
+      out.push({ ...batch, data: listOf<NonNullable<FetchInput["data"]>>(freeKinds, 1, 20) });
+      out.push({ ...batch, data: listOf<NonNullable<FetchInput["data"]>>(paidKinds, 1, 20) });
+    } else {
+      out.push(batch);
+    }
+  }
+  return out;
+}
+
+/** Collect deduplicated metered/paid source display names across selected download capabilities. */
+export function collectPaidSources(downloadKinds: ReadonlyArray<DownloadCapability>): string[] {
+  const names: string[] = [];
+  for (const k of downloadKinds) {
+    if (!k.usageBilled && !k.paid) continue;
+    const list = k.paidSources && k.paidSources.length > 0 ? k.paidSources : [k.sourceName];
+    for (const s of list) {
+      if (s && !names.includes(s)) names.push(s);
+    }
+  }
+  return names;
 }
 
 /** Build Chart open-target objectId including explicit `;basis=last|mark|index` suffix when provided. */

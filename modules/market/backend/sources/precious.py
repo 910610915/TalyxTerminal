@@ -1,4 +1,4 @@
-"""Public spot precious metals (FX:XAUUSD, FX:XAGUSD): Dukascopy .bi5 history + Swissquote live BBO.
+"""Public spot FX & precious metals: Dukascopy .bi5 history + Swissquote live BBO.
 
 No broker account or MT5 installation is required. History comes from Dukascopy's public
 LZMA-compressed binary candle feeds (24-byte big-endian ``>5If`` records: offset, open, close,
@@ -64,17 +64,92 @@ PRECIOUS_LISTINGS: tuple[dict[str, Any], ...] = (
     },
 )
 
-_BY_CODE = {item["code"]: item for item in PRECIOUS_LISTINGS}
-_LEGACY_TO_CANONICAL = {item["legacyCode"]: item["code"] for item in PRECIOUS_LISTINGS}
+# Major spot FX pairs served by Dukascopy .bi5 history (since 2003–2005) and Swissquote live BBO.
+FX_LISTINGS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "listing", "market": "FX", "code": "EURUSD", "legacyCode": "EURUSD=X",
+        "base": "EUR", "quote": "USD", "pointScale": 100000.0, "priceIncrement": "0.00001",
+        "name": "EUR/USD", "aliasKeys": (), "assetClass": "fx", "currency": "USD",
+        "calendarId": calendars.FX_24_5,
+    },
+    {
+        "type": "listing", "market": "FX", "code": "USDJPY", "legacyCode": "USDJPY=X",
+        "base": "USD", "quote": "JPY", "pointScale": 1000.0, "priceIncrement": "0.001",
+        "name": "USD/JPY", "aliasKeys": (), "assetClass": "fx", "currency": "JPY",
+        "calendarId": calendars.FX_24_5,
+    },
+    {
+        "type": "listing", "market": "FX", "code": "GBPUSD", "legacyCode": "GBPUSD=X",
+        "base": "GBP", "quote": "USD", "pointScale": 100000.0, "priceIncrement": "0.00001",
+        "name": "GBP/USD", "aliasKeys": (), "assetClass": "fx", "currency": "USD",
+        "calendarId": calendars.FX_24_5,
+    },
+    {
+        "type": "listing", "market": "FX", "code": "AUDUSD", "legacyCode": "AUDUSD=X",
+        "base": "AUD", "quote": "USD", "pointScale": 100000.0, "priceIncrement": "0.00001",
+        "name": "AUD/USD", "aliasKeys": (), "assetClass": "fx", "currency": "USD",
+        "calendarId": calendars.FX_24_5,
+    },
+    {
+        "type": "listing", "market": "FX", "code": "USDCAD", "legacyCode": "USDCAD=X",
+        "base": "USD", "quote": "CAD", "pointScale": 100000.0, "priceIncrement": "0.00001",
+        "name": "USD/CAD", "aliasKeys": (), "assetClass": "fx", "currency": "CAD",
+        "calendarId": calendars.FX_24_5,
+    },
+    {
+        "type": "listing", "market": "FX", "code": "USDCHF", "legacyCode": "USDCHF=X",
+        "base": "USD", "quote": "CHF", "pointScale": 100000.0, "priceIncrement": "0.00001",
+        "name": "USD/CHF", "aliasKeys": (), "assetClass": "fx", "currency": "CHF",
+        "calendarId": calendars.FX_24_5,
+    },
+    {
+        "type": "listing", "market": "FX", "code": "NZDUSD", "legacyCode": "NZDUSD=X",
+        "base": "NZD", "quote": "USD", "pointScale": 100000.0, "priceIncrement": "0.00001",
+        "name": "NZD/USD", "aliasKeys": (), "assetClass": "fx", "currency": "USD",
+        "calendarId": calendars.FX_24_5,
+    },
+    {
+        "type": "listing", "market": "FX", "code": "EURGBP", "legacyCode": "EURGBP=X",
+        "base": "EUR", "quote": "GBP", "pointScale": 100000.0, "priceIncrement": "0.00001",
+        "name": "EUR/GBP", "aliasKeys": (), "assetClass": "fx", "currency": "GBP",
+        "calendarId": calendars.FX_24_5,
+    },
+    {
+        "type": "listing", "market": "FX", "code": "EURJPY", "legacyCode": "EURJPY=X",
+        "base": "EUR", "quote": "JPY", "pointScale": 1000.0, "priceIncrement": "0.001",
+        "name": "EUR/JPY", "aliasKeys": (), "assetClass": "fx", "currency": "JPY",
+        "calendarId": calendars.FX_24_5,
+    },
+    {
+        "type": "listing", "market": "FX", "code": "GBPJPY", "legacyCode": "GBPJPY=X",
+        "base": "GBP", "quote": "JPY", "pointScale": 1000.0, "priceIncrement": "0.001",
+        "name": "GBP/JPY", "aliasKeys": (), "assetClass": "fx", "currency": "JPY",
+        "calendarId": calendars.FX_24_5,
+    },
+    {
+        "type": "listing", "market": "FX", "code": "USDCNH", "legacyCode": "USDCNH=X",
+        "base": "USD", "quote": "CNH", "pointScale": 100000.0, "priceIncrement": "0.00001",
+        "name": "USD/CNH", "aliasKeys": (), "assetClass": "fx", "currency": "CNH",
+        "calendarId": calendars.FX_24_5,
+    },
+)
+
+DUKASCOPY_LISTINGS: tuple[dict[str, Any], ...] = (*PRECIOUS_LISTINGS, *FX_LISTINGS)
+
+_BY_CODE = {item["code"]: item for item in DUKASCOPY_LISTINGS}
+_LEGACY_TO_CANONICAL = {item["legacyCode"]: item["code"] for item in DUKASCOPY_LISTINGS}
 _RECORD = struct.Struct(">5If")
 _MINUTE_NS = 60 * NS
 
 
 def canonical_precious_code(code: str) -> str | None:
-    upper = code.strip().upper()
+    upper = code.strip().upper().replace("/", "")
     if upper in _BY_CODE:
         return upper
     return _LEGACY_TO_CANONICAL.get(upper)
+
+
+canonical_dukascopy_code = canonical_precious_code
 
 
 def precious_price_increment(code: str) -> str | None:
@@ -189,6 +264,30 @@ def combine_bid_ask_candles(
     })
 
 
+def _align_dukascopy_daily_fx(cols: bars.Columns) -> bars.Columns:
+    """Align UTC-midnight Dukascopy ``day_1.bi5`` rows onto ``FX_24_5`` weekdays, dropping Sunday ghost bars."""
+    if not bars.length(cols):
+        return bars.empty()
+    keep = np.ones(bars.length(cols), dtype=bool)
+    for i, raw_ts in enumerate(cols["time"].tolist()):
+        dt = datetime.fromtimestamp(int(raw_ts) // NS, UTC)
+        # Dukascopy day_1.bi5 emits a Sunday 00:00 UTC ghost bar holding only the 2-3h Monday session open.
+        if dt.weekday() == 6 and dt.hour < 20:
+            keep[i] = False
+    filtered = bars.take(cols, keep)
+    if not bars.length(filtered):
+        return bars.empty()
+    days = calendars.trading_day(calendars.FX_24_5, filtered["time"] + 12 * 3600 * NS)
+    opens, closes = calendars.daily_times(calendars.FX_24_5, days)
+    return bars.sort_unique({**filtered, "time": opens, "close_time": closes})
+
+
+def _fx_year_open_ns(year: int) -> int:
+    """Exact ``FX_24_5`` open of Jan 1 (Dec 31 17:00 NY = Dec 31 22:00 UTC), preserving Jan 1 daily bars."""
+    opens, _closes = calendars.daily_times(calendars.FX_24_5, np.asarray([np.datetime64(f"{year:04d}-01-01", "D")]))
+    return int(opens[0])
+
+
 def parse_swissquote_bbo(payload: Any) -> dict[str, Any] | None:
     """Extract best standard/prime Bid & Ask and timestamp from Swissquote public BBO JSON."""
     if not isinstance(payload, list):
@@ -220,19 +319,19 @@ def parse_swissquote_bbo(payload: Any) -> dict[str, Any] | None:
             if priority < best_priority:
                 best_priority = priority
                 ts_ns = int(ts_ms) * 1_000_000 if ts_ms else now_ns()
-                best = {"bid": bid_f, "ask": ask_f, "mid": round((bid_f + ask_f) / 2.0, 5), "ts": ts_ns}
+                best = {"bid": bid_f, "ask": ask_f, "mid": round((bid_f + ask_f) / 2.0, 6), "ts": ts_ns}
     return best
 
 
 class DukascopySource(Source):
-    """Public spot precious metals: Dukascopy .bi5 history + Swissquote live BBO."""
+    """Public spot FX & precious metals: Dukascopy .bi5 history + Swissquote live BBO."""
 
     id = "dukascopy"
     descriptor = {
         "name": "Dukascopy & Swissquote",
         "sourceIds": ["dukascopy"],
         "kinds": ["bars", "quotes"],
-        "assetClasses": ["precious_metal"],
+        "assetClasses": ["precious_metal", "fx"],
         "credentials": "none",
         "paid": False,
         "supports": ["catalog", "history", "live"],
@@ -244,21 +343,30 @@ class DukascopySource(Source):
     poll_seconds = 1.0
 
     async def describe(self, source_id: str) -> dict:
-        scope = {"markets": ["FX"], "assetClasses": ["precious_metal"]}
-        periods = [
+        precious_scope = {"markets": ["FX"], "assetClasses": ["precious_metal"]}
+        fx_scope = {"markets": ["FX"], "assetClasses": ["fx"]}
+        all_scope = {"markets": ["FX"], "assetClasses": ["precious_metal", "fx"]}
+        precious_periods = [
             ("1m", "P2D", 1440, {"archives": [archive("day", "2005-01-01", "PT2H")]}),
             ("1d", "2005-01-01", 365),
         ]
+        fx_periods = [
+            ("1m", "P2D", 1440, {"archives": [archive("day", "2003-05-05", "PT2H")]}),
+            ("1d", "2003-05-05", 365),
+        ]
         return coverage([
-            row(scope, "bars", periods, live="realtime", live_periods=["1m"], price_bases=["last"]),
-            row(scope, "quotes", live="realtime"),
+            row(precious_scope, "bars", precious_periods, live="realtime", live_periods=["1m"],
+                price_bases=["last"], publish_delay="PT2H"),
+            row(fx_scope, "bars", fx_periods, live="realtime", live_periods=["1m"],
+                price_bases=["last"], publish_delay="PT2H"),
+            row(all_scope, "quotes", live="realtime"),
         ], concurrency=2, rpm=90)
 
     async def catalog(self, source_id: str, scope: dict, environment: str, cursor: str | None
                       ) -> tuple[list[dict], str | None]:
         excluded = ("legacyCode", "base", "quote", "pointScale", "priceIncrement", "aliasKeys")
         candidates = [{k: v for k, v in item.items() if k not in excluded}
-                      for item in PRECIOUS_LISTINGS]
+                      for item in DUKASCOPY_LISTINGS]
         return candidates, None
 
     async def _fetch_bi5_http(self, url: str) -> bytes | None:
@@ -303,11 +411,20 @@ class DukascopySource(Source):
         cols = await self._day_1m(code, scale, day)
         day_start_ns = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp()) * NS
         fetched_start_out = day_start_ns if day > start_day else None
-        today_utc = datetime.fromtimestamp(now_ns() // NS, UTC).date()
+        now = now_ns()
+        today_utc = datetime.fromtimestamp(now // NS, UTC).date()
         if cols is None or not bars.length(cols):
-            # Current UTC day's daily 1m bundle may not be published yet: leave unfetched rather than poisoning "none".
-            if day >= today_utc and fetched_start_out is None:
-                return History(bars.empty(), fetched_start=end)
+            # Current UTC day's daily 1m bundle is not published until next day: NEVER mark today as empty "have"
+            # (including on cross-day fetches where fetched_start_out is not None).
+            if day >= today_utc:
+                retry_at = max(now + 1800 * NS, day_start_ns + DAY_NS + 2 * 3600 * NS)
+                prob = MarketError("no_data", t("Fills in later"), source_id=self.id, retry_at=retry_at).problem()
+                unavail_start = fetched_start_out if fetched_start_out is not None else start
+                return History(
+                    bars.empty(),
+                    fetched_start=fetched_start_out if fetched_start_out is not None else end,
+                    unavailable=[(unavail_start, end, retry_at, prob)],
+                )
             return History(
                 bars.empty(),
                 fetched_start=fetched_start_out,
@@ -335,7 +452,8 @@ class DukascopySource(Source):
 
         Returns ``(daily_columns, synth_start_ns, truncated)`` where ``synth_start_ns`` is the exact
         FX_24_5 open of the earliest complete trading day covered so callers never mark unfetched
-        earlier history as empty ``"have"``.
+        earlier history as empty ``"have"``. Propagates transient network errors if no day succeeded
+        instead of silently poisoning the year as ``"none"``.
         """
         now = now_ns()
         eff_end = min(end, now)
@@ -363,16 +481,21 @@ class DukascopySource(Source):
         if not days_to_fetch:
             return bars.empty(), synth_start_ns, truncated
         sem = asyncio.Semaphore(4)
+        errors: list[MarketError] = []
 
         async def _one(day_obj: date) -> bars.Columns | None:
             async with sem:
                 try:
                     return await self._day_1m(code, scale, day_obj, use_http=True)
-                except MarketError:
+                except MarketError as exc:
+                    if exc.code != "not_found":
+                        errors.append(exc)
                     return None
 
         parts = [c for c in await asyncio.gather(*(_one(day_obj) for day_obj in days_to_fetch)) if c and bars.length(c)]
         if not parts:
+            if errors:
+                raise errors[0]
             return bars.empty(), synth_start_ns, truncated
         merged_1m = bars.sort_unique(bars.concat(parts))
         daily = bars.aggregate(merged_1m, "1m", "1d", calendars.FX_24_5)
@@ -384,16 +507,19 @@ class DukascopySource(Source):
     async def _daily_history(
         self, code: str, scale: float, start: int, end: int, *, max_synth_days: int = 90
     ) -> History:
-        start_dt = datetime.fromtimestamp(max(start, 0) // NS, UTC).date()
-        end_dt = datetime.fromtimestamp(max(end - 1, 0) // NS, UTC).date()
-        year = end_dt.year
+        end_fx_day = calendars.trading_day(
+            calendars.FX_24_5, np.asarray([max(end - 1, 0)], dtype=np.int64)
+        )[0].astype(object)
+        year = end_fx_day.year
         base = f"{self.dukascopy_url}/{code}/{year:04d}"
         bid_body, ask_body = await asyncio.gather(
             self._fetch_bi5(f"{base}/BID_candles_day_1.bi5"),
             self._fetch_bi5(f"{base}/ASK_candles_day_1.bi5"),
         )
         year_start_ns = int(datetime(year, 1, 1, tzinfo=UTC).timestamp()) * NS
-        fetched_start_out = year_start_ns if year > start_dt.year else None
+        # Align backward pagination boundary to the FX_24_5 Jan 1 open (Dec 31 22:00 UTC) so data.py never clips Jan 1.
+        year_fx_open = _fx_year_open_ns(year)
+        fetched_start_out = year_fx_open if year_fx_open > start else None
         now = now_ns()
         current_year = datetime.fromtimestamp(now // NS, UTC).year
         # Only synthesize from 1m over real egress (when _fetch_bi5 is not monkeypatched to a day-only test double).
@@ -405,7 +531,7 @@ class DukascopySource(Source):
         if bid_body is None and ask_body is None:
             if can_synth_1m:
                 synth, synth_start_ns, truncated = await self._synthesize_daily_from_1m(
-                    code, scale, max(start, year_start_ns - DAY_NS), min(end, now), max_days=max_synth_days
+                    code, scale, max(start, year_fx_open), min(end, now), max_days=max_synth_days
                 )
                 eff_fetched_start = fetched_start_out
                 if truncated and synth_start_ns > start:
@@ -417,14 +543,16 @@ class DukascopySource(Source):
                     if eff_fetched_start >= end:
                         return History(bars.empty(), fetched_start=end)
                 if bars.length(synth):
-                    win_start = (
-                        eff_fetched_start
-                        if (truncated and eff_fetched_start is not None)
-                        else (max(start, year_start_ns - 6 * 3600 * NS) if fetched_start_out is not None else start)
-                    )
+                    win_start = eff_fetched_start if eff_fetched_start is not None else start
                     return History(bars.window(synth, win_start, end), fetched_start=eff_fetched_start)
-                if truncated and eff_fetched_start is not None:
-                    return History(bars.empty(), fetched_start=eff_fetched_start)
+                retry_at = now + 3600 * NS
+                prob = MarketError("no_data", t("Fills in later"), source_id=self.id, retry_at=retry_at).problem()
+                unavail_start = eff_fetched_start if eff_fetched_start is not None else start
+                return History(
+                    bars.empty(),
+                    fetched_start=eff_fetched_start if eff_fetched_start is not None else end,
+                    unavailable=[(unavail_start, end, retry_at, prob)],
+                )
             return History(
                 bars.empty(),
                 fetched_start=fetched_start_out,
@@ -432,13 +560,11 @@ class DukascopySource(Source):
             )
         cols = await in_worker(self._decode_pair, bid_body, ask_body, year_start_ns, DAY_NS, scale, True)
         if bars.length(cols):
-            # Align daily open/close times onto FX_24_5 trading days (NY 17:00 rollover).
-            days = calendars.trading_day(calendars.FX_24_5, cols["time"] + 12 * 3600 * NS)
-            opens, closes = calendars.daily_times(calendars.FX_24_5, days)
-            cols = bars.sort_unique({**cols, "time": opens, "close_time": closes})
+            cols = _align_dukascopy_daily_fx(cols)
         if can_synth_1m:
-            last_daily = int(cols["close_time"][-1]) if bars.length(cols) else max(start, year_start_ns)
-            if min(end, now) - last_daily >= 3 * DAY_NS:
+            last_daily = int(cols["close_time"][-1]) if bars.length(cols) else max(start, year_fx_open)
+            # Synthesize lagging tail whenever day_1.bi5 lags by >= 1 trading day (not just >= 3 days).
+            if min(end, now) - last_daily >= DAY_NS:
                 tail, tail_start_ns, tail_truncated = await self._synthesize_daily_from_1m(
                     code, scale, last_daily, min(end, now), max_days=max_synth_days
                 )
@@ -453,8 +579,7 @@ class DukascopySource(Source):
                     return History(bars.window(tail, eff_tail_start, end), fetched_start=eff_tail_start)
                 if bars.length(tail):
                     cols = bars.merge(cols, tail) if bars.length(cols) else tail
-        # Preserve Jan 1 FX_24_5 bar whose open falls at Dec 31 22:00 UTC (2h before Jan 1 00:00 UTC).
-        win_start = max(start, year_start_ns - 6 * 3600 * NS) if fetched_start_out is not None else start
+        win_start = fetched_start_out if fetched_start_out is not None else start
         return History(bars.window(cols, win_start, end), fetched_start=fetched_start_out)
 
     @staticmethod
@@ -467,7 +592,7 @@ class DukascopySource(Source):
     async def _swissquote_bbo(self, code: str) -> dict[str, Any]:
         meta = _BY_CODE.get(code)
         if meta is None:
-            raise MarketError("not_found", t("Unknown precious metal {code}", code=code), source_id=self.id)
+            raise MarketError("not_found", t("Unknown FX symbol {code}", code=code), source_id=self.id)
         url = f"{self.swissquote_url}/{meta['base']}/{meta['quote']}"
         payload = await self.egress.json(self.id, url, timeout=10)
         bbo = parse_swissquote_bbo(payload)
@@ -513,7 +638,7 @@ class DukascopySource(Source):
                    price_basis: str = "last", depth: int | None = None):
         code = canonical_precious_code(target.instrument["symbol"])
         if code is None:
-            raise MarketError("not_found", t("Unknown precious metal {code}", code=target.instrument["symbol"]),
+            raise MarketError("not_found", t("Unknown FX symbol {code}", code=target.instrument["symbol"]),
                               source_id=self.id)
         tf = timeframe or "1m"
         step = timeframe_nanoseconds(tf) if kind == "bars" else _MINUTE_NS

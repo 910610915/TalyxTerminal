@@ -101,19 +101,27 @@ export const BoardDownloadContext = createContext<((target: DownloadSymbolTarget
 function buildDownloadTarget(item: BoardInstrument, k: InstrumentKind): DownloadSymbolTarget {
   const sym = item.symbol || item.code || "";
   const persisted = persistentInstrumentId(item.instrumentId);
-  const market = item.market === "CN"
-    ? "cn"
-    : item.market === "US"
-      ? "us"
-      : item.market === "HK"
-        ? "hk"
-        : item.market === "FX"
-          ? "fx"
-          : "crypto";
+  const rawVenue = item.venue || "";
+  const isMt5 = rawVenue.toLowerCase().startsWith("mt5:");
+  const market = isMt5
+    ? "mt5"
+    : rawVenue === "TW"
+      ? "tw"
+      : item.market === "CN"
+        ? "cn"
+        : item.market === "US"
+          ? "us"
+          : item.market === "HK"
+            ? "hk"
+            : item.market === "FX"
+              ? "fx"
+              : "crypto";
   const isCrypto = market === "crypto";
-  const venue = isCrypto
-    ? (item.venue || (sym.includes(":") ? sym.split(":")[0] : undefined))
-    : undefined;
+  const venue = isMt5
+    ? rawVenue
+    : isCrypto
+      ? (rawVenue || (sym.includes(":") ? sym.split(":")[0] : undefined))
+      : rawVenue || undefined;
   const marketType = isCrypto ? (k === "perp" ? "swap" : "spot") : undefined;
   const label = item.name && item.name !== sym ? `${sym} · ${item.name}` : sym;
   return {

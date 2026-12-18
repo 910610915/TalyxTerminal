@@ -73,6 +73,11 @@ class WorkspaceInput(Model):
     workspaceId: WorkspaceRef
 
 
+class ReorderWorkspacesInput(Model):
+    workspaceIds: list[WorkspaceRef]
+    """Open workspace IDs in their desired display order."""
+
+
 class CopyInput(Model):
     workspaceId: WorkspaceRef
     name: Annotated[str, Field(min_length=1, max_length=200)] | None = None
@@ -294,6 +299,12 @@ async def workspace_open(input: OpenInput, call) -> OpenRecord:
 async def workspace_list_open(input: Empty, call) -> list[OpenRecord]:
     """Open workspaces, most recently opened last, with window mount and unsaved status."""
     return s.HOST.workspaces.list_open()
+
+
+@module.action("workspace.reorder", effects=["write"], callers=["user"])
+async def workspace_reorder(input: ReorderWorkspacesInput, call) -> list[OpenRecord]:
+    """Reorder open workspaces in the top bar; unlisted open workspaces keep their relative order at the end."""
+    return await s.HOST.workspaces.reorder(list(input.workspaceIds))
 
 
 @module.action("workspace.focus", effects=["write"], examples=[{"workspaceId": "research"}],

@@ -257,13 +257,16 @@ export function buildOverlayRuntimeData(
   const volumeProfile = contract?.kind === "volume_profile"
     ? buildVolumeProfile(points, bars, settings)
     : null;
+  const anchoredVwap = contract?.kind === "anchored_vwap"
+    ? createAnchoredVwapAccumulator(points, bars)
+    : null;
   if (regression) readout = buildRegressionRuntimeData(regression).readout;
   else if (contract?.kind === "fib") readout = fibReadout(type, points, levels);
   else if (contract?.kind === "gann") readout = gannReadout(type, points, levels);
   else if (contract?.kind === "range") readout = rangeReadout(type, points, bars, settings);
   else if (["trendline","ray","extended_line","arrow"].includes(type) && (settings?.showPriceRange || settings?.showPercentChange || settings?.showBarsRange || settings?.showDateTimeRange || settings?.showDistance)) readout = rangeReadout(type, points, bars, settings);
-  else if (contract?.kind === "anchored_vwap") {
-    readout = anchoredVwapReadout(createAnchoredVwapAccumulator(points, bars));
+  else if (anchoredVwap) {
+    readout = anchoredVwapReadout(anchoredVwap);
   }
   else if (contract?.kind === "position") readout = positionReadout(type as "long_position" | "short_position", points, settings, positionUnitValue);
   else if (contract?.kind === "volume_profile") readout = volumeProfile ? volumeProfileReadout(volumeProfile) : null;
@@ -277,6 +280,7 @@ export function buildOverlayRuntimeData(
     readout,
     ...(regression ? { regression } : {}),
     ...(volumeProfile ? { volumeProfile } : {}),
+    ...(anchoredVwap ? { anchoredVwap: anchoredVwap.points.map(({ dataIndex, timestamp, value }) => ({ dataIndex, timestamp, value })) } : {}),
     ...(levels.length === 0 ? {} : { levels: [...levels] }),
     ...(settings === undefined ? {} : { settings: structuredClone(settings) }),
     ...(settings?.showPriceLabels ? {anchorValues:points.map(point=>point.value)} : {}),
@@ -321,8 +325,12 @@ function horizontalFib(type: "fib" | "fib_extension", a: OverlayPixelPoint, b: O
   const start = reverse ? b : a;
   const end = reverse ? a : b;
   const anchor = type === "fib_extension" ? c : start;
-  const left = runtime.settings?.extendLeft ? 0 : type === "fib_extension" ? c.x : Math.min(a.x, b.x);
-  const right = runtime.settings?.extendRight === true || type === "fib_extension" && runtime.settings?.extendRight !== false ? bounds.width : Math.max(a.x, b.x, ...(type === "fib_extension" ? [c.x] : []));
+  const baseLeft = type === "fib_extension" ? c.x : Math.min(a.x, b.x);
+  const baseRight = Math.max(a.x, b.x, ...(type === "fib_extension" ? [c.x] : []));
+  const left = runtime.settings?.extendLeft ? Math.min(0, baseLeft) : baseLeft;
+  const right = runtime.settings?.extendRight === true || (type === "fib_extension" && runtime.settings?.extendRight !== false)
+    ? Math.max(bounds.width, baseRight)
+    : baseRight;
   const figures: OverlayGeometryFigure[] = [];
   let previous: { y: number; styles?: Record<string, unknown> } | null = null;
   (runtime.levels ?? []).forEach((ratio, index) => {
@@ -391,8 +399,15 @@ function arrow(start: OverlayPixelPoint, end: OverlayPixelPoint): OverlayGeometr
 function freehand(
   coordinates: readonly OverlayPixelPoint[],
   kind: "brush" | "highlighter",
+  style?: DrawingStyle,
 ): OverlayGeometryFigure[] {
   if (coordinates.length < 2) return [];
+  const lineWidth = typeof style?.lineWidth === "number" && Number.isFinite(style.lineWidth) && style.lineWidth > 0
+    ? style.lineWidth
+    : 2;
+  const strokeSize = kind === "highlighter"
+    ? Math.max(4, lineWidth * 6)
+    : Math.max(1.5, lineWidth * 1.75);
   const simplified = simplify(
     coordinates.map(({ x, y }) => ({ x, y })),
     kind === "highlighter" ? 0.75 : 0.45,
@@ -401,7 +416,7 @@ function freehand(
   const outline = getStroke(
     simplified.map(({ x, y }) => [x, y] as [number, number]),
     {
-      size: kind === "highlighter" ? 12 : 3.5,
+      size: strokeSize,
       thinning: kind === "highlighter" ? 0 : 0.55,
       smoothing: 0.68,
       streamline: 0.48,
@@ -411,9 +426,10 @@ function freehand(
     },
   );
   if (outline.length < 3) return segmentedLines([...coordinates]);
+  const defaultHighlighterColor = !style?.color && !style?.fillColor ? { color: drawingColorToken("--tx-ember-wash") } : undefined;
   return [polygon(
     outline.map(([x, y]) => ({ x, y })),
-    kind === "highlighter" ? { color: drawingColorToken("--tx-ember-wash") } : undefined,
+    kind === "highlighter" ? defaultHighlighterColor : undefined,
   )];
 }
 
@@ -578,7 +594,10 @@ export function buildOverlayGeometry(
     case "parallel_channel": return parallelChannel(a, b, c,bounds,runtime);
     case "price_channel": return priceChannel(a, b, c);
     case "extended_line": return [extendedLine(a, b, bounds),...lineDecorations(a,b,bounds,runtime)];
-    case "horizontal_ray": return [line([a, { x: bounds.width, y: a.y }]),...straightLineAnnotation(a,{x:bounds.width,y:a.y},runtime,bounds)];
+    case "horizontal_ray": {
+      const rightX = Math.max(bounds.width, a.x);
+      return [line([a, { x: rightX, y: a.y }]), ...straightLineAnnotation(a, { x: rightX, y: a.y }, runtime, bounds)];
+    }
     case "cross_line": return [line([{ x: 0, y: a.y }, { x: bounds.width, y: a.y }]), line([{ x: a.x, y: 0 }, { x: a.x, y: bounds.height }]),...straightLineAnnotation({x:0,y:a.y},{x:bounds.width,y:a.y},runtime,bounds)];
     case "arrow": return [...arrow(a, b),...lineDecorations(a,b,bounds,runtime)];
     case "info_line": return [line([runtime.settings?.extendLeft?rayEnd(b,a,bounds):a,runtime.settings?.extendRight?rayEnd(a,b,bounds):b]),...lineDecorations(a,b,bounds,runtime)];
@@ -588,10 +607,10 @@ export function buildOverlayGeometry(
     }
     case "path":
     case "polyline": return segmentedLines(stream);
-    case "brush": return freehand(stream, "brush").map((figure) => ({ ...figure, key: "path" }));
+    case "brush": return freehand(stream, "brush", runtime.style).map((figure) => ({ ...figure, key: "path" }));
     // Straight two-point brush gesture kept as its own tool.
     case "line_brush": return [line([a, b])];
-    case "highlighter": return freehand(stream, "highlighter").map((figure) => ({ ...figure, key: "path" }));
+    case "highlighter": return freehand(stream, "highlighter", runtime.style).map((figure) => ({ ...figure, key: "path" }));
     case "regression_trend": {
       const projected = runtime.projectedRegression;
       if (!projected) return [];
@@ -658,7 +677,10 @@ export function buildOverlayGeometry(
       return [line([runtime.settings?.extendLeft ? rayEnd(target, start, bounds) : start, runtime.settings?.extendRight ? rayEnd(start, target, bounds) : target], row.styles), ...levelLabel(runtime, ratio, start.x, target.x, target.y)];
     });
     case "rect": {
-      const left=runtime.settings?.extendLeft?0:Math.min(a.x,b.x),right=runtime.settings?.extendRight?bounds.width:Math.max(a.x,b.x),top=Math.min(a.y,b.y),bottom=Math.max(a.y,b.y);
+      const baseLeft = Math.min(a.x, b.x), baseRight = Math.max(a.x, b.x);
+      const left = runtime.settings?.extendLeft ? Math.min(0, baseLeft) : baseLeft;
+      const right = runtime.settings?.extendRight ? Math.max(bounds.width, baseRight) : baseRight;
+      const top = Math.min(a.y, b.y), bottom = Math.max(a.y, b.y);
       const figures:OverlayGeometryFigure[]=[{type:"rect",attrs:{x:left,y:top,width:right-left,height:bottom-top},...(runtime.settings?.showBackground===false?{styles:{style:"stroke"}}:{})}];
       if(runtime.settings?.showMiddleLine)figures.push({...line([{x:left,y:(top+bottom)/2},{x:right,y:(top+bottom)/2}],{...figureLineStyle(runtime.settings.middleLineWidth,runtime.settings.middleLineStyle),...(runtime.settings.middleLineColor?{color:runtime.settings.middleLineColor}:{})}),key:"middle-line"});
       if(runtime.text){const alignment=runtime.settings?.textPosition??"center",vertical=runtime.settings?.textVerticalAlignment??"middle";figures.push({...label({x:alignment==="left"?left+4:alignment==="right"?right-4:(left+right)/2,y:vertical==="top"?top+4:vertical==="bottom"?bottom-4:(top+bottom)/2},runtime.text),attrs:{...label(a,runtime.text).attrs,x:alignment==="left"?left+4:alignment==="right"?right-4:(left+right)/2,y:vertical==="top"?top+4:vertical==="bottom"?bottom-4:(top+bottom)/2,align:alignment,baseline:vertical==="top"?"top":vertical==="bottom"?"bottom":"middle"}});}

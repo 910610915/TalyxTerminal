@@ -133,9 +133,25 @@ class Quant:
         return workspace
 
     # ── background work ───────────────────────────────────────────────────────
-    def start(self, coroutine, title: str = "Quant work", *, run_record=None, activity=None) -> asyncio.Task:
-        """Run ``coroutine`` under workspace activity so workspace close stops its tasks and processes."""
-        workspace = run_record["workspaceId"] if run_record is not None else WORKSPACE.get()
+    def start(
+        self,
+        coroutine,
+        title: str = "Quant work",
+        *,
+        run_record=None,
+        activity=None,
+        workspace: str | None = None,
+        report_activity: bool = True,
+    ) -> asyncio.Task:
+        """Run ``coroutine`` in workspace context; report workspace activity unless ``report_activity`` is False."""
+        workspace = workspace or (run_record["workspaceId"] if run_record is not None else WORKSPACE.get())
+        if not report_activity:
+            context = contextvars.copy_context()
+            context.run(ACTIVITY.set, None)
+            context.run(_TASK_ACTIVITY.set, None)
+            context.run(ACTIVITY_RUN.set, None)
+            context.run(WORKSPACE.set, workspace)
+            return asyncio.create_task(coroutine, context=context)
         if not workspace:
             return asyncio.get_running_loop().create_task(coroutine)
         owns_activity = activity is None

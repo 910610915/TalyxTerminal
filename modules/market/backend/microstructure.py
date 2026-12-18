@@ -81,6 +81,7 @@ class Microstructure:
         self._trade_day_cache: OrderedDict[tuple[SeriesKey, int, tuple], dict[str, np.ndarray]] = OrderedDict()
         self._closed_bar_cache: OrderedDict[tuple, dict[int, dict[str, Any] | None]] = OrderedDict()
         self._auto_step_cache: OrderedDict[tuple, float] = OrderedDict()
+        self._poc_cache: OrderedDict[tuple, float] = OrderedDict()
 
     # ── storage keys, bounded caches, trades I/O, bar backfill & POC ────────
 
@@ -340,9 +341,16 @@ class Microstructure:
         await _orderbook.record_loop(self, rec_id, instrument, kind, price_step, environment)
 
     async def _flush_trades(
-        self, instrument: dict, buf: list[tuple[int, float, float, int]], source_id: str, environment: str, stats: dict
+        self,
+        instrument: dict,
+        buf: list[tuple[int, float, float, int] | tuple[int, float, float, int, str]],
+        source_id: str,
+        environment: str,
+        stats: dict,
+        *,
+        fetched: list[tuple[int, int]] | tuple[tuple[int, int], ...] | None = None,
     ) -> None:
-        await _orderbook.flush_trades(self, instrument, buf, source_id, environment, stats)
+        await _orderbook.flush_trades(self, instrument, buf, source_id, environment, stats, fetched=fetched)
 
     async def close(self) -> None:
         await _orderbook.close_recordings(self)

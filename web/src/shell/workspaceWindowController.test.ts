@@ -6,6 +6,7 @@ import { workspaceWindowChannel } from "./workspaceWindows";
 const { mockPlatform, mockBridge } = vi.hoisted(() => ({
   mockPlatform: {
     "workspace.list_open": vi.fn(async () => []),
+    "workspace.reorder": vi.fn(async () => []),
     "workspace.register_shell": vi.fn(async () => ({})),
     "workspace.delete_preview": vi.fn(async () => []),
     "workspace.close": vi.fn(async () => ({})),
@@ -30,6 +31,7 @@ vi.mock("../kernel/runtime", () => ({
 
 afterEach(() => {
   mockPlatform["workspace.list_open"].mockReset().mockResolvedValue([]);
+  mockPlatform["workspace.reorder"].mockReset().mockResolvedValue([]);
   mockPlatform["workspace.register_shell"].mockReset().mockResolvedValue({});
   mockPlatform["workspace.delete_preview"].mockReset().mockResolvedValue([]);
   mockPlatform["workspace.close"].mockReset().mockResolvedValue({});
@@ -762,6 +764,93 @@ describe("WorkspaceWindowController and desktop exit orchestration", () => {
           expect.objectContaining({ requestId: "req-close-pending" }),
           "http://127.0.0.1",
         );
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  it("handles reorder command via platform.workspace.reorder and syncs order changes from platform.workspace.windows", async () => {
+    const win = Object.assign(new EventTarget(), {
+      postMessage: vi.fn(),
+      open: vi.fn(),
+    });
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/?workspaceId=ws-a", reload: vi.fn() });
+    vi.stubGlobal("history", { replaceState: vi.fn() });
+    vi.stubGlobal("BroadcastChannel", class {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      addEventListener() {}
+      removeEventListener() {}
+      postMessage() {}
+      close() {}
+    });
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: vi.fn((_name: string, _opts: unknown, cb: (lock: object) => Promise<void>) => {
+          void cb({});
+          return Promise.resolve();
+        }),
+        query: vi.fn(async () => ({ held: [] })),
+      },
+    });
+
+    let serverOrder = [
+      { workspaceId: "ws-a", name: "Alpha", snapshotId: null, presentation: null },
+      { workspaceId: "ws-b", name: "Beta", snapshotId: null, presentation: null },
+      { workspaceId: "ws-c", name: "Gamma", snapshotId: null, presentation: null },
+    ];
+    mockPlatform["workspace.list_open"].mockImplementation(async () => [...serverOrder]);
+    mockPlatform["workspace.reorder"].mockImplementation(async ({ workspaceIds }: { workspaceIds: string[] }) => {
+      const byId = new Map(serverOrder.map(item => [item.workspaceId, item]));
+      serverOrder = workspaceIds.map(id => byId.get(id)!).filter(Boolean);
+      return [...serverOrder];
+    });
+
+    let windowsCallback: ((value: unknown) => void) | null = null;
+    mockBridge.subscribe.mockImplementation(async (stream: string, _params: unknown, cb: (value: unknown) => void) => {
+      if (stream === "platform.workspace.windows") windowsCallback = cb;
+      return { id: `sub-${stream}`, close: vi.fn(async () => undefined) };
+    });
+
+    const views: { opened: { workspaceId: string }[] }[] = [];
+    const controller = new WorkspaceWindowController({
+      show: view => views.push({ opened: view.opened.map(item => ({ workspaceId: item.workspaceId })) }),
+      close: vi.fn(async () => undefined),
+      fail: vi.fn(),
+    });
+    const stop = controller.start();
+    try {
+      await vi.waitFor(() => expect(windowsCallback).not.toBeNull());
+
+      // 1. Local reorder command delegates to platform.workspace.reorder and broadcasts updated list
+      win.dispatchEvent(Object.assign(new Event("message"), {
+        origin: "http://127.0.0.1",
+        source: win,
+        data: {
+          channel: workspaceWindowChannel,
+          requestId: "req-reorder-1",
+          command: { kind: "reorder", workspaceIds: ["ws-c", "ws-a", "ws-b"] },
+        },
+      }));
+      await vi.waitFor(() => {
+        expect(mockPlatform["workspace.reorder"]).toHaveBeenCalledWith({ workspaceIds: ["ws-c", "ws-a", "ws-b"] });
+      });
+      await vi.waitFor(() => {
+        expect(views.at(-1)?.opened.map(item => item.workspaceId)).toEqual(["ws-c", "ws-a", "ws-b"]);
+      });
+
+      // 2. Remote window reorder triggers platform.workspace.windows -> this window refreshes to match
+      serverOrder = [
+        { workspaceId: "ws-b", name: "Beta", snapshotId: null, presentation: null },
+        { workspaceId: "ws-c", name: "Gamma", snapshotId: null, presentation: null },
+        { workspaceId: "ws-a", name: "Alpha", snapshotId: null, presentation: null },
+      ];
+      windowsCallback!({
+        workspaces: serverOrder.map(item => ({ workspaceId: item.workspaceId, name: item.name, snapshotId: null, sessionId: null, moduleInstances: {} })),
+      });
+      await vi.waitFor(() => {
+        expect(views.at(-1)?.opened.map(item => item.workspaceId)).toEqual(["ws-b", "ws-c", "ws-a"]);
       });
     } finally {
       stop();

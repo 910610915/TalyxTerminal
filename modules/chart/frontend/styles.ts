@@ -47,12 +47,13 @@ export const chartStyles = `
 .chart-bottom { flex: none; display: flex; flex-direction: column; min-height: 0; position: relative; border-top: var(--tx-hairline) solid var(--tx-line); }
 .chart-bottom-edge { position: absolute; top: -3px; left: 0; right: 0; height: 6px; cursor: row-resize; z-index: 2; }
 .chart-bottom-tabs { flex: none; display: flex; align-items: center; gap: var(--tx-space-half); }
-.chart-bottom-toolbar { flex: none; display: flex; align-items: center; gap: var(--tx-space-1); height: 32px; padding: 0 var(--tx-space-1-half); }
-.chart-bottom-body { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
+.chart-bottom-toolbar { flex: none; display: flex; align-items: center; gap: var(--tx-space-1); height: 32px; padding: 0 var(--tx-space-1-half); background: var(--tx-panel); border-bottom: var(--tx-hairline) solid var(--tx-line); }
+.chart-bottom-body { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; background: var(--tx-panel); }
 .chart-bottom-body > .tx-empty { margin: auto; }
 .chart-bottom-toolbar > .chart-alert-error { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chart-bottom-title { font-weight: var(--tx-weight-strong); }
-.chart-bottom-view { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.chart-bottom-dirty { width: 6px; height: 6px; border-radius: 50%; background: var(--tx-ember); flex: none; }
+.chart-bottom-view { flex: 1 1 auto; min-height: 0; overflow: auto; background: var(--tx-panel); }
 .chart-screen-name { width: 160px; }
 .chart-screen-conditions { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--tx-space-1) var(--tx-space-3); padding: 0 var(--tx-space-1-half) var(--tx-space-1); }
 .chart-screen-condition { display: flex; align-items: center; gap: var(--tx-space-half); }
@@ -138,9 +139,9 @@ export const chartStyles = `
 .chart-dt-row:hover > .tx-icon-btn, .chart-dt-row > .tx-icon-btn[data-tone="active"] { visibility: visible; }
 
 /* Floating favorite-tools palette: moved by handle, reordered by dragging a tool sideways. */
-.chart-favtools { position: absolute; z-index: 3; display: flex; align-items: center; gap: 2px; padding: 2px; border-radius: var(--tx-radius-menu); user-select: none; }
+.chart-favtools { position: absolute; z-index: 3; display: flex; align-items: center; gap: var(--tx-space-half); padding: 2px var(--tx-space-1); border-radius: var(--tx-radius-menu); user-select: none; }
 .chart-favtools[data-dragging] { cursor: grabbing; }
-.chart-ft-handle { flex: none; display: flex; align-items: center; justify-content: center; width: 10px; height: 22px; overflow: hidden; cursor: grab; color: var(--tx-text-3); font-size: var(--tx-size-xs); line-height: 1; touch-action: none; }
+.chart-ft-handle { flex: none; display: flex; align-items: center; justify-content: center; width: 16px; height: 24px; overflow: hidden; cursor: grab; color: var(--tx-text-2); font-size: var(--tx-size-xs); letter-spacing: -1px; line-height: 1; touch-action: none; }
 .chart-ft-handle:active { cursor: grabbing; }
 .chart-ft-tools { display: flex; align-items: center; gap: 1px; }
 .chart-ft-slot { display: flex; touch-action: none; }

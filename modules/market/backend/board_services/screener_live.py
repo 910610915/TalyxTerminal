@@ -26,14 +26,12 @@ class ScreenerLiveService:
         if not list_id:
             return {"listId": list_id, "rows": []}
         if list_id.startswith("wl-"):
-            if not workspace_id:
-                return {"listId": list_id, "rows": []}
-            return {"listId": list_id, "rows": await in_worker(self._build_watchlist_rows, workspace_id, list_id, limit)}
+            return {"listId": list_id, "rows": await in_worker(self._build_watchlist_rows, list_id, limit)}
         return await self._screener_list_rows(list_id, limit, workspace_id)
 
-    def _build_watchlist_rows(self, workspace_id: str, list_id: str, limit: int) -> list[dict[str, Any]]:
+    def _build_watchlist_rows(self, list_id: str, limit: int) -> list[dict[str, Any]]:
         b = self.board
-        wl = b.market.watchlists.get(workspace_id, list_id)
+        wl = b.market.watchlists.get(list_id)
         recs = [m["instrument"] for s in wl.get("sections") or [] for m in s.get("members") or []][:limit]
         ind_map = b.resolve_industries(recs)
         rows: list[dict[str, Any]] = []

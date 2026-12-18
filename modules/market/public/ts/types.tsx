@@ -213,7 +213,7 @@ input: RunScreen
 output: (ScreenResult | ScreenFileResult)
 }
 write_data: {
-input: WriteDataInput
+input: WriteData
 output: WriteDataOutput
 }
 write_screen: {
@@ -2032,8 +2032,8 @@ elapsedMs: number
 conditionCounts?: number[]
 missingHistory?: (ScreenMissingHistory | null)
 }
-export interface WriteDataInput {
-operation: (Operation | ImportFolder | Operation1)
+export interface WriteData {
+operation: (Operation | ImportFolder | DeleteData)
 }
 export interface Operation {
 op: "import"
@@ -2051,13 +2051,21 @@ op: "import"
 folder: Path
 spec?: (ImportSpec | null)
 }
-export interface Operation1 {
+export interface DeleteData {
 op: "delete"
 /**
  * Environment of stored source series to delete.
  */
 environment?: ("production" | "testnet" | "demo")
 symbols?: (string[] | null)
+/**
+ * Delete stored dataset(s) matching this market (e.g. US, CN, HK, TW, FX, crypto, mt5, mt5:<server>) and kinds.
+ */
+market?: (string | null)
+/**
+ * Delete stored dataset(s) matching this exchange/venue id (e.g. binance, okx) and kinds.
+ */
+venue?: (string | null)
 kinds?: ([]|[DataKindRef]|[DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef] | null)
 importId?: (string | null)
 /**
@@ -2242,6 +2250,7 @@ done?: boolean
 }
 export interface WatchlistMigrateWorkspace {
 workspaceId: string
+name?: (string | null)
 seeded?: boolean
 watchlists?: WatchlistRecord[]
 }
@@ -2270,6 +2279,7 @@ instrument: Instrument
  * s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
  */
 timeframe?: string
+mode?: ("auto" | "trades")
 priceStep?: (number | null)
 imbalanceRatio?: number
 minImbalanceRun?: number

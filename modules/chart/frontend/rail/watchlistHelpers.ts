@@ -150,10 +150,14 @@ export function sortSectionMembers<M extends { instrument: Instrument }>(
   });
 }
 
-/** Build the delete-watchlist confirmation prompt explicitly showing name and instrument count. */
-export function formatDeleteWatchlistConfirm(name: string, count: number): string {
-  if (count === 1) {
-    return t("Delete \"{name}\" (1 instrument)? This removes the watchlist and cannot be undone.", { name });
+/** Build the delete-watchlist confirmation prompt explicitly showing name, instrument count, and linked alert count. */
+export function formatDeleteWatchlistConfirm(name: string, count: number, alertCount = 0): string {
+  const base = count === 1
+    ? t("Delete \"{name}\" (1 instrument)? This removes the watchlist and cannot be undone.", { name })
+    : t("Delete \"{name}\" ({count} instruments)? This removes the watchlist and cannot be undone.", { name, count });
+  if (alertCount <= 0) return base;
+  if (alertCount === 1) {
+    return t("{base} 1 linked alert in this workspace will be paused.", { base });
   }
-  return t("Delete \"{name}\" ({count} instruments)? This removes the watchlist and cannot be undone.", { name, count });
+  return t("{base} {alerts} linked alerts in this workspace will be paused.", { base, alerts: alertCount });
 }

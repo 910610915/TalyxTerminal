@@ -1,6 +1,7 @@
 /* Customizable list block for market overview pages (built-in lists + presets, user screens & watchlists). */
 import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ModuleContextProvider, TxButton, TxIcon, TxMenu, TxSegmented, TxTable, TxTd, TxTh } from "@talyx/sdk";
+import type { ContractTypes } from "../../public/ts/types";
 import { t } from "../i18n";
 import { panelCall } from "../panel/data";
 import { InstCell } from "./cells";
@@ -50,27 +51,51 @@ export function ListBlock({ lists, availableLists, rowBuilder, dynamicHead, onOp
   const [dynamicRows, setDynamicRows] = useState<Record<string, BoardInstrument[]>>({});
   const [dynamicLoading, setDynamicLoading] = useState(false);
   const [watchlistRev, setWatchlistRev] = useState(0);
+  const [liveWatchlists, setLiveWatchlists] = useState<AvailableListItem[] | null>(null);
   const name = useRef<HTMLButtonElement>(null);
   const reqId = useRef(0);
 
-  // React immediately when user creates/renames/edits/deletes a custom watchlist so dynamic list rows stay fresh.
+  // Subscribe to the global market.watchlists stream so creates/renames/edits/deletes sync live across all workspaces.
   useEffect(() => {
     if (!ctx) return;
     let disposed = false;
-    const opened = ctx.streams.subscribe("market.watchlists", {}, () => {
-      if (!disposed) setWatchlistRev(v => v + 1);
+    type WatchlistsStreamItem = ContractTypes["stream:watchlists"]["item"];
+    const opened = ctx.streams.subscribe("market.watchlists", {}, item => {
+      if (disposed) return;
+      const ev = item as unknown as WatchlistsStreamItem;
+      if (ev.type === "snapshot") {
+        setLiveWatchlists(ev.watchlists.map(w => ({ id: w.id, name: w.name, section: "My watchlists" })));
+      } else if (ev.type === "watchlist") {
+        const nextItem: AvailableListItem = { id: ev.value.id, name: ev.value.name, section: "My watchlists" };
+        setLiveWatchlists(prev => {
+          const base = prev ?? [];
+          return base.some(w => w.id === nextItem.id)
+            ? base.map(w => (w.id === nextItem.id ? nextItem : w))
+            : [...base, nextItem];
+        });
+      } else if (ev.type === "watchlist_removed") {
+        setLiveWatchlists(prev => (prev ?? []).filter(w => w.id !== ev.id));
+      }
+      setWatchlistRev(v => v + 1);
     }).then(sub => sub, () => null);
     return () => { disposed = true; void opened.then(sub => sub?.close()); };
   }, [ctx]);
 
+  const effectiveAvailableLists = useMemo(() => {
+    const base = availableLists ?? [];
+    if (liveWatchlists === null) return base;
+    const nonWatchlists = base.filter(item => !item.id.startsWith("wl-"));
+    return [...nonWatchlists, ...liveWatchlists];
+  }, [availableLists, liveWatchlists]);
+
   const availableListsSig = useMemo(
-    () => (availableLists ?? []).map(a => `${a.id}:${a.name}:${a.section}`).join("|"),
-    [availableLists],
+    () => effectiveAvailableLists.map(a => `${a.id}:${a.name}:${a.section}`).join("|"),
+    [effectiveAvailableLists],
   );
 
-  // Prune cached rows for deleted custom lists whenever availableLists updates.
+  // Prune cached rows for deleted custom lists whenever effectiveAvailableLists updates.
   useEffect(() => {
-    const valid = new Set((availableLists ?? []).map(a => a.id));
+    const valid = new Set(effectiveAvailableLists.map(a => a.id));
     setDynamicRows(prev => {
       let changed = false;
       const next: Record<string, BoardInstrument[]> = {};
@@ -80,16 +105,16 @@ export function ListBlock({ lists, availableLists, rowBuilder, dynamicHead, onOp
       }
       return changed ? next : prev;
     });
-  }, [availableListsSig, availableLists]);
+  }, [availableListsSig, effectiveAvailableLists]);
 
   const mergedLists: SlotList[] = useMemo(() => {
-    if (!availableLists?.length) return lists;
+    if (!effectiveAvailableLists.length) return lists;
     const existingLabels = new Set(lists.map(l => l.label.toLowerCase()));
     const existingIds = new Set(lists.map(l => l.id).filter(Boolean));
     const head: [string, boolean?][] = dynamicHead ?? [[t("Name")], [t("Last"), true], [t("Chg %"), true]];
     const buildRow = rowBuilder ?? defaultRow;
     const extras: SlotList[] = [];
-    for (const av of availableLists) {
+    for (const av of effectiveAvailableLists) {
       if (existingIds.has(av.id) || existingLabels.has(av.name.toLowerCase())) continue;
       const sectionLabel = av.section === "My screens" ? t("My screens") : av.section === "My watchlists" ? t("My watchlists") : t("Lists");
       const displayLabel = av.name === "Watchlist" ? t("Watchlist") : av.name;
@@ -103,7 +128,7 @@ export function ListBlock({ lists, availableLists, rowBuilder, dynamicHead, onOp
       });
     }
     return [...lists, ...extras];
-  }, [lists, availableLists, dynamicRows, rowBuilder, dynamicHead, onOpenDynamic]);
+  }, [lists, effectiveAvailableLists, dynamicRows, rowBuilder, dynamicHead, onOpenDynamic]);
 
   useEffect(() => {
     if (menuOpen) name.current?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));

@@ -42,6 +42,7 @@ class _Connection:
         self.reader: asyncio.Task | None = None
         self.opened = 0.0
         self.delivered: set[str] = set()
+        self.received: set[str] = set()
         self.first_message = asyncio.Event()
         self.retiring = False
         self.reconnecting = False
@@ -102,9 +103,11 @@ class _Connection:
                         continue
                     is_data = event.get("type") not in ("gap", "error")
                     for target_stream in targets:
-                        if is_data and target_stream not in self.delivered:
-                            self.delivered.add(target_stream)
-                            self.pool.deliver(target_stream, {"type": "subscribed", "mode": "live"})
+                        if is_data:
+                            self.received.add(target_stream)
+                            if target_stream not in self.delivered:
+                                self.delivered.add(target_stream)
+                                self.pool.deliver(target_stream, {"type": "subscribed", "mode": "live"})
                         self.pool.deliver(target_stream, event)
         except asyncio.CancelledError:
             raise
@@ -310,7 +313,16 @@ class WsPool:
                     if removed:
                         await fresh.send_unsubscribe(removed)
                     fresh.streams = set(connection.streams)
-                    fresh.delivered = (fresh.delivered | connection.delivered) & fresh.streams
+                    if connection.reconnecting:
+                        # Old connection died mid-rotation (subscribers saw "gap"): deliver "subscribed" for any
+                        # stream that already got a frame on fresh, and clear delivered for the rest so their next
+                        # frame emits "subscribed" instead of staying stuck in recovering.
+                        already_live = fresh.received & fresh.streams
+                        fresh.delivered = set(already_live)
+                        for stream_name in sorted(already_live):
+                            self.deliver(stream_name, {"type": "subscribed", "mode": "live"})
+                    else:
+                        fresh.delivered = (fresh.delivered | connection.delivered) & fresh.streams
                     self.connections[self.connections.index(connection)] = fresh
                     self.opened_connections += 1
             if sync_failed:

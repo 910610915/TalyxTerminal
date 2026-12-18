@@ -694,7 +694,8 @@
             "quotes"
           ],
           "assetClasses": [
-            "precious_metal"
+            "precious_metal",
+            "fx"
           ],
           "credentials": "none",
           "paid": false,

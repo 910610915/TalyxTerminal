@@ -1,7 +1,7 @@
 /* Live Order Book / DOM subscription controller with strict cross-symbol cleanup and throttled state publishing. */
 import type { Json, ModuleContext, Subscription } from "@talyx/sdk";
-import type { Instrument } from "@talyx/vocab";
-import type { ContractTypes as MarketTypes } from "../../../market/public/ts/types";
+import type { Instrument, SeriesId } from "@talyx/vocab";
+import { createClient as marketClient, type ContractTypes as MarketTypes } from "../../../market/public/ts/types";
 import { onPageVisible, reconnectDelay } from "../api";
 import type { HeatmapSnapshot } from "../engine/heatmapPrimitive";
 import { t } from "../i18n";
@@ -18,6 +18,10 @@ export interface BookLevels {
 export class DomController {
   private disposed = false;
   private domEnabled = false;
+  private document: ChartDocument | null = null;
+  private effectiveCutoff: number | null = null;
+  private sessionScope: SeriesId["sessionScope"] = "continuous";
+  private replayReqSeq = 0;
   private lastInstrumentId = "";
   private obKey = "";
   private obSeq = 0;
@@ -39,7 +43,15 @@ export class DomController {
   ) {}
 
   seedFromHistory(book: BookLevels): void {
-    if (this.disposed || this.lastBook) return;
+    if (this.disposed) return;
+    if (this.effectiveCutoff !== null) {
+      this.lastBook = book;
+      this.domStatus = "live";
+      this.domError = null;
+      if (this.domEnabled) this.publish(true);
+      return;
+    }
+    if (this.lastBook) return;
     this.lastBook = book;
     if (this.domEnabled) this.publish(false);
   }
@@ -72,9 +84,17 @@ export class DomController {
     domEnabled: boolean,
     heatmapNeedsLiveBook: boolean,
     caps: InstrumentCapabilities | undefined,
+    effectiveCutoff: number | null = null,
+    sessionScope?: SeriesId["sessionScope"],
   ): void {
     if (this.disposed) return;
+    this.document = document;
     this.domEnabled = domEnabled;
+    const prevCutoff = this.effectiveCutoff;
+    this.effectiveCutoff = effectiveCutoff;
+    const nextScope = sessionScope ?? document.series.sessionScope ?? "continuous";
+    const scopeChanged = this.sessionScope !== nextScope;
+    this.sessionScope = nextScope;
     const capsLoaded = Boolean(caps?.loaded);
     const liveObAllowed = capsLoaded && Boolean(caps?.liveOrderBook);
     const instrumentId = document.instrument.instrumentId;
@@ -82,8 +102,27 @@ export class DomController {
     this.lastInstrumentId = instrumentId;
 
     // Cross-symbol switch: clear old DOM data FIRST so stale bids/asks never flash on the new symbol.
-    if (instrumentChanged) {
+    if (instrumentChanged || scopeChanged) {
       this.stopOrderBook();
+      this.lastBook = null;
+      this.domStatus = "connecting";
+      this.domError = null;
+    }
+
+    // Replay isolation: never subscribe to live order book during replay; show historical snapshot <= cutoff or paused notice.
+    if (effectiveCutoff !== null) {
+      this.stopOrderBook();
+      if (!domEnabled) {
+        if (this.domFlushTimer) { clearTimeout(this.domFlushTimer); this.domFlushTimer = null; }
+        return;
+      }
+      if (prevCutoff !== effectiveCutoff || instrumentChanged || !this.lastBook) {
+        void this.loadReplaySnapshot(document, effectiveCutoff, Boolean(caps?.orderBook));
+      }
+      return;
+    }
+
+    if (prevCutoff !== null) {
       this.lastBook = null;
       this.domStatus = "connecting";
       this.domError = null;
@@ -120,6 +159,62 @@ export class DomController {
     } else if (domEnabled) {
       this.publish(true);
     }
+  }
+
+  onReplayStep(cutoffMs: number): void {
+    if (this.disposed) return;
+    this.effectiveCutoff = cutoffMs;
+    if (this.domEnabled && this.document) {
+      void this.loadReplaySnapshot(this.document, cutoffMs, true);
+    }
+  }
+
+  private async loadReplaySnapshot(document: ChartDocument, cutoffMs: number, hasHistoricalBook: boolean): Promise<void> {
+    const seq = ++this.replayReqSeq;
+    if (!hasHistoricalBook) {
+      this.lastBook = null;
+      this.domStatus = "error";
+      this.domError = t("Live DOM is paused during replay");
+      this.publish(true);
+      return;
+    }
+    try {
+      const obSeries = await orderBookSeries(document.instrument.instrumentId, this.sessionScope);
+      if (this.disposed || seq !== this.replayReqSeq || this.effectiveCutoff === null) return;
+      const page = await marketClient(this.ctx).read_series({
+        instrumentId: document.instrument.instrumentId,
+        series: obSeries as unknown as MarketTypes["read_series"]["input"]["series"],
+        before: `${cutoffMs + 1}000000`,
+        limit: 1,
+        fill: "none",
+      });
+      if (this.disposed || seq !== this.replayReqSeq || this.effectiveCutoff === null) return;
+      const { snapshots } = extractOrderBookColumns(page.columns as Record<string, unknown[]>);
+      const valid = snapshots.filter(s => s.time <= cutoffMs);
+      if (valid.length) {
+        const latest = valid[valid.length - 1];
+        const bids: [number, number][] = [];
+        const asks: [number, number][] = [];
+        for (const lvl of latest.levels) {
+          if (lvl.side === "bid") bids.push([lvl.price, lvl.qty]);
+          else asks.push([lvl.price, lvl.qty]);
+        }
+        if (bids.length || asks.length) {
+          this.lastBook = { bids, asks };
+          this.domStatus = "live";
+          this.domError = null;
+          this.publish(true);
+          return;
+        }
+      }
+    } catch {
+      // No recorded order book snapshot at this replay timestamp.
+    }
+    if (this.disposed || seq !== this.replayReqSeq || this.effectiveCutoff === null) return;
+    this.lastBook = null;
+    this.domStatus = "error";
+    this.domError = t("Live DOM is paused during replay");
+    this.publish(true);
   }
 
   private clearReconnect(): void {
@@ -175,8 +270,8 @@ export class DomController {
     const key = this.obKey;
     this.obDisconnected = false;
     this.clearReconnect();
-    const obSeries = await orderBookSeries(instrument.instrumentId);
-    if (this.disposed || seq !== this.obSeq || this.obKey !== key) return;
+    const obSeries = await orderBookSeries(instrument.instrumentId, this.sessionScope);
+    if (this.disposed || seq !== this.obSeq || this.obKey !== key || this.effectiveCutoff !== null) return;
     const params = { instrument, series: obSeries, depth: 50 };
     const permanent = (err: unknown) => {
       const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";

@@ -303,6 +303,8 @@ export class ChartNavigationController {
 
   barSpacing(): number { return this.host.chart.timeScale().options().barSpacing; }
 
+  hasUserInteracted(): boolean { return this.userDriven; }
+
   viewportWidth(): number {
     return this.host.chart.timeScale().width() || this.host.element.clientWidth || 800;
   }
@@ -483,12 +485,18 @@ export class ChartNavigationController {
     return () => this.rangeListeners.delete(listener);
   }
 
-  /** Another chart's crosshair, matched by time to the last bar at or before it. */
+  /** Another chart's crosshair, matched by time to the last bar at or before it (hidden when outside bar span or viewport). */
   showCrosshairAt(time: number | null, options?: CrosshairShowOptions): void {
     const bars = this.host.getBars(), main = this.host.getMain();
     const index = time === null ? -1 : upperBound(bars.time, time) - 1;
-    const fallbackClose = index >= 0 ? bars.close[index] : Number.NaN;
-    const canTime = index >= 0 && index < this.host.getApplied()
+    const applied = this.host.getApplied();
+    const withinBar = index >= 0 && index < applied && (
+      !(bars.closeTime[index] > bars.time[index]) || (time !== null && time < bars.closeTime[index])
+    );
+    const visible = withinBar ? this.visibleBars() : null;
+    const inView = visible !== null && index >= visible.from && index <= visible.to;
+    const fallbackClose = withinBar ? bars.close[index] : Number.NaN;
+    const canTime = withinBar && inView
       && !(this.host.getType() === "point_figure" && this.host.getBox() === null);
 
     let targetPrice = fallbackClose;
@@ -520,7 +528,7 @@ export class ChartNavigationController {
       this.setHorzLineVisible(showHorz);
       this.host.chart.setCrosshairPosition(targetPrice, bars.time[index], main);
     }
-    for (const listener of this.readoutListeners) listener(index < 0 ? null : index);
+    for (const listener of this.readoutListeners) listener(canPlace ? index : null);
   }
 
   visibleRange(): LogicalRange | null { return this.host.chart.timeScale().getVisibleLogicalRange(); }

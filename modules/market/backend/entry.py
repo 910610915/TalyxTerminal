@@ -183,14 +183,58 @@ async def upgrade_v6_watchlist_migration(ctx):
     await asyncio.to_thread(upgrade)
 
 
+async def upgrade_v7_global_watchlists_and_daily_store(ctx):
+    """Upgrade data_format 6 -> 7:
+    1. Merge all workspace-scoped watchlists into global software-wide watchlists (lossless, deduplicating
+       unmodified defaults & exact copies, suffixing same-name different-content lists by workspace name or
+       short ID, rewriting screens references, and persisting watchlist_id_redirects).
+    2. Idempotently split legacy monthly (YYYY-MM) trades & order_book Parquet parts into daily (YYYY-MM-DD) parts.
+    """
+    from .microstructure_parts.daily_store import migrate_monthly_to_daily
+    from .store import SeriesStore
+    from .watchlists import merge_stored_watchlists_to_global
+    from .workspace_store import WorkspaceStore
+
+    root = Path((await ctx.platform.storage())["dataDir"])
+
+    # Resolve workspace display names via platform.workspace.list & list_open when host RPC is available.
+    workspace_names: dict[str, str] = {}
+    call_fn = getattr(ctx, "call", None)
+    if callable(call_fn):
+        for action_name in ("platform.workspace.list", "platform.workspace.list_open"):
+            try:
+                ans = await call_fn(action_name, {})
+            except (ContractError, AttributeError, RuntimeError, OSError):
+                continue
+            items = ans.get("saved") if isinstance(ans, dict) else (ans if isinstance(ans, list) else [])
+            for item in items or ():
+                if isinstance(item, dict) and item.get("workspaceId") and item.get("name"):
+                    workspace_names[str(item["workspaceId"])] = str(item["name"])
+
+    def upgrade():
+        ws_path = root / "workspace.sqlite"
+        if ws_path.is_file():
+            ws_store = WorkspaceStore(ws_path)
+            try:
+                merge_stored_watchlists_to_global(ws_store, workspace_names=workspace_names)
+            finally:
+                ws_store.close()
+        if (root / "series").is_dir():
+            series_store = SeriesStore(root)
+            migrate_monthly_to_daily(series_store)
+
+    await asyncio.to_thread(upgrade)
+
+
 module.data_format(
-    6,
+    7,
     {
         2: upgrade_member_dates,
         3: upgrade_databento_dataset,
         4: upgrade_yahoo_prices,
         5: upgrade_v5_bad_caches,
         6: upgrade_v6_watchlist_migration,
+        7: upgrade_v7_global_watchlists_and_daily_store,
     },
 )
 
@@ -216,12 +260,12 @@ class SourceChanges:
     async def revert(call_id, direction):
         if market.workspace_store.has_change(call_id):
             applied = market.workspace_store.revert_change(call_id, direction)
-            for workspace, kind, object_id, value in applied:
+            for _workspace, kind, object_id, value in applied:
                 if kind == "watchlist":
                     if value is None:
-                        market.watchlists.publish(workspace, {"type": "watchlist_removed", "id": object_id})
+                        market.watchlists.publish({"type": "watchlist_removed", "id": object_id})
                     else:
-                        market.watchlists.publish(workspace, {"type": "watchlist", "value": value})
+                        market.watchlists.publish({"type": "watchlist", "value": value})
             return
         await market.admin.revert(call_id, direction)
 
@@ -616,14 +660,15 @@ async def export(input: inputs.Export, call: Call) -> m.ExportOutput:
     "import": {"effects": ["write"]}, "delete": {"effects": ["delete"], "target": "operation.importId"},
 }}, task=True, errors=['invalid_input', 'not_found'],
                examples=[{'operation': {'op': 'import', 'paths': ['data/my_prices.csv'], 'spec': {'kind': 'bars', 'market': 'US', 'codeColumn': 'ticker', 'timeframe': '1d', 'timezone': 'America/New_York'}}}])
-async def write_data(input: m.WriteDataInput, call: Call) -> m.WriteDataOutput:
+async def write_data(input: inputs.WriteData, call: Call) -> m.WriteDataOutput:
     """op=import reads CSV or Parquet files (named paths or a folder, absolute or workspace-relative) of price bars (a time or date column, open, high,
     low, close and optionally volume, one row per bar) into Market as an imported dataset; research data and
     professional materials are not imported. Codes come from a code column, the file name or spec.symbol and are
     matched by market, code and trading date. New stock codes become listings. Crypto requires an existing
     contract on the named exchange. Imported
-    data never replaces a source. op=delete removes local data for the given symbols and kinds (or one imported
-    dataset); it is downloaded again when needed. Example: {"operation":{"op":"import",
+    data never replaces a source. op=delete removes local data for the given symbols and kinds, a market/venue
+    dataset (market or venue + kinds), one imported dataset (importId), or one source (sourceId); deleted data is
+    downloaded again when needed. Example: {"operation":{"op":"import",
     "paths":["data/my_prices.csv"],"spec":{"kind":"bars","market":"US","codeColumn":"ticker","timeframe":"1d",
     "timezone":"America/New_York"}}}."""
     from .imports import read_import_file
@@ -681,8 +726,8 @@ async def write_source(input: m.WriteSourceInput, call: Call) -> m.WriteSourceOu
 @module.action(effects=["read"], errors=['invalid_input', 'not_found'],
                examples=[{'view': 'list'}, {'view': 'one', 'watchlistId': 'wl-1', 'includeQuotes': False}])
 async def read_watchlist(input: inputs.ReadWatchlist, call: Call) -> outputs.WatchlistList | outputs.WatchlistDetail:
-    """view=list: watchlists in this workspace with section counts. view=one: one watchlist's members with
-    resolved instruments and (when includeQuotes is true) current quotes, paged by cursor."""
+    """view=list: global watchlists shared across workspaces with section counts. view=one: one watchlist's
+    members with resolved instruments and (when includeQuotes is true) current quotes, paged by cursor."""
     return await market.watchlists.read_action(_value(input), call.workspace_id)
 
 
@@ -695,7 +740,7 @@ async def read_watchlist(input: inputs.ReadWatchlist, call: Call) -> outputs.Wat
                examples=[{'operation': {'op': 'create', 'name': 'Core', 'sections': [{'name': 'Stocks', 'symbols': ['AAPL', 'NVDA']}]}}])
 async def write_watchlist(input: inputs.WriteWatchlist, call: Call) -> outputs.WriteWatchlist:
     """Create, update (rename, replace sections, or add/remove symbols with revision), delete, or idempotently
-    migrate watchlists in Market."""
+    migrate global watchlists in Market."""
     return await market.watchlists.write_action(_value(input), call.workspace_id, call=call)
 
 
@@ -812,7 +857,7 @@ async def footprint_session(params: m.FootprintSessionParams, call: Call) -> Asy
 
 @module.stream()
 async def watchlists(params: m.WatchlistsStreamParams, call: Call) -> AsyncIterator[m.WatchlistsStreamItem]:
-    """Live watchlists of the calling workspace: initial snapshot followed by watchlist and watchlist_removed events."""
+    """Global live watchlists stream shared across all workspaces: initial full snapshot followed by watchlist and watchlist_removed events."""
     async for item in market.watchlists.stream(call.workspace_id):
         yield item
 

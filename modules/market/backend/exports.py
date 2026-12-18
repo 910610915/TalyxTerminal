@@ -31,7 +31,7 @@ from vocabulary.instruments import MarketSeries
 from . import bars, derived
 from .common import DAY_NS, MarketError, now_ns, time_range
 from .data import SERIES_CAPABILITIES
-from .jobs import canonical
+from .jobs import canonical, instant
 from .routing import in_worker
 
 MAX_GAPS = 2000
@@ -89,11 +89,43 @@ def code_column(codes: list[dict], times: np.ndarray, fallback: str) -> list[str
     return [names[max(i, 0)] for i in index.tolist()]
 
 
+def _merge_arrow_type(prev: pa.DataType | None, nxt: pa.DataType) -> pa.DataType:
+    if prev is None or prev == nxt:
+        return nxt
+    if pa.types.is_string(prev) or pa.types.is_string(nxt) or pa.types.is_large_string(prev) or pa.types.is_large_string(nxt):
+        return pa.string()
+    if pa.types.is_floating(prev) or pa.types.is_floating(nxt):
+        return pa.float64()
+    if pa.types.is_integer(prev) and pa.types.is_integer(nxt):
+        return pa.int64()
+    return pa.string()
+
+
+def _align_table_to_schema(table: pa.Table, schema: pa.Schema) -> pa.Table:
+    """Pad missing optional columns with typed nulls and cast differing column types to match ``schema``."""
+    arrays: list[pa.Array | pa.ChunkedArray] = []
+    nrows = table.num_rows
+    existing = set(table.column_names)
+    for field in schema:
+        if field.name not in existing:
+            arrays.append(pa.nulls(nrows, type=field.type))
+            continue
+        col = table.column(field.name)
+        if col.type == field.type:
+            arrays.append(col)
+        elif col.null_count == nrows:
+            arrays.append(pa.nulls(nrows, type=field.type))
+        else:
+            arrays.append(pc.cast(col, field.type, safe=False))
+    return pa.Table.from_arrays(arrays, schema=schema)
+
+
 class Writer:
     """One output file, appended to instrument by instrument."""
 
-    def __init__(self, path: Path, file_format: str):
+    def __init__(self, path: Path, file_format: str, schema: pa.Schema | None = None):
         self.path, self.format = path, file_format
+        self.schema = schema
         self.writer = None
         self.handle = None
         self.csv = None
@@ -108,6 +140,10 @@ class Writer:
     def append(self, table: pa.Table) -> None:
         if table.num_rows == 0:
             return
+        if self.schema is None:
+            self.schema = table.schema
+        elif table.schema != self.schema:
+            table = _align_table_to_schema(table, self.schema)
         if self.format == "parquet":
             if self.writer is None:
                 self.writer = pq.ParquetWriter(self.path, table.schema)
@@ -135,14 +171,40 @@ class Writer:
 
 
 def _csv_table(table: pa.Table) -> pa.Table:
-    """Times as ISO text in UTC to the second (2024-12-31T21:00:00Z); written by Arrow, not row by row in Python
-    (1.4 million rows took 30 s that way)."""
+    """Times as ISO text in UTC (preserving milliseconds when any row has sub-second precision); written by Arrow."""
     def text(column: pa.ChunkedArray):
         if not pa.types.is_timestamp(column.type):
             return column
+        null_mask = pc.is_null(column).to_numpy()
+        raw_ns = pc.cast(column, pa.timestamp("ns", tz="UTC"), safe=False).to_numpy().view("int64")
+        valid_ns = raw_ns[~null_mask] if len(raw_ns) else raw_ns
+        has_subsec = bool(len(valid_ns) and np.any((valid_ns % 1_000_000_000) != 0))
+        if has_subsec:
+            millis = pc.cast(column, pa.timestamp("ms", tz="UTC"), safe=False).to_numpy().astype("datetime64[ms]")
+            return pa.array(np.char.add(np.datetime_as_string(millis, unit="ms"), "Z"), mask=null_mask)
         seconds = pc.cast(column, pa.timestamp("s", tz="UTC"), safe=False).to_numpy().astype("datetime64[s]")
-        return pa.array(np.char.add(np.datetime_as_string(seconds, unit="s"), "Z"), mask=pc.is_null(column).to_numpy())
+        return pa.array(np.char.add(np.datetime_as_string(seconds, unit="s"), "Z"), mask=null_mask)
     return pa.table({name: text(table.column(name)) for name in table.column_names})
+
+
+def _arrow_column(values) -> pa.Array:
+    """Convert a stored series column to an Arrow array without blindly casting string/JSON/ID columns to float64."""
+    arr = np.asarray(values)
+    if arr.dtype.kind in ("U", "S"):
+        return pa.array([None if v is None else str(v) for v in arr.tolist()], pa.string())
+    if arr.dtype == object:
+        items = arr.tolist()
+        if any(isinstance(v, (str, bytes, dict, list)) for v in items if v is not None):
+            return pa.array(
+                [None if v is None else (v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)) for v in items],
+                pa.string(),
+            )
+        return pa.array(np.asarray(items, dtype=np.float64), pa.float64(), from_pandas=True)
+    if arr.dtype.kind == "b":
+        return pa.array(arr, pa.bool_())
+    if arr.dtype.kind in ("i", "u"):
+        return pa.array(arr)
+    return pa.array(np.asarray(arr, dtype=np.float64), pa.float64(), from_pandas=True)
 
 
 async def _write_worker(func, *args):
@@ -175,8 +237,10 @@ class Exports:
     async def _write(self, value, folder, workspace_id, progress):
         destination = value.get("destination")
         file_format = value.get("format", "parquet")
-        start = int(value["start"]) if value.get("start") else None
-        end = int(value["end"]) if value.get("end") else None
+        start = instant(value.get("start"))
+        end = instant(value.get("end"), end=True)
+        if start is not None and end is not None and start >= end:
+            raise MarketError("invalid_input", t("Start date must be on or before end date"))
         environment = value.get("environment", "production")
         override = value.get("adjustment")
         series_items, research_items = [], []
@@ -193,7 +257,9 @@ class Exports:
                 if series.capability == "ohlcv" and override and series.adjustment != override \
                         and instrument.get("adjustmentEligible", False):
                     series = MarketSeries.from_wire(_with_adjustment(series, override))
-                series_items.append((instrument, series, selection.get("start", start), selection.get("end", end)))
+                sel_start = instant(selection.get("start")) if selection.get("start") is not None else start
+                sel_end = instant(selection.get("end"), end=True) if selection.get("end") is not None else end
+                series_items.append((instrument, series, sel_start, sel_end))
             elif "research" in selection:
                 research_items.append(selection)
         failures: list[dict] = []
@@ -223,10 +289,11 @@ class Exports:
             todo = [item for item in series_items if item[1].seriesId not in failed]
             quote_todo = [item for item in todo if item[1].capability == "quotes"]
             other_todo = [item for item in todo if item[1].capability != "quotes"]
+            content_schemas = await _write_worker(self._collect_content_schemas, other_todo, environment) if other_todo else {}
             for chunk_start in range(0, len(other_todo), EXPORT_CHUNK):
                 chunk = other_todo[chunk_start:chunk_start + EXPORT_CHUNK]
                 await _write_worker(self.write_series, chunk, writers, folder, file_format,
-                                value.get("allowEmpty", False), failures, gaps, environment)
+                                value.get("allowEmpty", False), failures, gaps, environment, content_schemas)
                 if progress:
                     progress({"done": chunk_start + len(chunk), "total": len(todo), "waitingFor": None,
                               "waitingUntil": None, "message": t("exporting")})
@@ -278,25 +345,27 @@ class Exports:
         ``time`` (int64 ns), ``bid`` (float64), ``ask`` (float64), ``flags`` (int32)."""
         import shutil
 
-        from .store import partition_bounds
+        from .store import partition_bounds, partition_unit
 
         out: list[dict] = []
         for instrument, series, start, end in items:
             inst_id = instrument["instrumentId"]
             plan = self.market.data.plan(instrument, series, start, local_only=True, environment=environment)
             parts = self.market.store.part_paths(plan.key, start, end)
+            unit = partition_unit(plan.base, plan.key.capability)
             pointer = self.market.store.pointer(plan.key)
             source_id = (pointer or {}).get("source") or plan.source_id
             source_ref = self.market.source_ref(source_id)
             sources = [source_ref] if source_ref else []
             emitted = 0
             for label, part_path in parts:
-                lo, hi = partition_bounds("month", label)
-                full_month = (start is None or start <= lo) and (end is None or end >= hi)
+                part_unit = "day" if len(label) == 10 else "month" if len(label) == 7 else "year" if len(label) == 4 else unit
+                lo, hi = partition_bounds(part_unit, label)
+                full_part = (start is None or start <= lo) and (end is None or end >= hi)
                 safe_inst = inst_id.replace(":", "_")
                 ext = ".parquet" if file_format == "parquet" else ".csv"
                 target_path = folder / f"quotes_{safe_inst}_{label}{ext}"
-                if file_format == "parquet" and full_month:
+                if file_format == "parquet" and full_part:
                     shutil.copy2(part_path, target_path)
                     meta = pq.read_metadata(target_path)
                     nrows = meta.num_rows
@@ -358,15 +427,53 @@ class Exports:
                 })
         return out
 
+    def _collect_content_schemas(self, items: list, environment: str) -> dict[str, pa.Schema]:
+        """Unify Arrow schemas per output file from Parquet part footers so heterogeneous columns never fail."""
+        fixed = [
+            pa.field("instrumentId", pa.string()),
+            pa.field("market", pa.string()),
+            pa.field("code", pa.string()),
+            pa.field("time", pa.timestamp("ns", tz="UTC")),
+            pa.field("closeTime", pa.timestamp("ns", tz="UTC")),
+            pa.field("knownAt", pa.timestamp("ns", tz="UTC")),
+        ]
+        extra_types: dict[str, dict[str, pa.DataType]] = {}
+        for instrument, series, start, end in items:
+            content = content_of(series)
+            plan = self.market.data.plan(instrument, series, start, local_only=True, environment=environment)
+            pointer = self.market.store.pointer(plan.key)
+            if pointer is None or pointer.get("first") is None:
+                continue
+            lo = start if start is not None else int(pointer["first"])
+            hi = end if end is not None else now_ns() + DAY_NS
+            parts = self.market.store.part_paths(plan.key, lo, hi)
+            col_map = extra_types.setdefault(content, {})
+            for _label, part_path in parts:
+                try:
+                    part_schema = pq.read_schema(part_path)
+                except (OSError, pa.ArrowInvalid):
+                    continue
+                for field in part_schema:
+                    if field.name in ("time", "close_time"):
+                        continue
+                    col_map[field.name] = _merge_arrow_type(col_map.get(field.name), field.type)
+        return {
+            content: pa.schema([*fixed, *(pa.field(name, dtype) for name, dtype in cols.items())])
+            for content, cols in extra_types.items()
+            if cols
+        }
+
     def write_series(self, chunk, writers: dict, folder: Path, file_format: str, allow_empty: bool,
-                     failures: list[dict], gaps: list[dict], environment: str) -> None:
+                     failures: list[dict], gaps: list[dict], environment: str,
+                     content_schemas: dict[str, pa.Schema] | None = None) -> None:
         """Some series into their content's file (one file per content), in a worker thread."""
         for instrument, series, start, end in chunk:
             content = content_of(series)
             writer = writers.get(content)
             if writer is None:
                 name = _export_filename(content, file_format)
-                writer = writers[content] = Writer(folder / name, file_format)
+                schema = content_schemas.get(content) if content_schemas else None
+                writer = writers[content] = Writer(folder / name, file_format, schema=schema)
             try:
                 table, source, series_gaps = self.table(instrument, series, start, end, environment)
             except MarketError as exc:
@@ -450,7 +557,7 @@ class Exports:
         }
         for name, values in columns.items():
             if name not in ("time", "close_time"):
-                arrays[name] = pa.array(np.asarray(values, dtype=np.float64), pa.float64(), from_pandas=True)
+                arrays[name] = _arrow_column(values)
         return pa.table(arrays), source, gaps
 
     async def research_file(self, selection: dict, folder: Path, file_format: str, writers: dict, value: dict):

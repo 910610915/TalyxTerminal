@@ -169,6 +169,22 @@ class Workspaces:
     def list_open(self) -> list[dict]:
         return [self._open_record(key, record) for key, record in self.opened.items() if key not in self.closing]
 
+    async def reorder(self, workspace_ids: list[str]) -> list[dict]:
+        """Reorder open workspaces according to ``workspace_ids``, keeping unlisted open workspaces in relative order."""
+        async with self.lock:
+            ordered: dict[str, dict] = {}
+            for workspace_id in workspace_ids:
+                if workspace_id in self.opened and workspace_id not in ordered:
+                    ordered[workspace_id] = self.opened[workspace_id]
+            for workspace_id, record in self.opened.items():
+                if workspace_id not in ordered:
+                    ordered[workspace_id] = record
+            if list(ordered.keys()) != list(self.opened.keys()):
+                self.opened = ordered
+                await self.persist()
+                self.publish(None)
+        return self.list_open()
+
     async def closed(self, workspace_id: str) -> None:
         self.opened.pop(workspace_id, None)
         self.closing.discard(workspace_id)

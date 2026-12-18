@@ -22,7 +22,7 @@ import {
 } from "../drawings/interactionGeometry";
 import { overlayInteraction, type OverlayType } from "../drawings/registry";
 import { POSITION_TOOLS } from "../drawings/defaults";
-import { createAnchoredVwapAccumulator, regressionValueAt } from "../drawings/statisticalOverlays";
+import { regressionValueAt } from "../drawings/statisticalOverlays";
 import { volumeProfilePocPrice } from "../drawings/volumeProfile";
 import type { Drawing, GeometryBar, OverlaySettings, Point } from "../drawings/types";
 import { logicalToX, type TimeMap } from "./timeMap";
@@ -37,6 +37,8 @@ export interface DrawingFocus {
   hoveredHandle: string | null;
   dragging: boolean;
   dragCursor: string | null;
+  /** True while a drawing tool is armed or a new drawing is being placed (suppresses hover/move cursor hijack). */
+  drawing?: boolean;
 }
 
 export interface DrawingLayerContext {
@@ -53,6 +55,7 @@ export interface DrawingLayerContext {
 interface Surface {
   drawing: Drawing;
   pixels: OverlayPixelPoint[];
+  exactMask: readonly boolean[];
   figures: OverlayGeometryFigure[];
   handles: OverlayControlHandle[];
   hitRegions?: readonly OverlayHitRegion[];
@@ -84,6 +87,8 @@ const LEVEL_COLORS: Record<string, string> = {
 };
 const LEVEL_TOOLS = new Set(["fib", "fib_extension", "fib_channel", "gann_box", "gann_fan", "fib_time"]);
 export const HIT_TOLERANCE = 5;
+/** Control handle hit radius: matches the 6px hot circle + 1.5px stroke rim so outer clicks never fall through to body drag. */
+export const HANDLE_HIT_TOLERANCE = 8;
 
 function volumeProfileHitRegions(figures: readonly OverlayGeometryFigure[], pixels: readonly OverlayPixelPoint[]): OverlayHitRegion[] | undefined {
   if (pixels.length < 2) return undefined;
@@ -131,7 +136,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   private timeViews: AxisLabel[] = [];
   /** Per-drawing memoization of bar-dependent runtime computations (Volume Profile, Regression, AVWAP). */
   private readonly runtimeCache = new Map<string, CachedRuntime>();
-  readonly focus: DrawingFocus = { selected: null, hovered: null, hoveredHandle: null, dragging: false, dragCursor: null };
+  readonly focus: DrawingFocus = { selected: null, hovered: null, hoveredHandle: null, dragging: false, dragCursor: null, drawing: false };
   private readonly view: IPrimitivePaneView;
 
   constructor(private readonly context: DrawingLayerContext) {
@@ -166,6 +171,32 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   get height(): number { try { return this.series ? this.series.getPane().getHeight() : 0; } catch { return 0; } }
   barSpacing(): number { return this.chart.timeScale().options().barSpacing; }
 
+  toLogical(time: number): number | null {
+    return this.context.timeMap().toLogical(time);
+  }
+
+  maxLogical(): number | null {
+    return this.context.timeMap().maxLogical();
+  }
+
+  logicalAt(x: number): number | null {
+    return this.chart.timeScale().coordinateToLogical(x);
+  }
+
+  priceAtY(y: number): number | null {
+    return this.series.coordinateToPrice(y);
+  }
+
+  timeAtLogical(logical: number, clamped = false): number | null {
+    const map = this.context.timeMap();
+    return clamped ? map.toTimeClamped(logical) : map.toTime(logical);
+  }
+
+  snapTimeAtLogical(logical: number, clamped = false): number | null {
+    const map = this.context.timeMap();
+    return clamped ? map.snapTimeClamped(logical) : map.snapTime(logical);
+  }
+
   toPixel(point: Point): OverlayPixelPoint | null {
     const logical = this.context.timeMap().toLogical(point.time);
     if (logical === null) return null;
@@ -173,11 +204,43 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
     return x === null || y === null ? null : { x, y };
   }
 
+  /** Exact pixel when covered, or an extrapolated future pixel when `point.time` extends past loaded calendar bars
+      (still returning `null` if the price itself cannot be projected, e.g. non-positive price on a log scale). */
+  toPixelProjected(point: Point): { pixel: OverlayPixelPoint; exact: boolean } | null {
+    const exact = this.toPixel(point);
+    if (exact !== null) return { pixel: exact, exact: true };
+    const y = this.series.priceToCoordinate(point.price);
+    if (y === null) return null;
+    const map = this.context.timeMap();
+    const projected = map.toLogicalProjected(point.time);
+    if (projected === null) return null;
+    const scale = this.chart.timeScale();
+    let x = logicalToX(scale, projected.logical);
+    if (x === null) {
+      const maxLogical = map.maxLogical();
+      const baseX = maxLogical !== null && Number.isFinite(maxLogical) ? logicalToX(scale, maxLogical) : null;
+      if (baseX !== null && maxLogical !== null) {
+        x = baseX + (projected.logical - maxLogical) * this.barSpacing();
+      } else {
+        x = this.width + 2;
+      }
+    }
+    return { pixel: { x, y }, exact: false };
+  }
+
   /** A pixel back to a point; the time lands on a whole bar (TradingView anchors to bars). */
   fromPixel(x: number, y: number): Point | null {
     const logical = this.chart.timeScale().coordinateToLogical(x), price = this.series.coordinateToPrice(y);
     if (logical === null || price === null) return null;
     const time = this.context.timeMap().snapTime(logical);
+    return time === null ? null : { time, price };
+  }
+
+  /** Like `fromPixel`, but clamps the time to the furthest loaded calendar bar instead of returning null past the future edge. */
+  fromPixelClamped(x: number, y: number): Point | null {
+    const logical = this.chart.timeScale().coordinateToLogical(x), price = this.series.coordinateToPrice(y);
+    if (logical === null || price === null) return null;
+    const time = this.context.timeMap().snapTimeClamped(logical);
     return time === null ? null : { time, price };
   }
 
@@ -208,6 +271,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
         figures: selected.figures,
         handles: selected.handles,
         tolerance: 8,
+        handleTolerance: HANDLE_HIT_TOLERANCE,
         hitRegions: selected.hitRegions,
       }, point);
       if (hit) return { drawing: selected.drawing, hit };
@@ -219,6 +283,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
         figures: surface.figures,
         handles: surface.drawing.id === this.focus.hovered ? surface.handles : [],
         tolerance: HIT_TOLERANCE,
+        handleTolerance: HANDLE_HIT_TOLERANCE,
         hitRegions: surface.hitRegions,
       }, point);
       if (hit) return { drawing: surface.drawing, hit };
@@ -227,6 +292,8 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   }
 
   hitTest(x: number, y: number): PrimitiveHoveredItem | null {
+    // While a drawing tool is armed or placing points, never hijack the crosshair cursor.
+    if (this.focus.drawing) return null;
     // A drag holds the grabbed edge's own cursor under the pointer, even once the pointer leaves the drawing.
     if (this.focus.dragging && this.focus.dragCursor) {
       return { externalId: this.focus.selected ?? "", zOrder: "top", cursorStyle: this.focus.dragCursor };
@@ -248,9 +315,41 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
     for (const drawing of shown) {
       activeIds.add(drawing.id);
       if (!drawing.visible) continue;
-      const pixels = drawing.points.map(point => this.toPixel(point));
-      if (pixels.some(pixel => pixel === null)) continue;
-      const placed = pixels as OverlayPixelPoint[];
+      const exactPixels = drawing.points.map(point => this.toPixel(point));
+      const hasNull = exactPixels.some(pixel => pixel === null);
+      let placed: OverlayPixelPoint[];
+      let exactMask: boolean[];
+      if (!hasNull) {
+        placed = exactPixels as OverlayPixelPoint[];
+        exactMask = exactPixels.map(() => true);
+      } else {
+        const anyExact = exactPixels.some(pixel => pixel !== null);
+        if (!anyExact && drawing.tool !== "hline") continue;
+        const resolved: OverlayPixelPoint[] = [];
+        exactMask = [];
+        let ok = true;
+        for (let index = 0; index < drawing.points.length; index++) {
+          const exact = exactPixels[index];
+          if (exact !== null) {
+            resolved.push(exact);
+            exactMask.push(true);
+            continue;
+          }
+          const projected = this.toPixelProjected(drawing.points[index]);
+          if (projected === null) {
+            if (drawing.tool === "hline") {
+              const y = this.series.priceToCoordinate(drawing.points[index].price);
+              if (y !== null) { resolved.push({ x: 0, y }); exactMask.push(false); continue; }
+            }
+            ok = false;
+            break;
+          }
+          resolved.push(projected.pixel);
+          exactMask.push(projected.exact);
+        }
+        if (!ok) continue;
+        placed = resolved;
+      }
       const runtime = this.runtime(drawing);
       const figures = buildOverlayGeometry(drawing.tool, placed, bounds, runtime);
       if (!onScreen(figures, placed, width, height)) continue;
@@ -258,7 +357,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
       const pocY = drawing.tool === "volume_profile" && !this.focus.dragging ? runtime.projectedVolumeProfile?.poc ?? null : null;
       const handles = anchorHandlesAtY(overlayControlHandles(drawing.tool, placed), pocY);
       const hitRegions = drawing.tool === "volume_profile" ? volumeProfileHitRegions(figures, placed) : undefined;
-      this.surfaces.push({ drawing, pixels: placed, figures, handles, hitRegions });
+      this.surfaces.push({ drawing, pixels: placed, exactMask, figures, handles, hitRegions });
     }
     for (const id of this.runtimeCache.keys()) {
       if (!activeIds.has(id)) this.runtimeCache.delete(id);
@@ -339,8 +438,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
       });
     }
     if (drawing.tool === "anchored_vwap") {
-      const points = drawing.points.map(point => ({ timestamp: point.time, value: point.price }));
-      const curve = createAnchoredVwapAccumulator(points, bars).points.flatMap(point => {
+      const curve = (base.anchoredVwap ?? []).flatMap(point => {
         if (point.value === null) return [];
         const x = scale.logicalToCoordinate(point.dataIndex as Logical), y = this.series.priceToCoordinate(point.value);
         return x === null || y === null ? [] : [{ x, y }];
@@ -362,14 +460,24 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
     if (result) {
       const range = scale.getVisibleLogicalRange();
       const end = result.settings.extendRight && range ? Math.max(result.toIndex, Math.ceil(range.to)) : result.toIndex;
-      const segment = (offset: number) => [result.fromIndex, end].map(index => ({
-        x: scale.logicalToCoordinate(index as Logical) ?? 0, y: this.series.priceToCoordinate(regressionValueAt(result, index) + offset) ?? 0,
-      })) as [OverlayPixelPoint, OverlayPixelPoint];
-      runtime.projectedRegression = {
-        base: segment(0),
-        ...(result.settings.upperEnabled ? { upper: segment(result.sigma * result.settings.upperDeviation) } : {}),
-        ...(result.settings.lowerEnabled ? { lower: segment(-result.sigma * result.settings.lowerDeviation) } : {}),
+      const segment = (offset: number): [OverlayPixelPoint, OverlayPixelPoint] | null => {
+        const startX = scale.logicalToCoordinate(result.fromIndex as Logical);
+        const endX = scale.logicalToCoordinate(end as Logical);
+        const startY = this.series.priceToCoordinate(regressionValueAt(result, result.fromIndex) + offset);
+        const endY = this.series.priceToCoordinate(regressionValueAt(result, end) + offset);
+        if (startX === null || endX === null || startY === null || endY === null) return null;
+        return [{ x: startX, y: startY }, { x: endX, y: endY }];
       };
+      const baseSegment = segment(0);
+      if (baseSegment) {
+        const upperSegment = result.settings.upperEnabled ? segment(result.sigma * result.settings.upperDeviation) : null;
+        const lowerSegment = result.settings.lowerEnabled ? segment(-result.sigma * result.settings.lowerDeviation) : null;
+        runtime.projectedRegression = {
+          base: baseSegment,
+          ...(upperSegment ? { upper: upperSegment } : {}),
+          ...(lowerSegment ? { lower: lowerSegment } : {}),
+        };
+      }
     }
     return runtime;
   }
@@ -396,6 +504,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
         this.priceViews.push(new AxisLabel(y, this.context.formatPrice(point.price), back));
       }
       if (focused && !horizontal) for (const index of labelled) {
+        if (!surface.exactMask[index]) continue;
         this.timeViews.push(new AxisLabel(surface.pixels[index].x, this.context.formatTime(drawing.points[index].time), back));
       }
     }
@@ -496,10 +605,20 @@ class DrawingRenderer implements IPrimitivePaneRenderer {
           context.beginPath();
           points.forEach((point, index) => index ? context.lineTo(point.x, point.y) : context.moveTo(point.x, point.y));
           context.closePath();
-          context.fillStyle = (styles.color as string | undefined) ?? withAlpha(fill, figureOpacity ?? (drawing.tool === "highlighter" ? 0.35 : opacity));
-          context.fill();
-          if (drawing.tool !== "brush" && drawing.tool !== "highlighter") context.stroke();
-          else if (drawing.tool === "brush") { context.fillStyle = color; context.fill(); }
+          if (drawing.tool === "brush") {
+            context.fillStyle = color;
+            context.fill();
+          } else if (drawing.tool === "highlighter") {
+            const highlighterColor = style.color ?? style.fillColor ?? (styles.color as string | undefined) ?? color;
+            context.fillStyle = style.color || style.fillColor
+              ? withAlpha(highlighterColor, figureOpacity ?? style.fillOpacity ?? 0.35)
+              : (styles.color as string | undefined) ?? withAlpha(highlighterColor, figureOpacity ?? style.fillOpacity ?? 0.35);
+            context.fill();
+          } else {
+            context.fillStyle = (styles.color as string | undefined) ?? withAlpha(fill, figureOpacity ?? opacity);
+            context.fill();
+            context.stroke();
+          }
           break;
         }
         case "rect": {

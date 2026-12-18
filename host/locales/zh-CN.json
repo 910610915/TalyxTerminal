@@ -1242,5 +1242,8 @@
   "Must be one of: {options}.": "须为以下选项之一：{options}。",
   "Must be text.": "须为文本。",
   "Must be true or false.": "须为 true 或 false。",
-  "Value does not match the required format.": "格式不符合要求。"
+  "Value does not match the required format.": "格式不符合要求。",
+  "{name} is currently disabled and not running; enable it before importing so its archive data can be validated.": "{name} 当前已停用且未运行；请先启用它再导入，以便校验归档数据。",
+  "{name} is not running ({state}); fix or restart it before importing so its archive data can be validated.": "{name} 当前未运行（{state}）；请先修复或重启它再导入，以便校验归档数据。",
+  "{name} is not running ({state}: {problem}); fix or restart it before importing so its archive data can be validated.": "{name} 当前未运行（{state}：{problem}）；请先修复或重启它再导入，以便校验归档数据。"
 }

@@ -67,6 +67,26 @@ describe("the Market panel's rows from Market's library", () => {
     expect(tasksOf([done], new Set(["job_4"]))).toEqual([expect.objectContaining({ id: "job_4", state: "done", text: "Done" })]);
     expect(tasksOf([{ ...done, rows: 12_500, bytes: 600_000 }], new Set(["job_4"]))[0]!.text).toBe("Done");
     expect(tasksOf([{ ...done, failed: 1 }], new Set(["job_4"]))[0]).toEqual(expect.objectContaining({ state: "failed", text: "Failed (1 items)" }));
+    // A 100%-failed job with state="failed" stays visible even without being in `started`, carrying failure details.
+    const failedJob: JobRow = {
+      ...job,
+      jobId: "job_fail",
+      state: "failed",
+      done: 0,
+      total: 2,
+      failed: 2,
+      failures: [{ target: "AAPL", kind: "bars:1d", problem: { code: "payment_required", message: "HTTP 402" } }],
+    };
+    expect(tasksOf([failedJob])).toEqual([
+      expect.objectContaining({
+        id: "job_fail",
+        state: "failed",
+        failed: 2,
+        canRetry: true,
+        failures: [{ target: "AAPL", kind: "bars:1d", problem: { code: "payment_required", message: "HTTP 402" } }],
+      }),
+    ]);
+    expect(tasksOf([{ ...failedJob, canRetry: false }])[0]!.canRetry).toBe(false);
     // A job of many targets is listed by its first and a count (the list is polled; it does not carry them all).
     expect(tasksOf([{ ...job, request: { ...job.request, targets: [{ symbol: "AAPL" }], targetCount: 1058 } }])[0]!.title).toBe("AAPL +1057 · Daily · from 2016-01-01");
     expect(testResultOf({ source: "okx", latencyMs: 52, unreachable: null, httpStatus: null, passed: 7, failed: [] })).toEqual({ ms: 52 });

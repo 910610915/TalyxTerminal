@@ -10,9 +10,10 @@ from vocabulary.identity import timeframe_nanoseconds
 
 from .. import bars
 from ..common import DAY_NS, NS, now_ns
-from ..microstructure_calc import compute_poc_for_windows
+from ..microstructure_calc import _PRICE_EPS, _step_decimals, compute_poc_for_windows
 from ..routing import in_worker
-from ..store import SeriesKey, Spans
+from ..store import SeriesKey, Spans, partition_bounds
+from . import daily_store
 
 
 def trade_session_scope(instrument: dict[str, Any]) -> str:
@@ -251,7 +252,11 @@ def pointer_sig(store, key: SeriesKey) -> tuple:
 
 def invalidate_trades_cache(ms, key: SeriesKey) -> None:
     with ms._cache_lock:
-        for cache in (ms._trade_day_cache, ms._closed_bar_cache, ms._auto_step_cache):
+        caches = [ms._trade_day_cache, ms._closed_bar_cache, ms._auto_step_cache]
+        poc_cache = getattr(ms, "_poc_cache", None)
+        if poc_cache is not None:
+            caches.append(poc_cache)
+        for cache in caches:
             stale = [ck for ck in list(cache) if ck[0] == key]
             for ck in stale:
                 cache.pop(ck, None)
@@ -297,8 +302,21 @@ def closed_bar_put(ms, key: tuple, entries: dict[int, dict[str, Any] | None]) ->
         cached.update(entries)
 
 
+def _day_part_sig(store, key: SeriesKey, day: int, fallback_sig: tuple) -> tuple:
+    """Stable per-day cache signature: only changes when parts overlapping ``day`` actually change."""
+    d_start = day * DAY_NS
+    d_end = d_start + DAY_NS
+    parts = store.part_paths(key, d_start, d_end)
+    if not parts:
+        return ()
+    return tuple((label, path.name) for label, path in parts) if parts else fallback_sig
+
+
 def _read_trade_day(ms, key: SeriesKey, day: int, ptr_sig: tuple) -> dict[str, np.ndarray]:
-    ck = (key, day, ptr_sig)
+    day_sig = _day_part_sig(ms.market.store, key, day, ptr_sig)
+    if not day_sig:
+        return {}
+    ck = (key, day, day_sig)
     with ms._cache_lock:
         cached = ms._trade_day_cache.get(ck)
         if cached is not None:
@@ -413,19 +431,10 @@ def write_trades(
     fetched: list[tuple[int, int]] = (),
     environment: str = "production",
 ) -> dict[str, Any]:
-    """Store trades in monthly Parquet and recompute fully-covered closed base K-line buy/sell volumes."""
+    """Store trades in daily Parquet and recompute fully-covered closed base K-line buy/sell volumes."""
     key = ms.trades_key(instrument, environment)
-    normalized: dict[str, np.ndarray] = {
-        "time": np.asarray(trades["time"], dtype=np.int64),
-        "price": np.asarray(trades["price"], dtype=np.float64),
-        "size": np.asarray(trades["size"], dtype=np.float64),
-        "side": np.asarray(trades["side"], dtype=np.int8),
-    }
-    if "trade_id" in trades:
-        normalized["trade_id"] = np.asarray(trades["trade_id"])
-    elif "id" in trades:
-        normalized["id"] = np.asarray(trades["id"])
-    pointer = ms.market.store.write(key, normalized, fetched=fetched, source=source)
+    normalized = daily_store.normalize_trade_columns(trades)
+    pointer = daily_store.write_daily_trades(ms.market.store, key, normalized, source=source, fetched=fetched)
     ms._invalidate_trades_cache(key)
     bars_updated = backfill_bar_volumes_from_trades(
         ms.market.store, instrument["instrumentId"], normalized, environment=environment, trades_key=key
@@ -440,6 +449,18 @@ def read_trades(
     return ms.market.store.read(key, start, end)
 
 
+def _poc_from_bins(vol_by_price: dict[float, float], min_px: float, max_px: float) -> float:
+    if not vol_by_price:
+        return float("nan")
+    max_vol = max(vol_by_price.values())
+    if max_vol <= 0:
+        return float("nan")
+    mid = 0.5 * (min_px + max_px)
+    tol = max(1e-12, max_vol * 1e-12)
+    best = [px for px, v in vol_by_price.items() if abs(v - max_vol) <= tol]
+    return float(min(best, key=lambda px: (abs(px - mid), px)))
+
+
 def compute_poc(
     ms,
     instrument: dict[str, Any],
@@ -450,11 +471,120 @@ def compute_poc(
     price_mult: np.ndarray | None = None,
     environment: str = "production",
 ) -> np.ndarray:
-    """Compute streaming POC from stored trades over ``[opens, closes)`` and scale by ``price_mult`` if adjusted."""
-    if len(opens) == 0:
+    """Compute streaming POC day-by-day using bounded UTC-day cache without full-range ``read_trades`` OOM."""
+    n = len(opens)
+    if n == 0:
         return np.empty(0, dtype=np.float64)
-    trades = ms.read_trades(instrument, int(opens[0]), int(closes[-1]), environment=environment)
-    poc = compute_poc_for_windows(opens, closes, trades, price_step=price_step)
+    key = ms.trades_key(instrument, environment)
+    store = ms.market.store
+    ptr_sig = ms._pointer_sig(key)
+    poc = np.full(n, np.nan, dtype=np.float64)
+    if not ptr_sig:
+        return poc
+
+    win_lo = int(opens[0])
+    win_hi = int(closes[-1])
+    overlapping_parts = store.part_paths(key, win_lo, win_hi)
+    if not overlapping_parts:
+        return poc
+
+    # Collect only UTC day indices backed by at least one stored part overlapping the bar window.
+    stored_days: set[int] = set()
+    for label, _path in overlapping_parts:
+        lo_p, hi_p = partition_bounds("day", label)
+        d0 = max(win_lo, lo_p) // DAY_NS
+        d1 = (min(win_hi, hi_p) - 1) // DAY_NS
+        for d in range(d0, d1 + 1):
+            stored_days.add(d)
+    if not stored_days:
+        return poc
+
+    poc_cache = getattr(ms, "_poc_cache", None)
+    single_day_bars: dict[int, list[int]] = {}
+    multi_day_bars: list[tuple[int, list[int]]] = []
+
+    for i in range(n):
+        b_open, b_close = int(opens[i]), int(closes[i])
+        if b_close <= b_open:
+            continue
+        d_lo = b_open // DAY_NS
+        d_hi = (b_close - 1) // DAY_NS
+        if d_lo == d_hi:
+            if d_lo in stored_days:
+                single_day_bars.setdefault(d_lo, []).append(i)
+        else:
+            touched = [d for d in range(d_lo, d_hi + 1) if d in stored_days]
+            if touched:
+                multi_day_bars.append((i, touched))
+
+    # 1. Single-day bars (all intraday 1m..4h and UTC 1d): read one day at a time via bounded day cache.
+    for day, idxs in single_day_bars.items():
+        day_sig = _day_part_sig(store, key, day, ptr_sig)
+        if not day_sig:
+            continue
+        uncached: list[int] = []
+        if poc_cache is not None:
+            with ms._cache_lock:
+                for idx in idxs:
+                    ck = (key, day_sig, int(opens[idx]), int(closes[idx]), price_step)
+                    hit = poc_cache.get(ck)
+                    if hit is not None:
+                        poc_cache.move_to_end(ck)
+                        poc[idx] = hit
+                    else:
+                        uncached.append(idx)
+        else:
+            uncached = idxs
+        if not uncached:
+            continue
+        day_trades = _read_trade_day(ms, key, day, ptr_sig)
+        if not day_trades:
+            continue
+        u_arr = np.asarray(uncached, dtype=np.int64)
+        vals = compute_poc_for_windows(opens[u_arr], closes[u_arr], day_trades, price_step=price_step)
+        poc[u_arr] = vals
+        if poc_cache is not None:
+            with ms._cache_lock:
+                for idx, val in zip(uncached, vals.tolist(), strict=True):
+                    ck = (key, day_sig, int(opens[idx]), int(closes[idx]), price_step)
+                    poc_cache[ck] = float(val)
+                    poc_cache.move_to_end(ck)
+                while len(poc_cache) > 8192:
+                    poc_cache.popitem(last=False)
+
+    # 2. Multi-day bars (e.g. 1w or exchange-local 1d crossing UTC midnight): stream day-by-day into price bins.
+    if multi_day_bars:
+        decimals = _step_decimals(price_step) if (price_step is not None and price_step > 0) else 8
+        for idx, touched_days in multi_day_bars:
+            b_open, b_close = int(opens[idx]), int(closes[idx])
+            vol_by_price: dict[float, float] = {}
+            min_px = float("inf")
+            max_px = float("-inf")
+            for day in touched_days:
+                day_trades = _read_trade_day(ms, key, day, ptr_sig)
+                if not day_trades:
+                    continue
+                t_arr = day_trades["time"]
+                lo = int(np.searchsorted(t_arr, b_open, side="left"))
+                hi = int(np.searchsorted(t_arr, b_close, side="left"))
+                if hi <= lo:
+                    continue
+                p_sl = day_trades["price"][lo:hi]
+                s_sl = day_trades["size"][lo:hi]
+                min_px = min(min_px, float(np.min(p_sl)))
+                max_px = max(max_px, float(np.max(p_sl)))
+                if price_step is not None and price_step > 0:
+                    q = np.floor(p_sl / price_step + _PRICE_EPS).astype(np.int64)
+                    binned = np.round(q * price_step, decimals)
+                else:
+                    binned = np.round(p_sl, 8)
+                uniq, inv = np.unique(binned, return_inverse=True)
+                vols = np.bincount(inv, weights=s_sl)
+                for px_v, v_sum in zip(uniq.tolist(), vols.tolist(), strict=True):
+                    vol_by_price[px_v] = vol_by_price.get(px_v, 0.0) + float(v_sum)
+            if vol_by_price:
+                poc[idx] = _poc_from_bins(vol_by_price, min_px, max_px)
+
     if price_mult is not None and len(price_mult) == len(poc):
         poc = poc * price_mult
     return poc

@@ -94,29 +94,76 @@ export class BandFill implements ICustomSeriesPaneView<number, BandPoint, BandOp
       if (idx >= visTo) return bars[visTo - 1].x + (idx - (visTo - 1)) * spacing;
       return bars[idx].x;
     };
+    const maxStep = Math.max(1, data.conflationFactor ?? 1);
     target.useBitmapCoordinateSpace(({ context, horizontalPixelRatio: hr, verticalPixelRatio: vr }) => {
       const end = Math.min(bars.length - 1, visTo);
+      // Batch contiguous same-color segments into one polygon path so zoomed-out charts issue O(color-runs) fills instead of O(bars).
+      let runColor: string | null = null;
+      const runTopX: number[] = [];
+      const runTopY: number[] = [];
+      const runBotX: number[] = [];
+      const runBotY: number[] = [];
+      const flushRun = () => {
+        if (runColor === null || runTopX.length < 2) {
+          runColor = null;
+          runTopX.length = 0;
+          runTopY.length = 0;
+          runBotX.length = 0;
+          runBotY.length = 0;
+          return;
+        }
+        context.fillStyle = runColor;
+        context.beginPath();
+        context.moveTo(runTopX[0], runTopY[0]);
+        for (let i = 1; i < runTopX.length; i++) context.lineTo(runTopX[i], runTopY[i]);
+        for (let i = runBotX.length - 1; i >= 0; i--) context.lineTo(runBotX[i], runBotY[i]);
+        context.closePath();
+        context.fill();
+        runColor = null;
+        runTopX.length = 0;
+        runTopY.length = 0;
+        runBotX.length = 0;
+        runBotY.length = 0;
+      };
+      const pushSegment = (ax: number, aa: number, ab: number, bx: number, ba: number, bb: number, color: string) => {
+        const axp = ax * hr, bxp = bx * hr, aap = aa * vr, abp = ab * vr, bap = ba * vr, bbp = bb * vr;
+        const canContinue = runColor === color
+          && runTopX.length > 0
+          && runTopX[runTopX.length - 1] === axp
+          && runTopY[runTopY.length - 1] === aap
+          && runBotY[runBotY.length - 1] === abp;
+        if (!canContinue) {
+          flushRun();
+          runColor = color;
+          runTopX.push(axp, bxp);
+          runTopY.push(aap, bap);
+          runBotX.push(axp, bxp);
+          runBotY.push(abp, bbp);
+        } else {
+          runTopX.push(bxp);
+          runTopY.push(bap);
+          runBotX.push(bxp);
+          runBotY.push(bbp);
+        }
+      };
+
       if (!fillgaps) {
         // Default Pine behavior: break fill cleanly on any na/whitespace or non-adjacent logical index.
         const start = Math.max(1, visFrom);
         for (let index = start; index <= end; index++) {
           const first = bars[index - 1].originalData as Partial<BandPoint> | undefined;
           const second = bars[index].originalData as Partial<BandPoint> | undefined;
-          if (!first || !second || first.a === undefined || second.a === undefined) continue;
-          if (first.logical !== undefined && second.logical !== undefined && second.logical - first.logical !== 1) continue;
+          if (!first || !second || first.a === undefined || second.a === undefined) { flushRun(); continue; }
+          if (first.logical !== undefined && second.logical !== undefined) {
+            const delta = second.logical - first.logical;
+            if (delta < 1 || delta > maxStep) { flushRun(); continue; }
+          }
           const ax = xAt(index - 1), bx = xAt(index);
           const aa = toY(first.a), ab = toY(first.b!), ba = toY(second.a), bb = toY(second.b!);
-          if (aa === null || ab === null || ba === null || bb === null) continue;
-          context.fillStyle = second.fill!;
-          // Preserve a→a, b→b vertex order so crossings form clean bowties without overflowing rectangles.
-          context.beginPath();
-          context.moveTo(ax * hr, aa * vr);
-          context.lineTo(bx * hr, ba * vr);
-          context.lineTo(bx * hr, bb * vr);
-          context.lineTo(ax * hr, ab * vr);
-          context.closePath();
-          context.fill();
+          if (aa === null || ab === null || ba === null || bb === null) { flushRun(); continue; }
+          pushSegment(ax, aa, ab, bx, ba, bb, second.fill!);
         }
+        flushRun();
         return;
       }
       // fillgaps=true: bridge across na gaps using exact logical spacing (never reading stale bar.x).
@@ -136,18 +183,14 @@ export class BandFill implements ICustomSeriesPaneView<number, BandPoint, BandOp
             : xAt(prevIdx);
           const aa = toY(first.a!), ab = toY(first.b!), ba = toY(second.a), bb = toY(second.b!);
           if (aa !== null && ab !== null && ba !== null && bb !== null) {
-            context.fillStyle = second.fill!;
-            context.beginPath();
-            context.moveTo(ax * hr, aa * vr);
-            context.lineTo(bx * hr, ba * vr);
-            context.lineTo(bx * hr, bb * vr);
-            context.lineTo(ax * hr, ab * vr);
-            context.closePath();
-            context.fill();
+            pushSegment(ax, aa, ab, bx, ba, bb, second.fill!);
+          } else {
+            flushRun();
           }
         }
         prevIdx = index;
       }
+      flushRun();
     });
   }
 }
@@ -167,14 +210,36 @@ export class BarBackground implements ISeriesPrimitive<number> {
     if (!range) return;
     const spacing = scale.options().barSpacing;
     target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+      const start = Math.max(0, Math.floor(range.from));
       const last = Math.min(this.count() - 1, Math.ceil(range.to));
-      for (let index = Math.max(0, Math.floor(range.from)); index <= last; index++) {
+      const half = spacing / 2;
+      let runColor: string | null = null;
+      let runLeft = 0;
+      let runRight = 0;
+      const flush = () => {
+        if (runColor !== null && runRight > runLeft) {
+          context.fillStyle = runColor;
+          context.fillRect(runLeft, 0, runRight - runLeft, mediaSize.height);
+        }
+        runColor = null;
+      };
+      for (let index = start; index <= last; index++) {
         const color = this.colorAt(index);
-        if (!color) continue;
+        if (!color) { flush(); continue; }
         const x = scale.logicalToCoordinate(index as Logical);
-        if (x === null) continue;
-        context.fillStyle = color; context.fillRect(x - spacing / 2, 0, spacing, mediaSize.height);
+        if (x === null) { flush(); continue; }
+        const left = x - half;
+        const right = x + half;
+        if (color === runColor && left <= runRight + 0.5) {
+          runRight = Math.max(runRight, right);
+        } else {
+          flush();
+          runColor = color;
+          runLeft = left;
+          runRight = right;
+        }
       }
+      flush();
     });
   }
 }

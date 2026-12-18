@@ -273,6 +273,8 @@ export interface EventBucketContext {
   future?: FutureBars | null;
   /** Reference "now" UTC ms (defaults to Date.now(); injectable for deterministic tests). */
   nowMs?: number;
+  /** Replay observation cutoff UTC ms; rejects all events strictly after this instant and disables future whitespace projection. */
+  cutoffMs?: number | null;
 }
 
 /** Whether 3-star macro (M) marks are shown: off by default on equities, on by default for all other asset classes. */
@@ -410,7 +412,8 @@ export function bucketEventsToBars(
   const dailyOrLonger = context?.timeframe
     ? isDailyOrLonger(context.timeframe)
     : (isSessionDaily || fallbackDaily || lastSpan >= SESSION_DAILY_MAX_MS);
-  const nowMs = context?.nowMs ?? Date.now();
+  const cutoffMs = context?.cutoffMs ?? null;
+  const nowMs = cutoffMs ?? context?.nowMs ?? Date.now();
   const todayUtcStart = Math.floor(nowMs / DAY_MS) * DAY_MS;
   const lastBarDayUtc = Math.floor(lastStart / DAY_MS) * DAY_MS;
   const macroDailyCutoffMs = todayUtcStart >= lastBarDayUtc && todayUtcStart <= lastEnd + 3 * DAY_MS
@@ -418,6 +421,7 @@ export function bucketEventsToBars(
     : lastBarDayUtc;
 
   const findFutureBarTime = (eventMs: number): number | null => {
+    if (cutoffMs !== null) return null;
     const future = context?.future;
     if (!future) return null;
     if (future.kind === "continuous") {
@@ -468,6 +472,7 @@ export function bucketEventsToBars(
 
     const ms = Date.parse(ev.time);
     if (!Number.isFinite(ms)) continue;
+    if (cutoffMs !== null && ms > cutoffMs) continue;
     const barTime = findBarTime(ms);
     if (barTime === null) continue;
 

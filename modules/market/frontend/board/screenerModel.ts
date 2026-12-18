@@ -63,7 +63,7 @@ export interface ScreenRowObj {
 }
 
 export type MarketKind = "cn" | "us" | "hk" | "crypto_spot" | "crypto_perp";
-export type ScopeGroup = "equity" | "crypto_all" | "spot" | "perp";
+export type ScopeGroup = "equity" | "crypto_all" | "spot" | "perp" | "watchlist" | "custom";
 export type CondGroupKey = "price_volume" | "valuation" | "market_specific" | "technical";
 
 export interface ScopeOption {
@@ -159,6 +159,14 @@ export function marketKindOf(scopeKey: string, scopeObj: Record<string, unknown>
 }
 
 export function scopeKeyOf(scope: Record<string, unknown>): string {
+  const kind = String(scope.kind || "").toLowerCase();
+  if (kind === "watchlist" || scope.watchlistId) {
+    const wlId = String(scope.watchlistId || "").trim();
+    return wlId ? `watchlist:${wlId}` : "watchlist";
+  }
+  if (kind === "instruments" || (Array.isArray(scope.symbols) && scope.symbols.length > 0 && !scope.market && !scope.venue)) {
+    return "custom:instruments";
+  }
   const mkt = String(scope.market || "CN");
   const ven = scope.venue ? String(scope.venue) : "";
   const rawMt = scope.marketType ? String(scope.marketType).toLowerCase() : "";

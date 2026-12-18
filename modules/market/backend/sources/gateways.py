@@ -107,6 +107,8 @@ class IbSource(Source):
                       archive: tuple[str, int] | None = None) -> History:
         if kind != "bars" or timeframe not in _IB_BAR:
             raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
+        if price_basis != "last":
+            raise MarketError("unsupported", t("{Source} only provides last price bars", Source=self.descriptor["name"]), source_id=self.id)
         from ib_async import Stock
         ib = await self._connected()
         code = target.code_at()
@@ -181,6 +183,8 @@ class FutuSource(Source):
                       archive: tuple[str, int] | None = None) -> History:
         if kind != "bars" or timeframe not in _FUTU_K:
             raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
+        if price_basis != "last":
+            raise MarketError("unsupported", t("{Source} only provides last price bars", Source=self.descriptor["name"]), source_id=self.id)
         calendar = target.instrument["calendarId"]
         code = futu_code(target.market, target.code_at(start))
         first = str(calendars.trading_day(calendar, np.asarray([start], dtype=np.int64))[0])

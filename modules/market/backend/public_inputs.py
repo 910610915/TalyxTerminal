@@ -341,6 +341,25 @@ class Export(Targets, Window):
         return super().one_target()
 
 
+class DeleteData(Model):
+    op: Literal["delete"]
+    environment: Environment = "production"
+    """Environment of stored source series to delete."""
+    symbols: Annotated[list[str] | None, Field(max_length=5000)] = None
+    market: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    """Delete stored dataset(s) matching this market (e.g. US, CN, HK, TW, FX, crypto, mt5, mt5:<server>) and kinds."""
+    venue: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    """Delete stored dataset(s) matching this exchange/venue id (e.g. binance, okx) and kinds."""
+    kinds: Annotated[list[m.DataKindRef] | None, Field(max_length=20)] = None
+    importId: str | None = None
+    sourceId: str | None = None
+    """Delete everything stored from this source (e.g. after unsubscribing)."""
+
+
+class WriteData(Model):
+    operation: m.Operation | m.ImportFolder | DeleteData
+
+
 class ListDownloads(Page):
     op: Literal["list"]
 
@@ -407,6 +426,7 @@ class WatchlistDelete(Model):
 
 class WatchlistMigrateWorkspace(Model):
     workspaceId: Annotated[str, Field(min_length=1)]
+    name: Annotated[str | None, Field(max_length=120)] = None
     seeded: bool = False
     watchlists: list[m.WatchlistRecord] = Field(default_factory=list)
 

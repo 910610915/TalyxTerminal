@@ -578,6 +578,7 @@ class FootprintSessionParams(Model):
     )
     instrument: Instrument
     timeframe: Timeframe = "1m"
+    mode: Literal["auto", "trades"] = "auto"
     priceStep: Annotated[float | None, Field(gt=0)] = None
     imbalanceRatio: Annotated[float, Field(gt=1.0, le=100.0)] = 3.0
     minImbalanceRun: Annotated[int, Field(ge=1, le=20)] = 3

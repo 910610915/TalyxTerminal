@@ -56,14 +56,16 @@ export function safeBarX(
   return bars[index].x;
 }
 
-/** Check whether two consecutive entries in `bars` are adjacent (no missing/na gap between them). */
+/** Check whether two consecutive entries in `bars` are adjacent (accounting for conflation step when zoomed out). */
 export function areAdjacentBrokenPoints(
   first: Partial<BrokenLinePoint> | undefined,
   second: Partial<BrokenLinePoint> | undefined,
+  maxStep = 1,
 ): first is BrokenLinePoint & { value: number } {
   if (!first || !second || first.value === undefined || second.value === undefined) return false;
-  if (first.logical !== undefined && second.logical !== undefined && second.logical - first.logical !== 1) {
-    return false;
+  if (first.logical !== undefined && second.logical !== undefined) {
+    const delta = second.logical - first.logical;
+    if (delta < 1 || delta > maxStep) return false;
   }
   return true;
 }
@@ -128,10 +130,11 @@ export class BrokenLineSeries implements ICustomSeriesPaneView<number, BrokenLin
       context.lineCap = "round";
       context.setLineDash(dash);
 
+      const maxStep = Math.max(1, data.conflationFactor ?? 1);
       for (let index = start + 1; index <= end; index++) {
         const first = bars[index - 1].originalData as Partial<BrokenLinePoint> | undefined;
         const second = bars[index].originalData as Partial<BrokenLinePoint> | undefined;
-        if (!first || !second || !areAdjacentBrokenPoints(first, second)) continue;
+        if (!first || !second || !areAdjacentBrokenPoints(first, second, maxStep)) continue;
         const color = second.color ?? options.color;
         if (!color || color === options.clearColor) continue;
         const ay = toY(first.value), by = toY(second.value!);

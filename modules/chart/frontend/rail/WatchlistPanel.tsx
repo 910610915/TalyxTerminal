@@ -6,7 +6,7 @@ import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { TxButton, TxDialog, TxEmpty, TxIcon, TxIconButton, TxInput, TxMenu, TxTag, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
 import { compactZeros } from "../engine/precision";
-import { message, openOverlay, switchSymbol, useStore } from "../store";
+import { message, openOverlay, setLayout, switchSymbol, useStore } from "../store";
 import {
   consumePendingWatchlistSection, createWatchlist, deleteWatchlist, editWatchlist, isChartWatchlistEligible,
   removeFromWatchlist, setPendingWatchlistSection, subscribeWatchlistFeedback, useQuotes, watchlistDisplayName,
@@ -116,11 +116,24 @@ const cellsOf = (row: QuoteRow | undefined): Record<Column, string> => {
 
 export function WatchlistPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const watchlists = useStore(state => state.watchlists);
+  const alerts = useStore(state => state.alerts);
+  const persistedWatchlistId = useStore(state => state.layouts[panelId]?.watchlistId ?? null);
   const current = useStore(state => state.charts[state.layouts[panelId]?.active ?? ""]?.chart?.document.instrument);
   const target = ctx.initialState;
-  const [chosen, setChosen] = useState<string | null>(() =>
-    target && typeof target === "object" && !Array.isArray(target) && typeof target.objectId === "string" &&
-    target.objectId.startsWith("watchlist:") ? target.objectId.slice("watchlist:".length) : null);
+  const [chosen, setChosenState] = useState<string | null>(() => {
+    if (target && typeof target === "object" && !Array.isArray(target) && typeof target.objectId === "string" &&
+      target.objectId.startsWith("watchlist:")) {
+      return target.objectId.slice("watchlist:".length);
+    }
+    return persistedWatchlistId;
+  });
+  const setChosen = (id: string | null) => {
+    setChosenState(id);
+    setLayout(panelId, currentLayout => (currentLayout.watchlistId === id ? currentLayout : { ...currentLayout, watchlistId: id }));
+  };
+  useEffect(() => {
+    if (persistedWatchlistId && chosen === null) setChosenState(persistedWatchlistId);
+  }, [persistedWatchlistId, chosen]);
   const [picked, setPicked] = useState<string | null>(null);
   const [columns, setColumns] = useState<Column[]>(["last", "change", "changePercent"]);
   const [sort, setSort] = useState<WatchlistSort | null>(null);
@@ -560,7 +573,11 @@ export function WatchlistPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: 
           <TxButton size="sm" variant="primary" loading={deleting} disabled={deleting} onClick={() => void handleConfirmDelete()}>{t("Delete")}</TxButton>
         </>}
       >
-        <p className="chart-watch-confirm">{formatDeleteWatchlistConfirm(watchlistDisplayName(list.name), members.length)}</p>
+        <p className="chart-watch-confirm">{formatDeleteWatchlistConfirm(
+          watchlistDisplayName(list.name),
+          members.length,
+          Object.values(alerts).filter(a => a.target.kind === "watchlist" && a.target.watchlistId === list.id).length,
+        )}</p>
       </TxDialog>
     )}
   </div>;

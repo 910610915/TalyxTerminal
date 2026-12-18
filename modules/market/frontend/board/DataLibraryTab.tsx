@@ -1,22 +1,21 @@
-/* Market Data panel · Library tab: local dataset overview, coverage bars, active jobs, and detail drawer. */
+/* Market Data panel · Library tab: local dataset overview, dynamic year axis, real recording size,
+   single-dataset deletion via DeleteData contract, active/failed jobs with retry_failed, and detail drawer. */
 import { useContext, useEffect, useMemo, useState, type MutableRefObject } from "react";
 import {
-  ModuleContextProvider, TxButton, TxEmpty, TxIcon, TxIconButton, TxProgress,
+  ModuleContextProvider, TxButton, TxDialog, TxEmpty, TxIcon, TxIconButton, TxProgress,
 } from "@talyx/sdk";
+import type { ContractTypes } from "../../public/ts/types";
 import { t } from "../i18n";
-import { errorText, formatBytes, panelCall, tasksOf, type DatasetRow, type JobRow, type Library } from "../panel/data";
 import {
-  buildChartObjectId, datasetKindLabel, marketLabel, type LiveSourceRow, type RecordingRow,
+  errorText, formatBytes, listOf, marketCall, panelCall, tasksOf,
+  type DatasetRow, type DeleteKinds, type JobRow, type Library,
+} from "../panel/data";
+import {
+  buildChartObjectId, computeLibraryYearAxis, datasetKindLabel, marketLabel,
+  type LiveSourceRow, type RecordingRow,
 } from "./dataPanelShared";
 import { compact, num } from "./format";
 import { QuoteTable, type Column, type Group } from "./QuoteTable";
-
-const Y0 = 1990;
-const Y1 = 2027;
-const yearPct = (iso: string) => {
-  const y = Number(iso.slice(0, 4)) + (Number(iso.slice(5, 7) || 1) - 1) / 12;
-  return Math.max(0, Math.min(100, ((y - Y0) / (Y1 - Y0)) * 100));
-};
 
 interface LibEntry {
   id: string;
@@ -33,6 +32,43 @@ interface LibEntry {
   sampleInstrumentId?: string;
   recording?: RecordingRow;
   dataset?: DatasetRow;
+}
+
+const MARKET_VENUES = new Set(["CN", "US", "HK", "TW", "FX"]);
+
+function buildDeleteDatasetOp(entry: LibEntry): Extract<ContractTypes["write_data"]["input"]["operation"], { op: "delete" }> | null {
+  const ds = entry.dataset;
+  if (!ds) return null;
+  if (ds.importId) {
+    return { op: "delete", importId: ds.importId };
+  }
+  if (ds.kind === "derived_value" && ds.provider && ds.key) {
+    return {
+      op: "delete",
+      kinds: listOf<DeleteKinds>([{
+        kind: "derived_value",
+        provider: ds.provider,
+        key: ds.key,
+        ...(ds.timeframe ? { timeframe: ds.timeframe } : {}),
+      }], 1, 20),
+    };
+  }
+  const kindRef = ds.kind === "ohlcv"
+    ? {
+        kind: "bars" as const,
+        ...(ds.timeframe ? { timeframe: ds.timeframe } : {}),
+        ...(entry.priceBasis && entry.priceBasis !== "last" ? { priceBasis: entry.priceBasis as "last" | "mark" | "index" | "premium" } : {}),
+      }
+    : {
+        kind: ds.kind as DeleteKinds[number]["kind"],
+        ...(ds.timeframe ? { timeframe: ds.timeframe } : {}),
+      };
+  const isMarketScope = MARKET_VENUES.has(ds.dataset) || ds.dataset.toLowerCase().startsWith("mt5:");
+  return {
+    op: "delete",
+    ...(isMarketScope ? { market: ds.dataset } : { venue: ds.dataset }),
+    kinds: listOf<DeleteKinds>([kindRef as DeleteKinds[number]], 1, 20),
+  };
 }
 
 export function DataLibraryTab({
@@ -58,6 +94,8 @@ export function DataLibraryTab({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<LibEntry | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     if (narrow) setDrawerOpen(false);
@@ -65,6 +103,10 @@ export function DataLibraryTab({
 
   useEffect(() => {
     onEscapeRef.current = () => {
+      if (confirmDelete) {
+        setConfirmDelete(null);
+        return true;
+      }
       if (narrow && drawerOpen) {
         setDrawerOpen(false);
         return true;
@@ -72,7 +114,7 @@ export function DataLibraryTab({
       return false;
     };
     return () => { onEscapeRef.current = null; };
-  }, [narrow, drawerOpen, onEscapeRef]);
+  }, [narrow, drawerOpen, confirmDelete, onEscapeRef]);
 
   const sourceNames = useMemo(
     () => Object.fromEntries(sources.map(s => [s.source.sourceId, t(s.source.name)])),
@@ -110,10 +152,10 @@ export function DataLibraryTab({
         kindLabel: `${datasetKindLabel(rec.kind, null)} · ${rec.symbol}`,
         instruments: 1,
         rows: rec.rows,
-        bytes: 0,
+        bytes: rec.bytes ?? 0,
         first: (rec.createdAt || "").slice(0, 10),
         last: rec.active ? t("Recording") : (rec.lastAt || "").slice(0, 10) || "—",
-        gaps: 0,
+        gaps: rec.gaps ?? 0,
         source: t("Live"),
         priceBasis: "last",
         sampleInstrumentId: rec.instrumentId,
@@ -122,6 +164,8 @@ export function DataLibraryTab({
     }
     return list;
   }, [library, recordings, sourceNames]);
+
+  const yearAxis = useMemo(() => computeLibraryYearAxis(entries), [entries]);
 
   const groups = useMemo<Group<LibEntry>[]>(() => {
     const byVenue = new Map<string, LibEntry[]>();
@@ -165,7 +209,7 @@ export function DataLibraryTab({
     }
   };
 
-  const controlJob = async (op: "cancel" | "resume", jobId: string) => {
+  const controlJob = async (op: "cancel" | "resume" | "retry_failed", jobId: string) => {
     setProblem(null);
     try {
       await panelCall(ctx, op, { jobId });
@@ -175,17 +219,40 @@ export function DataLibraryTab({
     }
   };
 
+  const deleteDataset = async (entry: LibEntry) => {
+    const operation = buildDeleteDatasetOp(entry);
+    if (!operation) return;
+    setDeleting(true);
+    setProblem(null);
+    try {
+      await marketCall(ctx, "write_data", { operation });
+      setConfirmDelete(null);
+      if (selectedId === entry.id) setSelectedId(null);
+      onRefresh();
+    } catch (err) {
+      setProblem(errorText(err));
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const columns: Column<LibEntry>[] = [
     { key: "kind", label: t("Kind"), w: 0, cell: r => r.kindLabel, cls: "k" },
     { key: "instruments", label: t("Instruments"), w: 84, numeric: true, cell: r => num(r.instruments, 0), cls: "q" },
     ...(narrow ? [] : [{
       key: "cv",
-      label: <div className="mkb-dp-axis">{[1990, 2000, 2010, 2020].map(y => <span key={y} style={{ left: `${((y - Y0) / (Y1 - Y0)) * 100}%` }}>{y}</span>)}</div>,
+      label: (
+        <div className="mkb-dp-axis">
+          {yearAxis.ticks.map(y => (
+            <span key={y} style={{ left: `${((y - yearAxis.startYear) / Math.max(1, yearAxis.endYear - yearAxis.startYear)) * 100}%` }}>{y}</span>
+          ))}
+        </div>
+      ),
       w: 220,
       thCls: "cv",
       cell: (r: LibEntry) => {
         if (!r.first || !r.last || r.recording) return <div className="mkb-dp-cov"><i style={{ left: "96%", width: "4%" }} /></div>;
-        const a = yearPct(r.first), b = Math.max(a + 1, yearPct(r.last));
+        const a = yearAxis.pctOf(r.first), b = Math.max(a + 1, yearAxis.pctOf(r.last));
         return <div className="mkb-dp-cov"><i style={{ left: `${a.toFixed(1)}%`, width: `${(b - a).toFixed(1)}%` }} /></div>;
       },
       cls: "cv",
@@ -234,16 +301,30 @@ export function DataLibraryTab({
           <div key={task.id} className="mkb-dp-job">
             <div className="l1">
               <span className="what">{task.title}</span>
-              {(task.state === "interrupted" || task.state === "waiting") && (
+              {task.state === "interrupted" && (
                 <TxButton size="sm" variant="quiet" onClick={() => void controlJob("resume", task.id)}><span>{t("Resume")}</span></TxButton>
               )}
-              <TxButton size="sm" variant="quiet" onClick={() => void controlJob("cancel", task.id)}><span>{t("Cancel")}</span></TxButton>
+              {(task.canRetry ?? (task.failed ?? 0) > 0) && task.state !== "running" && task.state !== "waiting" && (
+                <TxButton size="sm" variant="quiet" onClick={() => void controlJob("retry_failed", task.id)}><span>{t("Retry failed")}</span></TxButton>
+              )}
+              {task.state !== "failed" && (
+                <TxButton size="sm" variant="quiet" onClick={() => void controlJob("cancel", task.id)}><span>{t("Cancel")}</span></TxButton>
+              )}
             </div>
             <TxProgress value={(task.done / Math.max(1, task.total)) * 100} />
             <div className="l3">
               <span className="mkb-num">{task.done} / {task.total}</span>
               <span className="jst">{task.text || task.detail}</span>
             </div>
+            {task.failures && task.failures.length > 0 && (
+              <div className="mkb-dp-job-fails">
+                {task.failures.slice(0, 3).map((f, idx) => (
+                  <span key={`${f.target}-${f.kind}-${idx}`} className="mkb-dp-job-fail-line">
+                    {f.target} · {f.kind}: {f.problem?.message || f.problem?.code || t("Failed")}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         ))}
       </div>}
@@ -280,10 +361,34 @@ export function DataLibraryTab({
           {chosen.dataset && <div className="mkb-f-sec">
             <div className="mkb-dp-acts">
               <TxButton size="sm" onClick={() => onExport(chosen.dataset!)}><span>{t("Export")}</span></TxButton>
+              <TxButton size="sm" variant="quiet" onClick={() => setConfirmDelete(chosen)}><span>{t("Delete dataset")}</span></TxButton>
             </div>
           </div>}
         </div>
       </> : <div className="mkb-f-body"><TxEmpty title={t("Select a dataset")} /></div>}
     </aside>}
+
+    <TxDialog
+      open={Boolean(confirmDelete)}
+      onOpenChange={next => { if (!next && !deleting) setConfirmDelete(null); }}
+      title={t("Delete local dataset")}
+      size="compact"
+      footer={<>
+        <TxButton size="sm" variant="quiet" disabled={deleting} onClick={() => setConfirmDelete(null)}><span>{t("Cancel")}</span></TxButton>
+        <TxButton size="sm" variant="primary" loading={deleting} disabled={deleting} onClick={() => { if (confirmDelete) void deleteDataset(confirmDelete); }}>
+          <span>{t("Delete")}</span>
+        </TxButton>
+      </>}
+    >
+      {confirmDelete && (
+        <p className="mkb-w-confirm">
+          {t("Delete local data for \"{name}\" ({count} instruments, {size})? This removes stored files from disk and can be re-downloaded later.", {
+            name: `${marketLabel(confirmDelete.venue)} · ${confirmDelete.kindLabel}`,
+            count: num(confirmDelete.instruments, 0),
+            size: confirmDelete.bytes ? formatBytes(confirmDelete.bytes) : "0 KB",
+          })}
+        </p>
+      )}
+    </TxDialog>
   </div>;
 }

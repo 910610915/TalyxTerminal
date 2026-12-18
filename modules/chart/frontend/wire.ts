@@ -173,12 +173,13 @@ export interface Routes {
   /** The visible range for indicators that read it: first and last visible bar times, or the newest `bars` while the
       right edge is on the newest bar, plus empty bar slots visible to the right of the last bar. */
   "/charts/view": [{ chartId: string; left: number; right: number; rightMargin?: number } | { chartId: string; bars: number; rightMargin?: number }, Empty];
+  "/charts/refresh": [{ chartId: string }, Empty];
   "/charts/retry-indicator": [{ chartId: string; instanceId?: string }, Empty];
   "/charts/export": [{ chartId: string; format: "csv" | "json" | "parquet" }, { filename: string; mediaType: string; data: string; rows: number }];
   "/panel/ack": [{ requestId: string; ok: boolean; result?: Record<string, unknown> | null; errorCode?: string | null; errorMessage?: string | null; ignored?: boolean }, Empty];
-  "/replay/start": [{ chartId: string; at: number }, Empty];
-  "/replay/step": [{ chartId: string; bars?: number }, Empty];
-  "/replay/stop": [{ chartId: string }, Empty];
+  "/replay/start": [{ chartId: string; at: number; syncChartIds?: string[] }, Empty];
+  "/replay/step": [{ chartId: string; bars?: number; syncChartIds?: string[] }, Empty];
+  "/replay/stop": [{ chartId: string; syncChartIds?: string[] }, Empty];
   /** `folder`: the absolute path of the user's indicators folder. */
   "/indicators/catalog": [Empty, { folder: string; entries: CatalogEntry[] }];
   "/indicators/reload": [Empty, Empty];
@@ -228,7 +229,7 @@ export interface PanelCommand {
   arrangement?: string;
   charts?: string[];
   activeChartId?: string;
-  sync?: Partial<{ symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean; drawings: boolean }>;
+  sync?: Partial<{ symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean; drawings: boolean; replay: boolean; timeZone: boolean }>;
   lockedCharts?: Record<string, boolean>;
   dom?: boolean;
   rightPanel?: "watchlist" | "alerts" | "objects" | null;

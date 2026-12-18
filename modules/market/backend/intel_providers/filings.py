@@ -35,6 +35,15 @@ SEC_HEADERS = {
 }
 
 _SEC_ACCESSION_RE = re.compile(r"\b(\d{10}-\d{2}-\d{6})\b")
+SEC_NOISE_FORMS = frozenset({
+    "3", "3/A", "4", "4/A", "5", "5/A",
+    "144", "144/A",
+    "424B2", "424B3", "424B5", "FWP", "SD", "EFFECT",
+})
+
+
+def is_sec_noise_form(form: str | None) -> bool:
+    return bool(form and str(form).strip().upper() in SEC_NOISE_FORMS)
 
 
 def _extract_sec_accession(text: str) -> str | None:
@@ -116,7 +125,7 @@ def parse_sec_submissions(payload: dict[str, Any], symbol: str, instrument_id: s
     for i in range(min(len(forms), len(acc_nums))):
         form = str(forms[i] or "").strip()
         acc = str(acc_nums[i] or "").strip()
-        if not form or not acc:
+        if not form or not acc or is_sec_noise_form(form):
             continue
         raw_dt = str(acc_dts[i]) if i < len(acc_dts) and acc_dts[i] else (str(filing_dates[i]) if i < len(filing_dates) else "")
         ts = _parse_iso_or_rfc_dt(raw_dt)
@@ -344,8 +353,10 @@ async def fetch_sec_rolling(service: Any, count: int = 30) -> list[dict[str, Any
         it["country"] = "US"
         it["currency"] = "USD"
         it["importance"] = 2
-        form_match = re.match(r"^(8-K(?:/A)?|10-K(?:/A)?|10-Q(?:/A)?|6-K|20-F|4|S-1|SC 13[DG])\b", it["title"])
+        form_match = re.match(r"^(8-K(?:/A)?|10-K(?:/A)?|10-Q(?:/A)?|6-K|20-F|4(?:/A)?|144(?:/A)?|424B\d|S-1|SC 13[DG])\b", it["title"])
         filing_type = form_match.group(1) if form_match else "8-K"
+        if is_sec_noise_form(filing_type):
+            continue
         it["meta"] = {**(it.get("meta") or {}), "filingType": filing_type, **({"accessionNumber": acc} if acc else {})}
         deduped.append(it)
     await in_worker(service.store.upsert_many, deduped)
@@ -397,12 +408,19 @@ async def refresh_announcements_if_stale(
     records: list[dict[str, Any]] | None = None,
     *,
     watchlist_only: bool = False,
+    ui_language: str | None = None,
     ttl_seconds: float = 120.0,
     wait: bool = False,
     force: bool = False,
 ) -> bool:
     """Refresh exchange announcements (either watchlist-targeted or market-wide rolling disclosures)."""
+    from talyx_sdk.i18n import language as active_language
+
+    from ..network import UI_LANGUAGE
+
     tasks = []
+    effective_lang = ui_language or UI_LANGUAGE.get() or active_language() or "en"
+    is_zh = str(effective_lang).lower().startswith("zh")
     if watchlist_only and records:
         for rec in records[:25]:
             venue = str(rec.get("venueId") or "")
@@ -430,12 +448,12 @@ async def refresh_announcements_if_stale(
                 service.fetch_crypto_announcements, wait=wait, force=force,
             ))
     else:
-        if service._can_refresh(service.eastmoney_filings_url):
+        if is_zh and service._can_refresh(service.eastmoney_filings_url):
             tasks.append(service._run_refresh(
                 "em_filing:rolling", ttl_seconds,
                 lambda: service.fetch_eastmoney_filings(None), wait=wait, force=force,
             ))
-        if service._can_refresh(service.hkex_search_url):
+        if is_zh and service._can_refresh(service.hkex_search_url):
             tasks.append(service._run_refresh(
                 "hkex:rolling", ttl_seconds,
                 lambda: service.fetch_hkex_filings(None), wait=wait, force=force,

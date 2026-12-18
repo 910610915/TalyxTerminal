@@ -86,9 +86,7 @@ async def _resolve_event_targets(market: Any, request: dict[str, Any], workspace
     if request.get("symbol"):
         return [await market.public.record(request["symbol"])]
     if request.get("watchlistId"):
-        if not workspace_id:
-            raise ContractError("invalid_input", t("watchlistId requires a workspace"))
-        wl = market.watchlists.get(workspace_id, request["watchlistId"])
+        wl = market.watchlists.get(request["watchlistId"])
         seen: set[str] = set()
         records: list[dict[str, Any]] = []
         for sec in wl.get("sections") or []:

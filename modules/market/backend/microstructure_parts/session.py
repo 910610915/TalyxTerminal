@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,7 +21,7 @@ from ..microstructure_calc import (
 )
 from ..routing import in_worker
 
-_FATAL_LIVE_CODES = frozenset({"unauthorized", "forbidden", "unsupported", "not_found", "invalid_input"})
+_FATAL_LIVE_CODES = frozenset({"unauthorized", "forbidden", "unsupported", "not_found", "invalid_input", "payment_required"})
 
 
 @dataclass
@@ -33,7 +33,7 @@ class _LiveBucketState:
     buf_p: list[float] = field(default_factory=list)
     buf_s: list[float] = field(default_factory=list)
     buf_side: list[int] = field(default_factory=list)
-    seeded_sigs: set[tuple[int, float, float, int]] = field(default_factory=set)
+    seeded_sigs: Counter[tuple[int, float, float, int]] = field(default_factory=Counter)
     seen_ids: OrderedDict[str, None] = field(default_factory=OrderedDict)
     seeded_buckets: set[int] = field(default_factory=set)
 
@@ -79,6 +79,7 @@ async def _seed_live_bucket(
     stored = await in_worker(ms.read_trades, record, b_open, b_close, environment=environment)
     if not stored or not len(stored.get("time", ())):
         return 0
+    seeded_counts = Counter(zip(state.buf_t, state.buf_p, state.buf_s, state.buf_side, strict=True))
     added = 0
     for t_v, p_v, s_v, d_v in zip(
         stored["time"].tolist(),
@@ -88,9 +89,10 @@ async def _seed_live_bucket(
         strict=True,
     ):
         sig = (int(t_v), float(p_v), float(s_v), int(d_v))
-        if sig in state.seeded_sigs:
+        if seeded_counts.get(sig, 0) > 0:
+            seeded_counts[sig] -= 1
             continue
-        state.seeded_sigs.add(sig)
+        state.seeded_sigs[sig] += 1
         state.buf_t.append(sig[0])
         state.buf_p.append(sig[1])
         state.buf_s.append(sig[2])
@@ -171,9 +173,17 @@ async def _ingest_live_trades(
     price_step: float,
     imb_ratio: float,
     min_run: int,
+    from_backfill: bool = False,
 ) -> list[dict[str, Any]]:
     emitted: list[dict[str, Any]] = []
     sk = "inferred" if is_cn else "exchange"
+    # On reconnect backfill, deduplicate multiset against trades already in the active buffer so
+    # inclusive overlap at max(buf_t) and already-flushed prints are never double-counted.
+    buf_overlap: Counter[tuple[int, float, float, int]] = (
+        Counter(zip(state.buf_t, state.buf_p, state.buf_s, state.buf_side, strict=True))
+        if from_backfill
+        else Counter()
+    )
     for item in raw_trades:
         ts, px, sz, side_int, trade_sk = _parse_live_trade(record["venueId"], item)
         sk = "inferred" if is_cn else trade_sk
@@ -190,13 +200,23 @@ async def _ingest_live_trades(
                 emitted.append(closed_ev)
             state.buf_t, state.buf_p, state.buf_s, state.buf_side = [], [], [], []
             state.seeded_sigs.clear()
+            buf_overlap.clear()
         if state.bucket_open != b:
             state.bucket_open = b
             state.bucket_close = b_end
             state.seeded_sigs.clear()
+            buf_overlap.clear()
             await _seed_live_bucket(ms, record, environment, b, b_end, state)
+            if from_backfill:
+                buf_overlap = Counter(zip(state.buf_t, state.buf_p, state.buf_s, state.buf_side, strict=True))
         sig = (ts, px, sz, side_int)
-        if sig in state.seeded_sigs:
+        if from_backfill:
+            if buf_overlap.get(sig, 0) > 0:
+                buf_overlap[sig] -= 1
+                continue
+            state.seeded_sigs[sig] += 1
+        elif state.seeded_sigs.get(sig, 0) > 0:
+            state.seeded_sigs[sig] -= 1
             continue
         state.buf_t.append(ts)
         state.buf_p.append(px)
@@ -279,6 +299,7 @@ async def footprint_session(ms, params: dict[str, Any]):
     await _preseed_forming_bucket(ms, record, cal_id, tf, step_ns, environment, snapshot, state)
 
     attempt = 0
+    gap_started_ns: int | None = None
     while True:
         saw_gap = False
         try:
@@ -289,11 +310,49 @@ async def footprint_session(ms, params: dict[str, Any]):
                     continue
                 if etype == "gap":
                     saw_gap = True
+                    if gap_started_ns is None:
+                        gap_started_ns = max(state.buf_t) if state.buf_t else now_ns()
                     yield {"type": "status", "state": "degraded", "problem": event.get("problem")}
                     continue
                 if etype == "subscribed":
                     attempt = 0
                     saw_gap = False
+                    if gap_started_ns is not None:
+                        fill_from = gap_started_ns
+                        fill_to = now_ns()
+                        gap_started_ns = None
+                        if fill_to > fill_from:
+                            try:
+                                await ms.ensure_footprint_trades(
+                                    record, fill_from, fill_to,
+                                    environment=environment, max_units=4, archive_max_units=0,
+                                    timeout_s=4.0, rest_max_calls=4, rest_timeout_s=3.5,
+                                )
+                            except MarketError:
+                                pass
+                            stored = await in_worker(ms.read_trades, record, fill_from, fill_to, environment=environment)
+                            if stored and len(stored.get("time", ())):
+                                backfilled = [
+                                    {
+                                        "time": int(t_v),
+                                        "price": float(p_v),
+                                        "amount": float(s_v),
+                                        "side": "buy" if int(d_v) > 0 else "sell" if int(d_v) < 0 else None,
+                                    }
+                                    for t_v, p_v, s_v, d_v in zip(
+                                        stored["time"].tolist(),
+                                        stored["price"].tolist(),
+                                        stored["size"].tolist(),
+                                        stored["side"].tolist(),
+                                        strict=True,
+                                    )
+                                ]
+                                for bar_ev in await _ingest_live_trades(
+                                    ms, record, cal_id, tf, step_ns, environment, backfilled, state,
+                                    is_cn=is_cn, price_step=price_step, imb_ratio=imb_ratio, min_run=min_run,
+                                    from_backfill=True,
+                                ):
+                                    yield bar_ev
                     yield {"type": "status", "state": "subscribed", "problem": None}
                     continue
                 raw_trades = _extract_live_trades(event, state.seen_ids)
@@ -312,6 +371,8 @@ async def footprint_session(ms, params: dict[str, Any]):
         except asyncio.CancelledError:
             raise
         except MarketError as exc:
+            if gap_started_ns is None:
+                gap_started_ns = max(state.buf_t) if state.buf_t else now_ns()
             yield {"type": "status", "state": "degraded", "problem": exc.problem()}
             if exc.code in _FATAL_LIVE_CODES:
                 return

@@ -71,7 +71,16 @@ export interface ChartEntry {
 /** `seriesId` / `instrumentId`: wait for that target's bars so an old symbol never consumes a pending focus. */
 export type Focus = ({ at: number } | { from: number; to: number | null }) & { seriesId?: string; instrumentId?: string };
 
-export interface SyncOptions { symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean; drawings: boolean }
+export interface SyncOptions {
+  symbol: boolean;
+  interval: boolean;
+  crosshair: boolean;
+  time: boolean;
+  dateRange: boolean;
+  drawings: boolean;
+  replay?: boolean;
+  timeZone?: boolean;
+}
 /** Starred timeframes sit on the top bar; starred chart types head the chart type menu; starred drawing tools float. */
 export interface Favorites { timeframes: string[]; chartTypes: string[]; indicators: string[]; drawingTools: string[] }
 /** The floating favorite-tools toolbar's position in its chart area (top-left, pixels) and whether it is hidden. */
@@ -92,6 +101,8 @@ export interface Layout {
   weakRange?: number;
   strongRange?: number;
   favoriteTools?: FavoriteToolsUi;
+  /** Selected global watchlist ID persisted per Chart panel. */
+  watchlistId?: string | null;
 }
 
 export const DEFAULT_FAVORITES: Favorites = {
@@ -138,6 +149,8 @@ export function withLayoutDefaults(layout: Layout): Layout {
       time: Boolean(rawSync?.time),
       dateRange: Boolean(rawSync?.dateRange),
       drawings: Boolean(rawSync?.drawings),
+      replay: Boolean(rawSync?.replay),
+      timeZone: Boolean(rawSync?.timeZone),
     },
     favorites,
     magnet: magnetOf(layout.magnet),
@@ -255,6 +268,23 @@ const setChart = (chartId: string, change: (entry: ChartEntry) => Partial<ChartE
 
 export const chartEntry = (chartId: string): ChartEntry => store.getState().charts[chartId];
 
+/** Unified observation cutoff for a chart: `null` in live mode; exact inclusive end ms in replay mode. */
+export function effectiveCutoff(entry: ChartEntry | undefined): number | null {
+  if (!entry?.replay?.active) return null;
+  const times = entry.feed.bars.time;
+  const closes = entry.feed.bars.closeTime;
+  if (times.length > 0) {
+    const lastOpen = times[times.length - 1];
+    const lastClose = closes[times.length - 1];
+    const barEnd = Number.isFinite(lastClose) && lastClose > lastOpen ? lastClose - 1 : lastOpen;
+    if (entry.replay.at !== null && Number.isFinite(entry.replay.at)) {
+      return Math.max(barEnd, entry.replay.at);
+    }
+    return barEnd;
+  }
+  return entry.replay.at ?? null;
+}
+
 /** The zone the chart's times are shown in: the one chosen in its display, else the exchange's. */
 export function shownZone(entry: ChartEntry | undefined): string {
   const chosen = entry?.chart?.document.display.timeZone ?? "exchange";
@@ -282,15 +312,19 @@ function takeChart(chartId: string, chart: ChartState): void {
     }));
     entry.feed.reset(chart.revision);
   } else if (entry.chart && entry.indicatorErrors && Object.keys(entry.indicatorErrors).length > 0) {
-    // Clear non-fatal signal_channel_degraded when an indicator is removed or its params change (e.g. channel switched).
+    // Clear stale indicator errors (script_error, missing_data, signal_channel_degraded, etc.) when an indicator is
+    // removed or its params/definition change so the legend returns to "calculating" during recomputation.
     const prevById = new Map((entry.chart.document.indicators ?? []).map(ind => [ind.id, ind]));
     const nextById = new Map((chart.document.indicators ?? []).map(ind => [ind.id, ind]));
     let pruned: Record<string, { code: string; message: string; line?: number }> | null = null;
-    for (const [id, err] of Object.entries(entry.indicatorErrors)) {
-      if (err.code !== "signal_channel_degraded") continue;
+    for (const id of Object.keys(entry.indicatorErrors)) {
       const before = prevById.get(id);
       const after = nextById.get(id);
-      if (!after || JSON.stringify(before?.params ?? null) !== JSON.stringify(after.params)) {
+      if (
+        !after
+        || JSON.stringify(before?.params ?? null) !== JSON.stringify(after.params)
+        || JSON.stringify(before?.definition ?? null) !== JSON.stringify(after.definition)
+      ) {
         if (!pruned) pruned = { ...entry.indicatorErrors };
         delete pruned[id];
       }
@@ -612,11 +646,49 @@ export async function settleCharts(chartIds: readonly string[]): Promise<void> {
 /** Whether this activation of Chart opened the chart (a panel of a stopped activation leaves it to the new one). */
 export function opensChart(ctx: ModuleContext, chartId: string): boolean { return streams.get(chartId)?.ctx === ctx; }
 
+const lastRefreshAt = new Map<string, number>();
+const REFRESH_THROTTLE_MS = 3_000;
+
+/** Drop cached instrument capabilities so subsequent sync re-checks Market coverage (e.g., after enabling recording). */
+export function invalidateInstrumentCapabilities(instrumentId: string): void {
+  if (!instrumentId) return;
+  store.setState(state => {
+    if (!(instrumentId in state.capabilities)) return {};
+    const capabilities = { ...state.capabilities };
+    delete capabilities[instrumentId];
+    return { capabilities };
+  });
+}
+
 /** A failed source stays failed until the user retries: invalidate old stream first, then open a fresh one. */
 export function retryChart(ctx: ModuleContext, chartId: string): void {
   lastSyncErrors.delete(chartId);
+  const instId = store.getState().charts[chartId]?.chart?.document.instrument.instrumentId;
+  if (instId) invalidateInstrumentCapabilities(instId);
   setChart(chartId, () => ({ error: null, status: null, indicatorErrors: {}, retryOperation: undefined }));
   openStream(ctx, chartId);
+}
+
+/** Active chart refresh: reconnects when failed/disconnected, or triggers a throttled backend re-sync when healthy. */
+export function refreshChart(ctx: ModuleContext, chartId: string): void {
+  const entry = store.getState().charts[chartId];
+  const instId = entry?.chart?.document.instrument.instrumentId;
+  if (instId) invalidateInstrumentCapabilities(instId);
+  const handle = streams.get(chartId);
+  const state = entry?.status?.state;
+  const needsReconnect = !entry || !handle || handle.disconnected || Boolean(entry.error)
+    || state === "failed" || entry.feed.bars.time.length === 0;
+  if (needsReconnect) {
+    retryChart(ctx, chartId);
+    return;
+  }
+  if (entry.replay?.active) return;
+  const now = Date.now();
+  if (now - (lastRefreshAt.get(chartId) ?? 0) < REFRESH_THROTTLE_MS) return;
+  lastRefreshAt.set(chartId, now);
+  void post(ctx, "/charts/refresh", { chartId }).catch(error => {
+    reportChartError(chartId, message(error));
+  });
 }
 
 /** Recompute one indicator (or all indicators when `instanceId` is omitted) on an open chart. */
@@ -684,7 +756,11 @@ function receive(ctx: ModuleContext, chartId: string, item: ChartItem): void {
         setChart(chartId, () => ({ error: null, retryOperation: undefined }));
       }
       break;
-    case "update": entry.feed.takeUpdate(item); break;
+    case "update":
+      // Isolate racing live forming updates from replay streams (and vice versa).
+      if (Boolean(item.replay) !== Boolean(entry.replay?.active)) return;
+      entry.feed.takeUpdate(item);
+      break;
     case "price_format": entry.feed.takePriceFormat(item.priceFormat); break;
     case "status": {
       const healthy = item.state === "live" || item.state === "delayed" || item.state === "history_only" || item.state === "market_closed";
@@ -728,6 +804,30 @@ export function syncPeersOf(chartId: string): string[] {
   const peers = new Set<string>();
   for (const layout of Object.values(store.getState().layouts)) {
     if (!layout.charts.includes(chartId) || layout.charts.length < 2) continue;
+    for (const id of layout.charts) {
+      if (id !== chartId) peers.add(id);
+    }
+  }
+  return [...peers];
+}
+
+/** Peer chart ids sharing a layout with `chartId` where layout replay sync is enabled. */
+export function replaySyncPeersOf(chartId: string): string[] {
+  const peers = new Set<string>();
+  for (const layout of Object.values(store.getState().layouts)) {
+    if (!layout.sync.replay || !layout.charts.includes(chartId) || layout.charts.length < 2) continue;
+    for (const id of layout.charts) {
+      if (id !== chartId) peers.add(id);
+    }
+  }
+  return [...peers];
+}
+
+/** Peer chart ids sharing a layout with `chartId` where timezone sync is enabled. */
+export function timeZoneSyncPeersOf(chartId: string): string[] {
+  const peers = new Set<string>();
+  for (const layout of Object.values(store.getState().layouts)) {
+    if (!layout.sync.timeZone || !layout.charts.includes(chartId) || layout.charts.length < 2) continue;
     for (const id of layout.charts) {
       if (id !== chartId) peers.add(id);
     }

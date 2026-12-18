@@ -1512,3 +1512,94 @@ async def _test_swap_failure_reloads_host_and_allows_safe_retry_and_preserves_lo
         assert src_rec is not None and src_rec.repo == "acme/ext-plugin"
     finally:
         await rebooted.close()
+
+
+def test_inspect_import_does_not_skip_disabled_or_failed_module_validation(tmp_path: Path):
+    """inspect_import must not silently mark compatible when a module to be imported is disabled/stopped or failed."""
+    asyncio.run(_test_inspect_import_does_not_skip_disabled_or_failed_module_validation(tmp_path))
+
+
+async def _test_inspect_import_does_not_skip_disabled_or_failed_module_validation(tmp_path: Path):
+    official_root = tmp_path / "official_modules"
+    _write_test_module(official_root, "base_mod", backend_code=_BASE_MOD_CODE)
+    _write_test_module(official_root, "dep_mod", requires={"base_mod": {}}, backend_code=_DEP_MOD_CODE)
+
+    stage = tmp_path / "pkg_stage"
+    (stage / "platform").mkdir(parents=True)
+    (stage / "platform" / "settings.json").write_text('{"global":{},"workspaces":{}}', encoding="utf-8")
+    (stage / "platform" / "workspaces.json").write_text('{"opened":{},"folders":{}}', encoding="utf-8")
+    (stage / "platform" / "modules.json").write_text('{"disabled":[]}', encoding="utf-8")
+    (stage / "modules" / "base_mod" / "data").mkdir(parents=True)
+    conn = sqlite3.connect(str(stage / "modules" / "base_mod" / "data" / "state.sqlite"))
+    conn.execute("CREATE TABLE items (k TEXT PRIMARY KEY, v TEXT)")
+    conn.execute("INSERT INTO items VALUES ('a', '1')")
+    conn.commit()
+    conn.close()
+    (stage / "modules" / "dep_mod" / "user").mkdir(parents=True)
+    (stage / "modules" / "dep_mod" / "user" / "prefs.json").write_text('{"ok":true}', encoding="utf-8")
+    zip_path = tmp_path / "pkg.zip"
+    build_archive_zip(
+        stage,
+        {
+            "platformFormatVersion": PLATFORM_FORMAT,
+            "includedPlatformExtras": [],
+            "modules": {
+                "base_mod": {"name": "Base", "formatVersion": 2, "includedExtras": []},
+                "dep_mod": {"name": "Dep", "formatVersion": 1, "includedExtras": []},
+            },
+        },
+        zip_path,
+    )
+
+    # Case 1: Official module disabled at startup (no running process) while enabled in archive -> compatible=False
+    data_dir = tmp_path / "data_disabled"
+    user_dir = tmp_path / "user_disabled"
+    host_disabled = Host(
+        HostConfig(data_dir=data_dir, user_dir=user_dir, official_root=official_root, secrets_store=MemorySecrets(), signal_port=0)
+    )
+    host_disabled.catalog.disabled.add("dep_mod")
+    host_disabled.catalog.save_state()
+    await host_disabled.start()
+    try:
+        await _wait_ready(host_disabled, "base_mod")
+        assert host_disabled.catalog.modules["dep_mod"].enabled is False
+        assert "dep_mod" not in host_disabled.supervisor.processes
+
+        preview = await host_disabled.migration.inspect_import(str(zip_path))
+        assert preview["compatible"] is False
+        dep_preview = next(m for m in preview["modules"] if m["id"] == "dep_mod")
+        assert dep_preview["warnings"]
+        assert any("disabled" in w.lower() for w in dep_preview["warnings"])
+        with pytest.raises(ContractError) as exc:
+            await host_disabled.migration.apply_import(preview["stagingToken"])
+        assert exc.value.code == "invalid_input"
+    finally:
+        await host_disabled.close()
+
+    # Case 2: Enabled module whose process failed to start -> compatible=False
+    data_failed = tmp_path / "data_failed"
+    user_failed = tmp_path / "user_failed"
+    (data_failed / "modules" / "base_mod").mkdir(parents=True, exist_ok=True)
+    (data_failed / "modules" / "base_mod" / "fail_start.flag").write_text("boom", encoding="utf-8")
+    host_failed = Host(
+        HostConfig(data_dir=data_failed, user_dir=user_failed, official_root=official_root, secrets_store=MemorySecrets(), signal_port=0)
+    )
+    await host_failed.start()
+    try:
+        from host.supervisor import wait_process_ready
+
+        proc = host_failed.supervisor.processes["base_mod"]
+        ok, _problem = await wait_process_ready(proc, 20.0)
+        assert ok is False
+        assert proc.state == "failed"
+
+        preview = await host_failed.migration.inspect_import(str(zip_path))
+        assert preview["compatible"] is False
+        base_preview = next(m for m in preview["modules"] if m["id"] == "base_mod")
+        assert base_preview["warnings"]
+        assert any("not running" in w.lower() for w in base_preview["warnings"])
+        with pytest.raises(ContractError) as exc:
+            await host_failed.migration.apply_import(preview["stagingToken"])
+        assert exc.value.code == "invalid_input"
+    finally:
+        await host_failed.close()

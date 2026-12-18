@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import time
@@ -27,8 +28,10 @@ from talyx_sdk.i18n import t
 from ..derived import derived_of, parse_derived_suffix
 from ..marketdata import market_timeframe
 from . import history
-from .process import PineProcess, WorkerGone
+from .process import PineProcess, WorkerGone, extract_log_error_summary
 from .visible import VIEW
+
+LOG = logging.getLogger(__name__)
 
 START_SECONDS = 120.0
 STEP_SECONDS = 10.0
@@ -313,6 +316,20 @@ class Worker:
             instance.running = False
             if "series" in message:  # a series the script reads that the worker could not get: said in words
                 message["message"] = worker_series_error(*message.pop("series"))
+            else:
+                err_msg = str(message.get("message") or "")
+                if "died unexpectedly" in err_msg or "exit code" in err_msg:
+                    tail = self.process.log_tail()
+                    summary = extract_log_error_summary(tail)
+                    LOG.warning(
+                        "Pine security child failed (%s, id=%s): %s%s",
+                        self.process.log.name,
+                        instance.id,
+                        err_msg,
+                        f" | log: {summary}" if summary else "",
+                    )
+                    if summary and summary not in err_msg:
+                        message["message"] = f"{err_msg} — {summary}"[:2000]
         item = instance.apply(message)
         for listener in list(instance.listeners):
             listener(item)
@@ -502,6 +519,14 @@ class PineEngine:
         if supplied is None or start is not None and (supplied[1] is None or start < supplied[1]):
             if supplied is not None:
                 supplied[0]()
+                # Withdraw stale READY in workers before the expanded history arrives so waiting instances
+                # never read the narrower file while the replacement is being fetched.
+                old_data = self.secondaries.get(need)
+                if old_data is not None:
+                    old_data["file"] = None
+                for target_worker in self.workers.values():
+                    if need in target_worker.secondaries and target_worker.state()[0] == "ok":
+                        target_worker.process.send({"op": "feed_drop", "symbol": need[0], "timeframe": need[1]})
             self.supplies[need] = (self.supply(*need, start), start)
             return
         data = self.secondaries.get(need)
@@ -561,11 +586,25 @@ class PineEngine:
             if worker.state()[0] != "ok":
                 continue
             changed = need in worker.secondaries
-            if changed or any(need in item.needs for item in worker.instances.values()):
-                worker.secondaries.add(need)
-                worker.process.send(self.secondary_message(need))
+            affected = [item for item in worker.instances.values() if need in item.needs]
+            if not changed and not affected:
+                continue
+            # Live secondary rebuilds (reconnect/backfill) must not restart already-running replay instances.
+            restart_targets = [
+                item for item in affected
+                if not self.feeds.get(item.key, {}).get("replay", False)
+            ]
             if changed and restart:
-                for instance in [item for item in worker.instances.values() if need in item.needs]:
+                # Stop existing live instances BEFORE replacing the .jsonl file so running security children
+                # signal stop_event and exit instead of hitting AcceptedObservationStream mismatch errors.
+                for instance in restart_targets:
+                    if worker.active is instance:
+                        worker.active = None
+                    worker.process.send({"op": "stop", "id": instance.id})
+            worker.secondaries.add(need)
+            worker.process.send(self.secondary_message(need))
+            if changed and restart:
+                for instance in restart_targets:
                     worker.start(instance)
 
     def discard(self, data: dict) -> None:
@@ -588,6 +627,7 @@ class PineEngine:
                     del data["columns"][name][:drop]
                 data["count"] = max(0, data["count"] - drop)
                 data["generation"] += 1
+                data["pending_restart"] = True
                 writing = data.get("writing")
                 if writing is not None and not writing.done():
                     writing.cancel()

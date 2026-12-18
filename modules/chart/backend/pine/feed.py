@@ -17,7 +17,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 import threading
+import time
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import UTC
 
@@ -30,6 +33,28 @@ from modules.chart.backend.pine import history
 from modules.chart.backend.pine.symbols import feed_file, forming_file, row_line, split_symbol
 
 __all__ = ["TalyxFeed", "TalyxFeedConfig", "feed_file", "forming_file", "row_line", "split_symbol"]
+
+# Keep up to this many closed secondary bars before the chart's first bar so HTF indicators
+# (e.g. 1m requesting 1h/4h/1d/1w EMA/ATR/pivots) warm up instead of being truncated to 0-2 bars.
+WARMUP_PRE_BARS = 500
+_RETRY_WINERRORS = frozenset({5, 32, 33})  # ACCESS_DENIED/DELETE_PENDING, SHARING_VIOLATION, LOCK_VIOLATION
+
+
+def _is_transient_share_error(error: OSError) -> bool:
+    if isinstance(error, PermissionError):
+        return True
+    return getattr(error, "winerror", None) in _RETRY_WINERRORS
+
+
+def _open_shared_retry(path, mode: str = "rb", *, attempts: int = 8, base_delay: float = 0.005):
+    for attempt in range(attempts):
+        try:
+            return open_shared_read(path, mode)
+        except OSError as error:
+            if not _is_transient_share_error(error) or attempt + 1 >= attempts:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+    raise AssertionError("unreachable")
 
 
 @dataclass
@@ -62,20 +87,26 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
     def read(self) -> None:
         path = feed_file(self.config.directory, self.symbol, self.timeframe)
         prev_sent_time: int | None = None
-        with open_shared_read(path, "rb") as stream:
-            stat = os.fstat(stream.fileno())
-            file_id = (stat.st_dev, stat.st_ino) if stat.st_ino else None
-            stream.seek(0, 2)
-            replaced = stream.tell() < self.offset or (
-                file_id is not None and self._file_id is not None and file_id != self._file_id
-            )
-            if replaced:
-                if 0 < self.sent <= len(self.closed):
-                    prev_sent_time = self.closed[self.sent - 1][1]
-                self.closed, self.forming, self.offset, self.sent = [], None, 0, 0
-            self._file_id = file_id
-            stream.seek(self.offset)
-            chunk = stream.read()
+        try:
+            with _open_shared_retry(path, "rb") as stream:
+                stat = os.fstat(stream.fileno())
+                file_id = (stat.st_dev, stat.st_ino) if stat.st_ino else None
+                stream.seek(0, 2)
+                replaced = stream.tell() < self.offset or (
+                    file_id is not None and self._file_id is not None and file_id != self._file_id
+                )
+                if replaced:
+                    if 0 < self.sent <= len(self.closed):
+                        prev_sent_time = self.closed[self.sent - 1][1]
+                    self.closed, self.forming, self.offset, self.sent = [], None, 0, 0
+                self._file_id = file_id
+                stream.seek(self.offset)
+                chunk = stream.read()
+        except OSError as error:
+            if _is_transient_share_error(error) and (self.offset > 0 or self.closed):
+                sys.stderr.write(f"TalyxFeed transient read conflict for {path.name}: {error}\n")
+                return
+            raise
         end = chunk.rfind(b"\n") + 1  # a line still being written waits for the next read
         self.offset += end
         for line in chunk[:end].splitlines():
@@ -95,11 +126,18 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
             while self.sent < len(self.closed) and self.closed[self.sent][1] <= prev_sent_time:
                 self.sent += 1
         fpath = forming_file(self.config.directory, self.symbol, self.timeframe)
+        raw = b""
         try:
-            with open_shared_read(fpath, "rb") as stream:
+            with _open_shared_retry(fpath, "rb", attempts=6) as stream:
                 raw = stream.read().strip()
         except FileNotFoundError:
             raw = b""
+        except OSError as error:
+            if _is_transient_share_error(error):
+                # Windows STATUS_DELETE_PENDING / sharing conflict while worker rotates the forming sidecar.
+                raw = b""
+            else:
+                raise
         if raw:
             try:
                 row = json.loads(raw)
@@ -132,12 +170,12 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
         historical = cutoff <= self.config.history_through
         if not historical:  # live updates append to the file; read before checking closeTime <= cutoff
             self.read()
-        start = self.warmup_start or 0
+        start = self.warmup_start
         closed = []
         while self.sent < len(self.closed) and self.closed[self.sent][2] <= cutoff:
             row = self.closed[self.sent]
             self.sent += 1
-            if start <= row[1]:
+            if start is None or start <= row[1]:
                 closed.append(self.candle(row, True))
         developing = None
         if replay:
@@ -159,8 +197,14 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
         self.read()
         start = int(time_from.replace(tzinfo=UTC).timestamp() * 1000)
         end = int(time_to.replace(tzinfo=UTC).timestamp() * 1000)
-        self.warmup_start = start if self.warmup_start is None else min(self.warmup_start, start)
-        rows = [index for index, row in enumerate(self.closed) if start <= row[1] and row[2] <= end]
+        # Retain up to WARMUP_PRE_BARS closed bars prior to the chart's first bar so HTF
+        # request.security() calls on short LTF windows (e.g. 1m querying 1h/4h/1d/1w) keep warmup history.
+        opens = [row[1] for row in self.closed]
+        first_in_window = bisect_left(opens, start)
+        pre_start = max(0, first_in_window - WARMUP_PRE_BARS)
+        effective_start = self.closed[pre_start][1] if pre_start < len(self.closed) else start
+        self.warmup_start = effective_start if self.warmup_start is None else min(self.warmup_start, effective_start)
+        rows = [index for index in range(pre_start, len(self.closed)) if self.closed[index][2] <= end]
         self.save_ohlcv_data([self.candle(self.closed[index], True) for index in rows])
         if rows:
             self.sent = max(self.sent, rows[-1] + 1)
@@ -204,4 +248,11 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
 
     async def backfill_closed_bars(self, symbol, timeframe, since_ms):
         self.read()
+        if self.config.replay:
+            cutoff = self.config.history_through
+            return [
+                self.candle(row, True)
+                for row in self.closed
+                if row[1] > since_ms and row[2] <= cutoff
+            ]
         return [self.candle(row, True) for row in self.closed if row[1] > since_ms]

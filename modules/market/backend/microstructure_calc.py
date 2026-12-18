@@ -15,6 +15,21 @@ import numpy as np
 MS = 1_000_000
 US = 1_000
 NS = 1_000_000_000
+_PRICE_EPS = 1e-9
+
+
+def _step_decimals(step: float) -> int:
+    if step <= 0:
+        return 8
+    return max(0, int(math.ceil(-math.log10(step)))) + 2
+
+
+def _min_imbalance_threshold(tot_v: np.ndarray, total_vol: float, explicit: float | None = None) -> float:
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    if len(tot_v) >= 2 and total_vol > 0:
+        return max(1e-8, min(0.05 * float(np.median(tot_v)), 0.01 * float(total_vol)))
+    return 1e-8
 
 # Coinbase raw public trade feeds publish MAKER side -> invert to aggressor side unless
 # the caller already received CCXT's unified taker side (``normalized_taker=True``).
@@ -92,8 +107,8 @@ def normalize_trade_side(
 def bin_price(price: float, step: float | None) -> float:
     if step is None or step <= 0:
         return round(float(price), 8)
-    decimals = max(0, int(math.ceil(-math.log10(step)))) + 2
-    return round(round(float(price) / step) * step, decimals)
+    decimals = _step_decimals(step)
+    return round(math.floor(float(price) / step + _PRICE_EPS) * step, decimals)
 
 
 def bin_order_book(
@@ -106,20 +121,21 @@ def bin_order_book(
     """Aggregate full-depth order book into price-step bins bounded to ``max_levels`` per side."""
     bid_bins: dict[float, float] = defaultdict(float)
     ask_bins: dict[float, float] = defaultdict(float)
+    px_decimals = max(8, _step_decimals(price_step)) if price_step > 0 else 8
     for item in bids:
         if len(item) < 2:
             continue
         p, q = float(item[0]), float(item[1])
         if q > 0 and p > 0:
-            bp = math.floor(p / price_step) * price_step if price_step > 0 else p
-            bid_bins[round(bp, 8)] += q
+            bp = math.floor(p / price_step + _PRICE_EPS) * price_step if price_step > 0 else p
+            bid_bins[round(bp, px_decimals)] += q
     for item in asks:
         if len(item) < 2:
             continue
         p, q = float(item[0]), float(item[1])
         if q > 0 and p > 0:
-            ap = math.ceil(p / price_step) * price_step if price_step > 0 else p
-            ask_bins[round(ap, 8)] += q
+            ap = math.ceil(p / price_step - _PRICE_EPS) * price_step if price_step > 0 else p
+            ask_bins[round(ap, px_decimals)] += q
     sorted_bids = [[p, round(q, 8)] for p, q in sorted(bid_bins.items(), key=lambda x: -x[0])[:max_levels]]
     sorted_asks = [[p, round(q, 8)] for p, q in sorted(ask_bins.items(), key=lambda x: x[0])[:max_levels]]
     return {"bids": sorted_bids, "asks": sorted_asks}
@@ -150,8 +166,8 @@ def compute_poc_for_windows(
         p_slice = t_prices[lo:hi]
         s_slice = t_sizes[lo:hi]
         if price_step is not None and price_step > 0:
-            decimals = max(0, int(math.ceil(-math.log10(price_step)))) + 2
-            q = np.rint(p_slice / price_step).astype(np.int64)
+            decimals = _step_decimals(price_step)
+            q = np.floor(p_slice / price_step + _PRICE_EPS).astype(np.int64)
             q_min = int(np.min(q))
             q_span = int(np.max(q)) - q_min + 1
             if 0 < q_span <= 200_000:
@@ -281,11 +297,13 @@ def _assemble_footprint_bar_dense(
     imbalance_ratio: float,
     min_run: int,
     side_kind: str,
+    min_imbalance_vol: float | None = None,
 ) -> dict[str, Any]:
     uniq = np.round((present + q_min) * price_step, decimals)
     buy_v = buy_dense[present]
     sell_v = sell_dense[present]
     tot_v = tot_dense[present]
+    min_vol = _min_imbalance_threshold(tot_v, total_vol, min_imbalance_vol)
     levels: list[dict[str, Any]] = []
     buy_imb_flags: list[bool] = []
     sell_imb_flags: list[bool] = []
@@ -295,12 +313,12 @@ def _assemble_footprint_bar_dense(
         bv = float(buy_v[k])
         sv = float(sell_v[k])
         tv = float(tot_v[k])
-        has_below = r_idx > 0 and int(cnt_dense[r_idx - 1]) > 0
-        has_above = (r_idx + 1 < q_span) and int(cnt_dense[r_idx + 1]) > 0
-        below_sell = float(sell_dense[r_idx - 1]) if has_below else 0.0
-        above_buy = float(buy_dense[r_idx + 1]) if has_above else 0.0
-        b_imb = bool(bv > 0 and has_below and (below_sell == 0.0 or bv >= imbalance_ratio * below_sell))
-        s_imb = bool(sv > 0 and has_above and (above_buy == 0.0 or sv >= imbalance_ratio * above_buy))
+        has_below = r_idx > 0
+        has_above = r_idx + 1 < q_span
+        below_sell = float(sell_dense[r_idx - 1]) if (has_below and int(cnt_dense[r_idx - 1]) > 0) else 0.0
+        above_buy = float(buy_dense[r_idx + 1]) if (has_above and int(cnt_dense[r_idx + 1]) > 0) else 0.0
+        b_imb = bool(bv >= min_vol and bv > 0 and has_below and (below_sell == 0.0 or bv >= imbalance_ratio * below_sell))
+        s_imb = bool(sv >= min_vol and sv > 0 and has_above and (above_buy == 0.0 or sv >= imbalance_ratio * above_buy))
         buy_imb_flags.append(b_imb)
         sell_imb_flags.append(s_imb)
         levels.append({
@@ -337,8 +355,10 @@ def _assemble_footprint_bar_sparse(
     imbalance_ratio: float,
     min_run: int,
     side_kind: str,
+    min_imbalance_vol: float | None = None,
 ) -> dict[str, Any]:
     level_map = {float(uniq[k]): k for k in range(len(uniq))}
+    min_vol = _min_imbalance_threshold(tot_v, total_vol, min_imbalance_vol)
     levels: list[dict[str, Any]] = []
     buy_imb_flags: list[bool] = []
     sell_imb_flags: list[bool] = []
@@ -347,12 +367,14 @@ def _assemble_footprint_bar_sparse(
         bv = float(buy_v[k])
         sv = float(sell_v[k])
         tv = float(tot_v[k])
-        below_k = level_map.get(round(px - step_r, decimals)) if step_r > 0 else None
-        above_k = level_map.get(round(px + step_r, decimals)) if step_r > 0 else None
+        has_below = step_r > 0 and k > 0
+        has_above = step_r > 0 and (k + 1 < len(uniq))
+        below_k = level_map.get(round(px - step_r, decimals)) if has_below else None
+        above_k = level_map.get(round(px + step_r, decimals)) if has_above else None
         below_sell = float(sell_v[below_k]) if below_k is not None else 0.0
         above_buy = float(buy_v[above_k]) if above_k is not None else 0.0
-        b_imb = bv > 0 and (below_sell == 0.0 or bv >= imbalance_ratio * below_sell) and (below_k is not None)
-        s_imb = sv > 0 and (above_buy == 0.0 or sv >= imbalance_ratio * above_buy) and (above_k is not None)
+        b_imb = bool(bv >= min_vol and bv > 0 and has_below and (below_sell == 0.0 or bv >= imbalance_ratio * below_sell))
+        s_imb = bool(sv >= min_vol and sv > 0 and has_above and (above_buy == 0.0 or sv >= imbalance_ratio * above_buy))
         buy_imb_flags.append(b_imb)
         sell_imb_flags.append(s_imb)
         levels.append({
@@ -380,6 +402,7 @@ def build_footprint_bars(
     imbalance_ratio: float = 3.0,
     min_run: int = 3,
     side_kind: str = "exchange",
+    min_imbalance_vol: float | None = None,
 ) -> list[dict[str, Any]]:
     """Build footprint cluster bars (levels, POC, Delta, diagonal imbalances, continuous imbalance runs)."""
     n = len(opens)
@@ -410,7 +433,7 @@ def build_footprint_bars(
         sell_w = np.where(side_slice < 0, s_slice, 0.0)
 
         if price_step > 0:
-            q = np.rint(p_slice / price_step).astype(np.int64)
+            q = np.floor(p_slice / price_step + _PRICE_EPS).astype(np.int64)
             q_min = int(np.min(q))
             q_span = int(np.max(q)) - q_min + 1
         else:
@@ -432,6 +455,7 @@ def build_footprint_bars(
                 q_min, q_span, present, cnt_dense, buy_dense, sell_dense, tot_dense,
                 price_step=price_step, decimals=decimals, step_r=step_r,
                 imbalance_ratio=imbalance_ratio, min_run=min_run, side_kind=side_kind,
+                min_imbalance_vol=min_imbalance_vol,
             ))
         else:
             binned = np.round(q * price_step, decimals) if q is not None else np.round(p_slice, 8)
@@ -446,6 +470,7 @@ def build_footprint_bars(
                 uniq, buy_v, sell_v, tot_v,
                 decimals=decimals, step_r=step_r,
                 imbalance_ratio=imbalance_ratio, min_run=min_run, side_kind=side_kind,
+                min_imbalance_vol=min_imbalance_vol,
             ))
     return out
 
@@ -527,8 +552,8 @@ def build_footprint_bars_from_ohlcv(
         bar_total_vol = float(np.sum(v_sl))
 
         if price_step > 0:
-            q_lo = np.rint(lo_p / price_step).astype(np.int64)
-            q_hi = np.maximum(q_lo, np.rint(hi_p / price_step).astype(np.int64))
+            q_lo = np.floor(lo_p / price_step + _PRICE_EPS).astype(np.int64)
+            q_hi = np.maximum(q_lo, np.floor(hi_p / price_step + _PRICE_EPS).astype(np.int64))
             q_min = int(np.min(q_lo))
             q_max = int(np.max(q_hi))
             q_span = q_max - q_min + 1
@@ -584,7 +609,7 @@ def build_footprint_bars_from_ohlcv(
             ))
         else:
             mids = 0.5 * (lo_p + hi_p)
-            binned = np.round(np.rint(mids / price_step) * price_step, decimals) if price_step > 0 else np.round(mids, 8)
+            binned = np.round(np.floor(mids / price_step + _PRICE_EPS) * price_step, decimals) if price_step > 0 else np.round(mids, 8)
             uniq, inv = np.unique(binned, return_inverse=True)
             buy_v = np.bincount(inv, weights=bv_sl, minlength=len(uniq))
             sell_v = np.bincount(inv, weights=sv_sl, minlength=len(uniq))
@@ -631,7 +656,10 @@ def _parse_live_trade(venue_id: str, item: dict[str, Any]) -> tuple[int, float, 
 def _auto_price_step(prices: np.ndarray) -> float:
     if len(prices) == 0:
         return 0.01
-    ref = float(np.median(prices))
+    pos = prices[np.isfinite(prices) & (prices > 0)]
+    if len(pos) == 0:
+        return 0.01
+    ref = float(np.median(pos))
     if ref >= 10000:
         return 10.0
     if ref >= 1000:
@@ -640,17 +668,21 @@ def _auto_price_step(prices: np.ndarray) -> float:
         return 0.1
     if ref >= 1:
         return 0.01
-    return 0.0001
+    if ref >= 0.01:
+        return 0.0001
+    # Adaptive step for sub-$0.01 / sub-$0.001 coins (e.g. SHIB, PEPE) so order books & footprints keep resolution.
+    exp = math.floor(math.log10(ref)) - 2
+    return round(10.0 ** exp, max(8, -exp + 2))
 
 
-def _nice_step_value(target: float, *, floor: float = 1e-6) -> float:
+def _nice_step_value(target: float, *, floor: float = 1e-12) -> float:
     """Snap a positive target price step to a clean 1/2/5 × 10^k value."""
     val = max(floor, float(target))
     exp = math.floor(math.log10(val))
     scale = 10.0 ** exp
     norm = val / scale
     nice = 1.0 if norm <= 1.0 else 2.0 if norm <= 2.0 else 5.0 if norm <= 5.0 else 10.0
-    return round(nice * scale, 8)
+    return round(nice * scale, max(8, -exp + 2))
 
 
 def _auto_footprint_step_from_spans(ref_prices: np.ndarray, spans: list[float]) -> float:
@@ -662,7 +694,7 @@ def _auto_footprint_step_from_spans(ref_prices: np.ndarray, spans: list[float]) 
     if p75_span <= 0:
         return base
     if p75_span < base * 8.0:
-        return _nice_step_value(p75_span / 14.0)
+        return _nice_step_value(p75_span / 14.0, floor=min(1e-12, base * 0.01))
     if p75_span <= base * 24.0:
         return base
     target = p75_span / 20.0
@@ -682,7 +714,8 @@ def _auto_footprint_step_from_spans(ref_prices: np.ndarray, spans: list[float]) 
         else 8.0 if norm <= 8.0
         else 10.0
     )
-    return round(base * nice * scale, 8)
+    val = base * nice * scale
+    return round(val, max(8, _step_decimals(val)))
 
 
 def _auto_footprint_step(trades: dict[str, np.ndarray], opens: np.ndarray, closes: np.ndarray) -> float:

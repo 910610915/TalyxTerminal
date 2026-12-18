@@ -722,7 +722,6 @@
   "Test run": "测试运行",
   "Test run: {routine}": "测试运行：{routine}",
   "Testing {name}… this sends a few short requests.": "正在测试 {name}… 将发送几次简短的请求。",
-  "Text attachments may contain at most 100000 bytes": "文本附件最多 100000 字节",
   "Text attachments must use UTF-8": "文本附件须使用 UTF-8 编码",
   "The European Central Bank publishes no exchange rate for {currencies}": "欧洲央行不发布 {currencies} 的汇率",
   "The Google provider request failed; check this connection's configuration and quota": "Google 服务商请求失败，请检查此连接的配置和配额",
@@ -966,5 +965,7 @@
   "Signal channel is disabled.": "信号通道已停用。",
   "Trigger parameters must be an object": "触发器参数必须为对象",
   "{name} (error)": "{name}（异常）",
-  "{name} (reconnecting)": "{name}（重连中）"
+  "{name} (reconnecting)": "{name}（重连中）",
+  "Attached {names}": "已附加 {names}",
+  "Long pasted text attached as {name}": "超长粘贴内容已转为附件 {name}"
 }

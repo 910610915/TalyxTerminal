@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode, type WheelEve
 import type { ModuleContext } from "@talyx/sdk";
 import { TxButton, TxIcon, TxIconButton, TxTooltip } from "@talyx/sdk";
 import { post } from "../api";
-import { commit, openOverlay, setUi, toggleChartLock, undo, useStore, chartAction } from "../store";
+import { commit, openOverlay, replaySyncPeersOf, setUi, toggleChartLock, undo, useStore, chartAction } from "../store";
 import { PRICE_PANE, type Indicator, type Pane } from "../wire";
 import { TemplateMenu } from "./TemplateMenu";
 import { ChartGlyph } from "../chart/icons";
@@ -116,8 +116,12 @@ export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext;
     <TxButton variant="tool" size="sm" onClick={() => openOverlay(panelId, { kind: "alert", chartId })}><TxIcon name="bell" />{t("Alert")}</TxButton>
     <TxButton variant="tool" size="sm" aria-pressed={replaying || picking}
       onClick={() => {
-        if (replaying) void chartAction(chartId, () => post(ctx, "/replay/stop", { chartId }));
-        else setUi(panelId, { replayPick: picking ? null : chartId });
+        if (replaying) {
+          const syncChartIds = replaySyncPeersOf(chartId);
+          void chartAction(chartId, () => post(ctx, "/replay/stop", syncChartIds.length ? { chartId, syncChartIds } : { chartId }));
+        } else {
+          setUi(panelId, { replayPick: picking ? null : chartId });
+        }
       }}><ChartGlyph name="replay" />{t("Replay")}</TxButton>
     <span className="chart-tb-divider" />
     <TxTooltip label={t("Undo (Ctrl+Z)")}><TxIconButton variant="tool" size="sm" icon="undo" label={t("Undo")} disabled={!chart.canUndo} onClick={() => void step(false)} /></TxTooltip>

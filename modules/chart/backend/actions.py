@@ -121,8 +121,100 @@ def fitted(build, count: int, limit: int = READ_LIMIT) -> dict:
             low = middle
         else:
             high = middle - 1
+    if low == 0:
+        raise ContractError(
+            "too_large",
+            t("The answer is over {limit} characters even for a single item; narrow the request or paginate by character offset", limit=limit),
+            {"limitCharacters": limit, "fits": 0},
+            execution="failed",
+        )
     raise ContractError("too_large", t("The answer is over {limit} characters; ask again with limit={low} (the same cursor continues from the same place)", limit=limit, low=low),
                         {"limitCharacters": limit, "fits": low}, execution="failed")
+
+
+def _paginate_source(answer: dict, full_source: str, start_char: int, max_chars: int | None, limit: int = READ_LIMIT) -> dict:
+    """Slice ``full_source`` from ``start_char`` so the full JSON response stays within ``limit`` characters."""
+    total = len(full_source)
+    offset = max(0, min(start_char, total))
+    remaining = total - offset
+    cap = remaining if max_chars is None else min(remaining, max_chars)
+
+    def build_part(length: int) -> dict:
+        end = offset + length
+        next_char = end if end < total else None
+        part = {
+            **answer,
+            "sourceCode": full_source[offset:end],
+            "startChar": offset,
+            "nextChar": next_char,
+            "totalChars": total,
+        }
+        if next_char is not None:
+            part["nextCursor"] = encode_cursor({"startChar": next_char})
+        return part
+
+    if cap == 0:
+        part = build_part(0)
+        if characters(part) <= limit:
+            return part
+        raise ContractError(
+            "too_large",
+            t("The indicator metadata alone exceeds {limit} characters", limit=limit),
+            {"limitCharacters": limit, "fits": 0},
+            execution="failed",
+        )
+    full_candidate = build_part(cap)
+    if characters(full_candidate) <= limit:
+        return full_candidate
+    low, high = 0, cap
+    while low < high:
+        middle = (low + high + 1) // 2
+        if characters(build_part(middle)) <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    if low == 0:
+        raise ContractError(
+            "too_large",
+            t("The indicator metadata exceeds {limit} characters; no room remains for sourceCode", limit=limit),
+            {"limitCharacters": limit, "fits": 0},
+            execution="failed",
+        )
+    return build_part(low)
+
+
+async def _layout_sync_chart_ids(app, workspace: str, chart_id: str) -> list[str]:
+    """Resolve peer chart ids sharing a mounted Chart panel layout with ``chart_id`` for layout-synced drawings."""
+    try:
+        listed = await app.ctx.call("platform.panels.list", {}, workspace=workspace)
+    except (ContractError, KeyError, AttributeError):
+        return []
+    panels = listed.get("panels") if isinstance(listed, dict) else None
+    if not isinstance(panels, list):
+        return []
+    peers: list[str] = []
+    seen: set[str] = {chart_id}
+    for panel in panels:
+        if not isinstance(panel, dict) or panel.get("type") != "chart.main":
+            continue
+        view = panel.get("view")
+        refs = view.get("refs") if isinstance(view, dict) else None
+        charts = refs.get("charts") if isinstance(refs, dict) else None
+        if not isinstance(charts, list) or chart_id not in charts:
+            continue
+        for peer_id in charts:
+            if isinstance(peer_id, str) and peer_id and peer_id not in seen:
+                seen.add(peer_id)
+                peers.append(peer_id)
+    return peers
+
+
+def _document_has_synced_drawings(document) -> bool:
+    return any(
+        item.sync == "layout" and item.paneId == PRICE_PANE
+        for group in document.drawings.values()
+        for item in group
+    )
 
 
 def paged(items: list, value: dict, default: int, maximum: int, make) -> dict:
@@ -253,10 +345,16 @@ async def read_chart(app, value: dict, call_ctx) -> dict:
     )
     if flow is not None and flow.replay is not None:
         raw_replay = flow.replay.raw
+        if raw_replay.forming is not None:
+            replay_at_ms = raw_replay.forming["time"]
+        elif raw_replay.columns["time"]:
+            replay_at_ms = raw_replay.columns["time"][-1]
+        else:
+            replay_at_ms = raw_replay.at
         replay_state = {
             "active": True,
-            "at": iso(raw_replay.columns["time"][-1]) if raw_replay.columns["time"] else None,
-            "end": raw_replay.shown == len(raw_replay.all["time"]),
+            "at": iso(replay_at_ms),
+            "end": raw_replay.shown >= len(raw_replay.all["time"]) and raw_replay.forming is None,
         }
     else:
         replay_state = {"active": False, "at": None, "end": False}
@@ -633,7 +731,14 @@ async def write_chart(app, value: dict, call_ctx) -> dict:
         deleted = await app.delete_chart(workspace, operation["chartId"])
         return {"chartId": deleted["chartId"], "revision": deleted["revision"], "deleted": True}
     if operation["op"] in ("undo", "redo"):
-        state = app.charts.step(workspace, operation["chartId"], back=operation["op"] == "undo")
+        entry = app.charts.entry(workspace, operation["chartId"])
+        back = operation["op"] == "undo"
+        stack = entry.undo if back else entry.redo
+        needs_sync = _document_has_synced_drawings(entry.document) or (
+            bool(stack) and _document_has_synced_drawings(stack[-1])
+        )
+        sync_chart_ids = await _layout_sync_chart_ids(app, workspace, entry.id) if needs_sync else []
+        state = app.charts.step(workspace, entry.id, back=back, sync_chart_ids=sync_chart_ids)
         return {"chartId": state["chartId"], "revision": state["revision"],
                 "canUndo": state["canUndo"], "canRedo": state["canRedo"]}
     entry = app.charts.entry(workspace, operation["chartId"])
@@ -665,7 +770,11 @@ async def write_chart(app, value: dict, call_ctx) -> dict:
             or command.type in ("drawings.replace", "indicators.replace")
             or command.type == "drawing.bulk" and command.remove for command in parsed):
         raise ContractError("invalid_input", t("Use op=remove for commands that delete or replace a group"))
-    state = await app.charts.commit(workspace, entry.id, operation["baseRevision"], parsed)
+    touches_drawings = any(command.type.startswith("drawing") for command in parsed)
+    sync_chart_ids = await _layout_sync_chart_ids(app, workspace, entry.id) if touches_drawings else []
+    state = await app.charts.commit(
+        workspace, entry.id, operation["baseRevision"], parsed, sync_chart_ids=sync_chart_ids,
+    )
     return {"chartId": entry.id, "revision": state["revision"], "added": added}
 
 
@@ -704,7 +813,14 @@ async def write_template(app, op, call_ctx) -> dict:
     else:
         price = next(pane.model_dump() for pane in document.panes if pane.id == PRICE_PANE)
         command = {"type": "indicators.replace", "indicators": content["indicators"], "panes": [price, *content["panes"]]}
-    state = await app.charts.commit(workspace, op.chartId, op.baseRevision, COMMANDS.validate_python([command]))
+    sync_chart_ids = (
+        await _layout_sync_chart_ids(app, workspace, op.chartId)
+        if kind == "drawing" and drawing.sync == "layout"
+        else []
+    )
+    state = await app.charts.commit(
+        workspace, op.chartId, op.baseRevision, COMMANDS.validate_python([command]), sync_chart_ids=sync_chart_ids,
+    )
     return {"chartId": op.chartId, "revision": state["revision"]}
 
 
@@ -836,7 +952,7 @@ async def read_indicator(app, value: dict, call_ctx) -> dict:
                 raise ContractError("not_found", t("No file {file} in indicator {name}", file=req_file, name=ref["id"]))
             answer["file"] = default_name
             answer["files"] = [default_name]
-            answer["sourceCode"] = authoring._native_doc(ref["id"])
+            full_source = authoring._native_doc(ref["id"])
         elif definition.root is not None:
             root_resolved = definition.root.resolve()
             files = sorted(
@@ -853,14 +969,24 @@ async def read_indicator(app, value: dict, call_ctx) -> dict:
                 raise ContractError("not_found", t("No file {file} in indicator {name}", file=chosen, name=ref["id"]))
             answer["file"] = target.relative_to(root_resolved).as_posix()
             answer["files"] = files
-            answer["sourceCode"] = await asyncio.to_thread(target.read_text, encoding="utf-8")
+            full_source = await asyncio.to_thread(target.read_text, encoding="utf-8")
         else:
             default_name = definition.path.name
             if req_file and req_file != default_name:
                 raise ContractError("not_found", t("No file {file} in indicator {name}", file=req_file, name=ref["id"]))
             answer["file"] = default_name
             answer["files"] = [default_name]
-            answer["sourceCode"] = await asyncio.to_thread(definition.path.read_text, encoding="utf-8")
+            full_source = await asyncio.to_thread(definition.path.read_text, encoding="utf-8")
+        if value.get("startChar") is not None:
+            offset = int(value["startChar"])
+        elif value.get("cursor"):
+            raw_offset = decode_cursor(value["cursor"]).get("startChar", 0)
+            if not isinstance(raw_offset, int) or isinstance(raw_offset, bool) or raw_offset < 0:
+                raise ContractError("invalid_input", t("Unknown cursor"))
+            offset = raw_offset
+        else:
+            offset = 0
+        return _paginate_source(answer, full_source, offset, value.get("maxChars"))
     return fitted(lambda size: answer, 1)
 
 

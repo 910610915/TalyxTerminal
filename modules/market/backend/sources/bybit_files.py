@@ -72,6 +72,8 @@ class BybitTradesParser:
         self.start = start
         self.end = end
         self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        self._fed_any = False
+        self._saw_eof = False
         self._pending = b""
         self._header_parsed = False
         self._idx_ts = 1 if self.spot else 0
@@ -180,10 +182,13 @@ class BybitTradesParser:
         """Feed one compressed gzip chunk and incrementally parse complete lines."""
         data = chunk
         while data:
+            self._fed_any = True
+            self._saw_eof = False
             out = self._decompressor.decompress(data)
             if out:
                 self._consume_text(out)
             if self._decompressor.eof:
+                self._saw_eof = True
                 leftover = self._decompressor.unused_data
                 self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
                 data = leftover
@@ -195,6 +200,8 @@ class BybitTradesParser:
         tail = self._decompressor.flush()
         if tail:
             self._consume_text(tail)
+        if self._fed_any and not (self._saw_eof or self._decompressor.eof):
+            raise zlib.error("Truncated gzip stream (missing EOF trailer)")
         if self._pending:
             self._consume_line(self._pending)
             self._pending = b""

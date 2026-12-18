@@ -19,8 +19,18 @@ from ..microstructure_calc import (
     bin_order_book,
 )
 from ..routing import in_worker
+from . import daily_store
 
-_FATAL_RECORDING_CODES = frozenset({"unauthorized", "forbidden", "unsupported", "not_found", "invalid_input"})
+_FATAL_RECORDING_CODES = frozenset({
+    "unauthorized",
+    "forbidden",
+    "unsupported",
+    "not_found",
+    "invalid_input",
+    "disk_full",
+    "insufficient_space",
+})
+_DISK_FULL_CODES = frozenset({"disk_full", "insufficient_space"})
 
 
 def write_order_book_snapshot(
@@ -65,17 +75,32 @@ def read_order_book(
 
 def list_recordings(ms) -> list[dict[str, Any]]:
     out = []
+    store = ms.market.store
     for rec_id in ms.recordings_doc.ids():
         doc = ms.recordings_doc.read(rec_id)
         if not doc:
             continue
         running = rec_id in ms._tasks and not ms._tasks[rec_id].done()
         stats = ms._stats.get(rec_id, {})
+        env = doc.get("environment") or "production"
+        inst = ms.market.identity.record(doc["instrumentId"]) if doc.get("instrumentId") else None
+        ptr = None
+        if inst is not None and doc.get("kind") in ("trades", "order_book"):
+            key = ms.trades_key(inst, env) if doc["kind"] == "trades" else ms.order_book_key(inst, env)
+            ptr = store.pointer(key)
+        ptr_bytes = int(ptr.get("bytes") or 0) if ptr else 0
+        ptr_rows = int(ptr.get("rows") or 0) if ptr else 0
+        ptr_last = iso_of_ns(int(ptr["last"])) if (ptr and ptr.get("last") is not None) else None
+        spans = (ptr.get("spans") or []) if ptr else []
+        have_spans = [s for s in spans if len(s) >= 3 and s[2] == "have"]
+        gaps = max(0, len(have_spans) - 1) if have_spans else 0
         out.append({
             **doc,
             "active": running,
-            "rows": stats.get("rows", doc.get("rows", 0)),
-            "lastAt": stats.get("lastAt", doc.get("lastAt")),
+            "rows": ptr_rows or stats.get("rows", doc.get("rows", 0)),
+            "bytes": ptr_bytes,
+            "gaps": gaps,
+            "lastAt": stats.get("lastAt") or ptr_last or doc.get("lastAt"),
             "error": stats.get("error"),
         })
     return sorted(out, key=lambda r: r.get("createdAt", ""), reverse=True)
@@ -156,10 +181,34 @@ async def resume_recordings(ms) -> int:
 class _RecordingState:
     fixed_step: float
     last_flush: float
-    trade_buf: list[tuple[int, float, float, int]] = field(default_factory=list)
+    trade_buf: list[tuple[int, float, float, int, str]] = field(default_factory=list)
     seen_ids: OrderedDict[str, None] = field(default_factory=OrderedDict)
+    book_buf: daily_store.OrderBookThrottleBuffer = field(default_factory=daily_store.OrderBookThrottleBuffer)
+    span_start: int | None = None
     attempt: int = 0
     saw_gap: bool = False
+
+
+async def _flush_order_book(
+    ms,
+    instrument: dict[str, Any],
+    state: _RecordingState,
+    source_id: str,
+    environment: str,
+    stats: dict[str, Any],
+    now_mono: float,
+) -> None:
+    batch = state.book_buf.drain(now_mono)
+    if not batch:
+        return
+    key = ms.order_book_key(instrument, environment)
+    async with ms.market.data.lock(key):
+        ptr = await in_worker(daily_store.write_daily_order_book_batch, ms.market.store, key, batch, source=source_id)
+    if ptr is not None:
+        stats["rows"] = int(ptr.get("rows") or 0)
+        stats["bytes"] = int(ptr.get("bytes") or 0)
+    last_ts = state.book_buf.last_event_ts or max(batch)
+    stats["lastAt"] = iso_of_ns(int(last_ts))
 
 
 async def _handle_recording_book_event(
@@ -187,13 +236,33 @@ async def _handle_recording_book_event(
         existing_doc = await in_worker(ms.recordings_doc.read, rec_id)
         if existing_doc is not None:
             await in_worker(ms.recordings_doc.write, rec_id, {**existing_doc, "priceStep": state.fixed_step})
-    await in_worker(
-        ms.write_order_book_snapshot,
-        instrument, ts, bids, asks,
-        price_step=state.fixed_step, source=source_id, environment=environment,
+    now_m = asyncio.get_running_loop().time()
+    if state.book_buf.update(ts, bids, asks, state.fixed_step, now_m):
+        await _flush_order_book(ms, instrument, state, source_id, environment, stats, now_m)
+    else:
+        stats["lastAt"] = iso_of_ns(ts)
+
+
+async def _flush_state_trades(
+    ms,
+    instrument: dict[str, Any],
+    state: _RecordingState,
+    source_id: str,
+    environment: str,
+    stats: dict[str, Any],
+) -> None:
+    if not state.trade_buf:
+        return
+    min_t = min(r[0] for r in state.trade_buf)
+    max_t = max(r[0] for r in state.trade_buf)
+    span_lo = min(state.span_start, min_t) if state.span_start is not None else min_t
+    span_hi = max_t + 1
+    await flush_trades(
+        ms, instrument, state.trade_buf, source_id, environment, stats,
+        fetched=[(span_lo, span_hi)] if span_hi > span_lo else (),
     )
-    stats["rows"] += 1
-    stats["lastAt"] = iso_of_ns(ts)
+    state.trade_buf.clear()
+    state.span_start = span_hi
 
 
 async def _drain_recording_stream(
@@ -215,9 +284,16 @@ async def _drain_recording_stream(
             state.attempt = 0
             state.saw_gap = False
             stats["error"] = None
+            if kind == "trades" and state.span_start is None:
+                state.span_start = now_ns()
             continue
         if etype == "gap":
+            if kind == "trades" and state.trade_buf:
+                await _flush_state_trades(ms, instrument, state, source_id, environment, stats)
+            elif kind == "order_book" and state.book_buf.pending:
+                await _flush_order_book(ms, instrument, state, source_id, environment, stats, asyncio.get_running_loop().time())
             state.saw_gap = True
+            state.span_start = None
             prob = event.get("problem") or {}
             if prob.get("message"):
                 stats["error"] = str(prob["message"])[:200]
@@ -228,14 +304,59 @@ async def _drain_recording_stream(
             stats["error"] = None
             for item in _extract_live_trades(event, state.seen_ids):
                 ts, px, sz, side_int, _ = _parse_live_trade(instrument["venueId"], item)
-                state.trade_buf.append((ts, px, sz, side_int))
+                raw_tid = item.get("trade_id") if item.get("trade_id") is not None else item.get("id")
+                tid = "" if raw_tid is None else str(raw_tid)
+                state.trade_buf.append((ts, px, sz, side_int, tid))
             now_m = asyncio.get_running_loop().time()
-            if state.trade_buf and (len(state.trade_buf) >= 200 or now_m - state.last_flush >= 5.0):
-                await ms._flush_trades(instrument, state.trade_buf, source_id, environment, stats)
-                state.trade_buf.clear()
+            if state.trade_buf and (
+                len(state.trade_buf) >= daily_store.TRADE_FLUSH_ROWS
+                or now_m - state.last_flush >= daily_store.TRADE_FLUSH_INTERVAL_S
+            ):
+                await _flush_state_trades(ms, instrument, state, source_id, environment, stats)
                 state.last_flush = now_m
         elif kind == "order_book" and etype in ("book", "observation"):
             await _handle_recording_book_event(ms, rec_id, instrument, event, source_id, environment, stats, state)
+
+
+def _is_disk_full_oserror(exc: OSError) -> bool:
+    return (
+        getattr(exc, "errno", None) == 28
+        or getattr(exc, "winerror", None) == 112
+        or "No space" in str(exc)
+        or "not enough space" in str(exc)
+    )
+
+
+async def _safe_flush_on_exit(
+    ms,
+    instrument: dict[str, Any],
+    kind: str,
+    state: _RecordingState,
+    source_id: str,
+    environment: str,
+    stats: dict[str, Any],
+) -> bool:
+    """Flush buffered recording data on loop exit/error; returns False if disk is full."""
+    try:
+        if kind == "trades" and state.trade_buf:
+            await _flush_state_trades(ms, instrument, state, source_id, environment, stats)
+        elif kind == "order_book" and state.book_buf.pending:
+            await _flush_order_book(ms, instrument, state, source_id, environment, stats, asyncio.get_running_loop().time())
+        return True
+    except MarketError as exc:
+        if exc.code in _DISK_FULL_CODES:
+            stats["error"] = str(exc.message)[:200]
+            state.trade_buf.clear()
+            state.book_buf.pending.clear()
+            return False
+        raise
+    except OSError as exc:
+        if _is_disk_full_oserror(exc):
+            stats["error"] = str(exc)[:200]
+            state.trade_buf.clear()
+            state.book_buf.pending.clear()
+            return False
+        raise
 
 
 async def record_loop(
@@ -261,21 +382,26 @@ async def record_loop(
                 await _drain_recording_stream(
                     ms, rec_id, instrument, kind, source_id, entry, target, environment, stats, state
                 )
-                if state.trade_buf:
-                    await ms._flush_trades(instrument, state.trade_buf, source_id, environment, stats)
-                    state.trade_buf.clear()
+                if not await _safe_flush_on_exit(ms, instrument, kind, state, source_id, environment, stats):
+                    return
                 if not state.saw_gap:
                     return
+                state.span_start = None
                 delay = ms._reconnect_backoff[min(state.attempt, len(ms._reconnect_backoff) - 1)]
                 state.attempt += 1
                 await asyncio.sleep(min(delay, 30.0))
             except asyncio.CancelledError:
                 raise
             except MarketError as exc:
-                if state.trade_buf:
-                    await ms._flush_trades(instrument, state.trade_buf, source_id, environment, stats)
-                    state.trade_buf.clear()
                 stats["error"] = str(exc.message)[:200]
+                if exc.code in _DISK_FULL_CODES:
+                    # Never attempt a second flush on disk_full/ENOSPC: stop recording cleanly.
+                    state.trade_buf.clear()
+                    state.book_buf.pending.clear()
+                    return
+                if not await _safe_flush_on_exit(ms, instrument, kind, state, source_id, environment, stats):
+                    return
+                state.span_start = None
                 if exc.code in _FATAL_RECORDING_CODES:
                     return
                 delay = ms._reconnect_backoff[min(state.attempt, len(ms._reconnect_backoff) - 1)]
@@ -284,40 +410,62 @@ async def record_loop(
                 state.attempt += 1
                 await asyncio.sleep(min(delay, 30.0))
             except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
-                if state.trade_buf:
-                    await ms._flush_trades(instrument, state.trade_buf, source_id, environment, stats)
-                    state.trade_buf.clear()
                 stats["error"] = str(exc)[:200]
+                if isinstance(exc, OSError) and _is_disk_full_oserror(exc):
+                    state.trade_buf.clear()
+                    state.book_buf.pending.clear()
+                    return
+                if not await _safe_flush_on_exit(ms, instrument, kind, state, source_id, environment, stats):
+                    return
+                state.span_start = None
                 delay = ms._reconnect_backoff[min(state.attempt, len(ms._reconnect_backoff) - 1)]
                 state.attempt += 1
                 await asyncio.sleep(min(delay, 30.0))
     except asyncio.CancelledError:
-        if state.trade_buf:
-            await ms._flush_trades(instrument, state.trade_buf, source_id, environment, stats)
+        try:
+            await _safe_flush_on_exit(ms, instrument, kind, state, source_id, environment, stats)
+        except MarketError:
+            pass
+        except OSError as exc:
+            if not _is_disk_full_oserror(exc):
+                raise
         raise
 
 
 async def flush_trades(
     ms,
     instrument: dict[str, Any],
-    buf: list[tuple[int, float, float, int]],
+    buf: list[tuple[int, float, float, int] | tuple[int, float, float, int, str]],
     source_id: str,
     environment: str,
     stats: dict[str, Any],
+    *,
+    fetched: list[tuple[int, int]] | tuple[tuple[int, int], ...] | None = None,
 ) -> None:
     if not buf:
         return
-    cols = {
-        "time": np.asarray([r[0] for r in buf], dtype=np.int64),
+    times = np.asarray([r[0] for r in buf], dtype=np.int64)
+    cols: dict[str, np.ndarray] = {
+        "time": times,
         "price": np.asarray([r[1] for r in buf], dtype=np.float64),
         "size": np.asarray([r[2] for r in buf], dtype=np.float64),
         "side": np.asarray([r[3] for r in buf], dtype=np.int8),
     }
+    if any(len(r) > 4 and r[4] for r in buf):
+        cols["trade_id"] = np.asarray([r[4] if len(r) > 4 else "" for r in buf], dtype=object)
+    spans = list(fetched) if fetched is not None else [(int(np.min(times)), int(np.max(times)) + 1)]
     key = ms.trades_key(instrument, environment)
     async with ms.market.data.lock(key):
-        await in_worker(ms.write_trades, instrument, cols, source=source_id, environment=environment)
-    stats["rows"] += len(buf)
-    stats["lastAt"] = iso_of_ns(int(cols["time"][-1]))
+        res = await in_worker(
+            ms.write_trades, instrument, cols, source=source_id, fetched=spans, environment=environment
+        )
+    ptr = res.get("pointer") if isinstance(res, dict) else None
+    if ptr is not None:
+        stats["rows"] = int(ptr.get("rows") or 0)
+        stats["bytes"] = int(ptr.get("bytes") or 0)
+    else:
+        stats["rows"] = stats.get("rows", 0) + len(buf)
+    stats["lastAt"] = iso_of_ns(int(np.max(times)))
 
 
 async def close_recordings(ms) -> None:

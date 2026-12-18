@@ -765,7 +765,7 @@ def test_crypto_detail_news_and_overview_news_block(tmp_path: Path):
     asyncio.run(run())
 
 
-def test_binance_rest_aggtrades_backward_pagination_and_auto_footprint_step(tmp_path: Path):
+def test_binance_rest_aggtrades_forward_pagination_and_auto_footprint_step(tmp_path: Path):
     from modules.market.backend.microstructure import _auto_footprint_step
 
     base_ms = 1_764_700_000_000
@@ -788,12 +788,13 @@ def test_binance_rest_aggtrades_backward_pagination_and_auto_footprint_step(tmp_
         async def fetch_trades(self, _symbol, _since=None, limit=1000, params=None):
             params = params or {}
             calls.append(dict(params))
-            if "endTime" in params:
-                end_ms = int(params["endTime"])
-                matched = [r for r in all_rows if r["timestamp"] <= end_ms]
-                return matched[-limit:]
-            from_id = int(params.get("fromId", 0))
-            matched = [r for r in all_rows if int(r["id"]) >= from_id]
+            if "fromId" in params:
+                from_id = int(params["fromId"])
+                matched = [r for r in all_rows if int(r["id"]) >= from_id]
+                return matched[:limit]
+            start_ms = int(params.get("startTime", 0))
+            end_ms = int(params["endTime"])
+            matched = [r for r in all_rows if start_ms <= r["timestamp"] <= end_ms]
             return matched[:limit]
 
     async def run():
@@ -821,12 +822,12 @@ def test_binance_rest_aggtrades_backward_pagination_and_auto_footprint_step(tmp_
             stop_ns = (base_ms + 240_000) * MS
 
             h1 = await src._binance_trades_history(Target(rec, []), start_ns, stop_ns, max_pages=2)
-            assert h1.fetched_start is not None
-            assert "endTime" in calls[0]
+            assert h1.next is not None
+            assert "startTime" in calls[0] and "endTime" in calls[0]
             assert "fromId" in calls[1]
-            h2 = await src._binance_trades_history(Target(rec, []), start_ns, h1.fetched_start, max_pages=4)
-            assert h2.fetched_start is None
-            combined = np.concatenate([h2.columns["time"], h1.columns["time"]])
+            h2 = await src._binance_trades_history(Target(rec, []), h1.next, stop_ns, max_pages=4)
+            assert h2.next is None
+            combined = np.concatenate([h1.columns["time"], h2.columns["time"]])
             assert len(combined) == 2_400
             assert len(set(combined.tolist())) == 2_400
         finally:

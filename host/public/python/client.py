@@ -362,6 +362,10 @@ class PlatformClient:
         """Rename a saved workspace in place on disk or rename an open unsaved workspace in memory and its tab. Returns the result."""
         return await self.ctx.call("platform.workspace.rename", input, workspace=workspace)
 
+    async def workspace_reorder(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Reorder open workspaces in the top bar; unlisted open workspaces keep their relative order at the end. Returns the result."""
+        return await self.ctx.call("platform.workspace.reorder", input, workspace=workspace)
+
     async def workspace_rollback_save(self, input: dict, *, workspace: str | None = None) -> Any:
         """Restore the prior workspace snapshot after a failed module save, or remove an unfinished first-save snapshot. Returns the result."""
         return await self.ctx.call("platform.workspace.rollback_save", input, workspace=workspace)

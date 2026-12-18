@@ -741,7 +741,7 @@
    ]
   },
   "read_watchlist": {
-   "description": "view=list: watchlists in this workspace with section counts. view=one: one watchlist's members with\nresolved instruments and (when includeQuotes is true) current quotes, paged by cursor.",
+   "description": "view=list: global watchlists shared across workspaces with section counts. view=one: one watchlist's\nmembers with resolved instruments and (when includeQuotes is true) current quotes, paged by cursor.",
    "effects": [
     "read"
    ],
@@ -863,7 +863,7 @@
    ]
   },
   "write_data": {
-   "description": "op=import reads CSV or Parquet files (named paths or a folder, absolute or workspace-relative) of price bars (a time or date column, open, high,\nlow, close and optionally volume, one row per bar) into Market as an imported dataset; research data and\nprofessional materials are not imported. Codes come from a code column, the file name or spec.symbol and are\nmatched by market, code and trading date. New stock codes become listings. Crypto requires an existing\ncontract on the named exchange. Imported\ndata never replaces a source. op=delete removes local data for the given symbols and kinds (or one imported\ndataset); it is downloaded again when needed. Example: {\"operation\":{\"op\":\"import\",\n\"paths\":[\"data/my_prices.csv\"],\"spec\":{\"kind\":\"bars\",\"market\":\"US\",\"codeColumn\":\"ticker\",\"timeframe\":\"1d\",\n\"timezone\":\"America/New_York\"}}}.",
+   "description": "op=import reads CSV or Parquet files (named paths or a folder, absolute or workspace-relative) of price bars (a time or date column, open, high,\nlow, close and optionally volume, one row per bar) into Market as an imported dataset; research data and\nprofessional materials are not imported. Codes come from a code column, the file name or spec.symbol and are\nmatched by market, code and trading date. New stock codes become listings. Crypto requires an existing\ncontract on the named exchange. Imported\ndata never replaces a source. op=delete removes local data for the given symbols and kinds, a market/venue\ndataset (market or venue + kinds), one imported dataset (importId), or one source (sourceId); deleted data is\ndownloaded again when needed. Example: {\"operation\":{\"op\":\"import\",\n\"paths\":[\"data/my_prices.csv\"],\"spec\":{\"kind\":\"bars\",\"market\":\"US\",\"codeColumn\":\"ticker\",\"timeframe\":\"1d\",\n\"timezone\":\"America/New_York\"}}}.",
    "effects": [
     "write",
     "delete"
@@ -886,7 +886,7 @@
    },
    "task": true,
    "input": {
-    "$ref": "#/$defs/WriteDataInput"
+    "$ref": "#/$defs/WriteData"
    },
    "output": {
     "$ref": "#/$defs/WriteDataOutput"
@@ -1047,7 +1047,7 @@
    ]
   },
   "write_watchlist": {
-   "description": "Create, update (rename, replace sections, or add/remove symbols with revision), delete, or idempotently\nmigrate watchlists in Market.",
+   "description": "Create, update (rename, replace sections, or add/remove symbols with revision), delete, or idempotently\nmigrate global watchlists in Market.",
    "effects": [
     "write",
     "delete"
@@ -1168,7 +1168,7 @@
    }
   },
   "watchlists": {
-   "description": "Live watchlists of the calling workspace: initial snapshot followed by watchlist and watchlist_removed events.",
+   "description": "Global live watchlists stream shared across all workspaces: initial full snapshot followed by watchlist and watchlist_removed events.",
    "cursor": false,
    "trigger": false,
    "params": {
@@ -3046,6 +3046,119 @@
    "description": "Exact decimal, no exponent or binary floating point conversion",
    "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
    "type": "string"
+  },
+  "DeleteData": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "delete",
+     "title": "Op",
+     "type": "string"
+    },
+    "environment": {
+     "default": "production",
+     "description": "Environment of stored source series to delete.",
+     "enum": [
+      "production",
+      "testnet",
+      "demo"
+     ],
+     "title": "Environment",
+     "type": "string"
+    },
+    "symbols": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "maxItems": 5000,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Symbols"
+    },
+    "market": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Delete stored dataset(s) matching this market (e.g. US, CN, HK, TW, FX, crypto, mt5, mt5:<server>) and kinds.",
+     "title": "Market"
+    },
+    "venue": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Delete stored dataset(s) matching this exchange/venue id (e.g. binance, okx) and kinds.",
+     "title": "Venue"
+    },
+    "kinds": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/DataKindRef"
+       },
+       "maxItems": 20,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Kinds"
+    },
+    "importId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Importid"
+    },
+    "sourceId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Delete everything stored from this source (e.g. after unsubscribing).",
+     "title": "Sourceid"
+    }
+   },
+   "required": [
+    "op"
+   ],
+   "title": "DeleteData",
+   "type": "object"
   },
   "DerivedCatalog": {
    "additionalProperties": false,
@@ -5083,6 +5196,15 @@
      "$ref": "#/$defs/Timeframe",
      "default": "1m"
     },
+    "mode": {
+     "default": "auto",
+     "enum": [
+      "auto",
+      "trades"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
     "priceStep": {
      "anyOf": [
       {
@@ -6477,89 +6599,6 @@
     "paths"
    ],
    "title": "Operation",
-   "type": "object"
-  },
-  "Operation1": {
-   "additionalProperties": false,
-   "properties": {
-    "op": {
-     "const": "delete",
-     "title": "Op",
-     "type": "string"
-    },
-    "environment": {
-     "default": "production",
-     "description": "Environment of stored source series to delete.",
-     "enum": [
-      "production",
-      "testnet",
-      "demo"
-     ],
-     "title": "Environment",
-     "type": "string"
-    },
-    "symbols": {
-     "anyOf": [
-      {
-       "items": {
-        "type": "string"
-       },
-       "maxItems": 5000,
-       "type": "array"
-      },
-      {
-       "type": "null"
-      }
-     ],
-     "default": null,
-     "title": "Symbols"
-    },
-    "kinds": {
-     "anyOf": [
-      {
-       "items": {
-        "$ref": "#/$defs/DataKindRef"
-       },
-       "maxItems": 20,
-       "type": "array"
-      },
-      {
-       "type": "null"
-      }
-     ],
-     "default": null,
-     "title": "Kinds"
-    },
-    "importId": {
-     "anyOf": [
-      {
-       "type": "string"
-      },
-      {
-       "type": "null"
-      }
-     ],
-     "default": null,
-     "title": "Importid"
-    },
-    "sourceId": {
-     "anyOf": [
-      {
-       "type": "string"
-      },
-      {
-       "type": "null"
-      }
-     ],
-     "default": null,
-     "description": "Delete everything stored from this source (e.g. after unsubscribing).",
-     "title": "Sourceid"
-    }
-   },
-   "required": [
-    "op"
-   ],
-   "title": "Operation1",
    "type": "object"
   },
   "Operation2": {
@@ -13969,6 +14008,19 @@
      "title": "Workspaceid",
      "type": "string"
     },
+    "name": {
+     "anyOf": [
+      {
+       "maxLength": 120,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Name"
+    },
     "seeded": {
      "default": false,
      "title": "Seeded",
@@ -14372,7 +14424,7 @@
    "title": "WouldUseItem",
    "type": "object"
   },
-  "WriteDataInput": {
+  "WriteData": {
    "additionalProperties": false,
    "properties": {
     "operation": {
@@ -14384,7 +14436,7 @@
        "$ref": "#/$defs/ImportFolder"
       },
       {
-       "$ref": "#/$defs/Operation1"
+       "$ref": "#/$defs/DeleteData"
       }
      ],
      "title": "Operation"
@@ -14393,7 +14445,7 @@
    "required": [
     "operation"
    ],
-   "title": "WriteDataInput",
+   "title": "WriteData",
    "type": "object"
   },
   "WriteDataOutput": {
@@ -14967,7 +15019,7 @@
  },
  "changes": true,
  "migration": {
-  "formatVersion": 6,
+  "formatVersion": 7,
   "replacePaths": [
    "data/workspace.sqlite",
    "data/source-settings.sqlite3",

@@ -43,8 +43,28 @@ export interface Series {
   metricLabel?: string | null;
 }
 
+export interface JobFailure {
+  target: string;
+  instrumentId?: string | null;
+  kind: string;
+  problem?: { code?: string; message?: string } | null;
+}
+
 export interface Group { id: string; label: string }
-export interface Task { id: string; title: string; done: number; total: number; rows?: number; bytes?: number; state: "running" | "waiting" | "failed" | "interrupted" | "done" | "cancelled"; text: string; detail: string }
+export interface Task {
+  id: string;
+  title: string;
+  done: number;
+  total: number;
+  rows?: number;
+  bytes?: number;
+  failed?: number;
+  canRetry?: boolean;
+  failures?: JobFailure[];
+  state: "running" | "waiting" | "failed" | "interrupted" | "done" | "cancelled";
+  text: string;
+  detail: string;
+}
 
 const MARKETS: Record<string, string> = { US: t("US stocks"), CN: t("China A shares"), HK: t("Hong Kong"), TW: t("Taiwan") };
 const VENUES: Record<string, string> = {
@@ -151,7 +171,7 @@ export function seriesOf(rows: LibraryRow[], library: Library, sourceNames: Reco
 
 export interface JobRow {
   jobId: string; state: string; createdAt: string; request: { targets: Json[]; targetCount: number; kinds: { kind: string; timeframe?: string }[]; start?: string | null };
-  done: number; total: number; rows: number; bytes: number; failed: number; waitingFor: string | null; waitingUntil: string | null; interruption: string | null;
+  done: number; total: number; rows: number; bytes: number; failed: number; canRetry?: boolean; failures?: JobFailure[]; waitingFor: string | null; waitingUntil: string | null; interruption: string | null;
 }
 
 const targetText = (target: Json) => {
@@ -161,10 +181,12 @@ const targetText = (target: Json) => {
   return (value.instrument as { symbol?: string } | undefined)?.symbol ?? "?";
 };
 
-/** The jobs to list: those still going or stopped (including cancelled until dismissed), and the finished ones in `finished`
-    (an Update the user started here, until dismissed) with what they added. */
+/** The jobs to list: those still going, stopped, or with failed items (never vanish on refresh), plus finished ones in `finished`. */
 export function tasksOf(jobs: JobRow[], finished: Set<string> = new Set(), dismissed: Set<string> = new Set()): Task[] {
-  return jobs.filter(job => !dismissed.has(job.jobId) && (["running", "waiting", "queued", "interrupted", "failed", "cancelled"].includes(job.state) || (job.state === "completed" && finished.has(job.jobId)))).map(job => {
+  return jobs.filter(job => !dismissed.has(job.jobId) && (
+    ["running", "waiting", "queued", "interrupted", "failed", "cancelled"].includes(job.state)
+    || (job.state === "completed" && (finished.has(job.jobId) || job.failed > 0))
+  )).map(job => {
     // The job list names the first target and counts the rest.
     const first = job.request.targets[0] === undefined ? "" : targetText(job.request.targets[0]), count = job.request.targetCount;
     const names = count > 1 ? `${first} +${count - 1}` : first;
@@ -175,7 +197,7 @@ export function tasksOf(jobs: JobRow[], finished: Set<string> = new Set(), dismi
       : state === "failed" ? t("Failed ({n} items)", {n: job.failed}) : state === "done" ? t("Done")
       : state === "cancelled" ? t("Cancelled") : t("Fetching");
     return { id: job.jobId, title: `${names} · ${kinds}${job.request.start ? t(" · from {date}", { date: day(job.request.start) }) : ""}`, done: job.done, total: Math.max(1, job.total),
-      rows: job.rows, bytes: job.bytes, state, text, detail: (job.failed ? t("{done} of {total} done, {failed} failed", { done: job.done, total: job.total, failed: job.failed }) : t("{done} of {total} done", { done: job.done, total: job.total })) };
+      rows: job.rows, bytes: job.bytes, failed: job.failed, canRetry: job.canRetry ?? job.failed > 0, failures: job.failures ?? [], state, text, detail: (job.failed ? t("{done} of {total} done, {failed} failed", { done: job.done, total: job.total, failed: job.failed }) : t("{done} of {total} done", { done: job.done, total: job.total })) };
   });
 }
 
@@ -225,7 +247,7 @@ export function heldBySource(library: Library): Record<string, { label: string; 
 
 /** What Market says about a dataset: stored raw, adjusted when read. */
 export function datasetFacts(set: Dataset): { adjustment?: string; bias?: string } {
-  if (["us", "cn", "hk"].includes(set.group) && set.kind === t("Daily")) return { adjustment: t("Unadjusted, applied on read") };
+  if (["us", "cn", "hk", "tw"].includes(set.group) && set.kind === t("Daily")) return { adjustment: t("Unadjusted, applied on read") };
   if (set.group === "imported") return { adjustment: t("As imported") };
   return {};
 }

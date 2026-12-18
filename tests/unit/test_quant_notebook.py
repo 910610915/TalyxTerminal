@@ -208,6 +208,8 @@ def test_a_kernel_outlives_the_call_that_started_it_and_is_reused(tmp_path, monk
         session = manager.ensure(record)
         assert manager.ensure(record) is session
         sdk.activity.assert_not_called()
+        assert manager.activities("w1") == []
+        session.state = "busy"
         assert [item["id"] for item in manager.activities("w1")] == ["notebook:n1"]
         release.set()
         await session.task

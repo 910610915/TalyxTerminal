@@ -93,6 +93,13 @@ export function ScreenerEditor({
   const cryptoAllScopes = dynamicScopes.filter(s => s.group === "crypto_all");
   const spotScopes = dynamicScopes.filter(s => s.group === "spot");
   const perpScopes = dynamicScopes.filter(s => s.group === "perp");
+  const watchlistScopes = dynamicScopes.filter(s => s.group === "watchlist");
+  const hasScopeMatch = dynamicScopes.some(s => s.value === marketScope);
+  const customScopeLabel = marketScope.startsWith("watchlist:")
+    ? t("Watchlist")
+    : marketScope === "custom:instruments"
+      ? t("Selected symbols")
+      : marketScope;
 
   return <>
     <div className="mkb-sc-side" data-code={mode !== "conditions" ? "" : undefined} ref={sideRef}>
@@ -110,13 +117,21 @@ export function ScreenerEditor({
       <div className="mkb-sc-scope">
         <span>{t("In")}</span>
         <TxSelect
-          value={dynamicScopes.some(s => s.value === marketScope) ? marketScope : "CN"}
+          value={marketScope}
           onChange={e => onScopeChange(e.target.value)}
           aria-label={t("Scope")}
         >
+          {!hasScopeMatch && (
+            <option value={marketScope}>{customScopeLabel}</option>
+          )}
           <optgroup label={t("Equity markets")}>
             {equityScopes.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
           </optgroup>
+          {watchlistScopes.length > 0 && (
+            <optgroup label={t("My watchlists")}>
+              {watchlistScopes.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
+            </optgroup>
+          )}
           <optgroup label={t("Crypto · All")}>
             {cryptoAllScopes.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
           </optgroup>

@@ -22,26 +22,33 @@ def member_count(watchlist: dict[str, Any]) -> int:
 
 
 class Watchlists:
-    """Subscribes to ``market.watchlists`` per open workspace and falls back to ``market.read_watchlist``."""
+    """Subscribes to one global ``market.watchlists`` stream and falls back to ``market.read_watchlist``."""
 
     def __init__(self, market: Market):
         self.market = market
-        self._cache: dict[str, dict[str, dict[str, Any]]] = {}
-        self._tasks: dict[str, tuple[Any, asyncio.Task]] = {}
+        self._cache: dict[str, dict[str, Any]] = {}
+        self._snapshot_ready = False
+        self._sub: Any = None
+        self._task: asyncio.Task | None = None
         self._closing_tasks: set[asyncio.Task] = set()
-        self.changed: list[Callable[[str, str], None]] = []
+        self.changed: list[Callable[[str | None, str], None]] = []
+        self.snapshot_received: list[Callable[[], None]] = []
 
-    def all(self, workspace: str) -> list[dict[str, Any]]:
-        return list(self._cache.get(workspace, {}).values())
+    @property
+    def snapshot_ready(self) -> bool:
+        return self._snapshot_ready
+
+    def all(self, workspace: str | None = None) -> list[dict[str, Any]]:
+        return list(self._cache.values())
 
     def get(self, workspace: str, watchlist_id: str) -> dict[str, Any]:
-        found = self._cache.get(workspace, {}).get(watchlist_id)
+        found = self._cache.get(watchlist_id)
         if found is None:
             raise ContractError("not_found", t("No watchlist {watchlist_id} in this workspace", watchlist_id=watchlist_id))
         return found
 
-    async def fetch(self, workspace: str, watchlist_id: str) -> dict[str, Any]:
-        cached = self._cache.get(workspace, {}).get(watchlist_id)
+    async def fetch(self, workspace: str | None, watchlist_id: str) -> dict[str, Any]:
+        cached = self._cache.get(watchlist_id)
         if cached is not None:
             return cached
         sections_by_id: dict[str, dict[str, Any]] = {}
@@ -49,6 +56,7 @@ class Watchlists:
         cursor: str | None = None
         summary: dict[str, Any] | None = None
         while True:
+            call_kwargs = {"workspace": workspace} if workspace is not None else {}
             page = await self.market.ctx.call(
                 "market.read_watchlist",
                 {
@@ -58,7 +66,7 @@ class Watchlists:
                     "limit": 500,
                     **({"cursor": cursor} if cursor else {}),
                 },
-                workspace=workspace,
+                **call_kwargs,
             )
             summary = page["watchlist"]
             for sec in summary["sections"]:
@@ -81,15 +89,19 @@ class Watchlists:
             "revision": summary["revision"],
             "sections": [sections_by_id[sid] for sid in section_order],
         }
-        self._cache.setdefault(workspace, {})[watchlist_id] = record
+        self._cache[watchlist_id] = record
         return record
 
-    def _notify(self, workspace: str, watchlist_id: str) -> None:
-        for listener in self.changed:
-            listener(workspace, watchlist_id)
+    def _notify(self, watchlist_id: str) -> None:
+        for listener in list(self.changed):
+            listener(None, watchlist_id)
 
-    def workspace_opened(self, workspace: str) -> None:
-        if workspace in self._tasks:
+    def _notify_snapshot(self) -> None:
+        for listener in list(self.snapshot_received):
+            listener()
+
+    def start(self) -> None:
+        if self._task is not None and not self._task.done():
             return
 
         async def run() -> None:
@@ -99,74 +111,74 @@ class Watchlists:
                 while True:
                     sub = None
                     try:
-                        sub = await self.market.ctx.subscribe("market.watchlists", {}, workspace=workspace)
-                        self._tasks[workspace] = (sub, asyncio.current_task())
+                        sub = await self.market.ctx.subscribe("market.watchlists", {})
+                        self._sub = sub
                         async for item in sub:
                             attempt = 0
                             kind = item.get("type")
                             if kind == "snapshot":
-                                prev_ids = set(self._cache.get(workspace, {}))
+                                prev_ids = set(self._cache)
                                 next_map = {wl["id"]: wl for wl in item.get("watchlists", [])}
-                                self._cache[workspace] = next_map
+                                self._cache = next_map
+                                self._snapshot_ready = True
                                 for wl_id in prev_ids | set(next_map):
-                                    self._notify(workspace, wl_id)
+                                    self._notify(wl_id)
+                                self._notify_snapshot()
                             elif kind == "watchlist":
                                 wl = item["value"]
-                                self._cache.setdefault(workspace, {})[wl["id"]] = wl
-                                self._notify(workspace, wl["id"])
+                                self._cache[wl["id"]] = wl
+                                self._notify(wl["id"])
                             elif kind == "watchlist_removed":
                                 wl_id = item["id"]
-                                self._cache.setdefault(workspace, {}).pop(wl_id, None)
-                                self._notify(workspace, wl_id)
+                                self._cache.pop(wl_id, None)
+                                self._notify(wl_id)
                     except asyncio.CancelledError:
                         raise
                     except ContractError as exc:
                         if (exc.code, exc.message) == ("unavailable", "TALYX is closing"):
                             break
-                        LOG.warning("Market watchlists stream for %s stopped: %s", workspace, exc.message)
+                        LOG.warning("Global market.watchlists stream stopped: %s", exc.message)
                     except Exception:  # noqa: BLE001 - background subscription must not crash Chart
-                        LOG.exception("Market watchlists stream for %s failed", workspace)
+                        LOG.exception("Global market.watchlists stream failed")
                     finally:
+                        if self._sub is sub:
+                            self._sub = None
                         if sub is not None:
                             try:
                                 await sub.close()
                             except (ContractError, OSError, RuntimeError) as exc:
-                                LOG.debug("Closing watchlists stream for %s: %s", workspace, exc)
-                    current = self._tasks.get(workspace)
-                    if current is None or current[1] is not asyncio.current_task():
+                                LOG.debug("Closing global market.watchlists stream: %s", exc)
+                    if self._task is not asyncio.current_task():
                         break
-                    self._tasks[workspace] = (None, asyncio.current_task())
                     delay = delays[min(attempt, len(delays) - 1)]
                     attempt += 1
                     await asyncio.sleep(delay)
             finally:
-                current = self._tasks.get(workspace)
-                if current is not None and current[1] is asyncio.current_task():
-                    self._tasks.pop(workspace, None)
+                if self._task is asyncio.current_task():
+                    self._task = None
 
-        task = asyncio.create_task(run(), name=f"market.watchlists:{workspace}")
-        self._tasks[workspace] = (None, task)
+        self._task = asyncio.create_task(run(), name="market.watchlists:global")
+
+    def workspace_opened(self, workspace: str) -> None:
+        self.start()
 
     def workspace_closed(self, workspace: str) -> None:
-        entry = self._tasks.pop(workspace, None)
-        self._cache.pop(workspace, None)
-        if entry is not None:
-            sub, task = entry
-            task.cancel()
-            if sub is not None:
-                closing = asyncio.ensure_future(sub.close())
-                self._closing_tasks.add(closing)
-                closing.add_done_callback(self._closing_tasks.discard)
+        # Watchlists are global across workspaces; keep the single global subscription running.
+        pass
 
     async def close(self) -> None:
-        entries = list(self._tasks.values())
-        self._tasks.clear()
+        task, self._task = self._task, None
+        sub, self._sub = self._sub, None
         self._cache.clear()
-        for sub, task in entries:
+        self._snapshot_ready = False
+        if task is not None:
             task.cancel()
-            if sub is not None:
+        if sub is not None:
+            try:
                 await sub.close()
-        pending = [task for _, task in entries] + list(self._closing_tasks)
+            except (ContractError, OSError, RuntimeError) as exc:
+                LOG.debug("Closing global market.watchlists stream on shutdown: %s", exc)
+        pending = ([task] if task is not None else []) + list(self._closing_tasks)
         self._closing_tasks.clear()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)

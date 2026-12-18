@@ -152,11 +152,17 @@ class ReplayStart(Model):
     """Replay from the bar at or before ``at``; the window before it is history."""
     chartId: Id
     at: Ms
+    syncChartIds: Annotated[list[Id], Field(max_length=8)] = []
 
 
 class ReplayStep(Model):
     chartId: Id
     bars: Annotated[int, Field(ge=1, le=1000)] = 1
+    syncChartIds: Annotated[list[Id], Field(max_length=8)] = []
+
+
+class ReplayStop(ChartTarget):
+    syncChartIds: Annotated[list[Id], Field(max_length=8)] = []
 
 
 class ExportChart(Model):
@@ -509,12 +515,13 @@ ROUTES = {
     "/charts/save": (ChartSave, Empty),
     "/charts/backfill": (Backfill, BackfillResult),
     "/charts/view": (VisibleRange, Empty),
+    "/charts/refresh": (ChartTarget, Empty),
     "/charts/retry-indicator": (ChartIndicatorRetry, Empty),
     "/charts/export": (ExportChart, ExportResult),
     "/panel/ack": (PanelCommandAck, Empty),
     "/replay/start": (ReplayStart, Empty),
     "/replay/step": (ReplayStep, Empty),
-    "/replay/stop": (ChartTarget, Empty),
+    "/replay/stop": (ReplayStop, Empty),
     "/indicators/catalog": (Empty, Catalog),
     "/indicators/reload": (Empty, Empty),
     "/alerts/create": (AlertCreate, Alert),

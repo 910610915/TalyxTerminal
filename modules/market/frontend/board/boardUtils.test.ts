@@ -141,11 +141,19 @@ describe("Board utilities, charts, polling, formatting & panelCall regressions",
       vi.advanceTimersByTime(5000);
       expect(ticks).toHaveBeenCalledTimes(2);
 
-      // Restore panel -> immediate catch-up tick + interval resumes
+      // Restore panel after >= intervalMs hidden -> immediate catch-up tick + interval resumes
       panelVis = true;
       panelListener?.(true);
       expect(ticks).toHaveBeenCalledTimes(3);
       vi.advanceTimersByTime(1000);
+      expect(ticks).toHaveBeenCalledTimes(4);
+
+      // Brief hide (< intervalMs) and restore -> no immediate redundant tick
+      panelVis = false;
+      panelListener?.(false);
+      vi.advanceTimersByTime(200);
+      panelVis = true;
+      panelListener?.(true);
       expect(ticks).toHaveBeenCalledTimes(4);
 
       // Hide document -> polling pauses

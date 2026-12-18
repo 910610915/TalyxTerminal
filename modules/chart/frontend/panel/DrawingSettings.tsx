@@ -24,7 +24,7 @@ import { DocumentInput, DocumentTextarea } from "./DocumentField";
 type Tab = "style" | "text" | "coordinates" | "visibility";
 const LINE_STYLES = ["solid", "dashed", "dotted"] as const;
 const FILLED = new Set(["rect", "rotated_rect", "ellipse", "triangle", "parallel_channel", "regression_trend", "flat_top_bottom", "gann_box", "date_range", "price_range", "date_price_range", "long_position", "short_position"]);
-const EXTENDS = new Set(["trendline", "info_line", "extended_line", "trend_angle", "parallel_channel", "regression_trend", "fib", "fib_extension", "fib_channel"]);
+const EXTENDS = new Set(["trendline", "info_line", "trend_angle", "parallel_channel", "regression_trend", "fib", "fib_extension", "fib_channel", "rect", "gann_fan"]);
 const UNITS: { key: TimeUnit; label: string; max: number }[] = [
   { key: "minutes", label: t("Minutes"), max: 59 }, { key: "hours", label: t("Hours"), max: 24 }, { key: "days", label: t("Days"), max: 366 },
   { key: "weeks", label: t("Weeks"), max: 52 }, { key: "months", label: t("Months"), max: 12 },

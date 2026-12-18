@@ -195,19 +195,25 @@ class Market:
         return True
 
     async def auto_update_once(self) -> int:
-        """Fill small recent gaps for stored free series when ``autoUpdate`` is enabled.
-        Never touches usage-billed sources or live recordings. Returns number of series updated."""
+        """Fill recent tails for locally stored free series when ``autoUpdate`` is enabled:
+        all locally stored bar timeframes + equity corporate actions (splits/dividends) +
+        crypto funding_rate & open_interest. Excludes financials, dragon_tiger, trades, quotes,
+        order_book, imports, delisted symbols, and usage-billed sources."""
         if not await self.auto_update_enabled():
             return 0
-        from vocabulary.instruments import MarketInstrument, ohlcv_series
+        from vocabulary.instruments import MarketInstrument, market_data_series, ohlcv_series
 
         from .common import DAY_NS, now_ns
 
         now = now_ns()
         updated = 0
+        updated_keys = []
+        actions_refreshed: set[tuple[str, str]] = set()
         keys = await in_worker(self.store.keys)
         for key in keys:
-            if key.import_id is not None or key.capability != "ohlcv" or key.timeframe not in ("1d", "1h", "1m"):
+            if key.import_id is not None:
+                continue
+            if key.capability not in ("ohlcv", "funding_rate", "open_interest"):
                 continue
             pointer = await in_worker(self.store.pointer, key)
             if not pointer or pointer.get("last") is None:
@@ -223,10 +229,22 @@ class Market:
             # Only fill recent tails (<= 30 days behind) in background auto-update.
             if now - last_ns > 30 * DAY_NS:
                 continue
-            series = ohlcv_series(MarketInstrument.from_wire(record), key.timeframe, price_basis=key.price_basis,
-                                  session_scope=key.session_scope, adjustment="raw")
+            model = MarketInstrument.from_wire(record)
+            if key.capability == "ohlcv":
+                series = ohlcv_series(
+                    model,
+                    key.timeframe or "1d",
+                    price_basis=key.price_basis,
+                    session_scope=key.session_scope,
+                    adjustment="raw",
+                )
+            else:
+                series = market_data_series(model, key.capability, timeframe=key.timeframe)
             plan = await in_worker(self.data.plan, record, series, last_ns, environment=key.environment)
             if plan.source_id is None:
+                continue
+            plan_entry = self.registry.entries.get(plan.source_id)
+            if plan_entry is not None and getattr(plan_entry.source, "usage_billed", False):
                 continue
             gaps = await in_worker(self.data.missing, plan, last_ns, now)
             if not gaps:
@@ -234,8 +252,32 @@ class Market:
             try:
                 await self.data.fill(plan, last_ns, now, limit=10)
                 updated += 1
+                updated_keys.append(key)
+                if (
+                    key.capability == "ohlcv"
+                    and record.get("identityVersion") == 2
+                    and record.get("adjustmentEligible")
+                    and (key.instrument_id, key.environment) not in actions_refreshed
+                ):
+                    actions_refreshed.add((key.instrument_id, key.environment))
+                    try:
+                        await self.data.fill_actions(plan, last_ns, now, None, key.environment)
+                    except MarketError:
+                        pass
             except MarketError:
                 continue
+
+        if updated_keys:
+            notified: set[int] = set()
+            for target in (getattr(self, "live", None), getattr(self, "sessions", None)):
+                if target is None or id(target) in notified:
+                    continue
+                notify = getattr(target, "notify_history_updated", None)
+                if callable(notify):
+                    notified.add(id(target))
+                    res = notify(updated_keys)
+                    if asyncio.iscoroutine(res):
+                        await res
         return updated
 
     async def _auto_update_loop(self) -> None:

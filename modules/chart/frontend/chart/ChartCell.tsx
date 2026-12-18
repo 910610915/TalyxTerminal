@@ -143,6 +143,7 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
   const [awayFromLatest, setAwayFromLatest] = useState(false);
   const [loaded, setLoaded] = useState(() => entry?.feed.loaded ?? false);
   const [barCount, setBarCount] = useState(() => entry?.feed.bars.time.length ?? 0);
+  const [partial, setPartial] = useState(() => entry?.feed.partial ?? false);
   const [stalled, setStalled] = useState(false);
   const [hoveredEvent, setHoveredEvent] = useState<EventBadgeHit | null>(null);
   const [pinnedEvent, setPinnedEvent] = useState<EventBadgeHit | null>(null);
@@ -176,10 +177,12 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
     if (!feed) return;
     setLoaded(feed.loaded);
     setBarCount(feed.bars.time.length);
+    setPartial(feed.partial);
     return feed.listen(event => {
       if (event.kind === "bars") {
         setLoaded(feed.loaded);
         setBarCount(feed.bars.time.length);
+        setPartial(feed.partial);
       }
     });
   }, [feed]);
@@ -223,8 +226,8 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
   const emptyLoaded = loaded && barCount === 0 && statusState !== null && statusState !== "connecting" && statusState !== "recovering";
   const showRecovery = (failed && barCount === 0) || emptyLoaded;
   const loading = !showRecovery && (!loaded || (barCount === 0 && (statusState === null || statusState === "connecting" || statusState === "recovering")));
-  // Background backfill or series-switch load shows a quiet, click-through pill while keeping the chart usable.
-  const dataLoadingHint = dataLoading !== null && !loading && !showRecovery;
+  // Background backfill, partial window fill, or series-switch load shows a quiet, click-through pill while keeping the chart usable.
+  const dataLoadingHint = (dataLoading !== null || partial) && !loading && !showRecovery;
   const sourceLabel = entry?.chart?.document.instrument.venueName ?? entry?.chart?.document.instrument.venueId ?? "";
   const recoveryMessage = entry?.error
     ?? entry?.status?.problem?.message
@@ -266,7 +269,9 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
     {ui.replayPick === chartId && <ReplayPicker ctx={ctx} panelId={panelId} chartId={chartId} binding={() => binding.current} />}
     <ReplayBar ctx={ctx} panelId={panelId} chartId={chartId} />
     <PricePlus panelId={panelId} chartId={chartId} binding={() => binding.current} paneTop={mainRect?.top ?? 0} />
-    <AlertLineActions panelId={panelId} chartId={chartId} binding={() => binding.current} pane={mainRect} viewReady={Boolean(entry?.viewReady)} />
+    {!entry?.replay?.active && (
+      <AlertLineActions panelId={panelId} chartId={chartId} binding={() => binding.current} pane={mainRect} viewReady={Boolean(entry?.viewReady)} />
+    )}
     {awayFromLatest && barCount > 0 && !showRecovery && !loading && (
       <div className="chart-jump-latest">
         <TxTooltip label={t("Jump to latest (Alt+Shift+Right)")}>

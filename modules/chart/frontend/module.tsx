@@ -14,7 +14,7 @@ import { ChartStart } from "./panel/ChartStart";
 
 interface PanelState { version: 1; layout: Layout; revisions: Record<string, number> }
 
-const NO_SYNC = { symbol: false, interval: false, crosshair: true, time: false, dateRange: false, drawings: false };
+const NO_SYNC = { symbol: false, interval: false, crosshair: true, time: false, dateRange: false, drawings: false, replay: false, timeZone: false };
 const adoptedOriginals = new Map<string, string>();
 
 /** Choose the target chart pane for an incoming external jump: active pane if unlocked, otherwise first unlocked pane (null only when all panes are locked). */

@@ -13,6 +13,7 @@ import time
 import pytest
 from talyx_sdk import ContractError
 
+from modules.chart.backend import feeds as chart_feeds
 from modules.chart.backend.alert_health import inspect_script_outputs
 from modules.chart.backend.alert_sound import (
     BUILTIN_SOUNDS,
@@ -352,7 +353,9 @@ def test_immutable_pinning_native_builtin_and_update_to_latest_validation(tmp_pa
 
 
 @pytest.mark.slow
-def test_worker_restarted_does_not_pause_alert_and_health_reports_feed_states(tmp_path):
+def test_worker_restarted_does_not_pause_alert_and_health_reports_feed_states(tmp_path, monkeypatch):
+    monkeypatch.setattr(chart_feeds, "RECONNECT_DELAYS", (0.01, 0.01))
+
     async def scenario():
         market = FakeMarket()
         app = make(tmp_path, market)
@@ -387,8 +390,16 @@ def test_worker_restarted_does_not_pause_alert_and_health_reports_feed_states(tm
             session.status(state)
             await settle(lambda s=state: (app.alerts.get("w1", alert["id"])["source"] or {}).get("code") == s)
 
-        # Clean stream EOF pauses the alert instead of leaving it falsely Active.
+        # Clean stream EOF on an already-live feed with bars enters recovering and auto-reconnects
+        # without falsely reporting healthy/live or pausing active alerts.
         await session.close()
+        await settle(lambda: len(market.sessions) >= 2 and (app.alerts.get("w1", alert["id"])["source"] or {}).get("code") == "recovering")
+        cur = app.alerts.get("w1", alert["id"])
+        assert cur["state"] == "active"
+        assert (cur["source"] or {}).get("detail") == "stream_ended"
+
+        # A terminal feed error stops reconnecting and pauses the alert with source_failed.
+        market.sessions[-1].queue.put_nowait(ContractError("forbidden", "access revoked"))
         await settle(lambda: app.alerts.get("w1", alert["id"])["state"] == "paused")
         assert app.alerts.get("w1", alert["id"])["reason"]["code"] == "source_failed"
         await app.close()

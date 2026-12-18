@@ -190,7 +190,7 @@
    ]
   },
   "read_indicator": {
-   "description": "The indicator library. view=list: built-in, user, and external derived indicators (name, source, title, shortTitle, category,\noverlay), filter by query, category or source (\"builtin\", \"user\", \"derived\"), 100 per page. view=one: description, visibleRange, inputs, outputs,\nalertConditions, load error/line, and user file uri. Pass includeSource=true (and optional file for multi-file\nfolders) to read sourceCode and list folder files directly for built-in and user indicators.",
+   "description": "The indicator library. view=list: built-in, user, and external derived indicators (name, source, title, shortTitle, category,\noverlay), filter by query, category or source (\"builtin\", \"user\", \"derived\"), 100 per page. view=one: description, visibleRange, inputs, outputs,\nalertConditions, load error/line, and user file uri. Pass includeSource=true (and optional file for multi-file\nfolders) to read sourceCode and list folder files; long files paginate within 20,000 characters via startChar/nextChar (and nextCursor).",
    "effects": [
     "read"
    ],
@@ -399,7 +399,7 @@
    ]
   },
   "write_chart": {
-   "description": "op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params, source?}]}\n(oscillators and external derived metrics get their own pane; external metrics use source=\"derived\" and name=\"<provider>:<key>\") and returns chartId, revision and openTarget; show it with platform.panels.open_target.\nop=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer).\nop=remove deletes indicators, drawings, comparisons or layers by id at baseRevision.\nop=delete deletes a chart document and closes its slot in mounted panels.\nop=undo / op=redo steps a chart's undo stack. Create also accepts layers:[ResearchLayer|FileRef], importId or copyOf alone.\nFor panel edits pass commands instead of changes (see editing guide).",
+   "description": "op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params, source?}]}\n(oscillators and external derived metrics get their own pane; external metrics use source=\"derived\" and name=\"<provider>:<key>\") and returns chartId, revision and openTarget; show it with platform.panels.open_target.\nop=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer); edits/removals/undo/redo on sync=\"layout\" drawings automatically mirror to peer charts in the same layout.\nop=remove deletes indicators, drawings, comparisons or layers by id at baseRevision.\nop=delete deletes a chart document and closes its slot in mounted panels.\nop=undo / op=redo steps a chart's undo stack. Create also accepts layers:[ResearchLayer|FileRef], importId or copyOf alone.\nFor panel edits pass commands instead of changes (see editing guide).",
    "effects": [
     "write",
     "delete"
@@ -3670,6 +3670,35 @@
      ],
      "default": null,
      "title": "File"
+    },
+    "startChar": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Starting character offset into sourceCode when view=one with includeSource=true or file",
+     "title": "Startchar"
+    },
+    "maxChars": {
+     "anyOf": [
+      {
+       "maximum": 20000,
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Maximum sourceCode characters to return in one page (bounded by the 20,000-character response limit)",
+     "title": "Maxchars"
     },
     "cursor": {
      "anyOf": [

@@ -1,8 +1,9 @@
 import { compact, thinkingLabel } from "../settings/modelInfo";
 export { compact };
 import { t } from "../i18n";
-import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { TxButton, TxIcon, TxIconButton, TxMenu, TxPopover, TxSegmented, TxSwitch, TxTooltip, useTxToast } from "@talyx/sdk";
+import { ATTACHMENT_ACCEPT, LONG_PASTE_CHAR_THRESHOLD, MAX_ATTACHMENT_BYTES, createPastedTextAttachment } from "../data/client";
 import type { Choices, Command, FileChoice, ModelChoice, Permission } from "./model";
 
 /* The message box, in the chat panel: what goes with the message in a
@@ -103,21 +104,42 @@ export function Composer(props: ComposerProps) {
     : [];
   useEffect(() => setPick(0), [slash?.[1], at?.[1]]);
 
-  const ready = text.trim() !== "";
+  const ready = text.trim() !== "" || uploads.length > 0 || files.length > 0;
   const send = () => {
     if (!ready) return;
     const sent = { text, files, uploads };
+    const messageText = text.trim() || (uploads.length > 0
+      ? t("Attached {names}", { names: uploads.map(file => file.name).join(", ") })
+      : t("Attached {names}", { names: files.join(", ") }));
     setUploads([]);
     setText(""); setFiles([]);
-    props.onSend(text.trim(), viewOn, files, uploads).catch(() => {
+    props.onSend(messageText, viewOn, files, uploads).catch(() => {
       // Nothing typed since: put the message back as it was, so no words are lost.
       setText(now => now || sent.text); setFiles(now => now.length ? now : sent.files); setUploads(now => now.length ? now : sent.uploads);
     });
   };
 
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = event.clipboardData.getData("text");
+    if (!pasted) return;
+    const start = event.currentTarget.selectionStart ?? text.length;
+    const end = event.currentTarget.selectionEnd ?? text.length;
+    const combinedLength = text.length - Math.max(0, end - start) + pasted.length;
+    if (pasted.length <= LONG_PASTE_CHAR_THRESHOLD && combinedLength <= LONG_PASTE_CHAR_THRESHOLD) return;
+    event.preventDefault();
+    const byteSize = new TextEncoder().encode(pasted).length;
+    if (byteSize > MAX_ATTACHMENT_BYTES) {
+      toast({ title: t("Each attachment may contain at most 10 MiB"), tone: "failed" });
+      return;
+    }
+    const file = createPastedTextAttachment(pasted, uploads.map(item => item.name));
+    setUploads(items => [...items, file]);
+    toast({ title: t("Long pasted text attached as {name}", { name: file.name }), tone: "info" });
+  };
+
 
   return <div className="chat-composer">
-    <input hidden ref={upload} type="file" multiple onChange={event => {
+    <input hidden ref={upload} type="file" multiple accept={ATTACHMENT_ACCEPT} onChange={event => {
       setUploads(items => [...items, ...Array.from(event.target.files ?? [])]); event.target.value="";
     }} />
     {queued.length > 0 && <div className="chat-queue">{queued.map((item, index) => <div key={index} className="chat-queued">
@@ -149,10 +171,11 @@ export function Composer(props: ComposerProps) {
       <textarea ref={input} className="chat-input" rows={1} value={text} aria-label={t("Message")}
         placeholder={props.notice ?? (running ? t("Add to this task") : props.placeholder ?? t("Ask anything · @ files · / commands"))}
         onChange={event => setText(event.target.value)}
+        onPaste={handlePaste}
         onKeyDown={event => {
           if (suggestions.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) { event.preventDefault(); setPick(index => (index + (event.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length); return; }
           if (suggestions.length && (event.key === "Tab" || event.key === "Enter")) { event.preventDefault(); suggestions[pick].apply(); return; }
-          if (event.key === "Tab" && running && ready) { event.preventDefault(); props.onQueue(text.trim()); setText(""); return; }
+          if (event.key === "Tab" && running && text.trim() !== "") { event.preventDefault(); props.onQueue(text.trim()); setText(""); return; }
           if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); }
         }} />
       <div className="chat-tools">

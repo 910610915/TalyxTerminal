@@ -118,13 +118,42 @@ def concat(parts: list[Columns]) -> Columns:
 
 
 def merge(old: Columns, new: Columns) -> Columns:
-    """Rows of both, ordered by time; a time present in ``new`` replaces the old row."""
+    """Rows of both, ordered by time; overlapping timestamps update base columns while preserving
+    non-NaN optional extension columns (turnover, buyVolume, sellVolume, spread, delta, poc) when
+    missing or NaN in ``new``."""
     if not old or not length(old):
         return sort_unique(new)
     if not new or not length(new):
-        return old
-    keep = ~np.isin(old["time"], new["time"])
-    return sort_unique(concat([take(old, keep), new]))
+        return sort_unique(old)
+    old_u = sort_unique(old)
+    new_u = sort_unique(new)
+    old_times = old_u["time"]
+    new_times = new_u["time"]
+    idx = np.searchsorted(old_times, new_times)
+    in_old = (idx < len(old_times)) & (old_times[np.minimum(idx, len(old_times) - 1)] == new_times)
+    new_patched = dict(new_u)
+    if in_old.any():
+        matched_old_idx = idx[in_old]
+        for col in OPTIONAL_BAR_COLUMNS:
+            if col not in old_u:
+                continue
+            old_vals = np.asarray(old_u[col], dtype=np.float64)[matched_old_idx]
+            if np.isnan(old_vals).all():
+                continue
+            if col not in new_patched:
+                merged_col = np.full(len(new_times), np.nan, dtype=np.float64)
+                merged_col[in_old] = old_vals
+                new_patched[col] = merged_col
+            else:
+                new_vals = np.asarray(new_patched[col], dtype=np.float64).copy()
+                cur_matched = new_vals[in_old]
+                fill_mask = np.isnan(cur_matched) & ~np.isnan(old_vals)
+                if fill_mask.any():
+                    cur_matched[fill_mask] = old_vals[fill_mask]
+                    new_vals[in_old] = cur_matched
+                    new_patched[col] = new_vals
+    keep = ~np.isin(old_times, new_times)
+    return sort_unique(concat([take(old_u, keep), new_patched]))
 
 
 def sort_unique(columns: Columns) -> Columns:

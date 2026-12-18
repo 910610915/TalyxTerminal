@@ -51,7 +51,20 @@ def _poll_step_ns(plan: Plan | None) -> int:
     return timeframe_nanoseconds(plan.base) or DAY_NS
 
 
-class AuxConsumer(Consumer):
+class _AuxBaseConsumer(Consumer):
+    """Aux consumer preserving trailing live updates while an async ``_replace`` is queued."""
+
+    def push(self, item: dict) -> None:
+        if item["type"] == "update" and any(entry["type"] == "_replace" for entry in self.items):
+            if self.items and self.items[-1]["type"] == "update":
+                self.items.pop()
+            self.items.append(item)
+            self.event.set()
+            return
+        super().push(item)
+
+
+class AuxConsumer(_AuxBaseConsumer):
     """Trades share timestamps, so appends are passed through as they come."""
 
     async def next(self) -> dict:
@@ -67,7 +80,7 @@ class AuxConsumer(Consumer):
             return item
 
 
-class ProjectedConsumer(Consumer):
+class ProjectedConsumer(_AuxBaseConsumer):
     """Consumer on a shared physical session (asset/global derived_value) that projects subscriber headers."""
 
     def __init__(self, session, instrument_id: str | None, series_id: str | None):
@@ -118,6 +131,7 @@ class AuxSession:
         self.follower: asyncio.Task | None = None
         self.last_stored: int | None = None
         self.observed = asyncio.Event()
+        self._follow_wake = asyncio.Event()
         self.forming = None
         self.window = WindowFill(self)
 
@@ -132,7 +146,7 @@ class AuxSession:
                 series_id or self.series.seriesId,
             )
         else:
-            consumer = Consumer(self) if self.capability in STORED else AuxConsumer(self)
+            consumer = _AuxBaseConsumer(self) if self.capability in STORED else AuxConsumer(self)
         consumer.push({"type": "_replace"})
         consumer.push(self.status_item())
         self.consumers.add(consumer)
@@ -221,9 +235,23 @@ class AuxSession:
             if self.history_plan() is not None:
                 self.follower = asyncio.ensure_future(self._follow_stored())
             return
+        if self.capability in STORED:
+            cov_row = self.market.registry.row(self.source_id, self.instrument, KIND[self.capability])
+            entry = self.market.registry.entries.get(self.source_id)
+            has_live = (
+                cov_row is not None
+                and (cov_row.get("live") or "none") != "none"
+                and entry is not None
+                and "live" in entry.descriptor.get("supports", ())
+            )
+            if has_live:
+                self.task = asyncio.ensure_future(self.run())
+            else:
+                self.set_status("history_only")
+            if self.history_plan() is not None:
+                self.follower = asyncio.ensure_future(self._follow_stored())
+            return
         self.task = asyncio.ensure_future(self.run())
-        if self.capability in STORED and self.history_plan() is not None:
-            self.follower = asyncio.ensure_future(self._follow_stored())
 
     async def end(self) -> None:
         for task in (self.task, self.follower):
@@ -254,7 +282,12 @@ class AuxSession:
             if plan is None:
                 return
             if due is not None and due > now_ns():
-                await asyncio.sleep((due - now_ns()) / 1e9)
+                wait = (due - now_ns()) / 1e9
+                self._follow_wake.clear()
+                try:
+                    await asyncio.wait_for(self._follow_wake.wait(), wait)
+                except TimeoutError:
+                    pass
             problem = await self._append_stored(plan)
             if problem is not None and problem["code"] in FATAL:
                 self.set_status("failed", problem)
@@ -262,8 +295,12 @@ class AuxSession:
             if due is None or (self.last_stored is not None and self.last_stored >= due):
                 attempt, due = 0, await self._next_due(plan)
             else:
-                await asyncio.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
-                attempt += 1
+                self._follow_wake.clear()
+                try:
+                    await asyncio.wait_for(self._follow_wake.wait(), BACKOFF[min(attempt, len(BACKOFF) - 1)])
+                    attempt = 0
+                except TimeoutError:
+                    attempt += 1
 
     async def _append_stored(self, plan) -> dict | None:
         """Fill the series up to the publish cutoff and send the points stored since the last one sent; the fill's
@@ -349,6 +386,7 @@ class AuxSession:
 
     async def run(self) -> None:
         attempt = 0
+        had_gap = False
         target = None
         live_state = "delayed" if (self.capability == "derived_value" and self.live_mode == "delayed") else "live"
         while True:
@@ -374,8 +412,18 @@ class AuxSession:
                     if kind == "subscribed":
                         attempt = 0
                         self.market.registry.reached(self.source_id)
+                        if had_gap:
+                            had_gap = False
+                            if self.capability == "trades" and self.warmup:
+                                with contextlib.suppress(MarketError):
+                                    recent = await self._recent_trades()
+                                    if recent:
+                                        self._on_trades(recent)
+                            elif self.capability in STORED:
+                                self._follow_wake.set()
                         self.set_status(live_state)
                     elif kind == "gap":
+                        had_gap = True
                         problem = event.get("problem")
                         if problem is not None and problem["code"] in FATAL:  # a reconnect the source refused
                             self.set_status("failed", problem)
@@ -399,17 +447,20 @@ class AuxSession:
                     elif kind == "trades":
                         self.set_status(live_state)
                         self._on_trades(event["rows"])
+                had_gap = True
                 raise MarketError("source_unavailable", t("Reconnecting…"),
                                   source_id=self.source_id)
             except asyncio.CancelledError:
                 task = asyncio.current_task()
                 if task is not None and task.cancelling() > 0:
                     raise
+                had_gap = True
                 exc = MarketError("source_unavailable", t("Reconnecting…"), source_id=self.source_id)
                 if await self._handle_run_error(exc, attempt):
                     return
                 attempt += 1
             except Exception as exc:  # noqa: BLE001 - a live stream never dies of an unexpected error
+                had_gap = True
                 if await self._handle_run_error(exc, attempt):
                     return
                 attempt += 1
