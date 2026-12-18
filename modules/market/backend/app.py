@@ -429,6 +429,7 @@ class Market:
         return applied
 
     async def close(self) -> None:
+        self.monitor.push.close()
         if self.intelligence.fuyao is not None:
             self.intelligence.fuyao.close()
         if self.workspace_watch is not None:

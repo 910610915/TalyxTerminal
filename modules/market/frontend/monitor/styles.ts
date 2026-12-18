@@ -120,6 +120,12 @@ export const styles = `
 .mn-dialog { background:var(--tx-card); width:min(540px,100%); max-height:100%; border-radius:14px; overflow:hidden; border:1px solid var(--tx-line-3); box-shadow:0 16px 50px var(--tx-black-50) }
 .mn-fields { padding:16px; display:flex; flex-direction:column; gap:12px; overflow:auto }
 .mn-fields > * { flex:none }
+.mn .mn-push { width:min(494px,100%) }
+.mn-push .mn-fields { gap:13px }
+.mn .mn-push .mn-recipient { display:grid; grid-template-columns:auto minmax(0,1fr) auto auto; white-space:normal; overflow-wrap:anywhere }
+.mn-push .mn-recipient [data-status=failed],.mn-push .mn-recipient [data-status=unknown] { color:var(--tx-ember-text) }
+.mn .mn-push footer { border-top:1px solid var(--tx-line-2); border-bottom:0 }
+.mn .mn-push footer em { flex:1 1 auto }
 .mn-picker { display:grid; gap:9px; padding-bottom:15px; border-bottom:1px solid var(--tx-line-2) }
 .mn-search { display:flex; align-items:center; gap:8px; padding:0 10px; color:var(--tx-text-2); background:var(--tx-field-fill); border:1px solid var(--tx-line-2); border-radius:7px }
 .mn-search:focus-within { border-color:var(--tx-ember-line); box-shadow:0 0 0 2px var(--tx-ember-select) }

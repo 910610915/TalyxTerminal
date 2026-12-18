@@ -13,6 +13,7 @@ from talyx_sdk.i18n import t
 from vocabulary.quality import minute_rows, quote_decision
 
 from .monitor_delivery import Delivery
+from .monitor_push import MonitorPush
 from .monitor_rules import MINUTE, condition, description, midnight, needs_bars, session, validate
 from .monitor_smart_service import SmartService
 from .routing import LIVE
@@ -70,6 +71,7 @@ class Monitor:
         self.slots = asyncio.Semaphore(3)
         self.smart = SmartService(self)
         self.delivery = Delivery(self)
+        self.push = MonitorPush(self)
 
     def start(self):
         if self.config["stocks"] and (self.worker is None or self.worker.done()):
@@ -115,6 +117,12 @@ class Monitor:
 
     async def request(self, data):
         action = data.get("action", "read")
+        if action == "pushSettings":
+            return await self.push.settings()
+        if action == "pushSave":
+            return await self.push.save(data.get("config"))
+        if action == "pushReceipts":
+            return await self.push.receipts()
         if action == "smart":
             return self.smart.configure(data.get("mode"))
         if action == "search":
@@ -202,7 +210,8 @@ class Monitor:
                 if stocks[s]["enabled"] and s not in self.bars and s not in self.loading and tick >= self.retry.get(s, 0):
                     self.wake.set()
                 screen[s] = list(self.bars.get(s, {}).values())
-        response = {"config": self.config, "layout": self.layout, "quotes": self.quotes.copy(), "smart": self.smart.read(),
+        response = {"pushEnabled": self.push.ready, "pushPending": self.push.cfg["enabled"] and not self.push.ready,
+                "config": self.config, "layout": self.layout, "quotes": self.quotes.copy(), "smart": self.smart.read(),
                 "events": sorted([*self.events, *self.smart.saved.get("events", [])],
                                  key=lambda e: (-e["time"], -e.get("level", 0)))[:100], "charts": screen,
                 "error": self.error, "session": session(tick), "time": tick, "missing": list(self.retry)}
@@ -283,6 +292,7 @@ class Monitor:
             self.store.set_meta(KEY + ".events", json.dumps(self.events, ensure_ascii=False))
             self.last_fire[key] = stamp
             self.delivery.manual(event, rule["kind"], stock["sound"], tick)
+            self.push.manual(event, rule["kind"])
 
     async def notify(self, event, sound):
         try:

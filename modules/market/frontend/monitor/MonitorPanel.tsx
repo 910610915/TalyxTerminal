@@ -3,6 +3,7 @@ import { TxButton, TxSelect, TxInput, TxSplit } from "@talyx/sdk";
 import { useEffect, useRef, useState } from "react";
 import { TxIcon, TxPopover, TxSwitch, type ModuleContext } from "@talyx/sdk";
 import { panelCall } from "../panel/data";
+import { PushSettings } from "./PushSettings";
 import { Editor } from "./Editor";
 import { Sheets, stale } from "./Sheets";
 import { grid, group, leaves, mapGroups, reconcile, type Layout } from "./layout";
@@ -25,6 +26,7 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
   const [views, setViews] = useState<Views>(() => restoreViews(group([])));
   const [selected, select] = useState<string[]>([]);
   const [editing, edit] = useState<string[] | null>(null);
+  const [pushing, push] = useState(false);
   const [removing, remove] = useState(false);
   const [busy, wait] = useState(false);
   const [error, warn] = useState("");
@@ -114,6 +116,7 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
     return true;
   };
   usePanelBack(ctx, () => {
+    if (pushing) { push(false); return true; }
     if (editing || removing || menu) return true;
     if (returnToAlerts()) return true;
     if (views.single) { sync("symbol", false); return true; }
@@ -189,6 +192,8 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
           </TxSelect>
           {snap.smart.mode!=="off" && <small title="已收盘分钟独立识别。主源腾讯，备用新浪。切换后不混算两家行情。">{snap.smart.status}</small>}
         </>}
+        <TxButton variant="quiet" aria-pressed={!!snap.pushEnabled} title={snap.pushPending ? "偏好已保存，选择通知渠道后才能发送" : "推送智能预警和自定义提醒到已配置的通知渠道"}
+          onClick={() => push(true)}>消息推送{snap.pushPending ? " · 待配置" : snap.pushEnabled ? " · 开" : ""}</TxButton>
         {canReturn && <TxButton variant="quiet" onClick={returnToAlerts}>← 返回{jump && stocks[jump.from]?.name || "提醒记录"}</TxButton>}
         <TxButton variant="quiet" className="mn-mode" aria-pressed={history} onClick={() => toggleHistory(!history)}>提醒记录 · {events.length}</TxButton>
         {add}
@@ -241,6 +246,9 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
         </div>
       </div>
     </TxSplit>
+    {pushing && <PushSettings ctx={ctx} close={() => push(false)} saved={(enabled, pending) => {
+      show(prev => prev && {...prev, pushEnabled: enabled && !pending, pushPending: pending}); push(false); reload(n => n + 1);
+    }}/>}
     {editing && <Editor title={!editing.length ? "添加盯盘股票" : editing.length === 1 ? stocks[editing[0]]?.name + " · 提醒设置" :
         "批量覆盖 " + editing.length + " 只股票的提醒设置"}
       ctx={ctx} stocks={stocks} ids={editing} busy={busy} error={error} close={() => {warn(""); edit(null);}}

@@ -381,6 +381,7 @@ class SmartService:
             if epoch != self.generation:
                 return
             alert = p["items"]
+            self.owner.push.smart(alert)
             title = f"盯盘 · {GRID[j]} · 重要 {p['important']} 条 · 方向 {len(alert) - p['important']} 条"
             text = "，".join(
                 stocks[e["code"]]["name"]
