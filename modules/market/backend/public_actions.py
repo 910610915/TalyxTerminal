@@ -381,7 +381,13 @@ class PublicActions(PublicData):
         if data_kind == "sectors":
             board_kind = request.get("boardKind") or "industry"
             sector_target = request.get("sector")
-            if sector_target:
+            if sector_target and sector_target.startswith("sina:") and board_kind == "industry":
+                if request.get("at") is not None or request.get("asOf") is not None:
+                    raise MarketError("invalid_input", "新浪行业成份仅支持当前快照")
+                from .sina_industry import members
+                note = sector_target[5:]
+                entries = await members(self.market.egress, note)
+            elif sector_target:
                 res = await self.market.board.sector_constituents(sector_target, board_kind=board_kind)
                 entries = res.get("constituents") or []
                 note = res.get("sectorName") or sector_target

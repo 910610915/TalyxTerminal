@@ -1,6 +1,7 @@
 import { TxButton } from "@talyx/sdk";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type Dispatch, type SetStateAction } from "react";
 import { createLayoutSyncDispatcher, type SyncableBinding } from "@talyx/sdk";
+import {revise,visibleMarks,type History,type Action} from "./sketches";
 import { MinuteChart } from "./MinuteChart";
 import type { Period } from "./periods";
 import { move, type Layout, type Zone } from "./layout";
@@ -21,6 +22,7 @@ function zone(e: DragEvent): Zone {
 }
 
 export function Sheets({ tree, snap, change, edit, views, update, focus, onPeriod }: Props) {
+  const undo = useRef(new Map<string, History>());
   const [drag, setDrag] = useState("");
   const sync = syncOptions(views);
   const options = useRef(sync);
@@ -55,6 +57,18 @@ export function Sheets({ tree, snap, change, edit, views, update, focus, onPerio
     }
     const id = node.active, s = views.single ? views.symbol : id, stock = snap.config.stocks[s];
     if (!stock) return <div/>;
+    const first=snap.charts[s]?.[0]?.[0];
+    const day=first ? Math.floor((first+28800000)/86400000) : 0;
+    const book=views.drawings[s];
+    const items=book?.day===day ? book.items : [];
+    const key=s+":"+day;
+    const history=undo.current.get(key)??{past:[],future:[]};
+    function dispatch(action:Action) {
+      const next=revise(items,history,id,action);
+      if(!day || !next) return;
+      undo.current.set(key,{past:next.past,future:next.future});
+      update(v=>({...v,drawings:{...v.drawings,[s]:{day,items:next.items}}}));
+    }
     return <section className="mn-pane" data-focused={!views.single && views.symbol === s}
       onPointerDownCapture={() => {
         if (!views.single && views.symbol !== s) update(v => ({...v, symbol:s}));
@@ -72,7 +86,8 @@ export function Sheets({ tree, snap, change, edit, views, update, focus, onPerio
           {snap.config.stocks[id]?.name} <small>{id.slice(0,6)}</small>
         </TxButton>)}
       </div>}
-      <MinuteChart key={id + s} id={id} link={link} symbol={s} stock={stock} quote={snap.quotes[s]} rows={snap.charts[s]}
+      <MinuteChart key={id + s + ":" + day}
+        drawing={views.single ? {marks:visibleMarks(items,id),history,sync:views.syncDrawings,dispatch} : undefined} id={id} link={link} symbol={s} stock={stock} quote={snap.quotes[s]} rows={snap.charts[s]}
         period={periodOf(views,id)} onPeriod={period => onPeriod(id,period)}
         missing={snap.missing.includes(s)} stale={stale(snap, s)} edit={() => edit(s)} />
       {drag && over?.s === s && <div className={"mn-target " + over.side}>{over.side === "center" ? "合并标签" : "分屏"}</div>}

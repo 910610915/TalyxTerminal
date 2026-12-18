@@ -165,6 +165,10 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
               <TxSwitch label={label} checked={syncOptions(views)[key]} onCheckedChange={checked => sync(key,checked)}/>
               <small>{hint}</small>
             </div>)}
+            {views.single && <div>
+              <TxSwitch label="同步画线" checked={views.syncDrawings} onCheckedChange={checked=>setViews(v=>({...v,syncDrawings:checked}))}/>
+              <small>新画线同步到同一股票的各周期。选中已有画线，可单独设置同步。</small>
+            </div>}
           </TxPopover>
         </>}
       </div>

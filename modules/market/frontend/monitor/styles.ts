@@ -166,4 +166,9 @@ export const styles = `
   .mn-stock { padding:0 5px; gap:5px }
   .mn-main > aside > .mn-hint { display:none }
 }
+.tx-popover.mn-sketch{width:min(268px,90vw);padding:12px;display:grid;gap:10px;max-height:min(380px,80vh);overflow:auto}
+.mn-sketch>div{display:flex;gap:5px;flex-wrap:wrap;border-top:1px solid var(--tx-line);padding-top:8px}
+.mn-sketch small{color:var(--tx-text-2)}
+.mn-plot:focus{outline:none}
+.mn .mn-periods .mn-draw{order:-1;flex:none;display:flex}
 `;

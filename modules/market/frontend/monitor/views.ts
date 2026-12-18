@@ -4,7 +4,11 @@ import { periods, type Period } from "./periods";
 
 export type LayoutSyncOptions = SharedSync & { symbol: boolean; interval: boolean };
 
+import {validBook,type Book} from "./sketches";
+
 export type Views = {
+  syncDrawings:boolean;
+  drawings:Record<string,Book>;
   single: boolean;
   symbol: string;
   count: number;
@@ -36,6 +40,8 @@ export function restoreViews(tree: Layout, saved?: Views): Views {
     if (period !== undefined && periods.includes(period)) byStock[s] = period;
   }
   return {
+    syncDrawings:saved?.syncDrawings!==false,
+    drawings:Object.fromEntries(Object.entries(saved?.drawings??{}).filter(([s,d])=>symbols.includes(s)&&validBook(d))),
     single: !!symbol && saved?.single === true, symbol, byStock, slots,
     count: saved && [2, 4, 6].includes(saved.count) ? saved.count : 4,
     ratios: saved?.ratios ?? {},

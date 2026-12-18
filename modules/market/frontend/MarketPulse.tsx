@@ -25,20 +25,20 @@ function ChangeChart({rows,selected,onSelect}:{rows:Row[];selected:string;onSele
     <strong data-tone={tone(row.percent)}>{pct(row.percent)}</strong></TxButton>)}</div>;
 }
 
-function Members({ctx,name}:{ctx:ModuleContext;name:string}) {
+function Members({ctx,name,sina}:{ctx:ModuleContext;name:string;sina:boolean}) {
   const [result,setResult]=useState<{rows:{name:string;code:string;change:number|null}[];error?:boolean}>();
   useEffect(()=>{
     let live=true;
-    createClient(ctx).read_research({data:"sectors",market:"CN",sector:name,limit:5}).then(page=>{
+    createClient(ctx).read_research({data:"sectors",market:"CN",sector:sina?"sina:"+name:name,limit:800}).then(page=>{
       const col=(key:string)=>page.columns.findIndex(c=>c.name===key);
       const rows=page.rows.map(r=>({name:String(r[col("name")]??""),code:String(r[col("code")]??""),change:r[col("pct")]}))
         .filter(r=>r.name).map(r=>({...r,change:typeof r.change==="number"?r.change:null}));
       if(live)setResult({rows});
     }).catch(()=>{if(live)setResult({rows:[],error:true});});
     return ()=>{live=false;};
-  },[ctx,name]);
-  return <><h4>相关标的 <small>{name}</small></h4>{result?.rows.map(r=><div className="mp-line" key={r.code}><span>{r.name} <small>{r.code}</small></span><b data-tone={tone(r.change)}>{pct(r.change)}</b></div>)}
-    {!result?.rows.length && <p className="mp-muted">{!result?"正在读取成份股…":result.error?"行业成份股接口暂不可用":"数据源暂未返回该行业的成份股"}</p>}</>;
+  },[ctx,name,sina]);
+  return <><h4>相关标的 <small>{name}{result?.rows.length?" · "+result.rows.length+" 只":""}</small></h4><div className="mp-members">{result?.rows.map(r=><div className="mp-line" key={r.code}><span>{r.name} <small>{r.code}</small></span><b data-tone={tone(r.change)}>{pct(r.change)}</b></div>)}
+    </div>{!result?.rows.length && <p className="mp-muted">{!result?"正在读取成份股…":result.error?"行业成份股接口暂不可用":"数据源暂未返回该行业的成份股"}</p>}</>;
 }
 
 function Today({ctx,sectors}:{ctx:ModuleContext;sectors:Section}) {
@@ -59,7 +59,7 @@ function Today({ctx,sectors}:{ctx:ModuleContext;sectors:Section}) {
       <div><small>榜内涨跌幅区间</small><small>中位数 {pct(middle)}</small></div>
       <i><u style={{left:position(middle)+"%"}}/><b style={{left:position(row.percent!)+"%"}}/></i>
       <div><small>{pct(low)}</small><small>{pct(high)}</small></div>
-    </div><div className="mp-divider"/><Members key={row.title} ctx={ctx} name={row.title}/>
+    </div><div className="mp-divider"/><Members key={sectors.source+row.title+sectors.asAt} ctx={ctx} name={row.title} sina={sectors.source.includes("新浪")}/>
     <small className="mp-source">{sectors.source}{sectors.asAt ? " · "+moment(sectors.asAt) : ""}</small></section>
     <section className="mp-panel"><div className="mp-kicker">横向比较</div><h3>领先行业涨跌幅</h3>
     <ChangeChart rows={rows} selected={row.title} onSelect={setPicked}/></section></div>;

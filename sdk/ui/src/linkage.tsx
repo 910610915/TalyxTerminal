@@ -207,6 +207,7 @@ export * as Platform from "./platform";
 export * from "./ui/index";
 export { createLayoutSyncDispatcher, type SyncableBinding, type LayoutSyncOptions } from "./layoutSync";
 
+export * from "./drawingBridge";
 export * from "./workspaceContext";
 export * from "./i18n";
 /** Generic JSON and render fault values shared with the shell. */

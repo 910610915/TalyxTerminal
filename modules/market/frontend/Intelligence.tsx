@@ -15,6 +15,7 @@ const groups: Record<string, string> = {sectors:"行业涨幅榜", hot:"热门�
   filings:"公司公告", news:"关联新闻", intraday:"分时主力资金", daily:"历史主力净流入",
   fy_up:"涨停池", fy_burst:"炸板池", fy_reasons:"异动解读 · 线索待核实", fy_indices:"行业概念",
   fy_hot:"日热榜", fy_hour:"小时热榜", fy_surge:"小时飙升榜"};
+import {insightLayout} from "./insightLayout";
 const css = `
 .mi {color:var(--tx-text);font:inherit;min-width:0}
 .mi-board {height:100%;overflow:auto}
@@ -179,7 +180,7 @@ export function IntelligencePanel({ctx, initial, onChange}: {ctx:ModuleContext; 
   const extra=sections.filter(s=>s.kind.startsWith("fy_") && s.kind!=="fy_status");
   const fyStatus=sections.find(s=>s.kind==="fy_status");
   const stocks=[...(buyers?.rows??[]),...(sections.find(s=>s.kind==="hot")?.rows??[]),...extra.flatMap(s=>s.rows)];
-  return <div className="mi mi-board"><style>{css+intelligenceBoardStyles+fundingStyles}</style><div className="mi-toolbar">
+  return <div className="mi mi-board"><style>{css+intelligenceBoardStyles+fundingStyles+insightLayout}</style><div className="mi-toolbar">
     <TxTabs label="信息差" value={tab} onChange={selectTab} options={tabs.map(value=>({value,label:value}))}/></div>
     <main className={tab===tabs[0]?"mi-content mp-content":"mi-content mf-content"}>{tab===tabs[3] ? <>
       <FeedHeading title="资金跟踪"/>
@@ -199,7 +200,8 @@ export function IntelligencePanel({ctx, initial, onChange}: {ctx:ModuleContext; 
       {extra.length>0 && (tab===tabs[0] || tab===tabs[1]) && <div className="fy-tabs">
         {extra.filter(s=>(tab===tabs[0]?["fy_indices","fy_up","fy_burst"]:["fy_hour","fy_hot","fy_surge","fy_reasons"]).includes(s.kind)).map(s=>
           <details key={s.kind}>
-            <summary>{groups[s.kind]} · {s.rows.length}</summary>
+            <summary><span>{groups[s.kind]}</span><strong>{s.rows.length}</strong>
+              <small>{s.kind==="fy_indices"?"板块":s.kind==="fy_reasons"?"条线索":"只股票"}</small></summary>
             {s.kind==="fy_indices"?<SectorList section={s}/>:<Section section={s} compact onStock={code=>{setTab(tabs[1]);setDetail(code);}}/>}
           </details>)}
       </div>}

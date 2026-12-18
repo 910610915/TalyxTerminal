@@ -581,9 +581,8 @@ class Intelligence:
                     raise ValueError("empty ranking")
             except Exception as ranking_error:
                 if sector:
-                    raw = await self.egress.bytes("新浪行业行情","https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php",timeout=8)
-                    records = json.loads(raw.decode("gb18030").split("=",1)[1].strip().rstrip(";"))
-                    ranks = [line.split(",") for line in records.values()]
+                    from .sina_industry import catalog
+                    ranks = await catalog(self.egress)
                     return [item(x[1],percent=num(x[5]),detail="新浪行业行情 · "+x[2]+" 只成份股",provider="新浪行业行情")
                             for x in sorted(ranks,key=lambda a:float(a[5]),reverse=True)[:20]]
                 # A bounded fallback avoids issuing thousands of requests. Mark its narrower universe.

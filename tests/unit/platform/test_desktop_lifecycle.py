@@ -17,12 +17,77 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 from host.desktop import app as desktop_app
 from host.desktop import install as desktop_install
 from host.updates import Updates, current_version, release
+
+
+def test_exit_skips_pywebview_reply_after_window_destroy(monkeypatch, tmp_path):
+    from webview import util
+
+    desktop = desktop_app.Desktop("http://127.0.0.1:8751/", data_root=tmp_path)
+    calls = []
+    window = SimpleNamespace(
+        events=MagicMock(), get_current_url=lambda: desktop.ui_url, _functions={},
+        evaluate_js=calls.append, destroy=lambda: calls.append("destroy"),
+    )
+    monkeypatch.setattr(desktop_app.webview, "create_window", lambda *a, **kw: window)
+    state = desktop.open_window()
+    state.ready = state.listening = True
+    api = desktop_app.WindowAPI(desktop, state)
+
+    # Run the actual pywebview reply path synchronously, forcing teardown to win the race.
+    monkeypatch.setattr(util, "Thread", lambda target: SimpleNamespace(start=target))
+    window._js_api = api
+    desktop.pending_exit = {"requestId": "cancel", "deliveredTo": state.id}
+    util.js_bridge_call(window, "cancel_exit", ["cancel"], "a")
+    assert len(calls) == 1 and "cancel_exit" in calls[0]
+    calls.clear()
+
+    def confirm(request_id):
+        api.confirm_exit(request_id)
+        desktop.exit_thread.join(timeout=3)
+
+    window._functions["confirm_exit"] = confirm
+    desktop.pending_exit = {"requestId": "quit", "deliveredTo": state.id}
+    util.js_bridge_call(window, "confirm_exit", ["quit"], "b")
+    state.js("late event")
+    assert calls == ["destroy"]
+
+
+def test_shutdown_drains_running_script_before_destroy(monkeypatch, tmp_path):
+    desktop = desktop_app.Desktop("http://127.0.0.1:8751/", data_root=tmp_path)
+    entered, release, stopping = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def evaluate(script):
+        entered.set()
+        release.wait(timeout=3)
+        calls.append(script)
+        return 42
+
+    window = SimpleNamespace(events=MagicMock(), evaluate_js=evaluate, destroy=lambda: calls.append("destroy"))
+    monkeypatch.setattr(desktop_app.webview, "create_window", lambda *a, **kw: window)
+    desktop.open_window()
+    desktop.tray = SimpleNamespace(stop=stopping.set)
+    worker = threading.Thread(target=lambda: calls.append(window.evaluate_js("in flight")))
+    worker.start()
+    assert entered.wait(timeout=2)
+    shutdown = threading.Thread(target=desktop.stop_interface)
+    shutdown.start()
+    try:
+        assert stopping.wait(timeout=2)
+        assert not calls
+    finally:
+        release.set()
+        worker.join(timeout=3)
+        shutdown.join(timeout=3)
+    assert calls.index("in flight") < calls.index("destroy")
+    assert 42 in calls
 
 
 def test_desktop_confirmed_exit_and_finally_wait_before_job_close(monkeypatch, tmp_path):
@@ -718,6 +783,9 @@ def test_desktop_layout_scale_preloads_zoom_disables_zoom_control_and_validates_
                 Invoke=lambda fn: fn(),
             )
             self.url = "http://127.0.0.1:8761/"
+
+        def evaluate_js(self, script):
+            return None
 
         def load_url(self, target):
             events.append(("load_url", target, control.CoreWebView2.Settings.IsZoomControlEnabled, control.ZoomFactor))

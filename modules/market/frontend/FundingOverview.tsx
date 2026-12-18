@@ -22,6 +22,11 @@ function Rank({section, onStock}: {section:IntelligenceSection; onStock:(code:st
   const date = rows[0]?.at;
   return <section className="mf-card fund-rank"><h2>{financing ? "融资净买入榜" : "主力净流入榜"}</h2>
     <small>{section.source} · {date ? "交易日 "+day(date) : section.asAt ? "采集于 "+moment(section.asAt) : "尚无快照"}</small>
+    {rows.length>0 && <div className="fund-total">
+      <div><small>榜内净流入合计 · {rows.length} 只</small><strong data-tone="pos">{money(rows.reduce((sum,r)=>sum+r.amount!,0))}</strong></div>
+      <div aria-label="榜单前十名金额对比">{rows.slice(0,10).map(r=><i key={r.symbol} title={r.title+" "+money(r.amount)}
+        style={{height:100*r.amount!/peak+"%"}}/>)}</div>
+    </div>}
     {section.note && <p role="status">{section.note}{rows.length ? " · 显示缓存" : ""}</p>}
     {rows.slice(0,expanded ? rows.length : 5).map((r,i)=><TxButton variant="quiet" type="button" className="fund-stock" key={r.symbol} onClick={()=>onStock(r.symbol!,r.title)}>
       <small>{i+1}</small><span><strong>{r.title}</strong><small>{r.symbol}</small></span>

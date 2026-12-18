@@ -1,3 +1,5 @@
+import { provideSketches } from "@talyx/sdk";
+import { bindSketches } from "./monitorDrawings";
 import { t } from "./i18n";
 /* Chart's frontend entry: the panel (one TradingView layout of up to 8 charts) and the workspace Save hook.
    A panel's saved state is its layout and the revision of each chart; the charts themselves live in the backend. */
@@ -281,6 +283,7 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
 }
 
 export async function activate(ctx: ModuleContext): Promise<void> {
+  ctx.onDispose(provideSketches(host => bindSketches(host)));
   ctx.views.provide("layer_chart", (element, view) => {
     element.style.height = "100%";
     const root = createRoot(element);

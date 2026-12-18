@@ -60,11 +60,17 @@ export function BuyersBoard({section:s,onStock}: {section:Section;onStock:(s:str
     <div className="mf-filters">{groups.map((g,i)=><TxButton variant="quiet" type="button" aria-pressed={filter===i} key={g.name} onClick={()=>setFilter(i)}>
       <span>{g.name}</span><b>{g.rows.length}<small> 只</small></b><i style={{width:100*g.rows.length/Math.max(1,s.rows.length)+"%"}}/></TxButton>)}</div>
     <div className="mf-buy-grid"><section className="mf-card mf-focus"><small>{s.source.includes("样本")?"热门股样本":"当前上榜股票"}</small><h2>资金动向聚合</h2>
-      <div className="mi-leaders mf-cluster">{measured.slice(0,5).map(r=><TxButton variant="quiet" type="button" key={r.symbol??r.title} disabled={!r.symbol} onClick={()=>onStock(r.symbol!)}
-        style={{flexGrow:Math.sqrt(Math.abs(r.amount!)/peak)+.7}}><span className="mf-bubble" style={{width:(62+36*Math.sqrt(Math.abs(r.amount!)/peak))+"%"}} data-tone={tone(r.amount)}><strong>{r.title}</strong></span><b data-tone={tone(r.amount)}>{money(r.amount)}</b></TxButton>)}</div>
+      <div className="mf-capital">{measured.slice(0,5).map((r,i)=><TxButton variant="quiet" type="button" key={r.symbol??r.title}
+        disabled={!r.symbol} onClick={()=>onStock(r.symbol!)}>
+        <small>{String(i+1).padStart(2,"0")}</small><strong>{r.title}</strong>
+        <i><u data-tone={tone(r.amount)} style={{width:100*Math.abs(r.amount!)/peak+"%"}}/></i>
+        <b data-tone={tone(r.amount)}>{money(r.amount)}</b></TxButton>)}</div>
       {!measured.length && <p className="mf-muted">当前筛选暂无资金记录</p>}</section>
       <section className="mf-card"><small>按当前筛选统计</small><h2>净流入集中度</h2>
-      <div className="mf-number">{total?(top/total*100).toFixed(1)+"%":"—"}</div><div className="mf-meter"><i style={{width:(total?100*top/total:0)+"%"}}/></div>
+      <div className="mf-distribution"><div className="mf-ring" style={{background:"conic-gradient(var(--tx-ember) "+(total?100*top/total:0)+"%, var(--tx-line) 0)"}}>
+        <b>{total?(top/total*100).toFixed(1)+"%":"—"}<small>前三占比</small></b></div>
+        <div className="mf-legend">{inflows.slice(0,3).map(r=><div key={r.symbol??r.title}><span>{r.title}</span>
+          <b>{(100*r.amount!/total).toFixed(1)}%</b></div>)}</div></div>
       <p>净流入前三只合计 <b>{total?money(top):"—"}</b>，当前筛选中 {inflows.length} 只净流入股票合计 <b>{total?money(total):"—"}</b>。</p></section></div>
     <section className="mf-card"><small>{groups[filter].name}</small><h2>{s.source.includes("样本")?"热门股样本资金明细":"上榜股票资金明细"}</h2>
       <div className="mi-rank-row mi-legend"><span>排名</span><span>股票</span><span>主力净流入</span><span>涨跌幅</span></div>
@@ -81,9 +87,10 @@ export function NewsBoard({sections,onStock}: {sections:Section[];onStock:(s:str
   const [ticker,setTicker]=useState("");
   const [invalid,setInvalid]=useState(false);
   const topics=trends?.rows??[];
+  const peak=Math.max(1,...topics.map(r=>r.score??0));
   const active=topics.find(r=>r.title===selected)??topics[0];
   const stories=[...(news?.rows??[])].sort((a,b)=>(b.at??0)-(a.at??0));
-  return <div className="mf-page"><FeedHeading title="全网聊什么" meta={trends && source(trends)}/>
+  return <div className="mf-page mf-reader"><FeedHeading title="全网聊什么" meta={trends && source(trends)}/>
     <form className="mi-query22" onSubmit={e=>{e.preventDefault();let c=ticker.trim().toUpperCase();
       if (/^[0-9]{6}$/.test(c)) c+=/^(92|4|8)/.test(c)?".BJ":/^[569]/.test(c)?".SH":".SZ";
       if(!/^[0-9]{6}\.(SH|SZ|BJ)$/.test(c)){setInvalid(true);return;}
@@ -94,12 +101,18 @@ export function NewsBoard({sections,onStock}: {sections:Section[];onStock:(s:str
     </form>
     {trends && <section className="mf-card mf-focus mf-topics"><small>{trends.source}</small><h2>热议话题</h2>
       {trends.note && <p className="mi-notice">{trends.note}{topics.length?" · 显示已缓存记录":""}</p>}
-      <div className="mf-orbit">{topics.map((r,i)=><TxButton variant="quiet" type="button" aria-pressed={active===r} key={r.url??r.title} onClick={()=>setSelected(r.title)}><small>热搜 {i+1}</small><span>{r.title}</span></TxButton>)}</div>
-      {active?<div className="mf-topic-detail"><div><small>当前话题</small><h2>{active.title}</h2>{active.detail && <p>{active.detail}</p>}
-      {active.url && <a href={active.url} target="_blank" rel="noopener noreferrer">查看话题原文 ↗</a>}</div><div><small>来源热度</small><strong>{active.score?.toLocaleString("zh-CN")??"—"}</strong></div></div>:<p>暂无财经相关热搜</p>}</section>}
+      <div className="mf-heat">{topics.map((r,i)=><TxButton variant="quiet" type="button" aria-pressed={active===r}
+          key={r.url??r.title} onClick={()=>setSelected(r.title)}>
+          <b>{String(i+1).padStart(2,"0")}</b><span>{r.title}</span>
+          <small>{r.score==null?"—":r.score>=10000?(r.score/10000).toFixed(1)+"万":r.score.toLocaleString("zh-CN")}</small>
+          <i aria-hidden="true"><u style={{width:100*Math.max(0,r.score??0)/peak+"%"}}/></i>
+        </TxButton>)}</div>
+      {active?<div className="mf-topic-detail"><small>来源热度 · {active.score?.toLocaleString("zh-CN")??"—"}</small>
+        <h3>{active.title}</h3>{active.detail && <p>{active.detail}</p>}
+        {active.url && <a href={active.url} target="_blank" rel="noopener noreferrer">查看话题原文 ↗</a>}</div>:<p>暂无财经相关热搜</p>}</section>}
     {policy && <EventList section={policy} heading="政策动态"/>}
     <div className="mf-news-grid">{news && <Block section={news} title="财经快讯时间线"><More rows={stories} limit={8} render={r=>
-    <article className="mi-story" key={r.url??r.title}><span className="mi-time">{r.at?moment(r.at):"时间未提供"}</span>
+    <article className="mi-story" key={r.url??r.title}><time className="mi-time" title={r.at?moment(r.at):undefined}>{r.at?new Date(r.at+28800000).toISOString().slice(5,16).replace("T"," "):"时间未提供"}</time>
       <strong><Entry r={r}/></strong>{r.detail && <p>{r.detail}</p>}</article>}/></Block>}
       {hot && <Block section={hot} title="个股关注榜"><More rows={hot.rows} limit={6} render={(r,i)=><div className="mi-topic" key={r.symbol??r.title}>
         <small>{String(i+1).padStart(2,"0")}</small><div><Entry r={r} onStock={onStock}/><small className="mi-code">{r.symbol}{r.score!=null?" · 热度 "+r.score.toLocaleString("zh-CN"):""}</small>

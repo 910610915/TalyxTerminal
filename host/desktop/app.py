@@ -353,9 +353,42 @@ class WindowState:
         self.frame = None
         self.listening = False
         self.js_lock = threading.Lock()
+        self._scripts = threading.Condition()
+        self._closing = False
+        self._active_scripts = 0
         self._maximized_lock = threading.Lock()
         self._pending_maximized: bool | None = None
         self._maximized_dispatching = False
+
+    def guard_scripts(self):
+        # pywebview itself invokes window.evaluate_js to return API results (even confirm_exit).
+        # Guard this window only, including calls that bypass WindowState.js.
+        evaluate = self.window.evaluate_js
+
+        def guarded(*args, **kwargs):
+            with self._scripts:
+                if self._closing:
+                    return None
+                self._active_scripts += 1
+            try:
+                return evaluate(*args, **kwargs)
+            finally:
+                with self._scripts:
+                    self._active_scripts -= 1
+                    if not self._active_scripts:
+                        self._scripts.notify_all()
+
+        self.window.evaluate_js = guarded
+
+    def stop_scripts(self):
+        with self._scripts:
+            self._closing = True
+            self.ready = self.listening = False
+
+    def drain_scripts(self, deadline):
+        with self._scripts:
+            if not self._scripts.wait_for(lambda: not self._active_scripts, timeout=max(0, deadline - time.monotonic())):
+                log.warning("Timed out waiting for WebView scripts during desktop quit")
 
     def js(self, script):
         with self.js_lock:
@@ -577,6 +610,8 @@ class Desktop:
             self.last_active = state.id
 
     def open_window(self, workspace_id=None):
+        if self.quitting:
+            return None
         for state in self.windows.copy():
             if workspace_id is not None and state.ready:
                 identities = state.js(
@@ -584,7 +619,9 @@ class Desktop:
                     "...Array.from(document.querySelectorAll('iframe[data-workspace-id]'),"
                     " f=>f.dataset.workspaceId)]"
                 )
-                if workspace_id in identities:
+                if self.quitting:
+                    return None
+                if identities and workspace_id in identities:
                     self.bring_to_front(state)
                     state.js(
                         "window.dispatchEvent(new CustomEvent('talyx-desktop-workspace',{detail:"
@@ -608,6 +645,7 @@ class Desktop:
             background_color=self.background_color,
             hidden=self.start_in_tray and not self.windows,
         )
+        state.guard_scripts()
         self.windows.append(state)
 
         def before_load():
@@ -676,7 +714,7 @@ class Desktop:
             state.notify_maximized(False)
 
         def closed():
-            state.ready = False
+            state.stop_scripts()
             self.windows.remove(state)
 
         def on_minimized():
@@ -832,10 +870,16 @@ class Desktop:
             traceback.print_exc()
 
     def stop_interface(self):
+        states = self.windows.copy()
+        for state in states:
+            state.stop_scripts()
         if self.tray is not None:
             with contextlib.suppress(OSError, RuntimeError):
                 self.tray.stop()
-        for state in self.windows.copy():
+        # The exit worker (never the UI thread) shares one timeout across all windows.
+        deadline = time.monotonic() + 1.0
+        for state in states:
+            state.drain_scripts(deadline)
             with contextlib.suppress(KeyError, OSError, RuntimeError):
                 state.window.destroy()
 
