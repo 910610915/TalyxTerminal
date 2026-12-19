@@ -730,6 +730,8 @@ class Alerts:
         self._pending_meta: dict[str, tuple[dict, dict]] = {}
         self._watchlist_failures: dict[str, dict[str, str]] = {}
         watchlists.changed.append(self.watchlist_changed)
+        if hasattr(watchlists, "snapshot_received"):
+            watchlists.snapshot_received.append(self.reconcile_watchlists)
         store.prune_fired(now_ms() - KEEP_FIRED_MS)
 
     # ── records ──
@@ -981,8 +983,22 @@ class Alerts:
     def workspace_opened(self, workspace: str) -> None:
         self.open.add(workspace)
         self._ensure_health_loop()
+        self.reconcile_watchlists(workspace)
         for alert in self.all(workspace):
             self.follow(workspace, alert)
+
+    def reconcile_watchlists(self, workspace: str | None = None) -> None:
+        """Pause active watchlist alerts whose global watchlist was deleted while the workspace was closed."""
+        if not getattr(self.watchlists, "snapshot_ready", False):
+            return
+        targets = [workspace] if workspace is not None else list(self.open)
+        present = {item["id"] for item in self.watchlists.all()}
+        for ws in targets:
+            for alert in self.all(ws):
+                if alert["target"]["kind"] == "watchlist" and alert["state"] == "active":
+                    if alert["target"]["watchlistId"] not in present:
+                        self.stop(alert["id"])
+                        self.pause(ws, alert["id"], "watchlist_deleted", t("The watchlist was deleted"))
 
     def _ensure_health_loop(self) -> None:
         if self.health_interval <= 0:
@@ -1239,7 +1255,10 @@ class Alerts:
             raise
         except ContractError as error:
             self.stop(alert_id)
-            self.pause(workspace, alert_id, error.code, error.message)
+            if alert["target"]["kind"] == "watchlist" and error.code == "not_found":
+                self.pause(workspace, alert_id, "watchlist_deleted", t("The watchlist was deleted"))
+            else:
+                self.pause(workspace, alert_id, error.code, error.message)
         except Exception as error:  # noqa: BLE001 -- unexpected failures must pause the alert cleanly
             LOG.exception("Alert %s failed to start", alert_id)
             self.stop(alert_id)
@@ -1346,26 +1365,29 @@ class Alerts:
         alert = self.records[alert_id][1]
         self.put(workspace, {**alert, "state": "expired", "revision": alert["revision"] + 1, "source": None})
 
-    def watchlist_changed(self, workspace: str, watchlist_id: str) -> None:
-        """Members came or went (or the list is gone): its alerts follow at once."""
-        for alert in self.all(workspace):
-            if alert["target"]["kind"] == "watchlist" and alert["target"]["watchlistId"] == watchlist_id \
-                    and alert["state"] == "active":
-                if not any(item["id"] == watchlist_id for item in self.watchlists.all(workspace)):
-                    self.stop(alert["id"])
-                    self.pause(workspace, alert["id"], "watchlist_deleted", t("The watchlist was deleted"))
-                elif alert["id"] in self.running or alert["id"] in self.starting:
-                    prev = self.starting.pop(alert["id"], None)
-                    if prev is not None:
-                        prev.cancel()
+    def watchlist_changed(self, workspace: str | None, watchlist_id: str) -> None:
+        """Global watchlist members came or went (or the list is gone): every open workspace's alerts follow at once."""
+        targets = list(self.open) if workspace is None else list(self.open | {workspace})
+        exists = any(item["id"] == watchlist_id for item in self.watchlists.all())
+        for ws in targets:
+            for alert in self.all(ws):
+                if alert["target"]["kind"] == "watchlist" and alert["target"]["watchlistId"] == watchlist_id \
+                        and alert["state"] == "active":
+                    if not exists:
+                        self.stop(alert["id"])
+                        self.pause(ws, alert["id"], "watchlist_deleted", t("The watchlist was deleted"))
+                    elif alert["id"] in self.running or alert["id"] in self.starting:
+                        prev = self.starting.pop(alert["id"], None)
+                        if prev is not None:
+                            prev.cancel()
 
-                    async def _restart(prev_task=prev, ws=workspace, current_alert=alert):
-                        if prev_task is not None:
-                            await asyncio.gather(prev_task, return_exceptions=True)
-                        if self.starting.get(current_alert["id"]) is asyncio.current_task():
-                            await self.start(ws, current_alert, False)
+                        async def _restart(prev_task=prev, target_ws=ws, current_alert=alert):
+                            if prev_task is not None:
+                                await asyncio.gather(prev_task, return_exceptions=True)
+                            if self.starting.get(current_alert["id"]) is asyncio.current_task():
+                                await self.start(target_ws, current_alert, False)
 
-                    self.starting[alert["id"]] = asyncio.ensure_future(_restart())
+                        self.starting[alert["id"]] = asyncio.ensure_future(_restart())
 
     def pin(self, spec: dict) -> dict[str, str]:
         """The digest of every indicator the conditions use; its code is kept."""

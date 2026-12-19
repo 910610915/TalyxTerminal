@@ -178,8 +178,10 @@ def _build_trades_only(
     default_side = "inferred" if params.is_cn else "exchange"
     if not ptr_sig or len(opens) == 0:
         return [], default_side, None
+    read_lo = int(opens[0])
+    read_hi = int(closes[-1])
     trades = ms._read_trades_cached(
-        params.record, params.start_ns, params.end_ns, environment=params.environment, sig=ptr_sig
+        params.record, read_lo, read_hi, environment=params.environment, sig=ptr_sig
     )
     if not trades or len(trades.get("time", ())) == 0:
         return [], default_side, None
@@ -226,8 +228,10 @@ def _inspect_local_trades(
     ptr = ms.market.store.pointer(t_key)
     ptr_sig = ms._pointer_sig(t_key)
     spans = (ptr.get("spans") or []) if ptr else []
+    read_lo = int(opens[0])
+    read_hi = int(closes[-1])
     trades = (
-        ms._read_trades_cached(params.record, params.start_ns, params.end_ns, environment=params.environment, sig=ptr_sig)
+        ms._read_trades_cached(params.record, read_lo, read_hi, environment=params.environment, sig=ptr_sig)
         if ptr_sig else {}
     )
     t_times = np.asarray(trades.get("time", ()), dtype=np.int64) if trades else np.empty(0, dtype=np.int64)

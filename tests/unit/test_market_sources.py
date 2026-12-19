@@ -125,15 +125,16 @@ def test_ranking_of_us_daily_and_intraday_follows_keys_and_switches(tmp_path):
             await keys(market, "alpaca", {"keyId": "k", "secretKey": "s"})
             assert (first("1d"), first("1m"), first("5m")) == ("yfinance", "alpaca", "alpaca")
             await keys(market, "sharadar", {"apiKey": "k"})
-            assert (first("1d"), first("1m")) == ("yfinance", "alpaca")
+            assert (first("1d"), first("1m")) == ("sharadar", "alpaca")
             await market.admin.write({"operation": {"op": "disable", "source": "alpaca"}})
-            assert (first("1d"), first("1m")) == ("yfinance", "yfinance")
+            assert (first("1d"), first("1m")) == ("sharadar", "yfinance")
             await market.admin.configure("ib", {"port": 4002}, allow_secrets=False)
             for timeframe in ("1d", "1m", "1h"):
-                assert "ib" not in [sid for sid, _row in market.registry.rank(aapl, "bars", timeframe)]
+                ranked = [sid for sid, _row in market.registry.rank(aapl, "bars", timeframe)]
+                assert "ib" in ranked and ranked[0] != "ib"
             selection = (await market.admin.read({"view": "selection", "market": "US"}))["selection"]
             daily = next(item for item in selection if item["kind"] == "bars" and item["timeframes"] == "daily")
-            assert daily["source"]["sourceId"] == "yfinance" and "Deeper history" in daily["reason"]
+            assert daily["source"]["sourceId"] == "sharadar" and "Yahoo Finance" in daily["reason"]
         finally:
             await market.close()
     run(scenario())
@@ -359,6 +360,8 @@ def test_conformance_checks_pass_for_ib_databento_futu_and_catch_a_faulty_source
         await market.start(load_catalogs=False)
         try:
             await keys(market, "databento", {"apiKey": "test-key", "dataset": "XNAS.ITCH"})
+            await market.admin.configure("ib", {"port": 4001}, allow_secrets=False)
+            await market.admin.configure("futu", {"port": 11111}, allow_secrets=False)
             result = await market.admin.write({"operation": {"op": "test",
                                                              "sources": ["ib", "databento", "futu", "faulty"]}})
             tests = {item["source"]: item for item in result["tests"]}

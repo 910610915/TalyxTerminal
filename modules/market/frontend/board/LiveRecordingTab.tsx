@@ -1,4 +1,5 @@
-/* Market Data panel · Live recording tab: real-time trades & order-book capture with slash-pair search support. */
+/* Market Data panel · Live recording tab: real-time trades & order-book capture with MT5 real-trade verification,
+   TW exclusion, real rows/disk bytes/last data time, silent-stall warning, and gap count (no auto-prune switches). */
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ModuleContextProvider, TxButton, TxCheckbox, TxEmpty, TxIcon, TxIconButton,
@@ -10,10 +11,23 @@ import { t } from "../i18n";
 import { errorText, formatBytes, panelCall } from "../panel/data";
 import {
   buildRecordingSearchQueries, capabilitiesFor, capabilitiesForSymbol, datasetKindLabel,
-  instrumentToSymbol, marketLabel, marketOfVenue, mergeCapabilities, symbolVenueBadge,
-  type GetListsPayload, type InitialDownloadSymbol, type PickedList, type RecordingRow,
+  instrumentToSymbol, marketLabel, marketOfVenue, mergeCapabilities, normalizeMarketType, symbolVenueBadge,
+  type GetListsPayload, type InitialDownloadSymbol, type PickedList, type RecordCapability, type RecordingRow,
 } from "./dataPanelShared";
 import { num } from "./format";
+
+function formatLastDataTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(11, 19) || iso;
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm}:${ss}`;
+  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${hh}:${mm}`;
+}
 
 export function LiveRecordingTab({
   lists, recordings, disk, onRefresh,
@@ -31,10 +45,11 @@ export function LiveRecordingTab({
   const [recStreams, setRecStreams] = useState<{ trades: boolean; order_book: boolean }>({ trades: true, order_book: false });
   const [recBusy, setRecBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const [verifiedRecordKinds, setVerifiedRecordKinds] = useState<Record<string, RecordCapability[]>>({});
   const recSearchWrapRef = useRef<HTMLDivElement>(null);
   const searchReqIdRef = useRef(0);
 
-  // Search for Live Recording with normalized slash/hyphen fallback (e.g. "BTC/USDT" -> "BTCUSDT") and reqId guard.
+  // Search for Live Recording with slash/hyphen fallback, TW exclusion, and backend MT5 chartMode==1 verification.
   useEffect(() => {
     const queries = buildRecordingSearchQueries(recQuery);
     if (queries.length === 0) {
@@ -48,6 +63,7 @@ export function LiveRecordingTab({
         try {
           const seen = new Set<string>();
           const found: InitialDownloadSymbol[] = [];
+          const mt5Candidates: InitialDownloadSymbol[] = [];
           for (const q of queries) {
             if (searchReqIdRef.current !== seq) return;
             const page = await createClient(ctx)["instruments.search"]({ query: q, limit: 50 });
@@ -55,12 +71,40 @@ export function LiveRecordingTab({
             for (const row of page.results) {
               const sym = instrumentToSymbol(row.instrument as Instrument);
               if (seen.has(sym.instrumentId)) continue;
+              // Never allow TW equities into live recording.
+              if (sym.market === "tw" || (sym.venue ?? "").toUpperCase() === "TW") continue;
+              if (sym.market === "mt5" || (sym.venue ?? "").toLowerCase().startsWith("mt5:")) {
+                seen.add(sym.instrumentId);
+                mt5Candidates.push(sym);
+                continue;
+              }
               if (capabilitiesForSymbol(lists, sym).recordKinds.length > 0) {
                 seen.add(sym.instrumentId);
                 found.push(sym);
               }
             }
-            if (found.length > 0) break;
+            if (found.length > 0 || mt5Candidates.length > 0) break;
+          }
+          // Verify MT5 candidates against backend capabilities so real-trade exchange symbols pass and FX CFDs are excluded.
+          if (mt5Candidates.length > 0) {
+            const capRes = await panelCall<{ bySymbol?: Record<string, { recordKinds: RecordCapability[] }> }>(
+              ctx,
+              "capabilities",
+              { symbols: mt5Candidates.map(c => c.instrumentId) },
+            );
+            if (searchReqIdRef.current !== seq) return;
+            const bySym = capRes.bySymbol ?? {};
+            const verifiedPatch: Record<string, RecordCapability[]> = {};
+            for (const cand of mt5Candidates) {
+              const rks = bySym[cand.instrumentId]?.recordKinds ?? [];
+              if (rks.length > 0) {
+                verifiedPatch[cand.instrumentId] = rks;
+                found.push(cand);
+              }
+            }
+            if (Object.keys(verifiedPatch).length > 0) {
+              setVerifiedRecordKinds(prev => ({ ...prev, ...verifiedPatch }));
+            }
           }
           if (searchReqIdRef.current === seq) {
             setRecHits(found);
@@ -91,16 +135,20 @@ export function LiveRecordingTab({
       if (w.count <= 0 || w.count > 50) return false;
       const probe: PickedList = {
         key: `wl:${w.id}`, label: w.name, count: w.count, market: w.market, kind: "watchlist",
-        id: w.id, symbols: w.symbols, venue: w.venue, marketType: w.marketType,
+        id: w.id, symbols: w.symbols, venue: w.venue, marketType: w.marketType, capabilities: w.capabilities,
       };
       return capabilitiesFor(lists, probe).recordKinds.length > 0;
     })
   ), [lists]);
 
-  const recCaps = useMemo(
-    () => recSymbols.length > 0 ? mergeCapabilities(recSymbols.map(s => capabilitiesForSymbol(lists, s))) : null,
-    [lists, recSymbols],
-  );
+  const recCaps = useMemo(() => {
+    if (recSymbols.length === 0) return null;
+    return mergeCapabilities(recSymbols.map(s => {
+      const verified = verifiedRecordKinds[s.instrumentId];
+      if (verified) return { downloadKinds: [], recordKinds: verified };
+      return capabilitiesForSymbol(lists, s);
+    }));
+  }, [lists, recSymbols, verifiedRecordKinds]);
   const canRecTrades = recCaps ? recCaps.recordKinds.some(r => r.id === "trades") : true;
   const canRecOrderBook = recCaps ? recCaps.recordKinds.some(r => r.id === "order_book") : true;
   const chosenRecKinds = useMemo(() => {
@@ -120,15 +168,14 @@ export function LiveRecordingTab({
     ));
   };
 
-  const importWatchlistToRecord = (wlId: string) => {
+  const importWatchlistToRecord = async (wlId: string) => {
     if (!wlId) return;
     const wl = smallRecordWatchlists.find(w => w.id === wlId);
     if (!wl) return;
     const members: InitialDownloadSymbol[] = (wl.items && wl.items.length > 0)
       ? wl.items.map(it => {
           const mkt = marketOfVenue(it.venue);
-          const rawMt = (it.marketType || "").toLowerCase();
-          const mt = rawMt === "swap" || rawMt === "perpetual" ? "swap" : rawMt === "spot" ? "spot" : undefined;
+          const mt = normalizeMarketType(it.marketType);
           return {
             instrumentId: it.instrumentId,
             symbol: it.symbol,
@@ -144,9 +191,41 @@ export function LiveRecordingTab({
           label: id,
           market: wl.market,
           venue: wl.venue,
-          marketType: wl.marketType,
+          marketType: normalizeMarketType(wl.marketType) ?? wl.marketType,
         }));
-    const recordable = members.filter(m => capabilitiesForSymbol(lists, m).recordKinds.length > 0);
+    const recordable: InitialDownloadSymbol[] = [];
+    const mt5Candidates: InitialDownloadSymbol[] = [];
+    for (const m of members) {
+      if (m.market === "tw" || (m.venue ?? "").toUpperCase() === "TW") continue;
+      if (m.market === "mt5" || (m.venue ?? "").toLowerCase().startsWith("mt5:")) {
+        mt5Candidates.push(m);
+      } else if (capabilitiesForSymbol(lists, m).recordKinds.length > 0) {
+        recordable.push(m);
+      }
+    }
+    if (mt5Candidates.length > 0) {
+      try {
+        const capRes = await panelCall<{ bySymbol?: Record<string, { recordKinds: RecordCapability[] }> }>(
+          ctx,
+          "capabilities",
+          { symbols: mt5Candidates.map(c => c.instrumentId) },
+        );
+        const bySym = capRes.bySymbol ?? {};
+        const verifiedPatch: Record<string, RecordCapability[]> = {};
+        for (const cand of mt5Candidates) {
+          const rks = bySym[cand.instrumentId]?.recordKinds ?? [];
+          if (rks.length > 0) {
+            verifiedPatch[cand.instrumentId] = rks;
+            recordable.push(cand);
+          }
+        }
+        if (Object.keys(verifiedPatch).length > 0) {
+          setVerifiedRecordKinds(prev => ({ ...prev, ...verifiedPatch }));
+        }
+      } catch (err) {
+        setProblem(errorText(err));
+      }
+    }
     setRecSymbols(prev => {
       const seen = new Set(prev.map(s => s.instrumentId));
       const merged = [...prev];
@@ -204,6 +283,27 @@ export function LiveRecordingTab({
     }
   };
 
+  const renderStatus = (rec: RecordingRow) => {
+    if (rec.error) {
+      return (
+        <span className="mkb-fixing" title={rec.error}>
+          {rec.active ? t("Reconnecting") : t("Failed")}
+        </span>
+      );
+    }
+    if (rec.stalled) {
+      return (
+        <span className="mkb-dp-rec-stall" title={t("No data received during trading hours")}>
+          {t("No data")}
+        </span>
+      );
+    }
+    if (rec.active && rec.marketOpen === false) {
+      return <span className="mkb-dp-rec-st">{t("Market closed")}</span>;
+    }
+    return <span className="mkb-dp-rec-st">{rec.active ? t("Recording") : t("Stopped")}</span>;
+  };
+
   return <div className="mkb-dp-rec-shell">
     <div className="mkb-dp-rec-bar">
       <div className="mkb-dp-rec-controls">
@@ -241,7 +341,7 @@ export function LiveRecordingTab({
             className="mkb-dp-rec-wl"
             aria-label={t("Import watchlist")}
             value=""
-            onChange={e => importWatchlistToRecord(e.target.value)}
+            onChange={e => void importWatchlistToRecord(e.target.value)}
           >
             <option value="">{t("Import watchlist…")}</option>
             {smallRecordWatchlists.map(w => (
@@ -334,6 +434,9 @@ export function LiveRecordingTab({
                 <TxTh>{t("Stream")}</TxTh>
                 <TxTh>{t("Status")}</TxTh>
                 <TxTh numeric>{t("Rows")}</TxTh>
+                <TxTh numeric>{t("Size")}</TxTh>
+                <TxTh numeric>{t("Last data")}</TxTh>
+                <TxTh numeric>{t("Gaps")}</TxTh>
                 <TxTh align="right">{t("Action")}</TxTh>
               </tr>
             </thead>
@@ -347,16 +450,11 @@ export function LiveRecordingTab({
                     </span>
                   </TxTd>
                   <TxTd>{datasetKindLabel(rec.kind, null)}</TxTd>
-                  <TxTd>
-                    {rec.error ? (
-                      <span className="mkb-fixing" title={rec.error}>
-                        {rec.active ? t("Reconnecting") : t("Failed")}
-                      </span>
-                    ) : (
-                      <span className="mkb-dp-rec-st">{rec.active ? t("Recording") : t("Stopped")}</span>
-                    )}
-                  </TxTd>
+                  <TxTd>{renderStatus(rec)}</TxTd>
                   <TxTd numeric>{num(rec.rows, 0)}</TxTd>
+                  <TxTd numeric>{rec.bytes ? formatBytes(rec.bytes) : "—"}</TxTd>
+                  <TxTd numeric title={rec.lastAt ?? undefined}>{formatLastDataTime(rec.lastAt)}</TxTd>
+                  <TxTd numeric className={rec.gaps ? "gap" : undefined}>{rec.gaps ? num(rec.gaps, 0) : "–"}</TxTd>
                   <TxTd align="right">
                     <TxButton size="sm" variant="quiet" onClick={() => void stopRecording(rec.id)}>
                       <span>{t("Stop")}</span>

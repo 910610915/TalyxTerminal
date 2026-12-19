@@ -1,4 +1,4 @@
-"""SQLite persistence for Market's workspace-scoped objects: watchlists, saved screens, and AI change records."""
+"""SQLite persistence for Market's watchlists (global), workspace-scoped saved screens, and AI change records."""
 
 from __future__ import annotations
 
@@ -19,8 +19,13 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+GLOBAL_WORKSPACE = ""
+WATCHLIST_REDIRECTS_KEY = "watchlist_id_redirects"
+WATCHLISTS_SEEDED_KEY = "watchlists_seeded"
+
+
 class WorkspaceStore:
-    """Thread-safe SQLite store for workspace-isolated watchlists, saved screens, meta flags, and change history."""
+    """Thread-safe SQLite store for global watchlists, workspace-isolated saved screens, meta flags, and change history."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -111,48 +116,84 @@ class WorkspaceStore:
                     (key, value),
                 )
 
-    # ── watchlists ──────────────────────────────────────────────────────────
+    # ── watchlists (global) ─────────────────────────────────────────────────
 
-    def list_watchlists(self, workspace: str) -> list[dict[str, Any]]:
+    def list_raw_watchlists(self) -> list[dict[str, Any]]:
+        """Raw watchlist rows including legacy ``workspace`` column (used by v6 -> v7 migration)."""
         with self._lock:
             rows = self.db.execute(
-                "SELECT id, name, revision, sections FROM watchlists WHERE workspace = ? ORDER BY position, rowid",
-                (workspace,),
+                "SELECT id, workspace, name, revision, sections, position FROM watchlists ORDER BY rowid"
+            ).fetchall()
+        return [
+            {
+                "id": row[0],
+                "workspace": row[1],
+                "name": row[2],
+                "revision": row[3],
+                "sections": json.loads(row[4]),
+                "position": row[5],
+            }
+            for row in rows
+        ]
+
+    def list_watchlists(self, workspace: str | None = None) -> list[dict[str, Any]]:
+        _ = workspace
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT id, name, revision, sections FROM watchlists ORDER BY position, rowid"
             ).fetchall()
         return [
             {"id": row[0], "name": row[1], "revision": row[2], "sections": json.loads(row[3])}
             for row in rows
         ]
 
-    def get_watchlist(self, workspace: str, watchlist_id: str) -> dict[str, Any] | None:
+    def get_watchlist(self, watchlist_id: str, legacy_watchlist_id: str | None = None) -> dict[str, Any] | None:
+        candidates = (
+            (legacy_watchlist_id, watchlist_id)
+            if legacy_watchlist_id is not None
+            else (watchlist_id,)
+        )
         with self._lock:
-            row = self.db.execute(
-                "SELECT id, name, revision, sections FROM watchlists WHERE id = ? AND workspace = ?",
-                (watchlist_id, workspace),
-            ).fetchone()
-        if row is None:
-            return None
-        return {"id": row[0], "name": row[1], "revision": row[2], "sections": json.loads(row[3])}
+            for target_id in candidates:
+                row = self.db.execute(
+                    "SELECT id, name, revision, sections FROM watchlists WHERE id = ?",
+                    (target_id,),
+                ).fetchone()
+                if row is not None:
+                    return {"id": row[0], "name": row[1], "revision": row[2], "sections": json.loads(row[3])}
+        return None
 
     def watchlist_exists(self, watchlist_id: str) -> bool:
         with self._lock:
             row = self.db.execute("SELECT 1 FROM watchlists WHERE id = ?", (watchlist_id,)).fetchone()
             return row is not None
 
-    def put_watchlist(self, workspace: str, value: dict[str, Any], *, position: int | None = None,
-                      call=None) -> dict[str, Any]:
+    def put_watchlist(
+        self,
+        value_or_workspace: dict[str, Any] | str,
+        value: dict[str, Any] | None = None,
+        *,
+        position: int | None = None,
+        call=None,
+    ) -> dict[str, Any]:
+        if isinstance(value_or_workspace, dict):
+            record = value_or_workspace
+            change_ws = GLOBAL_WORKSPACE
+        else:
+            assert value is not None
+            record = value
+            change_ws = value_or_workspace or GLOBAL_WORKSPACE
         with self.transaction():
-            before = self.get_watchlist(workspace, value["id"])
+            before = self.get_watchlist(record["id"])
             if position is None:
                 existing_pos = self.db.execute(
-                    "SELECT position FROM watchlists WHERE id = ?", (value["id"],)
+                    "SELECT position FROM watchlists WHERE id = ?", (record["id"],)
                 ).fetchone()
                 if existing_pos is not None:
                     position = existing_pos[0]
                 else:
                     max_pos = self.db.execute(
-                        "SELECT COALESCE(MAX(position), -1) FROM watchlists WHERE workspace = ?",
-                        (workspace,),
+                        "SELECT COALESCE(MAX(position), -1) FROM watchlists"
                     ).fetchone()[0]
                     position = max_pos + 1
             self.db.execute(
@@ -161,34 +202,126 @@ class WorkspaceStore:
                 "ON CONFLICT(id) DO UPDATE SET workspace=excluded.workspace, name=excluded.name, "
                 "revision=excluded.revision, sections=excluded.sections, position=excluded.position, "
                 "updated_at=excluded.updated_at",
-                (value["id"], workspace, value["name"], value["revision"],
-                 json.dumps(value["sections"], separators=(",", ":")), position, now_ms()),
+                (
+                    record["id"],
+                    GLOBAL_WORKSPACE,
+                    record["name"],
+                    record["revision"],
+                    json.dumps(record["sections"], separators=(",", ":")),
+                    position,
+                    now_ms(),
+                ),
             )
-            self._record_change(call, workspace, "watchlist", value["id"], before, value)
-        return value
+            self._record_change(call, change_ws, "watchlist", record["id"], before, record)
+        return record
 
-    def delete_watchlist(self, workspace: str, watchlist_id: str, *, call=None) -> bool:
+    def delete_watchlist(
+        self,
+        watchlist_id: str,
+        legacy_watchlist_id: str | None = None,
+        *,
+        call=None,
+    ) -> bool:
+        target_id = legacy_watchlist_id if legacy_watchlist_id is not None else watchlist_id
+        change_ws = watchlist_id if legacy_watchlist_id is not None else GLOBAL_WORKSPACE
         with self.transaction():
-            before = self.get_watchlist(workspace, watchlist_id)
+            before = self.get_watchlist(target_id)
             if before is None:
                 return False
-            self.db.execute("DELETE FROM watchlists WHERE id = ? AND workspace = ?", (watchlist_id, workspace))
-            self._record_change(call, workspace, "watchlist", watchlist_id, before, None)
+            self.db.execute("DELETE FROM watchlists WHERE id = ?", (target_id,))
+            self._record_change(call, change_ws, "watchlist", target_id, before, None)
             return True
 
-    def is_seeded(self, workspace: str) -> bool:
+    def is_seeded(self, workspace: str | None = None) -> bool:
+        _ = workspace
         with self._lock:
-            row = self.db.execute(
-                "SELECT 1 FROM watchlist_seeded WHERE workspace = ?", (workspace,)
-            ).fetchone()
+            if self.get_meta(WATCHLISTS_SEEDED_KEY) == "1":
+                return True
+            row = self.db.execute("SELECT 1 FROM watchlist_seeded LIMIT 1").fetchone()
             return row is not None
 
-    def mark_seeded(self, workspace: str) -> None:
+    def mark_seeded(self, workspace: str | None = None) -> None:
+        _ = workspace
         with self.transaction():
             self.db.execute(
-                "INSERT OR IGNORE INTO watchlist_seeded(workspace, seeded_at) VALUES(?, ?)",
-                (workspace, now_ms()),
+                "INSERT INTO meta(key, value) VALUES(?, '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = '1'",
+                (WATCHLISTS_SEEDED_KEY,),
             )
+            self.db.execute(
+                "INSERT OR IGNORE INTO watchlist_seeded(workspace, seeded_at) VALUES(?, ?)",
+                (GLOBAL_WORKSPACE, now_ms()),
+            )
+
+    def get_watchlist_redirects(self) -> dict[str, str]:
+        raw = self.get_meta(WATCHLIST_REDIRECTS_KEY)
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        return {str(k): str(v) for k, v in parsed.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(parsed, dict) else {}
+
+    def add_watchlist_redirects(self, mapping: dict[str, str]) -> dict[str, str]:
+        if not mapping:
+            return self.get_watchlist_redirects()
+        with self.transaction():
+            merged = self.get_watchlist_redirects()
+            for old_id, new_id in mapping.items():
+                if old_id and new_id and old_id != new_id:
+                    merged[old_id] = new_id
+            # Flatten chains A -> B -> C to A -> C (cycle-safe).
+            flattened: dict[str, str] = {}
+            for old_id in merged:
+                cur = old_id
+                seen = {cur}
+                while cur in merged and merged[cur] not in seen:
+                    cur = merged[cur]
+                    seen.add(cur)
+                if cur != old_id:
+                    flattened[old_id] = cur
+            self.db.execute(
+                "INSERT INTO meta(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (WATCHLIST_REDIRECTS_KEY, json.dumps(flattened, separators=(",", ":"))),
+            )
+            return flattened
+
+    def resolve_watchlist_id(self, watchlist_id: str) -> str:
+        redirects = self.get_watchlist_redirects()
+        cur = watchlist_id
+        seen = {cur}
+        while cur in redirects and redirects[cur] not in seen:
+            cur = redirects[cur]
+            seen.add(cur)
+        return cur
+
+    def rewrite_screen_watchlist_ids(self, mapping: dict[str, str]) -> int:
+        if not mapping:
+            return 0
+        updated = 0
+        with self.transaction():
+            rows = self.db.execute("SELECT id, record FROM screens").fetchall()
+            for screen_id, raw_record in rows:
+                try:
+                    record = json.loads(raw_record)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                scope = record.get("scope")
+                if not isinstance(scope, dict) or scope.get("kind") != "watchlist":
+                    continue
+                old_wl = scope.get("watchlistId")
+                if isinstance(old_wl, str) and old_wl in mapping and mapping[old_wl] != old_wl:
+                    new_rec = {**record, "scope": {**scope, "watchlistId": mapping[old_wl]}}
+                    self.db.execute(
+                        "UPDATE screens SET record = ? WHERE id = ?",
+                        (json.dumps(new_rec, separators=(",", ":")), screen_id),
+                    )
+                    updated += 1
+        return updated
 
     # ── screens ─────────────────────────────────────────────────────────────
 
@@ -253,11 +386,16 @@ class WorkspaceStore:
     # ── workspace cleanup & changes ─────────────────────────────────────────
 
     def clear_workspace(self, workspace: str) -> None:
+        """Delete workspace-scoped objects ONLY (saved screens and non-watchlist change records).
+
+        Global watchlists and global seeded flags are NEVER removed when a workspace is deleted.
+        """
         with self.transaction():
-            self.db.execute("DELETE FROM watchlists WHERE workspace = ?", (workspace,))
-            self.db.execute("DELETE FROM watchlist_seeded WHERE workspace = ?", (workspace,))
             self.db.execute("DELETE FROM screens WHERE workspace = ?", (workspace,))
-            self.db.execute("DELETE FROM workspace_changes WHERE workspace = ?", (workspace,))
+            self.db.execute(
+                "DELETE FROM workspace_changes WHERE workspace = ? AND kind != 'watchlist'",
+                (workspace,),
+            )
 
     def _record_change(self, call, workspace: str, kind: str, object_id: str,
                        before: dict | None, after: dict | None) -> None:
@@ -329,9 +467,9 @@ class WorkspaceStore:
                 value = json.loads(snapshot) if snapshot is not None else None
                 if kind == "watchlist":
                     if value is None:
-                        self.db.execute("DELETE FROM watchlists WHERE id = ? AND workspace = ?", (object_id, workspace))
+                        self.db.execute("DELETE FROM watchlists WHERE id = ?", (object_id,))
                     else:
-                        self.put_watchlist(workspace, value)
+                        self.put_watchlist(value)
                 elif kind == "screen":
                     if value is None:
                         self.db.execute("DELETE FROM screens WHERE id = ? AND workspace = ?", (object_id, workspace))

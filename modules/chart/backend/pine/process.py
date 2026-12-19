@@ -37,6 +37,26 @@ ROOT = Path(__file__).resolve().parents[4]
 LINE_LIMIT = 256 * 1024 * 1024
 
 
+def extract_log_error_summary(tail: str, max_chars: int = 400) -> str:
+    """Extract the most recent traceback error summary (location + exception line) from a Pine worker log tail."""
+    lines = [line.rstrip() for line in tail.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    tb_index = -1
+    for idx in range(len(lines) - 1, -1, -1):
+        if lines[idx].lstrip().startswith("Traceback (most recent call last):"):
+            tb_index = idx
+            break
+    if tb_index >= 0:
+        tb_lines = lines[tb_index + 1:]
+        err_line = tb_lines[-1].strip() if tb_lines else ""
+        frame_line = next((line.strip() for line in reversed(tb_lines[:-1]) if line.lstrip().startswith('File "')), "")
+        summary = f"{err_line} ({frame_line})" if frame_line and err_line else (err_line or frame_line)
+        return summary[:max_chars]
+    # No standard Python traceback header: take the last non-empty diagnostic line(s).
+    return lines[-1].strip()[:max_chars]
+
+
 class WorkerGone(RuntimeError):
     pass
 
@@ -68,18 +88,22 @@ class PineProcess:
                     "PYTHONPYCACHEPREFIX": str(self.pycache),
                     "PYTHONUTF8": "1",
                     "PYTHONIOENCODING": "utf-8:replace",
+                    "TALYX_PINE_LOG": str(self.log),
                 },
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr, limit=LINE_LIMIT)
         ready = json.loads(await self.process.stdout.readline())
         assert ready == {"op": "ready"}
         self.reader = asyncio.create_task(self._read())
 
-    def _log_tail(self, limit: int = 1200) -> str:
+    def log_tail(self, limit: int = 2400) -> str:
         try:
             data = self.log.read_bytes()
             return data[-limit:].decode("utf-8", errors="replace").strip()
         except OSError:
             return ""
+
+    def _log_tail(self, limit: int = 1200) -> str:
+        return self.log_tail(limit)
 
     async def _read(self) -> None:
         cancelled = False

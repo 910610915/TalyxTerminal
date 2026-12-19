@@ -1,20 +1,20 @@
 /* Market Events · News & filings stream pane + clean sanitized slide-over reader drawer. */
 import { Fragment } from "react";
-import { TxButton, TxEmpty, TxIcon, TxIconButton, TxMenu, TxSearch, TxSegmented, TxSwitch } from "@talyx/sdk";
+import { TxButton, TxEmpty, TxIcon, TxIconButton, TxMenu, TxSearch, TxSegmented, TxSelect, TxSwitch } from "@talyx/sdk";
 import { t } from "../i18n";
 import {
   formatFilingType, formatProviderName, localFullTime, localHHMM,
-  type DayGroup, type ProviderSwitch, type ReaderState,
+  type DayGroup, type EventsWatchlistOption, type ProviderSwitch, type ReaderState,
 } from "./eventsHelpers";
 import type { EventsMarketFilter } from "./nav";
 import { safeExternalUrl, sanitizePlainText } from "./textSanitize";
 import type { BoardEventRow } from "./types";
 
 export function EventsReaderPane({
-  streamKind, streamMarket, streamQuery, mine, providers,
+  streamKind, streamMarket, streamQuery, mine, watchlistId = "", watchlists = [], providers,
   loading, syncingStream, streamErrMsg, streamItemsCount, baseStreamCount, streamFiltered,
   streamGroups, reader,
-  onStreamKindChange, onStreamMarketChange, onStreamQueryChange, onMineChange,
+  onStreamKindChange, onStreamMarketChange, onStreamQueryChange, onMineChange, onWatchlistIdChange,
   onToggleProvider, onRefresh, onResetFilters, onResetMineAndFilters,
   onOpenBody, onOpenSymbol, onCloseReader,
 }: {
@@ -22,6 +22,8 @@ export function EventsReaderPane({
   streamMarket: EventsMarketFilter;
   streamQuery: string;
   mine: boolean;
+  watchlistId?: string;
+  watchlists?: EventsWatchlistOption[];
   providers: ProviderSwitch[];
   loading: boolean;
   syncingStream: boolean;
@@ -35,6 +37,7 @@ export function EventsReaderPane({
   onStreamMarketChange: (next: EventsMarketFilter) => void;
   onStreamQueryChange: (q: string) => void;
   onMineChange: (v: boolean) => void;
+  onWatchlistIdChange?: (id: string) => void;
   onToggleProvider: (p: ProviderSwitch) => void;
   onRefresh: () => void;
   onResetFilters: () => void;
@@ -55,6 +58,19 @@ export function EventsReaderPane({
           ]} />
           <div className="mkb-ev2-bar-end">
             <TxSwitch checked={mine} onCheckedChange={onMineChange} label={t("Only my watchlists")} />
+            {mine && watchlists.length > 0 && onWatchlistIdChange && (
+              <TxSelect
+                className="mkb-ev2-wl-pick"
+                aria-label={t("Watchlist")}
+                value={watchlistId}
+                onChange={e => onWatchlistIdChange(e.target.value)}
+              >
+                <option value="">{t("All watchlists")}</option>
+                {watchlists.map(w => (
+                  <option key={w.id} value={w.id}>{w.name}</option>
+                ))}
+              </TxSelect>
+            )}
             <TxMenu
               label={t("Sources")}
               items={providers.map(p => ({

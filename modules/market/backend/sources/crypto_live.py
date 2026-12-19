@@ -203,7 +203,65 @@ def binance_route(data, *, inverse: bool = False,
             price=payload.get("c"), last=payload.get("c"), bid=payload.get("b"), ask=payload.get("a"),
             change=payload.get("p"), change_percent=payload.get("P"), basis="rolling_24h",
             as_of=int(payload["E"]) * MS)})]
+    if payload.get("e") == "markPriceUpdate":
+        return [(key, {
+            "type": "mark_price",
+            "time": int(payload["E"]) * MS,
+            "mark": _number(payload.get("p")),
+            "index": _number(payload.get("i")),
+        })]
     return []
+
+
+async def binance_mark_index_bars(pool: stream.WsPool, stream_key: str, timeframe: str, price_basis: str):
+    """Build live 1m/intraday mark or index bars from Binance ``@markPrice@1s`` ticks with ``volume=NaN``."""
+    step = timeframe_nanoseconds(timeframe)
+    if step is None:
+        raise MarketError("unsupported", t("Binance has no live {timeframe} {basis} stream", timeframe=timeframe, basis=price_basis),
+                          source_id="binance")
+    field = "mark" if price_basis == "mark" else "index"
+    current: dict | None = None
+    async for event in stream.events(pool, stream_key):
+        etype = event["type"]
+        if etype in ("subscribed", "gap"):
+            yield event
+            continue
+        if etype != "mark_price":
+            continue
+        price = event.get(field)
+        if price is None or price != price:
+            continue
+        ts = int(event["time"])
+        bucket = ts - (ts % step)
+        if current is None:
+            current = {
+                "time": bucket,
+                "close_time": bucket + step,
+                "open": float(price),
+                "high": float(price),
+                "low": float(price),
+                "close": float(price),
+                "volume": float("nan"),
+            }
+        elif bucket > current["time"]:
+            yield {"type": "bar", "closed": True, "row": current}
+            current = {
+                "time": bucket,
+                "close_time": bucket + step,
+                "open": float(price),
+                "high": float(price),
+                "low": float(price),
+                "close": float(price),
+                "volume": float("nan"),
+            }
+        elif bucket < current["time"]:
+            continue
+        else:
+            px = float(price)
+            current["high"] = max(current["high"], px)
+            current["low"] = min(current["low"], px)
+            current["close"] = px
+        yield {"type": "bar", "closed": False, "row": current.copy()}
 
 
 def binance_pool(egress, url: str, rotate_after: float = BINANCE_ROTATE, heartbeat: float = 60.0,
@@ -297,23 +355,49 @@ async def coinbase_minutes(client, symbol: str, *, volume_scale: float = 1.0, in
 
 async def ccxt_bars(client, symbol: str, timeframe: str, params: dict,
                     *, volume_scale: float = 1.0, inverse_volume: bool = False):
+    """Stream CCXT Pro candles without relying on local wall clock to decide bar closure.
+
+    A bar is emitted ``closed=True`` only once the exchange itself delivers a candle with a
+    strictly newer open timestamp, preventing premature closure when the local clock runs ahead.
+    """
     step = timeframe_nanoseconds(timeframe)
     announced = False
+    forming_open: int | None = None
+    forming_row: dict | None = None
     while True:
         candles = await client.watch_ohlcv(symbol, timeframe, None, None, params)
         if not announced:
             announced = True
             yield {"type": "subscribed", "mode": "live"}
-        now = now_ns()
+        if not candles:
+            continue
+        parsed: list[dict] = []
         for item in candles[-3:]:
-            time = int(item[0]) * MS
+            bar_time = int(item[0]) * MS
             close = _number(item[4])
             vol = _number(item[5])
             if (inverse_volume or volume_scale != 1.0) and vol == vol:
                 vol = vol * volume_scale / close if (inverse_volume and close > 0) else vol * volume_scale
-            yield {"type": "bar", "closed": time + step <= now, "row": {
-                "time": time, "close_time": time + step, "open": _number(item[1]), "high": _number(item[2]),
-                "low": _number(item[3]), "close": close, "volume": vol}}
+            parsed.append({
+                "time": bar_time,
+                "close_time": bar_time + step,
+                "open": _number(item[1]),
+                "high": _number(item[2]),
+                "low": _number(item[3]),
+                "close": close,
+                "volume": vol,
+            })
+        parsed.sort(key=lambda r: r["time"])
+        latest_open = parsed[-1]["time"]
+        batch_by_time = {r["time"]: r for r in parsed}
+        if forming_open is not None and latest_open > forming_open and forming_open not in batch_by_time:
+            if forming_row is not None:
+                yield {"type": "bar", "closed": True, "row": forming_row}
+        for row_item in parsed:
+            is_closed = row_item["time"] < latest_open
+            yield {"type": "bar", "closed": is_closed, "row": row_item}
+        forming_open = latest_open
+        forming_row = parsed[-1].copy()
 
 
 async def ccxt_ticker(client, symbol: str):
@@ -429,12 +513,30 @@ def funding_row(value: dict) -> dict:
 
 
 def open_interest_values(value: dict, instrument: dict) -> tuple[float | None, float | None]:
-    """(base units, quote value) of one CCXT open interest record. CCXT's amount counts contracts: a linear contract
-    times its size is base units (Binance's and Bybit's size is 1); an inverse contract counts quote currency, so it has
-    no base value here. A venue that gives neither leaves it null, never another number in its place."""
+    """(base units, quote value) of one CCXT open interest record.
+
+    - Linear contracts: ``openInterestAmount * contractSize`` is base units; ``openInterestValue`` is quote USD.
+    - Inverse contracts (e.g. Binance Coin-M): Binance reports contracts in ``openInterestAmount`` (``* contractSize``
+      = quote USD) and base coin (e.g. BTC) in ``openInterestValue``; other venues report quote USD in
+      ``openInterestValue`` and optionally base in ``baseVolume``.
+    """
     amount, size = value.get("openInterestAmount"), instrument.get("contractSize")
-    base = float(amount) * float(size) if amount is not None and size is not None \
-        and instrument.get("contractOrientation") == "linear" else None
+    orientation = instrument.get("contractOrientation")
+    venue = str(instrument.get("venueId") or "").lower()
+    if orientation == "inverse":
+        if venue == "binance":
+            raw_val = value.get("openInterestValue")
+            base = float(raw_val) if raw_val is not None else None
+            quote = float(amount) * float(size) if amount is not None and size is not None else None
+            return base, quote
+        raw_base = value.get("baseVolume")
+        base = float(raw_base) if raw_base is not None else None
+        raw_quote = value.get("openInterestValue")
+        quote = float(raw_quote) if raw_quote is not None else (
+            float(amount) * float(size) if amount is not None and size is not None else None
+        )
+        return base, quote
+    base = float(amount) * float(size) if amount is not None and size is not None and orientation == "linear" else None
     quote = value.get("openInterestValue")
     return base, None if quote is None else float(quote)
 
@@ -496,7 +598,7 @@ async def ccxt_observations(client, symbol: str, kind: str, depth: int, *, instr
             event = {"type": "observation", "row": book_row(book, depth)}
         else:
             trades = await client.watch_trades(symbol)
-            event = {"type": "trades", "rows": [trade_row(item, instrument) for item in trades[-100:]]}
+            event = {"type": "trades", "rows": [trade_row(item, instrument) for item in trades]}
         if not announced:
             announced = True
             yield {"type": "subscribed", "mode": "live"}

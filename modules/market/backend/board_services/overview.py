@@ -80,7 +80,11 @@ class BoardOverviewService:
             y_syms = [ys for x in bench_defs if (ys := _to_yahoo_symbol(x["symbol"], "US"))]
             has_us_earn = await in_worker(lambda: bool(b.market.intel.store.query(kinds=["earnings"], limit=1)))
             tasks = [
-                b.refresh_us_top_if_stale(wait=(not b._us_top_snapshot or force), force=force, timeout=4.5),
+                b.refresh_us_top_if_stale(
+                    wait=(not b._us_top_snapshot or force),
+                    force=force,
+                    timeout=12.0 if (not b._us_top_snapshot or force) else 4.5,
+                ),
                 b._await_bounded(
                     asyncio.create_task(b.market.intel.refresh_calendar_if_stale(wait=(not has_us_earn or force), force=force)),
                     3.5,
@@ -466,7 +470,7 @@ class BoardOverviewService:
         mkt_tag = "CN" if market == "a-shares" else "US" if market == "us" else "HK" if market == "hk" else "crypto"
         presets = [{"id": p["id"], "name": t(p["name"]), "section": t("Lists")} for p in OFFICIAL_PRESETS if p["market"] == mkt_tag]
         user_screens = [{"id": sc["id"], "name": sc["name"], "section": t("My screens")} for sc in (b.market.screens.all(workspace_id) if workspace_id else [])]
-        user_watchlists = [{"id": wl["id"], "name": wl["name"], "section": t("My watchlists")} for wl in (b.market.watchlists.all(workspace_id) if workspace_id else [])]
+        user_watchlists = [{"id": wl["id"], "name": wl["name"], "section": t("My watchlists")} for wl in b.market.watchlists.all()]
         return [*presets, *user_screens, *user_watchlists]
 
     async def market_breadth(self, market: str = "a-shares", *, force: bool = False) -> dict[str, Any]:

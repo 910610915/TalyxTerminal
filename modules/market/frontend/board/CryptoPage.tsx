@@ -234,9 +234,10 @@ export function CryptoPage({ keys, go, start, refreshNonce = 0, onSelectScreen, 
   const attributionRaw = data?.attribution ?? cgGlobal?.attribution ?? null;
   const attribution = attributionRaw === "Data provided by CoinGecko" ? t("Data provided by CoinGecko") : attributionRaw;
   const errorsMap = data?.errors ?? {};
-  const leftErr = loadErr;
-  const mapErr = errorsMap.crypto || null;
-  const cgErr = errorsMap.coingecko || null;
+  const hasLeftData = benchmarks.length > 0 || breadth.total > 0;
+  const leftErr = !hasLeftData ? loadErr : null;
+  const mapErr = shownMapGroups.length === 0 ? (errorsMap.crypto || null) : null;
+  const cgErr = cgCategories.length === 0 ? (errorsMap.coingecko || null) : null;
   const head: [string, boolean?][] = [[t("Coin")], [t("Last"), true], [t("24h %"), true]];
   const fundingHead: [string, boolean?][] = [[t("Coin")], [t("Last"), true], [t("Funding (8h)"), true]];
   const oiHead: [string, boolean?][] = [[t("Coin")], [t("Last"), true], [t("Open interest"), true]];

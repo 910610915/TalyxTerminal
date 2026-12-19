@@ -1,7 +1,7 @@
 /* Market Data panel · Sources tab: data source list, status details, per-source proxy routing, and MT5 terminal control. */
 import { Fragment, useContext, useEffect, useState, type MutableRefObject } from "react";
 import {
-  ModuleContextProvider, TxButton, TxEmpty, TxIcon, TxIconButton, TxInput,
+  ModuleContextProvider, TxButton, TxDialog, TxEmpty, TxIcon, TxIconButton, TxInput,
   TxSegmented, TxSelect, TxSwitch, TxTooltip,
 } from "@talyx/sdk";
 import { createClient, type ContractTypes } from "../../public/ts/types";
@@ -314,6 +314,7 @@ export function DataSourcesTab({
   const [problem, setProblem] = useState<string | null>(null);
   const [secretDraft, setSecretDraft] = useState("");
   const [launching, setLaunching] = useState(false);
+  const [confirmDeleteSource, setConfirmDeleteSource] = useState<LiveSourceRow | null>(null);
 
   useEffect(() => {
     if (initialSourceId) {
@@ -397,6 +398,7 @@ export function DataSourcesTab({
     setBusy(true); setProblem(null);
     try {
       await panelCall(ctx, "delete_source_data", { source: sourceId });
+      setConfirmDeleteSource(null);
       onRefresh();
     } catch (err) {
       setProblem(errorText(err));
@@ -539,7 +541,7 @@ export function DataSourcesTab({
           <div className="mkb-f-sec">
             <h3>{t("Series using it now")}<span className="mkb-num">{num(s.held ?? 0, 0)}</span></h3>
             <div className="mkb-dp-acts">
-              <TxButton size="sm" variant="quiet" disabled={busy || !s.held} onClick={() => void deleteSourceData(s.source.sourceId)}>
+              <TxButton size="sm" variant="quiet" disabled={busy || !s.held} onClick={() => setConfirmDeleteSource(s)}>
                 <span>{t("Delete this source's local data")}</span>
               </TxButton>
             </div>
@@ -547,5 +549,26 @@ export function DataSourcesTab({
         </div>
       </> : <div className="mkb-f-body"><TxEmpty title={t("Select a source")} /></div>}
     </aside>}
+    <TxDialog
+      open={Boolean(confirmDeleteSource)}
+      onOpenChange={next => { if (!next && !busy) setConfirmDeleteSource(null); }}
+      title={t("Delete source data")}
+      size="compact"
+      footer={<>
+        <TxButton size="sm" variant="quiet" disabled={busy} onClick={() => setConfirmDeleteSource(null)}><span>{t("Cancel")}</span></TxButton>
+        <TxButton size="sm" variant="primary" loading={busy} disabled={busy} onClick={() => {
+          if (confirmDeleteSource) void deleteSourceData(confirmDeleteSource.source.sourceId);
+        }}><span>{t("Delete")}</span></TxButton>
+      </>}
+    >
+      {confirmDeleteSource && (
+        <p className="mkb-w-confirm">
+          {t("Delete all local data cached from {source} ({count} series)? This removes stored files from disk and cannot be undone.", {
+            source: t(confirmDeleteSource.source.name),
+            count: num(confirmDeleteSource.held ?? 0, 0),
+          })}
+        </p>
+      )}
+    </TxDialog>
   </div>;
 }

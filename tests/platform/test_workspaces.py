@@ -136,8 +136,8 @@ def test_copying_a_workspace_asks_every_module_to_copy_its_content(tmp_path, mon
 
 def test_copying_a_closed_workspace_copies_its_charts_watchlists_and_conversations(tmp_path):
     """Standard 7: the original is saved and closed; its copy is saved (not opened) with the same layout, its own
-    copies of the charts, watchlists and conversations, its panels' chart ids lead to those copies, and the original
-    is unchanged."""
+    copies of workspace-scoped charts, saved screens, and conversations, while sharing global watchlists; its panels'
+    chart ids lead to those copies, and the original is unchanged."""
     async def scenario():
         async with real_modules(tmp_path, "chart", "agent") as platform:
             original = await platform.workspace("Desk")
@@ -147,6 +147,10 @@ def test_copying_a_closed_workspace_copies_its_charts_watchlists_and_conversatio
                         {"charts": [{"chartId": chart, "revision": created["revision"]}]})
             await platform.call("market.write_watchlist", {"operation": {"op": "create", "name": "Mine", "sections": [
                 {"name": "Crypto", "symbols": ["okx:BTC/USDT"]}]}}, workspace=original)
+            saved_screen = (await platform.call("market.write_screen", {"operation": {
+                "op": "save", "name": "Momentum", "mode": "formula",
+                "scope": {"kind": "market", "market": "US"}, "formula": "close > 10",
+            }}, workspace=original))["screen"]
             talk = (await route(platform, "agent", "POST", "/conversation", original,
                                 {"operation": "create", "value": {"title": "Plan"}}))["id"]
             layout = window_state({"id": "p1", "kind": "module:chart", "state": {"chartId": chart}},
@@ -170,6 +174,9 @@ def test_copying_a_closed_workspace_copies_its_charts_watchlists_and_conversatio
             lists = (await platform.call("market.read_watchlist", {"view": "list"}, workspace=ws))["watchlists"]
             mine = next((item for item in lists if item["name"] == "Mine"), None)
             assert mine is not None
+            copied_screens = (await platform.call("market.read_screen", {"view": "list"}, workspace=ws))["screens"]
+            copied_screen = next((item for item in copied_screens if item["name"] == "Momentum"), None)
+            assert copied_screen is not None and copied_screen["id"] != saved_screen["id"]
             [conversation] = (await route(platform, "agent", "POST", "/conversation", ws, {"operation": "list"}))["items"]
             assert conversation["title"] == "Plan" and conversation["id"] != talk and conversation["copiedFrom"] == talk
 
@@ -180,8 +187,10 @@ def test_copying_a_closed_workspace_copies_its_charts_watchlists_and_conversatio
                 "charts"] == {chart: chart}
             own_lists = (await platform.call("market.read_watchlist", {"view": "list"}, workspace=original))["watchlists"]
             own_mine = next((item for item in own_lists if item["name"] == "Mine"), None)
-            assert own_mine is not None and own_mine["id"] != mine["id"]
-            assert [item["name"] for item in own_lists] == [item["name"] for item in lists]
+            assert own_mine is not None and own_mine["id"] == mine["id"]
+            assert [item["id"] for item in own_lists] == [item["id"] for item in lists]
+            own_screens = (await platform.call("market.read_screen", {"view": "list"}, workspace=original))["screens"]
+            assert [item["id"] for item in own_screens] == [saved_screen["id"]]
             talks = (await route(platform, "agent", "POST", "/conversation", original, {"operation": "list"}))["items"]
             assert [item["id"] for item in talks] == [talk] and "copiedFrom" not in talks[0]
 
@@ -198,10 +207,18 @@ def test_delete_and_discard_clean_the_modules_and_preserve_the_bound_folder(tmp_
             keep = folder / "user-note.md"
             keep.write_text("keep", encoding="utf-8")
             await platform.call("platform.workspace.set_folder", {"workspaceId": ws, "path": str(folder)})
-            await platform.call("market.write_watchlist", {"operation": {"op": "create", "name": "Delete me"}},
+            created = await route(platform, "chart", "POST", "/charts/create", ws, {"timeframe": "1h"})
+            await route(platform, "chart", "POST", "/charts/save", ws,
+                        {"charts": [{"chartId": created["chartId"], "revision": created["revision"]}]})
+            await platform.call("market.write_watchlist", {"operation": {"op": "create", "name": "Keep global"}},
                                 workspace=ws)
+            await platform.call("market.write_screen", {"operation": {
+                "op": "save", "name": "Delete me", "mode": "formula",
+                "scope": {"kind": "market", "market": "US"}, "formula": "close > 10",
+            }}, workspace=ws)
             preview = await platform.call("platform.workspace.delete_preview", {"workspaceId": ws})
-            assert "Watchlist · Delete me" in preview
+            assert "Screen · Delete me" in preview
+            assert "Watchlist · Keep global" not in preview
             if saved:
                 snapshot = await platform.call("platform.workspace.save", {"name": "Delete trial", "workspace": window_state()},
                                                workspace=ws)
@@ -209,20 +226,23 @@ def test_delete_and_discard_clean_the_modules_and_preserve_the_bound_folder(tmp_
                 args = {"snapshotId": snapshot["snapshotId"], "expectedRevision": snapshot["revision"]}
             else:
                 action, args = "platform.workspace.close", {"workspaceId": ws}
-            await platform.call("platform.modules.disable", {"id": "chart"})
+            await platform.host.stop_module("chart", "test")
             with pytest.raises(ContractError, match="Start Chart") as refused:
                 await platform.call(action, args)
             assert refused.value.code == "unavailable" and platform.host.workspaces.is_open(ws)
             if saved:
                 assert (await platform.call("platform.workspace.load", {"snapshotId": args["snapshotId"]}))["name"] == "Delete trial"
-            await platform.call("platform.modules.enable", {"id": "chart"})
+            await platform.host.start_module(platform.host.catalog.get("chart"))
             await platform.ready("chart")
             await platform.call(action, args)
             assert not platform.host.workspaces.is_open(ws) and ws not in platform.host.workspaces.folders
             assert (await platform.call("platform.workspace.list"))["saved"] == []
             assert keep.read_text(encoding="utf-8") == "keep"
             await platform.call("platform.workspace.open", {"workspaceId": ws})
+            assert (await platform.call("chart.read_chart", {"view": "list"}, workspace=ws))["charts"] == []
+            screens = await platform.call("market.read_screen", {"view": "list"}, workspace=ws)
+            assert all(item["name"] != "Delete me" for item in screens["screens"])
             lists = await platform.call("market.read_watchlist", {"view": "list"}, workspace=ws)
-            assert all(item["name"] != "Delete me" for item in lists["watchlists"])
+            assert any(item["name"] == "Keep global" for item in lists["watchlists"])
 
     run(scenario())

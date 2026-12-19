@@ -223,6 +223,7 @@ export class FootprintController {
   private disposed = false;
   private fpKey = "";
   private fpSubKey = "";
+  private effectiveCutoff: number | null = null;
   private fpSpacedKey = "";
   private revertedUnsupportedKey = "";
   private fpSub: Promise<Subscription | null> | null = null;
@@ -303,9 +304,17 @@ export class FootprintController {
     setFootprintDegraded(this.chartId, isFp ? reason : null);
   }
 
-  sync(document: ChartDocument, colors: ChartColors, caps: InstrumentCapabilities | undefined): void {
+  sync(
+    document: ChartDocument,
+    colors: ChartColors,
+    caps: InstrumentCapabilities | undefined,
+    effectiveCutoff: number | null = null,
+  ): void {
     if (this.disposed) return;
     this.document = document;
+    const prevCutoff = this.effectiveCutoff;
+    this.effectiveCutoff = effectiveCutoff;
+    const cutoffChanged = prevCutoff !== effectiveCutoff;
     const capsLoaded = Boolean(caps?.loaded);
     const wantFootprint = document.chartType === "footprint";
 
@@ -328,9 +337,11 @@ export class FootprintController {
     const fpSettings: FootprintSettings = document.display.footprint ?? {};
     const fpMode = fpSettings.mode ?? "auto";
     const fpTfMs = timeframeMs(document.series.timeframe ?? "1m");
-    const liveTradesAllowed = capsLoaded
+    // In trades mode allow live updates up to 1d (4h/1d included); block all live pushes during replay.
+    const liveTradesAllowed = effectiveCutoff === null
+      && capsLoaded
       && Boolean(caps?.trades)
-      && (fpMode === "trades" ? fpTfMs < 4 * 3_600_000 : fpTfMs <= 15 * 60_000);
+      && (fpMode === "trades" ? fpTfMs <= DAY_MS : fpTfMs <= 15 * 60_000);
 
     this.primitive.configure({ enabled: fpOn, settings: fpSettings, colors });
     const seriesSpaceKey = `${document.instrument.instrumentId}|${document.series.timeframe ?? "1m"}`;
@@ -361,6 +372,13 @@ export class FootprintController {
       this.stop();
       this.fpKey = nextFpKey;
       void this.loadFootprintRange(document, fpSettings);
+    } else if (cutoffChanged) {
+      const closedCutoff = this.closedCutoff();
+      if (closedCutoff !== null && (prevCutoff === null || closedCutoff < prevCutoff)) {
+        this.primitive.truncateAfter(closedCutoff);
+      }
+      this.clearEmptyRanges();
+      void this.loadFootprintRange(document, fpSettings);
     }
     if (liveTradesAllowed) {
       if (this.fpSubKey !== this.fpKey) {
@@ -368,9 +386,36 @@ export class FootprintController {
         this.fpSubKey = this.fpKey;
         this.startStream(document, fpSettings);
       }
-    } else if (capsLoaded && (this.fpSub || this.fpSubKey)) {
+    } else if (this.fpSub || this.fpSubKey) {
       this.closeStream();
     }
+  }
+
+  /** Exclusive cutoff before any synthesized developing replay bar so read_footprint never fetches future trades in an unclosed bar. */
+  private closedCutoff(): number | null {
+    if (this.effectiveCutoff === null) return null;
+    const entry = chartEntry(this.chartId);
+    const formingTime = entry?.replay?.active ? entry.feed.formingTime : null;
+    return formingTime !== null ? Math.min(this.effectiveCutoff, formingTime - 1) : this.effectiveCutoff;
+  }
+
+  clearEmptyRanges(): void {
+    this.fpEmptyRanges = [];
+    this.fpStallCount = 0;
+    this.fpRetriedKey = "";
+    this.fpProgPasses = 0;
+  }
+
+  onReplayStep(cutoffMs: number): void {
+    if (this.disposed || !this.document || !this.fpKey) return;
+    const prev = this.effectiveCutoff;
+    this.effectiveCutoff = cutoffMs;
+    const closedCutoff = this.closedCutoff() ?? cutoffMs;
+    if (prev === null || closedCutoff < prev) {
+      this.primitive.truncateAfter(closedCutoff);
+    }
+    this.clearEmptyRanges();
+    void this.loadFootprintRange(this.document, this.document.display.footprint ?? {});
   }
 
   onVisibleRangeChanged(): void {
@@ -416,7 +461,7 @@ export class FootprintController {
 
   /** On non-trade instruments (e.g. US equities in auto mode >= 5m), refresh the latest bars when a new bar opens/closes. */
   onLiveBarUpdate(): void {
-    if (this.disposed || !this.document || !this.fpKey || this.fpSub || this.fpSubKey) return;
+    if (this.disposed || !this.document || !this.fpKey || this.fpSub || this.fpSubKey || this.effectiveCutoff !== null) return;
     const settings = this.document.display.footprint ?? {};
     if ((settings.mode ?? "auto") !== "auto") return;
     const tf = this.document.series.timeframe ?? "1m";
@@ -516,19 +561,23 @@ export class FootprintController {
   }
 
   private startStream(document: ChartDocument, settings: FootprintSettings): void {
+    if (this.effectiveCutoff !== null) return;
     const key = this.fpKey;
     const subSeq = ++this.fpSubSeq;
     this.fpSubDisconnected = false;
     this.clearStreamReconnect();
+    const fpMode = settings.mode ?? "auto";
     const params: MarketTypes["stream:footprint_session"]["params"] = {
       instrument: document.instrument as unknown as MarketTypes["stream:footprint_session"]["params"]["instrument"],
       timeframe: document.series.timeframe ?? "1m",
+      mode: fpMode,
       priceStep: settings.step ?? null,
       imbalanceRatio: settings.imbalanceRatio ?? 3,
       minImbalanceRun: settings.minImbalanceRun ?? 3,
     };
-    const fpMode = settings.mode ?? "auto";
     const acceptStreamBar = (bar: FootprintBarData): boolean => {
+      if (this.effectiveCutoff !== null && bar.time > this.effectiveCutoff) return false;
+      if (fpMode === "trades" && bar.sideKind === "inferred") return false;
       if (fpMode !== "auto") return true;
       const existing = this.primitive.getBar(bar.time);
       if (existing && existing.volume > bar.volume * 2.5) return false;
@@ -624,8 +673,13 @@ export class FootprintController {
     const collected: FootprintBarData[] = [];
     let resolvedStep: number | null = null;
     let cursor: string | null = null;
+    const cutoff = this.closedCutoff();
+    const clampedEndMs = cutoff !== null ? Math.min(endMs, cutoff) : endMs;
+    if (clampedEndMs < startMs) {
+      return { bars: [], priceStep: null, hasMorePages: false, cancelled: false };
+    }
     const startIso = new Date(startMs).toISOString();
-    const endIso = new Date(endMs).toISOString();
+    const endIso = new Date(clampedEndMs).toISOString();
     const mode = settings.mode ?? "auto";
 
     for (let page = 0; page < MAX_FOOTPRINT_PAGES; page++) {
@@ -644,9 +698,15 @@ export class FootprintController {
         return { bars: [], priceStep: null, hasMorePages: false, cancelled: true };
       }
       if (result.priceStep && result.priceStep > 0) resolvedStep = result.priceStep;
+      const latestCutoff = this.closedCutoff();
       const pageBars = result.bars
         .map(b => normalizeFootprintBar(b as unknown as Record<string, unknown>))
-        .filter((b): b is FootprintBarData => b !== null);
+        .filter((b): b is FootprintBarData => {
+          if (b === null) return false;
+          if (latestCutoff !== null && b.time > latestCutoff) return false;
+          if (mode === "trades" && b.sideKind === "inferred") return false;
+          return true;
+        });
       if (pageBars.length) {
         collected.push(...pageBars);
         const step = resolvedStep
@@ -712,7 +772,13 @@ export class FootprintController {
     const visSpan = Math.max(tfMs, visToMs - visFromMs);
     const pad = Math.min(visSpan * 0.25, tfMs * 6);
     const queryFromMs = Math.max(barTimes[0], Math.floor(visFromMs - pad));
-    const queryToMs = Math.ceil(visToMs + pad);
+    const rawQueryToMs = Math.ceil(visToMs + pad);
+    const cutoff = this.closedCutoff();
+    const queryToMs = cutoff !== null ? Math.min(rawQueryToMs, cutoff) : rawQueryToMs;
+    if (queryToMs < queryFromMs) {
+      this.setLoading(false);
+      return;
+    }
 
     const gap = findUncoveredVisibleGap(
       barTimes,
@@ -748,11 +814,12 @@ export class FootprintController {
 
       if (res.bars.length > 0) {
         const madeProgress = res.bars.some(b => prevVolumes.get(b.time) !== b.volume);
+        const rawVisTo = Math.ceil(visToMs);
         const visGap = findUncoveredVisibleGap(
           barTimes,
           barCloseTimes,
           Math.max(barTimes[0], Math.floor(visFromMs)),
-          Math.ceil(visToMs),
+          cutoff !== null ? Math.min(rawVisTo, cutoff) : rawVisTo,
           t => this.hasFootprintBar(t, true, fpMode),
           tfMs,
           budget.maxSpanMs,

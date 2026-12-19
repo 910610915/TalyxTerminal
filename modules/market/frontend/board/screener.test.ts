@@ -4,9 +4,11 @@ import {
   buildScreenRequestPayload,
   buildWriteScreenOperation,
   isAbortError,
+  marketKindOf,
   planScreenSaveAction,
   resolveScreenerEmptyKind,
   resolveSortForDefinition,
+  scopeKeyOf,
   shouldApplyCatalogDefinition,
   suggestCopyScreenName,
   toBoardInst,
@@ -200,5 +202,11 @@ describe("Screener User Rule 1: save, Save As, preset copy, catalog decoupling, 
         { key: "pct", dir: -1 },
       ),
     ).toEqual({ key: "oi", dir: 1 });
+  });
+
+  it("keeps watchlist and custom instruments scopes distinct instead of falling back to CN", () => {
+    expect(scopeKeyOf({ kind: "watchlist", watchlistId: "wl_global_1" })).toBe("watchlist:wl_global_1");
+    expect(scopeKeyOf({ kind: "instruments", symbols: ["AAPL", "BTC/USDT"] })).toBe("custom:instruments");
+    expect(scopeKeyOf({ kind: "watchlist", watchlistId: "wl_global_1" })).not.toBe("CN");
   });
 });

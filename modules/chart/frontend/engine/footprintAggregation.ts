@@ -203,7 +203,8 @@ interface BinnedLevel {
 function binFootprintLevels(levels: readonly FootprintLevelData[], effectiveStep: number): BinnedLevel[] {
   const map = new Map<number, BinnedLevel>();
   for (const lvl of levels) {
-    const idx = Math.floor((lvl.price + effectiveStep * 1e-9) / effectiveStep);
+    // Match backend microstructure_calc.py: floor(price / step + 1e-9) * step
+    const idx = Math.floor(lvl.price / effectiveStep + 1e-9);
     let slot = map.get(idx);
     if (!slot) {
       slot = { idx, price: roundToStepDecimals(idx * effectiveStep, effectiveStep), buy: 0, sell: 0, total: 0 };
@@ -258,6 +259,8 @@ export function aggregateFootprintBar(
   const sorted = binFootprintLevels(bar.levels, effectiveStep);
   const byIdx = new Map(sorted.map(b => [b.idx, b]));
   const ratio = Math.max(1.01, imbalanceRatio);
+  const totalVol = sorted.reduce((acc, b) => acc + b.total, 0);
+  const minImbVol = sorted.length > 0 ? Math.max(0.01 * (totalVol / sorted.length), 1e-9) : 0;
   const levels: FootprintLevelData[] = [];
   const buyFlags: { idx: number; price: number; flag: boolean }[] = [];
   const sellFlags: { idx: number; price: number; flag: boolean }[] = [];
@@ -265,8 +268,8 @@ export function aggregateFootprintBar(
   for (const b of sorted) {
     const below = byIdx.get(b.idx - 1);
     const above = byIdx.get(b.idx + 1);
-    const buyImbalance = b.buy > 0 && below !== undefined && (below.sell === 0 || b.buy >= ratio * below.sell);
-    const sellImbalance = b.sell > 0 && above !== undefined && (above.buy === 0 || b.sell >= ratio * above.buy);
+    const buyImbalance = b.buy >= minImbVol && b.buy > 0 && below !== undefined && (below.sell === 0 || b.buy >= ratio * below.sell);
+    const sellImbalance = b.sell >= minImbVol && b.sell > 0 && above !== undefined && (above.buy === 0 || b.sell >= ratio * above.buy);
     buyFlags.push({ idx: b.idx, price: b.price, flag: buyImbalance });
     sellFlags.push({ idx: b.idx, price: b.price, flag: sellImbalance });
     levels.push({

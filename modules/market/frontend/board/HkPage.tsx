@@ -103,8 +103,9 @@ export function HkPage({ keys, go, refreshNonce = 0, onSelectScreen, onSelectWat
   const breadth = data?.breadth ?? { total: 0, up: 0, flat: 0, down: 0, buckets: [], edges: [], turnover: null };
   const mapGroups = data?.mapGroups ?? [];
   const errorsMap = data?.errors ?? {};
-  const leftErr = loadErr;
-  const mapErr = errorsMap.hk_snapshot || (benchmarks.length === 0 ? Object.values(errorsMap)[0] || null : null);
+  const hasLeftData = benchmarks.length > 0 || breadth.total > 0;
+  const leftErr = !hasLeftData ? loadErr : null;
+  const mapErr = mapGroups.length === 0 ? (errorsMap.hk_snapshot || (benchmarks.length === 0 ? Object.values(errorsMap)[0] || null : null)) : null;
   const short: [string, boolean?][] = [[t("Name")], [t("Last"), true], [t("Chg %"), true]];
 
   const saveBenchmarks = async (items: BoardInstrument[]) => {

@@ -274,7 +274,8 @@ class WatchlistMetricsService:
             return
         latest_fin: dict[str, tuple[int, float]] = {}
         for r in fin_doc["rows"]:
-            met = str(r.get("metric") or "").lower()
+            raw_met = str(r.get("metric") or "").strip().lower()
+            met = raw_met.partition(":")[2] if ":" in raw_met else raw_met
             fv = _opt_float(r.get("value"))
             if fv is None:
                 continue

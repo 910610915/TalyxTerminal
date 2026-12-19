@@ -8,19 +8,27 @@ export interface PollVisibilityHost {
   panelVisible?: SignalValue<boolean> | null;
   setInterval(cb: () => void, ms: number): ReturnType<typeof setInterval>;
   clearInterval(id: ReturnType<typeof setInterval>): void;
+  now?: () => number;
 }
 
 /** Pure polling lifecycle controller: pauses whenever either the browser document or the Market panel is hidden,
-    and fires an immediate catch-up tick + restarts the timer once both become visible again. */
+    and fires an immediate catch-up tick only when stale (>= intervalMs since last tick) on resume. */
 export function startVisibilityPoll(
   onTick: () => void,
   intervalMs: number,
   host: PollVisibilityHost,
 ): () => void {
   if (intervalMs <= 0) return () => undefined;
+  const now = host.now ?? (() => Date.now());
   let timer: ReturnType<typeof setInterval> | null = null;
   let panelVis = host.panelVisible ? host.panelVisible.get() : true;
   let wasVisible = panelVis && host.isDocumentVisible();
+  let lastTickAt = now();
+
+  const runTick = () => {
+    lastTickAt = now();
+    onTick();
+  };
 
   const clear = () => {
     if (timer != null) {
@@ -33,16 +41,16 @@ export function startVisibilityPoll(
     clear();
     if (!isNowVisible()) return;
     timer = host.setInterval(() => {
-      if (isNowVisible()) onTick();
+      if (isNowVisible()) runTick();
     }, intervalMs);
   };
   const syncVisibility = () => {
-    const now = isNowVisible();
-    if (now && !wasVisible) {
+    const visibleNow = isNowVisible();
+    if (visibleNow && !wasVisible) {
       wasVisible = true;
-      onTick();
+      if (now() - lastTickAt >= intervalMs) runTick();
       start();
-    } else if (!now && wasVisible) {
+    } else if (!visibleNow && wasVisible) {
       wasVisible = false;
       clear();
     }

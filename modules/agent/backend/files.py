@@ -3,7 +3,6 @@
 import asyncio
 import mimetypes
 import shutil
-import subprocess
 import weakref
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -18,7 +17,77 @@ from deepagents.middleware.filesystem import (
 from langchain_core.messages import ToolMessage
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.jobs import spawn_detached
 from wcmatch import glob as wcglob
+
+ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024
+INLINE_TEXT_ATTACHMENT_BYTES = 30 * 1024
+BINARY_ATTACHMENT_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "application/pdf"})
+TEXT_ATTACHMENT_MIMES = frozenset({"text/plain", "text/markdown", "text/csv", "application/json"})
+TEXT_ATTACHMENT_EXTENSIONS: dict[str, str] = {
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".csv": "text/csv",
+    ".tsv": "text/plain",
+    ".json": "application/json",
+    ".jsonl": "text/plain",
+    ".log": "text/plain",
+    ".py": "text/plain",
+    ".pine": "text/plain",
+    ".mq4": "text/plain",
+    ".mq5": "text/plain",
+    ".mqh": "text/plain",
+    ".ts": "text/plain",
+    ".tsx": "text/plain",
+    ".js": "text/plain",
+    ".jsx": "text/plain",
+    ".mjs": "text/plain",
+    ".cjs": "text/plain",
+    ".yaml": "text/plain",
+    ".yml": "text/plain",
+    ".toml": "text/plain",
+    ".sql": "text/plain",
+    ".sh": "text/plain",
+    ".ps1": "text/plain",
+    ".bat": "text/plain",
+    ".css": "text/plain",
+    ".html": "text/plain",
+    ".htm": "text/plain",
+    ".xml": "text/plain",
+    ".ini": "text/plain",
+    ".cfg": "text/plain",
+    ".conf": "text/plain",
+    ".env": "text/plain",
+    ".c": "text/plain",
+    ".h": "text/plain",
+    ".cpp": "text/plain",
+    ".hpp": "text/plain",
+    ".rs": "text/plain",
+    ".go": "text/plain",
+    ".java": "text/plain",
+    ".cs": "text/plain",
+    ".rb": "text/plain",
+    ".r": "text/plain",
+}
+
+
+def normalize_attachment_mime(name: str, mime: str | None) -> str:
+    """Resolve canonical MIME type for an attachment, prioritizing known plain-text script/code extensions."""
+    ext = Path(name).suffix.lower()
+    if ext in TEXT_ATTACHMENT_EXTENSIONS:
+        return TEXT_ATTACHMENT_EXTENSIONS[ext]
+    if mime:
+        if mime in BINARY_ATTACHMENT_MIMES or mime in TEXT_ATTACHMENT_MIMES:
+            return mime
+        if mime.startswith("text/"):
+            return "text/plain"
+    guessed = mimetypes.guess_type(name)[0]
+    if guessed:
+        if guessed in BINARY_ATTACHMENT_MIMES or guessed in TEXT_ATTACHMENT_MIMES:
+            return guessed
+        if guessed.startswith("text/"):
+            return "text/plain"
+    return mime or ""
 
 
 class Files:
@@ -75,12 +144,10 @@ class Files:
 
     async def attach(self, workspace, conversation, virtual):
         path = await self.resolve(workspace, virtual)
-        if path.stat().st_size > 10 * 1024 * 1024:
+        if path.stat().st_size > ATTACHMENT_MAX_BYTES:
             raise ContractError("attachment_too_large", t("Each attachment may contain at most 10 MiB"))
         data = await asyncio.to_thread(path.read_bytes)
-        mime = mimetypes.guess_type(path.name)[0] or "text/plain"
-        if mime.startswith("text/") and mime not in {"text/markdown", "text/csv"}:
-            mime = "text/plain"
+        mime = normalize_attachment_mime(path.name, None) or "text/plain"
         return self.service.attach(conversation, workspace, path.name, mime, data)
 
     async def open(self, workspace, virtual, conversation):
@@ -88,7 +155,7 @@ class Files:
             identity = virtual.removeprefix("/attachments/")
             attachment = self.service.attachment(identity, conversation)
             directory = self.service.root / "files" / conversation / "attachment-previews"
-            suffix = mimetypes.guess_extension(attachment["mime"]) or ".txt"
+            suffix = Path(attachment["name"]).suffix or mimetypes.guess_extension(attachment["mime"]) or ".txt"
             path = directory / (identity + suffix)
             def prepare():
                 directory.mkdir(parents=True, exist_ok=True)
@@ -103,7 +170,7 @@ class Files:
             target = implementations[0]
             return await ctx.call_extension("open_file", target["moduleId"], target["id"], "open",
                                             {"path": str(path)}, workspace=workspace)
-        await asyncio.to_thread(subprocess.Popen, ["explorer.exe", "/select,", str(path)])
+        await asyncio.to_thread(spawn_detached, ["explorer.exe", "/select,", str(path)])
         return {}
 
     async def mount(self, turn):
@@ -185,7 +252,7 @@ FILE_TOOLS = {
     "ls": "List one folder: /workspace/ (this workspace's folder), /skills/global/, /skills/workspace/ or a knowledge "
           "folder. Use it when the request is about files there.",
     "read_file": "Read a text file a page of lines at a time (offset, limit; default the first 100 lines). A tool "
-                 "result too large for the chat is saved as a file and its path given: read it here.",
+                 "result or large text attachment too large for the chat is saved as a file and its path given: read it here.",
     "write_file": "Create a file or replace its whole content.",
     "edit_file": "Replace exact text in a file you have read: old_string must occur once unless replace_all.",
     "delete": "Delete a file, or a folder with its contents.",

@@ -15,11 +15,48 @@ export type FutureBars = { kind: "calendar"; open: readonly UtcMs[]; close: read
 export class TimeMap {
   constructor(private readonly bars: TimeBars, private readonly future: FutureBars) {}
 
-  /** Index into `future.open` of the first future bar after the loaded ones (the loaded bars grow in place). */
+  /** First index into `future.open` strictly after the last loaded bar (the loaded bars grow in place). */
   private futureStart(): number {
     if (this.future.kind !== "calendar") return 0;
     const last = this.bars.time[this.bars.time.length - 1];
     return upperBound(this.future.open, last);
+  }
+
+  /** Number of unloaded-yet future bars currently available after the last loaded bar (`Infinity` for 24/7). */
+  futureRemaining(): number {
+    if (this.bars.time.length === 0) return 0;
+    if (this.future.kind === "continuous") return Number.POSITIVE_INFINITY;
+    return Math.max(0, this.future.open.length - this.futureStart());
+  }
+
+  /** Last calendar future bar open currently loaded (ms), or `null` when continuous or none loaded. */
+  lastFutureOpen(): UtcMs | null {
+    if (this.future.kind !== "calendar" || this.future.open.length === 0) return null;
+    return this.future.open[this.future.open.length - 1];
+  }
+
+  /** Largest whole logical index that maps to a concrete bar time (`Infinity` for 24/7 markets, `null` when empty). */
+  maxLogical(): number | null {
+    const count = this.bars.time.length;
+    if (count === 0) return null;
+    if (this.future.kind === "continuous") return Number.POSITIVE_INFINITY;
+    return count - 1 + Math.max(0, this.future.open.length - this.futureStart());
+  }
+
+  /** Typical bar duration in ms, used to project out-of-coverage future drawing endpoints without dropping the shape. */
+  private barStepMs(): number {
+    if (this.future.kind === "continuous") return Math.max(1, this.future.step);
+    const start = this.futureStart();
+    if (start < this.future.open.length) {
+      const span = this.future.close[start] - this.future.open[start];
+      if (span > 0) return span;
+    }
+    const count = this.bars.time.length;
+    if (count > 0) {
+      const span = this.bars.closeTime[count - 1] - this.bars.time[count - 1];
+      if (span > 0) return span;
+    }
+    return 60_000;
   }
 
   toLogical(time: UtcMs): number | null {
@@ -41,6 +78,25 @@ export class TimeMap {
     return at + 1 < futureOpen.length ? position + 1 : null;
   }
 
+  /** Exact logical position when covered, or an extrapolated future logical position when `time` lies beyond loaded
+      calendar coverage so partially off-coverage drawings clip cleanly at the viewport edge instead of vanishing. */
+  toLogicalProjected(time: UtcMs): { logical: number; clamped: "future" | null } | null {
+    const exact = this.toLogical(time);
+    if (exact !== null) return { logical: exact, clamped: null };
+    const { time: open, closeTime: close } = this.bars, count = open.length;
+    if (count === 0 || this.future.kind !== "calendar") return null;
+    if (time < close[count - 1]) return null;
+    const start = this.futureStart();
+    const futureOpen = this.future.open;
+    const futureClose = this.future.close;
+    const extraLoaded = Math.max(0, futureOpen.length - start);
+    const boundaryLogical = count + extraLoaded;
+    const boundaryTime = extraLoaded > 0 ? futureClose[futureClose.length - 1] : close[count - 1];
+    const step = this.barStepMs();
+    const deltaBars = Math.min(10_000, Math.max(0, (time - boundaryTime) / step));
+    return { logical: boundaryLogical + deltaBars, clamped: "future" };
+  }
+
   toTime(logical: number): UtcMs | null {
     const { time: open, closeTime: close } = this.bars, count = open.length;
     if (count === 0) return null;
@@ -53,9 +109,26 @@ export class TimeMap {
     return this.future.open[at] + fraction * (this.future.close[at] - this.future.open[at]);
   }
 
+  /** Continuous time clamped to the last loaded calendar future bar when dragging past the future boundary. */
+  toTimeClamped(logical: number): UtcMs | null {
+    const exact = this.toTime(logical);
+    if (exact !== null) return exact;
+    const max = this.maxLogical();
+    return max !== null && Number.isFinite(max) && logical >= max ? this.toTime(max) : null;
+  }
+
   /** Bar open at the nearest whole position: where a click or a drag lands. */
   snapTime(logical: number): UtcMs | null {
     return this.toTime(Math.round(logical));
+  }
+
+  /** Whole-bar time clamped to the furthest loaded calendar bar when dragging past the future coverage edge. */
+  snapTimeClamped(logical: number): UtcMs | null {
+    const rounded = Math.round(logical);
+    const exact = this.toTime(rounded);
+    if (exact !== null) return exact;
+    const max = this.maxLogical();
+    return max !== null && Number.isFinite(max) && rounded > max ? this.toTime(max) : null;
   }
 }
 

@@ -97,19 +97,25 @@ export function useFramePanels(
         try {
           addPanel(panel);
           // Resolved with the mount that survives React's commit (StrictMode replays setup and cleanup).
-          return await new Promise<PanelRef>((resolve, reject) => {
+          const resolved = await new Promise<PanelRef>((resolve, reject) => {
             const check = () => queueMicrotask(() => { const mountedPanel = kernel.panels.get(id); if (mountedPanel) resolve(mountedPanel.ref); });
             stop = kernel.change.watch(check);
             timer = setTimeout(() => reject(failure("unavailable", t("Panel did not mount"))), 10000);
             check();
           });
+          if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
+          return resolved;
         } catch (reason) {
           pendingPlacements.current.delete(id);
           commit(current => undoFailedOpen(current, before, id));
           throw reason;
         } finally { stop(); if (timer) clearTimeout(timer); }
       },
-      activate: panelRef => { mounted(panelRef); activatePanel(panelRef.panelId); },
+      activate: panelRef => {
+        mounted(panelRef);
+        activatePanel(panelRef.panelId);
+        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
+      },
       close: async (panelRef, options) => {
         mounted(panelRef);
         const denied = removePanel(panelRef.panelId, options);

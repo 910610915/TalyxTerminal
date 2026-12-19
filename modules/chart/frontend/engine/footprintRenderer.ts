@@ -227,15 +227,25 @@ function drawProfileRow(
   if (cluster === "profile") {
     const wTotal = Math.max(2, (lvl.totalVolume / maxTotal) * edges.clusterW);
     const wSell = lvl.totalVolume > 0 ? (lvl.sellVolume / lvl.totalVolume) * wTotal : 0;
+    const wBuy = lvl.totalVolume > 0 ? (lvl.buyVolume / lvl.totalVolume) * wTotal : 0;
+    const wNeutral = Math.max(0, wTotal - wSell - wBuy);
     if (isPoc) {
       ctx.fillStyle = pocBlockFill;
       ctx.fillRect(edges.leftEdge, row.top, wTotal, row.cellH);
     } else {
       const alpha = inVA ? 0.72 : 0.26;
-      ctx.fillStyle = withAlpha(colors.down, alpha);
-      ctx.fillRect(edges.leftEdge, row.top, wSell, row.cellH);
-      ctx.fillStyle = withAlpha(colors.up, alpha);
-      ctx.fillRect(edges.leftEdge + wSell, row.top, Math.max(0, wTotal - wSell), row.cellH);
+      if (wSell > 0) {
+        ctx.fillStyle = withAlpha(colors.down, alpha);
+        ctx.fillRect(edges.leftEdge, row.top, wSell, row.cellH);
+      }
+      if (wBuy > 0) {
+        ctx.fillStyle = withAlpha(colors.up, alpha);
+        ctx.fillRect(edges.leftEdge + wSell, row.top, wBuy, row.cellH);
+      }
+      if (wNeutral > 0.01) {
+        ctx.fillStyle = withAlpha(colors.text, alpha * 0.45);
+        ctx.fillRect(edges.leftEdge + wSell + wBuy, row.top, wNeutral, row.cellH);
+      }
     }
     return;
   }

@@ -893,7 +893,7 @@ def test_watchlists_stream_reconnects_after_transient_error():
             async def close(self):
                 self.closed = True
 
-        async def subscribe(_name, _params, *, workspace):
+        async def subscribe(_name, _params, *, workspace=None):
             nonlocal attempts
             attempts += 1
             return FakeSub(fail=attempts == 1)
@@ -1028,12 +1028,18 @@ def test_feed_live_transient_drop_reconnects_without_pausing_alerts(tmp_path, mo
         await settle(lambda: app.alerts.get("w1", alert["id"])["state"] == "active" and not second.closed)
         assert app.alerts.get("w1", alert["id"])["state"] == "active"
 
+        # Repeated transient drops keep reconnecting with capped backoff without pausing active alerts.
         for i, sess in enumerate((second,), start=1):
             sess.queue.put_nowait(ContractError("unavailable", f"drop {i}"))
             await settle(lambda n=i + 2: len(market.sessions) >= n)
         market.sessions[-1].queue.put_nowait(ContractError("unavailable", "drop 2"))
         await settle(lambda: len(market.sessions) >= 4)
         market.sessions[-1].queue.put_nowait(ContractError("unavailable", "drop 3"))
+        await settle(lambda: len(market.sessions) >= 5)
+        assert app.alerts.get("w1", alert["id"])["state"] == "active"
+
+        # A terminal error stops reconnecting and pauses the alert with source_failed.
+        market.sessions[-1].queue.put_nowait(ContractError("forbidden", "access revoked"))
         await settle(lambda: app.alerts.get("w1", alert["id"])["state"] == "paused")
         assert app.alerts.get("w1", alert["id"])["reason"]["code"] == "source_failed"
         await app.close()

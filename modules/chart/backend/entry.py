@@ -3,6 +3,7 @@ the panel's private routes and streams, and copying a workspace. The contract is
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -30,6 +31,9 @@ from .app import ChartApp
 module = Module("chart")
 app: ChartApp | None = None   # the running Chart, set when the process starts
 Answer = dict[str, Any]
+_LOG = logging.getLogger(__name__)
+_OPTIONAL_DEP_ERRORS = frozenset({"unknown_capability", "unavailable", "not_found", "source_disabled", "source_uninstalled"})
+_developer_watch_names: set[str] = set()
 
 
 async def _upgrade_v2_research_layers(ctx: Context) -> None:
@@ -122,12 +126,63 @@ async def start(ctx: Context) -> None:
     app.watch_platform(changes, _follow_workspaces)
     app.watch_platform(await ctx.subscribe("platform.settings.changes"), _follow_settings)
     app.watch_platform(await ctx.subscribe("platform.modules.changes"), _follow_modules)
+    await _subscribe_developer_events(ctx, app)
+
+
+async def _subscribe_developer_events(ctx: Context, target_app: ChartApp) -> None:
+    """Subscribe to optional Developer document/project events; silently degrade when Developer is absent."""
+    target_app._indicator_fingerprint = target_app._indicator_dir_fingerprint()
+    specs = (
+        ("developer.document_changed", _follow_developer_documents),
+        ("developer.projects_changed", _follow_developer_projects),
+    )
+    for event_name, handler in specs:
+        if event_name in _developer_watch_names:
+            continue
+        try:
+            sub = await ctx.subscribe(event_name)
+        except ContractError as exc:
+            if exc.code in _OPTIONAL_DEP_ERRORS:
+                _LOG.debug("Optional Developer event %s unavailable (%s); falling back to manual/file checks", event_name, exc.code)
+                continue
+            raise
+        _developer_watch_names.add(event_name)
+        target_app.watch_platform(sub, lambda stream, h=handler, name=event_name: _run_developer_watch(stream, h, name, target_app))
+
+
+async def _run_developer_watch(stream, handler, name: str, target_app: ChartApp) -> None:
+    try:
+        await handler(stream, target_app)
+    except ContractError as exc:
+        if exc.code in _OPTIONAL_DEP_ERRORS:
+            _LOG.debug("Optional Developer event %s stopped (%s)", name, exc.code)
+            return
+        raise
+    finally:
+        _developer_watch_names.discard(name)
+
+
+async def _follow_developer_documents(changes, target_app: ChartApp) -> None:
+    """Hot-reload indicator catalog & open charts when Developer saves or deletes a user indicator."""
+    async for change in changes:
+        kind = change.get("kind") if isinstance(change, dict) else None
+        ext = change.get("externalState") if isinstance(change, dict) else None
+        if kind in ("saved", "resolved") or ext == "deleted":
+            target_app.schedule_indicator_sync()
+
+
+async def _follow_developer_projects(changes, target_app: ChartApp) -> None:
+    """Refresh Chart's user indicator catalog when Developer project files change."""
+    async for _change in changes:
+        target_app.schedule_indicator_sync()
 
 
 async def _follow_modules(changes) -> None:
-    """Derived-value indicators and alerts react immediately when provider modules enable, disable, reload, or uninstall."""
+    """Derived-value indicators, alerts, and optional Developer hooks react when modules change."""
     async for _change in changes:
         await app.modules_changed()
+        if app is not None and getattr(app, "ctx", None) is not None:
+            await _subscribe_developer_events(app.ctx, app)
 
 
 async def _follow_workspaces(changes) -> None:
@@ -208,7 +263,7 @@ async def read_data(input: m.ReadDataInput, call: Call) -> Answer:
 async def write_chart(input: m.WriteChartInput, call: Call) -> m.ChartChangeResult:
     """op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params, source?}]}
     (oscillators and external derived metrics get their own pane; external metrics use source="derived" and name="<provider>:<key>") and returns chartId, revision and openTarget; show it with platform.panels.open_target.
-    op=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer).
+    op=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer); edits/removals/undo/redo on sync="layout" drawings automatically mirror to peer charts in the same layout.
     op=remove deletes indicators, drawings, comparisons or layers by id at baseRevision.
     op=delete deletes a chart document and closes its slot in mounted panels.
     op=undo / op=redo steps a chart's undo stack. Create also accepts layers:[ResearchLayer|FileRef], importId or copyOf alone.
@@ -299,7 +354,7 @@ async def read_indicator(input: m.ReadIndicatorInput, call: Call) -> Answer:
     """The indicator library. view=list: built-in, user, and external derived indicators (name, source, title, shortTitle, category,
     overlay), filter by query, category or source ("builtin", "user", "derived"), 100 per page. view=one: description, visibleRange, inputs, outputs,
     alertConditions, load error/line, and user file uri. Pass includeSource=true (and optional file for multi-file
-    folders) to read sourceCode and list folder files directly for built-in and user indicators."""
+    folders) to read sourceCode and list folder files; long files paginate within 20,000 characters via startChar/nextChar (and nextCursor)."""
     return await actions.read_indicator(app, _value(input), call)
 
 

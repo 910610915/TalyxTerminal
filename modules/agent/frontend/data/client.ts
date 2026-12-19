@@ -6,12 +6,36 @@ import type { AgentMemory, AgentSettings, Attachment, ChildDetail, ChildRun, Con
 /** The files a chat takes, by extension, as the backend accepts them: images, PDF and UTF-8 text (code reads as plain text). */
 const ATTACHMENT_TYPES: Record<string, string> = {
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".pdf": "application/pdf",
-  ".txt": "text/plain", ".md": "text/markdown", ".csv": "text/csv", ".json": "application/json", ".py": "text/plain", ".log": "text/plain",
+  ".txt": "text/plain", ".md": "text/markdown", ".csv": "text/csv", ".tsv": "text/plain",
+  ".json": "application/json", ".jsonl": "text/plain", ".log": "text/plain",
+  ".py": "text/plain", ".pine": "text/plain", ".mq4": "text/plain", ".mq5": "text/plain", ".mqh": "text/plain",
+  ".ts": "text/plain", ".tsx": "text/plain", ".js": "text/plain", ".jsx": "text/plain", ".mjs": "text/plain", ".cjs": "text/plain",
+  ".yaml": "text/plain", ".yml": "text/plain", ".toml": "text/plain",
+  ".sql": "text/plain", ".sh": "text/plain", ".ps1": "text/plain", ".bat": "text/plain",
+  ".css": "text/plain", ".html": "text/plain", ".htm": "text/plain", ".xml": "text/plain",
+  ".ini": "text/plain", ".cfg": "text/plain", ".conf": "text/plain", ".env": "text/plain",
+  ".c": "text/plain", ".h": "text/plain", ".cpp": "text/plain", ".hpp": "text/plain",
+  ".rs": "text/plain", ".go": "text/plain", ".java": "text/plain", ".cs": "text/plain", ".rb": "text/plain", ".r": "text/plain",
 };
 export const ATTACHMENT_ACCEPT = Object.keys(ATTACHMENT_TYPES).join(",");
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+/** Pasted text beyond this threshold is auto-converted into a temporary `.txt` attachment instead of hitting message limits. */
+export const LONG_PASTE_CHAR_THRESHOLD = 30_000;
+
 export function attachmentType(name: string): string | null {
   const dot = name.lastIndexOf(".");
   return dot < 0 ? null : ATTACHMENT_TYPES[name.slice(dot).toLowerCase()] ?? null;
+}
+
+export function createPastedTextAttachment(content: string, existingNames: readonly string[] = []): File {
+  const taken = new Set(existingNames);
+  let index = 1;
+  let name = "pasted-1.txt";
+  while (taken.has(name)) {
+    index += 1;
+    name = `pasted-${index}.txt`;
+  }
+  return new File([content], name, { type: "text/plain" });
 }
 
 /** One request to Agent's own backend (its private routes): {operation, value} in, the value or its refusal out. */
@@ -61,7 +85,9 @@ export class AgentClient {
   delete(conversationId: string) { return this.conversation<null>("delete", { conversationId }); }
   events(conversationId: string, after: number) { return this.conversation<{ items: ConversationEvent[]; nextAfter: number | null }>("events", { conversationId, after }); }
   async upload(conversationId: string, file: File, signal?: AbortSignal): Promise<Attachment> {
-    const upload = await this.conversation<{ id: string }>("upload_start", { conversationId, name: file.name, mime: attachmentType(file.name)!, size: file.size }, { signal });
+    const mime = attachmentType(file.name);
+    if (!mime) throw failure("unsupported", t("Attach a supported image, PDF or UTF-8 text file"));
+    const upload = await this.conversation<{ id: string }>("upload_start", { conversationId, name: file.name, mime, size: file.size }, { signal });
     try {
       for (let offset = 0; offset < file.size; offset += 128 * 1024) {
         const bytes = new Uint8Array(await file.slice(offset, offset + 128 * 1024).arrayBuffer());

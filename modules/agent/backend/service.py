@@ -8,7 +8,6 @@ import contextvars
 import hashlib
 import json
 import logging
-import mimetypes
 import posixpath
 import re
 import shutil
@@ -31,7 +30,14 @@ from .changes import Changes
 from .children import ChildRuns
 from .completions import Completions
 from .engine import ConversationEngine
-from .files import Files
+from .files import (
+    ATTACHMENT_MAX_BYTES,
+    BINARY_ATTACHMENT_MIMES,
+    INLINE_TEXT_ATTACHMENT_BYTES,
+    TEXT_ATTACHMENT_MIMES,
+    Files,
+    normalize_attachment_mime,
+)
 from .history import History
 from .instructions import InstructionService
 from .knowledge import AgentKnowledge
@@ -478,8 +484,23 @@ class AgentService:
                 blocks.append({"type": "file", "base64": base64.b64encode(data).decode(), "mime_type": "application/pdf", "filename": attachment["name"]})
             else:
                 text = data.decode("utf-8-sig")
-                blocks.append({"type": "text", "text": "Attachment " + attachment["name"] + ":\n" + text})
-                blocks.append({"type": "text", "text": self.input_source("attachment", attachment_id, text)})
+                if len(data) <= INLINE_TEXT_ATTACHMENT_BYTES:
+                    blocks.append({"type": "text", "text": "Attachment " + attachment["name"] + ":\n" + text})
+                    blocks.append({"type": "text", "text": self.input_source("attachment", attachment_id, text)})
+                else:
+                    virtual_path = await asyncio.to_thread(
+                        self.materialize_text_attachment, conversation["id"], attachment, text
+                    )
+                    line_count = len(text.splitlines())
+                    blocks.append({
+                        "type": "text",
+                        "text": (
+                            f"Large text attachment {attachment['name']} ({len(data)} bytes, {line_count} lines) "  # i18n: ignore (model input)
+                            f"was saved to {virtual_path}. "
+                            "Use read_file (with offset and limit) or grep to inspect it in chunks."
+                        ),
+                    })
+                    blocks.append({"type": "text", "text": self.input_source("attachment", attachment_id)})
         if turn["view"] is not None:
             blocks.append({"type": "text", "text": "Current workspace view (observed when the user sent this message):\n" +
                   encode({key: value for key, value in turn['view'].items() if key != 'workspaceId'})})
@@ -820,26 +841,45 @@ class AgentService:
             raise ContractError("conflict", t("An immutable attachment changed on disk; attach it again"))
         return data
 
+    def materialize_text_attachment(self, conversation_id: str, attachment: dict, text: str) -> str:
+        """Write a large UTF-8 text attachment into the conversation's private /.agent/attachments/ folder."""
+        raw_name = Path(attachment["name"]).name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
+        while ".." in safe_name:
+            safe_name = safe_name.replace("..", "_")
+        safe_name = safe_name.lstrip("._") or "attachment.txt"
+        if len(safe_name) > 120:
+            stem = Path(safe_name).stem[:96]
+            suffix = Path(safe_name).suffix[:20]
+            safe_name = f"{stem}{suffix}"
+        filename = f"{attachment['id'][:12]}-{safe_name}"
+        folder = self.root / "files" / conversation_id / ".agent" / "attachments"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / filename
+        encoded = text.encode("utf-8")
+        if not target.is_file() or target.stat().st_size != len(encoded):
+            target.write_bytes(encoded)
+        return f"/.agent/attachments/{filename}"
+
     def attach(self, conversation_id, workspace, name, mime, content, *, attachment_id=None):
         self.store.conversation(conversation_id, workspace)
-        if len(content) > 10 * 1024 * 1024:
+        if not name or len(name) > 200 or Path(name).name != name:
+            raise ContractError("invalid_input", t("Use a file name without a directory path"))
+        if len(content) > ATTACHMENT_MAX_BYTES:
             raise ContractError("attachment_too_large", t("Each attachment may contain at most 10 MiB"))
-        if mime not in {"image/png", "image/jpeg", "image/webp", "application/pdf", "text/plain", "text/markdown", "text/csv", "application/json"}:
+        canonical_mime = normalize_attachment_mime(name, mime)
+        if canonical_mime not in BINARY_ATTACHMENT_MIMES and canonical_mime not in TEXT_ATTACHMENT_MIMES:
             raise ContractError("unsupported", t("Attach a supported image, PDF or UTF-8 text file"))
-        if mime not in {"image/png", "image/jpeg", "image/webp", "application/pdf"}:
+        if canonical_mime not in BINARY_ATTACHMENT_MIMES:
             try:
                 content.decode("utf-8")
             except UnicodeDecodeError as error:
                 raise ContractError("invalid_input", t("Text attachments must use UTF-8")) from error
-            if len(content) > 100000:
-                raise ContractError("attachment_too_large", t("Text attachments may contain at most 100000 bytes"))
-        if not name or len(name) > 200 or Path(name).name != name:
-            raise ContractError("invalid_input", t("Use a file name without a directory path"))
         attachment_id = attachment_id or uuid4().hex
         directory = self.root / "attachments"
         directory.mkdir(exist_ok=True)
         (directory / attachment_id).write_bytes(content)
-        value = {"id": attachment_id, "name": name, "mime": mime or mimetypes.guess_type(name)[0],
+        value = {"id": attachment_id, "name": name, "mime": canonical_mime,
                  "size": len(content), "digest": hashlib.sha256(content).hexdigest(), "state": "complete"}
         with self.store.transaction():
             self.store.db.execute("INSERT OR REPLACE INTO attachments VALUES (?,?,?)", (attachment_id, conversation_id, encode(value)))
@@ -847,7 +887,7 @@ class AgentService:
 
     def upload_start(self, conversation_id, workspace, name, mime, size):
         self.store.conversation(conversation_id, workspace)
-        if type(size) is not int or not 0 <= size <= 10 * 1024 * 1024:
+        if type(size) is not int or not 0 <= size <= ATTACHMENT_MAX_BYTES:
             raise ContractError("attachment_too_large", t("Each attachment may contain at most 10 MiB"))
         if not name or len(name) > 200 or Path(name).name != name:
             raise ContractError("invalid_input", t("Use a file name without a directory path"))
@@ -855,7 +895,8 @@ class AgentService:
         directory = self.root / "attachments"
         directory.mkdir(exist_ok=True)
         (directory / attachment_id).touch(exist_ok=False)
-        value = {"id": attachment_id, "name": name, "mime": mime, "size": size, "state": "uploading", "received": 0}
+        canonical_mime = normalize_attachment_mime(name, mime)
+        value = {"id": attachment_id, "name": name, "mime": canonical_mime, "size": size, "state": "uploading", "received": 0}
         with self.store.transaction():
             self.store.db.execute("INSERT INTO attachments VALUES (?,?,?)", (attachment_id, conversation_id, encode(value)))
         return value

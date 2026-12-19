@@ -24,7 +24,8 @@ class Ready:
 
 def test_a_copy_needs_every_module_with_panels_in_the_saved_layout_running(tmp_path):
     async def scenario():
-        root = prepare(tmp_path / "official", ("late", "echo"))
+        root = prepare(tmp_path / "official", ("echo",))
+        prepare(tmp_path / "user" / "installed-modules", ("late",))
         host = Host(HostConfig(data_dir=tmp_path / "data", user_dir=tmp_path / "user", official_root=root,
                                secrets_store=MemorySecrets()))
         host.catalog.discover()

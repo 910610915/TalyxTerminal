@@ -39,8 +39,16 @@ function windowEnd(times: readonly number[], end: number, closeTimes?: readonly 
 }
 
 /** Dates are aligned against the actual Market opens, including exchange holidays and changes in UTC offset. */
-export function alignedPoints(times: readonly number[], points: ResearchPoint[], start: number, end: number, closeTimes?: readonly number[]) {
-  const effectiveEnd = windowEnd(times, end, closeTimes);
+export function alignedPoints(
+  times: readonly number[],
+  points: ResearchPoint[],
+  start: number,
+  end: number,
+  closeTimes?: readonly number[],
+  cutoffMs?: number | null,
+) {
+  const rawEnd = windowEnd(times, end, closeTimes);
+  const effectiveEnd = cutoffMs !== null && cutoffMs !== undefined ? Math.min(rawEnd, cutoffMs) : rawEnd;
   const values = new Map<number, { instant: number; value: number | null }>();
   for (const point of points) {
     const instant = Date.parse(point.time);
@@ -53,8 +61,16 @@ export function alignedPoints(times: readonly number[], points: ResearchPoint[],
   return [...values].sort(([a], [b]) => a - b).map(([time, point]) => point.value === null ? { time } : { time, value: point.value });
 }
 
-export function alignedMarkers(times: readonly number[], markers: ResearchMarker[], start: number, end: number, closeTimes?: readonly number[]) {
-  const effectiveEnd = windowEnd(times, end, closeTimes);
+export function alignedMarkers(
+  times: readonly number[],
+  markers: ResearchMarker[],
+  start: number,
+  end: number,
+  closeTimes?: readonly number[],
+  cutoffMs?: number | null,
+) {
+  const rawEnd = windowEnd(times, end, closeTimes);
+  const effectiveEnd = cutoffMs !== null && cutoffMs !== undefined ? Math.min(rawEnd, cutoffMs) : rawEnd;
   return markers.flatMap(marker => {
     const instant = Date.parse(marker.time);
     if (instant < start || instant > effectiveEnd) return [];
@@ -139,7 +155,16 @@ function attachFills(view: ChartView, points: FillPoint[], palette: ChartColors,
 }
 
 /** Render supplied values without recomputing them. The embed and document use this same overlay. */
-export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pane[], times: readonly number[], closeTimes?: readonly number[], colors?: ChartColors, preference?: Display["tradeMarkers"]) {
+export function drawResearch(
+  view: ChartView,
+  layers: ResearchLayer[],
+  panes: Pane[],
+  times: readonly number[],
+  closeTimes?: readonly number[],
+  colors?: ChartColors,
+  preference?: Display["tradeMarkers"],
+  cutoffMs?: number | null,
+) {
   const indexes = new Map(panes.map((pane, index) => [pane.id, index]));
   const palette = colors ?? chartColors(), outputs: ISeriesApi<SeriesType, number>[] = [];
   const labelStyle = { color: palette.text, fontSize: palette.fontSize, fontFamily: tokenValue("--tx-font") };
@@ -159,7 +184,7 @@ export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pa
       const output = series.style === "area" ? view.chart.addSeries(AreaSeries, { ...options, lineColor: color,
         topColor: withAlpha(color, 0.28), bottomColor: withAlpha(color, 0.02) }, index)
         : view.chart.addSeries(LineSeries, { ...options, color, lineType: series.style === "step" ? LineType.WithSteps : LineType.Simple }, index);
-      const data = alignedPoints(times, series.points, start, end, closeTimes);
+      const data = alignedPoints(times, series.points, start, end, closeTimes, cutoffMs);
       output.setData(data);
       outputs.push(output);
       if (!legends.has(id)) legends.set(id, { title: "", names: [], entries: [] });
@@ -173,7 +198,7 @@ export function drawResearch(view: ChartView, layers: ResearchLayer[], panes: Pa
       }
       legend.entries.push(definedEntries);
     }
-    for (const { open, index, marker } of alignedMarkers(times, layer.markers, start, end, closeTimes)) {
+    for (const { open, index, marker } of alignedMarkers(times, layer.markers, start, end, closeTimes, cutoffMs)) {
       const buy = marker.side === "buy";
       markers.push({ time: open, index, side: marker.side });
       const details = fills.get(open) ?? [];

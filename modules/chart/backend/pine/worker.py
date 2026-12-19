@@ -39,6 +39,7 @@ os.environ["PYNE_SAVE_SCRIPT_TOML"] = "0"
 
 from pynecore import lib  # noqa: E402
 from pynecore.core import runner_context, script, viz  # noqa: E402
+from pynecore.core import security as pyne_security  # noqa: E402
 from pynecore.core.script_runner import LIVE_TRANSITION, ScriptRunner, import_script  # noqa: E402
 from pynecore.core.syminfo import SymInfo  # noqa: E402
 from pynecore.types.color import Color  # noqa: E402
@@ -55,6 +56,7 @@ from modules.chart.backend.pine.feed import (  # noqa: E402
     forming_file,
     row_line,
 )
+from modules.chart.backend.pine.process import extract_log_error_summary  # noqa: E402
 from modules.chart.backend.pine.symbols import color_param  # noqa: E402
 
 intrabars.quiet_empty_periods()  # at import, not in main(): the security children import this module too
@@ -123,6 +125,33 @@ def install_pynecore_fixes() -> None:
     # 2. Isolate pynecore.types.na._bool_na per runner context so na_bool=True scripts never leak.
     if "pynecore.types.na" not in runner_context._EXTRA_KEYS:
         runner_context._EXTRA_KEYS["pynecore.types.na"] = ("_bool_na",)
+    # 3. Track each Instance's security child states so Instance.stop() signals stop_event immediately.
+    orig_setup = getattr(pyne_security, "setup_security_states", None)
+    if orig_setup is not None and not getattr(orig_setup, "_talyx_wrapped", False):
+        def tracked_setup_security_states(*args, **kwargs):
+            result = orig_setup(*args, **kwargs)
+            sec_states = result[0] if isinstance(result, tuple) and result else None
+            thread = threading.current_thread()
+            if isinstance(sec_states, dict) and isinstance(thread, Instance):
+                thread.register_sec_states(sec_states)
+            return result
+
+        tracked_setup_security_states._talyx_wrapped = True
+        pyne_security.setup_security_states = tracked_setup_security_states
+    # 4. Abort security child waits immediately once Instance.stop() is requested, preventing
+    #    chart threads from deadlocking on done_event/data_ready after stop_event ends the child cleanly.
+    orig_wait = getattr(pyne_security, "_wait_with_liveness", None)
+    if orig_wait is not None and not getattr(orig_wait, "_talyx_wrapped", False):
+        def tracked_wait_with_liveness(event, sec_id, sec_processes, failed_children=None):
+            thread = threading.current_thread()
+            if isinstance(thread, Instance) and thread.stopped:
+                raise MissingData("stopped")
+            orig_wait(event, sec_id, sec_processes, failed_children)
+            if isinstance(thread, Instance) and thread.stopped:
+                raise MissingData("stopped")
+
+        tracked_wait_with_liveness._talyx_wrapped = True
+        pyne_security._wait_with_liveness = tracked_wait_with_liveness
 
 
 install_inputs()  # at import too: the security children run the script's inputs as well
@@ -229,6 +258,47 @@ def _unlink_quiet(path: Path) -> None:
         pass
 
 
+_WRITE_RETRY_WINERRORS = frozenset({5, 32, 33})
+
+
+def _is_retryable_io_error(error: OSError) -> bool:
+    return isinstance(error, PermissionError) or getattr(error, "winerror", None) in _WRITE_RETRY_WINERRORS
+
+
+def _write_text_retry(path: Path, text: str, *, attempts: int = 6, base_delay: float = 0.01) -> None:
+    for attempt in range(attempts):
+        try:
+            write_text_atomic(path, text, encoding="utf-8")
+            return
+        except OSError as error:
+            if not _is_retryable_io_error(error) or attempt + 1 >= attempts:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _append_line_retry(path: Path, line: str, *, attempts: int = 6, base_delay: float = 0.01) -> None:
+    for attempt in range(attempts):
+        try:
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(line)
+            return
+        except OSError as error:
+            if not _is_retryable_io_error(error) or attempt + 1 >= attempts:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _child_crash_summary(limit: int = 2400) -> str:
+    log_path = os.environ.get("TALYX_PINE_LOG")
+    if not log_path:
+        return ""
+    try:
+        data = Path(log_path).read_bytes()
+    except OSError:
+        return ""
+    return extract_log_error_summary(data[-limit:].decode("utf-8", errors="replace").strip())
+
+
 def _forming_io_lock(key: str) -> threading.Lock:
     with _forming_lock:
         return _forming_io_locks.setdefault(key, threading.Lock())
@@ -318,12 +388,15 @@ def isolated(root: Path | None):
     with _imports:
         importlib.invalidate_caches()
         before = set(sys.modules)
+        libs_before = len(script._registered_libraries) if isinstance(getattr(script, "_registered_libraries", None), list) else None
         resolved_root = root.resolve() if root is not None else None
         if resolved_root is not None:
             sys.path.insert(0, str(resolved_root))
         try:
             yield
         finally:
+            if libs_before is not None and isinstance(getattr(script, "_registered_libraries", None), list):
+                del script._registered_libraries[libs_before:]
             if resolved_root is not None:
                 sys.path.remove(str(resolved_root))
                 for name in set(sys.modules) - before:
@@ -564,8 +637,29 @@ class Instance(threading.Thread):
         self.context = None
         self.needs: set[str] = set()  # other (symbol, timeframe) feeds, "SYMBOL@TF"
         self.stopped = False
+        self._sec_lock = threading.Lock()
+        self._sec_states: list[dict] = []
         self.queued = 0  # real-time bars handed to this instance (by the command thread) ...
         self.done = 0  # ... and handled (by this thread): the difference is waiting
+
+    def register_sec_states(self, sec_states: dict) -> None:
+        with self._sec_lock:
+            self._sec_states.append(sec_states)
+            already_stopped = self.stopped
+        if already_stopped:
+            self._signal_sec_states([sec_states])
+
+    @staticmethod
+    def _signal_sec_states(groups: list[dict]) -> None:
+        for group in groups:
+            for state in list(group.values()):
+                for attr in ("stop_event", "advance_event", "done_event", "data_ready"):
+                    ev = getattr(state, attr, None)
+                    if ev is not None:
+                        try:
+                            ev.set()
+                        except (OSError, ValueError, BrokenPipeError):
+                            pass
 
     # Rows and colors are read in this runner's run state, after the runner yielded or before
     # the feed hands it the next item.
@@ -665,7 +759,7 @@ class Instance(threading.Thread):
             _clear_active_owner(self)
         while True:
             item = self._pop()
-            if item is _STOP:
+            if self.stopped or item is _STOP:
                 return
             if item[0] == "signal_stage":
                 self.signal_ctx.merge_delta(item[1])
@@ -885,6 +979,14 @@ class Instance(threading.Thread):
                 line_no, rel_file = None, None
             else:
                 msg, line_no, rel_file = _format_script_error(error, self.path, self.root)
+                if "died unexpectedly" in msg or "exit code" in msg:
+                    try:
+                        sys.stderr.flush()
+                    except OSError:
+                        pass
+                    summary = _child_crash_summary()
+                    if summary and summary not in msg:
+                        msg = f"{msg} — {summary}"[:2000]
             emit({"id": self.instance_id, "op": "error",
                   "code": "missing_data" if isinstance(error, MissingData) else "script_error",
                   "message": msg,
@@ -895,6 +997,8 @@ class Instance(threading.Thread):
             bars.close()  # here, not when the collector gets to it in another thread: a run that stopped holds no lock
             pine_signals.use(None)
             _clear_active_owner(self)
+            with self._sec_lock:
+                self._sec_states.clear()
             LIVE.discard(self)
 
     def prefetch(self, runner: ScriptRunner, syminfo: SymInfo) -> None:
@@ -944,9 +1048,14 @@ class Instance(threading.Thread):
     def stop(self):
         with _out:
             self.stopped = True
+        with self._sec_lock:
+            groups = list(self._sec_states)
+        if groups:
+            self._signal_sec_states(groups)
         _clear_active_owner(self)
         LIVE.discard(self)
         with self._q_cond:
+            self._q.clear()
             self._q.append(_STOP)
             self._q_cond.notify_all()
         with _feeds:
@@ -1236,6 +1345,7 @@ def main() -> None:
     ready = READY
     series: dict[str, Series] = {}
     instances: dict[str, Instance] = {}
+    stopping_by_need: dict[str, list[Instance]] = {}
     # The protocol moves off the standard handles: on Windows a pending read on the stdin pipe
     # blocks every child process creation (request.security children would hang), and scripts'
     # prints never reach the protocol.
@@ -1322,11 +1432,15 @@ def main() -> None:
             if instance is not None:
                 instance.series.instances.pop(instance.instance_id, None)
                 instance.stop()
+                for need_key in list(instance.needs):
+                    stopping_by_need.setdefault(need_key, []).append(instance)
         elif op == "drop":
             dropped = series.pop(message["series"], None)
             for instance in dropped.instances.values() if dropped else ():
                 instances.pop(instance.instance_id, None)
                 instance.stop()
+                for need_key in list(instance.needs):
+                    stopping_by_need.setdefault(need_key, []).append(instance)
         elif op == "feed":
             # Another symbol's or timeframe's bars: the whole history ("replace": the Host's history
             # file, then the bars after it) or one bar. Forming ticks stay in memory and flush lazily
@@ -1334,8 +1448,22 @@ def main() -> None:
             symbol, timeframe = message["symbol"], message["timeframe"]
             path, fpath, key = feed_file(FEEDS, symbol, timeframe), forming_file(FEEDS, symbol, timeframe), f"{symbol}@{timeframe}"
             if message["kind"] == "replace":
+                # Give any stopped instances referencing this secondary feed a brief grace period to close child readers before replacing the file.
+                draining = stopping_by_need.pop(key, ())
+                for old_inst in draining:
+                    if old_inst.is_alive():
+                        old_inst.join(timeout=0.5)
                 lines = [["h", message["file"], message["count"]], *(row_line("c", bar) for bar in message["tail"])]
-                write_text_atomic(path, "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+                try:
+                    _write_text_retry(path, "".join(json.dumps(line) + "\n" for line in lines))
+                except OSError as exc:
+                    sys.stderr.write(f"Pine worker failed to write secondary feed {path.name}: {exc}\n")
+                    sys.stderr.flush()
+                    with _feeds:
+                        ready.discard(key)
+                        FAILED[key] = f"Failed to write secondary feed cache ({exc})"
+                        _feeds.notify_all()
+                    continue
                 with _forming_io_lock(key):
                     if message["forming"] is not None:
                         frow = row_line("f", message["forming"])
@@ -1344,7 +1472,7 @@ def main() -> None:
                             ver = (prev[3] + 1) if prev is not None else 1
                             _forming_feeds[key] = (fpath, frow, False, ver)
                         try:
-                            write_text_atomic(fpath, json.dumps(frow, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
+                            _write_text_retry(fpath, json.dumps(frow, separators=(",", ":"), allow_nan=False) + "\n")
                         except OSError:
                             with _forming_lock:
                                 cur = _forming_feeds.get(key)
@@ -1355,12 +1483,17 @@ def main() -> None:
                             _forming_feeds.pop(key, None)
                         _unlink_quiet(fpath)
                 with _feeds:
+                    FAILED.pop(key, None)
                     ready.add(key)
                     _feeds.notify_all()
             elif message["closed"]:
                 bar = message["bar"]
-                with path.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(row_line("c", bar)) + "\n")
+                try:
+                    _append_line_retry(path, json.dumps(row_line("c", bar)) + "\n")
+                except OSError as exc:
+                    sys.stderr.write(f"Pine worker failed to append secondary bar to {path.name}: {exc}\n")
+                    sys.stderr.flush()
+                    continue
                 with _forming_io_lock(key):
                     clear_file = False
                     ver = 0

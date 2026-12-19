@@ -734,6 +734,122 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
     createRoot(document.getElementById("root")).render(React.createElement(Harness));
   </script>`;
 
+  const communityFixture = `<style>html,body,#root{margin:0;width:100%;height:100%;overflow:hidden}</style>
+    <div id="root"></div><script type="module">
+    import React from "react";
+    import { createRoot } from "react-dom/client";
+    import { TxDialog } from "@talyx/sdk";
+    import { FrontendKernel } from "/src/kernel/registry.ts";
+    import CommunityScreen from "/src/shell/CommunityScreen.tsx";
+
+    const kernel = new FrontendKernel();
+    const longParagraph = "Long description line for scrolling verification. ".repeat(60);
+    const definitions = [
+      {
+        id: "chart", name: "Chart", version: "1.0.0", description: longParagraph, source: "official",
+        enabled: true, state: "ready", problem: null, pid: 101, digest: "d-chart", assetBase: "",
+        manifest: {
+          manifestVersion: 5, id: "chart", name: "Chart", version: "1.0.0",
+          entries: {}, panels: { main: { title: "Chart", icon: "chart" } },
+        },
+        contract: {
+          contractVersion: "1", module: "chart",
+          actions: {
+            open: { description: "Open a chart panel" },
+            read_data: { description: "Read OHLCV bars for an instrument" },
+          },
+          streams: {}, events: {}, extensionPoints: {}, settings: {}, $defs: {},
+        },
+      },
+      {
+        id: "legacy_off", name: "Legacy Official", version: "1.0.0", description: "Disabled official module", source: "official",
+        enabled: false, state: "stopped", problem: null, pid: null, digest: "d-legacy", assetBase: "",
+        manifest: { manifestVersion: 5, id: "legacy_off", name: "Legacy Official", version: "1.0.0", entries: {}, panels: {} },
+        contract: { contractVersion: "1", module: "legacy_off", actions: {}, streams: {}, events: {}, extensionPoints: {}, settings: {}, $defs: {} },
+      },
+      {
+        id: "custom_ext", name: "Custom External", version: "0.4.0", description: "Community add-on", source: "installed",
+        enabled: true, state: "ready", problem: null, pid: 102, digest: "d-custom", assetBase: "",
+        manifest: {
+          manifestVersion: 5, id: "custom_ext", name: "Custom External", version: "0.4.0",
+          author: "Acme", entries: {}, panels: { main: { title: "Custom Panel", icon: "blocks" } },
+        },
+        contract: { contractVersion: "1", module: "custom_ext", actions: {}, streams: {}, events: {}, extensionPoints: {}, settings: {}, $defs: {} },
+      },
+    ];
+    kernel.setDefinitions(definitions);
+    const listed = definitions.map(d => ({
+      id: d.id, name: d.name, version: d.version, description: d.description, source: d.source,
+      enabled: d.enabled, state: d.state, problem: d.problem, pid: d.pid,
+    }));
+
+    window.__shellTestRuntime = {
+      kernel,
+      faults: new Map(),
+      refresh: async () => undefined,
+      retry: async () => undefined,
+      bridge: {
+        subscribe: async () => ({ id: "s", close: async () => undefined }),
+      },
+      platform: {
+        "modules.list": async () => listed,
+        "modules.sources": async () => [],
+        "workspace.list": async () => ({ saved: [] }),
+        "modules.reload": async () => ({}),
+        "modules.enable": async () => ({}),
+        "modules.disable": async () => ({}),
+      },
+    };
+
+    function Harness() {
+      const [dialogOpen, setDialogOpen] = React.useState(false);
+      const [shellHidden, setShellHidden] = React.useState(false);
+      window.__setCommunityDialogOpen = setDialogOpen;
+      window.__setCommunityHidden = setShellHidden;
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement("div", { "data-testid": "community-wrap", hidden: shellHidden },
+          React.createElement(CommunityScreen, { onOpenModule: () => undefined, initialFocus: null }),
+        ),
+        React.createElement(TxDialog, {
+          open: dialogOpen,
+          onOpenChange: setDialogOpen,
+          title: "Overlay dialog",
+        }, React.createElement("p", null, "Modal content")),
+      );
+    }
+    createRoot(document.getElementById("root")).render(React.createElement(Harness));
+  </script>`;
+
+  const bannersFixture = `<style>html,body,#root{margin:0;width:100%;height:100%}</style>
+    <div id="root"></div><script type="module">
+    import React from "react";
+    import { createRoot } from "react-dom/client";
+    import { TxRoot } from "@talyx/sdk";
+    import "/src/shell/PlatformUi.css";
+    import { InAppNotificationBanner } from "/src/shell/InAppNotificationBanner.tsx";
+
+    let emitBanner = null;
+    window.__emitBanner = item => emitBanner?.(item);
+    window.__navigated = [];
+    window.__shellTestRuntime = {
+      ready: async () => undefined,
+      bridge: {
+        subscribe: async (topic, _params, cb) => {
+          if (topic === "platform.notifications.banners") emitBanner = cb;
+          return { id: "banner-sub", close: async () => { emitBanner = null; } };
+        },
+      },
+    };
+
+    createRoot(document.getElementById("root")).render(
+      React.createElement(TxRoot, null,
+        React.createElement(InAppNotificationBanner, { onNavigate: target => window.__navigated.push(target) }),
+      ),
+    );
+  </script>`;
+
   beforeAll(async () => {
     server = await createServer({
       root: fileURLToPath(new URL("../../", import.meta.url)),
@@ -752,6 +868,10 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
           if (source === "../kernel/runtime" && importer?.includes("DeclaredSettings.tsx")) return "\0shell-test-runtime";
           if (source === "../kernel/runtime" && importer?.includes("PlatformControls.tsx")) return "\0shell-test-runtime";
           if (source === "../kernel/runtime" && importer?.includes("ExternalSignalsSettings.tsx")) return "\0shell-test-runtime";
+          if (source === "../kernel/runtime" && importer?.includes("communityData.ts")) return "\0shell-test-runtime";
+          if (source === "../kernel/runtime" && importer?.includes("communityManage.tsx")) return "\0shell-test-runtime";
+          if (source === "../kernel/runtime" && importer?.includes("ModuleIcon.tsx")) return "\0shell-test-runtime";
+          if (source === "../kernel/runtime" && importer?.includes("InAppNotificationBanner.tsx")) return "\0shell-test-runtime";
         },
         load(id) {
           if (id === "\0shell-test-runtime") return "export const platformRuntime=()=>window.__shellTestRuntime;";
@@ -772,6 +892,8 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
             "/__sw_slider__": sliderFixture,
             "/__sw_external_ai__": externalAiFixture,
             "/__sw_external_signals__": externalSignalsFixture,
+            "/__sw_community__": communityFixture,
+            "/__sw_banners__": bannersFixture,
           };
           for (const [path, html] of Object.entries(routes)) {
             dev.middlewares.use(path, async (request, response) => {
@@ -1399,6 +1521,215 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
     await page.locator('[data-settings-section="external_signals"][data-settings-scope="global"]').waitFor({ timeout: 5_000 });
     const navTexts = await page.locator(".talyx-settings-nav .talyx-settings-link").allTextContents();
     expect(navTexts.slice(0, 4)).toEqual(["General", "Notifications", "External signals", "External AI"]);
+    await page.close();
+  }, 30_000);
+
+  it("keeps Discover detail back bar sticky, exits on re-click or Esc without hijacking dialogs, and organizes Installed details", async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1280, height: 640 });
+    await page.goto(`${origin}/__sw_community__`);
+
+    // Open Chart official module detail page in Discover.
+    await page.locator(".cm-feature", { hasText: "Chart" }).click();
+    const backBar = page.locator(".cm-back-bar");
+    await backBar.waitFor({ timeout: 10_000 });
+    expect(await backBar.textContent()).toContain("Back");
+    expect(await backBar.textContent()).toContain("All");
+
+    // Mask is disabled on detail page so the sticky back bar is not faded/clipped, and stays pinned while scrolling.
+    const maskImage = await page.locator(".cm-main").evaluate(el => getComputedStyle(el).maskImage);
+    expect(maskImage).toBe("none");
+    await page.locator(".cm-main").evaluate(el => { el.scrollTop = 280; });
+    const pinnedDelta = await page.evaluate(() => {
+      const mainRect = document.querySelector(".cm-main")!.getBoundingClientRect();
+      const barRect = document.querySelector(".cm-back-bar")!.getBoundingClientRect();
+      return Math.abs(barRect.top - mainRect.top);
+    });
+    expect(pinnedDelta).toBeLessThanOrEqual(2);
+
+    // Clicking the Back button returns to the Discover front page.
+    await page.locator(".cm-back").click();
+    await page.locator(".cm-feature", { hasText: "Chart" }).waitFor({ timeout: 5_000 });
+
+    // Re-open Chart detail, then click already-selected Discover segment to return to list.
+    await page.locator(".cm-feature", { hasText: "Chart" }).click();
+    await backBar.waitFor({ timeout: 5_000 });
+    await page.getByRole("group", { name: "Community" }).getByRole("button", { name: "Discover" }).click();
+    await page.locator(".cm-feature", { hasText: "Chart" }).waitFor({ timeout: 5_000 });
+
+    // Re-open Chart detail; Esc must close an overlaid dialog first without closing the detail page, then exit detail page on next Esc.
+    await page.locator(".cm-feature", { hasText: "Chart" }).click();
+    await backBar.waitFor({ timeout: 5_000 });
+    await page.evaluate(() => (window as unknown as { __setCommunityDialogOpen: (open: boolean) => void }).__setCommunityDialogOpen(true));
+    await page.locator(".tx-dialog", { hasText: "Overlay dialog" }).waitFor({ timeout: 5_000 });
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".tx-dialog"));
+    expect(await backBar.isVisible()).toBe(true);
+    await page.keyboard.press("Escape");
+    await page.locator(".cm-feature", { hasText: "Chart" }).waitFor({ timeout: 5_000 });
+
+    // Re-open Chart detail, switch to Installed, verify Esc does not close hidden Discover detail.
+    await page.locator(".cm-feature", { hasText: "Chart" }).click();
+    await backBar.waitFor({ timeout: 5_000 });
+    await page.getByRole("group", { name: "Community" }).getByRole("button", { name: "Installed" }).click();
+    await page.locator(".cm-mod").waitFor({ timeout: 5_000 });
+    await page.keyboard.press("Escape");
+
+    // Installed: Official enabled module (Chart) hides Disable… / Uninstall… and shows Reload + Logs.
+    await page.getByRole("option", { name: /Chart/ }).click();
+    const actionsBar = page.locator(".cm-mod-head .cm-item-actions");
+    await actionsBar.getByRole("button", { name: "Reload" }).waitFor({ timeout: 5_000 });
+    await actionsBar.getByRole("button", { name: "Logs" }).waitFor({ timeout: 5_000 });
+    expect(await actionsBar.getByRole("button", { name: "Disable…" }).count()).toBe(0);
+    expect(await actionsBar.getByRole("button", { name: "Uninstall…" }).count()).toBe(0);
+
+    // Installed section order: Panels -> On this computer -> AI actions (collapsed by default with count).
+    const sectionOrder = await page.locator(".cm-mod > .cm-mod-section").evaluateAll(nodes =>
+      nodes.map(node => node.getAttribute("aria-label")),
+    );
+    expect(sectionOrder).toEqual(["Panels", "Use", "AI actions"]);
+
+    const disclosureBtn = page.locator(".cm-actions-disclosure > .tx-disclosure");
+    expect(await disclosureBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(await disclosureBtn.textContent()).toContain("AI actions");
+    expect(await disclosureBtn.textContent()).toContain("2");
+    expect(await page.locator(".cm-action", { hasText: "chart.open" }).isVisible()).toBe(false);
+    await disclosureBtn.click();
+    expect(await disclosureBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(await page.locator(".cm-action", { hasText: "chart.open" }).isVisible()).toBe(true);
+    expect(await page.locator(".cm-action", { hasText: "chart.read_data" }).isVisible()).toBe(true);
+
+    // Legacy disabled official module keeps Enable recovery button, still no Disable… / Uninstall….
+    await page.getByRole("option", { name: /Legacy Official/ }).click();
+    await actionsBar.getByRole("button", { name: "Enable" }).waitFor({ timeout: 5_000 });
+    expect(await actionsBar.getByRole("button", { name: "Disable…" }).count()).toBe(0);
+    expect(await actionsBar.getByRole("button", { name: "Uninstall…" }).count()).toBe(0);
+
+    // Third-party module keeps Upgrade…, Reload, Disable…, Uninstall… and shows simplified None for 0 AI actions.
+    await page.getByRole("option", { name: /Custom External/ }).click();
+    await actionsBar.getByRole("button", { name: "Upgrade…" }).waitFor({ timeout: 5_000 });
+    await actionsBar.getByRole("button", { name: "Disable…" }).waitFor({ timeout: 5_000 });
+    await actionsBar.getByRole("button", { name: "Uninstall…" }).waitFor({ timeout: 5_000 });
+    expect(await page.locator(".cm-actions-disclosure").count()).toBe(0);
+    expect(await page.locator('.cm-mod-section[aria-label="AI actions"]').textContent()).toContain("None");
+
+    // Switching back to Discover confirms Esc while on Installed did not reset Discover's opened detail page.
+    await page.getByRole("group", { name: "Community" }).getByRole("button", { name: "Discover" }).click();
+    expect(await backBar.isVisible()).toBe(true);
+
+    // Hiding the entire Community container (as WorkspaceWindows does when a workspace is active) must also ignore Esc.
+    await page.evaluate(() => (window as unknown as { __setCommunityHidden: (hidden: boolean) => void }).__setCommunityHidden(true));
+    await backBar.waitFor({ state: "hidden", timeout: 5_000 });
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => (window as unknown as { __setCommunityHidden: (hidden: boolean) => void }).__setCommunityHidden(false));
+    await page.waitForFunction(() => !document.querySelector('[data-testid="community-wrap"]')?.hasAttribute("hidden"), undefined, { timeout: 5_000 });
+    expect(await backBar.isVisible()).toBe(true);
+    await page.close();
+  }, 30_000);
+
+  it("renders minimal single-surface liquid-glass notifications in top-right with inline +N expand and navigation", async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto(`${origin}/__sw_banners__`);
+    await page.waitForFunction(() => typeof (window as unknown as { __emitBanner?: unknown }).__emitBanner === "function");
+
+    // Emit one clickable notification and verify minimal liquid-glass presentation without legacy pills/bars/orange stripe.
+    await page.evaluate(() => {
+      (window as unknown as { __emitBanner: (item: unknown) => void }).__emitBanner({
+        id: "n1",
+        module: "chart",
+        moduleName: "Chart",
+        workspaceId: "ws-1",
+        title: "BTC/USDT crossed 95,000",
+        message: "15m alert triggered",
+        createdAt: "2026-12-18T10:00:00Z",
+        navigation: { workspaceId: "ws-1", panel: "chart.main", state: { objectId: "chart:c1" } },
+      });
+    });
+
+    const stack = page.locator(".talyx-banner-stack");
+    await stack.waitFor({ timeout: 5_000 });
+    expect(await page.locator(".talyx-banner-title").textContent()).toBe("BTC/USDT crossed 95,000");
+    expect(await page.locator(".talyx-banner-message").textContent()).toBe("15m alert triggered");
+    expect(await page.locator(".talyx-banner-meta, .talyx-banner-module, .talyx-banner-time, .talyx-banner-bar").count()).toBe(0);
+
+    const layout = await page.evaluate(() => {
+      const stackEl = document.querySelector(".talyx-banner-stack")!;
+      const surfaceEl = document.querySelector(".talyx-banner-surface")!;
+      const rect = stackEl.getBoundingClientRect();
+      const sStyle = getComputedStyle(surfaceEl);
+      return {
+        position: getComputedStyle(stackEl).position,
+        rightGap: window.innerWidth - rect.right,
+        top: rect.top,
+        borderLeftWidth: sStyle.borderLeftWidth,
+      };
+    });
+    expect(layout.position).toBe("fixed");
+    expect(layout.rightGap).toBeGreaterThanOrEqual(8);
+    expect(layout.rightGap).toBeLessThanOrEqual(32);
+    expect(layout.top).toBeGreaterThanOrEqual(48);
+    expect(layout.borderLeftWidth).not.toBe("3px");
+
+    // Clicking the card's outer padding edge (full-card click target) navigates and dismisses it.
+    const itemBox = (await page.locator(".talyx-banner-item").boundingBox())!;
+    await page.mouse.click(itemBox.x + 4, itemBox.y + 4);
+    await page.waitForFunction(() => document.querySelector(".talyx-banner-stack") === null);
+    expect(await page.evaluate(() => (window as unknown as { __navigated: unknown[] }).__navigated)).toEqual([
+      { workspaceId: "ws-1", panel: "chart.main", state: { objectId: "chart:c1" } },
+    ]);
+
+    // Clicking the Dismiss button on a clickable card dismisses without triggering navigation.
+    await page.evaluate(() => {
+      (window as unknown as { __emitBanner: (item: unknown) => void }).__emitBanner({
+        id: "n2",
+        module: "chart",
+        moduleName: "Chart",
+        workspaceId: "ws-1",
+        title: "ETH/USDT crossed 3,500",
+        message: "1h alert triggered",
+        createdAt: "2026-12-18T10:01:00Z",
+        navigation: { workspaceId: "ws-1", panel: "chart.main", state: { objectId: "chart:c2" } },
+      });
+    });
+    await stack.waitFor({ timeout: 5_000 });
+    await page.locator(".talyx-banner-close").click();
+    await page.waitForFunction(() => document.querySelector(".talyx-banner-stack") === null);
+    expect(await page.evaluate(() => (window as unknown as { __navigated: unknown[] }).__navigated)).toEqual([
+      { workspaceId: "ws-1", panel: "chart.main", state: { objectId: "chart:c1" } },
+    ]);
+
+    // Emit 3 notifications -> collapsed shows latest 1 with inline +2 inside the single glass surface.
+    await page.evaluate(() => {
+      const emit = (window as unknown as { __emitBanner: (item: unknown) => void }).__emitBanner;
+      for (const id of ["m1", "m2", "m3"]) {
+        emit({
+          id, module: "agent", moduleName: "Agent", workspaceId: "ws-1",
+          title: `Alert ${id}`, message: `Detail ${id}`, createdAt: "2026-12-18T10:00:00Z", navigation: null,
+        });
+      }
+    });
+    await stack.waitFor({ timeout: 5_000 });
+    expect(await stack.getAttribute("data-expanded")).toBe("false");
+    expect(await page.locator(".talyx-banner-item").count()).toBe(1);
+    expect(await page.locator(".talyx-banner-title").textContent()).toBe("Alert m3");
+    expect(await page.locator(".talyx-banner-bar").count()).toBe(0);
+    const moreBtn = page.locator(".talyx-banner-more");
+    expect(await moreBtn.textContent()).toBe("+2");
+
+    // Expand -> single surface reveals all 3 items with Collapse and Dismiss all actions.
+    await moreBtn.click();
+    expect(await stack.getAttribute("data-expanded")).toBe("true");
+    expect(await page.locator(".talyx-banner-surface").count()).toBe(1);
+    expect(await page.locator(".talyx-banner-item").count()).toBe(3);
+    await page.getByRole("button", { name: "Collapse" }).click();
+    expect(await stack.getAttribute("data-expanded")).toBe("false");
+    expect(await page.locator(".talyx-banner-item").count()).toBe(1);
+
+    // Re-expand and Dismiss all -> clears cleanly.
+    await moreBtn.click();
+    await page.getByRole("button", { name: "Dismiss all" }).click();
+    await page.waitForFunction(() => document.querySelector(".talyx-banner-stack") === null);
     await page.close();
   }, 30_000);
 });

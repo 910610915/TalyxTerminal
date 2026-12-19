@@ -135,17 +135,32 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
       const [pRes, sRes, lRes, srcRes] = await Promise.all([
         panelCall<{ presets: PresetDef[] }>(ctx, "board_presets", {}),
         createClient(ctx).read_screen({ view: "list" }),
-        panelCall<{ markets: { id: string; name: string; market: string; venue?: string; marketType?: string }[] }>(ctx, "get_lists", {}).catch(() => null),
+        panelCall<{
+          markets: { id: string; name: string; market: string; venue?: string; marketType?: string }[];
+          watchlists?: { id: string; name: string; count: number }[];
+        }>(ctx, "get_lists", {}).catch(() => null),
         panelCall<{ sources: SourceRow[] }>(ctx, "sources", {}).catch(() => null),
       ]);
       if (!mountedRef.current) return;
       setPresets(pRes.presets ?? []);
       if (sRes.view === "list") setSavedScreens(sRes.screens);
       if (srcRes?.sources) setSources(srcRes.sources);
-      if (lRes?.markets?.length) {
+      if (lRes?.markets?.length || lRes?.watchlists?.length) {
         const base = baseScopes();
         const seen = new Set(base.map(x => x.value));
-        for (const m of lRes.markets) {
+        for (const w of lRes.watchlists ?? []) {
+          const val = `watchlist:${w.id}`;
+          if (!seen.has(val)) {
+            seen.add(val);
+            base.push({
+              value: val,
+              label: w.name,
+              group: "watchlist",
+              scope: { kind: "watchlist", watchlistId: w.id },
+            });
+          }
+        }
+        for (const m of lRes.markets ?? []) {
           if (m.id.startsWith("crypto:") && m.venue && !seen.has(m.id)) {
             seen.add(m.id);
             const isPerp = m.marketType === "swap" || m.marketType === "perpetual" || m.id.endsWith(":swap");
@@ -479,11 +494,21 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
       } else if (Array.isArray(scopeObj.symbols) && scopeObj.symbols.length) {
         req.symbols = scopeObj.symbols.slice(0, 10000);
       } else if (scopeObj.venue) {
-        req.market = String(scopeObj.venue);
+        const ven = String(scopeObj.venue);
+        const rawMt = scopeObj.marketType ? String(scopeObj.marketType).toLowerCase() : "";
+        const mt = rawMt === "perpetual" || rawMt === "perp" ? "swap" : rawMt;
+        if (String(scopeObj.market || "").toLowerCase() === "crypto" || CRYPTO_SOURCE_IDS.has(ven.toLowerCase())) {
+          req.market = mt ? `crypto:${ven}:${mt}` : `crypto:${ven}`;
+        } else {
+          req.market = ven;
+        }
       } else if (scopeObj.market) {
-        req.market = String(scopeObj.market);
+        const mkt = String(scopeObj.market);
+        const rawMt = scopeObj.marketType ? String(scopeObj.marketType).toLowerCase() : "";
+        const mt = rawMt === "perpetual" || rawMt === "perp" ? "swap" : rawMt;
+        req.market = mkt.toLowerCase() === "crypto" && mt ? `crypto:${mt}` : mkt;
       } else {
-        req.market = marketScope.startsWith("crypto:") ? (marketScope.split(":")[1] || "crypto") : marketScope;
+        req.market = marketScope;
       }
       const ref = await createClient(ctx).fetch(req as ContractTypes["fetch"]["input"]);
       for (;;) {

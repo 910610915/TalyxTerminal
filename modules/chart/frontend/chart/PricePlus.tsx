@@ -7,8 +7,10 @@ import { shownFormat } from "../engine/precision";
 import type { ChartBinding } from "./binding";
 
 export function PricePlus({ panelId, chartId, binding, paneTop }: { panelId: string; chartId: string; binding: () => ChartBinding | null; paneTop: number }) {
-  const at = useStore(state => state.pricePointerByChart[chartId] ?? null), view = binding()?.view;
-  if (!at || !view) return null;
+  const at = useStore(state => state.pricePointerByChart[chartId] ?? null);
+  const replaying = useStore(state => Boolean(state.charts[chartId]?.replay?.active));
+  const view = binding()?.view;
+  if (!at || !view || replaying) return null;
   const add = () => {
     const entry = chartEntry(chartId), precision = shownFormat(entry.feed.priceFormat, entry.chart!.document.display.precision).precision;
     setPricePointer(chartId, null);

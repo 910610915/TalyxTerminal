@@ -47,7 +47,8 @@ from .wire import DEFAULT_WINDOW, MAX_WINDOW
 LOG = logging.getLogger(__name__)
 COLUMNS = wire_bars.FIELDS
 ALL_COLUMNS = wire_bars.ALL_FIELDS
-RECONNECT_DELAYS = (2.0, 5.0, 10.0)
+RECONNECT_DELAYS = (2.0, 5.0, 10.0, 15.0, 30.0, 60.0)
+FORCE_RETRY_MIN_INTERVAL_MS = 3_000
 TERMINAL_FEED_ERRORS = frozenset({"not_found", "unauthorized", "forbidden", "unsupported", "invalid_input"})
 
 
@@ -86,6 +87,7 @@ class Feed:
         self.news = asyncio.Event()  # set (and renewed) at each replace and status: ``wait_whole`` looks again
         self._closed = False
         self._ended = False
+        self._last_force_retry_ms = 0
         self.refills: set[asyncio.Task] = set()  # older spans Market could not give yet, asked again at its retryAt
 
     @property
@@ -143,10 +145,10 @@ class Feed:
         self.task = asyncio.create_task(self.run())
 
     async def _reconnect(self, problem: dict, start_attempt: int) -> tuple[bool, int, dict]:
-        """Try to re-subscribe an already-live feed after a transient stream drop."""
+        """Keep trying to re-subscribe an already-live feed with capped backoff until recovery, close, or terminal error."""
         attempt = start_attempt
-        while attempt < len(RECONNECT_DELAYS):
-            delay = RECONNECT_DELAYS[attempt]
+        while not self._closed:
+            delay = RECONNECT_DELAYS[min(attempt, len(RECONNECT_DELAYS) - 1)]
             attempt += 1
             await self.take({"type": "status", "state": "recovering", "problem": problem, "since": str(now_ms() * 1_000_000)})
             await asyncio.sleep(delay)
@@ -157,13 +159,13 @@ class Feed:
                 return True, attempt, problem
             except asyncio.CancelledError:
                 raise
-            except Exception as error:  # noqa: BLE001 -- bounded transient reconnect retries
+            except Exception as error:  # noqa: BLE001 -- capped transient reconnect retries
                 LOG.warning("Series %s reconnect attempt %d failed: %s", self.key, attempt, error)
                 code = error.code if isinstance(error, ContractError) else "unavailable"
                 message = error.message if isinstance(error, ContractError) else t("That didn't go through")
                 problem = {"code": code, "message": message}
                 if code in TERMINAL_FEED_ERRORS:
-                    return False, len(RECONNECT_DELAYS), problem
+                    return False, attempt, problem
         return False, attempt, problem
 
     async def run(self) -> None:
@@ -190,7 +192,9 @@ class Feed:
             failed_already = self.status is not None and self.status["state"] == "failed"
             if not failed_already and problem is None:
                 problem = {"code": "stream_ended", "message": t("Market data stream ended unexpectedly")}
-            if not failed_already and transient_error and self.ready.is_set() and problem is not None:
+                transient_error = True
+            has_bars = bool(self.columns["time"] or self.forming is not None)
+            if not failed_already and transient_error and self.ready.is_set() and has_bars and problem is not None:
                 recovered, attempt, problem = await self._reconnect(problem, attempt)
                 if recovered:
                     continue
@@ -457,25 +461,34 @@ class Feed:
             self.notify("on_replaced")
         return result
 
-    async def retry(self) -> bool:
+    async def retry(self, *, force: bool = False) -> bool:
         """Market stops a failed series; the user's retry subscribes again, as it does one whose stream ended
         or is still not live after 30 s (the chart then offers Retry: a connection through a proxy node switched away).
+        When ``force`` is True (explicit Refresh), re-subscribe even in healthy/degraded states subject to a
+        per-feed throttle, keeping existing bars visible until Market sends the refreshed window.
         Returns True when a new subscription was started."""
         state = self.status["state"] if self.status is not None else None
+        now = now_ms()
         empty_problem = (not self.columns["time"] and self.forming is None
                          and (self.fill_problem is not None
                               or (self.status is not None and self.status["problem"] is not None)))
-        if (self._ended or state == "failed" or empty_problem
-                or state in ("connecting", "recovering") and now_ms() - self.status["since"] >= 30_000):
-            await self.close_subscription()
-            self.status = None
-            self.fill_problem = None
-            if not self.columns["time"] and self.forming is None:
-                self.ready.clear()
-                self.whole.clear()
-            await self.subscribe()
-            return True
-        return False
+        needs_retry = (
+            self._ended or state == "failed" or empty_problem
+            or (state in ("connecting", "recovering") and self.status is not None and now - self.status["since"] >= 30_000)
+        )
+        if not needs_retry:
+            if not force or now - self._last_force_retry_ms < FORCE_RETRY_MIN_INTERVAL_MS:
+                return False
+        if force:
+            self._last_force_retry_ms = now
+        await self.close_subscription()
+        self.status = None
+        self.fill_problem = None
+        if not self.columns["time"] and self.forming is None:
+            self.ready.clear()
+            self.whole.clear()
+        await self.subscribe()
+        return True
 
     def notify(self, event: str, *args) -> None:
         for listener in list(self.listeners):
@@ -697,6 +710,9 @@ class ProjectedFeed:
                 getattr(listener, event)(self, *args)
             except Exception:  # noqa: BLE001 -- isolate a failing listener from the shared feed and other consumers
                 LOG.exception("Feed %s listener %s failed on %s", self.key, type(listener).__name__, event)
+
+    async def retry(self, *, force: bool = False) -> bool:
+        return await self.base.retry(force=force)
 
     async def close(self) -> None:
         self.base.listeners.remove(self)

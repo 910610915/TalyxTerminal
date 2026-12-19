@@ -13,8 +13,13 @@ import { addIndicator } from "../panel/IndicatorsDialog";
 interface Change { uri: string; documentId: string; version: number; dirty: boolean }
 interface Mark { uri: string; line: number; severity: "error"; message: string; source: string }
 
-/** A user indicator is a `.py` file or a folder with `main.py`; its catalog id is the file or folder name. */
-const fileOf = (rootUri: string, id: string) => `${rootUri.replace(/\/+$/, "")}/${id.endsWith(".py") ? id : `${id}/main.py`}`;
+/** A user indicator is a `.py` file or a folder with `main.py`; its catalog id is the file or folder name.
+    Each path segment is percent-encoded so Chinese/space filenames match backend `Path.as_uri()`. */
+export function fileOf(rootUri: string, id: string): string {
+  const rel = id.endsWith(".py") ? id : `${id}/main.py`;
+  const encoded = rel.split("/").map(segment => encodeURIComponent(segment)).join("/");
+  return `${rootUri.replace(/\/+$/, "")}/${encoded}`;
+}
 
 const template = (title: string) => `"""@pyne"""
 from pynecore.lib import close, plot, script
@@ -47,7 +52,12 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
   const [problem, setProblem] = useState<string | null>(null);
   const [naming, setNaming] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [dirtyUris, setDirtyUris] = useState<Record<string, boolean>>({});
   const changes = useRef(new Map<string, Change>());
+
+  useEffect(() => {
+    void refreshCatalog(ctx);
+  }, [ctx]);
 
   useEffect(() => {
     if (!folder) return;
@@ -56,8 +66,11 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
   }, [developer, folder]);
   // One `on` for the life of the tab (a new object each render would remount the view). A save hot-reloads running charts and updates the catalog.
   const listeners = useMemo(() => ({ changed: (value: Json) => {
-    const change = value as unknown as Change, before = changes.current.get(change.uri);
-    changes.current.set(change.uri, change);
+    const change = value as unknown as Change;
+    const key = change.uri.toLowerCase();
+    const before = changes.current.get(key);
+    changes.current.set(key, change);
+    setDirtyUris(prev => prev[key] === change.dirty ? prev : { ...prev, [key]: change.dirty });
     if (before?.dirty && !change.dirty) reloadIndicators(ctx).catch(error => setProblem(message(error)));
   } }), [ctx]);
 
@@ -107,7 +120,7 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
   const addToChart = async () => {
     setBusy(true); setProblem(null);
     try {
-      const change = changes.current.get(file!);
+      const change = changes.current.get(file!.toLowerCase());
       if (change?.dirty) {
         const saved = await developer["documents.save"]({ documentId: change.documentId, expectedVersion: change.version });
         if (saved.status !== "saved" && saved.status !== "clean") throw new Error(saved.message ?? t("Not saved ({status})", { status: saved.status }));
@@ -119,10 +132,11 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
     setBusy(false);
   };
 
+  const isDirty = Boolean(file && dirtyUris[file.toLowerCase()]);
   const picker = <TxMenu label={t("Indicators")} items={[
     ...scripts.map(entry => ({ id: entry.id, label: entry.title, checked: entry.id === script?.id, onSelect: () => setUi(panelId, { script: { source: "user", id: entry.id } }) })),
     { id: "new", label: t("New indicator…"), icon: "plus" as const, separated: scripts.length > 0, onSelect: () => setNaming("") },
-  ]} trigger={<TxButton variant="tool" size="sm" className="chart-bottom-title">{builtin ? displayIndicator(builtin).title : script?.title ?? t("Indicators")}<TxIcon name="chevron-down" /></TxButton>} />;
+  ]} trigger={<TxButton variant="tool" size="sm" className="chart-bottom-title">{builtin ? displayIndicator(builtin).title : script?.title ?? t("Indicators")}{isDirty && <span className="chart-bottom-dirty" aria-hidden="true" />}<TxIcon name="chevron-down" /></TxButton>} />;
 
   return <div className="chart-bottom-body">
     <div className="chart-bottom-toolbar" role="toolbar" aria-label={t("Editor")}>

@@ -1,7 +1,8 @@
-/* Market Data panel · Get data tab: Download history (with priceBasis, race-safe estimate_fetch) & Live recording shell. */
+/* Market Data panel · Get data tab: 4 semantic capability groups, Scheme A mixed selection with batch splitting,
+   race-safe estimate & paid confirmation dialog, date-range validation, and Live recording shell. */
 import { Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ModuleContextProvider, TxButton, TxCheckbox, TxEmpty, TxIcon, TxIconButton,
+  ModuleContextProvider, TxButton, TxCheckbox, TxDialog, TxEmpty, TxIcon, TxIconButton,
   TxInput, TxProgress, TxSearch, TxSegmented,
 } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
@@ -9,18 +10,60 @@ import { createClient, type ContractTypes } from "../../public/ts/types";
 import { t } from "../i18n";
 import {
   errorText, formatBytes, listOf, marketCall, panelCall, tasksOf,
-  type FetchInput, type JobRow,
+  type FetchInput, type FetchKind, type JobRow,
 } from "../panel/data";
 import {
-  applyPriceBasisToKinds, capabilitiesFor, capabilitiesForSymbol, dateDaysAgo, dateYearsAgo,
-  formatDuration, instrumentToSymbol, mergeCapabilities, supportsPriceBasis, symbolVenueBadge,
-  VENUE_LABELS,
+  applyPriceBasisToKinds, availablePriceBases, basisLabel, capabilitiesFor, capabilitiesForSymbol,
+  collectPaidSources, dateDaysAgo, dateYearsAgo, formatDuration, groupsOfCapabilities, instrumentToSymbol,
+  isValidDateRange, mergeCapabilities, splitBatchKindsByBilling, supportsPriceBasisFromCaps,
+  symbolVenueBadge, VENUE_LABELS,
   type GetListsPayload, type GetMode, type InitialDownloadSymbol, type LiveSourceRow,
   type MarketCapabilities, type PickedList, type PriceBasisOption, type RecordingRow, type TargetTab,
 } from "./dataPanelShared";
 import { num } from "./format";
 import { LiveRecordingTab } from "./LiveRecordingTab";
 import { isEnabledSourceBroken, sourceErrorHint } from "./sourceHealth";
+
+interface PaidConfirmState {
+  freeBatches: FetchInput[];
+  paidBatches: FetchInput[];
+  estimatedCostUsd: number | null;
+  estimatedBytes: number;
+  estimatedSeconds: number | null;
+  paidSources: string[];
+}
+
+const BAR_TF_MINUTES: Record<string, number> = {
+  "1m": 1,
+  "5m": 5,
+  "15m": 15,
+  "30m": 30,
+  "1h": 60,
+  "4h": 240,
+};
+
+function checkedCoveringTf(
+  item: { id: string; fetchKind: FetchKind; coveredBy?: string | null; earliestNs?: number | null },
+  allBarItems: readonly { id: string; fetchKind: FetchKind; earliestNs?: number | null }[],
+  selectedKinds: Record<string, boolean>,
+): string | null {
+  if (item.fetchKind.kind !== "bars") return null;
+  const tf = item.fetchKind.timeframe;
+  if (!tf || !(tf in BAR_TF_MINUTES)) return null;
+  if (item.coveredBy && selectedKinds[`bars:${item.coveredBy}`]) return item.coveredBy;
+  const step = BAR_TF_MINUTES[tf]!;
+  let best: { tf: string; mins: number } | null = null;
+  for (const other of allBarItems) {
+    if (!selectedKinds[other.id] || other.fetchKind.kind !== "bars") continue;
+    const fineTf = other.fetchKind.timeframe;
+    if (!fineTf || !(fineTf in BAR_TF_MINUTES)) continue;
+    const fineMins = BAR_TF_MINUTES[fineTf]!;
+    if (fineMins >= step || step % fineMins !== 0) continue;
+    if (item.earliestNs != null && other.earliestNs != null && other.earliestNs > item.earliestNs) continue;
+    if (!best || fineMins < best.mins) best = { tf: fineTf, mins: fineMins };
+  }
+  return best ? best.tf : null;
+}
 
 export function DataGetTab({
   recordings, sources, jobs, initialDownloadSymbol, onConsumeInitialDownloadSymbol, onViewLibrary, onRefresh,
@@ -47,13 +90,15 @@ export function DataGetTab({
 
   // Download History: Lists mode & configuration state
   const [pickedList, setPickedList] = useState<PickedList | null>(null);
+  const [liveCaps, setLiveCaps] = useState<{ targetKey: string; caps: MarketCapabilities } | null>(null);
   const [selectedKinds, setSelectedKinds] = useState<Record<string, boolean>>({});
   const [priceBasis, setPriceBasis] = useState<PriceBasisOption>("last");
   const [includeDelisted, setIncludeDelisted] = useState(false);
   const [startDate, setStartDate] = useState(() => dateYearsAgo(5));
-  const [endDate, setEndDate] = useState("");
+  const [endDate, setEndDate] = useState(() => dateDaysAgo(0));
   const [disk, setDisk] = useState<{ drive: string; free: number } | null>(null);
   const [estimate, setEstimate] = useState<ContractTypes["estimate_fetch"]["output"] | null>(null);
+  const [estimateSig, setEstimateSig] = useState<string>("");
   const [estimateError, setEstimateError] = useState<string | null>(null);
   const [estimating, setEstimating] = useState(false);
   const [screenTargets, setScreenTargets] = useState<{ screenId: string; symbols: string[]; count: number } | null>(null);
@@ -62,9 +107,11 @@ export function DataGetTab({
   const [retryingSources, setRetryingSources] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [downloadSubmitted, setDownloadSubmitted] = useState(false);
+  const [paidConfirm, setPaidConfirm] = useState<PaidConfirmState | null>(null);
   const knownDoneJobsRef = useRef<Set<string>>(new Set());
   const estReqIdRef = useRef(0);
   const symReqIdRef = useRef(0);
+  const capsReqIdRef = useRef(0);
 
   const loadLists = useCallback(() => {
     let alive = true;
@@ -126,10 +173,12 @@ export function DataGetTab({
       .map(w => ({
         key: `wl:${w.id}`, label: w.name, count: w.count, market: w.market, kind: "watchlist",
         id: w.id, symbols: w.symbols, venue: w.venue, marketType: w.marketType,
+        supportsDelisted: w.supportsDelisted, capabilities: w.capabilities,
       }));
     const screenItems: PickedList[] = (lists?.screens ?? []).map(sc => ({
       key: `screen:${sc.id}`, label: sc.name, count: null, market: sc.market, kind: "screen",
       id: sc.id, targetMarket: sc.targetMarket ?? null, symbols: sc.symbols ?? undefined,
+      venue: sc.venue, marketType: sc.marketType, capabilities: sc.capabilities,
     }));
     const idxItems: PickedList[] = (lists?.indices ?? [])
       .filter(i => i.count > 0)
@@ -171,45 +220,7 @@ export function DataGetTab({
     setPickedList(candidates[0] ?? null);
   }, [lists, pickedList, allGroups]);
 
-  const activeHistoryCaps = useMemo<MarketCapabilities>(() => {
-    if (targetTab === "symbols") {
-      if (pickedSymbols.length === 0) return { downloadKinds: [], recordKinds: [] };
-      return mergeCapabilities(pickedSymbols.map(s => capabilitiesForSymbol(lists, s)));
-    }
-    return capabilitiesFor(lists, pickedList);
-  }, [lists, targetTab, pickedSymbols, pickedList]);
-
-  const offeredDownload = activeHistoryCaps.downloadKinds;
-  const targetSig = targetTab === "symbols"
-    ? `sym:${pickedSymbols.map(s => s.instrumentId).join(",")}`
-    : `list:${pickedList?.key ?? ""}`;
-  const showPriceBasis = useMemo(
-    () => supportsPriceBasis(targetTab, pickedSymbols, pickedList),
-    [targetTab, pickedSymbols, pickedList],
-  );
-
-  useEffect(() => {
-    const validDl = new Set(offeredDownload.map(k => k.id));
-    setSelectedKinds(prev => {
-      const next: Record<string, boolean> = {};
-      for (const [k, v] of Object.entries(prev)) {
-        if (v && validDl.has(k)) next[k] = true;
-      }
-      if (Object.keys(next).length === 0 && offeredDownload.length > 0) {
-        next[offeredDownload[0]!.id] = true;
-      }
-      return next;
-    });
-    if (targetTab !== "lists" || !pickedList?.supportsDelisted) setIncludeDelisted(false);
-    if (!showPriceBasis) setPriceBasis("last");
-  }, [targetSig, targetTab, pickedList?.supportsDelisted, offeredDownload, showPriceBasis]);
-
-  const chosenDownload = useMemo(
-    () => offeredDownload.filter(k => selectedKinds[k.id]),
-    [offeredDownload, selectedKinds],
-  );
-  const chosenDownloadKey = chosenDownload.map(k => k.id).join(",");
-
+  // Keep screen target symbols resolved for saved screens
   useEffect(() => {
     if (targetTab !== "lists" || pickedList?.kind !== "screen") {
       setScreenTargets(null);
@@ -237,6 +248,90 @@ export function DataGetTab({
 
   const resolvedScreenSymbols = targetTab === "lists" && pickedList?.kind === "screen" && screenTargets?.screenId === pickedList.id
     ? screenTargets.symbols : null;
+
+  // Query exact backend Scheme A capabilities (with startDate-aware coveredBy and mixed counts) for active target.
+  const activeSymbolList = useMemo<string[] | null>(() => {
+    if (targetTab === "symbols") return pickedSymbols.length > 0 ? pickedSymbols.map(s => s.instrumentId) : null;
+    if (!pickedList) return null;
+    if (pickedList.kind === "watchlist" && pickedList.symbols?.length) return pickedList.symbols;
+    if (pickedList.kind === "screen" && resolvedScreenSymbols?.length) return resolvedScreenSymbols;
+    return null;
+  }, [targetTab, pickedSymbols, pickedList, resolvedScreenSymbols]);
+
+  const activeMarketCapKey = useMemo<string | null>(() => {
+    if (targetTab !== "lists" || !pickedList || activeSymbolList) return null;
+    if (pickedList.venue && pickedList.venue.toLowerCase().startsWith("mt5:")) return pickedList.venue;
+    if (pickedList.id.startsWith("crypto:")) return pickedList.id;
+    return pickedList.market;
+  }, [targetTab, pickedList, activeSymbolList]);
+
+  const capsTargetKey = useMemo(() => (
+    activeSymbolList ? `syms:${activeSymbolList.join(",")}` : activeMarketCapKey ? `mkt:${activeMarketCapKey}` : ""
+  ), [activeSymbolList, activeMarketCapKey]);
+
+  useEffect(() => {
+    if (mode !== "history") return;
+    if (!capsTargetKey) {
+      capsReqIdRef.current += 1;
+      setLiveCaps(null);
+      return;
+    }
+    const seq = ++capsReqIdRef.current;
+    const reqKey = capsTargetKey;
+    const payload: Record<string, unknown> = { start: startDate || null };
+    if (activeSymbolList) payload.symbols = activeSymbolList;
+    else if (activeMarketCapKey) payload.market = activeMarketCapKey;
+    void panelCall<{ capabilities: MarketCapabilities }>(ctx, "capabilities", payload)
+      .then(res => {
+        if (capsReqIdRef.current === seq) setLiveCaps({ targetKey: reqKey, caps: res.capabilities });
+      })
+      .catch(() => {
+        if (capsReqIdRef.current === seq) setLiveCaps(null);
+      });
+  }, [ctx, mode, capsTargetKey, activeSymbolList, activeMarketCapKey, startDate]);
+
+  const fallbackHistoryCaps = useMemo<MarketCapabilities>(() => {
+    if (targetTab === "symbols") {
+      if (pickedSymbols.length === 0) return { downloadKinds: [], groups: [], recordKinds: [], priceBases: ["last"] };
+      return mergeCapabilities(pickedSymbols.map(s => capabilitiesForSymbol(lists, s)));
+    }
+    return capabilitiesFor(lists, pickedList);
+  }, [lists, targetTab, pickedSymbols, pickedList]);
+
+  const activeHistoryCaps = liveCaps?.targetKey === capsTargetKey ? liveCaps.caps : fallbackHistoryCaps;
+  const capabilityGroups = useMemo(() => groupsOfCapabilities(activeHistoryCaps), [activeHistoryCaps]);
+  const offeredDownload = activeHistoryCaps.downloadKinds;
+  const priceBasisChoices = useMemo(() => availablePriceBases(activeHistoryCaps), [activeHistoryCaps]);
+  const showPriceBasis = supportsPriceBasisFromCaps(activeHistoryCaps);
+  const canIncludeDelisted = targetTab === "lists" && pickedList?.kind === "market" && Boolean(activeHistoryCaps.supportsDelisted ?? pickedList?.supportsDelisted);
+
+  const targetSig = targetTab === "symbols"
+    ? `sym:${pickedSymbols.map(s => s.instrumentId).join(",")}`
+    : `list:${pickedList?.key ?? ""}`;
+
+  useEffect(() => {
+    const validDl = new Set(offeredDownload.map(k => k.id));
+    setSelectedKinds(prev => {
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (v && validDl.has(k)) next[k] = true;
+      }
+      if (Object.keys(next).length === 0 && offeredDownload.length > 0) {
+        next[offeredDownload[0]!.id] = true;
+      }
+      return next;
+    });
+    if (!canIncludeDelisted) setIncludeDelisted(false);
+    if (!priceBasisChoices.includes(priceBasis)) setPriceBasis("last");
+  }, [targetSig, canIncludeDelisted, offeredDownload, priceBasisChoices, priceBasis]);
+
+  const chosenDownload = useMemo(
+    () => offeredDownload.filter(k => selectedKinds[k.id]),
+    [offeredDownload, selectedKinds],
+  );
+  const chosenDownloadKey = chosenDownload.map(k => k.id).join(",");
+
+  const dateRangeValid = isValidDateRange(startDate, endDate);
   const effectiveCount = targetTab === "symbols"
     ? pickedSymbols.length
     : pickedList?.kind === "screen"
@@ -256,82 +351,78 @@ export function DataGetTab({
     return effectiveCount != null ? `${pickedList.label} · ${num(effectiveCount, 0)}` : pickedList.label;
   }, [targetTab, pickedSymbols, pickedList, resolvingScreen, effectiveCount]);
 
-  // Live backend estimate via market.estimate_fetch with strict reqId guard and visible error reporting.
+  const requestSig = `${targetSig}|${chosenDownloadKey}|${priceBasis}|${startDate}|${endDate}|${includeDelisted ? 1 : 0}`;
+
+  const buildBaseRequest = useCallback((overrideKinds?: FetchKind[], overrideSymbols?: string[]): FetchInput | null => {
+    const rawKinds = overrideKinds ?? applyPriceBasisToKinds(chosenDownload.map(k => k.fetchKind), priceBasis, showPriceBasis);
+    if (rawKinds.length === 0) return null;
+    const data = listOf<NonNullable<FetchInput["data"]>>(rawKinds, 1, 20);
+    const todayStr = dateDaysAgo(0);
+    const effectiveEnd = endDate && endDate !== todayStr ? endDate : null;
+    const req: Record<string, unknown> = { data, start: startDate || null, end: effectiveEnd };
+    if (overrideSymbols) {
+      if (overrideSymbols.length === 0) return null;
+      req.symbols = listOf<NonNullable<FetchInput["symbols"]>>(overrideSymbols, 1, 10000);
+      return req as FetchInput;
+    }
+    if (targetTab === "symbols") {
+      if (pickedSymbols.length === 0) return null;
+      req.symbols = listOf<NonNullable<FetchInput["symbols"]>>(pickedSymbols.map(s => s.instrumentId), 1, 10000);
+    } else if (pickedList?.kind === "index" && pickedList.indexSymbol) {
+      req.index = { symbol: pickedList.indexSymbol };
+    } else if (pickedList?.kind === "market") {
+      req.market = pickedList.id;
+      if (includeDelisted && canIncludeDelisted) req.includeInactive = true;
+    } else if (pickedList?.kind === "screen" && resolvedScreenSymbols && resolvedScreenSymbols.length) {
+      req.symbols = listOf<NonNullable<FetchInput["symbols"]>>(resolvedScreenSymbols, 1, 10000);
+    } else if (pickedList?.symbols && pickedList.symbols.length) {
+      req.symbols = listOf<NonNullable<FetchInput["symbols"]>>(pickedList.symbols, 1, 10000);
+    } else {
+      return null;
+    }
+    return req as FetchInput;
+  }, [chosenDownload, priceBasis, showPriceBasis, startDate, endDate, targetTab, pickedSymbols, pickedList, includeDelisted, canIncludeDelisted, resolvedScreenSymbols]);
+
+  // Live backend estimate via market.estimate_fetch with strict reqId guard and date-range check.
   useEffect(() => {
-    if (mode !== "history" || chosenDownload.length === 0) {
+    if (mode !== "history" || chosenDownload.length === 0 || !dateRangeValid) {
       estReqIdRef.current += 1;
       setEstimate(null);
+      setEstimateSig("");
       setEstimateError(null);
       setEstimating(false);
       return;
     }
-    if (targetTab === "symbols" && pickedSymbols.length === 0) {
+    const baseReq = buildBaseRequest();
+    if (!baseReq) {
       estReqIdRef.current += 1;
       setEstimate(null);
+      setEstimateSig("");
       setEstimateError(null);
       setEstimating(false);
       return;
-    }
-    if (targetTab === "lists") {
-      if (!pickedList) {
-        estReqIdRef.current += 1;
-        setEstimate(null);
-        setEstimateError(null);
-        setEstimating(false);
-        return;
-      }
-      if (pickedList.kind === "screen" && (resolvingScreen || !resolvedScreenSymbols || resolvedScreenSymbols.length === 0)) {
-        estReqIdRef.current += 1;
-        setEstimate(null);
-        setEstimateError(null);
-        setEstimating(false);
-        return;
-      }
     }
     const seq = ++estReqIdRef.current;
+    const sigAtStart = requestSig;
     setEstimating(true);
     setEstimateError(null);
     const timer = window.setTimeout(() => {
-      try {
-        const rawKinds = applyPriceBasisToKinds(chosenDownload.map(k => k.fetchKind), priceBasis, showPriceBasis);
-        const data = listOf<NonNullable<FetchInput["data"]>>(rawKinds, 1, 20);
-        const req: Record<string, unknown> = { data, start: startDate || null, end: endDate || null };
-        if (targetTab === "symbols") {
-          req.symbols = listOf<NonNullable<FetchInput["symbols"]>>(pickedSymbols.map(s => s.instrumentId), 1, 10000);
-        } else if (pickedList?.kind === "index" && pickedList.indexSymbol) {
-          req.index = { symbol: pickedList.indexSymbol };
-        } else if (pickedList?.kind === "market") {
-          req.market = pickedList.id;
-          if (includeDelisted && pickedList.supportsDelisted) req.includeInactive = true;
-        } else if (pickedList?.kind === "screen" && resolvedScreenSymbols && resolvedScreenSymbols.length) {
-          req.symbols = listOf<NonNullable<FetchInput["symbols"]>>(resolvedScreenSymbols, 1, 10000);
-        } else if (pickedList?.symbols && pickedList.symbols.length) {
-          req.symbols = listOf<NonNullable<FetchInput["symbols"]>>(pickedList.symbols, 1, 10000);
-        } else {
-          if (estReqIdRef.current === seq) setEstimating(false);
-          return;
-        }
-        void createClient(ctx).estimate_fetch(req as ContractTypes["estimate_fetch"]["input"]).then(res => {
-          if (estReqIdRef.current !== seq) return;
-          setEstimate(res);
-          setEstimateError(null);
-          setEstimating(false);
-        }).catch(err => {
-          if (estReqIdRef.current !== seq) return;
-          setEstimate(null);
-          setEstimateError(errorText(err));
-          setEstimating(false);
-        });
-      } catch (err) {
-        if (estReqIdRef.current === seq) {
-          setEstimate(null);
-          setEstimateError(errorText(err));
-          setEstimating(false);
-        }
-      }
+      void createClient(ctx).estimate_fetch(baseReq as ContractTypes["estimate_fetch"]["input"]).then(res => {
+        if (estReqIdRef.current !== seq) return;
+        setEstimate(res);
+        setEstimateSig(sigAtStart);
+        setEstimateError(null);
+        setEstimating(false);
+      }).catch(err => {
+        if (estReqIdRef.current !== seq) return;
+        setEstimate(null);
+        setEstimateSig("");
+        setEstimateError(errorText(err));
+        setEstimating(false);
+      });
     }, 220);
     return () => { window.clearTimeout(timer); };
-  }, [ctx, mode, targetTab, pickedSymbols, pickedList, chosenDownloadKey, priceBasis, showPriceBasis, startDate, endDate, includeDelisted, resolvingScreen, resolvedScreenSymbols]);
+  }, [ctx, mode, chosenDownload.length, dateRangeValid, buildBaseRequest, requestSig]);
 
   const estimateWarnings = estimate?.failures ?? [];
 
@@ -340,17 +431,11 @@ export function DataGetTab({
     : pickedList?.kind === "screen"
       ? (!resolvingScreen && Boolean(resolvedScreenSymbols && resolvedScreenSymbols.length > 0))
       : Boolean(pickedList);
-  const canStartHistory = hasValidHistoryTarget && chosenDownload.length > 0 && !busy;
+  const canStartHistory = hasValidHistoryTarget && chosenDownload.length > 0 && dateRangeValid && !busy;
 
+  // Never mutate startDate when toggling trades!
   const toggleDownloadKind = (kindId: string, next: boolean) => {
     setSelectedKinds(prev => ({ ...prev, [kindId]: next }));
-    if (kindId === "trades" && next) {
-      const thirtyDaysAgo = dateDaysAgo(30);
-      if (!startDate || startDate < thirtyDaysAgo) {
-        setStartDate(dateDaysAgo(7));
-        setEndDate("");
-      }
-    }
   };
 
   const togglePickedSymbol = (sym: InitialDownloadSymbol) => {
@@ -377,36 +462,18 @@ export function DataGetTab({
     }
   };
 
-  const startDownload = async () => {
-    if (!canStartHistory) return;
+  const executeFetchBatches = async (freeBatches: FetchInput[], paidBatches: FetchInput[]) => {
     setBusy(true);
     setProblem(null);
     knownDoneJobsRef.current = new Set(jobs.filter(j => j.state === "completed").map(j => j.jobId));
     try {
-      const rawKinds = applyPriceBasisToKinds(chosenDownload.map(k => k.fetchKind), priceBasis, showPriceBasis);
-      const data = listOf<NonNullable<FetchInput["data"]>>(rawKinds, 1, 20);
-      const req: Record<string, unknown> = {
-        data,
-        start: startDate || null,
-        end: endDate || null,
-        billing: estimate?.paidRequired ? "paid" : "free",
-      };
-      if (targetTab === "symbols") {
-        req.symbols = listOf<NonNullable<FetchInput["symbols"]>>(pickedSymbols.map(s => s.instrumentId), 1, 10000);
-      } else if (pickedList?.kind === "index" && pickedList.indexSymbol) {
-        req.index = { symbol: pickedList.indexSymbol };
-      } else if (pickedList?.kind === "market") {
-        req.market = pickedList.id;
-        if (includeDelisted && pickedList.supportsDelisted) req.includeInactive = true;
-      } else if (pickedList?.kind === "screen" && resolvedScreenSymbols && resolvedScreenSymbols.length) {
-        req.symbols = listOf<NonNullable<FetchInput["symbols"]>>(resolvedScreenSymbols, 1, 10000);
-      } else if (pickedList?.symbols && pickedList.symbols.length) {
-        req.symbols = listOf<NonNullable<FetchInput["symbols"]>>(pickedList.symbols, 1, 10000);
-      } else {
-        setProblem(t("No instruments match this screen"));
-        return;
+      const client = createClient(ctx);
+      for (const batch of freeBatches) {
+        await client.fetch({ ...batch, billing: "free" } as FetchInput);
       }
-      await createClient(ctx).fetch(req as FetchInput);
+      for (const batch of paidBatches) {
+        await client.fetch({ ...batch, billing: "paid" } as FetchInput);
+      }
       setDownloadSubmitted(true);
       onRefresh();
     } catch (err) {
@@ -416,7 +483,92 @@ export function DataGetTab({
     }
   };
 
-  const controlJob = async (op: "cancel" | "resume", jobId: string) => {
+  const startDownload = async () => {
+    if (!canStartHistory) return;
+    setBusy(true);
+    setProblem(null);
+    try {
+      const rawKinds = applyPriceBasisToKinds(chosenDownload.map(k => k.fetchKind), priceBasis, showPriceBasis);
+      let batches: FetchInput[] = [];
+
+      // Scheme A crosstalk-free batch splitting for symbol lists (Symbols tab, Watchlists, Saved Screens).
+      if (activeSymbolList && activeSymbolList.length > 0) {
+        const splitRes = await panelCall<{ batches: { symbols: string[]; data: FetchKind[] }[] }>(
+          ctx,
+          "split_fetch",
+          { symbols: activeSymbolList, data: rawKinds },
+        );
+        for (const b of splitRes.batches ?? []) {
+          const built = buildBaseRequest(b.data, b.symbols);
+          if (built) batches.push(built);
+        }
+        if (batches.length === 0) {
+          setProblem(t("No selected instruments support the chosen data kinds"));
+          return;
+        }
+      } else {
+        const single = buildBaseRequest(rawKinds);
+        if (!single) {
+          setProblem(t("No instruments match this screen"));
+          return;
+        }
+        batches = [single];
+      }
+
+      // Partition free vs usage-billed kinds before estimation so free kinds never run under billing="paid".
+      const candidateBatches = splitBatchKindsByBilling(batches, chosenDownload);
+      const anyUsageBilled = chosenDownload.some(k => k.usageBilled);
+      const freeBatches: FetchInput[] = [];
+      const paidBatches: FetchInput[] = [];
+      let paidCost: number | null = null;
+      let paidBytes = 0;
+      let paidSecs: number | null = null;
+      const client = createClient(ctx);
+
+      if (candidateBatches.length === 1 && estimate && estimateSig === requestSig && !estimating && !anyUsageBilled) {
+        if (estimate.paidRequired) {
+          paidBatches.push(candidateBatches[0]!);
+          paidBytes = estimate.estimatedBytes;
+          paidSecs = estimate.estimatedSeconds ?? null;
+          paidCost = estimate.estimatedCostUsd ?? null;
+        } else {
+          freeBatches.push(candidateBatches[0]!);
+        }
+      } else {
+        for (const b of candidateBatches) {
+          const est = await client.estimate_fetch(b as ContractTypes["estimate_fetch"]["input"]);
+          if (est.paidRequired) {
+            paidBatches.push(b);
+            paidBytes += est.estimatedBytes;
+            if (est.estimatedSeconds != null) paidSecs = (paidSecs ?? 0) + est.estimatedSeconds;
+            if (est.estimatedCostUsd != null) paidCost = (paidCost ?? 0) + est.estimatedCostUsd;
+          } else {
+            freeBatches.push(b);
+          }
+        }
+      }
+
+      if (paidBatches.length > 0) {
+        setPaidConfirm({
+          freeBatches,
+          paidBatches,
+          estimatedCostUsd: paidCost,
+          estimatedBytes: paidBytes,
+          estimatedSeconds: paidSecs,
+          paidSources: collectPaidSources(chosenDownload),
+        });
+        return;
+      }
+
+      await executeFetchBatches(freeBatches, []);
+    } catch (err) {
+      setProblem(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const controlJob = async (op: "cancel" | "resume" | "retry_failed", jobId: string) => {
     setProblem(null);
     try {
       await panelCall(ctx, op, { jobId });
@@ -459,6 +611,7 @@ export function DataGetTab({
   const hasVisibleLists = allGroups.wlItems.length + allGroups.screenItems.length
     + allGroups.idxItems.length + allGroups.equityItems.length + allGroups.cryptoItems.length > 0;
   const pickedIdSet = useMemo(() => new Set(pickedSymbols.map(s => s.instrumentId)), [pickedSymbols]);
+  const basisScopeLabel = activeHistoryCaps.priceBasisLabels?.[priceBasis];
 
   return <div className="mkb-dp-get-shell">
     <div className="mkb-dp-modebar">
@@ -541,7 +694,7 @@ export function DataGetTab({
                   {renderListGroup(t("My watchlists"), allGroups.wlItems)}
                   {renderListGroup(t("Screens"), allGroups.screenItems)}
                   {renderListGroup(t("Index members, with history"), allGroups.idxItems)}
-                  {renderListGroup(t("Equity markets"), allGroups.equityItems)}
+                  {renderListGroup(t("Markets"), allGroups.equityItems)}
                   {(allGroups.cryptoItems.length > 0 || failedCryptoSources.length > 0) && (
                     <Fragment>
                       <div className="tx-menu-label">{t("Crypto exchanges")}</div>
@@ -577,7 +730,7 @@ export function DataGetTab({
                   )}
                 </> : <TxEmpty title={t("No enabled source covers it")} />}
               </div>
-              {pickedList?.supportsDelisted && <div className="mkb-dp-delisted">
+              {canIncludeDelisted && <div className="mkb-dp-delisted">
                 <label className="mkb-dp-kind-row">
                   <TxCheckbox checked={includeDelisted} onCheckedChange={setIncludeDelisted} name={t("Include delisted")} />
                   <span className="n">{t("Include delisted")}</span><span className="s" /><span className="h" />
@@ -591,36 +744,60 @@ export function DataGetTab({
           <div className="mkb-dp-col-scroll">
             <div className="mkb-dp-section">
               <div className="mkb-h"><h3>{t("Data kinds")}</h3></div>
-              {offeredDownload.length > 0 ? (
-                <div className="mkb-dp-kind-list">
-                  {offeredDownload.map(k => (
-                    <label key={k.id} className="mkb-dp-kind-row" title={`${k.label} · ${k.sourceName}${k.depthLabel ? ` · ${k.depthLabel}` : ""}`}>
-                      <TxCheckbox checked={Boolean(selectedKinds[k.id])} name={k.label}
-                        onCheckedChange={next => toggleDownloadKind(k.id, next)} />
-                      <span className="n">{k.label}</span>
-                      <span className="s">{k.sourceName}</span>
-                      <span className="h mkb-num">{k.depthLabel}</span>
-                    </label>
+              {capabilityGroups.length > 0 ? (
+                <div className="mkb-dp-groups">
+                  {capabilityGroups.map(group => (
+                    <div key={group.id} className="mkb-dp-group">
+                      <div className="mkb-dp-group-head">
+                        <span className="mkb-dp-group-title">
+                          {group.label}
+                          {group.id === "bars" && showPriceBasis && basisScopeLabel && (
+                            <span className="mkb-dp-kind-note">{t("Only applies to {scope}", { scope: basisScopeLabel })}</span>
+                          )}
+                        </span>
+                        {group.id === "bars" && showPriceBasis && (
+                          <TxSegmented
+                            size="sm"
+                            label={t("Price basis")}
+                            value={priceBasis}
+                            onChange={next => setPriceBasis(next as PriceBasisOption)}
+                            options={priceBasisChoices.map(b => ({ value: b, label: basisLabel(b) || b }))}
+                          />
+                        )}
+                      </div>
+                      <div className="mkb-dp-kind-list">
+                        {group.items.map(k => {
+                          const coveredBy = group.id === "bars" ? checkedCoveringTf(k, group.items, selectedKinds) : null;
+                          return (
+                            <label
+                              key={k.id}
+                              className="mkb-dp-kind-row"
+                              title={[
+                                k.label,
+                                k.scopeLabel ? t("Only applies to {scope}", { scope: k.scopeLabel }) : "",
+                                coveredBy ? t("Covered by {tf}", { tf: coveredBy }) : "",
+                                k.sourceName,
+                                k.depthLabel,
+                              ].filter(Boolean).join(" · ")}
+                            >
+                              <TxCheckbox checked={Boolean(selectedKinds[k.id])} name={k.label}
+                                onCheckedChange={next => toggleDownloadKind(k.id, next)} />
+                              <span className="n">
+                                <span>{k.label}</span>
+                                {coveredBy && <span className="mkb-dp-kind-note">{t("Covered by {tf}", { tf: coveredBy })}</span>}
+                                {k.scopeLabel && <span className="mkb-dp-kind-note">{t("Only applies to {scope}", { scope: k.scopeLabel })}</span>}
+                              </span>
+                              <span className="s">{k.sourceName}</span>
+                              <span className="h mkb-num">{k.depthLabel}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
                   ))}
                 </div>
               ) : (
                 <TxEmpty title={targetTab === "symbols" && pickedSymbols.length === 0 ? t("Pick one or more symbols") : t("No enabled source covers it")} />
-              )}
-              {showPriceBasis && (
-                <div className="mkb-dp-basis-row">
-                  <span className="mkb-dp-basis-label">{t("Price basis")}</span>
-                  <TxSegmented
-                    size="sm"
-                    label={t("Price basis")}
-                    value={priceBasis}
-                    onChange={next => setPriceBasis(next as PriceBasisOption)}
-                    options={[
-                      { value: "last" as const, label: t("Last") },
-                      { value: "mark" as const, label: t("Mark price") },
-                      { value: "index" as const, label: t("Index price") },
-                    ]}
-                  />
-                </div>
               )}
             </div>
 
@@ -628,16 +805,19 @@ export function DataGetTab({
               <div className="mkb-h"><h3>{t("Date range")}</h3></div>
               <div className="mkb-dp-range-wrap">
                 <div className="mkb-dp-presets">
-                  {datePresets.map(p => (
-                    <TxButton
-                      key={p.id}
-                      size="sm"
-                      variant={!endDate && startDate === p.value ? "default" : "quiet"}
-                      onClick={() => { setStartDate(p.value); setEndDate(""); }}
-                    >
-                      <span>{p.label}</span>
-                    </TxButton>
-                  ))}
+                  {datePresets.map(p => {
+                    const todayStr = dateDaysAgo(0);
+                    return (
+                      <TxButton
+                        key={p.id}
+                        size="sm"
+                        variant={(!endDate || endDate === todayStr) && startDate === p.value ? "default" : "quiet"}
+                        onClick={() => { setStartDate(p.value); setEndDate(todayStr); }}
+                      >
+                        <span>{p.label}</span>
+                      </TxButton>
+                    );
+                  })}
                 </div>
                 <div className="mkb-dp-period-row">
                   <TxInput type="date" className="mkb-num" value={startDate} onChange={e => setStartDate(e.target.value)}
@@ -647,6 +827,9 @@ export function DataGetTab({
                     aria-label={t("To")} />
                 </div>
               </div>
+              {!dateRangeValid && (
+                <div className="mkb-fail"><span className="mkb-fixing">{t("Start date must be on or before end date")}</span></div>
+              )}
 
               <div className="mkb-dp-est-card">
                 <div className="mkb-dp-est-row">
@@ -706,8 +889,11 @@ export function DataGetTab({
                     <div key={task.id} className="mkb-dp-job">
                       <div className="l1">
                         <span className="what">{task.title}</span>
-                        {(task.state === "interrupted" || task.state === "waiting") && (
+                        {task.state === "interrupted" && (
                           <TxButton size="sm" variant="quiet" onClick={() => void controlJob("resume", task.id)}><span>{t("Resume")}</span></TxButton>
+                        )}
+                        {(task.canRetry ?? (task.failed ?? 0) > 0) && task.state !== "running" && task.state !== "waiting" && (
+                          <TxButton size="sm" variant="quiet" onClick={() => void controlJob("retry_failed", task.id)}><span>{t("Retry failed")}</span></TxButton>
                         )}
                         {task.state !== "done" && task.state !== "failed" && (
                           <TxButton size="sm" variant="quiet" onClick={() => void controlJob("cancel", task.id)}><span>{t("Cancel")}</span></TxButton>
@@ -718,6 +904,15 @@ export function DataGetTab({
                         <span className="mkb-num">{task.done} / {task.total}</span>
                         <span className="jst">{task.text || task.detail}</span>
                       </div>
+                      {task.failures && task.failures.length > 0 && (
+                        <div className="mkb-dp-job-fails">
+                          {task.failures.slice(0, 3).map((f, idx) => (
+                            <span key={`${f.target}-${f.kind}-${idx}`} className="mkb-dp-job-fail-line">
+                              {f.target} · {f.kind}: {f.problem?.message || f.problem?.code || t("Failed")}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -729,5 +924,52 @@ export function DataGetTab({
     ) : (
       <LiveRecordingTab lists={lists} recordings={recordings} disk={disk} onRefresh={onRefresh} />
     )}
+
+    <TxDialog
+      open={Boolean(paidConfirm)}
+      onOpenChange={next => { if (!next) setPaidConfirm(null); }}
+      title={t("Confirm usage-billed download")}
+      size="compact"
+      footer={<>
+        <TxButton size="sm" variant="quiet" disabled={busy} onClick={() => setPaidConfirm(null)}><span>{t("Cancel")}</span></TxButton>
+        <TxButton size="sm" variant="primary" loading={busy} disabled={busy} onClick={() => {
+          const pending = paidConfirm;
+          setPaidConfirm(null);
+          if (pending) void executeFetchBatches(pending.freeBatches, pending.paidBatches);
+        }}><span>{t("Confirm download")}</span></TxButton>
+      </>}
+    >
+      {paidConfirm && (
+        <div className="mkb-dp-confirm-body">
+          <p className="mkb-w-confirm">
+            {t("This download uses a usage-billed data source and will incur charges on your provider account.")}
+          </p>
+          <div className="mkb-dp-est-card">
+            {paidConfirm.paidSources.length > 0 && (
+              <div className="mkb-dp-est-row">
+                <span>{t("Source")}</span>
+                <span>{paidConfirm.paidSources.join(", ")}</span>
+              </div>
+            )}
+            <div className="mkb-dp-est-row">
+              <span>{t("Estimated cost")}</span>
+              <span className="mkb-num">
+                {paidConfirm.estimatedCostUsd != null ? `$${paidConfirm.estimatedCostUsd.toFixed(2)}` : t("Metered by source")}
+              </span>
+            </div>
+            <div className="mkb-dp-est-row">
+              <span>{t("Estimated size")}</span>
+              <span className="mkb-num">{formatBytes(paidConfirm.estimatedBytes)}</span>
+            </div>
+            {paidConfirm.estimatedSeconds != null && (
+              <div className="mkb-dp-est-row">
+                <span>{t("Estimated time")}</span>
+                <span className="mkb-num">{formatDuration(paidConfirm.estimatedSeconds)}</span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </TxDialog>
   </div>;
 }

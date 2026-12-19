@@ -119,6 +119,7 @@ class FootprintAlertSession:
         self._sub = None
         self._task: asyncio.Task | None = None
         self.bars_by_time: dict[int, dict] = {}
+        self._replay_all_bars: dict[int, dict] = {}
         # Deduplication state: maps closed bar timestamp -> (stacked_buy, stacked_sell, buy_runs, sell_runs)
         self._closed_signatures: dict[int, tuple[float, float, float, float]] = {}
         self._last_forming_sig: tuple[int, float, float, float, float, float | None, float | None] | None = None
@@ -139,7 +140,7 @@ class FootprintAlertSession:
 
     def emit_replace(self) -> None:
         feed_times = list(self.feed.columns["time"])
-        times = feed_times if feed_times else sorted(self.bars_by_time)
+        times = feed_times if (feed_times or getattr(self.raw, "replay", False)) else sorted(self.bars_by_time)
         keys = (
             f"{ALERT_CONDITION}stacked_buy",
             f"{ALERT_CONDITION}stacked_sell",
@@ -216,6 +217,75 @@ class FootprintAlertSession:
                 return False
         return True
 
+    def replay_append(self, new_times: list[int]) -> None:
+        """Reveal newly stepped replay bars from the preloaded historical footprint snapshot."""
+        if not new_times or self._closed:
+            return
+        keys = (
+            f"{ALERT_CONDITION}stacked_buy",
+            f"{ALERT_CONDITION}stacked_sell",
+            "buy_imbalance_runs",
+            "sell_imbalance_runs",
+            "poc",
+            "delta",
+        )
+        values: dict[str, list[float | None]] = {k: [] for k in keys}
+        for ts in new_times:
+            bar = self._replay_all_bars.get(ts)
+            if bar is not None:
+                self.bars_by_time[ts] = bar
+            row = fp_row_values(bar)
+            for k in keys:
+                values[k].append(row[k])
+        self._trim_cache()
+        self._broadcast({"op": "append", "time": list(new_times), "values": values, "colors": {}})
+
+    async def _run_replay(self, timeframe: str) -> None:
+        """Replay-safe footprint evaluation: never subscribe to live ``market.footprint_session``."""
+        hub = getattr(self.raw, "hub", None)
+        market = getattr(hub, "market", None)
+        client = getattr(market, "client", None)
+        all_times = getattr(self.raw, "all", {}).get("time") or self.feed.columns["time"]
+        all_closes = getattr(self.raw, "all", {}).get("closeTime") or self.feed.columns.get("closeTime") or []
+        cutoff = getattr(self.raw, "at", None)
+        if client is not None and hasattr(client, "read_footprint") and all_times:
+            start_ms = all_times[0]
+            end_ms = (all_closes[-1] if all_closes and all_closes[-1] > all_times[-1] else all_times[-1] + (timeframe_ms(timeframe) or 60_000))
+            req: dict = {
+                "instrumentId": self.raw.instrument["instrumentId"],
+                "timeframe": timeframe,
+                "start": str(start_ms * 1_000_000),
+                "end": str(end_ms * 1_000_000),
+                "imbalanceRatio": float(self.params.get("imbalanceRatio") or 3.0),
+                "minImbalanceRun": int(self.params.get("minImbalanceRun") or 3),
+                "limit": MAX_FP_BARS,
+            }
+            step = float(self.params.get("priceStep") or 0.0)
+            if step > 0:
+                req["priceStep"] = step
+            mode = self.params.get("mode")
+            if mode in ("auto", "trades"):
+                req["mode"] = mode
+            try:
+                resp = await client.read_footprint(req)
+                bars = resp.get("bars") if isinstance(resp, dict) else None
+                for bar in bars or ():
+                    ts = bar_time_ms(bar["time"])
+                    self._replay_all_bars[ts] = bar
+            except asyncio.CancelledError:
+                raise
+            except (ContractError, AttributeError, TypeError) as exc:
+                LOG.debug("Historical footprint replay read unavailable for %s: %s", self.feed.key, exc)
+        if self._closed:
+            return
+        shown_times = set(self.feed.columns["time"])
+        self.bars_by_time = {
+            ts: bar for ts, bar in self._replay_all_bars.items()
+            if ts in shown_times and (cutoff is None or ts <= cutoff)
+        }
+        self._trim_cache()
+        self.emit_replace()
+
     async def run(self) -> None:
         timeframe = self.raw.series.get("timeframe")
         if not supports_footprint_timeframe(timeframe):
@@ -223,6 +293,19 @@ class FootprintAlertSession:
                 "op": "error",
                 "code": "unsupported",
                 "message": t("Footprint alerts support intraday and daily timeframes only"),
+            })
+            return
+        if getattr(self.raw, "replay", False):
+            await self._run_replay(timeframe)
+            return
+        hub = getattr(self.raw, "hub", None)
+        market = getattr(hub, "market", None)
+        ctx = getattr(market, "ctx", None)
+        if ctx is None:
+            self._broadcast({
+                "op": "error",
+                "code": "unavailable",
+                "message": t("Footprint data is not available for this symbol"),
             })
             return
         params: dict = {
@@ -234,9 +317,12 @@ class FootprintAlertSession:
         step = float(self.params.get("priceStep") or 0.0)
         if step > 0:
             params["priceStep"] = step
+        mode = self.params.get("mode")
+        if mode in ("auto", "trades"):
+            params["mode"] = mode
         terminated = False
         try:
-            self._sub = await self.raw.hub.market.ctx.subscribe("market.footprint_session", params)
+            self._sub = await ctx.subscribe("market.footprint_session", params)
             async for item in self._sub:
                 if self._closed:
                     break

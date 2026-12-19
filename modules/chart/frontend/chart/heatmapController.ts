@@ -92,7 +92,10 @@ export function extractOrderBookColumns(cols: Record<string, unknown[]>): {
   return { snapshots, lastBook };
 }
 
-export async function orderBookSeries(instrumentId: string): Promise<SeriesId> {
+export async function orderBookSeries(
+  instrumentId: string,
+  sessionScope: SeriesId["sessionScope"] = "continuous",
+): Promise<SeriesId> {
   const base: SeriesId = {
     identityVersion: 1,
     seriesId: "",
@@ -100,7 +103,7 @@ export async function orderBookSeries(instrumentId: string): Promise<SeriesId> {
     capability: "order_book",
     timeframe: "1m",
     priceBasis: "last",
-    sessionScope: "continuous",
+    sessionScope,
     adjustment: "not_applicable",
     adjustmentAnchor: null,
     importId: null,
@@ -113,7 +116,9 @@ export class HeatmapController {
 
   private document: ChartDocument | null = null;
   private disposed = false;
-  /** Active visible heatmap session key (`instrumentId + timeframe`). */
+  private effectiveCutoff: number | null = null;
+  private sessionScope: SeriesId["sessionScope"] = "continuous";
+  /** Active visible heatmap session key (`instrumentId + timeframe + sessionScope`). */
   private hmKey = "";
   /** Series key for the snapshots currently buffered inside `primitive` (preserved across eye-icon hide/show). */
   private cacheKey = "";
@@ -146,8 +151,13 @@ export class HeatmapController {
     return Boolean(this.hmKey);
   }
 
-  /** Whether live order_book snapshots should be streamed into this heatmap. */
-  needsLiveBook(document: ChartDocument, caps: InstrumentCapabilities | undefined): boolean {
+  /** Whether live order_book snapshots should be streamed into this heatmap (disabled during replay). */
+  needsLiveBook(
+    document: ChartDocument,
+    caps: InstrumentCapabilities | undefined,
+    effectiveCutoff: number | null = this.effectiveCutoff,
+  ): boolean {
+    if (effectiveCutoff !== null) return false;
     const ind = document.indicators.find(
       item => item.visible && item.definition.source === "builtin" && item.definition.id === "liquidity_heatmap",
     );
@@ -205,9 +215,19 @@ export class HeatmapController {
     }
   }
 
-  sync(document: ChartDocument, colors: ChartColors, caps: InstrumentCapabilities | undefined): void {
+  sync(
+    document: ChartDocument,
+    colors: ChartColors,
+    caps: InstrumentCapabilities | undefined,
+    effectiveCutoff: number | null = null,
+    sessionScope?: SeriesId["sessionScope"],
+  ): void {
     if (this.disposed) return;
     this.document = document;
+    const prevCutoff = this.effectiveCutoff;
+    this.effectiveCutoff = effectiveCutoff;
+    const cutoffChanged = prevCutoff !== effectiveCutoff;
+    this.sessionScope = sessionScope ?? document.series.sessionScope ?? "continuous";
     const capsLoaded = Boolean(caps?.loaded);
     const hmAny = document.indicators.find(
       ind => ind.definition.source === "builtin" && ind.definition.id === "liquidity_heatmap",
@@ -218,9 +238,9 @@ export class HeatmapController {
     const hmOn = Boolean(hmVisible && obAllowed && !hmDaily);
     const hmStep = typeof hmAny?.params?.price_step === "number" ? hmAny.params.price_step : 0;
     const hmIntensity = typeof hmAny?.params?.intensity === "number" ? hmAny.params.intensity : 1;
-    const nextCacheKey = JSON.stringify([document.instrument.instrumentId, document.series.timeframe]);
+    const nextCacheKey = JSON.stringify([document.instrument.instrumentId, document.series.timeframe, this.sessionScope]);
 
-    // Clear cached snapshots ONLY when the indicator is removed or instrument/timeframe changed —
+    // Clear cached snapshots ONLY when the indicator is removed or instrument/timeframe/sessionScope changed —
     // NOT when temporarily hidden via the eye icon.
     if (!hmAny) {
       this.primitive.configure({ enabled: false, priceStep: hmStep, intensity: hmIntensity, colors });
@@ -256,16 +276,32 @@ export class HeatmapController {
     }
 
     if (nextCacheKey !== this.hmKey) {
-      const sameCache = this.cacheKey === nextCacheKey && this.primitive.snapshotCount() > 0;
+      const sameCache = this.cacheKey === nextCacheKey && this.primitive.snapshotCount() > 0 && effectiveCutoff === null;
       this.stop(false, !sameCache);
       this.hmKey = nextCacheKey;
       this.cacheKey = nextCacheKey;
       if (!sameCache) this.hmLoading = true;
       this.updateNote();
       void this.loadHistory(document);
+    } else if (cutoffChanged) {
+      if (effectiveCutoff !== null && (prevCutoff === null || effectiveCutoff < prevCutoff)) {
+        this.primitive.clear();
+      }
+      this.updateNote();
+      void this.loadHistory(document);
     } else {
       this.updateNote();
     }
+  }
+
+  onReplayStep(cutoffMs: number): void {
+    if (this.disposed || !this.document || !this.hmKey) return;
+    const prev = this.effectiveCutoff;
+    this.effectiveCutoff = cutoffMs;
+    if (prev !== null && cutoffMs < prev) {
+      this.primitive.clear();
+    }
+    void this.loadHistory(this.document);
   }
 
   onVisibleRangeChanged(): void {
@@ -287,14 +323,14 @@ export class HeatmapController {
   }
 
   onLiveSnapshot(snap: HeatmapSnapshot): void {
-    if (this.disposed || !this.hmKey) return;
+    if (this.disposed || !this.hmKey || this.effectiveCutoff !== null) return;
     this.hmLoading = false;
     this.primitive.upsertSnapshot(snap);
     this.updateNote();
   }
 
   onLiveSnapshots(snapshots: HeatmapSnapshot[]): void {
-    if (this.disposed || !this.hmKey || !snapshots.length) return;
+    if (this.disposed || !this.hmKey || !snapshots.length || this.effectiveCutoff !== null) return;
     this.hmLoading = false;
     this.primitive.mergeSnapshots(snapshots);
     this.updateNote();
@@ -326,7 +362,8 @@ export class HeatmapController {
       this.updateNote();
     }
     try {
-      const obSeries = await orderBookSeries(document.instrument.instrumentId);
+      const cutoff = this.effectiveCutoff;
+      const obSeries = await orderBookSeries(document.instrument.instrumentId, this.sessionScope);
       if (this.disposed || seq !== this.hmReqSeq || this.hmKey !== key) return;
       const entry = chartEntry(this.chartId);
       const barTimes = entry?.feed.bars.time ?? [];
@@ -337,11 +374,14 @@ export class HeatmapController {
       let endNs: string | null = null;
       if (win) {
         const fromMs = Math.floor(win.fromMs);
-        const toMs = Math.ceil(win.toMs);
-        if (Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs) {
+        const rawToMs = Math.ceil(win.toMs);
+        const toMs = cutoff !== null ? Math.min(rawToMs, cutoff) : rawToMs;
+        if (Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs >= fromMs) {
           startNs = `${Math.max(0, fromMs)}000000`;
-          endNs = `${toMs + 60_000}000000`;
+          endNs = cutoff !== null ? `${cutoff + 1}000000` : `${toMs + 60_000}000000`;
         }
+      } else if (cutoff !== null) {
+        endNs = `${cutoff + 1}000000`;
       }
       const page = await marketClient(this.ctx).read_series({
         instrumentId: document.instrument.instrumentId,
@@ -352,9 +392,23 @@ export class HeatmapController {
         fill: "none",
       });
       if (this.disposed || seq !== this.hmReqSeq || this.hmKey !== key) return;
-      const { snapshots, lastBook } = extractOrderBookColumns(page.columns as Record<string, unknown[]>);
+      const extracted = extractOrderBookColumns(page.columns as Record<string, unknown[]>);
+      const snapshots = cutoff !== null
+        ? extracted.snapshots.filter(s => s.time <= cutoff)
+        : extracted.snapshots;
       this.primitive.mergeSnapshots(snapshots);
-      if (lastBook) this.onHistoryBook?.(lastBook);
+      if (snapshots.length) {
+        const latest = snapshots[snapshots.length - 1];
+        const bids: [number, number][] = [];
+        const asks: [number, number][] = [];
+        for (const lvl of latest.levels) {
+          if (lvl.side === "bid") bids.push([lvl.price, lvl.qty]);
+          else asks.push([lvl.price, lvl.qty]);
+        }
+        if (bids.length || asks.length) this.onHistoryBook?.({ bids, asks });
+      } else if (cutoff === null && extracted.lastBook) {
+        this.onHistoryBook?.(extracted.lastBook);
+      }
     } catch {
       // Unrecorded or unavailable historical order book: preserve any live snapshots and transition to quiet state.
     } finally {

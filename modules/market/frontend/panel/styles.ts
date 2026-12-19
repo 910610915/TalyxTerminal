@@ -99,7 +99,8 @@ tr[data-selected="true"] .market-bar-fill:not([data-status="delisted"]):not([dat
 .market-sheet { display: flex; flex-direction: column; gap: var(--tx-space-3); }
 .market-sheet-pair { display: grid; grid-template-columns: minmax(0, 1fr) 120px; gap: var(--tx-space-3); }
 .market-key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--tx-space-2); align-items: end; }
-.market-key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--tx-space-2); }
+.market-key-row + .market-key-row { margin-top: var(--tx-space-2); }
+.market-key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--tx-space-2); margin-top: var(--tx-space-2); }
 .market-test { display: flex; flex-direction: column; gap: var(--tx-space-1); }
 
 /* Get data. */

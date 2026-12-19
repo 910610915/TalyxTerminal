@@ -1447,6 +1447,7 @@
   "Quant sections": "量化分区导航",
   "Quant source environment": "量化代码环境",
   "Quant source scope mismatch": "量化来源范围不匹配",
+  "Quant work": "量化任务",
   "Quant works in a workspace; this request names none.": "量化模块需要工作区，本次请求未指定。",
   "Quant's change snapshot is outside its data folder.": "量化更改快照位于其数据目录之外。",
   "Quant's workspace directory is outside its data folder.": "量化工作区目录位于其数据目录之外。",

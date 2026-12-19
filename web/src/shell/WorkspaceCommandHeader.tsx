@@ -23,6 +23,7 @@ interface WorkspaceCommandHeaderProps {
   onOpenLauncher: () => void;
   workspaceId: string;
   onSelectWorkspace: (tab: ShellWorkspaceTab) => void;
+  onReorderWorkspaces?: (workspaceIds: string[]) => void;
   onOpenNewWindow: () => void;
   onCloseWorkspace: () => void;
   onOpenTabInNewWindow: (tab: ShellWorkspaceTab) => void;
@@ -180,6 +181,7 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
         onCommunity={props.onCommunity}
         onFault={props.onFault}
         onSelectWorkspace={props.onSelectWorkspace}
+        onReorderWorkspaces={props.onReorderWorkspaces}
         onWorkspaceMenu={anchor => { setTabMenu(null); setMenu(below(anchor)); }}
         onWorkspaceContextMenu={(tab, point) => {
           if (tab.id === workspaceId) {

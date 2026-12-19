@@ -68,8 +68,14 @@ async def invoke(request: dict, call) -> dict:
         directories = await call.process.ctx.platform.storage()
         indicators_dir = Path(directories["userDir"]) / "indicators"
         indicators_dir.mkdir(parents=True, exist_ok=True)
+        candidates: list[Path] = []
+        for entry in indicators_dir.iterdir():
+            if entry.is_file() and entry.suffix.lower() == ".py":
+                candidates.append(entry)
+            elif entry.is_dir() and (entry / "main.py").is_file():
+                candidates.append(entry / "main.py")
         py_files = sorted(
-            (p for p in indicators_dir.iterdir() if p.is_file() and p.suffix.lower() == ".py"),
+            candidates,
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )

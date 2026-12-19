@@ -63,9 +63,29 @@ export interface DrawingOptions {
   syncDrawings?: boolean | (() => boolean);
 }
 
-/** What a press took hold of: a point anchor, one resizable edge of a position tool, or the whole drawing (null). */
-export type DragHandle = { kind: "anchor"; index: number } | { kind: "edge"; edge: OverlayEdge };
-type Drag = { layer: DrawingLayer; pane: number; id: string; handle: DragHandle | null; x0: number; y0: number; original: Drawing; pixels: { x: number; y: number }[]; moved: boolean };
+/** What a press took hold of: a point anchor, a derived rectangle corner, one resizable edge of a position tool, or the whole drawing (null). */
+export type DragHandle =
+  | { kind: "anchor"; index: number }
+  | { kind: "corner"; xIndex: number; yIndex: number }
+  | { kind: "edge"; edge: OverlayEdge };
+
+type Drag = {
+  layer: DrawingLayer;
+  pane: number;
+  paneId: string;
+  id: string;
+  handle: DragHandle | null;
+  x0: number;
+  y0: number;
+  startLogical: number | null;
+  startPrice: number | null;
+  original: Drawing;
+  originalLogicals: (number | null)[] | null;
+  pixels: ({ x: number; y: number } | null)[];
+  preview: Drawing | null;
+  moved: boolean;
+};
+
 /** A freehand stroke being made: the pointer samples and the document points they became. */
 type Stroke = { samples: readonly StrokeSample[]; points: Point[] };
 type Making = { layer: DrawingLayer; pane: PaneHit; drawing: Drawing; placed: number; pressed: boolean; stroke: Stroke | null };
@@ -73,6 +93,18 @@ type Making = { layer: DrawingLayer; pane: PaneHit; drawing: Drawing; placed: nu
 const DEFAULT_TEXT = t("Text");
 let sequence = 0;
 const newId = () => `d${Date.now().toString(36)}${(sequence++).toString(36)}`;
+
+function samePoint(a: Point | undefined, b: Point | undefined): boolean {
+  return Boolean(a && b && a.time === b.time && a.price === b.price);
+}
+
+function dedupeAdjacentPoints(points: readonly Point[]): Point[] {
+  const result: Point[] = [];
+  for (const point of points) {
+    if (!samePoint(result[result.length - 1], point)) result.push(point);
+  }
+  return result;
+}
 
 export class DrawingController {
   tool: OverlayType | null = null;
@@ -107,8 +139,10 @@ export class DrawingController {
   setOptions(options: DrawingOptions): void { this.options = options; }
 
   arm(tool: OverlayType | null): void {
+    if (tool === this.tool) return;
     this.cancel();
     this.tool = tool;
+    this.syncDrawingState();
     this.surface.element.style.cursor = tool ? "crosshair" : "";
   }
 
@@ -124,6 +158,7 @@ export class DrawingController {
       this.drag = null;
       this.stopDocument();
     }
+    this.syncDrawingState();
   }
 
   select(id: string | null): void {
@@ -142,13 +177,47 @@ export class DrawingController {
     return this.tool !== null || this.making !== null || this.drag !== null;
   }
 
+  /** Whether a drawing is currently being created or dragged on any layer (protects active preview from stream redraws). */
+  hasActivePreview(): boolean {
+    return this.making !== null || this.drag !== null;
+  }
+
+  private syncDrawingState(): void {
+    const drawing = this.tool !== null || this.making !== null;
+    for (const layer of this.surface.layers()) {
+      let dirty = false;
+      if (Boolean(layer.focus.drawing) !== drawing) {
+        layer.focus.drawing = drawing;
+        dirty = true;
+      }
+      if (drawing && (layer.focus.hovered !== null || layer.focus.hoveredHandle !== null)) {
+        layer.focus.hovered = null;
+        layer.focus.hoveredHandle = null;
+        dirty = true;
+      }
+      if (dirty) layer.redraw();
+    }
+  }
+
+  private fromPixelSafe(layer: DrawingLayer, x: number, y: number, clamped: boolean): Point | null {
+    if (clamped && typeof layer.fromPixelClamped === "function") return layer.fromPixelClamped(x, y);
+    return layer.fromPixel(x, y);
+  }
+
   // ── pointer ───────────────────────────────────────────────────────────
 
-  /** Magnet on the bar under the pointer: snaps to the nearest OHLC within the configured pixel range.
+  /** Magnet on the bar under the pointer (price pane only): snaps to the nearest OHLC within the configured pixel range.
       Returns both the point and whether an actual OHLC snap occurred so the preview ring only renders on real snaps. */
-  private snapInfo(layer: DrawingLayer, x: number, y: number, magnet = this.options.magnet): { point: Point; snapped: boolean } | null {
-    const point = layer.fromPixel(x, y);
-    if (!point || magnet === "off") return point ? { point, snapped: false } : null;
+  private snapInfo(
+    layer: DrawingLayer,
+    paneId: string,
+    x: number,
+    y: number,
+    magnet = this.options.magnet,
+    clamped = false,
+  ): { point: Point; snapped: boolean } | null {
+    const point = this.fromPixelSafe(layer, x, y, clamped);
+    if (!point || magnet === "off" || paneId !== PRICE_PANE) return point ? { point, snapped: false } : null;
     const bar = layer.barAt(x);
     if (!bar) return { point, snapped: false };
     const weak = this.options.weakRange ?? DEFAULT_WEAK_RANGE;
@@ -158,22 +227,29 @@ export class DrawingController {
     return price === null ? { point, snapped: false } : { point: { time: bar.time, price }, snapped: true };
   }
 
-  private snap(layer: DrawingLayer, x: number, y: number, magnet = this.options.magnet): Point | null {
-    return this.snapInfo(layer, x, y, magnet)?.point ?? null;
+  private snap(
+    layer: DrawingLayer,
+    paneId: string,
+    x: number,
+    y: number,
+    magnet = this.options.magnet,
+    clamped = false,
+  ): Point | null {
+    return this.snapInfo(layer, paneId, x, y, magnet, clamped)?.point ?? null;
   }
 
   /** Before a tool's first click, mark the snapped OHLC point under the pointer only when the magnet actually snapped.
-      Off, Shift, continuous strokes, non-price panes for price-pane-only tools, or unsnapped pointers clear it. */
+      Off, Shift, continuous strokes, non-price panes, or unsnapped pointers clear it. */
   private previewAnchor(hit: PaneHit | null, layer: DrawingLayer | null, shift: boolean): void {
     if (
       !this.tool || !hit || !layer || this.options.magnet === "off" || shift
+      || hit.paneId !== PRICE_PANE
       || overlayInteraction(this.tool) === "continuous"
-      || (PRICE_PANE_TOOLS.has(this.tool) && hit.paneId !== PRICE_PANE)
     ) {
       this.clearAnchor();
       return;
     }
-    const result = this.snapInfo(layer, hit.x, hit.y, this.options.magnet);
+    const result = this.snapInfo(layer, hit.paneId, hit.x, hit.y, this.options.magnet, true);
     if (!result?.snapped) { this.clearAnchor(); return; }
     const pixel = layer.toPixel(result.point);
     if (!pixel) { this.clearAnchor(); return; }
@@ -205,7 +281,7 @@ export class DrawingController {
       }
       event.stopPropagation(); event.preventDefault();
       this.clearAnchor();
-      this.place(layer, hit, event.shiftKey, true);
+      this.place(layer, hit, event.shiftKey, true, event.detail || 1);
       return;
     }
     const found = layer.hit(hit.x, hit.y);
@@ -215,22 +291,32 @@ export class DrawingController {
     if (this.selected !== drawing.id) { this.select(drawing.id); this.events.select(drawing.id); }
     if (drawing.locked) return;
     const handle = found.hit.kind === "handle" ? this.dragHandle(found.hit.handle) : null;
-    const pixels = drawing.points.map(point => layer.toPixel(point)!);
-    this.drag = { layer, pane: hit.pane, id: drawing.id, handle, x0: hit.x, y0: hit.y, original: drawing, pixels, moved: false };
+    const pixels = drawing.points.map(point => layer.toPixel(point));
+    if (pixels.every(pixel => pixel === null)) return;
+    const startLogical = typeof layer.logicalAt === "function" ? layer.logicalAt(hit.x) : null;
+    const startPrice = typeof layer.priceAtY === "function" ? layer.priceAtY(hit.y) : null;
+    const originalLogicals = typeof layer.toLogical === "function"
+      ? drawing.points.map(point => layer.toLogical(point.time))
+      : null;
+    this.drag = {
+      layer, pane: hit.pane, paneId: hit.paneId, id: drawing.id, handle,
+      x0: hit.x, y0: hit.y, startLogical, startPrice,
+      original: drawing, originalLogicals, pixels, preview: null, moved: false,
+    };
     layer.focus.dragging = true;
     layer.focus.dragCursor = handle?.kind === "edge" ? overlayEdgeCursor(handle.edge) : "grabbing";
     this.startDocument();
   };
 
-  private place(layer: DrawingLayer, hit: PaneHit, shift: boolean, pressed: boolean): void {
+  private place(layer: DrawingLayer, hit: PaneHit, shift: boolean, pressed: boolean, detail = 1): void {
     const making = this.making;
     if (!making) {
       const tool = this.tool!;
       if (PRICE_PANE_TOOLS.has(tool) && hit.paneId !== PRICE_PANE) return;
       const continuous = overlayInteraction(tool) === "continuous";
       const firstPoint = continuous
-        ? this.surface.freehandPoint?.(hit.pane, hit.x, hit.y) ?? layer.fromPixel(hit.x, hit.y)
-        : this.snap(layer, hit.x, hit.y, shift ? "off" : this.options.magnet);
+        ? this.surface.freehandPoint?.(hit.pane, hit.x, hit.y) ?? this.fromPixelSafe(layer, hit.x, hit.y, true)
+        : this.snap(layer, hit.paneId, hit.x, hit.y, shift ? "off" : this.options.magnet, true);
       if (!firstPoint) return;
       const contract = overlayTool(tool);
       const count = contract.points.kind === "minimum" ? 2 : contract.points.count;
@@ -241,7 +327,17 @@ export class DrawingController {
       if (position) {
         const entryPixel = layer.toPixel(firstPoint);
         if (!entryPixel) return;
-        const [target, stop] = positionPixels(tool, entryPixel, layer.height, layer.barSpacing(), layer.width).map(pixel => layer.fromPixel(pixel.x, pixel.y));
+        const [targetPixel, stopPixel] = positionPixels(tool, entryPixel, layer.height, layer.barSpacing(), layer.width);
+        let target = this.fromPixelSafe(layer, targetPixel.x, targetPixel.y, true);
+        let stop = this.fromPixelSafe(layer, stopPixel.x, stopPixel.y, true);
+        if (target && stop && target.time <= firstPoint.time) {
+          // Clicked right at the future calendar edge: expand leftward so placement never fails or collapses.
+          const width = Math.max(Math.abs(targetPixel.x - entryPixel.x), layer.barSpacing(), 1);
+          const leftX = entryPixel.x - width;
+          const altTarget = this.fromPixelSafe(layer, leftX, targetPixel.y, true);
+          const altStop = this.fromPixelSafe(layer, leftX, stopPixel.y, true);
+          if (altTarget && altStop) { target = altTarget; stop = altStop; }
+        }
         if (!target || !stop) return;
         points = [firstPoint, target, stop];
       }
@@ -259,6 +355,7 @@ export class DrawingController {
       };
       const stroke = continuous ? { samples: [{ x: hit.x, y: hit.y }], points: [firstPoint] } : null;
       this.making = { layer, pane: hit, drawing, placed: 1, pressed, stroke };
+      this.syncDrawingState();
       if (count === 1 || position) { this.finish(); return; }
       layer.setPreview(drawing);
       this.select(drawing.id);
@@ -267,8 +364,16 @@ export class DrawingController {
     }
     if (making.layer !== layer) return;
     if (overlayInteraction(making.drawing.tool) === "multi_click") {
-      making.drawing = { ...making.drawing, points: [...making.drawing.points.slice(0, making.placed), ...making.drawing.points.slice(making.placed - 1, making.placed)] };
-      making.placed += 1;
+      // Double-click finishes the path/polyline in the dblclick handler; ignore the second mousedown so no duplicate tail vertex is added.
+      if (detail >= 2) return;
+      this.follow(hit, shift);
+      const committed = making.drawing.points.slice(0, making.placed + 1);
+      const prev = committed[committed.length - 2];
+      const curr = committed[committed.length - 1];
+      if (!curr || samePoint(prev, curr)) return;
+      making.placed = committed.length;
+      making.drawing = { ...making.drawing, points: [...committed, { ...curr }] };
+      layer.setPreview(making.drawing);
       return;
     }
     this.follow(hit, shift);
@@ -282,7 +387,7 @@ export class DrawingController {
     if (overlayInteraction(tool) === "continuous") { this.extend(hit); return; }
     const anchor = layer.toPixel(making.drawing.points[making.placed - 1]) ?? undefined;
     const pointer = constrainDrawingPointer(tool, anchor, { x: hit.x, y: hit.y }, shift);
-    const point = this.snap(layer, pointer.x, pointer.y, shift ? "off" : this.options.magnet);
+    const point = this.snap(layer, making.pane.paneId, pointer.x, pointer.y, shift ? "off" : this.options.magnet, true);
     if (!point) return;
     const points = making.drawing.points.map((existing, index) => (index >= making.placed ? { ...point } : existing));
     making.drawing = { ...making.drawing, points };
@@ -295,7 +400,7 @@ export class DrawingController {
     if (!stroke) return;
     const samples = extendStroke(stroke.samples, { x: hit.x, y: hit.y });
     if (samples === stroke.samples) return;
-    const point = this.surface.freehandPoint?.(hit.pane, hit.x, hit.y) ?? making.layer.fromPixel(hit.x, hit.y);
+    const point = this.surface.freehandPoint?.(hit.pane, hit.x, hit.y) ?? this.fromPixelSafe(making.layer, hit.x, hit.y, true);
     if (!point) return;
     const next: Stroke = { samples, points: [...stroke.points, point] };
     making.stroke = next;
@@ -311,16 +416,27 @@ export class DrawingController {
     const points = making.stroke
       ? making.stroke.points
       : overlayInteraction(making.drawing.tool) === "multi_click"
-        ? making.drawing.points.slice(0, making.placed)
+        ? dedupeAdjacentPoints(making.drawing.points.slice(0, making.placed))
         : making.drawing.points;
-    if (points.length < minimum) { making.layer.setPreview(null); return; }
+    if (points.length < minimum) {
+      making.layer.setPreview(null);
+      this.syncDrawingState();
+      return;
+    }
     const drawing = { ...making.drawing, points: this.pinnedPoints(making.layer, { ...making.drawing, points }) };
     making.layer.setPreview(drawing);
+    this.select(drawing.id);
     const added = this.events.commit([{ type: "drawing.add", value: drawing }]);
+    void added.then(() => {
+      if (!this.making && !this.drag && making.layer.previewDrawing === drawing) {
+        making.layer.setPreview(null);
+      }
+    });
     // TradingView: a text tool is typed into as soon as it is down.
     if (overlayTool(drawing.tool).textMode === "required") void added.then(done => { if (done) this.events.open(drawing.id, "text"); });
     this.events.select(drawing.id);
     if (!this.options.keepDrawing) { this.tool = null; this.surface.element.style.cursor = ""; }
+    this.syncDrawingState();
     this.events.toolDone();
   }
 
@@ -335,53 +451,136 @@ export class DrawingController {
     const drag = this.drag;
     if (!drag) return;
     const hit = this.surface.local(drag.pane, event.clientX, event.clientY);
-    let dx = hit.x - drag.x0, dy = hit.y - drag.y0;
+    const { original, layer } = drag;
+    const spacing = Math.max(layer.barSpacing(), 1e-6);
+    const y0Now = drag.startPrice !== null ? (layer.priceToY(drag.startPrice) ?? drag.y0) : drag.y0;
+    const currLogical = drag.startLogical !== null && typeof layer.logicalAt === "function" ? layer.logicalAt(hit.x) : null;
+    let deltaLogical = currLogical !== null && drag.startLogical !== null
+      ? currLogical - drag.startLogical
+      : (hit.x - drag.x0) / spacing;
+    let dx = currLogical !== null && drag.startLogical !== null ? deltaLogical * spacing : hit.x - drag.x0;
+    let dy = hit.y - y0Now;
     if (!drag.moved && Math.hypot(dx, dy) < 2) return;
     drag.moved = true;
-    const { original, layer } = drag;
+
+    const livePixels = original.points.map((point, index) => layer.toPixel(point) ?? drag.pixels[index]);
     let points: Point[];
     if (drag.handle === null) {
-      if (event.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
+      if (event.shiftKey) {
+        if (Math.abs(dx) > Math.abs(dy)) { dy = 0; }
+        else { dx = 0; deltaLogical = 0; }
+      }
       if (overlayInteraction(original.tool) === "continuous") {
         // Freehand strokes preserve sub-bar time offsets when dragged instead of snapping vertices onto whole bars.
-        points = drag.pixels.map((pixel, index) => {
+        const maxLogical = typeof layer.maxLogical === "function" ? layer.maxLogical() : null;
+        if (maxLogical !== null && Number.isFinite(maxLogical) && drag.originalLogicals && drag.originalLogicals.every(value => value !== null)) {
+          const maxDelta = Math.min(...drag.originalLogicals.map(value => maxLogical - value!));
+          if (deltaLogical > maxDelta) {
+            deltaLogical = maxDelta;
+            dx = deltaLogical * spacing;
+          }
+        }
+        const shifted: Point[] = [];
+        for (let index = 0; index < original.points.length; index++) {
+          const pixel = livePixels[index];
+          if (!pixel) return;
           const moved = this.surface.freehandPoint?.(drag.pane, pixel.x + dx, pixel.y + dy)
-            ?? layer.fromPixel(pixel.x + dx, pixel.y + dy);
-          return moved ?? original.points[index];
-        });
+            ?? this.fromPixelSafe(layer, pixel.x + dx, pixel.y + dy, true);
+          if (!moved) return;
+          shifted.push(moved);
+        }
+        points = shifted;
       } else {
-        // Whole-bar steps sideways; vertical moves in pixels so a log scale moves by percent.
-        const spacing = layer.barSpacing(), stepX = Math.round(dx / spacing) * spacing;
-        points = drag.pixels.map((pixel, index) => {
-          const moved = layer.fromPixel(pixel.x + stepX, pixel.y + dy);
-          if (!moved) return original.points[index];
-          return {
-            time: original.tool === "hline" || original.tool === "horizontal_ray" ? original.points[index].time : moved.time,
-            price: original.tool === "vline" ? original.points[index].price : moved.price,
-          };
-        });
+        // Whole-bar steps sideways (clamped rigidly at the future calendar edge); vertical moves in pixels so a log scale moves by percent.
+        let barDelta = Math.round(deltaLogical);
+        const horizontalLocked = original.tool === "hline" || original.tool === "horizontal_ray";
+        if (!horizontalLocked) {
+          const maxLogical = typeof layer.maxLogical === "function" ? layer.maxLogical() : null;
+          if (maxLogical !== null && Number.isFinite(maxLogical) && drag.originalLogicals && drag.originalLogicals.every(value => value !== null)) {
+            const maxBarDelta = Math.min(...drag.originalLogicals.map(value => Math.floor(maxLogical - value!)));
+            if (barDelta > maxBarDelta) barDelta = Math.max(0, maxBarDelta);
+          }
+        }
+        // Pure vertical drags (barDelta === 0) keep each anchor's exact cross-timeframe timestamp instead of quantizing to whole bars.
+        const keepTime = horizontalLocked || barDelta === 0;
+        const shifted: Point[] = [];
+        const stepX = barDelta * spacing;
+        for (let index = 0; index < original.points.length; index++) {
+          const existing = original.points[index];
+          const pixel = livePixels[index];
+          if (!pixel) return;
+          let nextPrice: number;
+          if (original.tool === "vline") {
+            nextPrice = existing.price;
+          } else if (typeof layer.priceAtY === "function") {
+            const p = layer.priceAtY(pixel.y + dy);
+            if (p === null) return;
+            nextPrice = p;
+          } else {
+            const moved = this.fromPixelSafe(layer, pixel.x + stepX, pixel.y + dy, true);
+            if (!moved) return;
+            nextPrice = moved.price;
+          }
+          let nextTime: number;
+          if (keepTime) {
+            nextTime = existing.time;
+          } else if (drag.originalLogicals && drag.originalLogicals[index] !== null && typeof layer.snapTimeAtLogical === "function") {
+            const tNext = layer.snapTimeAtLogical(drag.originalLogicals[index]! + barDelta, true);
+            if (tNext === null) return;
+            nextTime = tNext;
+          } else {
+            const moved = this.fromPixelSafe(layer, pixel.x + stepX, pixel.y + dy, true);
+            if (!moved) return;
+            nextTime = moved.time;
+          }
+          shifted.push({ time: nextTime, price: nextPrice });
+        }
+        points = shifted;
       }
     } else if (drag.handle.kind === "anchor") {
       const index = drag.handle.index;
-      const other = drag.pixels[index === 0 ? 1 : 0];
+      const other = livePixels[index === 0 ? 1 : 0] ?? undefined;
       const pointer = constrainDrawingPointer(original.tool, other, { x: hit.x, y: hit.y }, event.shiftKey);
-      const snapped = this.snap(layer, pointer.x, pointer.y, event.shiftKey ? "off" : this.options.magnet);
+      const snapped = overlayInteraction(original.tool) === "continuous"
+        ? this.surface.freehandPoint?.(drag.pane, pointer.x, pointer.y) ?? this.fromPixelSafe(layer, pointer.x, pointer.y, true)
+        : this.snap(layer, drag.paneId, pointer.x, pointer.y, event.shiftKey ? "off" : this.options.magnet, true);
       if (!snapped) return;
       points = original.points.map((point, at) => at !== index ? point
         : original.tool === "hline" ? { time: point.time, price: snapped.price } : original.tool === "vline" ? { time: snapped.time, price: point.price } : snapped);
+    } else if (drag.handle.kind === "corner") {
+      const { xIndex, yIndex } = drag.handle;
+      const oppX = livePixels[1 - xIndex];
+      const oppY = livePixels[1 - yIndex];
+      const other = oppX && oppY ? { x: oppX.x, y: oppY.y } : undefined;
+      const pointer = constrainDrawingPointer(original.tool, other, { x: hit.x, y: hit.y }, event.shiftKey);
+      const snapped = this.snap(layer, drag.paneId, pointer.x, pointer.y, event.shiftKey ? "off" : this.options.magnet, true);
+      if (!snapped) return;
+      points = original.points.map((point, at) => ({
+        time: at === xIndex ? snapped.time : point.time,
+        price: at === yIndex ? snapped.price : point.price,
+      }));
     } else {
-      const resized = this.resizeEdge(drag, drag.handle.edge, hit, event.shiftKey);
+      const resized = this.resizeEdge(drag, livePixels, drag.handle.edge, hit, event.shiftKey);
       if (!resized) return;
       points = resized;
     }
-    layer.setPreview({ ...original, points });
+    const next = { ...original, points };
+    drag.preview = next;
+    layer.setPreview(next);
   };
 
   /** A position edge drag: top/bottom/entry move target/stop/entry price (with magnet & Shift), left/right move the visual
       time bounds while clamping against inversion so the two vertical edges never stack or collapse onto each other. */
-  private resizeEdge(drag: Drag, edge: OverlayEdge, hit: PaneHit, shift: boolean): Point[] | null {
-    const { original, layer, pixels } = drag;
+  private resizeEdge(
+    drag: Drag,
+    pixels: ({ x: number; y: number } | null)[],
+    edge: OverlayEdge,
+    hit: PaneHit,
+    shift: boolean,
+  ): Point[] | null {
+    const { original, layer } = drag;
     if (edge === "left" || edge === "right") {
+      if (!pixels[0] || !pixels[1] || !pixels[2]) return null;
       const entryIsLeft = pixels[0].x <= Math.max(pixels[1].x, pixels[2].x);
       const leftIndexes = entryIsLeft ? [0] : [1, 2];
       const rightIndexes = entryIsLeft ? [1, 2] : [0];
@@ -389,41 +588,54 @@ export class DrawingController {
       const fixedIndexes = edge === "left" ? rightIndexes : leftIndexes;
       // Use the inner pixel bound of the fixed side so staggered target/stop timestamps never stall the clamp.
       const limitX = edge === "left"
-        ? Math.min(...fixedIndexes.map(i => pixels[i].x)) - Math.max(layer.barSpacing(), 1)
-        : Math.max(...fixedIndexes.map(i => pixels[i].x)) + Math.max(layer.barSpacing(), 1);
+        ? Math.min(...fixedIndexes.map(i => pixels[i]!.x)) - Math.max(layer.barSpacing(), 1)
+        : Math.max(...fixedIndexes.map(i => pixels[i]!.x)) + Math.max(layer.barSpacing(), 1);
       const clampedX = edge === "left" ? Math.min(hit.x, limitX) : Math.max(hit.x, limitX);
       const fixedTimes = fixedIndexes.map(i => original.points[i].time);
       const invalid = (time: number) => fixedTimes.some(fixed => (edge === "left" ? time >= fixed : time <= fixed));
-      let point = layer.fromPixel(clampedX, hit.y);
+      let point = this.fromPixelSafe(layer, clampedX, hit.y, true);
       if (!point || invalid(point.time)) {
-        point = layer.fromPixel(limitX, hit.y);
+        point = this.fromPixelSafe(layer, limitX, hit.y, true);
         if (!point || invalid(point.time)) return null;
       }
       return original.points.map((existing, index) => moving.includes(index) ? { time: point.time, price: existing.price } : existing);
     }
-    const snapped = this.snap(layer, hit.x, hit.y, shift ? "off" : this.options.magnet);
+    const snapped = this.snap(layer, drag.paneId, hit.x, hit.y, shift ? "off" : this.options.magnet, true);
     if (!snapped) return null;
     const target = edge === "top" ? 1 : edge === "bottom" ? 2 : 0;
     return original.points.map((existing, index) => index === target ? { time: existing.time, price: snapped.price } : existing);
   }
 
-  /** A press on a handle: anchors carry their point index, a position's derived edge handles their edge; the centre handle
-      and every other derived handle leave the press moving the whole drawing. */
+  /** A press on a handle: anchors carry their point index, derived rectangle corners carry their axis indices, and a
+      position's derived edge handles carry their edge; the centre handle leaves the press moving the whole drawing. */
   private dragHandle(handle: OverlayControlHandle): DragHandle | null {
     if (handle.kind === "anchor") {
       const index = Number(handle.id.split(":")[1]);
       return Number.isFinite(index) ? { kind: "anchor", index } : null;
     }
+    if (handle.corner) return { kind: "corner", xIndex: handle.corner.xIndex, yIndex: handle.corner.yIndex };
     return handle.edge ? { kind: "edge", edge: handle.edge } : null;
   }
 
   private readonly up = () => {
     if (this.making) {
       const making = this.making;
-      // Press, drag and release makes a two-point drawing in one gesture, as in TradingView.
-      if (making.pressed && making.placed === 1 && overlayInteraction(making.drawing.tool) === "step" && this.draggedApart(making)) { making.placed = making.drawing.points.length; this.finish(); }
-      else if (overlayInteraction(making.drawing.tool) === "continuous") { making.placed = making.drawing.points.length; this.finish(); }
-      else making.pressed = false;
+      // Press, drag and release makes a two-point step drawing in one gesture, as in TradingView; 3–7 point step tools wait for clicks.
+      if (
+        making.pressed
+        && making.placed === 1
+        && making.drawing.points.length === 2
+        && overlayInteraction(making.drawing.tool) === "step"
+        && this.draggedApart(making)
+      ) {
+        making.placed = making.drawing.points.length;
+        this.finish();
+      } else if (overlayInteraction(making.drawing.tool) === "continuous") {
+        making.placed = making.drawing.points.length;
+        this.finish();
+      } else {
+        making.pressed = false;
+      }
       return;
     }
     const drag = this.drag;
@@ -432,10 +644,16 @@ export class DrawingController {
     this.stopDocument();
     drag.layer.focus.dragging = false;
     drag.layer.focus.dragCursor = null;
-    const preview = drag.layer.previewDrawing;
+    const preview = drag.preview ?? drag.layer.previewDrawing;
     if (drag.moved && preview) {
       // A volume profile's anchors ride its point of control, so a released drag writes the current prices back.
-      this.events.commit([{ type: "drawing.update", id: drag.id, patch: { points: this.pinnedPoints(drag.layer, preview) } }]);
+      const committed = { ...preview, points: this.pinnedPoints(drag.layer, preview) };
+      drag.layer.setPreview(committed);
+      void this.events.commit([{ type: "drawing.update", id: drag.id, patch: { points: committed.points } }]).then(() => {
+        if (!this.making && !this.drag && drag.layer.previewDrawing === committed) {
+          drag.layer.setPreview(null);
+        }
+      });
     } else drag.layer.setPreview(null);
   };
 
@@ -459,6 +677,15 @@ export class DrawingController {
     const hit = this.surface.paneAt(event.clientX, event.clientY);
     const layer = hit ? this.surface.layer(hit.pane) : null;
     this.previewAnchor(hit, layer, event.shiftKey);
+    if (this.tool) {
+      if (this.hovered && (this.hovered.focus.hovered !== null || this.hovered.focus.hoveredHandle !== null)) {
+        this.hovered.focus.hovered = null;
+        this.hovered.focus.hoveredHandle = null;
+        this.hovered.redraw();
+      }
+      this.hovered = null;
+      return;
+    }
     const found = hit && layer ? layer.hit(hit.x, hit.y) : null;
     const id = found?.drawing.id ?? null, handle = found?.hit.kind === "handle" ? found.hit.handle.id : null;
     if (this.hovered && this.hovered !== layer) { this.hovered.focus.hovered = null; this.hovered.focus.hoveredHandle = null; this.hovered.redraw(); }
@@ -467,13 +694,20 @@ export class DrawingController {
   };
 
   private readonly doubleClick = (event: MouseEvent) => {
-    if (this.making && overlayInteraction(this.making.drawing.tool) === "multi_click") { event.stopPropagation(); this.finish(); return; }
+    if (this.making && overlayInteraction(this.making.drawing.tool) === "multi_click") {
+      event.stopPropagation();
+      event.preventDefault();
+      this.finish();
+      return;
+    }
+    if (this.tool || this.making) return;
     const hit = this.surface.paneAt(event.clientX, event.clientY);
     const found = hit ? this.surface.layer(hit.pane)?.hit(hit.x, hit.y) : null;
     if (found) { event.stopPropagation(); event.preventDefault(); this.events.open(found.drawing.id); }
   };
 
   private readonly contextMenu = (event: MouseEvent) => {
+    if (this.tool || this.making) return;
     const hit = this.surface.paneAt(event.clientX, event.clientY);
     const found = hit ? this.surface.layer(hit.pane)?.hit(hit.x, hit.y) : null;
     if (!found) return;
@@ -489,11 +723,25 @@ export class DrawingController {
       return;
     }
     if (event.key === "Enter" && this.making && overlayInteraction(this.making.drawing.tool) === "multi_click") { this.finish(); return; }
-    if ((event.key === "Delete" || event.key === "Backspace") && this.selected) {
-      const id = this.selected;
-      this.select(null); this.events.select(null);
-      this.events.commit([{ type: "drawing.delete", id }]);
-      event.stopPropagation();
+    if (event.key === "Delete" || event.key === "Backspace") {
+      if (this.making) {
+        this.cancel();
+        this.select(null);
+        this.events.select(null);
+        event.stopPropagation();
+        return;
+      }
+      if (this.drag) {
+        this.cancel();
+        event.stopPropagation();
+        return;
+      }
+      if (this.selected) {
+        const id = this.selected;
+        this.select(null); this.events.select(null);
+        this.events.commit([{ type: "drawing.delete", id }]);
+        event.stopPropagation();
+      }
     }
   };
 

@@ -1219,6 +1219,11 @@ class SourceAdmin:
         return moves
 
     async def switch(self) -> list[dict]:
+        from vocabulary.instruments import MarketInstrument, ohlcv_series
+
+        from .data import Plan, resolve_history_step
+        from .planner import Unit
+
         done = []
         token = PRIORITY.set(JOBS)
         try:
@@ -1230,28 +1235,78 @@ class SourceAdmin:
                 target = self.market.data.target(record, key.environment, new)
                 collected, fetched, actions_collected = [], [], []
                 cutoff = now_ns()
-                try:
-                    for span_start, span_end, _state in spans:
-                        span_end = min(span_end, cutoff)
-                        if span_end <= span_start:
+                clipped_spans = [(s, min(e, cutoff)) for s, e, _st in spans if min(e, cutoff) > s]
+                if not clipped_spans:
+                    continue
+                series = ohlcv_series(
+                    MarketInstrument.from_wire(record),
+                    key.timeframe or "1d",
+                    priceBasis=key.price_basis,
+                    sessionScope=key.session_scope,
+                )
+                period = self.market.data._period(new, record, key.timeframe)
+                plan = Plan(record, series, "bars", key, key.timeframe, new, period)
+                layers = self.market.data.layers(plan, cutoff)
+                units = layers.units(clipped_spans) if layers is not None else [Unit(a, b) for a, b in clipped_spans]
+
+                async def _fetch_unit(unit: Unit, _layers=layers, _target=target, _new=new, _key=key,
+                                      _cutoff=cutoff, _collected=collected, _actions=actions_collected) -> None:
+                    if unit.retry_at is not None or unit.none:
+                        return
+                    cursor, end_cursor = unit.start, unit.end
+                    while cursor is not None and cursor < end_cursor:
+                        try:
+                            history, lost = (
+                                await self.registry.call(
+                                    _new, "history", _target, "bars", _key.timeframe,
+                                    _key.price_basis, cursor, end_cursor, unit.archive,
+                                ),
+                                None,
+                            )
+                        except MarketError as exc:
+                            if exc.status in (403, 451) or unit.archive is None or _layers is None:
+                                raise
+                            history, lost = None, exc
+                        if lost is not None or history.missing:
+                            if _layers is None:
+                                if lost is not None:
+                                    raise lost
+                                break
+                            for child in _layers.below(Unit(cursor, end_cursor, unit.archive)):
+                                await _fetch_unit(child)
+                            return
+                        action, commit_start, commit_end, next_cursor = resolve_history_step(history, cursor, end_cursor)
+                        if action == "stop_unfetched":
+                            break
+                        piece_lo, piece_hi = (commit_start, commit_end) if action == "backward" else (cursor, commit_end)
+                        if bars.length(history.columns):
+                            piece = bars.window(history.columns, piece_lo, piece_hi)
+                            piece = bars.take(piece, piece["close_time"] <= _cutoff)
+                            if bars.length(piece):
+                                if bars.inconsistent(piece).any():
+                                    piece = bars.contain(piece)
+                                _collected.append(piece)
+                        extra_actions = history.extra.get("actions")
+                        if extra_actions:
+                            _actions.extend(
+                                row for row in extra_actions if piece_lo <= int(row["exDate"]) < piece_hi
+                            )
+                        if action == "backward":
+                            end_cursor = commit_start
                             continue
-                        cursor = span_start
-                        while cursor is not None and cursor < span_end:
-                            history = await self.registry.call(new, "history", target, "bars", key.timeframe,
-                                                               key.price_basis, cursor, span_end)
-                            if bars.length(history.columns):
-                                piece = bars.window(history.columns, cursor, span_end)
-                                piece = bars.take(piece, piece["close_time"] <= cutoff)
-                                if bars.length(piece):
-                                    if bars.inconsistent(piece).any():
-                                        piece = bars.contain(piece)
-                                    collected.append(piece)
-                            extra_actions = history.extra.get("actions")
-                            if extra_actions:
-                                actions_collected.extend(
-                                    row for row in extra_actions if span_start <= int(row["exDate"]) < span_end
-                                )
-                            cursor = history.next
+                        if unit.archive is not None and history.empty_reason is None and _layers is not None:
+                            for child in _layers.unanswered(
+                                Unit(cursor, min(commit_end, end_cursor), unit.archive),
+                                history.columns["time"] if bars.length(history.columns) else [],
+                                history.none,
+                            ):
+                                await _fetch_unit(child)
+                        cursor = next_cursor
+
+                try:
+                    for unit in units:
+                        await _fetch_unit(unit)
+                    for span_start, span_end in clipped_spans:
                         fetched.append([span_start, span_end, "have"])
                 except MarketError as exc:
                     done.append({"instrumentId": key.instrument_id, "from": old, "to": new, "problem": exc.problem()})

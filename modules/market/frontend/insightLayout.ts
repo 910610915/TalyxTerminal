@@ -22,7 +22,7 @@ export const insightLayout = `
 .mi-board .mp-deck button{border:1px solid var(--tx-line);background-color:var(--tx-panel)}
 .mi-board .mp-deck button[aria-pressed=true]{border-color:color-mix(in srgb,var(--tx-ember) 60%,var(--tx-line))}
 .mi-board .mp-deck strong{color:var(--tx-text)}
-.mi-board .mp-members{max-height:245px;overflow:auto;scrollbar-gutter:stable}
+.mi-board .mp-members{max-height:245px;overflow:auto}
 .mi-board .mp-members .mp-line span{min-width:0}
 .mi-board .mp-members .mp-line b{flex:none}
 .mi-board .mf-filters button{min-height:64px;justify-content:space-between}

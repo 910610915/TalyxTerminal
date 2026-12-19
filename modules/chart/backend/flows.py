@@ -21,9 +21,10 @@ from .charts import Charts, Entry
 from .document import BRICK_TYPES, ChartDocument, drawing_group
 from .feeds import Feed, Hub, ProjectedFeed
 from .marketdata import now_ms
+from .orderflow_alerts import timeframe_ms
 from .pine import visible
 from .pine.indicators import ALERT_CONDITION, Indicators
-from .replay import Replay
+from .replay import Replay, ReplayFeed
 from .signals import SignalHub, degraded_message
 from .streams import Outbox
 
@@ -33,6 +34,18 @@ VIEW_GRACE_SECONDS = 0.15     # wait briefly for the frontend's initial /charts/
 LATE_SIGNAL_DEBOUNCE_SECONDS = 0.12
 _STATUS_SEVERITY = {"deleted": 4, "not_found": 4, "disabled": 3, "error": 2, "reconnecting": 1}
 LOG = logging.getLogger(__name__)
+
+
+def same_series_attrs(a_series: dict | None, b_series: dict | None) -> bool:
+    """Whether two Market series specs share adjustment, session scope, price basis, and import source."""
+    if not a_series or not b_series:
+        return False
+    return (
+        a_series.get("adjustment") == b_series.get("adjustment")
+        and a_series.get("sessionScope") == b_series.get("sessionScope")
+        and a_series.get("priceBasis") == b_series.get("priceBasis")
+        and (a_series.get("importId") or None) == (b_series.get("importId") or None)
+    )
 
 
 def series_spec(document: ChartDocument) -> tuple:
@@ -109,12 +122,29 @@ class IndicatorBinding:
                           else (flow.bindings, flow.feed))
         return flow.current and bindings.get(self.id) is self and self.feed is feed
 
+    def _effective_view(self, feed) -> dict:
+        """Clamp visible-range right bound to the last revealed bar during replay so VRVP never peeks into future."""
+        view = self.flow.view
+        if not self.replay or feed is None or "right" not in view:
+            return view
+        times = feed.columns["time"]
+        if not times:
+            return DEFAULT_VIEW
+        last_time = times[-1]
+        left = view.get("left")
+        right = view.get("right")
+        if left is not None and left > last_time:
+            return DEFAULT_VIEW
+        clamped_right = min(right, last_time) if right is not None else last_time
+        margin = {"rightMargin": view["rightMargin"]} if view.get("rightMargin") else {}
+        return {"left": left if left is not None else times[0], "right": clamped_right, **margin}
+
     async def bind(self, feed) -> None:
         self.feed = feed
         indicators, params = self.flow.indicators, self.params
         definition = indicators.catalog.definition(self.ref)
         self.digest = definition.digest
-        self.view = self.flow.view if indicators.catalog.reads_view(definition) else None
+        self.view = self._effective_view(feed) if indicators.catalog.reads_view(definition) else None
         if self.view is not None:
             params = {**params, visible.VIEW: self.view}
         self.reads_signals = indicators.catalog.reads_signals(definition)
@@ -423,17 +453,37 @@ class ComparisonBinding:
         self.flow, self.id, self.comparison = flow, comparison["id"], comparison
         self.feed: Feed | None = None
 
-    def values(self, times: list[int]) -> list[float | None]:
+    def values(self, times: list[int], closes: list[int] | None = None) -> list[float | None]:
         own = self.feed.columns
+        own_times = own["time"]
+        own_closes = own.get("closeTime") or ()
+        replay = self.flow.replay
+        if replay is None:
+            result = []
+            for time in times:
+                index = bisect_right(own_times, time) - 1
+                result.append(own["close"][index] if index >= 0 else None)
+            return result
+        cutoff = replay.raw.at
         result = []
-        for time in times:
-            index = bisect_right(own["time"], time) - 1
+        for idx, time in enumerate(times):
+            bar_close = closes[idx] if closes is not None and idx < len(closes) else time
+            bar_end = (bar_close - 1) if bar_close > time else time
+            limit = min(bar_end, cutoff)
+            index = bisect_right(own_times, time) - 1
+            while index >= 0:
+                comp_open = own_times[index]
+                comp_close = own_closes[index] if index < len(own_closes) else comp_open
+                comp_end = (comp_close - 1) if comp_close > comp_open else comp_open
+                if comp_end <= limit:
+                    break
+                index -= 1
             result.append(own["close"][index] if index >= 0 else None)
         return result
 
-    def forming_value(self, time: int) -> float | None:
+    def forming_value(self, time: int, close_time: int | None = None) -> float | None:
         if self.flow.replay is not None:
-            return self.values([time])[0]
+            return self.values([time], [close_time] if close_time is not None else None)[0]
         forming = self.feed.forming
         if forming is not None and forming["time"] <= time:
             return forming["close"]
@@ -444,33 +494,50 @@ class ComparisonBinding:
             return
         main = self.flow.shown.columns
         self.flow.out.put({"type": "comparison", "comparisonId": self.id, "op": "replace", "time": main["time"],
-                           "value": self.values(main["time"]), "priceFormat": self.feed.price_format})
+                           "value": self.values(main["time"], main.get("closeTime")), "priceFormat": self.feed.price_format})
 
     def main_appended(self, start: int) -> None:
         if not self.flow.current or self.feed is None or not self.feed.ready.is_set():
             return
-        times = self.flow.shown.columns["time"][start:]
+        main = self.flow.shown.columns
+        times = main["time"][start:]
+        closes = main["closeTime"][start:] if "closeTime" in main else None
         self.flow.out.put({"type": "comparison", "comparisonId": self.id, "op": "append", "time": times,
-                           "value": self.values(times)})
+                           "value": self.values(times, closes)})
 
-    def latest(self) -> None:
-        if not self.flow.current or self.flow.replay is not None:
+    def latest(self, *, allow_replay: bool = False) -> None:
+        if not self.flow.current or (self.flow.replay is not None and not allow_replay):
             return
         main = self.flow.shown
-        time = main.forming["time"] if not main.projected and main.forming else \
-            (main.columns["time"][-1] if main.columns["time"] else None)
-        if time is not None and self.feed.ready.is_set():
+        forming = None if main.projected else main.forming
+        if forming is not None:
+            time = forming["time"]
+            close_time = forming.get("closeTime")
+        elif main.columns["time"]:
+            time = main.columns["time"][-1]
+            close_time = main.columns["closeTime"][-1] if main.columns.get("closeTime") else None
+        else:
+            return
+        if self.feed is not None and self.feed.ready.is_set():
             self.flow.out.put({"type": "comparison", "comparisonId": self.id, "op": "update", "time": [time],
-                               "value": [self.forming_value(time)]})
+                               "value": [self.forming_value(time, close_time)]})
 
     # listener on the comparison's own feed
     def on_replaced(self, feed) -> None:
-        if self.flow.replay is None:
-            self.replace()
+        self.replace()
+        replay = self.flow.replay
+        if replay is not None and not replay.feed.projected and replay.raw.forming is not None:
+            self.latest(allow_replay=True)
 
     def on_appended(self, feed, count: int) -> None:
-        if self.flow.replay is None:
-            self.replace()
+        replay = self.flow.replay
+        if replay is not None:
+            if count <= 0 or not feed.columns["time"]:
+                return
+            first_new_open = feed.columns["time"][-count]
+            if first_new_open > replay.raw.at:
+                return
+        self.replace()
 
     def on_forming(self, feed) -> None:
         if self.flow.replay is None:
@@ -528,6 +595,8 @@ class ChartFlow:
         self._acquire_task: asyncio.Task | None = None
         self.replay: Replay | None = None
         self.replay_bindings: dict[str, IndicatorBinding] = {}
+        self._pending_replay: tuple[str, int, ReplayFeed | None] | None = None
+        self._instrument_switched: bool = False
         self.view: dict = DEFAULT_VIEW
         self._view_received: bool = False
         self._view_grace: asyncio.Task | None = None
@@ -554,6 +623,7 @@ class ChartFlow:
         self.wanted_revision = entry.revision
         self.replaced_sent = False
         self.out.put(self.document_item(entry))
+        self.out.put(self.replay_item())
         self.unlisten = self.charts.listen(self.chart_id, self.document_changed)
         self.schedule_follow()
 
@@ -565,6 +635,9 @@ class ChartFlow:
 
     def document_changed(self, entry: Entry, previous: ChartDocument) -> None:
         spec = series_spec(entry.document)
+        if entry.document.instrument.get("instrumentId") != previous.instrument.get("instrumentId"):
+            self._pending_replay = None
+            self._instrument_switched = True
         if spec != self.wanted_spec:
             self.wanted_spec = spec
             self.wanted_revision = entry.revision
@@ -627,28 +700,66 @@ class ChartFlow:
                 async with self.lock:
                     if self._closed:
                         return
+                    prev_document = self.document
                     self.document = document
+                    inst_switched = self._instrument_switched
+                    self._instrument_switched = False
                     spec = series_spec(document)
+                    inst_id = document.instrument.get("instrumentId")
                     if spec != self.feed_spec:
-                        self.end_replay(announce=True)  # another series or chart type ends the replay
+                        if (
+                            not inst_switched
+                            and self.replay is not None
+                            and prev_document is not None
+                            and prev_document.instrument.get("instrumentId") == inst_id
+                        ):
+                            self._pending_replay = (inst_id, self.replay.raw.at, self.replay.raw)
+                            self.end_replay(announce=False, preserve_pending=True)
+                        elif not inst_switched and self._pending_replay is not None and self._pending_replay[0] == inst_id:
+                            pass  # keep pending replay across superseded switches on the same instrument
+                        else:
+                            self.end_replay(announce=True)  # another instrument ends the replay
+                        pending = self._pending_replay
                         if spec[0] != (self.feed_spec or (None,))[0]:
                             self.extended = False  # a new series starts from the shared window
-                        if not await self.switch_feed(document, spec, wanted_revision):
+                        if not await self.switch_feed(document, spec, wanted_revision, suppress_emit=pending is not None):
+                            if self._pending_replay is not None and (
+                                self._instrument_switched
+                                or self.latest_document is None
+                                or self.latest_document.instrument.get("instrumentId") != self._pending_replay[0]
+                            ):
+                                self._pending_replay = None
+                                self.out.put(self.replay_item())
                             continue
+                        if self._pending_replay is not None:
+                            _, saved_replay_at, saved_sub_raw = self._pending_replay
+                            self._pending_replay = None
+                            await self._restore_replay_after_switch(document, saved_replay_at, saved_sub_raw)
                     elif self.feed_revision != wanted_revision:
                         # A -> B -> A coalesced before leaving A: the frontend reset on the new revision,
-                        # so re-emit the window, indicator and comparison snapshots for this revision.
-                        self.end_replay(announce=True)
+                        # so re-emit the window (preserving same-instrument replay), indicator and comparison snapshots.
                         self.feed_revision = wanted_revision
-                        self.replaced_sent = False
-                        if self.current and self.feed is not None:
-                            await self.feed.raw.retry()
-                        if self.current and self.feed is not None and self.feed.ready.is_set() and not self.replaced_sent:
-                            self.on_replaced(self.feed)
-                            for binding in self.bindings.values():
+                        if inst_switched:
+                            self.end_replay(announce=True)
+                        if self.replay is not None:
+                            self._emit_replay_snapshot(self.replay)
+                            for binding in self.replay_bindings.values():
                                 binding.resend()
-                        if self.current and self.feed is not None and self.feed.status is not None:
-                            self.on_status(self.feed)
+                        elif not inst_switched and self._pending_replay is not None and self._pending_replay[0] == inst_id:
+                            _, saved_replay_at, saved_sub_raw = self._pending_replay
+                            self._pending_replay = None
+                            await self._restore_replay_after_switch(document, saved_replay_at, saved_sub_raw)
+                        else:
+                            self._pending_replay = None
+                            self.replaced_sent = False
+                            if self.current and self.feed is not None:
+                                await self.feed.raw.retry()
+                            if self.current and self.feed is not None and self.feed.ready.is_set() and not self.replaced_sent:
+                                self.on_replaced(self.feed)
+                                for binding in self.bindings.values():
+                                    binding.resend()
+                            if self.current and self.feed is not None and self.feed.status is not None:
+                                self.on_status(self.feed)
                     # Only attach indicators once the feed has its first replace so ChartFlow.lock never blocks
                     # on feed.ready.wait(); on_replaced schedules follow_latest() as soon as the feed is ready.
                     if self.feed is not None and self.feed.ready.is_set() and self.current:
@@ -658,17 +769,127 @@ class ChartFlow:
                     await self.follow_comparisons(document)
             except ContractError as error:
                 if self.latest_revision == revision:
+                    if self._pending_replay is not None:
+                        self._pending_replay = None
+                        self.out.put(self.replay_item())
                     self.failed(error.code, error.message)
                     return
             except Exception as error:  # noqa: BLE001 -- the reader must hear why nothing comes
                 if self.latest_revision == revision:
                     LOG.exception("Chart %s could not follow its document", self.chart_id)
+                    if self._pending_replay is not None:
+                        self._pending_replay = None
+                        self.out.put(self.replay_item())
                     self.failed("unavailable", str(error))
                     return
             if self.latest_revision == revision and not self.reload_requested:
                 return
 
-    async def switch_feed(self, document: ChartDocument, spec: tuple, wanted_revision: int) -> bool:
+    def _stash_pending_replay_if_superseded(
+        self,
+        document: ChartDocument,
+        saved_at: int,
+        saved_sub_raw: ReplayFeed | None,
+    ) -> None:
+        inst_id = document.instrument.get("instrumentId")
+        latest_inst = self.latest_document.instrument.get("instrumentId") if self.latest_document is not None else None
+        if not self._instrument_switched and inst_id and latest_inst == inst_id:
+            self._pending_replay = (inst_id, saved_at, saved_sub_raw)
+        else:
+            self.out.put(self.replay_item())
+
+    def _emit_replay_snapshot(self, replay: Replay) -> None:
+        """Emit bars, replay state, forming bar (when non-projected), and aligned comparisons in safe frontend order."""
+        self.replaced_sent = True
+        self.out.put(bars_item(replay.feed, "replace", 0, replay=True))
+        self.out.put(self.replay_item())
+        if not replay.feed.projected and replay.raw.forming is not None:
+            self.out.put({"type": "update", "replay": True, "bar": replay.raw.forming})
+        for binding in self.comparisons.values():
+            binding.replace()
+            if not replay.feed.projected and replay.raw.forming is not None:
+                binding.latest(allow_replay=True)
+
+    async def _restore_replay_after_switch(
+        self,
+        document: ChartDocument,
+        saved_at: int,
+        saved_sub_raw: ReplayFeed | None,
+    ) -> None:
+        """Keep replay active across timeframe / adjustment / chartType switches on the same instrument."""
+        if self.feed is None or not self.current:
+            self._stash_pending_replay_if_superseded(document, saved_at, saved_sub_raw)
+            return
+        base = self.feed.raw
+        try:
+            await base.wait_whole(latest_rows=1)
+        except ContractError:
+            if not self.current or self.feed is None or self.feed.raw is not base:
+                self._stash_pending_replay_if_superseded(document, saved_at, saved_sub_raw)
+                return
+            self.out.put(self.replay_item())
+            if self.feed.status is not None:
+                self.on_status(self.feed)
+            return
+        if not self.current or self.feed is None or self.feed.raw is not base:
+            self._stash_pending_replay_if_superseded(document, saved_at, saved_sub_raw)
+            return
+        if base.columns["time"] and saved_at < base.columns["time"][0] and base.has_more_before and not base.limit_reached:
+            if not self.extended:
+                self.extended = True
+                if await self.switch_feed(document, self.feed_spec, self.feed_revision, suppress_emit=True) and self.current and self.feed is not None:
+                    base = self.feed.raw
+                    try:
+                        await base.wait_whole(latest_rows=1)
+                    except ContractError:
+                        pass
+                else:
+                    self._stash_pending_replay_if_superseded(document, saved_at, saved_sub_raw)
+                    return
+            if not self.current or self.feed is None or self.feed.raw is not base:
+                self._stash_pending_replay_if_superseded(document, saved_at, saved_sub_raw)
+                return
+            try:
+                await base.extend(to=saved_at)
+            except ContractError as exc:
+                LOG.debug("Could not extend %s back to replay time %d: %s", base.key, saved_at, exc.message)
+        if not self.current or self.feed is None or self.feed.raw is not base:
+            self._stash_pending_replay_if_superseded(document, saved_at, saved_sub_raw)
+            return
+        if not base.columns["time"] or saved_at < base.columns["time"][0]:
+            self.out.put(self.replay_item())
+            if self.feed.ready.is_set() and not self.replaced_sent:
+                self.on_replaced(self.feed)
+            if self.feed.status is not None:
+                self.on_status(self.feed)
+            return
+        sub_source: ReplayFeed | None = None
+        if saved_sub_raw is not None and same_series_attrs(base.series, saved_sub_raw.series):
+            prev_tf_ms = timeframe_ms(saved_sub_raw.series.get("timeframe"))
+            next_tf_ms = timeframe_ms(base.series.get("timeframe"))
+            if prev_tf_ms is not None and next_tf_ms is not None and prev_tf_ms < next_tf_ms:
+                sub_source = saved_sub_raw
+        replay = Replay(
+            base,
+            saved_at,
+            document.chartType,
+            document.projection.model_dump() if document.chartType in PROJECTED else None,
+            clock_ms=saved_at,
+            sub_source=sub_source,
+        )
+        await replay.open()
+        replay.feed.listeners.append(ReplayListener(self))
+        self.replay = replay
+        self._emit_replay_snapshot(replay)
+
+    async def switch_feed(
+        self,
+        document: ChartDocument,
+        spec: tuple,
+        wanted_revision: int,
+        *,
+        suppress_emit: bool = False,
+    ) -> bool:
         """The old feed is let go of whether or not the new one opens: a failed switch leaves no feed,
         and the next document switches from none. It is released after the new one is held, which
         may share its raw feed. Returns False when superseded by a newer spec while acquiring."""
@@ -722,9 +943,9 @@ class ChartFlow:
         if self.current:
             base = self.feed.raw
             await base.retry()  # opening a chart on a failed series is the user's retry
-        if self.current and self.feed.ready.is_set() and not self.replaced_sent:
+        if self.current and not suppress_emit and self.feed.ready.is_set() and not self.replaced_sent:
             self.on_replaced(self.feed)
-        if self.current and self.feed.status is not None:
+        if self.current and not suppress_emit and self.feed.status is not None:
             self.on_status(self.feed)
         return True
 
@@ -843,7 +1064,13 @@ class ChartFlow:
 
     # ── replay ──
 
-    async def start_replay(self, at: int) -> None:
+    async def start_replay(
+        self,
+        at: int,
+        *,
+        clock_ms: int | None = None,
+        sub_source: ReplayFeed | None = None,
+    ) -> ReplayFeed:
         async with self.lock:
             if not self.current:
                 raise self.no_feed()
@@ -851,20 +1078,25 @@ class ChartFlow:
             await base.wait_whole(latest_rows=1)
             if not base.columns["time"]:
                 raise ContractError("unavailable", t("There are no closed bars to replay"))
-            if at < base.columns["time"][0]:
+            target_time = clock_ms if clock_ms is not None else at
+            if target_time < base.columns["time"][0]:
                 raise ContractError("invalid_input", t("Backfill the chart to the replay date first"))
             self.end_replay()
             document = self.document
-            replay = Replay(base, at, document.chartType,
-                            document.projection.model_dump() if document.chartType in PROJECTED else None)
+            replay = Replay(
+                base,
+                at,
+                document.chartType,
+                document.projection.model_dump() if document.chartType in PROJECTED else None,
+                clock_ms=clock_ms,
+                sub_source=sub_source,
+            )
             await replay.open()
             replay.feed.listeners.append(ReplayListener(self))
             self.replay = replay
-            self.out.put(bars_item(replay.feed, "replace", 0, replay=True))
-            self.out.put(self.replay_item())
-            for binding in self.comparisons.values():
-                binding.replace()
+            self._emit_replay_snapshot(replay)
             await self.follow_indicators(document, replay=True)
+            return replay.raw
 
     async def step_replay(self, count: int) -> None:
         async with self.lock:
@@ -886,16 +1118,41 @@ class ChartFlow:
                     self.indicators.engine.update_signals(binding.instance, full_snap, event_time=None)
             self.out.put(self.replay_item())
 
+    async def advance_replay_to(self, clock_ms: int, *, sub_source: ReplayFeed | None = None) -> None:
+        """Advance a synced follower pane to the layout replay clock ``clock_ms``."""
+        async with self.lock:
+            if self.replay is None:
+                return
+            prev_at = self.replay.raw.at
+            next_open = self.replay.raw.peek_next_open()
+            recompute_after_step: list[tuple[IndicatorBinding, dict]] = []
+            if clock_ms > prev_at:
+                for binding in list(self.replay_bindings.values()):
+                    if binding.reads_signals:
+                        deferred_full = binding.stage_replay_signals(prev_at, clock_ms, next_open=next_open)
+                        if deferred_full is not None:
+                            recompute_after_step.append((binding, deferred_full))
+            self.replay.raw.advance_to(clock_ms, sub_source=sub_source)
+            for binding, full_snap in recompute_after_step:
+                if binding.live() and binding.instance is not None:
+                    self.indicators.engine.update_signals(binding.instance, full_snap, event_time=None)
+            self.out.put(self.replay_item())
+
     async def stop_replay(self) -> None:
         async with self.lock:
+            self._pending_replay = None
             if self.replay is not None:
                 self.end_replay(announce=True)
-                if self.feed.ready.is_set():
+                if self.feed is not None and self.feed.ready.is_set():
                     self.on_replaced(self.feed)
                 for binding in self.bindings.values():
                     binding.resend()
+                if self.feed is not None and self.feed.status is not None:
+                    self.on_status(self.feed)
 
-    def end_replay(self, announce: bool = False) -> None:
+    def end_replay(self, announce: bool = False, *, preserve_pending: bool = False) -> None:
+        if not preserve_pending:
+            self._pending_replay = None
         for binding in self.replay_bindings.values():
             binding.unbind()
         self.replay_bindings.clear()
@@ -909,8 +1166,21 @@ class ChartFlow:
         if self.replay is None:
             return {"type": "replay", "active": False, "at": None, "end": False}
         raw = self.replay.raw
-        return {"type": "replay", "active": True, "at": raw.columns["time"][-1],
-                "end": raw.shown == len(raw.all["time"])}
+        if raw.forming is not None:
+            last_at = raw.forming["time"]
+        elif raw.columns["time"]:
+            last_at = raw.columns["time"][-1]
+        else:
+            last_at = raw.at
+        return {"type": "replay", "active": True, "at": last_at,
+                "end": raw.shown >= len(raw.all["time"]) and raw.forming is None}
+
+    async def refresh(self) -> bool:
+        """Throttled active refresh on the chart's live feed (no-op during replay)."""
+        async with self.lock:
+            if self._closed or not self.current or self.feed is None or self.replay is not None:
+                return False
+            return await self.feed.raw.retry(force=True)
 
     # ── scrolling back ──
 
@@ -934,7 +1204,8 @@ class ChartFlow:
             while True:
                 view = self.view
                 for binding in [*self.bindings.values(), *self.replay_bindings.values()]:
-                    if binding.view is not None and binding.view != view and binding.instance is not None:
+                    wanted_view = binding._effective_view(binding.feed)
+                    if binding.view is not None and binding.view != wanted_view and binding.instance is not None:
                         binding.unbind()
                         try:
                             await binding.bind(binding.feed)
@@ -965,7 +1236,13 @@ class ChartFlow:
                     return {"loaded": 0, "reachedStart": not base.has_more_before, "limitReached": base.limit_reached}
                 if not self.extended:
                     self.extended = True
-                    if not await self.switch_feed(self.document, self.feed_spec, self.feed_revision) or not self.current:
+                    in_replay = getattr(self, "replay", None) is not None
+                    switched = await (
+                        self.switch_feed(self.document, self.feed_spec, self.feed_revision, suppress_emit=True)
+                        if in_replay else
+                        self.switch_feed(self.document, self.feed_spec, self.feed_revision)
+                    )
+                    if not switched or not self.current:
                         raise self.no_feed()
                     if self.feed is not None and self.feed.ready.is_set() and self.current:
                         await self.follow_indicators(self.document)
@@ -982,6 +1259,15 @@ class ChartFlow:
                 if (self._closed or not self.current or self.feed is None
                         or self.feed.raw is not extended_base or self.feed_revision != revision or self.feed_spec != spec):
                     raise self.no_feed()
+                if getattr(self, "replay", None) is not None and result["loaded"] > 0:
+                    self.replay.raw.base = extended_base
+                    added = self.replay.raw.prepend_history(extended_base.columns)
+                    if added > 0:
+                        for binding in self.comparisons.values():
+                            binding.replace()
+                        for binding in list(getattr(self, "replay_bindings", {}).values()):
+                            if binding.reads_signals:
+                                self.spawn(binding.refresh_window_signals())
                 return result
         finally:
             cancelled = False
@@ -1042,6 +1328,8 @@ class ChartFlow:
     def on_spliced(self, feed, start: int) -> None:
         if self.replay is None and self.current and self.replaced_sent:
             self.out.put(bars_item(feed, "splice", start))
+            for binding in self.comparisons.values():
+                binding.replace()
 
     def on_forming(self, feed) -> None:
         if self.replay is None and self.current and self.replaced_sent and not feed.projected and feed.forming is not None:
@@ -1050,7 +1338,7 @@ class ChartFlow:
                 binding.latest()
 
     def on_status(self, feed) -> None:
-        if self.current:
+        if self.current and self.replay is None:
             self.out.put(feed.status)
 
     def on_format(self, feed) -> None:
@@ -1090,6 +1378,10 @@ class ReplayListener:
     def on_replaced(self, feed) -> None:
         if self.flow.current:
             self.flow.out.put(bars_item(feed, "replace", 0, replay=True))
+            if not feed.projected and feed.raw.forming is not None:
+                self.flow.out.put({"type": "update", "replay": True, "bar": feed.raw.forming})
+                for binding in self.flow.comparisons.values():
+                    binding.latest(allow_replay=True)
 
     def on_appended(self, feed, count: int) -> None:
         if not self.flow.current:
@@ -1102,9 +1394,14 @@ class ReplayListener:
     def on_spliced(self, feed, start: int) -> None:
         if self.flow.current:
             self.flow.out.put(bars_item(feed, "splice", start, replay=True))
+            for binding in self.flow.comparisons.values():
+                binding.replace()
 
     def on_forming(self, feed) -> None:
-        pass
+        if self.flow.current and not feed.projected and feed.forming is not None:
+            self.flow.out.put({"type": "update", "replay": True, "bar": feed.forming})
+            for binding in self.flow.comparisons.values():
+                binding.latest(allow_replay=True)
 
     def on_status(self, feed) -> None:
         pass

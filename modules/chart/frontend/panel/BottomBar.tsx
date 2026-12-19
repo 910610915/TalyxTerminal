@@ -3,7 +3,7 @@ import { t } from "../i18n";
    the right the clock in the chart's time zone (click to change it) and ADJ for stocks. */
 import { useEffect, useState } from "react";
 import { TxButton, TxIcon, TxMenu, TxTooltip, type ModuleContext } from "@talyx/sdk";
-import { chartEntry, commit, focusChart, openOverlay, shownZone, useStore } from "../store";
+import { chartEntry, commit, effectiveCutoff, focusChart, openOverlay, shownZone, timeZoneSyncPeersOf, useStore } from "../store";
 import { matchesLayer } from "../engine/researchLayer";
 import { timeframeMs } from "../chart/timeframes";
 import type { ChartDocument } from "../wire";
@@ -55,15 +55,22 @@ export function BottomBar({ ctx, panelId, chartId, view }: { ctx: ModuleContext;
   if (!document) return <div className="chart-bar-wrap chart-bottombar-wrap"><div className="chart-bottombar" /></div>;
   const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const chosen = document.display.timeZone ?? "exchange";
-  const setZone = (timeZone: string) => void commit(ctx, chartId, [{ type: "display.update", patch: { timeZone } }]);
+  const setZone = (timeZone: string) => {
+    void commit(ctx, chartId, [{ type: "display.update", patch: { timeZone } }]);
+    for (const peerId of timeZoneSyncPeersOf(chartId)) {
+      void commit(ctx, peerId, [{ type: "display.update", patch: { timeZone } }]);
+    }
+  };
   const range = async (item: (typeof RANGES)[number]) => {
-    const from = item.from(Date.now()) ?? 0;
+    const cutoff = effectiveCutoff(chartEntry(chartId));
+    const anchor = cutoff ?? Date.now();
+    const from = item.from(anchor) ?? 0;
     const targetTf = resolveRangeTimeframe(document, item.timeframe);
     if (document.series.timeframe !== targetTf && !await setTimeframe(ctx, panelId, targetTf)) return;
     const updated = chartEntry(chartId).chart!.document;
     focusChart(chartId, {
       from,
-      to: null,
+      to: cutoff,
       seriesId: updated.series.seriesId,
       instrumentId: updated.instrument.instrumentId,
     });

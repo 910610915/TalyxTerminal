@@ -158,3 +158,80 @@ it("wires capture_panel activate, arrange_panel, close_panel force, save_workspa
     .resolves.toEqual({ workspaceId: "W", name: "Beta" });
   expect(renameSpy).toHaveBeenCalledWith("Beta");
 });
+
+it("retry reloads stopped, failed, and missing modules, enables disabled ones, and only refreshes frontend when backend is ready or starting", async () => {
+  const source = "export function activate() {}";
+  let list: ModuleDefinition[] = [
+    withSource("stoppedMod", source, { enabled: true, state: "stopped", problem: "Exited" }),
+    withSource("failedMod", source, { enabled: true, state: "failed", problem: "Crash" }),
+    withSource("disabledMod", source, { enabled: false, state: "stopped" }),
+    withSource("startingMod", source, { enabled: true, state: "starting" }),
+    withSource("readyMod", source, { enabled: true, state: "ready" }),
+  ];
+  const runtime = new PlatformRuntime();
+  const actions: Array<{ name: string; input: unknown }> = [];
+  vi.spyOn(runtime.bridge, "call").mockImplementation(async (name, input) => {
+    actions.push({ name, input });
+    if (name === "platform.modules.reload") {
+      const id = (input as { id: string }).id;
+      list = list.some(item => item.id === id)
+        ? list.map(item => (item.id === id ? { ...item, state: "ready", problem: null } : item))
+        : [...list, withSource(id, source, { enabled: true, state: "ready" })];
+      return {} as never;
+    }
+    if (name === "platform.modules.enable") {
+      const id = (input as { id: string }).id;
+      list = list.map(item => (item.id === id ? { ...item, enabled: true, state: "ready", problem: null } : item));
+      return {} as never;
+    }
+    return list as never;
+  });
+  vi.spyOn(runtime.bridge, "subscribe").mockImplementation(async () => ({ id: "s", close: async () => undefined }));
+
+  await runtime.refresh();
+  expect(runtime.kernel.modules.has("stoppedMod")).toBe(false);
+  expect(runtime.kernel.modules.has("failedMod")).toBe(false);
+  expect(runtime.kernel.modules.has("disabledMod")).toBe(false);
+  expect(runtime.kernel.modules.has("startingMod")).toBe(true);
+  expect(runtime.kernel.modules.has("readyMod")).toBe(true);
+
+  actions.length = 0;
+  await runtime.retry("stoppedMod");
+  expect(actions.filter(a => a.name.startsWith("platform.modules.") && a.name !== "platform.modules.definitions" && a.name !== "platform.modules.list"))
+    .toEqual([{ name: "platform.modules.reload", input: { id: "stoppedMod" } }]);
+  expect(runtime.kernel.modules.get("stoppedMod")?.ready).toBe(true);
+
+  actions.length = 0;
+  await runtime.retry("failedMod");
+  expect(actions.filter(a => a.name.startsWith("platform.modules.") && a.name !== "platform.modules.definitions" && a.name !== "platform.modules.list"))
+    .toEqual([{ name: "platform.modules.reload", input: { id: "failedMod" } }]);
+  expect(runtime.kernel.modules.get("failedMod")?.ready).toBe(true);
+
+  actions.length = 0;
+  await runtime.retry("disabledMod");
+  expect(actions.filter(a => a.name.startsWith("platform.modules.") && a.name !== "platform.modules.definitions" && a.name !== "platform.modules.list"))
+    .toEqual([{ name: "platform.modules.enable", input: { id: "disabledMod" } }]);
+  expect(runtime.kernel.modules.get("disabledMod")?.ready).toBe(true);
+
+  actions.length = 0;
+  await runtime.retry("missingMod");
+  expect(actions.filter(a => a.name.startsWith("platform.modules.") && a.name !== "platform.modules.definitions" && a.name !== "platform.modules.list"))
+    .toEqual([{ name: "platform.modules.reload", input: { id: "missingMod" } }]);
+  expect(runtime.kernel.modules.get("missingMod")?.ready).toBe(true);
+
+  const prevStarting = runtime.kernel.modules.get("startingMod");
+  actions.length = 0;
+  await runtime.retry("startingMod");
+  expect(actions.filter(a => a.name.startsWith("platform.modules.") && a.name !== "platform.modules.definitions" && a.name !== "platform.modules.list"))
+    .toEqual([]);
+  expect(runtime.kernel.modules.get("startingMod")).not.toBe(prevStarting);
+  expect(runtime.kernel.modules.get("startingMod")?.ready).toBe(true);
+
+  const prevReady = runtime.kernel.modules.get("readyMod");
+  actions.length = 0;
+  await runtime.retry("readyMod");
+  expect(actions.filter(a => a.name.startsWith("platform.modules.") && a.name !== "platform.modules.definitions" && a.name !== "platform.modules.list"))
+    .toEqual([]);
+  expect(runtime.kernel.modules.get("readyMod")).not.toBe(prevReady);
+  expect(runtime.kernel.modules.get("readyMod")?.ready).toBe(true);
+});

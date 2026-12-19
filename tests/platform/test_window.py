@@ -163,8 +163,11 @@ def test_ai_cannot_stop_a_module_until_an_open_window_has_saved_its_input(tmp_pa
     import pytest
     from talyx_sdk.errors import ContractError
 
+    from tests.platform.harness import prepare
+
     async def scenario():
-        async with running(tmp_path, test_modules=("echo",)) as platform:
+        prepare(tmp_path / "user" / "installed-modules", ("echo",))
+        async with running(tmp_path, test_modules=()) as platform:
             ws = await platform.workspace()
             async with websockets.connect(f"ws://127.0.0.1:{platform.port}/ws/bridge",
                                           origin=platform.host.config.ui_url.rstrip("/")) as socket:

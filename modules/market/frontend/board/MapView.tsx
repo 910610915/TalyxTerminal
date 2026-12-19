@@ -63,7 +63,11 @@ export function MapView({ groups, cap, picked, onPick, latin, loading = false }:
   const [size, setSize] = useState<{ w: number; h: number } | null>(null);
   useLayoutEffect(() => {
     const element = box.current!;
-    const measure = () => setSize({ w: element.clientWidth, h: element.clientHeight });
+    const measure = () => {
+      const w = element.clientWidth;
+      const h = element.clientHeight;
+      if (w > 0 && h > 0) setSize({ w, h });
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(element);

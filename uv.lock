@@ -3158,7 +3158,7 @@ wheels = [
 
 [[package]]
 name = "talyx"
-version = "0.3.7"
+version = "0.3.81"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

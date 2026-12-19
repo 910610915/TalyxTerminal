@@ -67,18 +67,16 @@ export function DrawingToolbar({ ctx, panelId }: { ctx: ModuleContext; panelId: 
   const allLocked = drawings.length > 0 && drawings.every(drawing => drawing.locked);
   const removeAll = (what: "drawings" | "indicators" | "all") => void removeObjects(ctx, active, what);
   const setSyncDrawings = (enabled: boolean) => setLayout(panelId, current => ({ ...current, sync: { ...current.sync, drawings: enabled } }));
-  const armedFavorite = ui.tool ?? favorites.find(isOverlayTool) ?? OVERLAY_TOOL_REGISTRY[0].id;
-  const starred = favorites.includes(armedFavorite);
-  const floatingHidden = ui.favoriteTools.hidden;
+  const hasFavorites = favorites.some(isOverlayTool);
+  const floatingShown = hasFavorites && !ui.favoriteTools.hidden;
   return <div className="chart-drawbar" role="toolbar" aria-label={t("Drawing tools")} aria-orientation="vertical">
     <TxTooltip label={t("Cross")}><TxButton variant="tool" size="sm" aria-pressed={ui.tool === null} aria-label={t("Cross")} onClick={() => setUi(panelId, { tool: null })}><ChartGlyph name="cursor-cross" /></TxButton></TxTooltip>
     <span className="chart-dt-divider" />
     {OVERLAY_GROUPS.map(group => <GroupButton key={group} panelId={panelId} group={group} last={last[group]} armed={ui.tool} favorites={favorites} onLast={tool => setLast({ ...last, [group]: tool })} />)}
     <span className="chart-dt-spacer" />
-    <TxIconButton variant="tool" size="sm" icon="star" aria-pressed={starred} label={starred ? t("Remove from favorites") : t("Add to favorites")}
-      tone={starred ? "active" : "default"} onClick={() => toggleFavorite(panelId, "drawingTools", armedFavorite)} />
-    <TxIconButton variant="tool" size="sm" icon={floatingHidden ? "eye-off" : "eye"} aria-pressed={!floatingHidden} label={floatingHidden ? t("Show favorite tools") : t("Hide favorite tools")}
-      tone={floatingHidden ? "active" : "default"} onClick={() => setUi(panelId, { favoriteTools: { ...ui.favoriteTools, hidden: !floatingHidden } })} />
+    <TxIconButton variant="tool" size="sm" icon="star" aria-pressed={floatingShown} disabled={!hasFavorites}
+      label={floatingShown ? t("Hide favorite tools") : t("Show favorite tools")}
+      onClick={() => setUi(panelId, { favoriteTools: { ...ui.favoriteTools, hidden: !ui.favoriteTools.hidden } })} />
     <TxMenu label={t("Magnet")} items={[
       { id: "off", label: t("Magnet off"), checked: ui.magnet === "off", onSelect: () => setUi(panelId, { magnet: "off" }) },
       { id: "weak", label: t("Weak magnet"), checked: ui.magnet === "weak", onSelect: () => setUi(panelId, { magnet: "weak" }) },

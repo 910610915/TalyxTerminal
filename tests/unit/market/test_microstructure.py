@@ -689,6 +689,11 @@ def test_p1_17_mt5_trades_coverage_and_tick_decoding(tmp_path: Path):
     m = _mk_market(tmp_path)
     try:
         mt5_src = Mt5Source(m)
+        cov_unconfigured = asyncio.run(mt5_src.describe("mt5"))
+        assert not any(c["kind"] == "trades" for c in cov_unconfigured["rows"])
+
+        mt5_src._state["server"] = "DemoSrv"
+        mt5_src._specs["DemoSrv"] = {"symbols": {"SBER": {"chartMode": 1}}}
         cov = asyncio.run(mt5_src.describe("mt5"))
         assert any(c["kind"] == "trades" for c in cov["rows"])
 
@@ -842,7 +847,7 @@ def test_audit_market_screen_targets_perf_fill_coingecko_and_contract(tmp_path: 
         assert resolved["count"] == 1
         assert resolved["symbols"] == [ids[0]]
 
-        # #3: _start_recording with screenId records ONLY matched AAPL
+        # #3: _start_recording enforces capability guard on US equities and records ONLY matched symbols for crypto screens
         recorded_ids: list[str] = []
 
         async def fake_start_rec(rec, kind):
@@ -850,8 +855,51 @@ def test_audit_market_screen_targets_perf_fill_coingecko_and_contract(tmp_path: 
             return {"id": f"rec-{rec['instrumentId']}", "active": True}
 
         m.microstructure.start_recording = fake_start_rec  # type: ignore[method-assign]
-        asyncio.run(m.panel.call({"op": "start_recording", "screenId": saved["id"], "kinds": ["trades"]}, "ws-1"))
-        assert recorded_ids == [ids[0]]
+        with pytest.raises(MarketError) as us_rec_exc:
+            asyncio.run(m.panel.call({"op": "start_recording", "screenId": saved["id"], "kinds": ["trades"]}, "ws-1"))
+        assert us_rec_exc.value.code == "unsupported"
+
+        bn_entry = m.registry.entries.get("binance")
+        if bn_entry is not None:
+            m.registry.set_enabled("binance", True)
+            bn_entry.coverage = asyncio.run(bn_entry.source.describe("binance"))
+        c_ids = m.identity.upsert_contracts(
+            "binance",
+            [
+                {
+                    "identityVersion": 1, "venueId": "binance", "symbol": "SOL/USDT", "displaySymbol": "SOL/USDT",
+                    "base": "SOL", "quote": "USDT", "marketType": "spot", "assetClass": "crypto",
+                    "calendarId": "24_7", "adjustmentEligible": False, "nativeId": "SOL/USDT", "active": True,
+                },
+                {
+                    "identityVersion": 1, "venueId": "binance", "symbol": "AVAX/USDT", "displaySymbol": "AVAX/USDT",
+                    "base": "AVAX", "quote": "USDT", "marketType": "spot", "assetClass": "crypto",
+                    "calendarId": "24_7", "adjustmentEligible": False, "nativeId": "AVAX/USDT", "active": True,
+                },
+            ],
+        )
+        for ciid, cpx in ((c_ids[0], 200.0), (c_ids[1], 30.0)):
+            m.store.write(SeriesKey(ciid, "ohlcv", "last", "continuous", "1d"), {
+                "time": np.array([base_t, base_t + DAY_NS], dtype=np.int64),
+                "close_time": np.array([base_t + DAY_NS, base_t + 2 * DAY_NS], dtype=np.int64),
+                "open": np.array([cpx, cpx]), "high": np.array([cpx, cpx]),
+                "low": np.array([cpx, cpx]), "close": np.array([cpx, cpx]),
+                "volume": np.array([1e6, 1e6]),
+            })
+        cr_saved = m.screens.save(
+            "ws-1",
+            None,
+            None,
+            {
+                "name": "Crypto > 100",
+                "mode": "formula",
+                "scope": {"kind": "market", "market": "crypto", "venue": "binance"},
+                "timeframe": "1d",
+                "formula": "close > 100",
+            },
+        )
+        asyncio.run(m.panel.call({"op": "start_recording", "screenId": cr_saved["id"], "kinds": ["trades"]}, "ws-1"))
+        assert recorded_ids == [c_ids[0]]
 
         # #4: Watchlist Performance backfill requests kind="bars" (not "ohlcv")
         captured_reqs: list[dict] = []

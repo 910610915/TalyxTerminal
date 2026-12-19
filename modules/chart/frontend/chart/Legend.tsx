@@ -10,7 +10,7 @@ import { formatCompact, formatPrice, formatValue, shownFormat } from "../engine/
 import { pineColor, scriptColor } from "../engine/pinePrimitives";
 import type { PineMeta } from "../engine/indicatorView";
 import { findSignalChannel } from "../signalChannels";
-import { commit, openSource, removeComparison, retryChart, retryIndicator, useStore, type ChartEntry } from "../store";
+import { commit, openSource, refreshChart, removeComparison, retryChart, retryIndicator, useStore, type ChartEntry } from "../store";
 import { PRICE_PANE, type CatalogEntry, type Comparison, type FootprintSettings, type Indicator, type PlotStyle, type ProblemRemedy } from "../wire";
 import { comparisonColor } from "../engine/theme";
 import { timeframeLabel } from "./timeframes";
@@ -87,6 +87,7 @@ function ConnectionPopoverBody({ ctx, chartId, entry, issue, remedy, remedyBusy,
     ? `${new Date(bars.time[0]).toISOString().slice(0, 10)} – ${new Date(bars.time[count - 1]).toISOString().slice(0, 10)}`
     : "—";
   const canRetry = status?.state === "failed" || stalled || (count === 0 && Boolean(status?.problem));
+  const canRefresh = !canRetry && !entry.replay?.active;
   return <div className="chart-conn-pop">
     <div className="chart-conn-row"><span>{t("Status")}</span><span>{connectionLabel(status?.state, status?.delayMinutes)}</span></div>
     <div className="chart-conn-row"><span>{t("Source")}</span><span>{document.instrument.venueName ?? document.instrument.venueId}</span></div>
@@ -94,9 +95,10 @@ function ConnectionPopoverBody({ ctx, chartId, entry, issue, remedy, remedyBusy,
     <div className="chart-conn-row"><span>{t("Bars")}</span><span>{count.toLocaleString()} ({rangeText})</span></div>
     {lastUpdate && <div className="chart-conn-row"><span>{t("Last update")}</span><span>{new Date(lastUpdate).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}</span></div>}
     {issue && <div className="chart-conn-issue">{issue}</div>}
-    {(remedy || canRetry) && <div className="chart-conn-actions">
+    {(remedy || canRetry || canRefresh) && <div className="chart-conn-actions">
       {remedy && <TxButton size="sm" variant="primary" loading={remedyBusy} onClick={() => runRemedy(remedy)}>{remedy.label}</TxButton>}
       {canRetry && <TxButton size="sm" onClick={() => { onClose(); retryChart(ctx, chartId); }}>{t("Retry")}</TxButton>}
+      {canRefresh && <TxButton size="sm" onClick={() => { onClose(); refreshChart(ctx, chartId); }}>{t("Refresh")}</TxButton>}
     </div>}
   </div>;
 }
@@ -174,10 +176,11 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
   const healthy = status?.state === "live" || status?.state === "delayed" || status?.state === "history_only" || status?.state === "market_closed";
   const sourceFailure = problem && (
     status?.state === "failed"
+    || status?.state === "recovering"
     || !hasBars
     || problem.program
     || problem.remedy
-    || (!healthy && stalled && problem.code === "network_unreachable")
+    || (!healthy && stalled)
   ) ? problem : null;
   const unreachable = !healthy && stalled && connecting ? t("Can't reach {Source}. Check your network or proxy.", { Source: document.instrument.venueName ?? document.instrument.venueId }) : "";
   const issue = sourceFailure?.message || unreachable || (entry.error ? t("That didn't go through") : "");
@@ -274,7 +277,7 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
           </div>
         </TxPopover>}
         <span className="chart-legend-refresh" data-always={Boolean(issue || stalled || status?.state === "failed" || status?.state === "recovering") || undefined}>
-          <TxIconButton size="sm" icon="refresh" label={t("Refresh chart")} onClick={() => retryChart(ctx, chartId)} />
+          <TxIconButton size="sm" icon="refresh" label={t("Refresh chart")} onClick={() => refreshChart(ctx, chartId)} />
         </span>
         {/* Not live while it looks live (reconnecting, delayed): orange; a closed market or history only: grey. */}
         {!issue && shown && shown === quiet && <span className={status?.state === "market_closed" || status?.state === "history_only" ? "chart-muted" : "chart-data-stale"} title={hover}>{quiet}</span>}
@@ -292,7 +295,7 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
         ? <TxButton variant="quiet" size="sm" loading={remedyBusy} onClick={() => runRemedy(remedy)}>{remedy.label}</TxButton>
         : sourceFailure && (sourceFailure.code === "unauthorized" || sourceFailure.status === 402)
           ? <TxButton variant="quiet" size="sm" onClick={() => ctx.platform.settings.open("market.sources")}>{t("Data sources")}</TxButton>
-          : !sourceFailure?.program && !["not_found", "unsupported", "network_unreachable"].includes(sourceFailure?.code ?? "") &&
+          : !sourceFailure?.program && !["not_found", "unsupported"].includes(sourceFailure?.code ?? "") &&
             <TxButton variant="quiet" size="sm" onClick={() => !sourceFailure && !unreachable && entry.retryOperation ? entry.retryOperation() : retryChart(ctx, chartId)}>{t("Retry")}</TxButton>}
       {more}
     </div>}

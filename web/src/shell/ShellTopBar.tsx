@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import { type PointerEvent, type ReactNode, type WheelEvent, useLayoutEffect, useRef, useState } from "react";
+import { type PointerEvent, type ReactNode, type WheelEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TxButton, TxIcon, TxMenu, TxTooltip, TxTooltipProvider, type TxMenuItem } from "@talyx/sdk";
 import { PlatformControls, ShellStatusStrip } from "./PlatformControls";
 import { UpdateNotice } from "./UpdateNotice";
@@ -67,21 +67,44 @@ function useSlidingRow(currentId: string | null, count: number) {
   }, [currentId, room]);
   const shown = Math.min(Math.max(offset, 0), room);
   return {
-    clip, track, offset: shown,
+    clip, track, offset: shown, room,
+    nudge: (delta: number) => { if (delta && room) setOffset(value => Math.min(Math.max(value + delta, 0), room)); },
     fade: room > 0 ? `${shown > 0 ? "start" : ""} ${shown < room ? "end" : ""}`.trim() || undefined : undefined,
     onWheel: (event: WheelEvent<HTMLDivElement>) => { const delta = event.deltaX || event.deltaY; if (delta && room) setOffset(Math.min(Math.max(shown + delta, 0), room)); },
   };
 }
 
+const WORKSPACE_DRAG_THRESHOLD = 5;
+
+/** Computes the reordered tab IDs when dragging `draggingId` horizontally past sibling midpoints. */
+export function reorderWorkspaceTabIds(
+  draggingId: string,
+  otherIds: readonly string[],
+  otherMidpoints: readonly number[],
+  clientX: number,
+): string[] {
+  let targetIndex = 0;
+  for (let i = 0; i < otherMidpoints.length; i++) {
+    if (clientX > otherMidpoints[i]) targetIndex = i + 1;
+  }
+  const next = [...otherIds];
+  next.splice(targetIndex, 0, draggingId);
+  return next;
+}
+
 /** One workspace in the row. The tooltip only says something the tab can't: the whole name when it is cut, or what
     its mark means. */
-function WorkspaceTab({ tab, current, onSelect, onMenu, onContextMenu, onCloseTab }: {
+function WorkspaceTab({ tab, current, dragging, draggingAny, onSelect, onMenu, onContextMenu, onCloseTab, onDragPointerDown, shouldSuppressClick }: {
   tab: ShellWorkspaceTab;
   current: boolean;
+  dragging?: boolean;
+  draggingAny?: boolean;
   onSelect: (tab: ShellWorkspaceTab) => void;
   onMenu?: (anchor: HTMLElement) => void;
   onContextMenu?: (tab: ShellWorkspaceTab, point: { x: number; y: number }, anchor: HTMLElement) => void;
   onCloseTab?: (tab: ShellWorkspaceTab) => void;
+  onDragPointerDown?: (tab: ShellWorkspaceTab, event: PointerEvent<HTMLButtonElement>) => void;
+  shouldSuppressClick?: () => boolean;
 }) {
   const name = useRef<HTMLSpanElement>(null);
   const [cut, setCut] = useState(false);
@@ -91,9 +114,14 @@ function WorkspaceTab({ tab, current, onSelect, onMenu, onContextMenu, onCloseTa
     : tab.dirty
       ? t("{name} · Unsaved changes", { name: tab.name })
       : tab.name;
-  const button = <button type="button" className="talyx-ws-tab" aria-pressed={current} aria-haspopup={current && onMenu ? "menu" : undefined}
+  const button = <button type="button" className="talyx-ws-tab" data-workspace-id={tab.id} data-dragging={dragging || undefined}
+    aria-pressed={current} aria-haspopup={current && onMenu ? "menu" : undefined}
     aria-label={label} data-dirty={tab.dirty || undefined}
-    onClick={event => { if (current) onMenu?.(event.currentTarget); else onSelect(tab); }}
+    onPointerDown={event => onDragPointerDown?.(tab, event)}
+    onClick={event => {
+      if (shouldSuppressClick?.()) { event.preventDefault(); return; }
+      if (current) onMenu?.(event.currentTarget); else onSelect(tab);
+    }}
     onMouseDown={event => { if (event.button === 1 && onCloseTab) event.preventDefault(); }}
     onAuxClick={event => { if (event.button === 1 && onCloseTab) { event.preventDefault(); onCloseTab(tab); } }}
     onContextMenu={event => {
@@ -116,25 +144,257 @@ function WorkspaceTab({ tab, current, onSelect, onMenu, onContextMenu, onCloseTa
       : tab.dirty && <span className="talyx-ws-mark" data-status="dirty" aria-hidden="true" />}
     {current && onMenu && <TxIcon name="chevron-down" className="talyx-ws-caret" />}
   </button>;
-  return tab.running || tab.dirty || cut ? <TxTooltip label={label}>{button}</TxTooltip> : button;
+  return !draggingAny && (tab.running || tab.dirty || cut) ? <TxTooltip label={label}>{button}</TxTooltip> : button;
 }
 
 /** The open workspaces as the library's pill switch, "+" its last item. The current one opens its menu; a name is
     followed by a spinner while something runs there. */
-function WorkspaceRow({ tabs, currentId, onSelect, onMenu, onContextMenu, onCloseTab, add }: {
+function WorkspaceRow({ tabs, currentId, onSelect, onReorder, onMenu, onContextMenu, onCloseTab, add }: {
   tabs: ShellWorkspaceTab[];
   currentId: string | null;
   onSelect: (tab: ShellWorkspaceTab) => void;
+  onReorder?: (workspaceIds: string[]) => void;
   onMenu?: (anchor: HTMLElement) => void;
   onContextMenu?: (tab: ShellWorkspaceTab, point: { x: number; y: number }, anchor: HTMLElement) => void;
   onCloseTab?: (tab: ShellWorkspaceTab) => void;
   add?: ReactNode;
 }) {
   const row = useSlidingRow(currentId, tabs.length);
-  return <div className="tx-seg talyx-capsule talyx-ws-row" role="group" aria-label={t("Open workspaces")} data-size="md" data-variant="pill">
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [draftOrder, setDraftOrder] = useState<string[] | null>(null);
+  const suppressClick = useRef(false);
+  const suppressTimer = useRef<number | null>(null);
+  const teardownDrag = useRef<(() => void) | null>(null);
+  const pendingFlip = useRef<{ draggedId: string; rects: Map<string, number> } | null>(null);
+  const dragSession = useRef<{
+    id: string;
+    pointerId: number;
+    anchorX: number;
+    lastClientX: number;
+    baseSlotLeft: number;
+    minOffset: number;
+    maxOffset: number;
+    dragging: boolean;
+    initialOrder: string[];
+    order: string[];
+    el: HTMLButtonElement | null;
+  } | null>(null);
+  const latestOnReorder = useRef(onReorder);
+  latestOnReorder.current = onReorder;
+
+  useEffect(() => () => {
+    teardownDrag.current?.();
+    if (suppressTimer.current !== null) window.clearTimeout(suppressTimer.current);
+  }, []);
+
+  const displayedTabs = useMemo(() => {
+    if (!draftOrder) return tabs;
+    const byId = new Map(tabs.map(tab => [tab.id, tab]));
+    const ordered: ShellWorkspaceTab[] = [];
+    for (const id of draftOrder) {
+      const found = byId.get(id);
+      if (found) { ordered.push(found); byId.delete(id); }
+    }
+    for (const rest of byId.values()) ordered.push(rest);
+    return ordered;
+  }, [tabs, draftOrder]);
+
+  useLayoutEffect(() => {
+    const flip = pendingFlip.current;
+    pendingFlip.current = null;
+    const trackEl = row.track.current;
+    if (!flip || !trackEl) return;
+    const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const elements = Array.from(trackEl.querySelectorAll<HTMLButtonElement>(".talyx-ws-tab"));
+    const animated: HTMLButtonElement[] = [];
+    for (const el of elements) {
+      const id = el.dataset.workspaceId;
+      if (!id) continue;
+      const prevLeft = flip.rects.get(id);
+      if (prevLeft === undefined) continue;
+      if (id === flip.draggedId) {
+        const session = dragSession.current;
+        if (session && session.id === id) {
+          const newSlotLeft = el.offsetLeft;
+          const slotDelta = newSlotLeft - session.baseSlotLeft;
+          session.baseSlotLeft = newSlotLeft;
+          session.anchorX += slotDelta;
+          session.minOffset = -newSlotLeft;
+          session.maxOffset = Math.max(0, trackEl.scrollWidth - (newSlotLeft + el.offsetWidth));
+          const dx = Math.max(session.minOffset, Math.min(session.maxOffset, session.lastClientX - session.anchorX));
+          el.style.transition = "none";
+          el.style.transform = `translate3d(${dx}px, 0, 0)`;
+        }
+        continue;
+      }
+      if (reduced) continue;
+      const newLeft = el.getBoundingClientRect().left;
+      const delta = prevLeft - newLeft;
+      if (Math.abs(delta) < 0.5) continue;
+      el.style.transition = "none";
+      el.style.transform = `translate3d(${delta}px, 0, 0)`;
+      animated.push(el);
+    }
+    if (animated.length > 0) {
+      void trackEl.offsetWidth;
+      for (const el of animated) {
+        el.style.transition = "";
+        el.style.transform = "";
+      }
+    }
+  }, [displayedTabs, row.track]);
+
+  const markSuppressClick = () => {
+    suppressClick.current = true;
+    if (suppressTimer.current !== null) window.clearTimeout(suppressTimer.current);
+    suppressTimer.current = window.setTimeout(() => {
+      suppressClick.current = false;
+      suppressTimer.current = null;
+    }, 0);
+  };
+
+  const shouldSuppressClick = () => {
+    if (!suppressClick.current) return false;
+    suppressClick.current = false;
+    if (suppressTimer.current !== null) {
+      window.clearTimeout(suppressTimer.current);
+      suppressTimer.current = null;
+    }
+    return true;
+  };
+
+  const handleDragPointerDown = (tab: ShellWorkspaceTab, event: PointerEvent<HTMLButtonElement>) => {
+    if (!latestOnReorder.current || tabs.length < 2 || event.button !== 0) return;
+    teardownDrag.current?.();
+    const initialOrder = tabs.map(item => item.id);
+    const targetEl = event.currentTarget;
+    const state = {
+      id: tab.id,
+      pointerId: event.pointerId,
+      anchorX: event.clientX,
+      lastClientX: event.clientX,
+      baseSlotLeft: targetEl.getBoundingClientRect().left,
+      minOffset: -Infinity,
+      maxOffset: Infinity,
+      dragging: false,
+      initialOrder,
+      order: initialOrder,
+      el: targetEl,
+    };
+    dragSession.current = state;
+
+    const resetTransform = (animateSettle: boolean) => {
+      const el = state.el;
+      if (!el) return;
+      if (animateSettle && !(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches)) {
+        el.style.transition = "";
+        el.style.transform = "";
+      } else {
+        el.style.transition = "none";
+        el.style.transform = "";
+        void el.offsetWidth;
+        el.style.transition = "";
+      }
+    };
+
+    const cleanup = (animateSettle = false) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("keydown", onKeyDown);
+      if (state.el?.hasPointerCapture?.(state.pointerId)) {
+        try { state.el.releasePointerCapture(state.pointerId); } catch { /* ignore */ }
+      }
+      resetTransform(animateSettle);
+      if (dragSession.current === state) dragSession.current = null;
+      teardownDrag.current = null;
+      setDraggingId(null);
+      setDraftOrder(null);
+    };
+
+    const onMove = (moveEvent: globalThis.PointerEvent) => {
+      if (moveEvent.pointerId !== state.pointerId) return;
+      state.lastClientX = moveEvent.clientX;
+      if (!state.dragging) {
+        if (Math.abs(moveEvent.clientX - state.anchorX) < WORKSPACE_DRAG_THRESHOLD) return;
+        state.dragging = true;
+        try { state.el?.setPointerCapture?.(state.pointerId); } catch { /* ignore */ }
+        const trackEl = row.track.current;
+        if (trackEl && state.el) {
+          state.baseSlotLeft = state.el.offsetLeft;
+          state.minOffset = -state.baseSlotLeft;
+          state.maxOffset = Math.max(0, trackEl.scrollWidth - (state.baseSlotLeft + state.el.offsetWidth));
+        }
+        setDraggingId(state.id);
+        setDraftOrder(state.order);
+      }
+      if (row.room > 0 && row.clip.current) {
+        const clipRect = row.clip.current.getBoundingClientRect();
+        if (moveEvent.clientX < clipRect.left + 28) row.nudge(-16);
+        else if (moveEvent.clientX > clipRect.right - 28) row.nudge(16);
+      }
+      const trackEl = row.track.current;
+      if (!trackEl || !state.el) return;
+      const dx = Math.max(state.minOffset, Math.min(state.maxOffset, moveEvent.clientX - state.anchorX));
+      state.el.style.transition = "none";
+      state.el.style.transform = `translate3d(${dx}px, 0, 0)`;
+
+      const trackLeft = trackEl.getBoundingClientRect().left;
+      const siblings = Array.from(trackEl.querySelectorAll<HTMLElement>(".talyx-ws-tab"))
+        .filter(el => el.dataset.workspaceId && el.dataset.workspaceId !== state.id);
+      const otherIds = siblings.map(el => el.dataset.workspaceId!);
+      const otherMidpoints = siblings.map(el => trackLeft + el.offsetLeft + el.offsetWidth / 2);
+      const nextOrder = reorderWorkspaceTabIds(state.id, otherIds, otherMidpoints, moveEvent.clientX);
+      if (nextOrder.length !== state.order.length || nextOrder.some((id, index) => id !== state.order[index])) {
+        const rects = new Map<string, number>();
+        for (const el of trackEl.querySelectorAll<HTMLElement>(".talyx-ws-tab")) {
+          if (el.dataset.workspaceId) rects.set(el.dataset.workspaceId, el.getBoundingClientRect().left);
+        }
+        pendingFlip.current = { draggedId: state.id, rects };
+        state.order = nextOrder;
+        setDraftOrder(nextOrder);
+      }
+    };
+
+    const onUp = (upEvent: globalThis.PointerEvent) => {
+      if (upEvent.pointerId !== state.pointerId) return;
+      const wasDragging = state.dragging;
+      const finalOrder = state.order;
+      const changed = wasDragging && finalOrder.some((id, index) => id !== state.initialOrder[index]);
+      cleanup(wasDragging);
+      if (wasDragging) markSuppressClick();
+      if (changed) latestOnReorder.current?.(finalOrder);
+    };
+
+    const onCancel = (cancelEvent: globalThis.PointerEvent) => {
+      if (cancelEvent.pointerId !== state.pointerId) return;
+      const wasDragging = state.dragging;
+      cleanup(false);
+      if (wasDragging) markSuppressClick();
+    };
+
+    const onKeyDown = (keyEvent: globalThis.KeyboardEvent) => {
+      if (keyEvent.key !== "Escape") return;
+      const wasDragging = state.dragging;
+      cleanup(false);
+      if (wasDragging) markSuppressClick();
+    };
+
+    teardownDrag.current = () => cleanup(false);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("keydown", onKeyDown);
+  };
+
+  return <div className="tx-seg talyx-capsule talyx-ws-row" role="group" aria-label={t("Open workspaces")} data-size="md" data-variant="pill"
+    data-dragging-tabs={draggingId !== null || undefined}>
     <div ref={row.clip} className="talyx-ws-clip" data-fade={row.fade} onWheel={row.onWheel}>
       <div ref={row.track} className="talyx-ws-track" style={{ transform: `translateX(${-row.offset}px)` }}>
-    {tabs.map(tab => <WorkspaceTab key={tab.id} tab={tab} current={tab.id === currentId} onSelect={onSelect} onMenu={onMenu} onContextMenu={onContextMenu} onCloseTab={onCloseTab} />)}
+        {displayedTabs.map(tab => <WorkspaceTab key={tab.id} tab={tab} current={tab.id === currentId}
+          dragging={tab.id === draggingId} draggingAny={draggingId !== null}
+          onSelect={onSelect} onMenu={onMenu} onContextMenu={onContextMenu} onCloseTab={onCloseTab}
+          onDragPointerDown={handleDragPointerDown} shouldSuppressClick={shouldSuppressClick} />)}
       </div>
     </div>
     {add}
@@ -212,7 +472,7 @@ function BackButton({go}: {go?: () => void}) {
   </TxButton> : null;
 }
 
-export function ShellTopBar({ onNavigateBack, tabs, currentId, attention, settingsAlert, onHome, onCommunity, onFault, onSelectWorkspace, onWorkspaceMenu, onWorkspaceContextMenu, onCloseWorkspaceTab, addWorkspace }: {
+export function ShellTopBar({ onNavigateBack, tabs, currentId, attention, settingsAlert, onHome, onCommunity, onFault, onSelectWorkspace, onReorderWorkspaces, onWorkspaceMenu, onWorkspaceContextMenu, onCloseWorkspaceTab, addWorkspace }: {
   onNavigateBack?: () => void;
   tabs: ShellWorkspaceTab[];
   currentId: string | null;
@@ -222,6 +482,8 @@ export function ShellTopBar({ onNavigateBack, tabs, currentId, attention, settin
   onCommunity: () => void;
   onFault: (item: ShellAttention) => void;
   onSelectWorkspace: (tab: ShellWorkspaceTab) => void;
+  /** Commits a new horizontal order for the open workspace tabs after pointer drag. */
+  onReorderWorkspaces?: (workspaceIds: string[]) => void;
   /** Opens the current workspace's menu under its tab. */
   onWorkspaceMenu?: (anchor: HTMLElement) => void;
   /** Opens a context menu for any workspace tab (current or inactive) at the pointer. */
@@ -240,7 +502,7 @@ export function ShellTopBar({ onNavigateBack, tabs, currentId, attention, settin
       <ShellLogo attention={attention} places onHome={onHome} onCommunity={onCommunity} onFault={onFault} />
       <BackButton go={onNavigateBack} />
       <nav className="talyx-topbar-workspaces" aria-label={t("Workspaces")}>
-        <WorkspaceRow tabs={tabs} currentId={currentId} onSelect={onSelectWorkspace} onMenu={onWorkspaceMenu} onContextMenu={onWorkspaceContextMenu} onCloseTab={onCloseWorkspaceTab} add={addWorkspace} />
+        <WorkspaceRow tabs={tabs} currentId={currentId} onSelect={onSelectWorkspace} onReorder={onReorderWorkspaces} onMenu={onWorkspaceMenu} onContextMenu={onWorkspaceContextMenu} onCloseTab={onCloseWorkspaceTab} add={addWorkspace} />
       </nav>
       <div className="talyx-topbar-drag" aria-hidden="true" />
       <BarEnd settingsAlert={settingsAlert} desktop={desktop} maximized={maximized} />

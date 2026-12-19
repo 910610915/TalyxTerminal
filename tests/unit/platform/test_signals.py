@@ -1654,3 +1654,127 @@ def test_outbound_healthy_session_exception_resets_backoff():
             await mgr.close()
 
     asyncio.run(scenario())
+
+
+def test_sse_ignores_heartbeat_event_and_export_skeleton_redacts_sensitive_headers(tmp_path):
+    """SSE client ignores event: heartbeat without emitting records, and export_skeleton redacts sensitive custom headers."""
+    import sqlite3
+
+    from host.signals.outbound import OutboundManager
+    from host.signals.store import SignalStore
+
+    async def scenario():
+        messages: list[tuple[str, str, str | None]] = []
+        healthy_ticks = 0
+
+        async def on_message(cid: str, text: str, eid: str | None) -> None:
+            messages.append((cid, text, eid))
+
+        async def on_state(*_args) -> None:
+            return None
+
+        async def on_last_event_id(*_args) -> None:
+            return None
+
+        async def read_secret(_cid: str) -> str | None:
+            return None
+
+        def mark_healthy() -> None:
+            nonlocal healthy_ticks
+            healthy_ticks += 1
+
+        mgr = OutboundManager(
+            host_port_fn=lambda: 18799,
+            read_secret=read_secret,
+            on_message=on_message,
+            on_state=on_state,
+            on_last_event_id=on_last_event_id,
+            redactor=lambda s: s,
+        )
+
+        class _FakeStream:
+            async def iter_chunked(self, _size: int):
+                yield (
+                    b"event: heartbeat\n"
+                    b"data: {\"ts\": 1}\n\n"
+                    b"event: HEARTBEAT\n"
+                    b"data: keepalive\n\n"
+                    b"id: ev-2\n"
+                    b"data: {\"symbol\":\"BTCUSDT\",\"action\":\"buy\"}\n\n"
+                    b"event: alert\n"
+                    b"id: ev-3\n"
+                    b"data: {\"symbol\":\"ETHUSDT\",\"action\":\"sell\"}\n\n"
+                )
+
+        class _FakeResp:
+            content = _FakeStream()
+
+        ch = {"channelId": "sig_hb", "lastEventId": None}
+        mgr._tasks["sig_hb"] = asyncio.current_task()  # type: ignore[assignment]
+        try:
+            received_any = await mgr._read_sse_stream(ch, _FakeResp(), on_healthy=mark_healthy)  # type: ignore[arg-type]
+        finally:
+            mgr._tasks.pop("sig_hb", None)
+            await mgr.close()
+
+        assert received_any is True
+        assert healthy_ticks >= 2
+        # Heartbeat frames were ignored; only real events were emitted
+        assert len(messages) == 2
+        assert messages[0] == ("sig_hb", '{"symbol":"BTCUSDT","action":"buy"}', "ev-2")
+        assert messages[1] == ("sig_hb", '{"symbol":"ETHUSDT","action":"sell"}', "ev-3")
+        assert ch["lastEventId"] == "ev-3"
+
+    asyncio.run(scenario())
+
+    # Export skeleton must redact sensitive outbound custom headers without altering live store
+    store = SignalStore(tmp_path / "live")
+    try:
+        created = store.create_channel(
+            name="Sensitive Outbound",
+            kind="sse",
+            enabled=True,
+            config={
+                "url": "https://feed.example.com/events",
+                "authMode": "none",
+                "authHeaderName": "Authorization",
+                "dedupMode": "header_only",
+                "subscribeMessage": None,
+                "headers": {
+                    "X-Client": "talyx-desktop",
+                    "Accept-Language": "en-US",
+                    "X-API-Key": "super-secret-api-key",
+                    "Authorization": "Bearer live-secret-token",
+                    "X-Auth-Token": "tok-abc-123456",
+                    "X-Custom-Header": "Bearer inline-bearer-999999",
+                    "X-Webhook-Secret": "whsec_987654321",
+                },
+            },
+        )
+        exported_db = tmp_path / "exported" / "signals.sqlite"
+        store.export_skeleton(exported_db)
+
+        # Live store retains original headers untouched
+        live_ch = store.get_channel(created["channelId"])
+        assert live_ch is not None
+        assert live_ch["config"]["headers"]["X-API-Key"] == "super-secret-api-key"
+        assert live_ch["config"]["headers"]["Authorization"] == "Bearer live-secret-token"
+
+        # Exported skeleton DB redacts sensitive header values and preserves non-sensitive ones
+        conn = sqlite3.connect(str(exported_db))
+        try:
+            row = conn.execute("SELECT config_json FROM signal_channels WHERE channel_id = ?", (created["channelId"],)).fetchone()
+            assert row is not None
+            exported_cfg = json.loads(row[0])
+            headers = exported_cfg["headers"]
+            assert headers["X-Client"] == "talyx-desktop"
+            assert headers["Accept-Language"] == "en-US"
+            assert headers["X-API-Key"] == "[REDACTED]"
+            assert headers["Authorization"] == "[REDACTED]"
+            assert headers["X-Auth-Token"] == "[REDACTED]"
+            assert headers["X-Custom-Header"] == "[REDACTED]"
+            assert headers["X-Webhook-Secret"] == "[REDACTED]"
+        finally:
+            conn.close()
+    finally:
+        asyncio.run(store.close())

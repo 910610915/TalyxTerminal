@@ -25,11 +25,10 @@ import json
 import logging
 import os
 import sys
-from collections import Counter, defaultdict, deque
-from datetime import UTC, datetime, timedelta
+from collections import Counter, deque
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import numpy as np
 from talyx_sdk.i18n import mark, t
@@ -42,365 +41,103 @@ from ..common import DAY_NS, NS, MarketError, iso_of_ns, now_ns
 from ..routing import in_worker
 from ..store import DocumentStore
 from .base import History, Source, Target, coverage, row
+from .mt5_helpers import (
+    _ATHENS as _ATHENS,
+)
+from .mt5_helpers import (
+    _EPOCH_NAIVE as _EPOCH_NAIVE,
+)
+from .mt5_helpers import (
+    _EPOCH_UTC as _EPOCH_UTC,
+)
+from .mt5_helpers import (
+    _NY as _NY,
+)
+from .mt5_helpers import (
+    _TIMEFRAMES as _TIMEFRAMES,
+)
+from .mt5_helpers import (
+    MS as MS,
+)
+from .mt5_helpers import (
+    MT5_CHUNK_BARS as MT5_CHUNK_BARS,
+)
+from .mt5_helpers import (
+    MT5_HISTORY_PAGE_BARS as MT5_HISTORY_PAGE_BARS,
+)
+from .mt5_helpers import (
+    TICK_FLAG_BUY as TICK_FLAG_BUY,
+)
+from .mt5_helpers import (
+    TICK_FLAG_LAST as TICK_FLAG_LAST,
+)
+from .mt5_helpers import (
+    TICK_FLAG_SELL as TICK_FLAG_SELL,
+)
+from .mt5_helpers import (
+    TICK_FLAG_VOLUME as TICK_FLAG_VOLUME,
+)
+from .mt5_helpers import (
+    TZ_CHOICES as TZ_CHOICES,
+)
+from .mt5_helpers import (
+    _disconnected_error as _disconnected_error,
+)
+from .mt5_helpers import (
+    _dt_to_epoch_sec as _dt_to_epoch_sec,
+)
+from .mt5_helpers import (
+    _is_weekend_window as _is_weekend_window,
+)
+from .mt5_helpers import (
+    _maxbars_horizon_ns as _maxbars_horizon_ns,
+)
+from .mt5_helpers import (
+    _off_error as _off_error,
+)
+from .mt5_helpers import (
+    _rule_label as _rule_label,
+)
+from .mt5_helpers import (
+    _translate_worker_message as _translate_worker_message,
+)
+from .mt5_helpers import (
+    calendar_spec_for_rule as calendar_spec_for_rule,
+)
+from .mt5_helpers import (
+    infer_asset_class as infer_asset_class,
+)
+from .mt5_helpers import (
+    infer_server_timezone as infer_server_timezone,
+)
+from .mt5_helpers import (
+    mt5_periods_for_maxbars,
+    mt5_server_has_real_trades,
+)
+from .mt5_helpers import (
+    mt5_uses_24_5_gap_calendar as mt5_uses_24_5_gap_calendar,
+)
+from .mt5_helpers import (
+    parse_mt5_trade_ticks as parse_mt5_trade_ticks,
+)
+from .mt5_helpers import (
+    server_to_utc_ns_array as server_to_utc_ns_array,
+)
+from .mt5_helpers import (
+    server_to_utc_sec as server_to_utc_sec,
+)
+from .mt5_helpers import (
+    symbol_to_cfd_material as symbol_to_cfd_material,
+)
+from .mt5_helpers import (
+    utc_to_server_sec as utc_to_server_sec,
+)
 from .mt5_worker import discover_terminals, find_running_terminal_pid, is_portable_terminal
 from .quotes import make_quote
 
-TICK_FLAG_LAST = 0x08
-TICK_FLAG_VOLUME = 0x10
-TICK_FLAG_BUY = 0x20
-TICK_FLAG_SELL = 0x40
-
-
-def parse_mt5_trade_ticks(res: dict[str, Any], rule: str, start: int, stop: int) -> dict[str, np.ndarray]:
-    """Convert MT5 ``COPY_TICKS_TRADE`` worker reply into ``{time, price, size, side}`` arrays."""
-    t_msc = res.get("time_msc") or []
-    if not t_msc:
-        return {}
-    server_ms = np.asarray(t_msc, dtype=np.int64)
-    times = server_to_utc_ns_array(server_ms, rule)
-    prices = np.asarray(res.get("last") or [], dtype=np.float64)
-    sizes = np.asarray(res.get("volume") or [], dtype=np.float64)
-    flags = np.asarray(res.get("flags") or [], dtype=np.int32)
-    buy_mask = (flags & TICK_FLAG_BUY) != 0
-    sell_mask = (flags & TICK_FLAG_SELL) != 0
-    sides = np.where(buy_mask & ~sell_mask, 1, np.where(sell_mask & ~buy_mask, -1, 0)).astype(np.int8)
-    mask = (times >= start) & (times < stop) & (prices > 0) & (sizes > 0)
-    if not mask.any():
-        return {}
-    cols = {
-        "time": times[mask],
-        "price": prices[mask],
-        "size": sizes[mask],
-        "side": sides[mask],
-    }
-    order = np.argsort(cols["time"], kind="mergesort")
-    return {k: v[order] for k, v in cols.items()}
-
 logger = logging.getLogger(__name__)
-MS = 1_000_000
-_NY = ZoneInfo("America/New_York")
-_ATHENS = ZoneInfo("Europe/Athens")
-_TIMEFRAMES = ("1m", "5m", "15m", "30m", "1h", "4h", "1d")
-MT5_HISTORY_PAGE_BARS = 2_000
-MT5_CHUNK_BARS = 1_000
 _LIVE_OPS = frozenset({"rates_last", "ticks_last", "ticks_from"})
 _CLOSED = object()
-
-# Preset timezone rules selectable when auto-inference is ambiguous.
-TZ_CHOICES = ("auto", "eu", "ny17", "utc", *(f"fixed:{h}" for h in range(-12, 15)))
-
-
-def _rule_label(rule: str | None) -> str | None:
-    if not rule:
-        return None
-    if rule == "ny17":
-        return t("UTC+2, +3 in summer — New York close")
-    if rule == "eu":
-        return t("UTC+2, +3 in summer — European dates")
-    if rule == "utc" or rule == "fixed:0":
-        return "UTC"
-    if rule.startswith("fixed:"):
-        hours = int(rule.split(":", 1)[1])
-        sign = "+" if hours > 0 else "−"
-        return "UTC" if hours == 0 else f"UTC{sign}{abs(hours)}"
-    return rule
-
-
-_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
-_EPOCH_NAIVE = datetime(1970, 1, 1)
-
-
-def _dt_to_epoch_sec(dt: datetime) -> int:
-    return int((dt - _EPOCH_UTC).total_seconds())
-
-
-def server_to_utc_sec(server_sec: int, rule: str) -> int:
-    """Convert MT5 server-time epoch seconds (packed as fake UTC) to real UTC epoch seconds."""
-    if rule == "utc" or rule == "fixed:0":
-        return int(server_sec)
-    if rule.startswith("fixed:"):
-        hours = int(rule.split(":", 1)[1])
-        return int(server_sec) - hours * 3600
-    naive = _EPOCH_NAIVE + timedelta(seconds=int(server_sec))
-    if rule == "eu":
-        return _dt_to_epoch_sec(naive.replace(tzinfo=_ATHENS).astimezone(UTC))
-    if rule == "ny17":
-        # NY 17:00 == Server 00:00 (next calendar day) => server wall clock is NY + 7h.
-        ny_wall = naive - timedelta(hours=7)
-        return _dt_to_epoch_sec(ny_wall.replace(tzinfo=_NY).astimezone(UTC))
-    raise MarketError("invalid_input", t("Unknown MT5 timezone rule {rule}", rule=rule), source_id="mt5")
-
-
-def utc_to_server_sec(utc_sec: int, rule: str) -> int:
-    """Convert real UTC epoch seconds to MT5 server-time epoch seconds (packed as fake UTC)."""
-    if rule == "utc" or rule == "fixed:0":
-        return int(utc_sec)
-    if rule.startswith("fixed:"):
-        hours = int(rule.split(":", 1)[1])
-        return int(utc_sec) + hours * 3600
-    dt_utc = _EPOCH_UTC + timedelta(seconds=int(utc_sec))
-    if rule == "eu":
-        local = dt_utc.astimezone(_ATHENS).replace(tzinfo=UTC)
-        return _dt_to_epoch_sec(local)
-    if rule == "ny17":
-        ny = dt_utc.astimezone(_NY).replace(tzinfo=None) + timedelta(hours=7)
-        return _dt_to_epoch_sec(ny.replace(tzinfo=UTC))
-    raise MarketError("invalid_input", t("Unknown MT5 timezone rule {rule}", rule=rule), source_id="mt5")
-
-
-def server_to_utc_ns_array(server_ms: np.ndarray, rule: str) -> np.ndarray:
-    """Vectorized conversion of MT5 server epoch milliseconds to real UTC epoch nanoseconds."""
-    if len(server_ms) == 0:
-        return np.empty(0, dtype=np.int64)
-    if rule == "utc" or rule == "fixed:0":
-        return server_ms.astype(np.int64) * MS
-    if rule.startswith("fixed:"):
-        hours = int(rule.split(":", 1)[1])
-        return (server_ms.astype(np.int64) - hours * 3600 * 1000) * MS
-    secs = server_ms // 1000
-    rem_ms = server_ms % 1000
-    # Convert unique hours (tiny array compared to millions of ticks!) then map back.
-    hours_bucket = secs // 3600
-    unique_hours, inverse = np.unique(hours_bucket, return_inverse=True)
-    utc_hours = np.asarray([server_to_utc_sec(int(h) * 3600, rule) for h in unique_hours], dtype=np.int64)
-    in_hour = secs - hours_bucket * 3600
-    real_secs = utc_hours[inverse] + in_hour
-    return real_secs * NS + rem_ms * MS
-
-
-def infer_server_timezone(
-    h1_rows: list[list[float]],
-    *,
-    ghost_max_volume: float = 5.0,
-    now_utc_sec: int | None = None,
-) -> dict[str, Any]:
-    """Infer MT5 broker server timezone rule from H1 bars, filtering Friday trailing low-volume ghost bars.
-
-    Excludes an in-progress Friday (today or incomplete latest Friday < 22h) and short holiday Fridays
-    (< 18h) when enough full Fridays remain so mid-session Friday checks still infer reliably.
-    Returns ``{"rule": str | None, "inferred": bool, "candidates": list[str], "fridays": int}``.
-    When multiple rules tie (e.g. insufficient seasonal diversity) or no rule matches cleanly,
-    ``rule`` is None and ``inferred`` is False so the UI prompts the user with the preset selector.
-    """
-    if not h1_rows:
-        return {"rule": None, "inferred": False, "candidates": [], "fridays": 0}
-    max_ts = max(int(item[0]) for item in h1_rows)
-    latest_day = datetime.fromtimestamp(max_ts, tz=UTC).date().isoformat()
-    today_utc = datetime.fromtimestamp(
-        int(now_utc_sec if now_utc_sec is not None else now_ns() // NS), tz=UTC
-    ).date().isoformat()
-
-    # Group H1 bars by server Friday date (weekday == 4) after filtering low-volume ghost bars.
-    by_friday: dict[str, list[tuple[int, float]]] = defaultdict(list)
-    for item in h1_rows:
-        ts_sec = int(item[0])
-        tick_vol = float(item[5]) if len(item) > 5 else 0.0
-        dt = datetime.fromtimestamp(ts_sec, tz=UTC)
-        if dt.weekday() == 4:  # Friday in server time
-            by_friday[dt.date().isoformat()].append((ts_sec, tick_vol))
-
-    full_fridays: list[tuple[str, list[tuple[int, float]]]] = []
-    short_fridays: list[tuple[str, list[tuple[int, float]]]] = []
-    for day_str, day_bars in by_friday.items():
-        day_bars.sort(key=lambda pair: pair[0])
-        # Exclude an unclosed in-progress Friday (current day or truncated latest Friday < 22 bars).
-        if day_str == latest_day and (len(day_bars) < 22 or day_str >= today_utc):
-            continue
-        if len(day_bars) >= 18:
-            full_fridays.append((day_str, day_bars))
-        else:
-            short_fridays.append((day_str, day_bars))
-
-    selected_fridays = full_fridays if len(full_fridays) >= 4 else (full_fridays + short_fridays)
-    friday_closes: list[int] = []
-    for _day_str, day_bars in selected_fridays:
-        # Drop trailing ghost bars (e.g. Friday 23:00 tick_volume=1 on US/EU DST mismatch weeks).
-        real_bars = list(day_bars)
-        while real_bars and real_bars[-1][1] <= ghost_max_volume and len(real_bars) > 1:
-            real_bars.pop()
-        if real_bars:
-            friday_closes.append(real_bars[-1][0] + 3600)
-
-    if len(friday_closes) < 4:
-        return {"rule": None, "inferred": False, "candidates": [], "fridays": len(friday_closes)}
-
-    candidates = ("eu", "ny17", "utc", "fixed:2", "fixed:3", "fixed:1", "fixed:-5")
-    scores: dict[str, float] = {}
-    for rule in candidates:
-        hits = 0
-        for close_sec in friday_closes:
-            utc_sec = server_to_utc_sec(close_sec, rule)
-            ny_dt = datetime.fromtimestamp(utc_sec, tz=UTC).astimezone(_NY)
-            # Standard FX Friday close is 17:00 NY (16:55..17:05).
-            if ny_dt.weekday() == 4 and ny_dt.hour == 17 and ny_dt.minute == 0:
-                hits += 1
-        scores[rule] = hits / len(friday_closes)
-
-    best_score = max(scores.values())
-    if best_score < 0.85:
-        return {"rule": None, "inferred": False, "candidates": [], "fridays": len(friday_closes)}
-    winners = [rule for rule, sc in scores.items() if sc >= best_score - 1e-9]
-    if len(winners) == 1:
-        return {"rule": winners[0], "inferred": True, "candidates": winners, "fridays": len(friday_closes)}
-    # Ambiguous tie (e.g., eu vs ny17 when no mismatch week was observed) -> prompt user to pick.
-    return {"rule": None, "inferred": False, "candidates": winners, "fridays": len(friday_closes)}
-
-
-def calendar_spec_for_rule(rule: str) -> tuple[str, str | None]:
-    """Return ``(timezone, day_start)`` for registering an MT5 server calendar."""
-    if rule == "eu":
-        return "Europe/Athens", None
-    if rule == "ny17":
-        return "America/New_York", "17:00"
-    if rule == "utc" or rule == "fixed:0":
-        return "UTC", None
-    if rule.startswith("fixed:"):
-        hours = int(rule.split(":", 1)[1])
-        # POSIX Etc/GMT sign is inverted: UTC+2 == Etc/GMT-2.
-        sign = "-" if hours > 0 else "+"
-        return f"Etc/GMT{sign}{abs(hours)}", None
-    return "America/New_York", "17:00"
-
-
-def infer_asset_class(name: str, path: str) -> str:
-    low_path = path.lower()
-    upper_name = name.upper()
-    if any(tok in low_path for tok in ("metal", "gold", "silver")) or upper_name.startswith(("XAU", "XAG", "XPT", "XPD")):
-        return "precious_metal"
-    if any(tok in low_path for tok in ("crypto", "coin", "btc", "eth")) or upper_name.startswith(("BTC", "ETH")):
-        return "crypto"
-    if any(tok in low_path for tok in ("indic", "index", "cfd\\ind")):
-        return "index"
-    if any(tok in low_path for tok in ("energ", "oil", "commod", "agric")):
-        return "commodity"
-    if any(tok in low_path for tok in ("stock", "equit", "share")):
-        return "equity"
-    return "fx"
-
-
-def symbol_to_cfd_material(
-    raw: dict[str, Any],
-    observed_at: str,
-    *,
-    timezone: str | None = None,
-    day_start: str | None = None,
-    account_currency: str | None = None,
-) -> dict[str, Any]:
-    """Convert raw MT5 symbol info dict into ``CfdExecutionMaterial`` wire dict."""
-    def _dec(val: float | int) -> str:
-        return np.format_float_positional(float(val), trim="-")
-
-    digits = int(raw.get("digits") or 0)
-    point = float(raw.get("point") or (10.0 ** -digits if digits else 0.01))
-    tick_size = float(raw.get("tickSize") or point)
-    chart_mode = "last" if int(raw.get("chartMode") or 0) == 1 else "bid"
-    tick_value_ccy = raw.get("tickValueCurrency") or account_currency or None
-    return {
-        "contractSize": _dec(raw.get("contractSize") or 1.0),
-        "point": _dec(point),
-        "digits": digits,
-        "tickSize": _dec(tick_size),
-        "tickValue": _dec(raw["tickValue"]) if raw.get("tickValue") else None,
-        "tickValueCurrency": str(tick_value_ccy) if tick_value_ccy else None,
-        "volumeMin": _dec(raw.get("volumeMin") or 0.01),
-        "volumeStep": _dec(raw.get("volumeStep") or 0.01),
-        "volumeMax": _dec(raw.get("volumeMax") or 100.0),
-        "currencyBase": raw.get("currencyBase") or None,
-        "currencyProfit": raw.get("currencyProfit") or None,
-        "currencyMargin": raw.get("currencyMargin") or None,
-        "calcMode": int(raw.get("calcMode") or 0),
-        "swapMode": int(raw.get("swapMode") or 0),
-        "swapLong": _dec(raw.get("swapLong") or 0.0),
-        "swapShort": _dec(raw.get("swapShort") or 0.0),
-        "swapRollover3Days": int(raw.get("swapRollover3Days") if raw.get("swapRollover3Days") is not None else 3),
-        "marginRate": None,
-        "marginRates": None,
-        "marginInitial": _dec(raw["marginInitial"]) if raw.get("marginInitial") else None,
-        "marginMaintenance": _dec(raw["marginMaintenance"]) if raw.get("marginMaintenance") else None,
-        "spread": int(raw.get("spread") or 0),
-        "spreadFloat": bool(raw.get("spreadFloat", True)),
-        "stopsLevel": int(raw.get("stopsLevel") or 0),
-        "chartMode": chart_mode,
-        "tradeMode": int(raw.get("tradeMode") or 0),
-        "timezone": timezone,
-        "dayStart": day_start,
-        "observedAt": observed_at,
-    }
-
-
-def _maxbars_horizon_ns(now: int, maxbars: int, step: int, rule: str, *, skip_weekends: bool = True) -> int:
-    """Earliest UTC ns still within MT5's ``maxbars`` window, skipping closed weekends for 24/5 symbols."""
-    if not skip_weekends or maxbars <= 0 or step <= 0:
-        return max(0, now - maxbars * step)
-    srv_now = max(0, utc_to_server_sec(max(now, 0) // NS, rule))
-    dt_srv = _EPOCH_UTC + timedelta(seconds=srv_now)
-    wd = dt_srv.weekday()
-    week_start = srv_now - (wd * 86400 + dt_srv.hour * 3600 + dt_srv.minute * 60 + dt_srv.second)
-    trading_week_sec = 5 * 86400
-    in_week = trading_week_sec if wd >= 5 else (srv_now - week_start)
-    need_sec = (maxbars * step) // NS
-    if need_sec <= in_week:
-        srv_horizon = week_start + (in_week - need_sec)
-    else:
-        rem = need_sec - in_week
-        full_weeks, tail = divmod(rem, trading_week_sec)
-        if tail == 0:
-            srv_horizon = week_start - full_weeks * 7 * 86400
-        else:
-            srv_horizon = week_start - (full_weeks + 1) * 7 * 86400 + (trading_week_sec - tail)
-    srv_horizon = max(0, srv_horizon)
-    return max(0, server_to_utc_sec(srv_horizon, rule) * NS)
-
-
-def _is_weekend_window(start: int, stop: int, rule: str) -> bool:
-    """True when ``[start, stop)`` falls completely within a single server-time weekend (Sat 00:00..Sun 24:00)."""
-    if stop <= start or (stop - start) > 2 * DAY_NS:
-        return False
-    srv_start = utc_to_server_sec(max(start, 0) // NS, rule)
-    srv_end = utc_to_server_sec(max(stop - 1, 0) // NS, rule)
-    dt_s = _EPOCH_UTC + timedelta(seconds=srv_start)
-    dt_e = _EPOCH_UTC + timedelta(seconds=srv_end)
-    if dt_s.weekday() < 5 or dt_e.weekday() < 5:
-        return False
-    rem_weekend = (7 - dt_s.weekday()) * 86400 - (dt_s.hour * 3600 + dt_s.minute * 60 + dt_s.second)
-    return (srv_end - srv_start) < rem_weekend
-
-
-def _translate_worker_message(message: str | None) -> str:
-    if not message or message == "mt5_not_running":
-        return t("MetaTrader 5 isn't running. Open it in Sources to load broker symbols.")
-    if message == "mt5_not_found":
-        return t("MetaTrader 5 installation was not found")
-    if message == "mt5_not_logged_in":
-        return t("MetaTrader 5 is not logged in to a trading account")
-    if message.startswith("mt5_initialize_failed:"):
-        detail = message.split(":", 1)[1].strip()
-        return t("Could not connect to MetaTrader 5 ({detail})", detail=detail)
-    return message
-
-
-def _off_error(message: str | None = None) -> MarketError:
-    raw_code = message if message in ("mt5_not_running", "mt5_not_found") else None
-    return MarketError(
-        "local_program_off",
-        _translate_worker_message(message),
-        source_id="mt5",
-        details={
-            "reason": "local_program_off",
-            "program": "MetaTrader 5",
-            **({"rawCode": raw_code} if raw_code else {}),
-        },
-        remedy={"label": t("Start MT5"), "action": "market.launch_source", "input": {"source": "mt5"}},
-    )
-
-
-def _disconnected_error() -> MarketError:
-    return MarketError(
-        "source_unavailable",
-        t("MetaTrader 5 lost connection to the broker server"),
-        source_id="mt5",
-        details={"reason": "broker_disconnected"},
-    )
 
 
 class _PriorityGate:
@@ -678,19 +415,29 @@ class _Mt5QuotePoller:
         self.source = source
         self._subscribers: dict[str, set[asyncio.Queue]] = {}
         self._rules: dict[str, str] = {}
+        self._servers: dict[str, str | None] = {}
         self._subscribed_queues: set[asyncio.Queue] = set()
         self._last_msc: dict[str, int] = {}
         self._task: asyncio.Task | None = None
         self._closed = False
 
-    def subscribe(self, symbol: str, rule: str) -> asyncio.Queue:
+    def subscribe(self, symbol: str, rule: str, *, server: str | None = None) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue()
         self._closed = False
         self._subscribers.setdefault(symbol, set()).add(queue)
         self._rules[symbol] = rule
+        self._servers[symbol] = server
         if self._task is None or self._task.done():
             self._task = asyncio.ensure_future(self._poll())
         return queue
+
+    def refresh_rules(self) -> None:
+        """Hot-update active quote poller timezone rules after ``timezoneRule`` changes."""
+        for sym in list(self._rules):
+            eff = self.source._effective_rule(self._servers.get(sym))
+            if eff:
+                self._rules[sym] = eff
+        self._last_msc.clear()
 
     def unsubscribe(self, symbol: str, queue: asyncio.Queue) -> None:
         self._subscribed_queues.discard(queue)
@@ -700,6 +447,7 @@ class _Mt5QuotePoller:
             if not listeners:
                 self._subscribers.pop(symbol, None)
                 self._rules.pop(symbol, None)
+                self._servers.pop(symbol, None)
                 self._last_msc.pop(symbol, None)
         if not self._subscribers and self._task is not None and not self._task.done():
             self._task.cancel()
@@ -756,7 +504,7 @@ class _Mt5QuotePoller:
                 if self._last_msc.get(sym) == msc:
                     continue
                 self._last_msc[sym] = msc
-                rule = self._rules.get(sym, "ny17")
+                rule = self.source._effective_rule(self._servers.get(sym)) or self._rules.get(sym, "ny17")
                 ts_ns = int(server_to_utc_ns_array(np.asarray([msc], dtype=np.int64), rule)[0])
                 bid, ask = float(tick["bid"]), float(tick["ask"])
                 last_px = float(tick["last"]) if tick.get("last") else 0.0
@@ -792,6 +540,7 @@ class _Mt5QuotePoller:
                 queue.put_nowait(_CLOSED)
         self._subscribers.clear()
         self._rules.clear()
+        self._servers.clear()
         self._subscribed_queues.clear()
         self._last_msc.clear()
 
@@ -1030,19 +779,40 @@ class Mt5Source(Source):
         # SYMBOL_CHART_MODE_LAST == 1 (exchange instruments with real last trade price & volume)
         return int(raw.get("chartMode") or 0) == 1
 
+    def _explicitly_disallows_real_trades(self, server: str | None, symbol: str) -> bool:
+        """True only when cached spec explicitly declares a non-exchange chartMode (e.g. bid-only FX/CFD)."""
+        srv = server or self._state.get("server")
+        if not srv:
+            return False
+        doc = self._specs.get(srv) or self.cache.read(f"specs-{srv}")
+        if not doc:
+            return False
+        symbols = doc.get("symbols") or {}
+        raw = symbols.get(symbol)
+        if raw is None:
+            upper = symbol.upper()
+            raw = next((v for k, v in symbols.items() if k.upper() == upper), None)
+        if not raw or "chartMode" not in raw or raw["chartMode"] is None:
+            return False
+        return int(raw["chartMode"]) != 1
+
     async def describe(self, source_id: str) -> dict:
         server = self._state.get("server")
         markets = [f"mt5:{server}"] if server else ["mt5:*"]
         scope = {"markets": markets}
         maxbars = int(self._state.get("maxbars") or 100000)
         bar_rows = max(500, min(MT5_HISTORY_PAGE_BARS, maxbars - 100))
-        periods = [(tf, "2010-01-01", bar_rows) for tf in _TIMEFRAMES]
-        return coverage([
+        rule = self._effective_rule(server) or "ny17"
+        periods = mt5_periods_for_maxbars(maxbars, bar_rows, rule)
+        rows = [
             row(scope, "listings"),
             row(scope, "bars", periods, live="realtime", live_periods=list(_TIMEFRAMES), price_bases=["last"]),
-            row(scope, "quotes", live="realtime"),
-            row(scope, "trades", [("1m", "2020-01-01", 100000)], live="realtime"),
-        ], concurrency=1, rpm=None)
+            row(scope, "quotes", [("1m", "2020-01-01", 100000)], live="realtime"),
+        ]
+        specs = self.cached_specs(server) if server else None
+        if mt5_server_has_real_trades(specs):
+            rows.append(row(scope, "trades", [("1m", "2020-01-01", 100000)], live="realtime"))
+        return coverage(rows, concurrency=1, rpm=None)
 
     async def _on_connected(self, server: str, *, wait_catalog: bool = False) -> None:
         """Refresh coverage, clear stale ``mt5:*`` catalog failure, and load broker listings."""
@@ -1207,6 +977,9 @@ class Mt5Source(Source):
         }
         self._specs[server] = doc
         await in_worker(self.cache.write, f"specs-{server}", doc)
+        entry = self.market.registry.entries.get("mt5") if hasattr(self.market, "registry") else None
+        if entry is not None:
+            entry.coverage = await self.describe("mt5")
 
         market_key = f"mt5:{server}"
         calendar_id = market_key
@@ -1243,9 +1016,17 @@ class Mt5Source(Source):
         if kind == "quotes":
             return await self._ticks_history(path, native, rule, start, end)
         if kind == "trades":
+            if self._explicitly_disallows_real_trades(server, native):
+                raise MarketError(
+                    "unsupported",
+                    t("MetaTrader 5 symbol {symbol} has no real exchange trade ticks", symbol=native),
+                    source_id=self.id,
+                )
             return await self._trades_history(path, native, rule, start, end)
         if kind != "bars":
             raise MarketError("unsupported", t("MetaTrader 5 does not provide {kind}", kind=kind), source_id=self.id)
+        if price_basis != "last":
+            raise MarketError("unsupported", t("MetaTrader 5 only provides last price bars"), source_id=self.id)
 
         tf = timeframe or "1m"
         step = timeframe_nanoseconds(tf)
@@ -1424,8 +1205,8 @@ class Mt5Source(Source):
             }
         return out
 
-    async def _live_quotes(self, native: str, rule: str):
-        queue = self._quote_poller.subscribe(native, rule)
+    async def _live_quotes(self, native: str, rule: str, *, server: str | None = None):
+        queue = self._quote_poller.subscribe(native, rule, server=server)
         try:
             while True:
                 event = await queue.get()
@@ -1444,11 +1225,18 @@ class Mt5Source(Source):
         if kind == "quotes":
             server = await self._ensure_session(path)
             rule = await self._ensure_timezone(path, server)
-            async for event in self._live_quotes(native, rule):
+            async for event in self._live_quotes(native, rule, server=server):
                 yield event
             return
         info = await self._connect()
         server = info["account"]["server"] or self._state.get("server") or "MetaTrader5"
+        if kind == "trades":
+            if self._explicitly_disallows_real_trades(server, native):
+                raise MarketError(
+                    "unsupported",
+                    t("MetaTrader 5 symbol {symbol} has no real exchange trade ticks", symbol=native),
+                    source_id=self.id,
+                )
         rule = await self._ensure_timezone(path, server)
         tf = timeframe or "1m"
         step = timeframe_nanoseconds(tf) if kind == "bars" else 60 * NS
@@ -1465,8 +1253,10 @@ class Mt5Source(Source):
         last_msc_counts: Counter[tuple[float, float, int]] = Counter()
         last_msc_emitted = 0
         current_open: int | None = None
-        last_bar_sig: tuple[int, float, float, float, float, float] | None = None
+        last_bar_sig: tuple[Any, ...] | None = None
         while True:
+            # Hot-reload timezoneRule so changing broker timezone updates live streams immediately.
+            rule = self._effective_rule(server) or rule
             try:
                 if kind == "trades":
                     res = await self.worker.call("ticks_from", path=path, symbol=native, from_msc=last_trade_msc)
@@ -1484,8 +1274,11 @@ class Mt5Source(Source):
                     yield {"type": "gap", "problem": _disconnected_error().problem()}
                 await asyncio.sleep(min(2.0, max(self.poll_seconds * 10, 0.02)))
                 continue
+            rule = self._effective_rule(server) or rule
+            just_reconnected = False
             if degraded:
                 degraded = False
+                just_reconnected = True
                 yield {"type": "subscribed", "mode": "live"}
 
             if kind == "trades":
@@ -1548,7 +1341,7 @@ class Mt5Source(Source):
                     vols = np.where(real_vol > 0, real_vol, tick_vol)
 
                     def _bar_dict(idx: int) -> dict[str, Any]:
-                        return {
+                        out: dict[str, Any] = {
                             "time": int(times[idx]),
                             "close_time": int(closes[idx]),
                             "open": float(arr[idx, 1]),
@@ -1557,22 +1350,33 @@ class Mt5Source(Source):
                             "close": float(arr[idx, 4]),
                             "volume": float(vols[idx]),
                         }
+                        if arr.shape[1] > 7:
+                            out["spread"] = float(arr[idx, 7])
+                        return out
 
                     latest_open = int(times[-1])
+                    if current_open is None and len(times) >= 2:
+                        # Emit the immediately preceding finalized bar on initial poll so starting right
+                        # on a bar rollover never drops that bar (Upstream deduplicates if already stored).
+                        yield {"type": "bar", "row": _bar_dict(-2), "closed": True}
                     poll_kind, closed_idx = bar_gaps.classify_mt5_poll(current_open, times)
                     if poll_kind == "closed" and closed_idx is not None:
                         # Emit finalized previous bar with authoritative MT5 tick/real volume.
                         yield {"type": "bar", "row": _bar_dict(closed_idx), "closed": True}
                     elif poll_kind == "gap":
-                        # Sleep/stall/sync lag skipped past current_open: let Upstream.catch_up backfill
-                        # the skipped closed bars before advancing current_open.
-                        yield {"type": "gap", "problem": None}
-                        yield {"type": "subscribed", "mode": "live"}
+                        # Avoid emitting a duplicate gap+subscribed on the same poll that just reconnected
+                        # (which already emitted subscribed -> catch_up).
+                        if not just_reconnected:
+                            yield {"type": "gap", "problem": None}
+                            yield {"type": "subscribed", "mode": "live"}
                         if closed_idx is not None:
                             yield {"type": "bar", "row": _bar_dict(closed_idx), "closed": True}
                     current_open = latest_open
                     latest = _bar_dict(-1)
-                    sig = (latest["time"], latest["open"], latest["high"], latest["low"], latest["close"], latest["volume"])
+                    sig = (
+                        latest["time"], latest["open"], latest["high"], latest["low"],
+                        latest["close"], latest["volume"], latest.get("spread"),
+                    )
                     if sig != last_bar_sig:
                         last_bar_sig = sig
                         yield {"type": "bar", "row": latest, "closed": False}
@@ -1583,6 +1387,10 @@ class Mt5Source(Source):
         if "timezoneRule" in values:
             self._tz_failed_servers.clear()
             self._restore_cached_calendar()
+            self._quote_poller.refresh_rules()
+            entry = self.market.registry.entries.get("mt5") if hasattr(self.market, "registry") else None
+            if entry is not None:
+                entry.coverage = await self.describe("mt5")
         if "terminalPath" in values and values["terminalPath"]:
             self._tz_failed_servers.clear()
             self._connected_path = None

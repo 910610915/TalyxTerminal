@@ -68,6 +68,8 @@ class AlpacaSource(MeteredSource):
                       archive: tuple[str, int] | None = None) -> History:
         if kind != "bars" or timeframe not in _TIMEFRAME:
             raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
+        if price_basis != "last":
+            raise MarketError("unsupported", t("{Source} only provides last price bars", Source=self.descriptor["name"]), source_id=self.id)
         first = int(calendars.local_midnight("XNYS", np.asarray([np.datetime64(FIRST, "D")]))[0])
         stop = min(end, now_ns() - DELAY)
         begin = max(start, first)

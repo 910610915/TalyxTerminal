@@ -202,17 +202,19 @@ def test_v5_to_v6_upgrade_migrates_chart_watchlists_and_screens_idempotently(tmp
 
         wl_map = market.watchlists.copy_workspace("ws1", "ws2")
         sc_map = market.screens.copy_workspace("ws1", "ws2", wl_map)
-        assert len(wl_map) == 2 and len(sc_map) == 2
+        # Global watchlists are shared (never duplicated on copy_workspace); copied screens keep the same watchlistId.
+        assert wl_map == {} and len(sc_map) == 2
         ws2_screens = {s["name"]: s for s in market.screens.all("ws2")}
-        assert ws2_screens["RSI Oversold"]["scope"]["watchlistId"] == wl_map["wl-legacy001"]
+        assert ws2_screens["RSI Oversold"]["scope"]["watchlistId"] == "wl-legacy001"
 
         preview = [*market.watchlists.delete_workspace("ws2", preview=True), *market.screens.delete_workspace("ws2", preview=True)]
-        assert any("My Old List" in line for line in preview)
+        assert not any("My Old List" in line for line in preview)
         assert any("RSI Oversold" in line for line in preview)
         market.watchlists.delete_workspace("ws2", preview=False)
         market.screens.delete_workspace("ws2", preview=False)
         market.workspace_store.clear_workspace("ws2")
-        assert market.watchlists.all("ws2") == [] and market.screens.all("ws2") == []
+        # Deleting a workspace removes its screens ONLY; global watchlists stay intact.
+        assert len(market.watchlists.all()) == 2 and market.screens.all("ws2") == []
 
         chart_store.close()
         await market.watchlists.close()

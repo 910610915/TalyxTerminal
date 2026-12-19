@@ -705,12 +705,23 @@ async def post_import(ctx, context: PostImportContext) -> PostImportReportPart:
 
             id_map, align_warnings = _align_identities_sync(exported_path, instruments)
             if workspace_path.is_file():
+                from .watchlists import merge_stored_watchlists_to_global
+
                 if running is not None:
                     ws_store = running.workspace_store
                 else:
                     created_workspace = WorkspaceStore(workspace_path)
                     ws_store = created_workspace
                 _remap_workspace_store_sync(ws_store, id_map, identity)
+                # Idempotently promote legacy v6 per-workspace watchlists to global (no-op for v7 backups).
+                merge_stored_watchlists_to_global(ws_store)
+            series_dir = data_dir / "series"
+            if series_dir.is_dir():
+                from .microstructure_parts.daily_store import migrate_monthly_to_daily
+                from .store import SeriesStore
+
+                series_store = running.store if running is not None else SeriesStore(data_dir)
+                migrate_monthly_to_daily(series_store)
             if exported_path.is_file():
                 with contextlib.suppress(OSError):
                     exported_path.unlink(missing_ok=True)

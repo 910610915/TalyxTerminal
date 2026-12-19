@@ -218,3 +218,58 @@ def test_close_workspace_delivers_closed_event_and_flushes_module_endpoints(tmp_
         await asyncio.wait_for(consumer, timeout=2.0)
 
     asyncio.run(scenario())
+
+
+def test_workspace_reorder_persists_preserves_unlisted_and_notifies_windows(tmp_path):
+    """Reordering open workspaces updates order, preserves unlisted open items, persists across reload,
+    and notifies workspace.windows subscribers via publish(None)."""
+
+    async def scenario():
+        host = Host(
+            HostConfig(
+                data_dir=tmp_path / "data",
+                user_dir=tmp_path / "user",
+                official_root=tmp_path / "modules",
+                secrets_store=MemorySecrets(),
+                only=set(),
+            )
+        )
+        ws1 = await host.workspaces.open({"name": "Alpha"})
+        ws2 = await host.workspaces.open({"name": "Beta"})
+        ws3 = await host.workspaces.open({"name": "Gamma"})
+        id1, id2, id3 = ws1["workspaceId"], ws2["workspaceId"], ws3["workspaceId"]
+
+        snapshots: list[list[str]] = []
+
+        async def watch_windows():
+            async for item in host.workspaces.windows():
+                snapshots.append([entry["workspaceId"] for entry in item["workspaces"]])
+                if len(snapshots) >= 2:
+                    break
+
+        watcher = asyncio.create_task(watch_windows())
+        await asyncio.sleep(0)
+        assert snapshots == [[id1, id2, id3]]
+
+        # Reorder via public platform.workspace.reorder (omit id2 and include duplicate/unknown to verify safety)
+        caller = {"origin": "user", "module": None, "workspaceId": None}
+        reordered = await host.internal.call(
+            caller,
+            "platform.workspace.reorder",
+            {"workspaceIds": [id3, id1, id3, "nonexistent-ws"]},
+        )
+        assert [item["workspaceId"] for item in reordered] == [id3, id1, id2]
+
+        # Multi-window stream receives updated order
+        await asyncio.wait_for(watcher, timeout=2.0)
+        assert snapshots[-1] == [id3, id1, id2]
+
+        # Reloading Workspaces from disk preserves the persisted order
+        reloaded = Workspaces(
+            host.config.data_dir / "platform",
+            host.config.user_dir / "workspaces",
+            (host.config.data_dir,),
+        )
+        assert [item["workspaceId"] for item in reloaded.list_open()] == [id3, id1, id2]
+
+    asyncio.run(scenario())

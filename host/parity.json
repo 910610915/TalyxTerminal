@@ -18,6 +18,7 @@
   "platform.signals.configure": {"userOnly":"External signal channel configuration generates, rotates, or stores inbound webhook secrets and outbound credentials; only the user may manage channels in Settings."},
   "platform.signals.simulate": {"userOnly":"Sending a simulated external signal writes a real channel record and triggers subscribed charts and active bots; only the user may invoke it from Settings."},
   "platform.workspace.register_shell": {"userOnly":"Registers a workspace window shell's local panel control channel so the platform can forward panel operations to the mounted frontend window."},
+  "platform.workspace.reorder": {"userOnly":"Reorders and persists workspace tabs in the top bar; a UI layout interaction not exposed to AI."},
   "platform.workspace.rollback_save": {"userOnly":"Atomically rolls back a workspace snapshot when a module fails to persist during two-phase save; not exposed to AI."},
   "platform.workspace.set_folder": {"userOnly":"The user binds a workspace to a local folder and sets its file access scope."},
   "platform.workspace.shown": {"userOnly":"Only the window knows which workspace the user has actually seen."}

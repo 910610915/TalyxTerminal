@@ -127,7 +127,7 @@ class MarketClient:
         return await self.ctx.call("market.read_source", input, workspace=workspace)
 
     async def read_watchlist(self, input: dict, *, workspace: str | None = None) -> Any:
-        """view=list: watchlists in this workspace with section counts. view=one: one watchlist's members with Returns the result."""
+        """view=list: global watchlists shared across workspaces with section counts. view=one: one watchlist's Returns the result."""
         return await self.ctx.call("market.read_watchlist", input, workspace=workspace)
 
     async def scan_import(self, input: dict, *, workspace: str | None = None) -> Any:

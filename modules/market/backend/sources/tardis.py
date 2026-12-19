@@ -314,12 +314,38 @@ class TardisSource(Source):
     secret_settings = ("apiKey",)
 
     async def describe(self, source_id: str) -> dict:
-        venues = sorted({v for (v, _m, _o) in TARDIS_EXCHANGES})
-        scope = {"venues": venues}
-        return coverage([
-            row(scope, "trades", [("1m", "2019-04-01", 100000)]),
-            row(scope, "order_book", [("1m", "2019-04-01", 1440)]),
-        ], concurrency=2, rpm=None, plan="Full" if self.key_configured else "1st of month free")
+        by_types: dict[tuple[str, ...], list[str]] = {}
+        venue_types: dict[str, set[str]] = {}
+        for venue, mtype, _orient in TARDIS_EXCHANGES:
+            venue_types.setdefault(venue, set()).add(mtype)
+        for venue, types in sorted(venue_types.items()):
+            by_types.setdefault(tuple(sorted(types)), []).append(venue)
+        rows: list[dict] = []
+        for mtypes, venues in sorted(by_types.items()):
+            scope = {"venues": venues, "marketTypes": list(mtypes)}
+            rows.append(row(scope, "trades", [("1m", "2019-04-01", 100000)]))
+            rows.append(row(scope, "order_book", [("1m", "2019-04-01", 1440)]))
+        return coverage(
+            rows,
+            concurrency=2,
+            rpm=None,
+            plan="Full" if self.key_configured else "1st of month free (API key required for other dates)",
+        )
+
+    def note(self, source_id: str, kind: str) -> str | None:
+        if not self.key_configured:
+            return t("Without an API key, Tardis.dev only serves the 1st day of each month; other dates require a Tardis API key (HTTP 402).")
+        return None
+
+    def estimate_hint(self, start: int, end: int) -> str | None:
+        """Warn callers during estimation when an unkeyed Tardis request spans non-1st-of-month dates."""
+        if self.key_configured or end <= start:
+            return None
+        day = datetime.fromtimestamp(max(start, 0) // NS, UTC).date()
+        end_day = datetime.fromtimestamp(max(end - 1, 0) // NS, UTC).date()
+        if day != end_day or day.day != 1:
+            return self.note(self.id, "trades")
+        return None
 
     async def probe(self, source_id: str) -> dict[str, Any]:
         """Connectivity check via streaming GET (NEVER HEAD, which Tardis CDN rejects with 404)."""

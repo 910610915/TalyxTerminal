@@ -41,12 +41,12 @@ export function buildRemoveWatchlistItemOp(
   };
 }
 
-/** Build the delete-watchlist confirmation prompt explicitly showing name and instrument count (User Rule 2). */
+/** Build the delete-watchlist confirmation prompt explicitly showing name, instrument count, and global cross-workspace impact. */
 export function formatDeleteWatchlistConfirm(name: string, count: number): string {
   if (count === 1) {
-    return t("Delete \"{name}\" (1 instrument)? This removes the watchlist and cannot be undone.", { name });
+    return t("Delete \"{name}\" (1 instrument)? This watchlist is shared across all workspaces; deleting it will also affect linked alerts and cannot be undone.", { name });
   }
-  return t("Delete \"{name}\" ({count} instruments)? This removes the watchlist and cannot be undone.", { name, count });
+  return t("Delete \"{name}\" ({count} instruments)? This watchlist is shared across all workspaces; deleting it will also affect linked alerts and cannot be undone.", { name, count });
 }
 
 /** Resolve watchlist row display labels, preventing duplicate "BTCUSDT BTCUSDT" when name matches code. */

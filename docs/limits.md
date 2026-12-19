@@ -50,7 +50,7 @@ Stock price coverage also varies by source.
 
 - **The first fetch takes time.** Data not yet on your machine is fetched page by page, within each source's page size and rate limits. After that it is read locally.
 - **Real-time quotas.** Instruments beyond a source's free real-time quota are shown as delayed.
-- **Limited or unavailable microstructure data.** Hong Kong equities do not provide Volume Footprint or Liquidity Heatmap in v0.3.0 (China A shares also do not provide Liquidity Heatmap). Aside from Gate's free full-depth order-book history, free historical order-book data comes from manually starting 1-minute live recording in Market (or connecting a paid source such as Tardis or Databento). Liquidation records and option implied-volatility / Greeks series still have no free source, so indicators that need them are not available yet.
+- **Limited or unavailable microstructure data.** Hong Kong equities do not provide Volume Footprint or Liquidity Heatmap (China A shares also do not provide Liquidity Heatmap). Aside from Gate's free full-depth order-book history, free historical order-book data comes from manually starting live recording in Market (or connecting a paid source such as Tardis or Databento). Liquidation records and option implied-volatility / Greeks series still have no free source, so indicators that need them are not available yet.
 
 ## Other
 

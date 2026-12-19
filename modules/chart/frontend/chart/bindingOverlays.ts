@@ -14,7 +14,7 @@ import {
   type EventBadgeHit,
 } from "../engine/eventMarksPrimitive";
 import { post } from "../api";
-import { chartEntry, focusChart, message, reportChartError } from "../store";
+import { chartEntry, effectiveCutoff, focusChart, message, reportChartError } from "../store";
 import type { ChartDocument } from "../wire";
 import { isDailyOrLonger } from "./timeframes";
 
@@ -36,13 +36,22 @@ export function computeEventQueryWindow(
   bars: { time: readonly number[]; closeTime: readonly number[] } | undefined,
   timeframe: string,
   nowMs = Date.now(),
+  cutoffMs: number | null = null,
 ): EventQueryWindow {
   const daily = isDailyOrLonger(timeframe);
   const firstMs = bars?.time[0];
   const lastStart = bars?.time[bars.time.length - 1];
   const lastMs = bars?.closeTime[bars.closeTime.length - 1] ?? lastStart;
-  const futureHorizonMs = daily ? 30 * 86_400_000 : 7 * 86_400_000;
   const start = firstMs ? new Date(firstMs - 86_400_000).toISOString().slice(0, 10) : null;
+  if (cutoffMs !== null) {
+    // Replay mode: never query future events beyond the replay observation cutoff.
+    const end = new Date(cutoffMs).toISOString().slice(0, 10);
+    const macroStart = daily
+      ? new Date(Math.min(lastStart ?? cutoffMs, cutoffMs) - 86_400_000).toISOString().slice(0, 10)
+      : start;
+    return { daily, start, macroStart, end };
+  }
+  const futureHorizonMs = daily ? 30 * 86_400_000 : 7 * 86_400_000;
   const end = new Date(Math.max(lastMs ?? nowMs, nowMs) + futureHorizonMs).toISOString().slice(0, 10);
   const macroStart = daily
     ? new Date(Math.min(lastStart ?? nowMs, nowMs) - 86_400_000).toISOString().slice(0, 10)
@@ -105,7 +114,9 @@ export class BindingEventsManager {
       this.clearCallbacks();
       return;
     }
-    const bars = chartEntry(this.chartId)?.feed?.bars;
+    const entry = chartEntry(this.chartId);
+    const bars = entry?.feed?.bars;
+    const cutoffMs = effectiveCutoff(entry);
     if (bars?.time.length) {
       const inst = document.instrument;
       const { standing } = bucketEventsToBars(
@@ -117,7 +128,9 @@ export class BindingEventsManager {
           instrumentId: inst.instrumentId, symbol: inst.symbol, venueId: inst.venueId,
           assetClass: inst.assetClass, calendarId: inst.calendarId,
           base: inst.base, quote: inst.quote, currency: inst.currency,
-          lang: language(), timeframe: document.series.timeframe ?? "1d", future,
+          lang: language(), timeframe: document.series.timeframe ?? "1d",
+          future: cutoffMs !== null ? null : future,
+          cutoffMs,
         },
       );
       this.primitive.setEvents(standing);
@@ -152,8 +165,10 @@ export class BindingEventsManager {
   }
 
   private async loadEvents(document: ChartDocument): Promise<void> {
-    const bars = chartEntry(this.chartId)?.feed.bars;
-    const { daily, start, macroStart, end } = computeEventQueryWindow(bars, document.series.timeframe ?? "1d");
+    const entry = chartEntry(this.chartId);
+    const bars = entry?.feed.bars;
+    const cutoffMs = effectiveCutoff(entry);
+    const { daily, start, macroStart, end } = computeEventQueryWindow(bars, document.series.timeframe ?? "1d", Date.now(), cutoffMs);
     const evCfg = document.display.events;
     const wantCorp = evCfg?.corporate !== false;
     const wantEarn = evCfg?.earnings !== false;
@@ -257,16 +272,18 @@ export class BindingResearchManager {
 
   sync(view: ChartView, document: ChartDocument, force = false): void {
     const visible = this.visibleLayers(document);
-    const bars = chartEntry(this.chartId).feed.bars;
-    const key = JSON.stringify([this.researchRequest, bars.time.length, view.side, this.snapshots.size]);
+    const entry = chartEntry(this.chartId);
+    const bars = entry.feed.bars;
+    const cutoffMs = effectiveCutoff(entry);
+    const key = JSON.stringify([this.researchRequest, bars.time.length, view.side, this.snapshots.size, cutoffMs]);
     if (!force && key === this.researchDrawn) return;
     this.clearRendered();
     this.researchDrawn = key;
     const loaded = visible.flatMap(item => (this.snapshots.has(item.version) ? [this.snapshots.get(item.version)!] : []));
-    if (loaded.length && chartEntry(this.chartId).feed.completeWindow) {
+    if (loaded.length && entry.feed.completeWindow) {
       this.clearResearch = drawResearch(
         view, loaded, layerPanes(document.panes, visible),
-        bars.time, bars.closeTime, chartColorsWith(document.display.appearance), document.display.tradeMarkers,
+        bars.time, bars.closeTime, chartColorsWith(document.display.appearance), document.display.tradeMarkers, cutoffMs,
       );
     }
   }

@@ -153,13 +153,24 @@
   -webkit-mask-image: linear-gradient(90deg, transparent, #000 var(--tx-space-8), #000 calc(100% - var(--tx-space-8)), transparent);
   mask-image: linear-gradient(90deg, transparent, #000 var(--tx-space-8), #000 calc(100% - var(--tx-space-8)), transparent);
 }
-.talyx-ws-track { display: flex; gap: var(--tx-space-half); flex: none; transition: transform var(--tx-fast) var(--tx-ease); }
+.talyx-ws-track { position: relative; display: flex; gap: var(--tx-space-half); flex: none; transition: transform var(--tx-fast) var(--tx-ease); }
 .tx-seg.talyx-ws-row button.talyx-ws-tab {
   display: inline-flex;
   align-items: center;
   gap: var(--tx-space-1-half);
   flex: none;
   max-width: var(--talyx-ws-tab-max);
+  transition: transform var(--tx-fast) var(--tx-ease);
+}
+.tx-seg.talyx-ws-row[data-dragging-tabs="true"],
+.tx-seg.talyx-ws-row[data-dragging-tabs="true"] button.talyx-ws-tab { cursor: grabbing; }
+.tx-seg.talyx-ws-row[data-dragging-tabs="true"] button.talyx-ws-tab:not([data-dragging="true"]) {
+  will-change: transform;
+}
+.tx-seg.talyx-ws-row button.talyx-ws-tab[data-dragging="true"] {
+  z-index: 3;
+  will-change: transform;
+  box-shadow: 0 0 0 var(--tx-hairline) var(--tx-ember-30), 0 var(--tx-space-1) var(--tx-space-3) var(--tx-black-40);
 }
 .talyx-ws-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .talyx-ws-caret { flex: none; width: var(--tx-size-sm); height: var(--tx-size-sm); margin-right: calc(-1 * var(--tx-space-1)); color: var(--tx-text-3); }
@@ -246,7 +257,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .talyx-ws-mark[data-status="running"] { animation-duration: calc(var(--tx-spin-time) * 3); }
-  .talyx-ws-track { transition: none; }
+  .talyx-ws-track,
+  .tx-seg.talyx-ws-row button.talyx-ws-tab { transition: none; }
 }
 
 /* A newer TALYX is out: a quiet capsule beside Settings, orange text because it is the user's to act on. */

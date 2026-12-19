@@ -229,7 +229,7 @@ export function FavoriteTools({ panelId }: { panelId: string }) {
         <TxTooltip label={overlayTool(tool).label}>
           <TxButton variant="tool" size="sm" aria-pressed={armed === tool} aria-label={overlayTool(tool).label}
             onPointerDown={event => startReorder(event, tool)}
-            onClick={() => { if (suppressClick.current) { suppressClick.current = false; return; } setUi(panelId, { tool }); }}>
+            onClick={() => { if (suppressClick.current) { suppressClick.current = false; return; } setUi(panelId, { tool: armed === tool ? null : tool }); }}>
             <DrawingToolGlyph type={tool} />
           </TxButton>
         </TxTooltip>

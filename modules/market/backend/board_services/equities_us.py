@@ -76,6 +76,8 @@ class UsEquitiesService:
             if len(parsed_all) < 50:
                 parsed_all.extend(await self._sp500_spark_fallback(parsed_all, is_closed, force=force))
             if parsed_all:
+                # Commit Nasdaq/fallback snapshot immediately so cold-start treemap is ready even if Yahoo overlay is slow.
+                self._store_us_snapshot(parsed_all)
                 await self._overlay_yahoo_spark(parsed_all, force=force)
                 self._store_us_snapshot(parsed_all)
             elif nasdaq_err is not None:
@@ -110,7 +112,7 @@ class UsEquitiesService:
                 b.us_nasdaq_screener_url,
                 params={"tableonly": "true", "limit": "25", "download": "true"},
                 headers=NASDAQ_HEADERS,
-                timeout=10.0,
+                timeout=8.0,
             )
             return ((payload or {}).get("data") or {}).get("rows") or [], None
         except (MarketError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
@@ -232,7 +234,9 @@ class UsEquitiesService:
             return None
         best_shares: tuple[int, float] | None = None
         for fr in fin_doc["rows"]:
-            if str(fr.get("metric") or "").lower() not in _SHARES_METRICS:
+            raw_met = str(fr.get("metric") or "").strip().lower()
+            local_met = raw_met.partition(":")[2] if ":" in raw_met else raw_met
+            if local_met not in _SHARES_METRICS:
                 continue
             sv = _opt_float(fr.get("value"))
             if sv is None or sv <= 0:

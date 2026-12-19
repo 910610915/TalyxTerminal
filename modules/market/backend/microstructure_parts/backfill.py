@@ -172,7 +172,7 @@ async def _apply_history_step(
 
 
 async def _run_backfill_unit(ctx: _BackfillContext, unit: Unit) -> bool:
-    if unit.retry_at is not None:
+    if unit.none or unit.retry_at is not None:
         return False
     is_rest = unit.archive is None
     if is_rest and ctx.skip_today_rest and unit.end > ctx.today_utc_start:
@@ -283,7 +283,7 @@ async def ensure_footprint_trades(
     skip_adjacent_rest_before: int | None = None
     for unit in reversed(units):
         if ctx.completed >= max_units or asyncio.get_running_loop().time() >= deadline:
-            if unit.retry_at is None:
+            if not unit.none and unit.retry_at is None:
                 ctx.mark_incomplete(unit.start, unit.end)
             continue
         if unit.archive is None and skip_adjacent_rest_before is not None and unit.end == skip_adjacent_rest_before:

@@ -168,6 +168,8 @@ class FugleSource(MeteredSource):
                   kind=kind, timeframe=timeframe),
                 source_id=self.id,
             )
+        if price_basis != "last":
+            raise MarketError("unsupported", t("{Source} only provides last price bars", Source=self.descriptor["name"]), source_id=self.id)
         stop = min(end, now_ns())
         if stop <= start:
             return empty_history("source_has_none")

@@ -675,6 +675,7 @@ class OutboundManager:
         data_lines: list[str] = []
         data_bytes = 0
         oversized = False
+        event_type: str | None = None
         event_id: str | None = None
         has_id = False
         buffer = bytearray()
@@ -683,10 +684,14 @@ class OutboundManager:
         received_any = False
 
         async def _dispatch() -> None:
-            nonlocal data_lines, data_bytes, oversized, event_id, has_id, received_any
+            nonlocal data_lines, data_bytes, oversized, event_type, event_id, has_id, received_any
             current_id = event_id if has_id else None
             pending_id = event_id if (has_id and event_id is not None) else None
-            if oversized:
+            is_heartbeat = (event_type or "").strip().lower() == "heartbeat"
+            if is_heartbeat:
+                if on_healthy is not None:
+                    on_healthy()
+            elif oversized:
                 await self._emit_state(
                     channel_id,
                     "connected",
@@ -706,10 +711,11 @@ class OutboundManager:
             data_lines = []
             data_bytes = 0
             oversized = False
+            event_type = None
             has_id = False
 
         def _process_line(raw_line: bytes) -> bool:
-            nonlocal data_bytes, oversized, event_id, has_id
+            nonlocal data_bytes, oversized, event_type, event_id, has_id
             line = raw_line.decode("utf-8", "replace")
             if line == "":
                 return True
@@ -725,6 +731,8 @@ class OutboundManager:
                 elif not oversized:
                     data_lines.append(value)
                     data_bytes += encoded_len
+            elif field == "event":
+                event_type = value
             elif field == "id":
                 if "\x00" not in value:
                     event_id = value

@@ -105,12 +105,15 @@ class Monitor:
 
     def lists(self):
         result = []
-        with self.store._lock:
-            rows = self.store.db.execute("SELECT name, sections FROM watchlists ORDER BY rowid").fetchall()
-        for name, sections in rows:
-            symbols = list(dict.fromkeys(member["instrument"]["symbol"] for section in json.loads(sections)
-                                        for member in section["members"] if member["instrument"].get("venueId") == "CN"
-                                        and member["instrument"].get("assetClass") == "equity"))
+        for row in self.store.list_watchlists():
+            name = row["name"]
+            symbols = list(dict.fromkeys(
+                instrument["symbol"]
+                for section in row["sections"]
+                for member in section["members"]
+                if (instrument := member["instrument"]).get("venueId") == "CN"
+                and instrument.get("assetClass") == "equity"
+            ))
             if symbols and {"name": name, "symbols": symbols} not in result:
                 result.append({"name": name, "symbols": symbols})
         return {"lists": result}

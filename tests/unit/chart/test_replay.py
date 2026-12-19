@@ -97,10 +97,11 @@ def test_heikin_ashi_replay_projects_bar_by_bar_like_the_whole_window(tmp_path):
                 columns[name][splice["start"]:] = splice[name]
         for name in columns:
             assert columns[name] == whole[name][:420], name
-        # Another chart type ends the replay.
+        # Switching chart type on the same instrument keeps replay active at the same position.
         await app.commit("w1", commit(chart_id, 2, {"type": "chart_type.set", "chartType": "candles"}))
-        assert await reader.until(lambda item: item["type"] == "replay" and not item["active"]) == {
-            "type": "replay", "active": False, "at": None, "end": False}
-        assert not (await reader.until(lambda item: item["type"] == "bars"))["replay"]
+        kept_bars = await reader.until(lambda item: item["type"] == "bars" and item["op"] == "replace" and item["replay"])
+        assert kept_bars["time"][-1] == whole["time"][419]
+        kept_replay = await reader.until(lambda item: item["type"] == "replay" and item["active"])
+        assert kept_replay == {"type": "replay", "active": True, "at": whole["time"][419], "end": False}
         await app.close()
     asyncio.run(main())

@@ -166,11 +166,22 @@ export class FootprintPrimitive implements ISeriesPrimitive<number> {
     let added = false;
     let anchor: number | undefined;
     const chunkStep = priceStep && priceStep > 0 ? priceStep : this.priceStep;
+    const strictTrades = this.settings.mode === "trades";
     for (const bar of bars) {
       anchor = bar.time;
       const existing = this.bars.get(bar.time);
-      if (existing && this.liveBarTimes.has(bar.time) && existing.volume >= bar.volume) {
+      const existingInferred = existing?.sideKind === "inferred";
+      const incomingReal = bar.sideKind === "exchange";
+      if (
+        existing
+        && this.liveBarTimes.has(bar.time)
+        && existing.volume >= bar.volume
+        && !(existingInferred && (incomingReal || strictTrades))
+      ) {
         continue;
+      }
+      if (existingInferred && (incomingReal || strictTrades)) {
+        this.liveBarTimes.delete(bar.time);
       }
       if (!existing) added = true;
       else this.aggCache.delete(existing);
@@ -188,6 +199,26 @@ export class FootprintPrimitive implements ISeriesPrimitive<number> {
       this.aggCache.clear();
     }
     this.request();
+  }
+
+  /** Drop all cached footprint bars strictly after `cutoffMs` (replay time boundary). */
+  truncateAfter(cutoffMs: number): void {
+    let changed = false;
+    for (const t of this.barTimes) {
+      if (t > cutoffMs) {
+        const bar = this.bars.get(t);
+        if (bar) this.aggCache.delete(bar);
+        this.bars.delete(t);
+        this.barSteps.delete(t);
+        this.liveBarTimes.delete(t);
+        this.renderableTimes.delete(t);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.barTimes = this.barTimes.filter(t => t <= cutoffMs);
+      this.request();
+    }
   }
 
   upsertBar(bar: FootprintBarData, priceStep?: number): void {

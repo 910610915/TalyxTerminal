@@ -183,6 +183,6 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
       <RightRail ctx={ctx} panelId={panelId} />
     </div>
     <Overlays ctx={ctx} panelId={panelId} />
-    {menu && <ChartMenu ctx={ctx} panelId={panelId} at={menu} onClose={() => setMenu(null)} view={chartId => bindings.get(chartId)?.view ?? null} />}
+    <ChartMenu open={Boolean(menu)} ctx={ctx} panelId={panelId} at={menu} onClose={() => setMenu(null)} view={chartId => bindings.get(chartId)?.view ?? null} />
   </div>;
 }

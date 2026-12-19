@@ -105,8 +105,9 @@ export function UsPage({ keys, go, start, refreshNonce = 0, onSelectScreen, onSe
   const mapGroups = data?.mapGroups ?? [];
   const earnings = data?.earnings ?? [];
   const errorsMap = data?.errors ?? {};
-  const leftErr = loadErr || errorsMap.us_breadth || null;
-  const mapErr = errorsMap.us_top || null;
+  const hasLeftData = benchmarks.length > 0 || breadth.total > 0;
+  const leftErr = !hasLeftData ? (loadErr || errorsMap.us_breadth || null) : null;
+  const mapErr = mapGroups.length === 0 ? (errorsMap.us_top || null) : null;
   const head: [string, boolean?][] = [[t("Ticker")], [t("Last"), true], [t("Chg %"), true], [t("Turnover"), true]];
 
   const saveBenchmarks = async (items: BoardInstrument[]) => {

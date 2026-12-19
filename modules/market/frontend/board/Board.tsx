@@ -245,7 +245,10 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
 
   useLayoutEffect(() => {
     const element = root.current!;
-    const measure = () => setWidth(element.clientWidth);
+    const measure = () => {
+      const next = element.clientWidth;
+      if (next > 0) setWidth(next);
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(element);
@@ -320,7 +323,7 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
     else if (market === "crypto") content = <CryptoPage keys={keys} go={go} start={begin} onSelectScreen={openSelectedScreen} onSelectWatchlist={id => { setSelectedWatchlistId(id); go({ area: "watchlists" }); }} />;
     else if (page === "sectors") content = <CnSectors keys={keys} go={go} />;
     else if (page === "dragon-tiger") content = <CnLhb keys={keys} />;
-    else content = <Overview start={begin} keys={keys} go={go} sourceFailed={sourceFailed} onSelectScreen={openSelectedScreen} onSelectWatchlist={id => { setSelectedWatchlistId(id); go({ area: "watchlists" }); }} />;
+    else content = <Overview start={begin} keys={keys} go={go} onSelectScreen={openSelectedScreen} onSelectWatchlist={id => { setSelectedWatchlistId(id); go({ area: "watchlists" }); }} />;
   }
 
   const shown = useRef("");

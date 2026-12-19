@@ -13,13 +13,14 @@ import json
 import logging
 from bisect import bisect_right
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import mark, t
 
+from . import bars as wire_bars
 from .feeds import Feed, ProjectedFeed
 from .orderflow_alerts import (
     ALERT_CONDITION,
@@ -100,6 +101,27 @@ def _day_key(ms: int, tz_name: str) -> str:
     except ZoneInfoNotFoundError:
         tz = UTC
     return datetime.fromtimestamp(ms / 1000, tz).strftime("%Y-%m-%d")
+
+
+def _session_key(
+    ms: int,
+    tz_name: str,
+    calendar_id: str | None = None,
+    asset_class: str | None = None,
+) -> str:
+    """Session date key for CVD daily reset.
+
+    FX 24/5 (``FX_24_5`` / forex / spot metals) rolls its trading day at 17:00 America/New_York
+    rather than UTC 00:00, so shifting NY wall-clock time forward by 7 hours aligns the reset boundary
+    with 17:00 NY (automatically tracking US DST).
+    """
+    if calendar_id == "FX_24_5" or (not calendar_id and asset_class in ("fx", "precious_metal")):
+        try:
+            ny = ZoneInfo("America/New_York")
+        except ZoneInfoNotFoundError:
+            ny = UTC
+        return (datetime.fromtimestamp(ms / 1000, ny) + timedelta(hours=7)).strftime("%Y-%m-%d")
+    return _day_key(ms, tz_name)
 
 
 def _safe_color(value: object, fallback: str) -> str:
@@ -442,7 +464,7 @@ class NativeInstance:
         hub = getattr(self.raw, "hub", None)
         market = getattr(hub, "market", None)
         client = getattr(market, "client", None)
-        if client is None or not hasattr(client, "read_data"):
+        if client is None or not (hasattr(client, "read_series") or hasattr(client, "read_data")):
             return
         key = (align_times[missing_indices[0]], align_times[missing_indices[-1]], len(missing_indices), tf)
         if key == self._lower_tf_key:
@@ -452,13 +474,102 @@ class NativeInstance:
             self._lower_tf_task.cancel()
         close_times = list(self.feed.columns.get("closeTime") or ())
         self._lower_tf_task = asyncio.create_task(
-            self._fill_lower_tf_deltas(client, candidates, align_times, close_times, missing_indices),
+            self._fill_lower_tf_deltas(client, market, candidates, align_times, close_times, missing_indices),
             name=f"orderflow:ltf:{self.feed.key}",
         )
+
+    async def _fetch_ltf_via_series(
+        self,
+        client,
+        market,
+        instrument: dict,
+        lower_tf: str,
+        bounded_start_ms: int,
+        last_end_ms: int,
+        parent_times: list[int],
+        parent_closes: list[int],
+        parent_step: int,
+    ) -> dict[int, float] | None:
+        """Read lower-timeframe bars via ``market.read_series`` (columnar, no 18KB AI byte cap)."""
+        base_series = self.raw.series
+        sub_series = market.default_series(
+            instrument,
+            lower_tf,
+            adjustment=base_series.get("adjustment"),
+            session_scope=base_series.get("sessionScope"),
+            price_basis=base_series.get("priceBasis"),
+            import_id=base_series.get("importId"),
+        )
+        chunks: list[dict] = []
+        before_ms = last_end_ms
+        for _page_num in range(MAX_LTF_PAGES):
+            if self._closed or before_ms <= bounded_start_ms:
+                break
+            req = {
+                "instrumentId": instrument["instrumentId"],
+                "series": sub_series,
+                "start": str(bounded_start_ms * 1_000_000),
+                "before": str(before_ms * 1_000_000),
+                "limit": 10_000,
+                "fill": "none",
+            }
+            try:
+                page = await client.read_series(req)
+            except asyncio.CancelledError:
+                raise
+            except ContractError as exc:
+                LOG.debug("Lower-timeframe %s read_series unavailable for %s: %s", lower_tf, instrument["instrumentId"], exc.message)
+                return None
+            raw_cols = page.get("columns") if isinstance(page, dict) else None
+            if not raw_cols or not raw_cols.get("time"):
+                break
+            cols = await asyncio.to_thread(wire_bars.columns, raw_cols)
+            if not cols["time"]:
+                break
+            chunks.append(cols)
+            earliest = cols["time"][0]
+            if earliest <= bounded_start_ms or earliest >= before_ms or not page.get("hasMoreBefore"):
+                break
+            before_ms = earliest
+        if not chunks:
+            return {}
+        buckets: dict[int, float] = {}
+        prev_c: float | None = None
+        # Process oldest-to-newest so prev_c polarity fallback is strictly chronological.
+        for cols in reversed(chunks):
+            times = cols["time"]
+            opens = cols["open"]
+            closes = cols["close"]
+            vols = cols["volume"]
+            buys = cols.get("buyVolume")
+            sells = cols.get("sellVolume")
+            for idx, sub_ms in enumerate(times):
+                if sub_ms < bounded_start_ms or sub_ms >= last_end_ms:
+                    continue
+                pos = bisect_right(parent_times, sub_ms) - 1
+                if pos < 0:
+                    continue
+                p_open = parent_times[pos]
+                raw_close = parent_closes[pos] if pos < len(parent_closes) else None
+                p_close = raw_close if (raw_close is not None and raw_close > p_open) else p_open + parent_step
+                if sub_ms >= p_close:
+                    continue
+                b_val = buys[idx] if buys is not None and idx < len(buys) else None
+                s_val = sells[idx] if sells is not None and idx < len(sells) else None
+                if b_val is not None and s_val is not None:
+                    sub_delta: float | None = float(b_val) - float(s_val)
+                else:
+                    sub_delta = _bar_polarity_delta(opens[idx], closes[idx], vols[idx], prev_c)
+                    if closes[idx] is not None:
+                        prev_c = closes[idx]
+                if sub_delta is not None:
+                    buckets[p_open] = buckets.get(p_open, 0.0) + sub_delta
+        return buckets
 
     async def _fill_lower_tf_deltas(
         self,
         client,
+        market,
         candidates: tuple[str, ...],
         parent_times: list[int],
         parent_closes: list[int],
@@ -470,15 +581,35 @@ class NativeInstance:
         last_idx = missing_indices[-1]
         last_close = parent_closes[last_idx] if last_idx < len(parent_closes) else None
         last_end_ms = last_close if (last_close is not None and last_close > parent_times[last_idx]) else parent_times[last_idx] + parent_step
+        if getattr(self.raw, "replay", False):
+            replay_at = getattr(self.raw, "at", None)
+            if replay_at is not None:
+                last_end_ms = min(last_end_ms, replay_at + 1)
+        use_series = hasattr(client, "read_series") and market is not None and hasattr(market, "default_series")
         for lower_tf in candidates:
             if self._closed:
                 return
             sub_step = timeframe_ms(lower_tf) or 60_000
             # Bound lookback to the rightmost bars within 100k sub-bars across paginated pages.
             bounded_start_ms = max(first_miss_ms, last_end_ms - sub_step * (MAX_LTF_PAGES * 10_000 - 500))
+            if use_series:
+                buckets = await self._fetch_ltf_via_series(
+                    client, market, self.raw.instrument, lower_tf,
+                    bounded_start_ms, last_end_ms, parent_times, parent_closes, parent_step,
+                )
+                if buckets is None:
+                    continue
+                if buckets and not self._closed:
+                    self._inferred_deltas.update(buckets)
+                    self._trim_inferred_deltas()
+                    self._emit_replace(schedule_lower=False)
+                    return
+                continue
+            if not hasattr(client, "read_data"):
+                return
             start_iso = datetime.fromtimestamp(bounded_start_ms / 1000, UTC).isoformat().replace("+00:00", "Z")
             end_iso = datetime.fromtimestamp(last_end_ms / 1000, UTC).isoformat().replace("+00:00", "Z")
-            buckets: dict[int, float] = {}
+            buckets = {}
             prev_c: float | None = None
             cursor: str | None = None
             seen_cursors: set[str] = set()
@@ -522,6 +653,8 @@ class NativeInstance:
                     try:
                         sub_ms = bar_time_ms(row[t_i])
                     except (TypeError, ValueError):
+                        continue
+                    if sub_ms >= last_end_ms:
                         continue
                     pos = bisect_right(parent_times, sub_ms) - 1
                     if pos < 0:
@@ -585,11 +718,13 @@ class NativeInstance:
         if self.indicator_id == "cvd":
             reset = str(self.params.get("reset", "session"))
             tz = str(self.feed.syminfo.get("timezone") or "UTC")
+            cal_id = self.raw.instrument.get("calendarId")
+            asset_class = self.raw.instrument.get("assetClass")
             total = 0.0
             last_day: str | None = None
             vals = []
             for i, ts in enumerate(times):
-                day = _day_key(ts, tz) if reset == "session" else None
+                day = _session_key(ts, tz, cal_id, asset_class) if reset == "session" else None
                 if reset == "session" and last_day is not None and day != last_day:
                     total = 0.0
                 if day is not None:
@@ -615,7 +750,7 @@ class NativeInstance:
 
     def on_replaced(self, feed) -> None:
         if self._fp_session is not None:
-            if self._fp_session.bars_by_time:
+            if self._fp_session.bars_by_time or getattr(self.raw, "replay", False):
                 self._fp_session.emit_replace()
             return
         self._emit_replace()
@@ -625,6 +760,8 @@ class NativeInstance:
             if self.indicator_id == "liquidity_heatmap":
                 times = feed.columns["time"][-count:]
                 self._broadcast({"op": "append", "time": list(times), "values": {}, "colors": {}})
+            elif self._fp_session is not None and getattr(self.raw, "replay", False):
+                self._fp_session.replay_append(list(feed.columns["time"][-count:]))
             return
         start = len(feed.columns["time"]) - count
         times = list(feed.columns["time"][start:])
@@ -646,12 +783,14 @@ class NativeInstance:
         if self.indicator_id == "cvd":
             reset = str(self.params.get("reset", "session"))
             tz = str(feed.syminfo.get("timezone") or "UTC")
+            cal_id = self.raw.instrument.get("calendarId")
+            asset_class = self.raw.instrument.get("assetClass")
             vals = []
             for i in range(start, start + count):
                 if _bar_delta(feed.columns, i) is None:
                     missing_real_delta = True
                 ts = feed.columns["time"][i]
-                day = _day_key(ts, tz) if reset == "session" else None
+                day = _session_key(ts, tz, cal_id, asset_class) if reset == "session" else None
                 if reset == "session" and self._last_day is not None and day != self._last_day:
                     self._running_total = 0.0
                 if day is not None:
@@ -687,8 +826,10 @@ class NativeInstance:
         if self.indicator_id == "cvd":
             reset = str(self.params.get("reset", "session"))
             tz = str(feed.syminfo.get("timezone") or "UTC")
+            cal_id = self.raw.instrument.get("calendarId")
+            asset_class = self.raw.instrument.get("assetClass")
             base = self._running_total
-            if reset == "session" and self._last_day is not None and _day_key(ts, tz) != self._last_day:
+            if reset == "session" and self._last_day is not None and _session_key(ts, tz, cal_id, asset_class) != self._last_day:
                 base = 0.0
             val = None if d is None else base + d
             self._broadcast({

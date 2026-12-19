@@ -175,9 +175,11 @@ class Screens:
         name = (spec.get("name") or "").strip()
         if not name or len(name) > 120:
             raise ContractError("invalid_input", t("Screen name must be 1 to 120 characters"))
-        scope = spec.get("scope") or {}
+        scope = dict(spec.get("scope") or {})
         if scope.get("kind") == "watchlist" and scope.get("watchlistId"):
-            self.market.watchlists.get(workspace, scope["watchlistId"])
+            wl = self.market.watchlists.get(scope["watchlistId"])
+            scope["watchlistId"] = wl["id"]
+            spec = {**spec, "scope": scope}
         now = now_ms()
         if screen_id is None:
             new_id = "sc-" + uuid.uuid4().hex[:12]

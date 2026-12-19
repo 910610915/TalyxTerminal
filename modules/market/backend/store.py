@@ -197,7 +197,9 @@ class SeriesKey:
 
 
 def partition_unit(timeframe: str | None, capability: str | None = None) -> str:
-    if capability in ("quotes", "trades", "order_book"):
+    if capability in ("trades", "order_book"):
+        return "day"
+    if capability == "quotes":
         return "month"
     step = None if timeframe is None else timeframe_nanoseconds(timeframe)
     if step is None or step >= DAY_NS:
@@ -322,19 +324,30 @@ def partition_of(unit: str, times: np.ndarray) -> np.ndarray:
     if unit == "all":
         return np.zeros(len(times), dtype=np.int64)
     as_dates = times.astype("datetime64[ns]")
+    if unit == "day":
+        return as_dates.astype("datetime64[D]").astype(np.int64)
     return (as_dates.astype("datetime64[M]") if unit == "month" else as_dates.astype("datetime64[Y]")).astype(np.int64)
 
 
 def partition_label(unit: str, value: int) -> str:
     if unit == "all":
         return "all"
+    if unit == "day":
+        return str(np.datetime64(value, "D"))
     return str(np.datetime64(value, "M" if unit == "month" else "Y"))
 
 
 def partition_bounds(unit: str, label: str) -> tuple[int, int]:
-    if unit == "all":
+    if unit == "all" or label == "all":
         return -(2**62), 2**62
-    step = "M" if unit == "month" else "Y"
+    if len(label) == 10 and label[4] == "-" and label[7] == "-":
+        step = "D"
+    elif len(label) == 7 and label[4] == "-":
+        step = "M"
+    elif len(label) == 4 and label.isdigit():
+        step = "Y"
+    else:
+        step = "D" if unit == "day" else "M" if unit == "month" else "Y"
     start = np.datetime64(label, step)
     end = start + np.timedelta64(1, step)
     return int(start.astype("datetime64[ns]").astype(np.int64)), int(end.astype("datetime64[ns]").astype(np.int64))
@@ -575,7 +588,13 @@ class SeriesStore:
             directory.mkdir(parents=True, exist_ok=True)
             old = self.pointer(key) or {"revision": 0, "source": None, "spans": [], "parts": {}, "rows": 0,
                                         "bytes": 0, "first": None, "last": None}
-            if source is not None and old["source"] is not None and old["source"] != source and old["parts"]:
+            if (
+                source is not None
+                and old["source"] is not None
+                and old["source"] != source
+                and old["parts"]
+                and key.capability not in ("trades", "order_book")
+            ):
                 raise MarketError("invalid_input", t("A series holds one source's rows; switch sources by replacing it"))
             pointer = json.loads(json.dumps(old))
             if source is not None and old["source"] != source and not old["parts"]:
@@ -585,7 +604,18 @@ class SeriesStore:
             written_labels: set[str] = set()
             unit = partition_unit(key.timeframe, key.capability)
             is_tick = key.capability in _TICK_CAPABILITIES
-            replace_spans = [(a, b) for a, b in fetched if b > a] if key.capability == "trades" else []
+            existing_have = [span for span in old.get("spans", ()) if span[2] == "have"]
+            replace_spans = (
+                [
+                    span
+                    for a, b in fetched
+                    if b > a
+                    for span in Spans.missing(existing_have, a, b)
+                ]
+                if key.capability == "trades"
+                else []
+            )
+            compression_level = 3 if unit == "day" else 6
             if columns and bars.length(columns):
                 columns = _canonical_columns(key, columns)
                 labels = partition_of(unit, columns["time"])
@@ -607,7 +637,7 @@ class SeriesStore:
                     else:
                         part = bars.sort_unique(part)
                     name = f"{label}.{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}.parquet"
-                    self._write_part(directory / name, part)
+                    self._write_part(directory / name, part, compression_level=compression_level)
                     pointer["parts"][label] = name
                 changed = True
                 written = set(columns["time"].tolist())
@@ -628,7 +658,7 @@ class SeriesStore:
                     stale.append(pointer["parts"][label])
                     if bars.length(stripped):
                         name = f"{label}.{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}.parquet"
-                        self._write_part(directory / name, stripped)
+                        self._write_part(directory / name, stripped, compression_level=compression_level)
                         pointer["parts"][label] = name
                     else:
                         del pointer["parts"][label]
@@ -697,7 +727,7 @@ class SeriesStore:
                     name = f"{label}.{stamp}.parquet"
                     part = bars.take(columns, labels == value)
                     part = _dedupe_ticks(part, key.capability) if is_tick else bars.sort_unique(part)
-                    self._write_part(directory / name, part)
+                    self._write_part(directory / name, part, compression_level=3 if unit == "day" else 6)
                     parts[label] = name
             pointer = {"revision": old["revision"] + 1, "source": source, "spans": spans, "parts": parts}
             self._summarize(directory, pointer)
@@ -802,7 +832,7 @@ class SeriesStore:
         return {name: table.column(name).to_numpy(zero_copy_only=False) for name in table.column_names}
 
     @staticmethod
-    def _write_part(path: Path, columns: bars.Columns) -> None:
+    def _write_part(path: Path, columns: bars.Columns, *, compression_level: int = 6) -> None:
         arrays = {}
         for name, values in columns.items():
             arr = np.asarray(values)
@@ -818,9 +848,14 @@ class SeriesStore:
                 arrays[name] = pa.array(arr.astype(np.float64, copy=False), type=pa.float64(), from_pandas=True)
         table = pa.table(arrays)
         try:
-            pq.write_table(table, path, compression="zstd", compression_level=6)
+            pq.write_table(table, path, compression="zstd", compression_level=compression_level)
         except OSError as exc:
-            if getattr(exc, "errno", None) == 28 or "No space" in str(exc) or "not enough space" in str(exc):
+            if (
+                getattr(exc, "errno", None) == 28
+                or getattr(exc, "winerror", None) == 112
+                or "No space" in str(exc)
+                or "not enough space" in str(exc)
+            ):
                 raise MarketError("disk_full", t("The disk is full; Market stopped writing")) from exc
             raise
 

@@ -19,8 +19,10 @@ import contextlib
 import importlib
 import json
 import re
+import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from pathlib import Path
 
@@ -58,6 +60,23 @@ def _untitled(node, names: bool = False):
     return node
 
 
+def _node_executable() -> str:
+    candidates: list[Path] = []
+    rel = Path("nodejs_wheel/node.exe") if sys.platform == "win32" else Path("nodejs_wheel/bin/node")
+    purelib = sysconfig.get_path("purelib")
+    if purelib:
+        candidates.append(Path(purelib) / rel)
+    if sys.platform == "win32":
+        candidates.append(Path(sys.prefix) / "Lib/site-packages" / rel)
+    exe = Path(sys.executable)
+    if len(exe.parents) > 1 and sys.platform == "win32":
+        candidates.append(exe.parents[1] / "Lib/site-packages" / rel)
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("node") or "node"
+
+
 def typescript(contract: dict, owner: str, work: Path, manifest: dict) -> str:
     properties = {}
     for name, spec in manifest.get("views", {}).items():
@@ -82,8 +101,13 @@ def typescript(contract: dict, owner: str, work: Path, manifest: dict) -> str:
               "required": list(properties), "additionalProperties": False, "$defs": definitions}
     source, output = work / f"{owner}.json", work / f"{owner}.ts"
     source.write_text(json.dumps(schema), encoding="utf-8")
-    subprocess.run(["node", str(ROOT / "web/scripts/contract-types.mjs"), str(source), str(output)], check=True,
-                   shell=sys.platform == "win32")
+    run_kwargs: dict[str, object] = {"check": True, "stdin": subprocess.DEVNULL, "timeout": 60}
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    subprocess.run(
+        [_node_executable(), str(ROOT / "web/scripts/contract-types.mjs"), str(source), str(output)],
+        **run_kwargs,
+    )
     types = output.read_text(encoding="utf-8")
     tasks = [name for name, spec in contract["actions"].items() if spec["task"]]
     actions = [name for name in contract["actions"]]

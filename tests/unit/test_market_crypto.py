@@ -525,7 +525,7 @@ def test_quote_numbers_keep_their_significant_digits_however_small_the_price():
 
 
 def test_a_price_basis_the_venue_api_does_not_publish_is_refused_not_served_as_last(tmp_path):
-    """Premium index bars are only in Binance's files: OKX live and any venue's REST history refuse
+    """Premium index bars are published by Binance (files & REST) only: OKX live and REST history refuse
     them instead of streaming or returning last-price bars."""
     import pytest
 
@@ -545,7 +545,8 @@ def test_a_price_basis_the_venue_api_does_not_publish_is_refused_not_served_as_l
             with pytest.raises(MarketError) as history:
                 await source.history("okx", Target({"symbol": "BTC/USDT:USDT"}, []), "bars", "1m", "premium",
                                      ns_of_date("2024-01-01"), ns_of_date("2024-01-02"))
-            assert history.value.code == "unsupported" and "Binance's files" in history.value.message
+            assert history.value.code == "unsupported"
+            assert "OKX" in history.value.message and "premium" in history.value.message
         finally:
             await market.close()
     run(scenario())

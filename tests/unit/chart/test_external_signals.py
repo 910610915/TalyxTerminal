@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sys
 import time
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ from talyx_sdk import ContractError
 from modules.chart.backend import actions
 from modules.chart.backend.alert_health import validate_latest_indicators
 from modules.chart.backend.app import ChartApp
-from modules.chart.backend.pine import preflight, worker
+from modules.chart.backend.pine import preflight
 from modules.chart.backend.pine import signals as pine_signals
 from modules.chart.backend.pine.indicators import BUILTIN, Catalog, Pins
 from modules.chart.backend.wire import ChartCreate, ReplayStart, ReplayStep
@@ -358,14 +359,19 @@ def test_external_signals_builtin_preflight_describe_smoke_and_alert_guard(tmp_p
     assert pre.error is None, pre.error
     assert pre.warnings == [], pre.warnings
 
-    desc = worker.describe(path, None)
-    assert desc["title"] == "External Signal Markers"
-    assert desc["overlay"] is True
-    ch_input = next(item for item in desc["inputs"] if item["id"] == "channel")
-    assert ch_input["type"] == "signal_channel"
+    try:
+        from modules.chart.backend.pine import worker
 
-    sm = worker.smoke(path, None)
-    assert sm["bars"] == worker.SMOKE_BARS
+        desc = worker.describe(path, None)
+        assert desc["title"] == "External Signal Markers"
+        assert desc["overlay"] is True
+        ch_input = next(item for item in desc["inputs"] if item["id"] == "channel")
+        assert ch_input["type"] == "signal_channel"
+
+        sm = worker.smoke(path, None)
+        assert sm["bars"] == worker.SMOKE_BARS
+    finally:
+        sys.meta_path[:] = [f for f in sys.meta_path if type(f).__name__ != "PyneImportHook"]
 
     # Static catalog detection + alert guard in Pins.pin and alert_health.validate_latest_indicators
     catalog = Catalog(engine=None, user_dir=tmp_path / "user")

@@ -19,6 +19,8 @@ import hashlib
 import importlib.metadata
 import json
 import re
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -26,6 +28,7 @@ from pathlib import Path
 from talyx_sdk import ContractError
 from talyx_sdk.atomic import write_text_atomic
 from talyx_sdk.i18n import t
+from talyx_sdk.jobs import spawn
 from talyx_sdk.uv import base_packages, uv_environment
 
 from . import edit_files
@@ -35,6 +38,7 @@ OWNER = "quant-overlay"
 VSCODE_OWNER = "quant-vscode"
 REQUIREMENTS = "requirements.txt"
 SETTINGS = ".vscode/settings.json"
+RESOLVE_TIMEOUT = 300.0
 HEADER = (
     "# Extra Python 3.13 packages for TALYX Quant (one requirement per line, e.g. torch, ta>=0.11).\n"
     "# Installed into an isolated overlay environment; the host .venv is never modified.\n"
@@ -331,7 +335,8 @@ class UserPackages:
         req_file.write_text("\n".join(requested) + "\n", encoding="utf-8")
         constraints_file.write_text(constraints_text, encoding="utf-8")
 
-        uv_bin = self.ctx.environments.uv or "uv"
+        bundled_uv = Path(sys.executable).with_name("uv.exe" if sys.platform == "win32" else "uv")
+        uv_bin = str(bundled_uv) if bundled_uv.is_file() else (self.ctx.environments.uv or shutil.which("uv") or "uv")
         py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
         cmd = [
             str(uv_bin),
@@ -349,19 +354,49 @@ class UserPackages:
             str(out_file),
             str(req_file),
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=uv_environment(),
-        )
+        uv_env = await asyncio.to_thread(uv_environment)
+        spawn_options: dict = {
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "env": uv_env,
+            "cwd": str(work_dir),
+        }
+        if sys.platform == "win32":
+            spawn_options["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
-            _, stderr = await proc.communicate()
-        except asyncio.CancelledError:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.kill()
-            await proc.wait()
-            raise
+            proc, job = await spawn(cmd, **spawn_options)
+        except OSError as exc:
+            raise ContractError("unavailable", t("Could not resolve extra packages: {detail}", detail=str(exc))) from exc
+        try:
+            try:
+                _, stderr = await asyncio.wait_for(proc.communicate(), timeout=RESOLVE_TIMEOUT)
+            except TimeoutError as exc:
+                raise ContractError(
+                    "unavailable",
+                    t("Could not resolve extra packages: {detail}", detail=f"timed out after {int(RESOLVE_TIMEOUT)} s"),
+                ) from exc
+        finally:
+            async def _reap_tree() -> None:
+                await job.ended()
+                if proc.returncode is None:
+                    with contextlib.suppress(TimeoutError, OSError):
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+            try:
+                job.terminate()
+                reap_task = asyncio.create_task(_reap_tree())
+                cancelled = False
+                while not reap_task.done():
+                    try:
+                        await asyncio.shield(reap_task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                reap_task.result()
+                if cancelled:
+                    raise asyncio.CancelledError
+            finally:
+                job.close()
         if proc.returncode != 0:
             detail = stderr.decode("utf-8", errors="replace").strip()
             raise ContractError("invalid_input", t("Could not resolve extra packages: {detail}", detail=detail[:800]))

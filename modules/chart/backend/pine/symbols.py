@@ -6,6 +6,7 @@ process.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -77,12 +78,23 @@ def split_symbol(symbol: str) -> tuple[str, str]:
     return prefix, f"{ticker}{tail}"
 
 
+def _feed_stem(symbol: str, timeframe: str) -> str:
+    """Lossless collision-free cache filename stem for ``(symbol, timeframe)``.
+
+    A readable ASCII prefix aids debugging while a 64-bit SHA-256 suffix over ``symbol + \\0 + timeframe``
+    eliminates punctuation/case collisions (e.g. ``XAUUSD.cn`` vs ``XAUUSD_cn``, ``BTC/USDT`` vs ``BTC-USDT``).
+    """
+    digest = hashlib.sha256(f"{symbol}\x00{timeframe}".encode()).hexdigest()[:16]
+    safe = re.sub(r"[^A-Za-z0-9]+", "_", f"{symbol}_{timeframe}").strip("_")[:48]
+    return f"{safe}_{digest}" if safe else digest
+
+
 def feed_file(directory: str | Path, symbol: str, timeframe: str) -> Path:
-    return Path(directory) / (re.sub(r"[^A-Za-z0-9]+", "_", f"{symbol}@{timeframe}") + ".jsonl")
+    return Path(directory) / f"{_feed_stem(symbol, timeframe)}.jsonl"
 
 
 def forming_file(directory: str | Path, symbol: str, timeframe: str) -> Path:
-    return Path(directory) / (re.sub(r"[^A-Za-z0-9]+", "_", f"{symbol}@{timeframe}") + ".forming.json")
+    return Path(directory) / f"{_feed_stem(symbol, timeframe)}.forming.json"
 
 
 def row_line(kind: str, bar: dict) -> list:

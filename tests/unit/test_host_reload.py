@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from host import module_lifecycle
 from host.app import Host, HostConfig
 from host.secrets import MemorySecrets
 from tests.platform.harness import prepare
@@ -16,36 +17,31 @@ from tests.platform.harness import prepare
 pytestmark = pytest.mark.slow
 
 
-class Finished:
-    returncode = 0
-
-    async def communicate(self):
-        return b"", None
-
-
 def test_reload_prepares_the_new_environment_then_generates_the_contract_in_it(tmp_path, monkeypatch):
     async def scenario():
-        root = prepare(tmp_path / "official", ("late",))
-        host = Host(HostConfig(data_dir=tmp_path / "data", user_dir=tmp_path / "user", official_root=root,
+        official = prepare(tmp_path / "official", ())
+        installed = prepare(tmp_path / "user" / "installed-modules", ("late",))
+        host = Host(HostConfig(data_dir=tmp_path / "data", user_dir=tmp_path / "user", official_root=official,
                                secrets_store=MemorySecrets()))
         host.catalog.discover()
         assert host.catalog.get("late").python == sys.executable
-        manifest = json.loads((root / "late" / "talyx.module.json").read_text())
+        manifest = json.loads((installed / "late" / "talyx.module.json").read_text())
         manifest["python"] = {"requirements": ["talyx-extra-fixture==1.0"]}
-        (root / "late" / "talyx.module.json").write_text(json.dumps(manifest))
+        (installed / "late" / "talyx.module.json").write_text(json.dumps(manifest))
         steps = []
 
         async def prepare_environment(item):
             steps.append(("prepare", item.manifest["python"]["requirements"]))
 
-        async def generate(program, *args, **options):
-            steps.append(("generate", program))
-            return Finished()
+        async def generate(args, *, timeout, env=None, cwd=None):
+            assert timeout > 0
+            steps.append(("generate", args[0]))
+            return 0, ""
 
         async def nothing(*args):
             steps.append(("restart",))
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", generate)
+        monkeypatch.setattr(module_lifecycle, "run_bounded_subprocess", generate)
         host.prepare_environment, host.stop_module = prepare_environment, nothing
         host.start_module = nothing
         await host.reload("late")

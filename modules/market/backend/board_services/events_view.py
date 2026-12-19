@@ -1,14 +1,38 @@
-"""Events view service bridging Intel calendar, news flashes, filings, and watchlist filtering."""
+"""Events view service bridging Intel calendar, news flashes, filings, and global watchlist filtering."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
-from ..common import DAY_NS, iso_of_ns, now_ns
+from talyx_sdk.errors import ContractError
+
+from ..common import DAY_NS, MarketError, iso_of_ns, now_ns
 from ..intel import FLASH_PROVIDERS, provider_display_name
+from ..intel_providers.filings import is_sec_noise_form
+from ..network import UI_LANGUAGE
 from ..public_identity import instant
 from ..routing import in_worker
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _is_english_filing_noise(ev: dict[str, Any], *, is_zh: bool, only_watchlists: bool) -> bool:
+    provider = str(ev.get("provider") or "")
+    meta = ev.get("meta") or {}
+    if provider == "sec_edgar":
+        form = meta.get("form") or meta.get("filingType")
+        if is_sec_noise_form(form):
+            return True
+    if not is_zh and not only_watchlists:
+        if provider == "eastmoney_filings":
+            return True
+        if provider == "hkexnews" and _CJK_RE.search(str(ev.get("title") or "")):
+            return True
+        if str(ev.get("country") or "").upper() in ("CN", "HK") and _CJK_RE.search(str(ev.get("title") or "")):
+            return True
+    return False
 
 
 class EventsBoardService:
@@ -18,38 +42,44 @@ class EventsBoardService:
         self.board = board
 
     async def events_view(self, value: dict[str, Any], workspace_id: str | None) -> dict[str, Any]:
+        _ = workspace_id
         b = self.board
         ui_lang = str(value.get("language") or "en")
         only_watchlists = bool(value.get("onlyWatchlists", False))
+        watchlist_id = str(value.get("watchlistId") or "").strip() or None
         kind_filter = value.get("kind")
         force = bool(value.get("force", False))
 
-        wl_recs, wl_ids, wl_coins, wl_syms = await in_worker(self._watchlist_scope, only_watchlists, workspace_id)
+        wl_recs, wl_ids, wl_coins, wl_syms = await in_worker(self._watchlist_scope, only_watchlists, watchlist_id)
         has_cal, has_news, has_filings = await in_worker(self._existing_intel_flags, ui_lang)
 
         intel = b.market.intel
-        await asyncio.gather(
-            b._await_bounded(
-                asyncio.create_task(intel.refresh_calendar_if_stale(ui_language=ui_lang, wait=(not has_cal or force), force=force)),
-                7.5 if (not has_cal or force) else 4.5,
-            ),
-            b._await_bounded(
-                asyncio.create_task(intel.refresh_flashes_if_stale(ui_lang, wait=(not has_news or force), force=force)),
-                4.5,
-            ),
-            b._await_bounded(
-                asyncio.create_task(
-                    intel.refresh_announcements_if_stale(
-                        wl_recs if only_watchlists else None,
-                        watchlist_only=only_watchlists,
-                        wait=(not has_filings or force),
-                        force=force,
-                    )
+        lang_tok = UI_LANGUAGE.set(ui_lang)
+        try:
+            await asyncio.gather(
+                b._await_bounded(
+                    asyncio.create_task(intel.refresh_calendar_if_stale(ui_language=ui_lang, wait=(not has_cal or force), force=force)),
+                    7.5 if (not has_cal or force) else 4.5,
                 ),
-                4.5,
-            ),
-            return_exceptions=True,
-        )
+                b._await_bounded(
+                    asyncio.create_task(intel.refresh_flashes_if_stale(ui_lang, wait=(not has_news or force), force=force)),
+                    4.5,
+                ),
+                b._await_bounded(
+                    asyncio.create_task(
+                        intel.refresh_announcements_if_stale(
+                            wl_recs if only_watchlists else None,
+                            watchlist_only=only_watchlists,
+                            wait=(not has_filings or force),
+                            force=force,
+                        )
+                    ),
+                    4.5,
+                ),
+                return_exceptions=True,
+            )
+        finally:
+            UI_LANGUAGE.reset(lang_tok)
 
         now = now_ns()
         cal_start_ns, cal_end_ns = self._resolve_window(value, now)
@@ -61,15 +91,22 @@ class EventsBoardService:
         )
 
     def _watchlist_scope(
-        self, only_watchlists: bool, workspace_id: str | None
+        self, only_watchlists: bool, watchlist_id: str | None = None
     ) -> tuple[list[dict[str, Any]], list[str] | None, list[str] | None, set[str]]:
-        if not (only_watchlists and workspace_id):
+        if not only_watchlists:
             return [], None, None, set()
+        if watchlist_id:
+            try:
+                target_lists = [self.board.market.watchlists.get(watchlist_id)]
+            except (MarketError, ContractError):
+                target_lists = []
+        else:
+            target_lists = self.board.market.watchlists.all()
         recs: list[dict[str, Any]] = []
         ids: set[str] = set()
         coins: set[str] = set()
         syms: set[str] = set()
-        for wl in self.board.market.watchlists.all(workspace_id):
+        for wl in target_lists:
             for sec in wl.get("sections") or []:
                 for m in sec.get("members") or []:
                     inst = m["instrument"]
@@ -142,6 +179,7 @@ class EventsBoardService:
         syncing_stream: bool,
     ) -> dict[str, Any]:
         intel = self.board.market.intel
+        is_zh = ui_lang.lower().startswith("zh")
         switches = intel.store.provider_switches(ui_lang)
         enabled_news_providers = [s["id"] for s in switches if s["enabled"]]
         cal_events = intel.store.query(
@@ -156,24 +194,49 @@ class EventsBoardService:
             if ev.get("provider"):
                 ev["providerName"] = provider_display_name(str(ev["provider"]), ui_lang)
 
-        stream_filings = intel.store.query(
-            kinds=["filing"], instrument_ids=wl_ids if only_watchlists else None,
-            coins=wl_coins if only_watchlists else None, limit=150,
-        )
-        stream_news = intel.store.query(
-            kinds=["news"], instrument_ids=wl_ids if only_watchlists else None,
-            coins=wl_coins if only_watchlists else None, providers=enabled_news_providers, limit=250,
-        )
+        exclude_filing_provs = ["eastmoney_filings"] if (not is_zh and not only_watchlists) else None
+        if only_watchlists and not wl_ids and not wl_coins:
+            stream_filings: list[dict[str, Any]] = []
+            stream_news: list[dict[str, Any]] = []
+        else:
+            raw_filings = intel.store.query(
+                kinds=["filing"],
+                instrument_ids=wl_ids if only_watchlists else None,
+                coins=wl_coins if only_watchlists else None,
+                exclude_providers=exclude_filing_provs,
+                limit=200,
+            )
+            stream_filings = [
+                ev for ev in raw_filings
+                if not _is_english_filing_noise(ev, is_zh=is_zh, only_watchlists=only_watchlists)
+            ][:150]
+            stream_news = intel.store.query(
+                kinds=["news"],
+                instrument_ids=wl_ids if only_watchlists else None,
+                coins=wl_coins if only_watchlists else None,
+                providers=enabled_news_providers,
+                limit=250,
+            )
         stream = sorted([*stream_filings, *stream_news], key=lambda x: x["timeNs"], reverse=True)[:300]
         for ev in stream:
             if ev.get("provider"):
                 ev["providerName"] = provider_display_name(str(ev["provider"]), ui_lang)
+
+        watchlists = [
+            {
+                "id": wl["id"],
+                "name": wl["name"],
+                "count": sum(len(sec.get("members") or ()) for sec in wl.get("sections") or ()),
+            }
+            for wl in self.board.market.watchlists.all()
+        ]
 
         return {
             "now": iso_of_ns(now), "refreshedAt": iso_of_ns(now),
             "syncingCalendar": syncing_calendar, "syncingStream": syncing_stream,
             "calendar": cal_events, "stream": stream,
             "providers": switches, "allProviders": FLASH_PROVIDERS,
+            "watchlists": watchlists,
             "errors": intel.errors(ui_language=ui_lang),
         }
 

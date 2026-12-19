@@ -154,6 +154,18 @@ describe("BandFill", () => {
     band.renderer().draw(fakeBitmapTarget(ctx) as never, p => 100 - p);
     expect(ops.filter(o => o.op === "fill")).toHaveLength(1);
   });
+
+  it("batches contiguous same-color segments into one polygon and respects conflationFactor", () => {
+    const band = new BandFill();
+    const bars = Array.from({ length: 12 }, (_, i) => ({
+      x: i * 5,
+      originalData: { time: i * 60, a: 20 + i, b: 10 + i, fill: "rgba(0,255,0,0.2)", logical: i * 4 },
+    }));
+    band.update({ bars, barSpacing: 1, conflationFactor: 4, visibleRange: { from: 0, to: 12 } } as never, { ...band.defaultOptions(), fillgaps: false });
+    const { ctx, ops } = fakeCanvasCtx();
+    band.renderer().draw(fakeBitmapTarget(ctx) as never, p => 100 - p);
+    expect(ops.filter(o => o.op === "fill")).toHaveLength(1);
+  });
 });
 
 describe("PineDrawings label, line extension, and table rendering", () => {

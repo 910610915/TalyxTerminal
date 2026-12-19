@@ -297,6 +297,14 @@ category?: (string | null)
 includeSource?: boolean
 file?: (string | null)
 /**
+ * Starting character offset into sourceCode when view=one with includeSource=true or file
+ */
+startChar?: (number | null)
+/**
+ * Maximum sourceCode characters to return in one page (bounded by the 20,000-character response limit)
+ */
+maxChars?: (number | null)
+/**
  * nextCursor of the previous page
  */
 cursor?: (string | null)

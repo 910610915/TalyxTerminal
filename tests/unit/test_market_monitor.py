@@ -229,3 +229,29 @@ def test_restored_monitor_runs_without_panel(tmp_path, monkeypatch):
             await asyncio.gather(*tasks, return_exceptions=True)
             store.close()
     asyncio.run(run())
+
+
+def test_import_global_watchlists_in_display_order_without_mutating_monitor(tmp_path):
+    store = WorkspaceStore(tmp_path / "workspace.sqlite")
+    try:
+        monitor = Monitor(SimpleNamespace(workspace_store=store))
+
+        def member(symbol, venue="CN", asset="equity"):
+            return {"instrument": {"symbol": symbol, "assetClass": asset, "venueId": venue}}
+
+        for pos, name, members in [
+            (2, "B", [member("000425.SZ"), member("600519.SH")]),
+            (1, "A", [member("000710.SZ"), member("SPY", "US"), member("000300.SH", asset="index")]),
+        ]:
+            store.put_watchlist({"id": name, "name": name, "revision": 1,
+                                 "sections": [{"members": members}]}, position=pos)
+        assert store.list_watchlists("one") == store.list_watchlists("two")
+        assert monitor.lists() == {"lists": [
+            {"name": "A", "symbols": ["000710.SZ"]},
+            {"name": "B", "symbols": ["000425.SZ", "600519.SH"]},
+        ]}
+        store.delete_watchlist("A")
+        assert [item["name"] for item in monitor.lists()["lists"]] == ["B"]
+        assert not monitor.config["stocks"]
+    finally:
+        store.close()

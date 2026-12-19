@@ -323,49 +323,94 @@ body:has([data-platform-controls]) { background: var(--tx-bg); }
   border-top: var(--tx-hairline) solid var(--tx-line);
 }
 
-/* In-app notification banner stack: floating top-right glass cards below the top bar. */
+/* In-app notification banner: single floating liquid-glass surface in the top-right below the top bar. */
 .talyx-banner-stack {
   position: fixed;
-  top: calc(var(--tx-topbar-height) + var(--tx-space-1-half));
+  top: calc(var(--tx-topbar-height) + var(--tx-space-2));
   right: var(--tx-space-4);
   z-index: 62;
-  width: min(calc(var(--tx-toast-min-width) + var(--tx-space-8) * 2.5), calc((100vw / var(--tx-ui-scale, 1)) - var(--tx-space-4) * 2));
-  display: flex;
-  flex-direction: column;
-  gap: var(--tx-space-2);
+  width: min(calc(var(--tx-toast-min-width) + var(--tx-space-8) * 2), calc((100vw / var(--tx-ui-scale, 1)) - var(--tx-space-4) * 2));
   pointer-events: none;
+}
+.talyx-banner-surface.tx-glass {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: var(--tx-radius-lg);
+  border-color: transparent;
+  background: var(--tx-glass-track), var(--tx-glass-fill);
+  box-shadow:
+    inset 0 var(--tx-hairline) 0 var(--tx-glass-inset-top),
+    inset 0 calc(-1 * var(--tx-space-2)) var(--tx-space-3) calc(-1 * var(--tx-space-2)) var(--tx-glass-inset-bottom),
+    var(--tx-glass-shadow);
+  pointer-events: auto;
+  animation: talyx-banner-in var(--tx-thumb-time) var(--tx-ease);
+  transition: background var(--tx-fast) var(--tx-ease);
+}
+.talyx-banner-surface.tx-glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  padding: var(--tx-hairline);
+  border-radius: inherit;
+  background: var(--tx-glass-rim);
+  -webkit-mask: linear-gradient(var(--tx-text) 0 0) content-box, linear-gradient(var(--tx-text) 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(var(--tx-text) 0 0) content-box, linear-gradient(var(--tx-text) 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+.talyx-banner-stack[data-expanded="false"] .talyx-banner-surface.tx-glass:has(button.talyx-banner-body:hover) {
+  background: var(--tx-glass-lens-hover), var(--tx-glass-fill);
+}
+.talyx-banner-stack[data-expanded="false"] .talyx-banner-surface.tx-glass:has(button.talyx-banner-body:hover)::before {
+  background: var(--tx-glass-rim-strong);
+}
+.talyx-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--tx-space-1);
+  padding: var(--tx-space-1-half) var(--tx-space-2) var(--tx-space-1-half) var(--tx-pad);
+  border-bottom: var(--tx-hairline) solid var(--tx-line);
+}
+.talyx-banner-action.tx-btn {
+  color: var(--tx-text-3);
+  font-size: var(--tx-size-xs);
+}
+.talyx-banner-action.tx-btn:hover {
+  color: var(--tx-text);
 }
 .talyx-banner-list {
   display: flex;
   flex-direction: column;
-  gap: var(--tx-space-2);
 }
 .talyx-banner-list[data-scrollable="true"] {
   max-height: calc(45dvh / var(--tx-ui-scale, 1));
   overflow-y: auto;
-  pointer-events: auto;
 }
-.talyx-banner-card {
+.talyx-banner-item {
   position: relative;
+  isolation: isolate;
   display: flex;
   align-items: flex-start;
   gap: var(--tx-space-2);
-  padding: var(--tx-space-2-half) var(--tx-space-2) var(--tx-space-2-half) var(--tx-space-3);
-  border-radius: var(--tx-radius-menu);
-  border-left: var(--tx-space-3-quarter) solid var(--tx-ember);
-  pointer-events: auto;
-  animation: talyx-banner-in var(--tx-thumb-time) var(--tx-ease);
+  padding: var(--tx-space-3) var(--tx-space-2-half) var(--tx-space-3) var(--tx-pad);
+  transition: background var(--tx-fast) var(--tx-ease);
 }
-.talyx-banner-card[data-clickable="true"]:hover {
-  border-color: var(--tx-line-3);
-  border-left-color: var(--tx-ember);
+.talyx-banner-item + .talyx-banner-item {
+  border-top: var(--tx-hairline) solid var(--tx-line);
+}
+.talyx-banner-stack[data-expanded="true"] .talyx-banner-item:has(button.talyx-banner-body:hover) {
+  background: var(--tx-hover);
 }
 .talyx-banner-body {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--tx-space-half);
+  gap: var(--tx-space-1);
   padding: 0;
   border: 0;
   background: transparent;
@@ -376,44 +421,24 @@ body:has([data-platform-controls]) { background: var(--tx-bg); }
 button.talyx-banner-body {
   cursor: pointer;
 }
+button.talyx-banner-body::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+}
+button.talyx-banner-body > * {
+  position: relative;
+  z-index: 1;
+}
 button.talyx-banner-body:focus-visible {
   outline: var(--tx-space-half) solid var(--tx-ember);
   outline-offset: var(--tx-space-half);
   border-radius: var(--tx-radius-xs);
 }
-.talyx-banner-meta {
-  display: flex;
-  align-items: center;
-  gap: var(--tx-space-2);
-  min-width: 0;
-}
-.talyx-banner-module {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 var(--tx-space-1-half);
-  height: calc(var(--tx-space-4) + var(--tx-space-half));
-  border-radius: var(--tx-radius-xs);
-  background: var(--tx-ember-select);
-  border: var(--tx-hairline) solid var(--tx-ember-line);
-  color: var(--tx-ember-text);
-  font-size: var(--tx-size-2xs);
-  font-weight: var(--tx-weight-medium);
-  white-space: nowrap;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.talyx-banner-time {
-  margin-left: auto;
-  flex: none;
-  color: var(--tx-text-3);
-  font-family: var(--tx-font-mono);
-  font-size: var(--tx-size-2xs);
-  font-variant-numeric: tabular-nums;
-}
 .talyx-banner-title {
   color: var(--tx-text);
-  font-size: var(--tx-size-sm);
+  font-size: var(--tx-size);
   font-weight: var(--tx-weight-medium);
   line-height: var(--tx-leading);
   overflow: hidden;
@@ -422,7 +447,7 @@ button.talyx-banner-body:focus-visible {
 }
 .talyx-banner-message {
   color: var(--tx-text-2);
-  font-size: var(--tx-size-xs);
+  font-size: var(--tx-size-sm);
   line-height: var(--tx-leading);
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -430,136 +455,44 @@ button.talyx-banner-body:focus-visible {
   overflow: hidden;
   overflow-wrap: anywhere;
 }
-.talyx-banner-close {
+.talyx-banner-aside {
+  position: relative;
+  z-index: 2;
   flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-half);
   margin-top: calc(-1 * var(--tx-space-half));
   margin-right: calc(-1 * var(--tx-space-half));
 }
-.talyx-banner-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--tx-space-2);
-  padding: var(--tx-space-1) var(--tx-space-2);
-  border-radius: var(--tx-radius-menu);
-  pointer-events: auto;
-}
-.talyx-banner-count {
-  padding-left: var(--tx-space-1);
-  color: var(--tx-text-2);
+.talyx-banner-more.tx-btn {
+  padding: 0 var(--tx-space-1-half);
+  color: var(--tx-text-3);
   font-size: var(--tx-size-xs);
-  font-weight: var(--tx-weight-medium);
   font-variant-numeric: tabular-nums;
 }
-.talyx-banner-bar-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--tx-space-1);
+.talyx-banner-more.tx-btn:hover {
+  color: var(--tx-text);
+}
+.talyx-banner-close {
+  flex: none;
 }
 @keyframes talyx-banner-in {
   from { opacity: 0; transform: translateY(calc(-1 * var(--tx-space-1-half))); }
 }
+@media (prefers-reduced-transparency: reduce) {
+  .talyx-banner-surface.tx-glass {
+    background: var(--tx-glass-solid);
+    border-color: var(--tx-line-2);
+    box-shadow: var(--tx-glass-shadow);
+  }
+  .talyx-banner-surface.tx-glass::before {
+    display: none;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
-  .talyx-banner-card { animation: none; }
+  .talyx-banner-surface.tx-glass { animation: none; }
 }
-
-/* A changed module setting held in Global until Apply. */
-.talyx-apply-bar {
-  display: flex;
-  align-items: center;
-  gap: var(--tx-space-4);
-  flex: none;
-  min-height: calc(var(--tx-button) + var(--tx-space-5));
-  padding: 0 var(--tx-space-4) 0 var(--tx-space-8);
-  border-top: var(--tx-hairline) solid var(--tx-line-2);
-  background: var(--tx-card);
-  color: var(--tx-text-2);
-  font-size: var(--tx-size-sm);
-}
-.talyx-apply-bar-text { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; white-space: nowrap; overflow: hidden; }
-.talyx-apply-bar-text > span:nth-child(2) { color: var(--tx-text); margin-right: var(--tx-space-2); }
-.talyx-apply-bar-text strong { color: var(--tx-text); font-weight: var(--tx-weight-medium); font-variant-numeric: tabular-nums; font-size: var(--tx-size-xs); }
-.talyx-apply-bar-text .tx-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); flex: none; color: var(--tx-text-3); }
-.talyx-apply-bar-where { display: inline-flex; align-items: center; gap: var(--tx-space-1); color: var(--tx-text-3); }
-.talyx-apply-bar-where .tx-icon { width: var(--tx-space-3); height: var(--tx-space-3); }
-.talyx-apply-bar-end { margin-left: auto; display: flex; flex: none; gap: var(--tx-space-2); }
-.talyx-apply-from { color: var(--tx-text-3); font-variant-numeric: tabular-nums; font-size: var(--tx-size-xs); }
-
-/* The choice after Apply */
-.talyx-apply-body { display: flex; flex-direction: column; gap: var(--tx-space-5); }
-.talyx-apply-change {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas: "where values" "what values";
-  align-items: center;
-  column-gap: var(--tx-space-4);
-  row-gap: var(--tx-space-half);
-  padding: var(--tx-space-3) var(--tx-space-4);
-  border: var(--tx-hairline) solid var(--tx-line);
-  border-radius: var(--tx-radius-sm);
-  background: var(--tx-panel);
-}
-.talyx-apply-where { grid-area: where; display: inline-flex; align-items: center; gap: var(--tx-space-1); color: var(--tx-text-3); font-size: var(--tx-size-xs); }
-.talyx-apply-where .tx-icon { width: var(--tx-space-3); height: var(--tx-space-3); }
-.talyx-apply-what { grid-area: what; color: var(--tx-text); font-size: var(--tx-size); font-weight: var(--tx-weight-medium); }
-.talyx-apply-values { grid-area: values; display: inline-flex; align-items: center; gap: var(--tx-space-2); }
-.talyx-apply-values .tx-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); color: var(--tx-text-3); }
-.talyx-apply-values strong { color: var(--tx-text); font-variant-numeric: tabular-nums; font-size: var(--tx-size-sm); font-weight: var(--tx-weight-medium); }
-.talyx-apply-values .talyx-apply-from { font-size: var(--tx-size-sm); }
-
-.talyx-choices { display: flex; flex-direction: column; gap: var(--tx-space-1); }
-.talyx-choice {
-  display: flex;
-  align-items: center;
-  gap: var(--tx-space-3);
-  width: 100%;
-  min-height: calc(var(--tx-row) + var(--tx-space-2-half));
-  padding: 0 var(--tx-space-3);
-  border: var(--tx-hairline) solid transparent;
-  border-radius: var(--tx-radius-sm);
-  background: none;
-  color: var(--tx-text-2);
-  font: inherit;
-  font-size: var(--tx-size);
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--tx-row-time) var(--tx-ease);
-}
-.talyx-choice:hover { background: var(--tx-hover); }
-.talyx-choice[aria-checked="true"] { border-color: var(--tx-line-2); background: var(--tx-chosen); color: var(--tx-text); }
-.talyx-choice:focus-visible { outline: var(--tx-space-half) solid var(--tx-ember); outline-offset: calc(var(--tx-space-half) * -1); }
-.talyx-radio {
-  width: var(--tx-icon);
-  height: var(--tx-icon);
-  flex: none;
-  display: grid;
-  place-items: center;
-  border: var(--tx-hairline) solid var(--tx-line-3);
-  border-radius: 50%;
-}
-.talyx-choice[aria-checked="true"] .talyx-radio { border-color: var(--tx-ember); }
-.talyx-choice[aria-checked="true"] .talyx-radio::after { content: ''; width: var(--tx-space-2); height: var(--tx-space-2); border-radius: 50%; background: var(--tx-ember); }
-.talyx-choice-label { flex: 1; min-width: 0; }
-.talyx-choice-end { flex: none; color: var(--tx-text-3); font-variant-numeric: tabular-nums; font-size: var(--tx-size-xs); }
-
-.talyx-apply-list { display: flex; flex-direction: column; margin: 0 0 var(--tx-space-1) calc(var(--tx-icon) + var(--tx-space-6)); border: var(--tx-hairline) solid var(--tx-line); border-radius: var(--tx-radius-sm); background: var(--tx-panel); }
-.talyx-apply-list-head { display: flex; align-items: center; padding: var(--tx-space-1) var(--tx-space-3); border-bottom: var(--tx-hairline) solid var(--tx-line); }
-.talyx-apply-scroll { max-height: calc(var(--tx-row) * 5.5); overflow-y: auto; scrollbar-width: none; padding: var(--tx-space-1) 0; }
-.talyx-apply-scroll::-webkit-scrollbar { display: none; }
-.talyx-apply-ws { display: flex; align-items: center; gap: var(--tx-space-2); min-height: var(--tx-row); padding: 0 var(--tx-space-3); }
-.talyx-apply-ws:hover { background: var(--tx-hover); }
-.talyx-apply-ws .tx-check { flex: 1; min-width: 0; }
-.talyx-apply-ws .tx-check > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.talyx-apply-open { flex: none; color: var(--tx-text-3); font-size: var(--tx-size-xs); }
-
-/* The workspace side: what this workspace keeps apart from global. */
-.talyx-group-path { display: inline-flex; align-items: center; gap: var(--tx-space-1); }
-.talyx-group-path > span:first-child { color: var(--tx-text-3); font-weight: var(--tx-weight-medium); }
-.talyx-group-path .tx-icon { width: var(--tx-space-3); height: var(--tx-space-3); color: var(--tx-text-4); }
-.talyx-override { display: inline-flex; align-items: center; gap: var(--tx-space-2); flex: none; font-variant-numeric: tabular-nums; font-size: var(--tx-size-sm); }
-.talyx-override .tx-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); color: var(--tx-text-4); }
-.talyx-override-global { color: var(--tx-text-3); cursor: default; }
-.talyx-override-value { color: var(--tx-text); }
 
 /* A version's notes, as the release wrote them (Markdown). */
 .talyx-update-lead { margin: 0 0 var(--tx-space-3); color: var(--tx-text-2); line-height: var(--tx-leading); }

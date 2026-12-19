@@ -25,7 +25,7 @@ from vocabulary.instruments import MarketInstrument, MarketSeries, ohlcv_series
 from . import bar_gaps, bars, calendars, derived, fill_coord
 from .common import DAY_NS, MarketError, now_ns, problem_of, time_range
 from .planner import RETRY_REFUSED, Layers, Unit
-from .routing import duration_ns, in_worker, period_start
+from .routing import duration_ns, in_worker, period_reaches, period_start
 from .sources.base import Target
 from .store import SeriesKey, Spans
 
@@ -319,7 +319,12 @@ class Data:
         now = now_ns()
         periods.sort(key=lambda p: timeframe_nanoseconds(p["timeframe"]), reverse=True)
         basis = series.priceBasis
-        chosen = next((p for p in periods if start is None or period_start(p, basis, now) <= start), None)
+        chosen = next(
+            (p for p in periods if start is None or period_start(p, basis, now) <= start),
+            None,
+        )
+        if chosen is None and start is not None:
+            chosen = next((p for p in periods if period_reaches(p, basis, start, now)), None)
         if chosen is None:
             chosen = min(periods, key=lambda p: period_start(p, basis, now))
         key = self._key(instrument, series, chosen["timeframe"], environment)
@@ -328,6 +333,46 @@ class Data:
             if not (self._legacy_yfinance_precious(instrument, pointer) and source == "dukascopy"):
                 source = pointer["source"]
         return Plan(instrument, series, kind, key, chosen["timeframe"], source, chosen)
+
+    def _free_fallback_plan(
+        self,
+        instrument: dict,
+        series: MarketSeries,
+        current: Plan,
+        start: int | None,
+        tried_sources: set[str],
+    ) -> Plan | None:
+        """Fallback to the next usable non-usage-billed source (e.g. Databento 402 -> Yahoo)."""
+        target_tf = series.timeframe
+        tf_query = "1d" if (target_tf and not bars.is_intraday(target_tf)) else (target_tf or "1d")
+        ranked = self.market.registry.rank(instrument, current.kind, tf_query, history=True)
+        now = now_ns()
+        for sid, _row in ranked:
+            if sid in tried_sources:
+                continue
+            entry = self.market.registry.entries.get(sid)
+            if entry is None or getattr(entry.source, "usage_billed", False):
+                continue
+            if not bars.is_intraday(target_tf or "1d"):
+                period = self._period(sid, instrument, "1d")
+                if period is None:
+                    continue
+                key = self._key(instrument, series, "1d", current.key.environment)
+                return Plan(instrument, series, current.kind, key, "1d", sid, period)
+            periods = [
+                p for p in self.market.registry.periods(sid, instrument, current.kind)
+                if bars.is_intraday(p["timeframe"]) and bars.divides(p["timeframe"], target_tf, instrument["calendarId"])
+            ]
+            if not periods:
+                continue
+            periods.sort(key=lambda p: timeframe_nanoseconds(p["timeframe"]), reverse=True)
+            basis = series.priceBasis
+            chosen = next((p for p in periods if start is None or period_start(p, basis, now) <= start), None)
+            if chosen is None:
+                chosen = min(periods, key=lambda p: period_start(p, basis, now))
+            key = self._key(instrument, series, chosen["timeframe"], current.key.environment)
+            return Plan(instrument, series, current.kind, key, chosen["timeframe"], sid, chosen)
+        return None
 
     def _plan_base(self, instrument, series, base, environment):
         key = self._key(instrument, series, base, environment)
@@ -561,12 +606,18 @@ class Data:
                 have_spans = [span for span in (ptr["spans"] if ptr else ()) if span[2] == "have"]
                 return True, Spans.missing(have_spans, a, b)
 
-            async def _commit_locked(history, commit_start: int, commit_end: int) -> None:
+            async def _commit_locked(
+                history,
+                commit_start: int,
+                commit_end: int,
+                *,
+                exclude_spans: list[tuple[int, int]] = (),
+            ) -> None:
                 async with self.lock(plan.key):
                     ok, _ = await in_worker(_source_matches_and_unheld)
                     if not ok:
                         return
-                    await self.commit(plan, history, commit_start, commit_end)
+                    await self.commit(plan, history, commit_start, commit_end, exclude_spans=exclude_spans)
 
             async def _unavailable_locked(a: int, b: int, retry_at: int, problem: dict) -> None:
                 async with self.lock(plan.key):
@@ -687,13 +738,17 @@ class Data:
                             await _commit_locked(history, commit_start, commit_end)
                             end_cursor = commit_start
                             continue
-                        await _commit_locked(history, commit_start, commit_end)
-                        if unit.archive is not None and history.empty_reason is None:
-                            child_probs = await asyncio.gather(*(run(item) for item in layers.unanswered(
+                        unanswered_units: list[Unit] = []
+                        if unit.archive is not None and history.empty_reason is None and layers is not None:
+                            unanswered_units = layers.unanswered(
                                 Unit(cursor, min(commit_end, end_cursor), unit.archive),
                                 history.columns["time"] if bars.length(history.columns) else [], history.none,
                                 api=use_api,
-                            )))
+                            )
+                        exclude_spans = [(item.start, item.end) for item in unanswered_units if item.end > item.start]
+                        await _commit_locked(history, commit_start, commit_end, exclude_spans=exclude_spans)
+                        if unanswered_units:
+                            child_probs = await asyncio.gather(*(run(item) for item in unanswered_units))
                             if unit_problem is None:
                                 unit_problem = next((p for p in child_probs if p is not None), None)
                         cursor = next_cursor
@@ -766,7 +821,15 @@ class Data:
             await self.fill_actions(plan, page_start, end, READ_REQUEST_LIMIT, environment)
         return result
 
-    async def commit(self, plan: Plan, history, start: int, end: int) -> None:
+    async def commit(
+        self,
+        plan: Plan,
+        history,
+        start: int,
+        end: int,
+        *,
+        exclude_spans: list[tuple[int, int]] = (),
+    ) -> None:
         identity = self.market.identity
         instrument_id = plan.instrument["instrumentId"]
         revision = await in_worker(self.market.next_revision, plan.key.instrument_id)
@@ -776,7 +839,7 @@ class Data:
             actions = [row for row in actions if start <= int(row["exDate"]) < end]
             await in_worker(self.market.actions.write, instrument_id, actions, start=start, end=end,
                             source=plan.source_id, revision=revision)
-        columns = await in_worker(self._store_answer, plan, history, start, end, revision)
+        columns = await in_worker(self._store_answer, plan, history, start, end, revision, exclude_spans)
         if plan.key.capability == "trades" and bars.length(columns):
             micro = getattr(self.market, "microstructure", None)
             if micro is not None:
@@ -787,7 +850,15 @@ class Data:
             if await in_worker(identity.observe_first_bar, instrument_id, int(columns["time"][0])):
                 self.market.instrument_changed(instrument_id)
 
-    def _store_answer(self, plan: Plan, history, start: int, end: int, revision: int) -> bars.Columns:
+    def _store_answer(
+        self,
+        plan: Plan,
+        history,
+        start: int,
+        end: int,
+        revision: int,
+        exclude_spans: list[tuple[int, int]] = (),
+    ) -> bars.Columns:
         """One source answer for [start, end) into the series.
 
         Only rows inside the span asked for are kept (the span ends at the publish cutoff, so nothing unpublished
@@ -808,6 +879,16 @@ class Data:
         if late is not None:
             fetched = [(start, late)] if late > start else []
             none = [(a, min(b, late)) for a, b in none if a < late]
+        clipped_ex: list[tuple[int, int]] = []
+        if exclude_spans and fetched:
+            clipped_ex = [(max(a, start), min(b, late if late is not None else end)) for a, b in exclude_spans if b > a]
+            clipped_ex = [(a, b) for a, b in clipped_ex if b > a]
+            if clipped_ex:
+                fetched = [
+                    piece
+                    for lo, hi in fetched
+                    for piece in bar_gaps.split_covered_spans(lo, hi, clipped_ex)
+                ]
         if plan.kind == "bars":
             if bars.length(columns):
                 bad = bars.inconsistent(columns)
@@ -834,7 +915,8 @@ class Data:
                 if min(b, eff_end) > max(a, start, 0)
             ]
             if clipped_holes:
-                fetched = bar_gaps.split_covered_spans(start, eff_end, clipped_holes)
+                excluded_spans = [*clipped_ex, *clipped_holes]
+                fetched = bar_gaps.split_covered_spans(start, eff_end, excluded_spans) if eff_end > start else []
                 if bars.length(columns) and fetched:
                     self._partial_gaps.resolve(plan.key, fetched)
                 hole_unavail, hole_none = self._partial_gaps.classify(
@@ -970,11 +1052,25 @@ class Data:
                                           limit)
         result = Fill("skipped" if fill_mode == "none" else "not_needed")
         if fill_mode == "await" and plan.source_id is not None:
+            from .routing import BILLING
+            tried_sources: set[str] = {plan.source_id}
             while True:
                 try:
                     result = await self.fill(plan, start, window_end, limit=request_limit)
                     break
                 except MarketError as exc:
+                    if (
+                        (exc.code == "payment_required" or exc.status == 402)
+                        and BILLING.get() != "paid"
+                        and plan.kind == "bars"
+                    ):
+                        ptr = await in_worker(self.store.pointer, plan.key)
+                        if not ptr or not ptr.get("parts"):
+                            fallback = self._free_fallback_plan(instrument, series, plan, start, tried_sources)
+                            if fallback is not None:
+                                plan = fallback
+                                tried_sources.add(plan.source_id)
+                                continue
                     # A page before a time (scrolling back, a chart's intrabars reaching back) fills what the read
                     # bound allows, newest first, and says there is more before it: the next page asks for the rest.
                     if exc.code != "fill_too_large" or explicit_start or before is None or window_end - start < 2:
@@ -1066,8 +1162,9 @@ class Data:
                 continue
             ranked = self.market.registry.rank(instrument, kind, "1d" if kind == "bars" else None)
             intraday = self.market.registry.rank(instrument, kind, "intraday") if kind == "bars" else []
+            live_only = self.market.registry.rank(instrument, kind, None, history=False) if kind != "bars" else []
             sources = {}
-            for source_id, row in ranked + intraday:
+            for source_id, row in ranked + intraday + live_only:
                 row_periods = row.get("periods") or []
                 if not row_periods:
                     sources.setdefault(None, (source_id, row, None))

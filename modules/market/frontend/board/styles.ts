@@ -589,4 +589,19 @@ export const boardStyles = `
 @container mkb (max-width: 1149px) {
   .mkb-cn-overview { grid-template-rows: minmax(240px, auto) minmax(360px, 1fr); }
 }
+/* ══ Narrow multi-pane layout (<650px): single-column stack so mover code & price columns never clip or blank ══ */
+@container mkb (max-width: 650px) {
+  .mkb-o3 { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(320px, auto); }
+  .mkb-o3 > section:nth-child(1) { grid-column: 1; grid-row: 1; }
+  .mkb-o3 > section:nth-child(3) { grid-column: 1; grid-row: 2; border-left: 0; border-top: var(--tx-hairline) solid var(--tx-line); }
+  .mkb-o3 > section:nth-child(2) { grid-column: 1; grid-row: 3; min-height: 320px; }
+  .mkb-side.mkb-pool { table-layout: fixed; width: 100%; }
+  .mkb-pool th:first-child, .mkb-pool td:first-child { width: auto; min-width: 0; overflow: hidden; }
+  .mkb-pool td:nth-child(2) { width: 84px; }
+  .mkb-pool th:last-child, .mkb-pool td:last-child { width: 72px; }
+  .mkb-pool .mkb-inst { gap: var(--tx-space-1-half); }
+  .mkb-pool .mkb-inst[data-sym] b { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+  .mkb-pool .mkb-inst span.mkb-inst-code { flex: 0 0 auto; }
+  .mkb-cn-overview > section.mkb-cn-lists { min-height: 240px; }
+}
 `;

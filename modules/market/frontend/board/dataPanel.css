@@ -794,18 +794,98 @@
   white-space: nowrap;
 }
 
-.mkb-dp-basis-row {
+.mkb-dp-groups {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
   gap: var(--tx-space-2);
-  padding: var(--tx-space-2) var(--tx-pad) 0;
 }
 
-.mkb-dp-basis-label {
+.mkb-dp-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.mkb-dp-group + .mkb-dp-group {
+  padding-top: var(--tx-space-2);
+  border-top: var(--tx-hairline) solid var(--tx-line);
+}
+
+.mkb-dp-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--tx-space-1-half) var(--tx-space-2);
+  padding: 0 var(--tx-pad) var(--tx-space-1-half);
+  max-width: 680px;
+}
+
+.mkb-dp-group-title {
+  display: inline-flex;
+  align-items: baseline;
+  font-size: var(--tx-size-xs);
+  font-weight: var(--tx-weight-medium);
+  color: var(--tx-text-3);
+}
+
+.mkb-dp-kind-note {
+  margin-left: var(--tx-space-1-half);
   font-size: var(--tx-size-xs);
   color: var(--tx-text-3);
+}
+
+.mkb-dp-rec-stall {
+  color: var(--tx-watch);
+  font-size: var(--tx-size-sm);
+}
+
+.mkb-dp-job-fails {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: var(--tx-space-1);
+}
+
+.mkb-dp-job-fail-line {
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mkb-dp-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2);
+}
+
+.mkb-dp-confirm-body .mkb-dp-est-card {
+  margin: 0;
+}
+
+.mkb-dp-import-opts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--tx-space-2);
+  margin-bottom: var(--tx-space-2);
+}
+
+.mkb-dp-import-done {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2);
+}
+
+.mkb-dp-import-done-title {
+  font-size: var(--tx-size);
+  font-weight: var(--tx-weight-medium);
+  color: var(--tx-text);
+}
+
+.mkb-ev2-wl-pick {
+  max-width: 152px;
+  min-width: 96px;
 }
 
 .mkb-sc-retry {
