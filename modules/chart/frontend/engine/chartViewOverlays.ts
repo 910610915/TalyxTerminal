@@ -15,7 +15,8 @@ import { countdownText } from "./countdown";
 import { PriceLabels, lastValueLabel, type PriceLabel, type SeriesLabels } from "./priceLabels";
 import { MEASURED_SCALE, type ScaleSide } from "./chartViewScale";
 import type { AlertLine } from "./alertLines";
-import type { GeometryBar } from "../drawings/types";
+import type { Drawing, GeometryBar } from "../drawings/types";
+import type { AnchoredVwapPrefix } from "../drawings/statisticalOverlays";
 
 export interface AlertLook { color?: string; width?: number; style?: "solid" | "dashed" | "dotted" }
 const ALERT_STYLES = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted } as const;
@@ -43,6 +44,108 @@ export interface OverlayManagerHost {
   isFootprintCanvasActive(): boolean;
   getSide(): ScaleSide;
   getPointValue(): number | null;
+  getAvwapPrefix?(drawing: Drawing): AnchoredVwapPrefix | null;
+}
+
+export interface GeometryBarCache {
+  count: number;
+  firstTime: number | undefined;
+  lastTime: number | undefined;
+  open: number | undefined;
+  high: number | undefined;
+  low: number | undefined;
+  close: number | undefined;
+  volume: number | null | undefined;
+  bars: GeometryBar[];
+}
+
+/** Incrementally maintain GeometryBar[] in O(1) on forming ticks and O(delta) on appends,
+    rebuilding cleanly when invalidated (`prev === null`) or on window replace/trim. */
+export function syncGeometryBarsCache(
+  bars: Bars,
+  prev: GeometryBarCache | null,
+): GeometryBarCache {
+  const count = bars.time.length;
+  const firstTime = bars.time[0], lastTime = bars.time[count - 1];
+  const open = bars.open[count - 1], high = bars.high[count - 1], low = bars.low[count - 1], close = bars.close[count - 1], volume = bars.volume[count - 1];
+  if (prev) {
+    if (
+      prev.count === count
+      && prev.firstTime === firstTime
+      && prev.lastTime === lastTime
+      && prev.open === open
+      && prev.high === high
+      && prev.low === low
+      && prev.close === close
+      && prev.volume === volume
+    ) return prev;
+    // O(1) forming tick update on the tail bar.
+    if (
+      count > 0
+      && prev.count === count
+      && prev.firstTime === firstTime
+      && prev.lastTime === lastTime
+      && (count < 2 || prev.bars[count - 2]?.time === bars.time[count - 2])
+    ) {
+      const tail = prev.bars[count - 1];
+      tail.open = open;
+      tail.high = high;
+      tail.low = low;
+      tail.close = close;
+      tail.volume = volume;
+      prev.open = open;
+      prev.high = high;
+      prev.low = low;
+      prev.close = close;
+      prev.volume = volume;
+      return prev;
+    }
+    // O(delta) append of new tail bars without reallocating the 50k array.
+    if (
+      prev.count > 0
+      && count > prev.count
+      && prev.firstTime === firstTime
+      && bars.time[prev.count - 1] === prev.lastTime
+    ) {
+      const prevIdx = prev.count - 1;
+      const prevTail = prev.bars[prevIdx];
+      prevTail.open = bars.open[prevIdx];
+      prevTail.high = bars.high[prevIdx];
+      prevTail.low = bars.low[prevIdx];
+      prevTail.close = bars.close[prevIdx];
+      prevTail.volume = bars.volume[prevIdx];
+      for (let index = prev.count; index < count; index++) {
+        prev.bars.push({
+          time: bars.time[index],
+          open: bars.open[index],
+          high: bars.high[index],
+          low: bars.low[index],
+          close: bars.close[index],
+          volume: bars.volume[index],
+        });
+      }
+      prev.count = count;
+      prev.lastTime = lastTime;
+      prev.open = open;
+      prev.high = high;
+      prev.low = low;
+      prev.close = close;
+      prev.volume = volume;
+      return prev;
+    }
+  }
+  const list: GeometryBar[] = new Array(count);
+  for (let index = 0; index < count; index++) {
+    list[index] = {
+      time: bars.time[index],
+      open: bars.open[index],
+      high: bars.high[index],
+      low: bars.low[index],
+      close: bars.close[index],
+      volume: bars.volume[index],
+    };
+  }
+  return { count, firstTime, lastTime, open, high, low, close, volume, bars: list };
 }
 
 export class ChartOverlayManager {
@@ -53,16 +156,7 @@ export class ChartOverlayManager {
   private readonly mainPrimitives = new Set<ISeriesPrimitive<number>>();
   private readonly paintListeners = new Set<() => void>();
   private readonly paintHook: PaintHookPrimitive;
-  private geometry: {
-    count: number;
-    firstTime: number | undefined;
-    lastTime: number | undefined;
-    high: number | undefined;
-    low: number | undefined;
-    close: number | undefined;
-    volume: number | null | undefined;
-    bars: GeometryBar[];
-  } | null = null;
+  private geometry: GeometryBarCache | null = null;
   private closeTime: number | null = null;
   private watermark: ITextWatermarkPluginApi<number> | null = null;
   private watermarkText: string | null = null;
@@ -170,30 +264,21 @@ export class ChartOverlayManager {
       formatTime: time => host.scale.formatHorzItem(host.scale.convertHorzItemToInternal(time)),
       formatPrice: price => this.labels.formatValue(entry.host ?? host.getMain(), price),
       get pointValue() { return host.getPointValue(); },
+      avwapPrefix: drawing => host.getAvwapPrefix?.(drawing) ?? null,
     });
     return entry;
   }
 
-  /** Bars as objects for drawings that read them; rebuilt only when the bars changed. */
+  /** Invalidate cached GeometryBar[] on full window replace/splice so interior bar revisions never stay stale. */
+  invalidateGeometry(): void {
+    this.geometry = null;
+  }
+
+  /** Bars as objects for drawings that read them; incrementally updated in O(1) on forming ticks
+      and O(delta) on appends, rebuilding only on window replaces/trims. */
   private geometryBars(): GeometryBar[] {
-    const bars = this.host.getBars(), count = bars.time.length;
-    const firstTime = bars.time[0], lastTime = bars.time[count - 1];
-    const high = bars.high[count - 1], low = bars.low[count - 1], close = bars.close[count - 1], volume = bars.volume[count - 1];
-    if (
-      this.geometry
-      && this.geometry.count === count
-      && this.geometry.firstTime === firstTime
-      && this.geometry.lastTime === lastTime
-      && this.geometry.high === high
-      && this.geometry.low === low
-      && this.geometry.close === close
-      && this.geometry.volume === volume
-    ) return this.geometry.bars;
-    const list = bars.time.map((time, index) => ({
-      time, open: bars.open[index], high: bars.high[index], low: bars.low[index], close: bars.close[index], volume: bars.volume[index],
-    }));
-    this.geometry = { count, firstTime, lastTime, high, low, close, volume, bars: list };
-    return list;
+    this.geometry = syncGeometryBarsCache(this.host.getBars(), this.geometry);
+    return this.geometry.bars;
   }
 
   layer(pane: number): DrawingLayer | null {

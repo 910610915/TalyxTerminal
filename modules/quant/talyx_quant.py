@@ -90,12 +90,22 @@ else:
 # the notebook client subclasses pandas.DataFrame and the signal engine
 # imports pandas, neither of which a strategy parameter declaration needs.
 if TYPE_CHECKING:
-    from .quant_api.notebook import LibraryValues, RunHandle, backtest, data, library, run
+    from .quant_api.notebook import (
+        LibraryValues,
+        RunHandle,
+        SignalEvaluation,
+        backtest,
+        data,
+        evaluate_signal,
+        library,
+        run,
+        show_in_chart,
+    )
     from .quant_api.research import ALPHA158_NAMES
 
 
 def __getattr__(name: str):
-    if name in {"LibraryValues", "RunHandle", "backtest", "data", "library", "run"}:
+    if name in {"LibraryValues", "RunHandle", "SignalEvaluation", "backtest", "data", "evaluate_signal", "library", "run", "show_in_chart"}:
         return getattr(_api.notebook, name)
     if name == "ALPHA158_NAMES":
         return _api.research.ALPHA158_NAMES
@@ -125,6 +135,7 @@ __all__ = [
     "ResearchData",
     "RunHandle",
     "SeriesUnavailable",
+    "SignalEvaluation",
     "SignalsView",
     "StrategyContext",
     "TimeInForce",
@@ -136,6 +147,7 @@ __all__ = [
     "choice",
     "compute_real_vwap",
     "data",
+    "evaluate_signal",
     "fit_size",
     "library",
     "ops",
@@ -144,6 +156,7 @@ __all__ = [
     "rebalance_period_key",
     "risk_size",
     "run",
+    "show_in_chart",
     "table",
     "trading_day",
 ]

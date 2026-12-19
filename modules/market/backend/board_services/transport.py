@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -9,7 +10,13 @@ import numpy as np
 
 from ..common import MarketError
 from ..sources.eastmoney import DATACENTER_URL as EM_DATACENTER_URL
-from ..sources.tencent import parse_tencent_quotes, tencent_symbol
+from ..sources.precious import canonical_precious_code, precious_price_decimals
+from ..sources.tencent import (
+    is_deprecated_bse_code,
+    parse_tencent_minute,
+    parse_tencent_quotes,
+    tencent_symbol,
+)
 from ..store import SeriesKey
 from .common import adjusted_daily_closes, compute_adjusted_metrics, market_code_for_venue
 from .parsers import parse_yahoo_spark
@@ -109,6 +116,89 @@ class BoardTransportService:
                     out[orig] = {**parsed, "last": parsed["price"]}
         return out
 
+    async def _fetch_tencent_minute(
+        self,
+        market: str,
+        symbol: str,
+        *,
+        ttl_seconds: float = 45.0,
+        force: bool = False,
+        timeout: float = 4.5,
+    ) -> dict[str, Any] | None:
+        """Fetch free CN/HK single-day minute series from Tencent ``minute/query`` via Egress.
+
+        Uses a 45s in-memory TTL cache, singleflight dedup, and a bounded concurrency semaphore.
+        NEVER writes into ``Market.store``.
+        """
+        b = self.board
+        mkt = (market or "").strip().upper()
+        if mkt not in ("CN", "HK"):
+            return None
+        if not b._source_enabled("tencent") or not b._can_refresh(b.tencent_minute_url):
+            return None
+        if mkt == "CN" and is_deprecated_bse_code(symbol):
+            return None
+        try:
+            tcode = tencent_symbol({"venueId": mkt, "symbol": symbol})
+        except MarketError:
+            return None
+
+        async def _load() -> dict[str, Any] | None:
+            async with b._tencent_minute_sem:
+                payload = await b.market.egress.json(
+                    "tencent",
+                    b.tencent_minute_url,
+                    params={"code": tcode},
+                    timeout=timeout,
+                )
+            return parse_tencent_minute(payload, tcode)
+
+        return await b._cache.fetch_entry(
+            b._tencent_minute_cache,
+            tcode,
+            ttl_seconds,
+            _load,
+            force=force,
+            timeout=timeout,
+            task_namespace="tc_min",
+        )
+
+    async def _fetch_tencent_minute_batch(
+        self,
+        pairs: list[tuple[str, str]],
+        *,
+        ttl_seconds: float = 45.0,
+        force: bool = False,
+        timeout: float = 4.5,
+        max_items: int = 40,
+    ) -> dict[str, dict[str, Any]]:
+        """Bounded-concurrency + singleflight Tencent ``minute/query`` batch for CN/HK symbols."""
+        b = self.board
+        if not pairs or not b._source_enabled("tencent") or not b._can_refresh(b.tencent_minute_url):
+            return {}
+        unique: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for mkt, sym in pairs:
+            key = (mkt.upper(), sym)
+            if key[0] not in ("CN", "HK") or not sym or key in seen:
+                continue
+            seen.add(key)
+            unique.append(key)
+            if len(unique) >= max_items:
+                break
+        if not unique:
+            return {}
+
+        out: dict[str, dict[str, Any]] = {}
+
+        async def _one(mkt: str, sym: str) -> None:
+            res = await self._fetch_tencent_minute(mkt, sym, ttl_seconds=ttl_seconds, force=force, timeout=timeout)
+            if res and res.get("points"):
+                out[sym] = res
+
+        await asyncio.gather(*(_one(m, s) for m, s in unique), return_exceptions=True)
+        return out
+
     def _local_summary(self, rec: dict[str, Any], *, industry: str | None = None) -> dict[str, Any]:
         b = self.board
         iid = rec["instrumentId"]
@@ -118,11 +208,11 @@ class BoardTransportService:
         key = SeriesKey(iid, "ohlcv", "last", "continuous" if is_crypto else "regular", "1d")
         cols = b.market.store.last_rows(key, None, 65)
         last = prev = pct_v = turnover = volume = None
-        spark: list[float] = []
+        daily_spark: list[float] = []
         if cols and len(cols.get("close", ())):
             adj_closes = adjusted_daily_closes(b.market.actions, rec, key, cols)
             m = compute_adjusted_metrics(cols["close"], cols.get("time"), adj_closes=adj_closes, is_crypto=is_crypto)
-            last, prev, pct_v, spark = m.get("last"), m.get("prev"), m.get("pct"), m.get("spark") or []
+            last, prev, pct_v, daily_spark = m.get("last"), m.get("prev"), m.get("pct"), m.get("dailySpark") or []
             if "turnover" in cols and len(cols["turnover"]) and np.isfinite(cols["turnover"][-1]):
                 turnover = float(cols["turnover"][-1])
             elif "volume" in cols and len(cols["volume"]) and np.isfinite(cols["volume"][-1]) and last is not None:
@@ -131,16 +221,20 @@ class BoardTransportService:
             if "volume" in cols and len(cols["volume"]) and np.isfinite(cols["volume"][-1]):
                 volume = float(cols["volume"][-1])
         mkt_code = market_code_for_venue(venue)
-        kind = "index" if rec.get("assetClass") == "index" else "fx" if venue == "FX" else "perp" if rec.get("marketType") == "swap" else "spot" if mkt_code == "CR" else "equity"
+        kind = "index" if rec.get("assetClass") == "index" else "fx" if venue == "FX" or venue.lower().startswith("mt5:") else "perp" if rec.get("marketType") == "swap" else "spot" if mkt_code == "CR" else "equity"
         resolved_ind = industry if industry is not None else b.resolve_industries([rec]).get(iid, "")
-        sym_u = str(rec.get("symbol") or "").upper()
-        default_dp = 2 if sym_u == "XAUUSD" else 3 if sym_u == "XAGUSD" else (4 if mkt_code == "FX" and (last or 10) < 20 else 2)
+        p_code = canonical_precious_code(str(rec.get("symbol") or "")) if venue.upper() == "FX" else None
+        if p_code:
+            default_dp = precious_price_decimals(p_code)
+        else:
+            default_dp = 4 if mkt_code == "FX" and (last or 10) < 20 else 2
         return {
             "instrumentId": iid, "symbol": sym, "code": sym, "name": str(rec.get("name") or sym),
             "base": rec.get("base"), "venue": venue, "market": mkt_code, "kind": kind,
-            "ccy": str(rec.get("currency") or ("CNY" if mkt_code == "CN" else "HKD" if mkt_code == "HK" else "USD")),
+            "ccy": str(rec.get("currency") or ("CNY" if mkt_code == "CN" else "HKD" if mkt_code == "HK" else "TWD" if mkt_code == "TW" else "USD")),
             "dp": default_dp, "last": last, "prev": prev, "pct": pct_v, "turnover": turnover,
-            "volume": volume, "spark": spark, "sym": mkt_code in ("US", "CR"), "crypto": mkt_code == "CR",
+            "volume": volume, "spark": [], "intradaySpark": [], "dailySpark": daily_spark,
+            "sym": mkt_code in ("US", "CR"), "crypto": mkt_code == "CR",
             "industry": resolved_ind, "closed": b._is_market_closed(rec),
         }
 

@@ -6,7 +6,7 @@ import pandas as pd
 
 from .i18n import t
 
-PERIOD_CODE = {"weekly": "W-FRI", "monthly": "M", "quarterly": "Q", "yearly": "Y"}
+PERIOD_CODE = {"daily": "D", "weekly": "W-FRI", "monthly": "M", "quarterly": "Q", "yearly": "Y"}
 STALE_DAYS = 20
 
 

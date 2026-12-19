@@ -32,6 +32,9 @@ from ...native.strategy_engine.analysis import (
     run_cost_sensitivity,
     run_lookahead_check,
     run_monte_carlo,
+    run_walk_forward_by_year,
+    run_walk_forward_cost_sensitivity,
+    run_walk_forward_lookahead_check,
 )
 from ...native.strategy_engine.clock import ClockEngine
 from ...native.strategy_engine.indicators import SUPPORTED_INDICATORS
@@ -43,6 +46,7 @@ from ...native.strategy_engine.sweep import (
     run_walk_forward,
     sweep_edges,
     sweep_neighbours,
+    window_rates,
 )
 from ...native.strategy_presets import (
     DEFAULT_PRESET_ID,
@@ -215,10 +219,18 @@ class StrategyAdapter(DomainAdapter):
         return preset_list()
 
     def create_defaults(self, args: dict[str, Any], *, preset: dict[str, Any] | None = None) -> dict[str, Any]:
+        from_ver = args.get("fromVersion")
+        from_kind = args.get("_fromVersionKind")
+        inherited_data = dict(args.get("_fromVersionData") or {})
+        default_from_preset = (
+            "strategy_allocation_rebalance"
+            if from_ver and from_kind == "allocation"
+            else ("strategy_signal_long_only" if from_ver else DEFAULT_PRESET_ID)
+        )
         chosen_preset = (
             _native_preset_by_id(preset["id"])
             if preset and preset.get("id")
-            else (_native_preset_by_id("strategy_signal_long_only" if args.get("fromVersion") else DEFAULT_PRESET_ID) if not args.get("code") else None)
+            else (_native_preset_by_id(default_from_preset) if not args.get("code") else None)
         )
         base_code = chosen_preset["code"] if chosen_preset else STRATEGY_MA_CROSS
         code = args.get("code") or base_code
@@ -226,11 +238,15 @@ class StrategyAdapter(DomainAdapter):
         user_data = dict(args.get("data") or {})
         universe_keys = ("symbols", "list", "listId", "index", "freezeId", "universe")
         has_user_universe = any(user_data.get(k) for k in universe_keys)
+        has_inherited_universe = any(inherited_data.get(k) for k in universe_keys)
         preset_data = dict(chosen_preset.get("data") or {}) if chosen_preset else {}
-        if has_user_universe:
+        if has_user_universe or has_inherited_universe:
             for k in universe_keys:
                 preset_data.pop(k, None)
-        data_cfg: dict[str, Any] = {"timeframe": "1d", **preset_data, **user_data}
+        if has_user_universe:
+            for k in universe_keys:
+                inherited_data.pop(k, None)
+        data_cfg: dict[str, Any] = {"timeframe": "1d", **preset_data, **inherited_data, **user_data}
         if not has_user_universe and not any(data_cfg.get(k) for k in universe_keys):
             data_cfg["symbols"] = ["US:SPY"]
         if not data_cfg.get("since") and not data_cfg.get("start"):
@@ -248,8 +264,12 @@ class StrategyAdapter(DomainAdapter):
             params_cfg.update(args["params"])
 
         lib_inputs = dict(args.get("libraryInputs") or {})
-        if args.get("fromVersion"):
-            params_cfg["signal"] = {"versionId": args["fromVersion"]}
+        if from_ver:
+            if from_kind == "allocation":
+                params_cfg["allocation"] = {"versionId": from_ver}
+                lib_inputs.setdefault("allocation", from_ver)
+            else:
+                params_cfg["signal"] = {"versionId": from_ver}
 
         settings = {
             "data": data_cfg,
@@ -397,12 +417,17 @@ class StrategyAdapter(DomainAdapter):
             raw_end = data_cfg.get("end") if "end" in data_cfg else data_cfg.get("until")
             end_str = None if (raw_end is None or str(raw_end).strip().lower() in ("", "latest")) else str(raw_end)
             timeframe = str(data_cfg.get("timeframe") or "1d")
+            req_extras = list(dict.fromkeys([*STRATEGY_FREEZE_EXTRAS, *(data_cfg.get("extras") or [])]))
+            if selection.get("by_code"):
+                for extra_name in ("shares", "st", "fx"):
+                    if extra_name not in req_extras:
+                        req_extras.append(extra_name)
             frozen = await services.freeze.freeze_bars(
                 **selection,
                 timeframe=timeframe,
                 start=start_str,
                 end=end_str,
-                extras=list(dict.fromkeys([*STRATEGY_FREEZE_EXTRAS, *(data_cfg.get("extras") or [])])),
+                extras=req_extras,
                 strategy=settings.get("run") or {},
                 export=False,
                 call=call,
@@ -583,49 +608,85 @@ class StrategyAdapter(DomainAdapter):
 
             else:  # walk_forward
                 axes = list(args.get("axes") or [])
+                wf_unit = str(args.get("unit") or "month")
+                wf_train = int(args.get("trainLength") if args.get("trainLength") is not None else args["trainMonths"])
+                wf_test = int(args.get("testLength") if args.get("testLength") is not None else args["testMonths"])
+                wf_window_type = str(args.get("windowType") or "rolling")
+                wf_pick_by = str(args.get("pickBy") or "sharpe")
+                wf_warmup = args.get("warmupBars")
                 _emit_progress("walk_forward", 0, 1)
-                wf_res = await asyncio.to_thread(
-                    run_walk_forward,
-                    md,
-                    axes,
-                    cfg,
-                    strategy_factory=lambda p: instantiate_strategy_from_source(
-                        source_code, p, filename=entry_name, common_dir=common_dir
-                    ),
-                    window_type=str(args.get("windowType") or "rolling"),
-                    train_months=int(args["trainMonths"]),
-                    test_months=int(args["testMonths"]),
-                    warmup_bars=args.get("warmupBars"),
-                    pick_by=str(args.get("pickBy") or "sharpe"),
-                    base_params=cfg.params,
-                )
+
+                def _run_wf():
+                    wf_raw = run_walk_forward(
+                        md,
+                        axes,
+                        cfg,
+                        strategy_factory=lambda p: instantiate_strategy_from_source(
+                            source_code, p, filename=entry_name, common_dir=common_dir
+                        ),
+                        window_type=wf_window_type,
+                        unit=wf_unit,
+                        train_length=wf_train,
+                        test_length=wf_test,
+                        warmup_bars=wf_warmup,
+                        pick_by=wf_pick_by,
+                        base_params=cfg.params,
+                        include_run_result=True,
+                    )
+                    oos_res = wf_raw.pop("runResult")
+                    oos_start_bar = int(wf_raw.get("oosStartBar") or 0)
+                    oos_end_bar = int(wf_raw.get("oosEndBar") or md.n_bars)
+                    report_cfg = dataclasses.replace(
+                        cfg,
+                        lightweight=False,
+                        trade_from_bar=oos_start_bar,
+                        risk_free_per_day=window_rates(md, cfg, oos_start_bar, oos_end_bar),
+                    )
+                    rep = build_report(
+                        oos_res,
+                        md,
+                        report_cfg,
+                        settings={**settings, "run": eff_run},
+                        freeze_id=freeze_id,
+                        until_latest=run_record["untilLatest"],
+                        resolved_until=run_record["resolvedUntil"],
+                        benchmark_prices=bench_prices,
+                        benchmark_label=bench_label,
+                        benchmark_mode=bench_mode,
+                        risk_free_info=rf_info,
+                    )
+                    return wf_raw, oos_res, rep
+
+                wf_res, oos_res, report = await asyncio.to_thread(_run_wf)
+                await asyncio.to_thread(_persist_report_artifacts, run_dir, report)
                 write_text_atomic(run_dir / "walk_forward.json", json.dumps(wf_res, ensure_ascii=False))
                 await asyncio.to_thread(
                     _write_parquet_rows,
                     run_dir / "tables" / "windows.parquet",
                     wf_res.get("windows") or [],
                 )
-                prev_eq = float(cfg.initial_capital)
-                stitched_rows = []
-                for (t_ms, eq), day, closed, known in zip(
-                    wf_res["stitched"], wf_res["stitchedDates"], wf_res["stitchedCloseTimes"],
-                    wf_res["stitchedKnownTimes"], strict=True,
-                ):
-                    ret = (eq / prev_eq - 1.0) if prev_eq > 0 else 0.0
-                    stitched_rows.append({"date": day, "time": t_ms, "closeTime": closed, "availableAt": known,
-                                          "equity": eq, "return": ret})
-                    prev_eq = eq
-                await asyncio.to_thread(_write_parquet_rows, run_dir / "tables" / "daily.parquet", stitched_rows)
 
-                wf_metrics = dict(wf_res.get("stitchedStats") or {})
+                wf_metrics = dict(report["work"]["stats"])
                 wf_metrics["windows"] = len(wf_res.get("windows") or [])
                 wf_metrics["efficiency"] = wf_res.get("efficiency")
                 wf_metrics["handoffCosts"] = wf_res.get("totalHandoffCloseCost")
+                wf_config = {
+                    "axes": axes,
+                    "windowType": wf_window_type,
+                    "unit": wf_unit,
+                    "trainLength": wf_train,
+                    "testLength": wf_test,
+                    "trainMonths": wf_train if wf_unit == "month" else None,
+                    "testMonths": wf_test if wf_unit == "month" else None,
+                    "warmupBars": wf_warmup,
+                    "pickBy": wf_pick_by,
+                }
 
                 return dict(
-                    effectiveSettings={**settings, "run": eff_run},
+                    effectiveSettings={**settings, "run": eff_run, "walkForward": wf_config},
                     metrics=wf_metrics,
-                    warnings=md.funding_warnings if cfg.funding_enabled else [],
+                    closedPnls=report["closedPnls"],
+                    warnings=oos_res.warnings,
                     symbols=sym_meta,
                     tested=tested_span,
                     reportBuilt=True,
@@ -678,8 +739,23 @@ class StrategyAdapter(DomainAdapter):
         settings = dict(run["settings"])
         if run.get("effectiveSettings"):
             settings["run"] = run["effectiveSettings"]["run"]
-        if run["runKind"] == "walk_forward":
-            raise ContractError("unsupported", t("This analysis requires a single strategy or a selected sweep cell."))
+        is_wf = run["runKind"] == "walk_forward"
+        wf_params = (run.get("effectiveSettings") or {}).get("walkForward")
+        if is_wf and wf_params is None:
+            wpath = run_dir / "walk_forward.json"
+            if wpath.is_file():
+                wf_doc = json.loads(wpath.read_text(encoding="utf-8"))
+                wf_params = {
+                    "axes": wf_doc.get("axes") or [],
+                    "windowType": wf_doc.get("windowType") or "rolling",
+                    "unit": wf_doc.get("unit") or "month",
+                    "trainLength": wf_doc.get("trainLength") or wf_doc.get("trainMonths") or 12,
+                    "testLength": wf_doc.get("testLength") or wf_doc.get("testMonths") or 3,
+                    "warmupBars": wf_doc.get("warmupBars"),
+                    "pickBy": wf_doc.get("pickBy") or "sharpe",
+                }
+            else:
+                raise ContractError("not_found", t("Walk-Forward parameters were not found for this run."))
 
         with services.freeze_store.lease(freeze_id):
             md, cfg, _, eff_run = await _load_run_inputs(
@@ -739,7 +815,10 @@ class StrategyAdapter(DomainAdapter):
                 return instantiate_strategy_from_source(source_code, p, filename=entry_name, common_dir=common_dir)
 
             if kind == "lookahead":
-                res = await asyncio.to_thread(run_lookahead_check, md, _factory, cfg)
+                if is_wf:
+                    res = await asyncio.to_thread(run_walk_forward_lookahead_check, md, _factory, cfg, wf_params)
+                else:
+                    res = await asyncio.to_thread(run_lookahead_check, md, _factory, cfg)
                 analyses_dir = run_dir / "analyses"
                 analyses_dir.mkdir(parents=True, exist_ok=True)
                 write_text_atomic(analyses_dir / "lookahead.json", json.dumps(res, ensure_ascii=False))
@@ -751,10 +830,29 @@ class StrategyAdapter(DomainAdapter):
                 }
 
             if kind == "by_year":
-                derived_warmup = await asyncio.to_thread(
-                    _derive_warmup_bars, md, _factory, [{}], cfg.params, args.get("warmupBars")
-                )
-                res = await asyncio.to_thread(run_by_year, md, _factory, cfg, warmup_bars=derived_warmup)
+                if is_wf:
+                    def _wf_by_year():
+                        wf_raw = run_walk_forward(
+                            md,
+                            list(wf_params.get("axes") or []),
+                            cfg,
+                            strategy_factory=_factory,
+                            window_type=str(wf_params.get("windowType") or "rolling"),
+                            unit=str(wf_params.get("unit") or "month"),
+                            train_length=int(wf_params.get("trainLength") or wf_params.get("trainMonths") or 12),
+                            test_length=int(wf_params.get("testLength") or wf_params.get("testMonths") or 3),
+                            warmup_bars=wf_params.get("warmupBars"),
+                            pick_by=str(wf_params.get("pickBy") or "sharpe"),
+                            base_params=cfg.params,
+                            include_run_result=True,
+                        )
+                        return run_walk_forward_by_year(wf_raw["runResult"], cfg, data=md)
+                    res = await asyncio.to_thread(_wf_by_year)
+                else:
+                    derived_warmup = await asyncio.to_thread(
+                        _derive_warmup_bars, md, _factory, [{}], cfg.params, args.get("warmupBars")
+                    )
+                    res = await asyncio.to_thread(run_by_year, md, _factory, cfg, warmup_bars=derived_warmup)
                 analyses_dir = run_dir / "analyses"
                 analyses_dir.mkdir(parents=True, exist_ok=True)
                 write_text_atomic(analyses_dir / "by_year.json", json.dumps(res, ensure_ascii=False))
@@ -768,14 +866,25 @@ class StrategyAdapter(DomainAdapter):
             # strategy_cost_sensitivity
             cost_multiples = args.get("costMultiples")
             capitals = args.get("capitals")
-            res = await asyncio.to_thread(
-                run_cost_sensitivity,
-                md,
-                _factory,
-                cfg,
-                cost_multiples=cost_multiples,
-                capitals=capitals,
-            )
+            if is_wf:
+                res = await asyncio.to_thread(
+                    run_walk_forward_cost_sensitivity,
+                    md,
+                    _factory,
+                    cfg,
+                    wf_params,
+                    cost_multiples=cost_multiples,
+                    capitals=capitals,
+                )
+            else:
+                res = await asyncio.to_thread(
+                    run_cost_sensitivity,
+                    md,
+                    _factory,
+                    cfg,
+                    cost_multiples=cost_multiples,
+                    capitals=capitals,
+                )
             analyses_dir = run_dir / "analyses"
             analyses_dir.mkdir(parents=True, exist_ok=True)
             write_text_atomic(analyses_dir / "strategy_cost_sensitivity.json", json.dumps(res, ensure_ascii=False))
@@ -1157,13 +1266,16 @@ class StrategyAdapter(DomainAdapter):
         report_doc = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else None
         work = (report_doc or {}).get("work") or {}
         insts = work.get("instruments") or ((run.get("symbols") or {}).get("instruments") or [])
-        currencies = {inst.get("currency") for inst in insts}
-        calendars = {inst.get("calendarId") for inst in insts}
-        if (len(currencies) != 1 or not all(currencies) or len(calendars) != 1 or not all(calendars)
+        currencies = {inst.get("currency") for inst in insts if inst.get("currency")}
+        calendars = [inst.get("calendarId") for inst in insts if inst.get("calendarId")]
+        eff_run = (run.get("effectiveSettings") or run.get("settings") or {}).get("run") or {}
+        base_currency = work.get("currency") or eff_run.get("currency") or (next(iter(currencies)) if len(currencies) == 1 else None)
+        base_calendar = calendars[0] if calendars else None
+        if (not base_currency or not base_calendar
                 or "closeTime" not in daily_df or daily_df["closeTime"].isna().any()):
             raise ContractError("unavailable", t("The report lacks a verified currency, calendar or availability time."))
-        currency = next(iter(currencies))
-        calendar_id = next(iter(calendars))
+        currency = str(base_currency)
+        calendar_id = str(base_calendar)
         # Earlier completed reports recorded one timestamp under closeTime.
         available = daily_df["availableAt"] if "availableAt" in daily_df else daily_df["closeTime"]
         if available.isna().any() or (available < daily_df["closeTime"]).any():

@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import os
 import sys
+import threading
 import types
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ if __package__ and __package__.count(".") >= 2:
     from ...backend.worker_pool import load_user_module
 else:
     from backend.worker_pool import load_user_module
+
+_LOAD_LOCK = threading.Lock()
 
 
 @contextlib.contextmanager
@@ -91,40 +94,41 @@ def instantiate_strategy_from_source(
     code_obj: types.CodeType | None = None,
 ) -> Any:
     """Compile and instantiate a strategy class from Python source text without polluting global state."""
-    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16] if code_obj is None else "compiled"
-    mod_name = f"_talyx_strat_{digest}_{uuid4().hex[:8]}"
-    module = types.ModuleType(mod_name)
-    module.__file__ = filename
-    added_path = False
-    common_str = str(Path(common_dir).resolve()) if common_dir and Path(common_dir).is_dir() else None
-    if common_str and common_str not in sys.path:
-        sys.path.insert(0, common_str)
-        added_path = True
+    with _LOAD_LOCK:
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16] if code_obj is None else "compiled"
+        mod_name = f"_talyx_strat_{digest}_{uuid4().hex[:8]}"
+        module = types.ModuleType(mod_name)
+        module.__file__ = filename
+        added_path = False
+        common_str = str(Path(common_dir).resolve()) if common_dir and Path(common_dir).is_dir() else None
+        if common_str and common_str not in sys.path:
+            sys.path.insert(0, common_str)
+            added_path = True
 
-    if common_str:
-        # Repeated candidates share a process. Helpers can bind q.param at
-        # import time, so a new candidate must import project code afresh.
-        roots = [common_str]
-        if Path(filename).is_absolute():
-            roots.append(str(Path(filename).parent))
-        prefixes = tuple(os.path.normcase(root) + os.sep for root in roots)
-        for name, loaded in list(sys.modules.items()):
-            if isinstance(loaded, types.ModuleType):
-                path = vars(loaded).get("__file__")
-                if path and os.path.normcase(str(path)).startswith(prefixes):
-                    del sys.modules[name]
+        if common_str:
+            # Repeated candidates share a process. Helpers can bind q.param at
+            # import time, so a new candidate must import project code afresh.
+            roots = [common_str]
+            if Path(filename).is_absolute():
+                roots.append(str(Path(filename).parent))
+            prefixes = tuple(os.path.normcase(root) + os.sep for root in roots)
+            for name, loaded in list(sys.modules.items()):
+                if isinstance(loaded, types.ModuleType):
+                    path = vars(loaded).get("__file__")
+                    if path and os.path.normcase(str(path)).startswith(prefixes):
+                        del sys.modules[name]
 
-    sys.modules[mod_name] = module
-    try:
-        with _bind_q_params(params or {}, needed=bool(common_str) or _source_uses_q_params(source)):
-            compiled = code_obj if code_obj is not None else compile(source, filename, "exec")
-            exec(compiled, module.__dict__)
-            cls = _discover_strategy_class(module.__dict__)
-            return cls()
-    finally:
-        sys.modules.pop(mod_name, None)
-        if added_path and common_str in sys.path:
-            sys.path.remove(common_str)
+        sys.modules[mod_name] = module
+        try:
+            with _bind_q_params(params or {}, needed=bool(common_str) or _source_uses_q_params(source)):
+                compiled = code_obj if code_obj is not None else compile(source, filename, "exec")
+                exec(compiled, module.__dict__)
+                cls = _discover_strategy_class(module.__dict__)
+                return cls()
+        finally:
+            sys.modules.pop(mod_name, None)
+            if added_path and common_str in sys.path:
+                sys.path.remove(common_str)
 
 
 def instantiate_strategy_from_file(
@@ -134,16 +138,17 @@ def instantiate_strategy_from_file(
     common_dir: str | Path | None = None,
 ) -> Any:
     """Load and instantiate a strategy class from a ``.py`` file cleanly evicting stale ``sys.modules``."""
-    added_path = False
-    common_str = str(Path(common_dir).resolve()) if common_dir and Path(common_dir).is_dir() else None
-    if common_str and common_str not in sys.path:
-        sys.path.insert(0, common_str)
-        added_path = True
-    try:
-        with _bind_q_params(params or {}, needed=True):
-            module = load_user_module(file_path)
-            cls = _discover_strategy_class(module.__dict__)
-            return cls()
-    finally:
-        if added_path and common_str in sys.path:
-            sys.path.remove(common_str)
+    with _LOAD_LOCK:
+        added_path = False
+        common_str = str(Path(common_dir).resolve()) if common_dir and Path(common_dir).is_dir() else None
+        if common_str and common_str not in sys.path:
+            sys.path.insert(0, common_str)
+            added_path = True
+        try:
+            with _bind_q_params(params or {}, needed=True):
+                module = load_user_module(file_path)
+                cls = _discover_strategy_class(module.__dict__)
+                return cls()
+        finally:
+            if added_path and common_str in sys.path:
+                sys.path.remove(common_str)

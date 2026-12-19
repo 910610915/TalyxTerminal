@@ -159,6 +159,23 @@ def precious_price_increment(code: str) -> str | None:
     return _BY_CODE[canonical].get("priceIncrement")
 
 
+def precious_point_scale(code: str) -> float:
+    canonical = canonical_precious_code(code)
+    if canonical is None:
+        return 1000.0
+    return float(_BY_CODE[canonical]["pointScale"])
+
+
+def precious_price_decimals(code: str) -> int:
+    canonical = canonical_precious_code(code)
+    if canonical is None:
+        return 4
+    if canonical == "XAUUSD":
+        return 2
+    scale = float(_BY_CODE[canonical]["pointScale"])
+    return max(2, int(round(math.log10(scale)))) if scale >= 10.0 else 4
+
+
 def is_weekend_fx(ts_ns: int) -> bool:
     """True when ``ts_ns`` falls inside the FX weekend closure [Friday 17:00 NY, Sunday 17:00 NY)."""
     from zoneinfo import ZoneInfo

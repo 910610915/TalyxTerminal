@@ -28,11 +28,12 @@ from zoneinfo import ZoneInfo
 import numpy as np
 from talyx_sdk.i18n import t
 
-from ..common import NS, MarketError, now_ns
+from ..common import NS, MarketError, iso_of_ns, now_ns
 from .base import History, Source, Target, coverage, empty_history, row
 
 QUOTES_URL = "https://qt.gtimg.cn/q="
 TICKS_URL = "https://stock.gtimg.cn/data/index.php"
+MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
 MAX_BATCH = 800
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -259,6 +260,175 @@ def parse_tencent_ticks(text: str, tcode: str, trading_day: date | None = None) 
             "side": side,
         })
     return out
+
+
+def parse_tencent_minute(payload: Any, tcode: str) -> dict[str, Any] | None:
+    """Parse Tencent ``minute/query`` JSON into single-day intraday points for CN and HK.
+
+    Rules enforced:
+    - CN (``sh*``, ``sz*``, ``bj*``) and HK (``hk*``) only; US and deprecated BSE codes return ``None``.
+    - CN after-hours pricing rows strictly after ``15:00`` (e.g. ``15:01``–``15:30``) are discarded.
+    - HK closing auction rows ``16:00``–``16:08`` are folded into the final regular bar.
+    - Cumulative volume and turnover are first-differenced (negative anomalies clamped to ``0``),
+      converting volume strictly with ``_volume_multiplier(tcode)``.
+    - Never persisted to ``Market.store`` (no real minute OHLC).
+    """
+    low = (tcode or "").strip().lower()
+    if not low or is_deprecated_bse_code(low):
+        return None
+    is_cn = low.startswith(("sh", "sz", "bj"))
+    is_hk = low.startswith("hk")
+    if not (is_cn or is_hk):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    data_root = payload.get("data")
+    if not isinstance(data_root, dict):
+        return None
+    node = data_root.get(tcode) or data_root.get(low)
+    if not isinstance(node, dict):
+        return None
+    inner = node.get("data")
+    if not isinstance(inner, dict):
+        return None
+    raw_rows = inner.get("data")
+    if not isinstance(raw_rows, list) or not raw_rows:
+        return None
+
+    date_raw = str(inner.get("date") or inner.get("day") or "").strip().replace("-", "")
+    if len(date_raw) == 8 and date_raw.isdigit():
+        try:
+            day = date(int(date_raw[:4]), int(date_raw[4:6]), int(date_raw[6:8]))
+        except ValueError:
+            day = datetime.now(_SHANGHAI).date()
+    else:
+        day = datetime.now(_SHANGHAI).date()
+
+    qt_node = node.get("qt")
+    qt_arr = (qt_node.get(tcode) or qt_node.get(low)) if isinstance(qt_node, dict) else None
+    if not isinstance(qt_arr, list):
+        qt_arr = []
+
+    def _qt_float(idx: int) -> float | None:
+        if idx < len(qt_arr):
+            return _float_or_none(str(qt_arr[idx]))
+        return None
+
+    prev_close = _qt_float(4)
+    qt_last = _qt_float(3)
+    qt_open = _qt_float(5)
+    qt_raw_vol = _qt_float(6)
+    qt_change = _qt_float(31)
+    qt_pct = _qt_float(32)
+    qt_high = _qt_float(33)
+    qt_low = _qt_float(34)
+    qt_turnover: float | None = None
+    if is_cn and len(qt_arr) > 35:
+        parts35 = str(qt_arr[35]).split("/")
+        if len(parts35) >= 3:
+            qt_turnover = _float_or_none(parts35[2])
+    elif not is_cn and len(qt_arr) > 37:
+        qt_turnover = _float_or_none(str(qt_arr[37]))
+
+    mult = _volume_multiplier(tcode)
+    points: list[dict[str, Any]] = []
+    prev_cum_vol: float | None = None
+    prev_cum_amt: float | None = None
+
+    for raw in raw_rows:
+        if not isinstance(raw, str):
+            continue
+        parts = raw.split()
+        if len(parts) < 2:
+            continue
+        hhmm = parts[0].strip()
+        if len(hhmm) != 4 or not hhmm.isdigit():
+            continue
+        hh, mm = int(hhmm[:2]), int(hhmm[2:4])
+        if hh > 23 or mm > 59:
+            continue
+        price = _float_or_none(parts[1])
+        if price is None or not np.isfinite(price) or price <= 0:
+            continue
+
+        cum_vol = _float_or_none(parts[2]) if len(parts) >= 3 else None
+        cum_amt = _float_or_none(parts[3]) if len(parts) >= 4 else None
+
+        if is_cn:
+            if (hh, mm) > (15, 0):
+                # Discard CN after-hours fixed-price rows (15:01–15:30); do not fold into 15:00.
+                continue
+        else:
+            if (hh, mm) > (16, 8) or (hh, mm) < (9, 30):
+                continue
+
+        if cum_vol is not None and np.isfinite(cum_vol):
+            delta_vol_raw = max(0.0, cum_vol) if prev_cum_vol is None else max(0.0, cum_vol - prev_cum_vol)
+            prev_cum_vol = cum_vol
+        else:
+            delta_vol_raw = 0.0
+        if cum_amt is not None and np.isfinite(cum_amt):
+            delta_amt = max(0.0, cum_amt) if prev_cum_amt is None else max(0.0, cum_amt - prev_cum_amt)
+            prev_cum_amt = cum_amt
+        else:
+            delta_amt = 0.0
+        bar_vol = delta_vol_raw * mult
+
+        if is_hk and (hh, mm) > (16, 0):
+            # Fold HK 16:01–16:08 closing auction rows into the regular session's last bar (e.g. 16:00).
+            if points:
+                points[-1]["c"] = price
+                points[-1]["v"] = points[-1]["v"] + bar_vol
+                points[-1]["turnover"] = points[-1].get("turnover", 0.0) + delta_amt
+            else:
+                dt = datetime(day.year, day.month, day.day, 16, 0, 0, tzinfo=_SHANGHAI)
+                ts_ns = int(dt.astimezone(UTC).timestamp()) * NS
+                points.append({"t": iso_of_ns(ts_ns), "c": price, "v": bar_vol, "turnover": delta_amt})
+            continue
+
+        dt = datetime(day.year, day.month, day.day, hh, mm, 0, tzinfo=_SHANGHAI)
+        ts_ns = int(dt.astimezone(UTC).timestamp()) * NS
+        points.append({"t": iso_of_ns(ts_ns), "c": price, "v": bar_vol, "turnover": delta_amt})
+
+    if not points:
+        return None
+
+    closes = [p["c"] for p in points]
+    if len(closes) > 80:
+        step = max(1, len(closes) // 64)
+        spark = [closes[i] for i in range(0, len(closes), step)]
+        if spark[-1] != closes[-1]:
+            spark.append(closes[-1])
+    else:
+        spark = list(closes)
+
+    last_px = qt_last if (qt_last is not None and qt_last > 0) else closes[-1]
+    eff_prev = prev_close if (prev_close is not None and prev_close > 0) else None
+    chg_v = qt_change
+    if chg_v is None and eff_prev is not None:
+        chg_v = round(last_px - eff_prev, 6)
+    pct_v = qt_pct
+    if pct_v is None and eff_prev is not None:
+        pct_v = round((last_px / eff_prev - 1.0) * 100.0, 2)
+    qt_volume = (qt_raw_vol * mult) if (qt_raw_vol is not None and np.isfinite(qt_raw_vol) and qt_raw_vol >= 0) else None
+    if qt_turnover is not None and (not np.isfinite(qt_turnover) or qt_turnover < 0):
+        qt_turnover = None
+
+    return {
+        "tcode": tcode,
+        "date": day.isoformat(),
+        "prev": eff_prev,
+        "last": last_px,
+        "open": qt_open if (qt_open is not None and qt_open > 0) else closes[0],
+        "high": qt_high if (qt_high is not None and qt_high > 0) else max(closes),
+        "low": qt_low if (qt_low is not None and qt_low > 0) else min(closes),
+        "change": chg_v,
+        "pct": pct_v,
+        "volume": qt_volume,
+        "turnover": qt_turnover,
+        "points": points,
+        "spark": spark,
+    }
 
 
 class TencentSource(Source):

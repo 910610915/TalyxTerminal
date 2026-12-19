@@ -189,11 +189,11 @@ class ResearchData:
                 self._wide[key] = raw
             elif self.adjustment == "split":
                 mv = self._multiplier_volume()
-                anchor = mv.ffill().iloc[-1]
+                anchor = mv.ffill().iloc[-1].replace(0.0, np.nan).fillna(1.0)
                 self._wide[key] = raw * (mv / anchor)
             else:
                 mp = self._multiplier_price()
-                anchor = mp.ffill().iloc[-1]
+                anchor = mp.ffill().iloc[-1].replace(0.0, np.nan).fillna(1.0)
                 self._wide[key] = raw * (mp / anchor)
         return self._wide[key]
 
@@ -226,7 +226,7 @@ class ResearchData:
                 self._wide[key] = raw
             else:
                 mv = self._multiplier_volume()
-                anchor = mv.ffill().iloc[-1]
+                anchor = mv.ffill().iloc[-1].replace(0.0, np.nan).fillna(1.0)
                 self._wide[key] = raw / (mv / anchor)
         return self._wide[key]
 
@@ -330,17 +330,56 @@ class ResearchData:
         self._wide["shares"] = df
         return df
 
+    def _fx_frame(self):
+        """Causal per-column FX multiplier converting instrument currency -> USD when fx extra is present."""
+        if "fx_mult" in self._wide:
+            return self._wide["fx_mult"]
+        import pandas as pd
+
+        ref = self.raw_close
+        fx_df = pd.DataFrame(1.0, index=ref.index, columns=ref.columns, dtype=float)
+        fx_extra = self._extras.get("fx")
+        if fx_extra and isinstance(fx_extra, dict):
+            by_inst = fx_extra.get("byInstrument") or fx_extra
+            close_ms = self._close_times_ms(ref.index)
+            if close_ms is None:
+                close_ms = ref.index.as_unit("ns").asi8 // 1_000_000
+            inst_by_col = {
+                (item.get("displaySymbol") if self.readable else item.get("column")) or item.get("column"): item
+                for item in self.info.get("instruments", [])
+            }
+            if __package__ and "." in __package__:
+                from ..native.market_facts import released_indices
+            else:
+                from native.market_facts import released_indices
+            for col in ref.columns:
+                inst = inst_by_col.get(col) or {}
+                code = str(inst.get("currency") or inst.get("quote") or "USD").strip().upper()
+                if code in ("", "USD", "USDT", "USDC", "BUSD"):
+                    continue
+                leg = by_inst.get(f"FX:{code}_USD")
+                if not leg or not leg.get("rows"):
+                    continue
+                rows = leg["rows"]
+                pos = released_indices([r["knownAt"] for r in rows], close_ms)
+                quote = np.asarray([r["close"] for r in rows], dtype=float)[np.maximum(pos, 0)]
+                mult = np.where(pos < 0, np.nan, (1.0 / quote) if leg.get("invert") else quote)
+                fx_df[col] = mult
+        self._wide["fx_mult"] = fx_df
+        return fx_df
+
     @property
     def size(self):
         if "size" not in self._wide:
-            fallback = self.amount.rolling(30, min_periods=1).mean()
+            fx = self._fx_frame()
+            fallback = (self.amount * fx).rolling(30, min_periods=10).mean()
             if self._extras.get("shares") is not None:
                 try:
                     shares_df = self.shares
                 except RuntimeError:
                     shares_df = None
                 if shares_df is not None:
-                    mcap = self.raw_close * shares_df.reindex_like(self.raw_close)
+                    mcap = self.raw_close * shares_df.reindex_like(self.raw_close) * fx
                     self._wide["size"] = mcap.where(mcap.notna(), fallback)
                 else:
                     self._wide["size"] = fallback

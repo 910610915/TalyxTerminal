@@ -1,11 +1,12 @@
 /* Validation API wired to Quant's real uncompacted GET /runs/{id}?part=sweep|walk_forward,
    POST /runs/{id}/sweep/select, start_run(mode="sweep"|"walk_forward"), analyze_run(kind="expand_cell"),
    and manage_run(op="apply"). Zero heldout or legacy /object-runs routes. */
+import { t } from "../../i18n";
 import type { ModuleContext } from "@talyx/sdk";
 import { createClient as createQuantClient, type Axis } from "../../../public/ts/types";
 import { at, route } from "../../types";
 import { waitQuantTask, type TaskProgress } from "../../shared/tasks";
-import type { AxisValue, Edge, Metric, SweepAxis, SweepCase, SweepDetail, SweepDsr, Walk, WalkWindow } from "./types";
+import type { AxisValue, Edge, Metric, SweepAxis, SweepCase, SweepDetail, SweepDsr, Walk, WalkUnit, WalkWindow } from "./types";
 
 export interface SweepRequest {
   axes: {name: string; values: AxisValue[]}[];
@@ -15,6 +16,7 @@ export interface SweepRequest {
 
 export interface WalkRequest extends SweepRequest {
   windowType: "anchored" | "rolling";
+  unit?: WalkUnit;
   pickOn: number;
   trade: number;
   warmupBars?: number | null;
@@ -127,7 +129,7 @@ function normalizeSweepDoc(runId: string, state: string, raw: Record<string, unk
   };
 }
 
-function normalizeWalkDoc(runId: string, state: string, raw: Record<string, unknown>): SweepDetail {
+export function normalizeWalkDoc(runId: string, state: string, raw: Record<string, unknown>): SweepDetail {
   const rawAxes = Array.isArray(raw.axes) ? (raw.axes as Record<string, unknown>[]) : [];
   const axes: SweepAxis[] = rawAxes.map(a => ({
     name: String(a.name ?? ""),
@@ -159,15 +161,17 @@ function normalizeWalkDoc(runId: string, state: string, raw: Record<string, unkn
     failed: typeof w.error === "string" ? w.error : undefined,
   }));
   const stitched = Array.isArray(raw.stitched) ? (raw.stitched as [number, number][]) : [];
-  const dates = raw.stitchedDates as string[];
+  const dates = Array.isArray(raw.stitchedDates)
+    ? (raw.stitchedDates as string[])
+    : stitched.map(([ms]) => new Date(ms).toISOString().slice(0, 10));
   const walkFigure = stitched.length >= 2 ? {
     data: [{
       type: "scatter",
       mode: "lines",
-      name: "OOS Equity",
+      name: t("OOS equity"),
       x: dates,
       y: stitched.map(([, val]) => val),
-      meta: {role: "series"},
+      meta: {role: "main"},
       line: {width: 1.8},
     }],
     layout: {
@@ -177,12 +181,25 @@ function normalizeWalkDoc(runId: string, state: string, raw: Record<string, unkn
     },
   } : undefined;
 
+  const unit: WalkUnit = raw.unit === "day" || raw.unit === "week" || raw.unit === "month" ? raw.unit : "month";
+  const trainLength = typeof raw.trainLength === "number"
+    ? raw.trainLength
+    : typeof raw.trainMonths === "number" ? raw.trainMonths : 12;
+  const testLength = typeof raw.testLength === "number"
+    ? raw.testLength
+    : typeof raw.testMonths === "number" ? raw.testMonths : 3;
+
   const walk: Walk = {
     windowType: raw.windowType === "anchored" ? "anchored" : "rolling",
-    pickOn: typeof raw.trainMonths === "number" ? raw.trainMonths : 12,
-    trade: typeof raw.testMonths === "number" ? raw.testMonths : 3,
+    unit,
+    pickOn: trainLength,
+    trade: testLength,
+    trainLength,
+    testLength,
     warmupBars: typeof raw.warmupBars === "number" ? raw.warmupBars : undefined,
     pickBy: String(raw.pickBy ?? "sharpe"),
+    handoff: typeof raw.handoff === "string" ? raw.handoff : undefined,
+    reportBuilt: typeof raw.reportBuilt === "boolean" ? raw.reportBuilt : undefined,
     windows,
     stitched,
     stitchedStats: (raw.stitchedStats && typeof raw.stitchedStats === "object" ? raw.stitchedStats : undefined) as Record<string, number | null> | undefined,
@@ -237,8 +254,19 @@ export function validationApi(ctx: ModuleContext) {
     validateSweep: (objectId: string, axes: Axis[]) =>
       quant.validate_object({mode: "sweep", objectId, axes}),
 
-    validateWalkForward: (objectId: string, axes: Axis[], window: {windowType: "anchored" | "rolling"; trainMonths: number; testMonths: number; warmupBars?: number | null}) =>
-      quant.validate_object({mode: "walk_forward", objectId, axes, window}),
+    validateWalkForward: (
+      objectId: string,
+      axes: Axis[],
+      window: {
+        windowType: "anchored" | "rolling";
+        unit?: "day" | "week" | "month";
+        trainLength?: number;
+        testLength?: number;
+        trainMonths?: number;
+        testMonths?: number;
+        warmupBars?: number | null;
+      },
+    ) => quant.validate_object({mode: "walk_forward", objectId, axes, window}),
 
     startSweep: async (
       objectId: string,
@@ -265,13 +293,16 @@ export function validationApi(ctx: ModuleContext) {
       onProgress?: (progress: TaskProgress) => void,
     ) => {
       const axes = body.axes.map(a => ({name: a.name, values: a.values})) as [Axis, ...Axis[]];
+      const unit = body.unit ?? "month";
       const ref = await quant.start_run({
         mode: "walk_forward",
         objectId,
         axes,
         windowType: body.windowType,
-        trainMonths: body.pickOn,
-        testMonths: body.trade,
+        unit,
+        trainLength: body.pickOn,
+        testLength: body.trade,
+        ...(unit === "month" ? {trainMonths: body.pickOn, testMonths: body.trade} : {}),
         ...(body.warmupBars != null ? {warmupBars: body.warmupBars} : {}),
         pickBy: body.pickBy ?? "sharpe",
       });

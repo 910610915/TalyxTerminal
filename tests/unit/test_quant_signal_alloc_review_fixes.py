@@ -236,8 +236,8 @@ def test_sa2_values_of_all_14_methods_and_full_capability_enforcement():
 
     invalid_cases = [
         {"objective": "hrp", "short_cap": 20.0},
-        {"objective": "benchmark_tracking", "net": 50.0},
-        {"objective": "risk_parity", "net": 80.0},
+        {"objective": "benchmark_tracking", "net": 150.0},
+        {"objective": "risk_parity", "net": -10.0},
         {"objective": "risk_parity", "l1": 0.1},
         {"objective": "equal_weight", "l2": 0.1},
         {"objective": "hrp", "max_tracking": 5.0},
@@ -365,8 +365,9 @@ def test_sa3_allocation_reporting_fx_irx_publish_and_lifecycle(tmp_path: Path):
         settings={"objective": "min_risk", "lookback": 30, "frequency": "monthly", "pool": [{"ticker": "Z1", "group": "Stocks"}, {"ticker": "Z2", "group": "Stocks"}]},
         output_dir=tmp_path / "flat_run",
     )
-    assert flat_out["symbols"]["used"] == 0
-    assert flat_out["symbols"]["usedNames"] == []
+    # 1. All-zero-variance pool -> v0.3.9 retains flat assets in used (assigns equal weights without dropping).
+    assert flat_out["symbols"]["used"] == 2
+    assert flat_out["symbols"]["usedNames"] == ["Z1", "Z2"]
 
     # 2. Degraded Brinson zeros Day-0 benchmark even when non-zero Day-0 benchmark return is passed
     idx = pd.bdate_range("2023-01-02", periods=10)

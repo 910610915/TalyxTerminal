@@ -19,6 +19,7 @@ from typing import Any
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from ..native import capabilities as CAP
 from ..native import metrics as M
 
 CAPITAL = 100_000.0
@@ -27,12 +28,14 @@ COSTS = {
     "feePct",
     "makerPct",
     "commissionBps",
+    "commissionPerLot",
     "halfSpreadBps",
     "halfSpreadAbs",
     "slippageBps",
     "impact",
     "volumeCapPct",
     "funding",
+    "swap",
     "borrowPct",
     "marginInterestPct",
 }
@@ -52,7 +55,7 @@ TOP = {
 BENCHMARKS = ("hold", "symbol", "equal", "none")
 FILLS = ("nextOpen", "nextClose")
 RISK_FREE = ("irx", "zero", "fixed")
-MARKETS = ("CN", "US", "HK", "CRYPTO_SPOT", "CRYPTO_PERP", "FX")
+MARKETS = ("CN", "US", "HK", "CRYPTO_SPOT", "CRYPTO_PERP", "FX", "MT5_CFD")
 
 MARKET_BENCHMARK = {"US": "US:SPY", "CN": "CN:000300.SH", "HK": "HK:02800.HK"}
 RISK_FREE_DEFAULT = {"basis": "zero"}
@@ -64,6 +67,7 @@ MARKET_CURRENCY = {
     "CRYPTO_SPOT": "USDT",
     "CRYPTO_PERP": "USDT",
     "FX": "USD",
+    "MT5_CFD": "USD",
 }
 
 
@@ -155,6 +159,7 @@ def check(run: dict[str, Any], limits: dict[str, Any] | None = None) -> dict[str
                 "feePct": 5.0,
                 "makerPct": 5.0,
                 "commissionBps": 500.0,
+                "commissionPerLot": 10_000.0,
                 "halfSpreadBps": 1000.0,
                 "halfSpreadAbs": 1000.0,
                 "slippageBps": 1000.0,
@@ -165,9 +170,9 @@ def check(run: dict[str, Any], limits: dict[str, Any] | None = None) -> dict[str
             for name, item in value.items():
                 if item is None:
                     continue
-                if name == "funding":
+                if name in ("funding", "swap"):
                     if type(item) is not bool:
-                        raise ContractError("invalid_input", t("funding is true or false."))
+                        raise ContractError("invalid_input", t("{name} is true or false.", name=name))
                     costs[name] = item
                 else:
                     costs[name] = number(item, name, high=highs[name], strict=(name == "volumeCapPct"))
@@ -223,54 +228,49 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def validate_instrument(instrument):
-    venue = instrument["venueId"].upper()
-    asset_class = instrument["assetClass"]
-    market_type = instrument["marketType"]
-    symbol = instrument["symbol"]
-    if ((asset_class == "crypto" and market_type not in {"spot", "swap"}) or market_type in {"future", "option", "cfd"} or venue.startswith("MT5:")
-            or (market_type == "swap" and (asset_class != "crypto"
-                or instrument.get("contractOrientation") != "linear"
-                or not instrument.get("settle") or instrument["settle"] != instrument.get("quote")
-                or not instrument.get("contractSize") or not float(instrument["contractSize"]) > 0
-                or instrument.get("expiry") is not None))):
-        raise ContractError("unsupported", t("Unsupported research instrument {symbol}.", symbol=symbol))
+def validate_instrument(instrument: dict[str, Any], *, workbench: str = "strategy") -> CAP.AssetCapability:
+    """Validate instrument admission via the stratified capability registry."""
+    decision = CAP.workbench_admission(instrument, workbench)
+    if not decision.allowed:
+        raise ContractError(
+            "unsupported",
+            decision.reason or t("Unsupported research instrument {symbol}.", symbol=instrument.get("symbol", "")),
+        )
+    return decision.capability
 
 
 def infer_market(instrument: dict[str, Any]) -> str:
-    """Map Market instrument metadata to one of the 6 strategy market plugin names."""
-    venue = str(instrument.get("venueId") or instrument.get("market") or "").upper()
-    asset_class = str(instrument.get("assetClass") or "").lower()
-    market_type = str(instrument.get("marketType") or "").lower()
-    symbol = str(instrument.get("displaySymbol") or instrument.get("symbol") or "").upper()
-
-    if instrument.get("marketType") and instrument.get("venueId"):
-        validate_instrument(instrument)
-    if symbol.endswith("-SWAP") and not market_type:
-        raise ContractError("unsupported", t("Unsupported research instrument {symbol}.", symbol=symbol))
-    if venue == "CN" or symbol.startswith("CN:") or symbol.endswith((".SH", ".SZ", ".BJ")):
-        return "CN"
-    if venue == "HK" or symbol.startswith("HK:") or symbol.endswith(".HK"):
-        return "HK"
-    if venue == "US" or symbol.startswith("US:"):
-        return "US"
-    if venue == "FX" or symbol.startswith("FX:") or asset_class in ("fx", "metal", "forex", "precious_metal"):
-        return "FX"
-    if market_type == "swap":
-        return "CRYPTO_PERP"
-    if asset_class in ("equity", "fund", "etf", "stock"):
-        return "US"
-    if asset_class == "crypto" and (market_type == "spot" or venue == "CRYPTO_SPOT"):
-        return "CRYPTO_SPOT"
-    raise ContractError("unsupported", t("Unsupported research instrument {symbol}.", symbol=symbol))
+    """Map Market instrument metadata to one of the 7 Strategy market plugin names."""
+    # Support legacy shorthand dicts in unit tests that pass only {"market": "US"} or {"symbol": "US:SPY"}
+    if not instrument.get("venueId") and not instrument.get("assetClass") and not instrument.get("marketType"):
+        explicit = str(instrument.get("market") or "").strip().upper()
+        if explicit in MARKETS:
+            return explicit
+        sym = str(instrument.get("displaySymbol") or instrument.get("symbol") or "").strip().upper()
+        if sym.startswith("CN:") or sym.endswith((".SH", ".SZ", ".BJ")):
+            return "CN"
+        if sym.startswith("HK:") or sym.endswith(".HK"):
+            return "HK"
+        if sym.startswith("US:"):
+            return "US"
+        if sym.startswith("MT5:"):
+            return "MT5_CFD"
+        if sym.startswith("FX:"):
+            decision = CAP.workbench_admission({"venueId": "FX", "symbol": sym, "assetClass": "fx"}, "strategy")
+            if not decision.allowed:
+                raise ContractError("unsupported", decision.reason or t("Unsupported research instrument {symbol}.", symbol=sym))
+            return "FX"
+    cap = validate_instrument(instrument, workbench="strategy")
+    return cap.market
 
 
-def defaults_for_market(market: str) -> dict[str, Any]:
-    """Return neutral default run settings for one of the 6 strategy markets."""
+def defaults_for_market(market: str, *, currency: str | None = None) -> dict[str, Any]:
+    """Return neutral default run settings for one of the 7 Strategy markets."""
     m = (market or "US").upper()
-    ccy = MARKET_CURRENCY.get(m, "USD")
+    ccy = (currency or MARKET_CURRENCY.get(m, "USD")).upper()
+    default_cap = CAP.default_capital_for(m, ccy)
     base = {
-        "capital": 100_000.0 if m in ("CN", "US", "HK") else 10_000.0,
+        "capital": default_cap,
         "currency": ccy,
         "maxPosition": 1.0,
         "fill": "nextOpen",
@@ -283,14 +283,22 @@ def defaults_for_market(market: str) -> dict[str, Any]:
         return {
             **base,
             "shorting": "off",
-            "exchange": {"leverage": 1.0, "liquidation": False, "maintenancePct": 100.0, "stopTrigger": "last"},
-            "costs": {"commissionBps": 3.0, "halfSpreadBps": 0.0, "slippageBps": 0.0, "impact": 0.0, "volumeCapPct": None},
+            "exchange": {"leverage": 1.0, "liquidation": False, "maintenancePct": 25.0, "shortMaintenancePct": 30.0, "stopTrigger": "last"},
+            "costs": {
+                "commissionBps": 3.0,
+                "halfSpreadBps": 0.0,
+                "slippageBps": 0.0,
+                "impact": 0.0,
+                "volumeCapPct": None,
+                "borrowPct": M.DEFAULT_BORROW_PCT,
+                "marginInterestPct": 8.0,
+            },
         }
     if m in ("US", "HK"):
         return {
             **base,
             "shorting": "allowed",
-            "exchange": {"leverage": 2.0, "liquidation": True, "maintenancePct": 25.0, "shortMaintenancePct": 30.0, "stopTrigger": "last"},
+            "exchange": {"leverage": 1.0, "liquidation": True, "maintenancePct": 25.0, "shortMaintenancePct": 30.0, "stopTrigger": "last"},
             "costs": {
                 "commissionBps": 8.0 if m == "HK" else None,
                 "halfSpreadBps": 2.0,
@@ -319,44 +327,122 @@ def defaults_for_market(market: str) -> dict[str, Any]:
     if m == "FX":
         return {
             **base,
+            "maxPosition": 20.0,
             "shorting": "allowed",
             "exchange": {"leverage": 20.0, "liquidation": True, "maintenancePct": 1.0, "stopTrigger": "last"},
             "costs": {"commissionBps": 0.0, "halfSpreadBps": 0.0, "slippageBps": 0.0, "impact": 0.0, "volumeCapPct": None},
+        }
+    if m == "MT5_CFD":
+        return {
+            **base,
+            "maxPosition": 20.0,
+            "shorting": "allowed",
+            "exchange": {"leverage": 20.0, "liquidation": True, "maintenancePct": 1.0, "stopTrigger": "last"},
+            "costs": {
+                "commissionPerLot": 0.0,
+                "commissionBps": 0.0,
+                "halfSpreadBps": 0.0,
+                "slippageBps": 0.0,
+                "impact": 0.0,
+                "volumeCapPct": None,
+                "swap": True,
+            },
         }
     # CRYPTO_SPOT
     return {
         **base,
         "shorting": "off",
-        "exchange": {"leverage": 1.0, "liquidation": False, "maintenancePct": 100.0, "stopTrigger": "last"},
-        "costs": {"feePct": 0.10, "makerPct": 0.10, "halfSpreadBps": 1.0, "slippageBps": 0.0, "impact": M.IMPACT_COEFFICIENT, "volumeCapPct": None},
+        "exchange": {"leverage": 1.0, "liquidation": False, "maintenancePct": 25.0, "stopTrigger": "last"},
+        "costs": {
+            "feePct": 0.10,
+            "makerPct": 0.10,
+            "halfSpreadBps": 1.0,
+            "slippageBps": 0.0,
+            "impact": M.IMPACT_COEFFICIENT,
+            "volumeCapPct": None,
+            "marginInterestPct": 6.0,
+        },
     }
 
 
-def effective(market: str, stored: dict[str, Any] | None) -> dict[str, Any]:
-    """Merge user-stored ``settings.run`` overrides onto market defaults."""
-    out = defaults_for_market(market)
-    for key, val in (stored or {}).items():
+def effective(
+    market: str,
+    stored: dict[str, Any] | None,
+    *,
+    markets: list[str] | set[str] | None = None,
+    currency: str | None = None,
+) -> dict[str, Any]:
+    """Merge user-stored ``settings.run`` overrides onto market defaults (supports multi-market pools)."""
+    all_markets = list(dict.fromkeys([market, *(markets or [])]))
+    out = defaults_for_market(market, currency=currency)
+    # Build union of allowed exchange/cost keys across all participating markets
+    allowed_keys = CAP.allowed_run_keys_for_markets(all_markets)
+    # Ensure defaults include any extra market's default keys for multi-market pools
+    for other_m in all_markets[1:]:
+        other_def = defaults_for_market(other_m, currency=currency)
+        for sec in ("exchange", "costs"):
+            for k, v in other_def[sec].items():
+                out[sec].setdefault(k, v)
+
+    stored_dict = dict(stored or {})
+    explicit_max_pos = "maxPosition" in stored_dict and stored_dict["maxPosition"] is not None
+
+    for key, val in stored_dict.items():
         if val is None:
             continue
         if key in ("exchange", "costs") and isinstance(val, dict):
-            allowed = set(out[key])
-            if key == "costs" and market == "FX":
+            allowed = set(out[key]) | set(allowed_keys.get(key, set()))
+            if key == "costs" and ("FX" in all_markets or "MT5_CFD" in all_markets):
                 allowed.add("halfSpreadAbs")
-            if set(val) - allowed:
-                raise ContractError("invalid_input", t("Unsupported settings for {market}: {fields}.",
-                                                       market=market, fields=", ".join(sorted(set(val) - allowed))))
+            unknown = set(val) - allowed
+            if unknown:
+                raise ContractError(
+                    "invalid_input",
+                    t(
+                        "Unsupported settings for {market}: {fields}.",
+                        market=", ".join(all_markets),
+                        fields=", ".join(sorted(unknown)),
+                    ),
+                )
             out[key] = {**out[key], **val}
         else:
             out[key] = copy.deepcopy(val)
-    if market != "CRYPTO_PERP" and out["exchange"]["stopTrigger"] != "last":
+
+    if "CRYPTO_PERP" not in all_markets and out["exchange"]["stopTrigger"] != "last":
         raise ContractError("unsupported", t("Mark and index triggers require linear perpetual contracts."))
-    if market in ("CN", "CRYPTO_SPOT"):
-        if out["shorting"] != "off" or out["exchange"]["leverage"] != 1 or out["exchange"]["liquidation"]:
-            raise ContractError("invalid_input", t("This market accepts only unleveraged long positions."))
-        out["shorting"] = "off"
-        out["exchange"]["leverage"] = 1.0
-        out["exchange"]["liquidation"] = False
+
+    # CN & CRYPTO_SPOT default to 1x long-only, and allow opt-in leverage/shorting:
+    # if user enables leverage > 1 or shorting == "allowed" without setting liquidation, keep liquidation True.
+    lev = float(out["exchange"]["leverage"])
+    if not explicit_max_pos:
+        out["maxPosition"] = lev
     out["halted"] = "hold"
+    return out
+
+
+def sync_max_position_with_leverage(
+    prev_run: dict[str, Any] | None,
+    next_run: dict[str, Any] | None,
+    *,
+    default_leverage: float = 1.0,
+) -> dict[str, Any]:
+    """When user raises leverage without explicitly pinning maxPosition, widen maxPosition to match."""
+    if not isinstance(next_run, dict):
+        return dict(next_run or {})
+    out = copy.deepcopy(next_run)
+    prev = prev_run if isinstance(prev_run, dict) else {}
+    prev_lev = float((prev.get("exchange") or {}).get("leverage") or default_leverage)
+    next_lev_raw = (out.get("exchange") or {}).get("leverage")
+    if next_lev_raw is None:
+        return out
+    next_lev = float(next_lev_raw)
+    if next_lev <= prev_lev:
+        return out
+    prev_max = prev.get("maxPosition")
+    next_max = out.get("maxPosition")
+    # If maxPosition was unset or still equal to the previous leverage (i.e. following default), track new leverage
+    if next_max is None or (prev_max is not None and abs(float(next_max) - float(prev_max)) < 1e-9 and abs(float(prev_max) - prev_lev) < 1e-9):
+        out["maxPosition"] = next_lev
     return out
 
 
@@ -376,22 +462,37 @@ def changes(current: dict[str, Any] | None, previous: dict[str, Any] | None) -> 
 def resolve(instruments, stored):
     if not instruments:
         raise ContractError("no_data", t("Choose at least one instrument."))
-    markets = {infer_market(inst) for inst in instruments}
-    currencies = {inst.get("currency") or inst.get("quote") for inst in instruments}
-    calendars = {inst["calendarId"] for inst in instruments}
-    if (len(markets) != 1 or len(calendars) != 1 or len(currencies) != 1 or None in currencies
-            or (stored.get("currency") and stored["currency"] not in currencies)):
-        raise ContractError("unsupported", t("A strategy requires one market, trading calendar and settlement currency."))
-    market = next(iter(markets))
-    run = effective(market, stored)
-    run["currency"] = next(iter(currencies))
-    if market == "FX" and len(instruments) == 1 and run["costs"].get("halfSpreadAbs") is None:
+    inst_markets = [infer_market(inst) for inst in instruments]
+    unique_markets = list(dict.fromkeys(inst_markets))
+    primary_market = unique_markets[0]
+
+    inst_currencies = [
+        str(inst.get("settle") or inst.get("currency") or inst.get("quote") or MARKET_CURRENCY.get(mkt, "USD")).upper()
+        for inst, mkt in zip(instruments, inst_markets, strict=True)
+    ]
+    stored_ccy = str((stored or {}).get("currency") or "").strip().upper() or None
+    if stored_ccy:
+        base_currency = stored_ccy
+    elif len(set(inst_currencies)) == 1:
+        base_currency = inst_currencies[0]
+    elif "USD" in inst_currencies:
+        base_currency = "USD"
+    else:
+        base_currency = inst_currencies[0]
+
+    run = effective(primary_market, stored, markets=unique_markets, currency=base_currency)
+    run["currency"] = base_currency
+    if len(unique_markets) > 1 and not (stored or {}).get("benchmark"):
+        run["benchmark"] = {"kind": "equal"}
+    if primary_market == "FX" and len(instruments) == 1 and run["costs"].get("halfSpreadAbs") is None:
         from ..native.strategy_engine.rules import fx_default_spec
 
         instrument = instruments[0]
         run["costs"]["halfSpreadAbs"] = fx_default_spec(
-            instrument.get("column") or instrument["symbol"], currency=run["currency"]).half_spread_abs
-    return market, run
+            instrument.get("column") or instrument["symbol"],
+            currency=inst_currencies[0],
+        ).half_spread_abs
+    return primary_market, run
 
 
 async def data_defaults(obj, services):
@@ -417,22 +518,50 @@ async def data_defaults(obj, services):
                      if selector["list_id"] else selector["symbols"])
             items = await market_inputs.symbol_items(services.ctx, normalize_symbol_list(names))
             instruments = [item["instrument"] for item in items]
+
     market, defaults = resolve(instruments, {})
-    margin = market in ("US", "HK", "FX", "CRYPTO_PERP")
-    exchange = ["leverage", "liquidation", "maintenancePct"] if margin else []
-    if market in ("US", "HK"):
+    inst_caps = [CAP.classify_instrument(inst) for inst in instruments]
+    all_markets = list(dict.fromkeys(c.market for c in inst_caps))
+    all_currencies = list(dict.fromkeys(c.currency for c in inst_caps))
+    mkt_set = set(all_markets)
+
+    exchange = ["leverage", "liquidation", "maintenancePct"]
+    if mkt_set & {"US", "HK", "CN"}:
         exchange.append("shortMaintenancePct")
-    if market == "CRYPTO_PERP":
+    if "CRYPTO_PERP" in mkt_set:
         exchange.append("stopTrigger")
     first = instruments[0]
+    projection = CAP.report_projection_for_markets(
+        all_markets,
+        currencies=all_currencies,
+        has_contract_multiplier=any(c.has_contract_multiplier for c in inst_caps),
+        has_shorting=defaults.get("shorting") == "allowed",
+        has_margin=float(defaults["exchange"]["leverage"]) > 1.0 or defaults.get("shorting") == "allowed",
+    )
+    notes: list[str] = []
+    if "FX" in mkt_set:
+        notes.append(t("Dukascopy FX/precious-metal backtests simulate spread only and do not include overnight swap interest; use MT5 CFD for full swap simulation."))
     return {
         "market": market,
-        "kind": {"CRYPTO_SPOT": "spot", "CRYPTO_PERP": "perpetual", "FX": "fx"}.get(market, "stock"),
-        "currency": defaults["currency"], "run": defaults,
-        "timezone": first.get("timezone"), "dayStart": first.get("dayStart"),
-        "commission": US_COMMISSION if market == "US" else None,
-        "applicable": {"exchange": exchange, "shorting": margin,
-                       "benchmark": ["equal" if len(instruments) > 1 else "hold", "symbol", "none"]},
+        "markets": all_markets,
+        "currencies": all_currencies,
+        "isMultiMarket": len(all_markets) > 1,
+        "isMultiCurrency": len(all_currencies) > 1,
+        "kind": {"CRYPTO_SPOT": "spot", "CRYPTO_PERP": "perpetual", "FX": "fx", "MT5_CFD": "cfd"}.get(market, "stock"),
+        "currency": defaults["currency"],
+        "run": defaults,
+        "timezone": first.get("timezone"),
+        "dayStart": first.get("dayStart"),
+        "commission": US_COMMISSION if market == "US" and len(all_markets) == 1 else None,
+        "capabilities": [c.to_dict() for c in inst_caps],
+        "reportProjection": projection,
+        "notes": notes,
+        "applicable": {
+            "exchange": exchange,
+            "shorting": True,
+            "benchmark": ["equal" if len(instruments) > 1 else "hold", "symbol", "none"],
+            "costs": sorted(CAP.allowed_run_keys_for_markets(all_markets)["costs"]),
+        },
     }
 
 

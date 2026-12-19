@@ -222,14 +222,23 @@ class PineLink:
     def on_replaced(self, feed) -> None:
         closed, forming = self.split()
         columns = {name: feed.columns[name][:closed] for name in PINE_FIELDS}
+        raw = feed.raw
+        replay = bool(getattr(raw, "replay", False))
+        replay_end = None
+        if replay and isinstance(getattr(raw, "all", None), dict):
+            all_closes = raw.all.get("closeTime") or raw.all.get("time") or ()
+            if all_closes:
+                replay_end = all_closes[-1]
         self.engine.set_series(
             feed.key,
             feed.syminfo,
             columns,
             forming,
-            whole=feed.raw.whole.is_set(),
-            replay=bool(getattr(feed.raw, "replay", False)),
+            whole=raw.whole.is_set(),
+            replay=replay,
+            historical=bool(getattr(raw, "has_more_after", False) or getattr(raw, "_historical", False)),
             forming_seq=getattr(feed, "forming_seq", None) if not feed.projected and feed.forming is not None else None,
+            end=replay_end,
         )
         self.fed = closed
         self.last = pine_bar(feed.columns, closed - 1) if closed else None
@@ -400,15 +409,23 @@ class Indicators:
         self.native = NativeOrderFlowManager()
         self.derived = NativeDerivedManager(hub.market)
         engine.supply = self.supply
+        engine.supply_scoped = self.supply_scoped
 
     def supply(self, symbol: str, timeframe: str, start: int | None) -> Callable[[], None]:
         task = asyncio.ensure_future(self.follow_secondary(symbol, timeframe, start))
         return task.cancel
 
-    async def follow_secondary(self, symbol: str, timeframe: str, start: int | None) -> None:
+    def supply_scoped(self, scope: str, symbol: str, timeframe: str,
+                      start: int | None, end: int | None) -> Callable[[], None]:
+        task = asyncio.ensure_future(self.follow_secondary(symbol, timeframe, start, scope=scope, end=end))
+        return task.cancel
+
+    async def follow_secondary(self, symbol: str, timeframe: str, start: int | None, *,
+                               scope: str = "", end: int | None = None) -> None:
         """A feed a script reads, from ``start`` (its chart's first bar) on: intrabars of a long window
-        go back that far, up to ``INTRABARS``."""
-        need = (symbol, timeframe)
+        go back that far, up to ``INTRABARS``. When ``scope`` / ``end`` are set (historical or replay
+        window), reads are bounded and strictly isolated from shared live feeds."""
+        need = (scope, symbol, timeframe) if scope else (symbol, timeframe)
         market = self.hub.market
         clean_symbol = symbol.split("\x1f", 1)[0]
         derived = derived_of(clean_symbol)
@@ -451,7 +468,7 @@ class Indicators:
                         if periods and series_timeframe not in periods:
                             derived_tf = matched.get("defaultTimeframe") or periods[0]
                     feed = PointsFeed(market, instrument, derived[1], series_timeframe, failed,
-                                      derived_timeframe=derived_tf)
+                                      derived_timeframe=derived_tf, start_ms=start, end_ms=end)
                     await feed.open()
                     await feed.ready.wait()
                 else:
@@ -461,14 +478,15 @@ class Indicators:
                     if derived and derived[1] in PRICE_SUFFIXES and instrument["marketType"] not in ("swap", "future"):
                         raise ContractError("unsupported", t("Market has mark and index prices for futures and perpetual contracts only"))
                     if points:  # Market's open interest or funding as bars (derived.py); it fails through ``failed``
-                        feed = PointsFeed(market, instrument, derived[1], series_timeframe, failed)
+                        feed = PointsFeed(market, instrument, derived[1], series_timeframe, failed,
+                                          start_ms=start, end_ms=end)
                         await feed.open()
                         await feed.ready.wait()  # start with the first points; the completed window replaces them
                     else:  # bars: last price, or the contract's mark or index price
                         basis = PRICE_SUFFIXES[derived[1]] if derived else None
                         feed = await self.hub.acquire(instrument, market.default_series(instrument, series_timeframe,
                                                                                         price_basis=basis),
-                                                      start=start, cap=INTRABARS)
+                                                      start=start, end=end, cap=INTRABARS)
             except ContractError as error:
                 failed(error.message)
                 return

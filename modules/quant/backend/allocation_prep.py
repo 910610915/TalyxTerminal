@@ -100,9 +100,17 @@ def benchmark_parts(text: str) -> list[tuple[str, float]]:
 
 
 def pool_of(obj: dict[str, Any], params: dict[str, Any], columns: dict[str, str] | None = None) -> list[dict[str, Any]]:
-    """Build pool rows: Market symbols + immutable ``strategy_returns`` snapshots via ``versionId`` (no ``proxy``, no ``runId``)."""
-    given_by_ticker = {row.get("ticker"): row for row in params.get("pool") or [] if isinstance(row, dict) and not row.get("versionId") and not row.get("instrumentId")}
-    given_by_id = {row.get("instrumentId"): row for row in params.get("pool") or [] if isinstance(row, dict) and not row.get("versionId") and row.get("instrumentId")}
+    """Build pool rows: Market symbols + immutable ``strategy_returns`` snapshots via ``versionId`` + workspace strategies via ``strategyObjectId``."""
+    given_by_ticker = {
+        row.get("ticker"): row
+        for row in params.get("pool") or []
+        if isinstance(row, dict) and not row.get("versionId") and not row.get("strategyObjectId") and not row.get("instrumentId")
+    }
+    given_by_id = {
+        row.get("instrumentId"): row
+        for row in params.get("pool") or []
+        if isinstance(row, dict) and not row.get("versionId") and not row.get("strategyObjectId") and row.get("instrumentId")
+    }
     rows: list[dict[str, Any]] = []
     seen_market: set[str] = set()
     for item in ((obj.get("settings") or {}).get("data") or {}).get("symbols") or []:
@@ -147,7 +155,7 @@ def pool_of(obj: dict[str, Any], params: dict[str, Any], columns: dict[str, str]
         seen_market.add(str(ticker))
     # Also retain any explicit Market rows stored directly in params.pool that weren't in data.symbols.
     for row in params.get("pool") or []:
-        if not isinstance(row, dict) or row.get("versionId"):
+        if not isinstance(row, dict) or row.get("versionId") or row.get("strategyObjectId"):
             continue
         iid = row.get("instrumentId")
         ticker = row.get("ticker") or row.get("symbol") or iid
@@ -179,6 +187,23 @@ def pool_of(obj: dict[str, Any], params: dict[str, Any], columns: dict[str, str]
                 "currency": row.get("currency") or "",
                 "from": row.get("from", ""),
             })
+    # Workspace strategy objects referenced via strategyObjectId (resolved at prepare to latest completed single run).
+    for row in params.get("pool") or []:
+        if isinstance(row, dict) and row.get("strategyObjectId") and not row.get("versionId"):
+            soid = str(row["strategyObjectId"])
+            ticker = row.get("ticker") or row.get("name") or soid
+            entry: dict[str, Any] = {
+                "ticker": str(ticker),
+                "name": row.get("name") or str(ticker),
+                "kind": "workspace_strategy",
+                "strategyObjectId": soid,
+                "group": row.get("group") or "Strategies",
+                "currency": row.get("currency") or "",
+                "from": row.get("from", ""),
+            }
+            if row.get("resolvedRunId"):
+                entry["resolvedRunId"] = str(row["resolvedRunId"])
+            rows.append(entry)
     return rows
 
 

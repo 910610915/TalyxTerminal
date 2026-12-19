@@ -4,15 +4,20 @@ from __future__ import annotations
 import math
 
 from .rules import round_to_tick
-from .types import CapitalModel, OrderStatus, OrderType, TimeInForce, TriggerBasis
+from .types import OrderStatus, OrderType, TimeInForce, TriggerBasis
 
 
 def _buffer(engine, prices):
-    return engine.portfolio_equity_at(prices) - engine.rules.maintenance_margin(engine, prices)
+    return engine.portfolio_equity_at(prices) - engine.portfolio_maintenance_margin(prices)
 
 
 def check_margin(engine, bar, valuation, execution, phase, *, previous=None, previous_raw=None):
-    """At a gap trade at the available price. On a segment solve the affine first crossing."""
+    """At a gap trade at the available price. On a segment solve the affine first crossing.
+
+    On staggered multi-market calendars, if liquidation triggers while some held symbols are
+    closed (``not data.valid[bar, s]``), immediately liquidate all currently open held symbols
+    and queue closed symbols in ``engine.pending_liquidation_syms`` to liquidate at their next open.
+    """
     if not engine.has_positions:
         return False
     if not engine._liquidation_possible:
@@ -28,22 +33,24 @@ def check_margin(engine, bar, valuation, execution, phase, *, previous=None, pre
     if previous is not None:
         start = _buffer(engine, previous)
         alpha = start / (start - end) if start > 0 else 0.0
-    prices = {}
+    open_prices = {}
+    deferred_syms = []
     for s in engine._active_pos_syms:
         pos = engine._net_positions[s]
         if not engine.data.valid[bar, s]:
-            raise ValueError(f"{pos.symbol}: cannot execute margin liquidation without a trading price")
+            deferred_syms.append(s)
+            continue
         price = float(execution[s])
         if previous_raw is not None:
             before = float(previous_raw[s])
             level = before + alpha * (price - before)
-            tick = engine.rules.tick_size(engine.data.specs[s], level, engine._day_iso(int(engine.data.session_ids[bar, s])))
+            tick = engine.rules_for(s).tick_size(engine.data.specs[s], level, engine._day_iso(int(engine.data.session_ids[bar, s])))
             price = min(max(before, price), max(min(before, price), round_to_tick(
                 level, tick, mode="ceil" if pos.qty > 0 else "floor")))
-        prices[s] = price
-    if len(prices) > 1 and previous is not None:
+        open_prices[s] = price
+    if len(open_prices) > 1 and previous is not None:
         engine.assumptions["jointExtremes"] += 1
-    engine.liquidate_all_positions(bar, prices, phase=phase)
+    engine.liquidate_all_positions(bar, open_prices, phase=phase, deferred_syms=deferred_syms)
     return True
 
 
@@ -53,11 +60,12 @@ def _crossing(engine, order, bar, start, end):
     if order.order_type == OrderType.LIMIT:
         s = order.symbol_idx
         spec = engine.data.specs[s]
-        tick = engine.rules.tick_size(spec, start, engine._day_iso(int(engine.data.session_ids[bar, s])))
+        rules = engine.rules_for(s)
+        tick = rules.tick_size(spec, start, engine._day_iso(int(engine.data.session_ids[bar, s])))
         limit = order.limit_price - side * spec.limit_through_ticks * tick
 
         def quote(price):
-            return engine.rules.execution_price(
+            return rules.execution_price(
                 spec, side, price, order.remaining_qty, bar, s, engine.data, is_maker=True,
                 cost_multiple=engine.config.cost_multiple)[0]
 
@@ -152,7 +160,7 @@ def intraday(engine, bar):
     active.update(o.symbol_idx for o in orders)
     if not active:
         return
-    if not orders and engine.capital_model == CapitalModel.CASH and engine.cash >= 0:
+    if not orders and not engine._liquidation_possible and engine.cash >= 0:
         for s in active:
             if data.valid[bar, s]:
                 pos = engine._net_positions[s]
@@ -161,7 +169,7 @@ def intraday(engine, bar):
         return
 
     last = TriggerBasis.LAST
-    margin = TriggerBasis.MARK if engine._use_mark else last
+    mark_syms = {s for s in active if engine._use_mark_by_sym[s]}
     directions = {s: engine._net_positions[s].qty for s in active}
     for order in orders:
         s = order.symbol_idx
@@ -172,12 +180,14 @@ def intraday(engine, bar):
     def path(basis):
         if basis not in paths:
             rows = _basis(data, bar, basis)
+            raw_rows = _basis(data, bar, last) if basis != last else rows
             values = {}
             for s in active:
                 if not data.valid[bar, s]:
                     values[s] = (engine._net_positions[s].last_valid_price,) * 4
                     continue
-                op, lo, hi, cl = (float(row[s]) for row in rows)
+                use_rows = rows if (basis == last or engine.rules_by_sym[s].supports_funding) else raw_rows
+                op, lo, hi, cl = (float(row[s]) for row in use_rows)
                 if not all(math.isfinite(x) and x > 0 for x in (op, lo, hi, cl)):
                     raise ValueError(f"{data.specs[s].symbol}: invalid reference prices")
                 values[s] = (op, hi, lo, cl) if directions[s] < 0 else (op, lo, hi, cl)
@@ -187,8 +197,14 @@ def intraday(engine, bar):
     def at(basis, leg, progress):
         return {s: v[leg] + progress * (v[leg + 1] - v[leg]) for s, v in path(basis).items()}
 
+    def margin_at(leg, progress, raw_vals):
+        if not mark_syms:
+            return raw_vals
+        m_vals = at(TriggerBasis.MARK, leg, progress)
+        return {s: (m_vals[s] if s in mark_syms else raw_vals[s]) for s in active}
+
     raw = at(last, 0, 0.0)
-    marks = raw if margin == last else at(margin, 0, 0.0)
+    marks = margin_at(0, 0.0, raw)
     for leg in range(3):
         progress = 0.0
         blocked = set()
@@ -207,7 +223,7 @@ def intraday(engine, bar):
             hit = min(hits) if hits else None
             progress += (hit[0] if hit else 1) * (1 - progress)
             next_raw = at(last, leg, progress)
-            next_marks = next_raw if margin == last else at(margin, leg, progress)
+            next_marks = margin_at(leg, progress, next_raw)
             engine._event_prices = next_raw
             if check_margin(engine, bar, next_marks, next_raw, 2, previous=marks, previous_raw=raw):
                 return
@@ -232,5 +248,5 @@ def intraday(engine, bar):
         if not engine.has_positions and not engine.open_orders:
             break
     for order in list(engine.open_orders):
-        if order.tif == TimeInForce.IOC and engine.eligible(order, bar):
+        if order.tif == TimeInForce.IOC and engine.eligible(order, bar) and data.valid[bar, order.symbol_idx]:
             engine.expire_order(order, reason="ioc_expired")

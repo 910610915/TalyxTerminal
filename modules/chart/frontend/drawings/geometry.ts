@@ -20,6 +20,7 @@ import {
   anchoredVwapAvailable,
   buildRegressionResult,
   createAnchoredVwapAccumulator,
+  type AnchoredVwapPrefix,
   type AnchoredVwapAccumulator,
   type AnchoredVwapPoint,
   type RegressionResult,
@@ -247,6 +248,7 @@ export function buildOverlayRuntimeData(
   text?: string,
   settings?: OverlaySettings,
   positionUnitValue?:number|null,
+  avwapPrefix?: AnchoredVwapPrefix | null,
 ): OverlayRuntimeData {
   let readout: OverlayReadout | null = null;
   const contract = overlayTool(type).readout;
@@ -258,7 +260,7 @@ export function buildOverlayRuntimeData(
     ? buildVolumeProfile(points, bars, settings)
     : null;
   const anchoredVwap = contract?.kind === "anchored_vwap"
-    ? createAnchoredVwapAccumulator(points, bars)
+    ? createAnchoredVwapAccumulator(points, bars, avwapPrefix)
     : null;
   if (regression) readout = buildRegressionRuntimeData(regression).readout;
   else if (contract?.kind === "fib") readout = fibReadout(type, points, levels);

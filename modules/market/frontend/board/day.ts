@@ -8,6 +8,7 @@ export const SESSION: Record<MarketCode, Session> = {
   CN: { T: 240, labels: ["09:30", "11:30 / 13:00", "15:00"], mid: 120 },
   HK: { T: 330, labels: ["09:30", "12:00 / 13:00", "16:00"], mid: 150 },
   US: { T: 390, labels: ["09:30", "", "16:00"] },
+  TW: { T: 270, labels: ["09:00", "11:15", "13:30"] },
   CR: { T: 288, labels: ["−24h", "−12h", ""], roll: true, mid: 144 },
   FX: { T: 288, labels: ["−24h", "−12h", ""], roll: true, mid: 144 },
 };
@@ -22,5 +23,6 @@ export function closedLabel(r: BoardInstrument): string {
   if (r.market === "CN") return `${t("Closed")} · 15:00 CST`;
   if (r.market === "HK") return `${t("Closed")} · 16:00 HKT`;
   if (r.market === "US") return `${t("Closed")} · 16:00 ET`;
+  if (r.market === "TW") return `${t("Closed")} · 13:30 TST`;
   return t("Closed");
 }

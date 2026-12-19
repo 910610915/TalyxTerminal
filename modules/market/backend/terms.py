@@ -946,7 +946,7 @@ class Terms:
                 return item
             if record["assetClass"] not in ("equity", "fund"):
                 reason = f"Market has no trading terms for {record['assetClass']} listings"
-                if record["venueId"] == "FX" and record["assetClass"] == "precious_metal":
+                if record["venueId"] == "FX" and record["assetClass"] in ("precious_metal", "fx"):
                     inc = precious_price_increment(record["symbol"])
                     if inc is not None:
                         item["priceIncrement"] = inc

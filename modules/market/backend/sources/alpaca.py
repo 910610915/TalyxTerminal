@@ -24,7 +24,7 @@ from vocabulary.identity import timeframe_nanoseconds
 from .. import bars, calendars
 from ..codes import alpaca_symbol
 from ..common import DAY_NS, NS, MarketError, now_ns
-from .base import RPM_SETTING, History, MeteredSource, coverage, empty_history, row
+from .base import History, MeteredSource, coverage, empty_history, row, rpm_setting
 
 DATA = "https://data.alpaca.markets"
 SCOPE = {"markets": ["US"], "assetClasses": ["equity", "fund"]}
@@ -40,7 +40,7 @@ class AlpacaSource(MeteredSource):
     descriptor = {"name": "Alpaca", "sourceIds": ["alpaca"], "kinds": ["bars", "code_history"],
                   "assetClasses": ["equity", "fund"], "credentials": "required", "paid": False,
                   "supports": ["history"],
-                  "settings": [RPM_SETTING, {"name": "keyId", "label": mark("API key id"), "type": "string", "secret": True,
+                  "settings": [rpm_setting(200), {"name": "keyId", "label": mark("API key id"), "type": "string", "secret": True,
                                 "required": True},
                                {"name": "secretKey", "label": mark("API secret key"), "type": "string", "secret": True,
                                 "required": True}]}

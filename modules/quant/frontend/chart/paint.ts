@@ -19,13 +19,33 @@ export interface PlotFigure { data?: unknown[]; layout?: Record<string, unknown>
  */
 export type PlotRole = "main" | "benchmark" | "compare" | "earlier" | "group" | "part" | "updown" | "drawdown" | "attention" | "watch" | "detail";
 
-/** The data colours (`--tx-series-1…`) in order: the parts of one whole (the draft's allocation groups) by `meta.index`, and the lines told apart as series. */
-export const SERIES = ["--tx-series-1", "--tx-series-2", "--tx-series-3", "--tx-series-4", "--tx-series-5"] as const;
+/** The analytical categorical chart palette (`--tx-plot-1…6`) in order: stacked parts (`meta.index`) and comparison series. */
+export const SERIES = [
+  "--tx-plot-1",
+  "--tx-plot-2",
+  "--tx-plot-3",
+  "--tx-plot-4",
+  "--tx-plot-5",
+  "--tx-plot-6",
+] as const;
+/** Default Plotly colorway for Quant charts: dedicated analytical plot tokens, reference, and neutral. */
+export const PLOT_COLORWAY = [
+  "--tx-plot-1",
+  "--tx-plot-2",
+  "--tx-plot-3",
+  "--tx-plot-4",
+  "--tx-plot-5",
+  "--tx-plot-6",
+  "--tx-plot-ref",
+  "--tx-plot-neutral",
+] as const;
 /** The colour of one part, by `meta.index`; `meta.shade` (-1 to 1) lightens or darkens it to tell apart the members of a group. */
 export function partColour(index: number, shade = 0, token = tokenValue): string {
   const base = token(SERIES[((Math.round(index) % SERIES.length) + SERIES.length) % SERIES.length]);
   if (!shade) return base;
-  const [r, g, b] = rgba(base)!;
+  const parsed = rgba(base);
+  if (!parsed) return base;
+  const [r, g, b] = parsed;
   const move = (value: number) => shade < 0 ? value * (1 + shade) : value + (255 - value) * shade;
   return css([move(r), move(g), move(b), 1]);
 }
@@ -72,12 +92,12 @@ function fade(color: string, alpha: number): string {
 type Trace = Record<string, unknown> & { type?: string; mode?: string; name?: unknown; hoverinfo?: unknown; fill?: unknown; showlegend?: unknown; meta?: { role?: PlotRole; side?: "up" | "down"; key?: string; index?: number; of?: number; shade?: number; pad?: boolean; inferred?: boolean }; x?: unknown[]; y?: unknown[]; z?: unknown };
 
 /** Line widths by role: the main line reads first; the lines beside it are thinner, the groups between the two ends and the day-by-day detail thinner still. */
-export const LINE_WIDTH = { main: 2, benchmark: 1.5, compare: 1.5, group: 1.5, middle: 1, detail: .7, reference: 1, attention: 1.5, series: 1.5, underwater: 1.2 } as const;
+export const LINE_WIDTH = { main: 2, benchmark: 1.5, compare: 1.5, group: 1.5, middle: 1, detail: .7, reference: 1, attention: 1.5, series: 1.5, underwater: 1.2, part: 1.2 } as const;
 
-/** The colours a line can have beside the white main one, in order (blue, dark orange, purple, grey), as tokens. */
-export const LINE_COLOURS = ["--tx-series-1", "--tx-chart-warm", "--tx-user-palette-13", "--tx-user-palette-3"] as const;
-/** Ordered groups drawn as lines, cold to warm from the lowest to the highest (stops of one ramp, as tokens). */
-export const ORDER_COLOURS = ["--tx-chart-order-1", "--tx-chart-order-2", "--tx-chart-order-3", "--tx-chart-order-4"] as const;
+/** The colours a benchmark/reference line can have beside the main line, in order, as plot tokens. */
+export const LINE_COLOURS = ["--tx-plot-ref", "--tx-plot-2", "--tx-plot-3", "--tx-plot-4", "--tx-plot-neutral"] as const;
+/** Ordered groups drawn as lines, cold to warm from the lowest to the highest (ordered plot ramp tokens). */
+export const ORDER_COLOURS = ["--tx-plot-order-1", "--tx-plot-order-2", "--tx-plot-order-3", "--tx-plot-order-4"] as const;
 
 /** A line's name written at its end: a short stroke in the line's colour, then the name in the text colour. */
 export function endLabel(name: string, colour: string): string {
@@ -114,19 +134,20 @@ export function paintFigure(figure: PlotFigure, token: (name: string) => string)
   const text = token("--tx-text"), text2 = token("--tx-text-2"), text3 = token("--tx-text-3"), text4 = token("--tx-text-4"), up = token("--tx-up"), down = token("--tx-down");
   const ember = token("--tx-ember"), watch = token("--tx-watch"), card = token("--tx-card");
   const others = LINE_COLOURS.map(name => token(name));
-  const [blue, , , grey] = others;
+  const plot1 = token("--tx-plot-1");
+  const grey = token("--tx-plot-neutral");
+  const wash = token("--tx-plot-wash");
   const comparisonColour = (trace: Trace) => {
     const identity = trace.meta?.key ?? String(trace.name ?? "");
     const index = Array.from(identity).reduce((value, char) => (31 * value + char.charCodeAt(0)) >>> 0, 0);
     return token(SERIES[index % SERIES.length]);
   };
   const ladder = ORDER_COLOURS.map(name => token(name));
-  // One blue from deep to light, through the blue itself: the deep end the blue toward the panel as far as it still reads at a contrast of 3 there,
-  // the light end the blue 40% of the way to the text colour. Every step stays a blue, so 1D, 5D and 10D read as one thing growing, not as greys.
-  let low = mix(blue, card, .45);
-  for (let share = .4; contrast(low, card) < 3 && share > 0; share -= .05) low = mix(blue, card, share);
-  const high = mix(blue, text, .4);
-  const ramp = (share: number) => { const at = Math.max(0, Math.min(1, share)); return at < .5 ? mix(low, blue, at * 2) : mix(blue, high, (at - .5) * 2); };
+  // Single-hue institutional steel-blue ramp anchored on --tx-plot-1 so ordered steps (1D, 5D, 10D) read cohesively.
+  let low = mix(plot1, card, .45);
+  for (let share = .4; contrast(low, card) < 3 && share > 0; share -= .05) low = mix(plot1, card, share);
+  const high = mix(plot1, text, .4);
+  const ramp = (share: number) => { const at = Math.max(0, Math.min(1, share)); return at < .5 ? mix(low, plot1, at * 2) : mix(plot1, high, (at - .5) * 2); };
   const step = (meta: Trace["meta"]) => meta && typeof meta.index === "number" && typeof meta.of === "number" && meta.of > 1 ? meta.index / (meta.of - 1) : .5;
   /** An ordered group drawn as a line: its place on the cold-to-warm ramp, the lowest group at the cold end. */
   const coldToWarm = (share: number) => {
@@ -177,7 +198,7 @@ export function paintFigure(figure: PlotFigure, token: (name: string) => string)
     else if (role === "group" && ordered) { colour = ramp(step(trace.meta)); line.width = LINE_WIDTH.group; }
     else if (role === "group") { colour = ranked(trace.meta) ? coldToWarm(step(trace.meta)) : grey; line.width = end(trace.meta) ? LINE_WIDTH.group : LINE_WIDTH.middle; }
     else if (role === "drawdown") { colour = down; line.width = LINE_WIDTH.underwater; out.fill = "tozeroy"; }
-    else if (role === "part") { colour = partColour(trace.meta?.index ?? 0, trace.meta?.shade ?? 0, token); line.width = 0; }
+    else if (role === "part") { colour = partColour(trace.meta?.index ?? 0, trace.meta?.shade ?? 0, token); line.width = LINE_WIDTH.part; }
     else if (role === "attention") { colour = ember; line.width = LINE_WIDTH.attention; }
     else if (role === "watch") { colour = watch; line.width = LINE_WIDTH.attention; }
     else if (role === "detail") { colour = fade(text, .16); line.width = LINE_WIDTH.detail; }
@@ -203,13 +224,19 @@ export function paintFigure(figure: PlotFigure, token: (name: string) => string)
     // Bars a reader counts one by one have softly rounded ends; a bar a day stays square, as a texture.
     const count = Array.isArray(trace.orientation === "h" ? trace.y : trace.x) ? (trace.orientation === "h" ? trace.y : trace.x)!.length : 0;
     if (kind === "bar" && !stacked && count > 0 && count <= 60) marker.cornerradius = 3;
-    if (alone && trace === readLines[0]) { out.fill = "tozeroy"; out.fillgradient = { type: "vertical", colorscale: [[0, fade(text, 0)], [1, fade(text, .1)]] }; }
+    if (alone && trace === readLines[0]) {
+      const washRgba = rgba(wash);
+      const washTop = washRgba ? wash : fade(plot1, .1);
+      const washBottom = washRgba ? css([washRgba[0], washRgba[1], washRgba[2], 0]) : fade(plot1, 0);
+      out.fill = "tozeroy";
+      out.fillgradient = { type: "vertical", colorscale: [[0, washBottom], [1, washTop]] };
+    }
     // A violin is its colour filled at a third, its outline and the box inside in the colour itself.
     if (kind === "violin") { out.fillcolor = fade(colour, .3); line.width = 1; }
     out.line = line;
     out.marker = marker;
     if (role === "part" && isLine(trace) && !trace.fill) out.fill = "tonexty";   // a stacked part is its band
-    if (out.fill && out.fill !== "none") out.fillcolor = fade(role === "updown" ? (sided ? (sided === "up" ? up : down) : text) : colour, role === "part" ? .82 : role === "drawdown" ? .14 : role === "group" ? (ranked(trace.meta) ? .14 : .08) : role === "detail" ? .07 : .1);
+    if (out.fill && out.fill !== "none") out.fillcolor = fade(role === "updown" ? (sided ? (sided === "up" ? up : down) : text) : colour, role === "part" ? .24 : role === "drawdown" ? .14 : role === "group" ? (ranked(trace.meta) ? .14 : .08) : role === "detail" ? .07 : .1);
     if (kind === "bar") out.textfont = { ...(trace.textfont as object ?? {}), color: role === "main" ? text2 : text3 };
     if (trace.meta?.key) colours.set(trace.meta.key, role === "updown" ? (sided ? (sided === "up" ? up : down) : text2) : colour);
     return out;

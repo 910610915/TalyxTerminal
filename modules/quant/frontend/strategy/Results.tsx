@@ -10,7 +10,7 @@ import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "reac
 import { TxButton, TxIcon, TxSegmented } from "@talyx/sdk";
 import { TxRegionHead } from "../ui";
 import { dayText, mdy, nf, pc, pct, sgn, toneClass, when } from "../shared/format";
-import type { ByYearResult, CostSensitivityResult, Figure, MonteCarloResult, ResultsViewData, Stats, StrategyApi, StrategyRun } from "./api";
+import { normalizeIntradayMetrics, type ByYearResult, type CostSensitivityResult, type Figure, type MonteCarloResult, type ReportProjection, type ResultsViewData, type Stats, type StrategyApi, type StrategyRun, type StrategyWork } from "./api";
 import { exitLabel, utcStamp } from "./TradesTable";
 import { benchNames, lookaheadText } from "./Work";
 import { settingName } from "./names";
@@ -89,7 +89,16 @@ const toned = (name: string, value: number | null | undefined): ReactNode =>
     ? <span className={toneClass(value)}>{showRow(name, value)}</span>
     : showRow(name, value);
 
-export function Summary({data, run, compared = []}: {data: any; run?: StrategyRun; compared?: ComparedRun[]}) {
+export function formatOrderPrice(price: number): string {
+  const abs = Math.abs(price);
+  if (abs === 0) return nf(0, 2);
+  if (abs >= 1000) return nf(price, 2);
+  if (abs >= 10) return Math.abs(price - Math.round(price * 100) / 100) > 1e-6 ? nf(price, 4) : nf(price, 2);
+  if (abs >= 0.1) return nf(price, 5);
+  return nf(price, 6);
+}
+
+export function Summary({data, run, work, compared = []}: {data: any; run?: StrategyRun; work?: StrategyWork | null; compared?: ComparedRun[]}) {
   const rows = (data.returnStatistics ?? []) as {name: string; run: number | null; benchmark: number | null}[];
   const tiles = data.tiles ?? {};
   const against = data.againstBenchmark ?? {};
@@ -103,6 +112,17 @@ export function Summary({data, run, compared = []}: {data: any; run?: StrategyRu
     [t("Win rate"), run?.stats?.winRate ?? tiles.winRate, (value: number) => pct(value, 1)],
     [t("Profit factor"), run?.stats?.profitFactor ?? tiles.profitFactor, (value: number) => nf(value, 2)],
   ] as const;
+  const intraday = normalizeIntradayMetrics(work?.intradayMetrics) ?? normalizeIntradayMetrics(data.intradayMetrics);
+  const intradayRows: ReactNode[][] = [];
+  if (intraday) {
+    if (intraday.peakDrawdown != null) intradayRows.push([t("Intraday peak drawdown"), pc(intraday.peakDrawdown, 2)]);
+    if (intraday.peakGrossExposure != null) intradayRows.push([t("Peak gross exposure"), pct(intraday.peakGrossExposure, 1)]);
+    if (intraday.peakNetExposure != null) intradayRows.push([t("Peak net exposure"), pc(intraday.peakNetExposure, 1)]);
+    if (intraday.peakMarginUsed != null) intradayRows.push([t("Peak margin used"), nf(intraday.peakMarginUsed, 2)]);
+    if (intraday.peakMaintenanceMargin != null) intradayRows.push([t("Peak maintenance margin"), nf(intraday.peakMaintenanceMargin, 2)]);
+  }
+  const shortSample = Boolean(work?.shortSample ?? data.shortSample);
+  const shortNotice = work?.shortSampleNotice ?? data.shortSampleNotice ?? t("Short sample (< 60 days): annualized metrics are less stable.");
 
   return <>
     <Sec
@@ -111,6 +131,7 @@ export function Summary({data, run, compared = []}: {data: any; run?: StrategyRu
         ? t("{period}annualized over {days} days, risk-free {rate}, benchmark {benchmark}", {period, days: data.annualization, rate, benchmark: names.long})
         : t("{period}annualized over {days} trading days, risk-free {rate}, benchmark {benchmark}", {period, days: data.annualization ?? 252, rate, benchmark: names.long})}
     >
+      {shortSample && <div className="qx-differs"><span>{shortNotice}</span></div>}
       {first && (
         <div className="qx-differs">
           <b>{t("What differs")}</b>
@@ -153,6 +174,11 @@ export function Summary({data, run, compared = []}: {data: any; run?: StrategyRu
         />
       </Sec>
     </div>
+    {intradayRows.length > 0 && (
+      <Block title={t("Intraday risk")} sub={intraday?.barCount ? t("{count} bars", { count: intraday.barCount }) : undefined}>
+        <Grid head={[t("Measure"), label]} rows={intradayRows} />
+      </Block>
+    )}
     {Object.keys(data.userStats ?? {}).length > 0 && (
       <Block title={t("Strategy statistics")}>
         <Grid head={["", t("Value")]} rows={Object.entries(data.userStats).map(([name, value]) => [name, num(Number(value), 4)])} />
@@ -532,7 +558,7 @@ export function OrdersSection({api, runId, cell, counts, onOrder}: {api: Strateg
               <td className="l">{ORDER_TYPES[row.type] ?? row.type}</td>
               <td>{num(row.qty, 4)}</td>
               <td>{row.filled == null ? "—" : num(row.filled, 4)}</td>
-              <td>{row.price == null ? "—" : nf(row.price, 2)}</td>
+              <td>{row.price == null ? "—" : formatOrderPrice(Number(row.price))}</td>
               <td className="l" data-status={row.status}>{ORDER_STATES[row.status] ?? row.status}</td>
               <td className="l">{row.reason ?? ""}</td>
               <td className="l">{row.tag ?? row.linked ?? ""}</td>
@@ -583,33 +609,72 @@ export function SectorsSection({data}: {data: any}) {
   </>;
 }
 
-export function InstrumentsSection({data}: {data: any}) {
-  const rows = (data.rows ?? []) as {instrument: string; trades: number; pnl: number; winRate: number | null; profitFactor?: number | null; perTrade?: number | null; fees: number; spread: number; impact: number; funding: number}[];
-  const sum = (key: "trades" | "pnl" | "fees" | "spread" | "impact" | "funding") => rows.reduce((total, row) => total + (row[key] ?? 0), 0);
+const INSTRUMENT_COST_COLUMNS = [
+  {key: "fees", label: () => t("Fees")},
+  {key: "tax", label: () => t("Tax")},
+  {key: "spread", label: () => t.c("trading costs", "Spread")},
+  {key: "impact", label: () => t("Impact")},
+  {key: "funding", label: () => t("Funding")},
+  {key: "swap", label: () => t("Swap")},
+  {key: "borrow", label: () => t("Borrow")},
+] as const;
+
+export function instrumentCostColumns(
+  rows: Record<string, any>[],
+  projection?: ReportProjection | null,
+): (typeof INSTRUMENT_COST_COLUMNS)[number][] {
+  if (projection?.instrumentColumns?.length) {
+    const allowed = new Set(projection.instrumentColumns);
+    return INSTRUMENT_COST_COLUMNS.filter(col => allowed.has(col.key));
+  }
+  return INSTRUMENT_COST_COLUMNS.filter(col => {
+    if (col.key === "fees" || col.key === "spread" || col.key === "impact") return true;
+    if (col.key === "tax") return Boolean(projection?.hasTax) || rows.some(r => Number(r.tax ?? 0) !== 0);
+    if (col.key === "funding") return Boolean(projection?.hasFunding) || rows.some(r => Number(r.funding ?? 0) !== 0);
+    if (col.key === "swap") return Boolean(projection?.hasSwap) || rows.some(r => Number(r.swap ?? 0) !== 0);
+    if (col.key === "borrow") return Boolean(projection?.hasBorrow) || rows.some(r => Number(r.borrow ?? 0) !== 0);
+    return false;
+  });
+}
+
+export function InstrumentsSection({data, projection}: {data: any; projection?: ReportProjection | null}) {
+  const rows = (data.rows ?? []) as Record<string, any>[];
+  const costCols = instrumentCostColumns(rows, projection);
+  const sum = (key: string) => rows.reduce((total, row) => total + Number(row[key] ?? 0), 0);
   const cost = (value: number) => nf(-(value ?? 0), 2);
-  const shortName = (name: string) => name.split(/[/-]/)[0];
+  const baseCounts = new Map<string, number>();
+  for (const row of rows) {
+    const base = String(row.instrument ?? "").split(/[/-]/)[0];
+    baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
+  }
+  const displayName = (name: string) => {
+    const base = name.split(/[/-]/)[0];
+    return (baseCounts.get(base) ?? 0) > 1 ? name : base;
+  };
+  const firstColHeader = projection?.hasContractMultiplier ? t("Contract") : t("Instrument");
   return <>
     <Grid
-      head={[t("Contract"), t("Trades"), t("Net P&L"), t("Win rate"), t("A trade"), t("Fees"), t.c("trading costs", "Spread"), t("Impact"), t("Funding")]}
+      head={[firstColHeader, t("Trades"), t("Net P&L"), t("Win rate"), t("A trade"), ...costCols.map(col => col.label())]}
       rows={[
         ...rows.map(row => {
           const perTrade = row.perTrade ?? (row.trades ? row.pnl / row.trades : null);
           return [
-            shortName(row.instrument),
+            displayName(String(row.instrument ?? "")),
             row.trades,
             sgnCell(row.pnl, 2),
             row.winRate == null ? "—" : pct(row.winRate, 1),
             sgnCell(perTrade, 2),
-            cost(row.fees),
-            cost(row.spread),
-            cost(row.impact),
-            cost(row.funding),
+            ...costCols.map(col => cost(Number(row[col.key] ?? 0))),
           ];
         }),
-        ...(rows.length > 1 ? [[t("Total"), sum("trades"), sgnCell(sum("pnl"), 2), "", "", cost(sum("fees")), cost(sum("spread")), cost(sum("impact")), cost(sum("funding"))]] : []),
+        ...(rows.length > 1 ? [[t("Total"), sum("trades"), sgnCell(sum("pnl"), 2), "", "", ...costCols.map(col => cost(sum(col.key)))]] : []),
       ]}
     />
-    {data.figures?.cumulative && <Block title={t("Cumulative P&L by contract")}><Fig fig={data.figures.cumulative} label={t("Cumulative P&L")} size="m" /></Block>}
+    {data.figures?.cumulative && (
+      <Block title={projection?.hasContractMultiplier ? t("Cumulative P&L by contract") : t("Cumulative P&L by instrument")}>
+        <Fig fig={data.figures.cumulative} label={t("Cumulative P&L")} size="m" />
+      </Block>
+    )}
   </>;
 }
 
@@ -640,20 +705,27 @@ const COST_ROW_LABELS: Record<string, string> = {
   "Impact": t("Impact"),
   "Borrow": t("Borrow"),
   "Funding": t("Funding"),
+  "Swap": t("Swap"),
 };
 
 export function CostsSection({
   data,
+  projection,
   sensitivity,
   sensitivityBusy,
   onRunSensitivity,
 }: {
   data: any;
+  projection?: ReportProjection | null;
   sensitivity?: CostSensitivityResult | null;
   sensitivityBusy?: boolean;
   onRunSensitivity?(): void;
 }) {
-  const rows = (data.breakdown ?? []) as {name: string; amount: number; shareOfGross: number | null; shareOfCapital: number | null; off?: boolean}[];
+  const allRows = (data.breakdown ?? []) as {name: string; amount: number; shareOfGross: number | null; shareOfCapital: number | null; off?: boolean}[];
+  const allowedCostRows = projection?.costRows?.length ? new Set(projection.costRows) : null;
+  const rows = allowedCostRows
+    ? allRows.filter(row => row.name === "Gross P&L" || row.name === "Net P&L" || allowedCostRows.has(row.name) || Math.abs(row.amount ?? 0) > 1e-9)
+    : allRows;
   const top = Math.max(...rows.map(row => Math.abs(row.amount ?? 0)), 1e-9);
   const isTotal = (name: string) => name === "Gross P&L" || name === "Net P&L";
 
@@ -669,6 +741,9 @@ export function CostsSection({
           </div>
         ))}
       </div>
+      {projection?.fxNoOvernightSwap && (
+        <div className="qx-note2"><span>{t("Spot FX simulation includes spread; overnight swap is only modeled on MT5 CFD accounts.")}</span></div>
+      )}
     </Sec>
 
     <div className="qx-note2">
@@ -758,6 +833,35 @@ const show = (value: unknown) =>
       : typeof value === "number" ? value.toLocaleString("en-US", {maximumFractionDigits: 4})
         : typeof value === "object" ? JSON.stringify(value) : String(value);
 
+function formatStrategySettingValue(key: string, value: unknown): string {
+  const bare = key.replace(/^run\./, "");
+  if (bare === "fill") {
+    return value === "nextOpen" ? t("Next bar open") : value === "nextClose" ? t("Next bar close") : show(value);
+  }
+  if (bare === "shorting") {
+    return value === "allowed" ? t("Allowed") : value === "off" ? t("Off") : show(value);
+  }
+  if (bare === "halted") {
+    return value === "hold" ? t("Hold until trading resumes") : show(value);
+  }
+  if (bare === "benchmark.kind") {
+    return value === "hold" ? t("Buy & hold")
+      : value === "equal" ? t("Equal-weight hold")
+      : value === "symbol" ? t("Symbol")
+      : value === "none" ? t("No benchmark") : show(value);
+  }
+  if (bare === "exchange.stopTrigger") {
+    return value === "last" ? t("Last price") : value === "mark" ? t("Mark price") : value === "index" ? t("Index price") : show(value);
+  }
+  if (bare === "costs.feeSource") {
+    return value === "exchange" ? t("Exchange default") : value === "custom" ? t("Custom") : show(value);
+  }
+  if (bare === "riskFree.basis") {
+    return value === "zero" ? t("Zero") : (value === "irx" || value === "tbill") ? t("13-week T-bill (^IRX)") : value === "fixed" ? t("Fixed") : show(value);
+  }
+  return show(value);
+}
+
 const LAYER_LABELS: Record<string, string> = {
   "Account": t("Account"),
   "Execution": t("Execution"),
@@ -771,30 +875,33 @@ export function SettingsSection({data, run, parameters, onUse}: {data: any; run:
   const rows: ReactNode[][] = [];
   if (Array.isArray(data.layers)) {
     for (const row of data.layers) {
-      rows.push([LAYER_LABELS[row.layer] ?? row.layer, settingName(row.setting, parameters), show(row.then)]);
+      rows.push([LAYER_LABELS[row.layer] ?? row.layer, settingName(row.setting, parameters), formatStrategySettingValue(String(row.setting ?? ""), row.then)]);
     }
   } else {
     if (data.capital != null) rows.push([t("Account"), t("Capital"), `${show(data.capital)} ${data.currency ?? ""}`.trim()]);
-    if (data.fill) rows.push([t("Execution"), t("Fill at"),
-      data.fill === "nextOpen" ? t("Next bar open") : data.fill === "nextClose" ? t("Next bar close") : String(data.fill)]);
-    if (data.shorting != null) rows.push([t("Execution"), t("Shorting"),
-      data.shorting === "allowed" ? t("Allowed") : data.shorting === "off" ? t("Off") : show(data.shorting)]);
+    if (data.fill) rows.push([t("Execution"), t("Fill at"), formatStrategySettingValue("fill", data.fill)]);
+    if (data.shorting != null) rows.push([t("Execution"), t("Shorting"), formatStrategySettingValue("shorting", data.shorting)]);
     if (data.maxPosition != null) rows.push([t("Account"), t("Max position"), pct(data.maxPosition, 1)]);
     if (data.resolvedUntil) rows.push([t("Data"), t("Resolved until"), String(data.resolvedUntil)]);
     if (data.freezeId) rows.push([t("Data"), t("Freeze ID"), String(data.freezeId)]);
     const effective = data.settings?.run;
     if (effective) {
       for (const group of ["costs", "exchange"]) {
-        for (const [key, value] of Object.entries(effective[group])) {
-          if (value != null) rows.push([group === "costs" ? t("Costs") : t("Exchange"), settingName(group + "." + key), show(value)]);
+        for (const [key, value] of Object.entries(effective[group] ?? {})) {
+          if (value != null) {
+            const fullKey = `${group}.${key}`;
+            rows.push([group === "costs" ? t("Costs") : t("Exchange"), settingName(fullKey), formatStrategySettingValue(fullKey, value)]);
+          }
         }
       }
-      const commission = data.instruments[0]?.commission;
+      const commission = data.instruments?.[0]?.commission;
       if (commission?.perShare > 0) {
         rows.push([t("Costs"), t("Commission"), t("${rate}/share · ${min} min", {rate: commission.perShare, min: commission.minimum})]);
       }
       if (commission?.maximumRate) rows.push([t("Costs"), t("Commission cap"), pct(commission.maximumRate, 2)]);
-      if (effective.benchmark) rows.push([t("Data"), t("Benchmark"), effective.benchmark.symbol ?? show(effective.benchmark.kind)]);
+      if (effective.benchmark) {
+        rows.push([t("Data"), t("Benchmark"), effective.benchmark.symbol ?? formatStrategySettingValue("benchmark.kind", effective.benchmark.kind)]);
+      }
     }
     for (const [k, v] of Object.entries(data.params ?? {})) {
       rows.push([t("Parameters"), settingName(k, parameters), show(v)]);
@@ -1001,11 +1108,12 @@ const Sections = memo(function Sections({
   const sections = view.sections, missing = view.missing;
   const titled = (item: {id: string; title: string}) => sectionTitle(item, multi);
 
+  const projection = view.reportProjection ?? view.work?.reportProjection ?? null;
   const body = (id: string): ReactNode => {
     const data = sections[id];
     if (data === undefined) return <Why text={missing[id] ?? t("This section was not built")} />;
     switch (id) {
-      case "summary": return <Summary data={data} run={run} compared={view.compared} />;
+      case "summary": return <Summary data={data} run={run} work={view.work} compared={view.compared} />;
       case "equity": return <EquitySection data={data} missing={missing} title={titled({id, title: ""})} onDrawdown={onDrawdown} multi={multi} />;
       case "periods": return <Periods data={data} byYear={byYear} byYearBusy={byYearBusy} onRunByYear={onRunByYear} onPeriod={onDrawdown} multi={multi} />;
       case "rolling": return <Rolling data={data} bench={sections.summary?.benchmarkLabel ?? sections.periods?.benchmarkLabel} />;
@@ -1014,9 +1122,9 @@ const Sections = memo(function Sections({
       case "orders": return <OrdersSection api={api} runId={run.id} cell={cell} counts={data.counts ?? {}} onOrder={onOrder} />;
       case "account": return <AccountSection data={data} />;
       case "sectors": return <SectorsSection data={data} />;
-      case "instruments": return <InstrumentsSection data={data} />;
+      case "instruments": return <InstrumentsSection data={data} projection={projection} />;
       case "style": return <StyleSection data={data} />;
-      case "costs": return <CostsSection data={data} sensitivity={costSensitivity} sensitivityBusy={costSensitivityBusy} onRunSensitivity={onRunCostSensitivity} />;
+      case "costs": return <CostsSection data={data} projection={projection} sensitivity={costSensitivity} sensitivityBusy={costSensitivityBusy} onRunSensitivity={onRunCostSensitivity} />;
       case "crisis": return <CrisisSection data={data} run={run} bench={sections.summary?.benchmarkLabel ?? sections.periods?.benchmarkLabel} />;
       case "settings": return <SettingsSection data={data} run={run} parameters={parameters} onUse={onUse} />;
       default: return null;

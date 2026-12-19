@@ -72,9 +72,9 @@ class IbSource(Source):
                   "assetClasses": ["equity", "fund", "index"], "credentials": "none", "paid": False,
                   "supports": ["history", "configure"], "localGateway": True,
                   "settings": [{"name": "port", "label": mark("IB Gateway or TWS API port"), "type": "integer",
-                                "secret": False, "required": True},
+                                "secret": False, "required": True, "default": 4001},
                                {"name": "clientId", "label": mark("API client id"), "type": "integer", "secret": False,
-                                "required": False}]}
+                                "required": False, "default": 17}]}
 
     def __init__(self, market):
         super().__init__(market)
@@ -159,7 +159,7 @@ class FutuSource(Source):
                   "assetClasses": ["equity", "fund", "index"], "credentials": "none", "paid": False,
                   "supports": ["history", "configure"], "localGateway": True,
                   "settings": [{"name": "port", "label": mark("OpenD port"), "type": "integer", "secret": False,
-                                "required": True}]}
+                                "required": True, "default": 11111}]}
 
     async def describe(self, source_id: str) -> dict:
         periods = [(tf, "P365D", 1000) for tf in ("1m", "5m", "15m", "1h")] + [("1d", "P3650D", 1000)]

@@ -13,6 +13,7 @@ import uuid
 from bisect import bisect_left, bisect_right
 
 from .feeds import ALL_COLUMNS, Feed, ProjectedFeed
+from .wire import MAX_WINDOW
 
 
 def _bar_end(open_ms: int, close_ms: int) -> int:
@@ -135,8 +136,11 @@ class ReplayFeed:
 
         self.status = None
         self.realtime = True
+        self.cap = getattr(base, "cap", MAX_WINDOW)
         self.has_more_before = getattr(base, "has_more_before", False)
+        self.has_more_after = getattr(base, "has_more_after", False)
         self.limit_reached = getattr(base, "limit_reached", False)
+        self.revision = int(getattr(base, "revision", 0))
         self.listeners: list = []
         self.users = 0
         self.ready = asyncio.Event()
@@ -185,6 +189,18 @@ class ReplayFeed:
         stepped_at = _bar_end(self.all["time"][idx], self.all["closeTime"][idx])
         return max(self.at, stepped_at)
 
+    def _trim_shown(self) -> int:
+        """Keep the visible replay window bounded to ``self.cap`` by left-trimming old bars."""
+        drop = len(self.columns["time"]) - self.cap
+        if drop > 0:
+            for name in ALL_COLUMNS:
+                del self.columns[name][:drop]
+                del self.all[name][:drop]
+            self.shown = max(0, self.shown - drop)
+            self.has_more_before = True
+            return drop
+        return 0
+
     def step(self, count: int) -> int:
         count = min(count, len(self.all["time"]) - self.shown)
         if count:
@@ -192,11 +208,17 @@ class ReplayFeed:
             for name, values in self.all.items():
                 self.columns[name].extend(values[self.shown:self.shown + count])
             self.shown += count
+            dropped = self._trim_shown()
             stepped_at = _bar_end(self.columns["time"][-1], self.columns["closeTime"][-1])
             if stepped_at > self.at:
                 self.at = stepped_at
-            for listener in list(self.listeners):
-                listener.on_appended(self, count)
+            if dropped > 0 and (self.cap != MAX_WINDOW or count >= self.cap):
+                for listener in list(self.listeners):
+                    listener.on_replaced(self)
+            else:
+                emitted = min(count, len(self.columns["time"]))
+                for listener in list(self.listeners):
+                    listener.on_appended(self, emitted)
         return count
 
     def advance_to(self, clock_ms: int, sub_source: ReplayFeed | None = None) -> int:
@@ -211,13 +233,34 @@ class ReplayFeed:
             for name, values in self.all.items():
                 self.columns[name].extend(values[self.shown:self.shown + count])
             self.shown += count
-            for listener in list(self.listeners):
-                listener.on_appended(self, count)
+            dropped = self._trim_shown()
+            if dropped > 0 and (self.cap != MAX_WINDOW or count >= self.cap):
+                for listener in list(self.listeners):
+                    listener.on_replaced(self)
+            else:
+                emitted = min(count, len(self.columns["time"]))
+                for listener in list(self.listeners):
+                    listener.on_appended(self, emitted)
         forming_changed = self._refresh_forming(self.at, sub_source)
         if forming_changed and self.forming is not None:
             for listener in list(self.listeners):
                 listener.on_forming(self)
         return count
+
+    def append_future(self, newer_columns: dict, has_more_after: bool) -> int:
+        """Append additional future unrevealed bars into ``self.all`` for continuous deep-history replay."""
+        new_times = newer_columns.get("time") or []
+        last = self.all["time"][-1] if self.all["time"] else -1
+        keep = [idx for idx, t_val in enumerate(new_times) if t_val > last]
+        if keep:
+            for name in ALL_COLUMNS:
+                src = newer_columns.get(name)
+                if src is not None:
+                    self.all[name].extend(src[idx] for idx in keep)
+                else:
+                    self.all[name].extend([None] * len(keep))
+        self.has_more_after = has_more_after
+        return len(keep)
 
     def prepend_history(self, older_columns: dict) -> int:
         """Prepend newly backfilled historical bars strictly older than ``self.all["time"][0]``."""

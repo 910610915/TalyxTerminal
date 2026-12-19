@@ -319,7 +319,7 @@ class BrokerView:
         tag: str = "rebalance",
         fill_on: str | None = None,
     ) -> Order | None:
-        """Order delta to reach target signed notional ``value`` (estimated on Phase 4 close)."""
+        """Order delta to reach target signed notional ``value`` (in account currency, estimated on Phase 4 close)."""
         s = self._sym_idx(symbol)
         pos = self._engine.positions[(s, PositionSide.NET)]
         spec = self._engine.data.specs[s]
@@ -328,7 +328,8 @@ class BrokerView:
             return None
         if abs(value) <= 1e-12:
             return self.close(symbol, reason=tag, fill_on=fill_on)
-        target_qty = value / (px * spec.contract_multiplier)
+        fx = self._engine.fx_rate_at(self._engine.current_bar, s)
+        target_qty = value / (px * spec.contract_multiplier * fx)
         if target_qty < 0.0 and self._engine.config.shorting == "off":
             target_qty = 0.0
         delta = target_qty - pos.qty
@@ -370,20 +371,36 @@ class BrokerView:
         *,
         tag: str = "rebalance",
         fill_on: str | None = None,
+        close_missing: bool = True,
     ) -> list[Order]:
-        """Rebalance multiple instruments cleanly (submitting reduces first, then increases)."""
+        """Rebalance multiple instruments cleanly (submitting reduces first, then increases).
+
+        When ``close_missing=True`` (default), any currently held symbol omitted from ``weights``
+        is closed to 0.0 so stale positions do not linger as zombie holdings.
+        """
         eq = self._engine.current_equity()
         if eq <= 0.0:
             return []
         t = self._engine.current_bar
+        effective_targets: dict[str, float] = {str(sym): float(w) for sym, w in weights.items()}
+        target_idxs = {self._sym_idx(sym) for sym in effective_targets}
+        if close_missing:
+            for s in list(self._engine._active_pos_syms):
+                if s not in target_idxs:
+                    sym_name = self._engine.data.specs[s].symbol
+                    effective_targets[sym_name] = 0.0
+
+        pre_weights: dict[str, float] = {}
         reduces: list[tuple[str, float]] = []
         increases: list[tuple[str, float]] = []
-        for sym, w in weights.items():
+        for sym, w in effective_targets.items():
             s = self._sym_idx(sym)
             pos = self._engine.positions[(s, PositionSide.NET)]
             spec = self._engine.data.specs[s]
             px = self._engine.event_price(s)
-            cur_val = pos.qty * spec.contract_multiplier * px if px > 0.0 else 0.0
+            fx = self._engine.fx_rate_at(t, s)
+            cur_val = pos.qty * spec.contract_multiplier * px * fx if px > 0.0 else 0.0
+            pre_weights[sym] = cur_val / eq if eq > 0.0 else 0.0
             tgt_val = eq * float(w)
             if abs(tgt_val) < abs(cur_val) or (cur_val * tgt_val < 0.0):
                 reduces.append((sym, tgt_val))
@@ -391,20 +408,36 @@ class BrokerView:
                 increases.append((sym, tgt_val))
 
         submitted: list[Order] = []
-        for sym, val in reduces:
+        order_ids_by_sym: dict[str, int] = {}
+        unfilled_init: list[dict[str, Any]] = []
+        for sym, val in (*reduces, *increases):
             o = self.target_value(sym, val, tag=tag, fill_on=fill_on)
             if o is not None:
                 submitted.append(o)
-        for sym, val in increases:
-            o = self.target_value(sym, val, tag=tag, fill_on=fill_on)
-            if o is not None:
-                submitted.append(o)
-        if not self._engine.config.lightweight and t >= 0:
+                order_ids_by_sym[sym] = o.order_id
+            else:
+                s = self._sym_idx(sym)
+                pos = self._engine.positions[(s, PositionSide.NET)]
+                spec = self._engine.data.specs[s]
+                px = self._engine.event_price(s)
+                fx = self._engine.fx_rate_at(t, s)
+                cur_val = pos.qty * spec.contract_multiplier * px * fx if px > 0.0 else 0.0
+                if abs(val - cur_val) > 1e-6:
+                    reason = "shorting_disabled" if (val < 0.0 and self._engine.config.shorting == "off") else "below_min_lot"
+                    unfilled_init.append({"name": sym, "reason": reason})
+
+        if not self._engine.config.lightweight and not self._engine._warmup_mode and t >= 0:
             self._engine.rebalance_calls.append({
                 "bar_idx": t,
                 "time_ns": self._engine.event_ns,
-                "targets": dict(weights),
+                "targets": dict(effective_targets),
                 "order_ids": [o.order_id for o in submitted],
+                "_order_ids": order_ids_by_sym,
+                "_pre_weights": pre_weights,
+                "_equity": eq,
+                "actual": {},
+                "unfilled": unfilled_init,
+                "skipped": None,
             })
         return submitted
 
@@ -653,6 +686,33 @@ class StrategyContext:
     def max_position(self) -> float:
         return self._engine.config.max_position
 
+    def spec(self, symbol: str | None = None):
+        """Return the ``InstrumentSpec`` (``contract_multiplier``, ``min_qty``, ``qty_step``, ``price_tick``, ``currency``, ``market``)."""
+        s = 0 if symbol is None else self._engine.data.symbol_to_idx[symbol]
+        return self._engine.data.specs[s]
+
+    def contract_multiplier(self, symbol: str | None = None) -> float:
+        """Return contract multiplier (e.g. 0.01 BTC/contract on OKX swaps, 100 on CFD gold, 1.0 on stocks)."""
+        return float(self.spec(symbol).contract_multiplier)
+
+    def funding_rate(self, symbol: str | None = None) -> float | None:
+        """Return the latest causal funding rate with ``time_ns <= now_ns``, or ``None`` if unavailable."""
+        s = 0 if symbol is None else self._engine.data.symbol_to_idx[symbol]
+        events = self._engine.data.funding_events[s]
+        if not events:
+            return None
+        now = self._engine.event_ns
+        lo, hi = 0, len(events)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if events[mid].time_ns <= now:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo == 0:
+            return None
+        return float(events[lo - 1].rate)
+
     def indicator(self, name: str, symbol: str | None = None) -> float:
         """Read O(1) PIT-scaled value of declarative indicator ``name`` at current bar."""
         s = 0 if symbol is None else self._engine.data.symbol_to_idx[symbol]
@@ -675,7 +735,7 @@ class StrategyContext:
         instrument: str | None = None,
     ) -> None:
         """Record a strategy series point bound to exact ``bar_open_time_ns`` (skipped in lightweight sweeps)."""
-        if self._engine.config.lightweight:
+        if self._engine.config.lightweight or self._engine._warmup_mode:
             return
         t = self._engine.current_bar
         if t < 0:
@@ -702,14 +762,14 @@ class StrategyContext:
         entry["values"].append(val)
 
     def stat(self, name: str, value: float | None) -> None:
-        if value is None:
+        if self._engine._warmup_mode or value is None:
             return
         fv = float(value)
         if math.isfinite(fv):
             self._stats[str(name)] = fv
 
     def log(self, text: str, *, kind: str = "Info", instrument: str | None = None) -> None:
-        if self._engine.config.lightweight:
+        if self._engine.config.lightweight or self._engine._warmup_mode:
             return
         t = self._engine.current_bar
         ts_ms = int(self._engine.data.close_times_ns[t]) // 1_000_000 if t >= 0 else 0

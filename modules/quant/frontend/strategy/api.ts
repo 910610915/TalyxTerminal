@@ -1,14 +1,64 @@
 import { allPages } from "../shared/pages";
 /* Strategy page API adapter over Quant's real 25 public actions + uncompacted UI projection routes. */
 import { t } from "../i18n";
-import type { ModuleContext } from "@talyx/sdk";
+import { ContractError, type ModuleContext } from "@talyx/sdk";
 import { createClient as createQuantClient, type AnalyzeRun, type Axis } from "../../public/ts/types";
 import { at, route } from "../types";
 import { formatSweepCellSummary, normalizeDataSettings, type DataSettings, type ParamValue, type RunState } from "../objects";
 import type { PlotFigure } from "../chart/Plot";
 import { waitQuantTask, cancelQuantTask, type TaskProgress } from "../shared/tasks";
 
-export type MarketKind = "perpetual" | "spot" | "stock" | "fx";
+export type MarketKind = "perpetual" | "spot" | "stock" | "fx" | "cfd";
+
+export interface ReportProjection {
+  hasTax?: boolean;
+  hasFunding?: boolean;
+  hasSwap?: boolean;
+  hasBorrow?: boolean;
+  hasTPlusOne?: boolean;
+  hasContractMultiplier?: boolean;
+  fxNoOvernightSwap?: boolean;
+  costRows?: string[];
+  instrumentColumns?: string[];
+}
+
+export interface IntradayMetrics {
+  peakDrawdown?: number | null;
+  peakGrossExposure?: number | null;
+  peakNetExposure?: number | null;
+  peakMarginUsed?: number | null;
+  peakMaintenanceMargin?: number | null;
+  barCount?: number | null;
+}
+
+export function normalizeIntradayMetrics(raw: unknown): IntradayMetrics | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const peakDrawdown = toNum(r.peakDrawdown ?? r.maxDrawdown);
+  const peakGrossExposure = toNum(r.peakGrossExposure);
+  const peakNetExposure = toNum(r.peakNetExposure ?? r.peakNetExposureAbs);
+  const peakMarginUsed = toNum(r.peakMarginUsed);
+  const peakMaintenanceMargin = toNum(r.peakMaintenanceMargin ?? r.peakMaintMargin);
+  const barCount = toNum(r.barCount);
+  if (
+    peakDrawdown === null
+    && peakGrossExposure === null
+    && peakNetExposure === null
+    && peakMarginUsed === null
+    && peakMaintenanceMargin === null
+    && barCount === null
+  ) {
+    return null;
+  }
+  return {
+    peakDrawdown,
+    peakGrossExposure,
+    peakNetExposure,
+    peakMarginUsed,
+    peakMaintenanceMargin,
+    barCount,
+  };
+}
 
 export interface RunSettings {
   capital: number;
@@ -27,6 +77,7 @@ export interface RunSettings {
     feePct?: number | null;
     makerPct?: number | null;
     commissionBps?: number | null;
+    commissionPerLot?: number | null;
     marginInterestPct?: number;
     halfSpreadAbs?: number;
     slippageBps: number;
@@ -34,6 +85,7 @@ export interface RunSettings {
     impact: number;
     volumeCapPct: number | null;
     funding?: boolean;
+    swap?: boolean;
     borrowPct?: number;
   };
   fill: "nextOpen" | "nextClose";
@@ -49,7 +101,14 @@ export interface RunSettingsView {
   defaults: RunSettings;
   stored: Partial<RunSettings>;
   commission?: {perShare: number; minimum: number; maximumRate: number} | null;
-  applicable: {exchange: string[]; benchmark: string[]; shorting: boolean};
+  applicable: {exchange: string[]; benchmark: string[]; shorting: boolean; costs?: string[]};
+  markets?: string[];
+  currencies?: string[];
+  isMultiMarket?: boolean;
+  isMultiCurrency?: boolean;
+  capabilities?: Record<string, unknown>;
+  reportProjection?: ReportProjection;
+  notes?: string[];
   alsoBuilt?: string;
 }
 
@@ -156,6 +215,7 @@ export interface StrategyRunRow {
     best?: {metric?: string; value?: number; index?: number; params?: Record<string, unknown>} | null;
   } | null;
   message?: string | null;
+  reportBuilt?: boolean;
 }
 
 export interface Trade {
@@ -176,6 +236,7 @@ export interface Trade {
   spread: number | null;
   impact: number | null;
   funding: number | null;
+  swap?: number | null;
   mae: number | null;
   mfe: number | null;
   bars: number | null;
@@ -208,6 +269,7 @@ export interface Costs {
   spread: number;
   impact: number;
   funding: number;
+  swap?: number;
   borrow: number;
   total: number;
   gross: number;
@@ -222,6 +284,7 @@ export interface ContributionRow {
   sector: string | null;
   pnl: number | null;
   fees: number | null;
+  costs?: number | null;
   gross: number | null;
   trades: number;
 }
@@ -243,6 +306,10 @@ export interface StrategyWork {
   instruments?: {symbol: string; instrumentId: string; market?: string; assetClass?: string; currency?: string}[];
   instrumentCount: number;
   warnings: string[];
+  reportProjection?: ReportProjection | null;
+  intradayMetrics?: IntradayMetrics | null;
+  shortSample?: boolean;
+  shortSampleNotice?: string | null;
   equity?: [number, number][];
   drawdown?: [number, number][];
   benchmark?: [number, number][];
@@ -265,6 +332,7 @@ export interface ResultsViewData {
   figuresFailed: Record<string, string>;
   toc: {id: string; title: string}[];
   lookaheadBadge?: LookaheadBadge | null;
+  reportProjection?: ReportProjection | null;
   work?: StrategyWork | null;
   compared?: {runId: string; number: number; label: string; stats: Stats | null; rows?: Record<string, number | null>; against?: Record<string, number | null>; tradeStats?: Record<string, any>; whatDiffers?: string[]}[];
 }
@@ -300,7 +368,13 @@ export interface Page<T> {
 export const ACTIVE = ["queued", "preparing", "running", "cancel_requested"];
 export const isActive = (run: {state: string}) => ACTIVE.includes(run.state);
 export const usable = (run: StrategyRunRow | StrategyRun | null | undefined): boolean =>
-  Boolean(run && run.state === "completed" && (run.kind === "single" || run.kind === "notebook_backtest"));
+  Boolean(
+    run && run.state === "completed" && (
+      run.kind === "single"
+      || run.kind === "notebook_backtest"
+      || (run.kind === "walk_forward" && run.reportBuilt !== false)
+    ),
+  );
 
 /** Build a solid-surface Plotly dual-subplot (equity + benchmark + underwater drawdown) figure from work arrays. */
 export function buildEquityFigure(work: StrategyWork): PlotFigure | undefined {
@@ -317,7 +391,7 @@ export function buildEquityFigure(work: StrategyWork): PlotFigure | undefined {
       y: ys,
       xaxis: "x",
       yaxis: "y",
-      meta: {role: "series"},
+      meta: {role: "main"},
       line: {width: 1.8},
     },
   ];
@@ -453,6 +527,7 @@ export function normalizeRunRow(raw: Record<string, unknown>): StrategyRunRow {
     windows: toNum(nums?.windows),
     sweepSummary: (raw.sweepSummary && typeof raw.sweepSummary === "object" ? raw.sweepSummary : null) as StrategyRunRow["sweepSummary"],
     message: typeof raw.message === "string" ? raw.message : null,
+    reportBuilt: typeof raw.reportBuilt === "boolean" ? raw.reportBuilt : undefined,
   };
 }
 
@@ -504,6 +579,7 @@ export function normalizeWork(raw: Record<string, unknown>, sections?: Record<st
     spread: Number(rawCosts.spread ?? 0),
     impact: Number(rawCosts.impact ?? 0),
     funding: Number(rawCosts.funding ?? 0),
+    swap: Number(rawCosts.swap ?? 0),
     borrow: Number(rawCosts.borrow ?? 0),
     total: Number(rawCosts.total ?? 0),
     gross: Number(rawCosts.gross ?? 0),
@@ -522,16 +598,26 @@ export function normalizeWork(raw: Record<string, unknown>, sections?: Record<st
     : Array.isArray(sections?.instruments?.rows)
       ? (sections!.instruments.rows as Record<string, unknown>[])
       : [];
-  const byInstrument: ContributionRow[] = instRows.map(r => ({
-    name: String(r.instrument ?? ""),
-    instrumentId: typeof r.instrumentId === "string" ? r.instrumentId : undefined,
-    nativeInstrument: String(r.instrumentId ?? r.instrument ?? ""),
-    sector: typeof r.sector === "string" ? r.sector : null,
-    pnl: toNum(r.pnl),
-    fees: toNum(r.fees),
-    gross: toNum(r.gross),
-    trades: typeof r.trades === "number" ? r.trades : 0,
-  }));
+  const byInstrument: ContributionRow[] = instRows.map(r => {
+    const fees = toNum(r.fees);
+    const totalCosts = toNum(r.costs);
+    const computedCosts = totalCosts ?? (
+      fees !== null || r.tax != null || r.spread != null || r.impact != null || r.funding != null || r.swap != null || r.borrow != null
+        ? (fees ?? 0) + (toNum(r.tax) ?? 0) + (toNum(r.spread) ?? 0) + (toNum(r.impact) ?? 0) + (toNum(r.funding) ?? 0) + (toNum(r.swap) ?? 0) + (toNum(r.borrow) ?? 0)
+        : null
+    );
+    return {
+      name: String(r.instrument ?? ""),
+      instrumentId: typeof r.instrumentId === "string" ? r.instrumentId : undefined,
+      nativeInstrument: String(r.instrumentId ?? r.instrument ?? ""),
+      sector: typeof r.sector === "string" ? r.sector : null,
+      pnl: toNum(r.pnl),
+      fees,
+      costs: computedCosts,
+      gross: toNum(r.gross),
+      trades: typeof r.trades === "number" ? r.trades : 0,
+    };
+  });
   const kind: "single" | "multi" = raw.kind === "multi" || (instruments && instruments.length > 1) ? "multi" : "single";
   const work: StrategyWork = {
     kind,
@@ -550,6 +636,10 @@ export function normalizeWork(raw: Record<string, unknown>, sections?: Record<st
     instruments,
     instrumentCount: instruments?.length ?? (kind === "single" ? 1 : 0),
     warnings,
+    reportProjection: (raw.reportProjection && typeof raw.reportProjection === "object" ? raw.reportProjection : null) as ReportProjection | null,
+    intradayMetrics: normalizeIntradayMetrics(raw.intradayMetrics),
+    shortSample: raw.shortSample === true,
+    shortSampleNotice: typeof raw.shortSampleNotice === "string" ? raw.shortSampleNotice : null,
     equity: eq,
     drawdown: dd,
     benchmark: bench,
@@ -626,16 +716,23 @@ export const strategyApi = (ctx: ModuleContext) => {
     },
 
     work: async (runId: string, cell?: number | null): Promise<{work: StrategyWork; reportBuilt: boolean}> => {
-      const raw = await route<{data?: Record<string, unknown> | null; reportBuilt?: boolean}>(
-        ctx,
-        "GET",
-        at`/runs/${runId}`,
-        {part: "work", ...(cell != null ? {cell} : {})},
-      );
-      if (raw.reportBuilt === false || !raw.data) {
-        return {work: normalizeWork({}), reportBuilt: false};
+      try {
+        const raw = await route<{data?: Record<string, unknown> | null; reportBuilt?: boolean}>(
+          ctx,
+          "GET",
+          at`/runs/${runId}`,
+          {part: "work", ...(cell != null ? {cell} : {})},
+        );
+        if (raw.reportBuilt === false || !raw.data) {
+          return {work: normalizeWork({}), reportBuilt: false};
+        }
+        return {work: normalizeWork(raw.data), reportBuilt: true};
+      } catch (reason) {
+        if (reason instanceof ContractError && reason.code === "not_found") {
+          return {work: normalizeWork({}), reportBuilt: false};
+        }
+        throw reason;
       }
-      return {work: normalizeWork(raw.data), reportBuilt: true};
     },
 
     results: async (runId: string, compareTo?: string[], cell?: number | null, signal?: AbortSignal): Promise<ResultsViewData> => {
@@ -644,6 +741,7 @@ export const strategyApi = (ctx: ModuleContext) => {
           toc?: {id: string; title: string}[];
           sections?: Record<string, any>;
           work?: Record<string, unknown>;
+          reportProjection?: ReportProjection | null;
           lookaheadBadge?: LookaheadBadge | null;
           compared?: ResultsViewData["compared"];
         };
@@ -664,6 +762,7 @@ export const strategyApi = (ctx: ModuleContext) => {
         figuresFailed: {},
         toc,
         lookaheadBadge: payload.lookaheadBadge ?? null,
+        reportProjection: payload.reportProjection ?? work?.reportProjection ?? null,
         work,
         ...(Array.isArray(payload.compared) ? {compared: payload.compared} : {}),
       };
@@ -715,16 +814,30 @@ export const strategyApi = (ctx: ModuleContext) => {
     startWalkForward: async (
       objectId: string,
       axes: [Axis, ...Axis[]],
-      config: {windowType: "anchored" | "rolling"; trainMonths: number; testMonths: number; warmupBars?: number | null; pickBy: "sharpe" | "cagr" | "calmar"},
+      config: {
+        windowType: "anchored" | "rolling";
+        unit?: "day" | "week" | "month";
+        trainLength?: number;
+        testLength?: number;
+        trainMonths?: number;
+        testMonths?: number;
+        warmupBars?: number | null;
+        pickBy: "sharpe" | "cagr" | "calmar";
+      },
       onProgress?: (progress: TaskProgress) => void,
     ) => {
+      const unit = config.unit ?? "month";
+      const trainLength = config.trainLength ?? config.trainMonths ?? 12;
+      const testLength = config.testLength ?? config.testMonths ?? 3;
       const ref = await quant.start_run({
         mode: "walk_forward",
         objectId,
         axes,
         windowType: config.windowType,
-        trainMonths: config.trainMonths,
-        testMonths: config.testMonths,
+        unit,
+        trainLength,
+        testLength,
+        ...(unit === "month" ? {trainMonths: trainLength, testMonths: testLength} : {}),
         ...(config.warmupBars != null ? {warmupBars: config.warmupBars} : {}),
         pickBy: config.pickBy,
       });
@@ -793,6 +906,7 @@ export const strategyApi = (ctx: ModuleContext) => {
         spread: toNum(r.spread),
         impact: toNum(r.impact),
         funding: toNum(r.funding),
+        swap: toNum(r.swap),
         mae: toNum(r.mae),
         mfe: toNum(r.mfe),
         bars: toNum(r.bars),

@@ -26,12 +26,13 @@ from .runtime import CALL, WORKSPACE, Quant
 
 module = Module("quant")
 module.data_format(
-    5,
+    6,
     {
         2: data_formats.benchmarks_chosen,
         3: data_formats.archive_v03_and_reset,
         4: data_formats.upgrade_research_records,
         5: data_formats.snapshot_sequences,
+        6: data_formats.upgrade_v039_compat,
     },
 )
 module.on_migration(

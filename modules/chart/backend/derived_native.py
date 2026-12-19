@@ -361,11 +361,29 @@ class NativeDerivedInstance:
         self._backfill_task: asyncio.Task | None = None
         self._backfill_target: int | None = None
         self._close_tasks: set[asyncio.Task] = set()
+        self._is_historical_mode = False
+        self._loaded_end_ms: int | None = None
         self.feed.listeners.append(self)
 
     @property
     def _is_replay(self) -> bool:
         return bool(getattr(self.raw, "replay", False))
+
+    @property
+    def _wants_bounded(self) -> bool:
+        return bool(
+            getattr(self.raw, "has_more_after", False)
+            or getattr(self.raw, "_historical", False)
+            or self._is_replay
+        )
+
+    def _window_bounds(self) -> tuple[int | None, int | None]:
+        times = self.feed.columns.get("time") or ()
+        if not times:
+            return None, None
+        closes = self.feed.columns.get("closeTime") or ()
+        end_ms = _bar_ref_time(times[-1], closes[-1] if len(closes) == len(times) else None)
+        return times[0], end_ms
 
     def start(self) -> None:
         if self._closed:
@@ -559,6 +577,13 @@ class NativeDerivedInstance:
             self._sub_instrument = sub_inst
             self._sub_series = sub_series
 
+            if self._wants_bounded:
+                self._is_historical_mode = True
+                await self._load_bounded_window(gen)
+                return
+
+            self._is_historical_mode = False
+            self._loaded_end_ms = None
             sub = await self.market.subscribe(sub_inst, sub_series, DEFAULT_WINDOW)
             if self._closed or gen != self._generation:
                 await sub.close()
@@ -901,9 +926,108 @@ class NativeDerivedInstance:
         if self.error is not None or self._stream_task is None or self._stream_task.done() or reloaded:
             self.restart()
 
+    async def _load_bounded_window(self, gen: int) -> None:
+        """Read derived points strictly bounded to the active historical/replay window via
+        ``market.read_series`` without subscribing to a live ``market.session``."""
+        assert self._sub_instrument is not None and self._sub_series is not None
+        start_ms, end_ms = self._window_bounds()
+        if end_ms is None:
+            self._stream_ready = True
+            return
+        all_times: list[int] = []
+        all_values: list[float] = []
+        before = end_ms + 1
+        has_more = True
+        for _ in range(MAX_BACKFILL_PAGES):
+            if self._closed or gen != self._generation:
+                return
+            try:
+                page = await self.market.older(self._sub_instrument, self._sub_series, before, DEFAULT_WINDOW)
+            except asyncio.CancelledError:
+                raise
+            except ContractError as exc:
+                if not all_times:
+                    await self._handle_availability_failure(
+                        gen,
+                        exc.code or "missing_data",
+                        exc.message or t("Market returned no historical data for this metric"),
+                        reconnect_if_starting=False,
+                    )
+                    return
+                break
+            if self._closed or gen != self._generation:
+                return
+            older_times, older_values = _parse_points(page.get("columns"))
+            filtered_t: list[int] = []
+            filtered_v: list[float] = []
+            for ms, val in zip(older_times, older_values, strict=True):
+                if ms < before:
+                    filtered_t.append(ms)
+                    filtered_v.append(val)
+            has_more = bool(page.get("hasMoreBefore"))
+            if not filtered_t:
+                break
+            all_times[:0] = filtered_t
+            all_values[:0] = filtered_v
+            before = filtered_t[0]
+            if (start_ms is not None and before <= start_ms) or not has_more:
+                break
+        self._stored_times = all_times
+        self._stored_values = all_values
+        self._has_more_before = has_more
+        self._loaded_end_ms = end_ms
+        self._stream_ready = True
+        if self.feed.ready.is_set():
+            self._emit_replace()
+
+    async def ensure_replay_range(self, until_ms: int) -> None:
+        """Extend stored derived points forward to ``until_ms`` in lockstep with replay extension."""
+        if self._closed or self._sub_instrument is None or self._sub_series is None:
+            return
+        if self._loaded_end_ms is not None and until_ms <= self._loaded_end_ms:
+            return
+        if self._stored_times:
+            start_after = self._stored_times[-1] + 1
+        else:
+            win_start, _ = self._window_bounds()
+            start_after = win_start if win_start is not None else max(0, until_ms - 365 * 86_400_000)
+        try:
+            page = await self.market.newer(
+                self._sub_instrument, self._sub_series, start_after, until_ms + 1, DEFAULT_WINDOW,
+            )
+        except ContractError as exc:
+            LOG.debug("Derived replay extend failed for %s:%s: %s", self.provider, self.metric_key, exc.message)
+            return
+        if self._closed:
+            return
+        added_times, added_values = _parse_points(page.get("columns"))
+        if added_times:
+            self._merge_stored_points(added_times, added_values)
+        self._loaded_end_ms = until_ms
+
     # ── Feed listener callbacks ──
 
     def on_replaced(self, feed) -> None:
+        if self._closed:
+            return
+        wants_bounded = self._wants_bounded
+        if wants_bounded != self._is_historical_mode:
+            self.restart()
+            return
+        if self._is_historical_mode:
+            start_ms, end_ms = self._window_bounds()
+            if end_ms is not None and (
+                self._loaded_end_ms is None
+                or end_ms > self._loaded_end_ms
+                or not self._stored_times
+                or end_ms < self._stored_times[0]
+            ):
+                self.restart()
+                return
+            if start_ms is not None and self._stored_times and start_ms < self._stored_times[0] and self._has_more_before:
+                self._emit_replace()
+                self._maybe_schedule_backfill()
+                return
         if self._stream_ready:
             self._emit_replace()
             self._maybe_schedule_backfill()

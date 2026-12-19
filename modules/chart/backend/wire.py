@@ -29,7 +29,7 @@ from .models import ResearchWindow
 
 Ms = Annotated[int, Field(ge=0)]
 Text = Annotated[str, Field(min_length=1, max_length=4000)]
-MAX_WINDOW = 30_000
+MAX_WINDOW = 50_000
 DEFAULT_WINDOW = 10_000
 
 
@@ -120,11 +120,14 @@ class ChartSave(Model):
 
 
 class Backfill(Model):
-    """Extend the window back to ``to`` (a time) or by ``bars`` more bars; exactly one. The
-    result arrives on the chart stream as ``bars replace``."""
+    """Extend or slide the window back to ``to`` (a time) or by ``bars`` more bars; ``direction="forward"``
+    slides toward newer history when viewing a historical window. The result arrives on the chart stream
+    as ``bars replace``."""
     chartId: Id
     to: Ms | None = None
     bars: Annotated[int, Field(ge=1, le=MAX_WINDOW)] | None = None
+    direction: Literal["backward", "forward"] = "backward"
+    end: Ms | None = None
 
 
 class VisibleRange(Model):
@@ -141,11 +144,36 @@ class VisibleRange(Model):
 
 
 class BackfillResult(Model):
-    """``reachedStart``: Market has nothing older. ``limitReached``: the window is at 30,000 bars;
-    ``to`` was not reached when either is true."""
+    """``reachedStart``: Market has nothing older. ``limitReached``: always False on sliding windows.
+    ``hasMoreAfter``: newer bars exist after this historical window. ``reattached``: forward slide
+    smoothly re-attached to live updates."""
     loaded: int
     reachedStart: bool
-    limitReached: bool
+    limitReached: bool = False
+    hasMoreAfter: bool = False
+    reattached: bool = False
+
+
+class JumpLatestResult(Model):
+    """Result of returning a historical/extended chart back to the shared live 10k feed."""
+    switched: bool
+    rows: int
+
+
+class AvwapPrefixRequest(Model):
+    """Request pre-window VWAP accumulator state when an Anchored VWAP anchor precedes ``bars.time[0]``."""
+    chartId: Id
+    anchorTime: Ms
+    windowStart: Ms
+
+
+class AvwapPrefixResult(Model):
+    """Cumulative price*volume, volume, missing-volume bar count, and gap flag for ``[anchorTime, windowStart)``."""
+    cumPV: float
+    cumV: float
+    missingVolumeCount: int
+    hasGap: bool
+    barCount: int
 
 
 class ReplayStart(Model):
@@ -171,11 +199,12 @@ class ExportChart(Model):
 
 
 class ExportResult(Model):
-    """The file to save: bars (time, closeTime, OHLCV) and every indicator output as columns."""
+    """The exported file reference and streaming download token (avoids inline base64 size limits)."""
     filename: str
     mediaType: str
-    data: str  # base64
     rows: int
+    downloadId: str
+    file: FileRef
 
 
 # ── Indicators ──
@@ -514,6 +543,8 @@ ROUTES = {
     "/charts/redo": (ChartStep, ChartMutationState),
     "/charts/save": (ChartSave, Empty),
     "/charts/backfill": (Backfill, BackfillResult),
+    "/charts/jump-latest": (ChartTarget, JumpLatestResult),
+    "/charts/avwap-prefix": (AvwapPrefixRequest, AvwapPrefixResult),
     "/charts/view": (VisibleRange, Empty),
     "/charts/refresh": (ChartTarget, Empty),
     "/charts/retry-indicator": (ChartIndicatorRetry, Empty),
@@ -586,8 +617,9 @@ class BarsItem(TypedDict):
     start: NotRequired[int]                 # splice
     priceFormat: NotRequired[PriceFormat]   # replace
     hasMoreBefore: NotRequired[bool]        # replace: Market has older bars
+    hasMoreAfter: NotRequired[bool]         # replace: newer bars exist after this historical window
     windowRows: NotRequired[int]            # first frame of a window delivered in several pieces
-    limitReached: NotRequired[bool]         # replace: the window holds 30,000 bars
+    limitReached: NotRequired[bool]         # replace: kept for wire compatibility (False on sliding window)
     partial: NotRequired[bool]              # replace: Market is still filling the initial window
     boxSize: NotRequired[float | None]      # replace on projected types: their box, if they have one
 

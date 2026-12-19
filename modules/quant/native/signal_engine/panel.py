@@ -763,6 +763,25 @@ class SignalPanel:
                 out[f"$lib.{safe}"] = tbl
         return out
 
+    def volume_bearing_mask(self) -> np.ndarray:
+        """Per-column bool mask: False for FX/precious_metal/index/rate/CFD assets that may report 0 volume."""
+        from .. import capabilities as CAP
+
+        n_cols = self.shape[1]
+        instruments = self.info.get("instruments") or []
+        by_col = {str(item.get("column") or item.get("displaySymbol") or ""): item for item in instruments}
+        mask = np.ones(n_cols, dtype=bool)
+        for j, col in enumerate(self.columns):
+            inst = by_col.get(str(col))
+            if inst is not None:
+                cap = CAP.classify_instrument(inst)
+                mask[j] = cap.has_real_volume
+            else:
+                ac = str(self.asset_classes[j] if j < len(self.asset_classes) else "").lower()
+                if ac in ("fx", "forex", "precious_metal", "metal", "index", "rate", "rates", "cfd"):
+                    mask[j] = False
+        return mask
+
     def filter_mask(
         self,
         *,
@@ -770,13 +789,14 @@ class SignalPanel:
         new_listing_days: int = DEFAULT_NEW_LISTING_DAYS,
         illiquid_percentile: float = DEFAULT_ILLIQUID_PERCENTILE,
         liquidity_window: int = DEFAULT_LIQUIDITY_WINDOW,
+        min_keep: int = 3,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Compute unified investable cross-section mask and per-cell exclusion reason codes.
 
         Reason codes:
         0 = eligible
         1 = not a member (or delisted / >= 20d stale)
-        2 = suspended on own calendarId (missing close or zero volume on active calendar bar)
+        2 = suspended on own calendarId (missing close or zero volume on active volume-bearing calendar bar)
         3 = newly listed (< `new_listing_days` trading days)
         4 = bottom `illiquid_percentile` cross-sectional liquidity
         """
@@ -788,20 +808,23 @@ class SignalPanel:
         close = self.fields["close"]
         vol = self.fields["volume"]
         finite_close = np.isfinite(close)
+        vol_bearing = self.volume_bearing_mask()
 
-        # 1. Per-symbol calendarId suspension filter (never marks another timezone's holiday as suspended).
+        # 1. Per-symbol calendarId suspension filter (zero-volume FX/indices are never marked halted).
         if filter_halted:
             cal_active = self._calendar_active_rows()
             suspended = np.zeros((t_len, n_cols), dtype=bool)
             for j, cal in enumerate(self.calendar_ids):
                 own_active = cal_active[cal]
-                zero_vol = np.isfinite(vol[:, j]) & (vol[:, j] <= 0.0)
-                suspended[:, j] = own_active & (~finite_close[:, j] | zero_vol)
+                if vol_bearing[j]:
+                    zero_vol = np.isfinite(vol[:, j]) & (vol[:, j] <= 0.0)
+                    suspended[:, j] = own_active & (~finite_close[:, j] | zero_vol)
+                else:
+                    suspended[:, j] = own_active & ~finite_close[:, j]
             hit = eligible & suspended
             reasons[hit] = 2
             eligible &= ~hit
         else:
-            # Even when halted filter is off, bars without a finite close cannot be scored/traded today.
             hit = eligible & ~finite_close
             reasons[hit] = 2
             eligible &= ~hit
@@ -813,7 +836,6 @@ class SignalPanel:
             for j, listed_ts in enumerate(self.listed_ms):
                 ends = self._session_ends(self.calendar_ids[j])
                 if listed_ts is None:
-                    # Unknown listing dates are only filtered for new panel entrants.
                     valid = np.flatnonzero(finite_close[:, j])
                     if not len(valid) or not self._calendar_active_rows()[self.calendar_ids[j]][:valid[0]].any():
                         continue
@@ -824,20 +846,24 @@ class SignalPanel:
             reasons[hit] = 3
             eligible &= ~hit
 
-        # 3. Cross-sectional liquidity bottom percentile (by 20-bar mean dollar volume / turnover).
+        # 3. Cross-sectional liquidity bottom percentile (skip dropping if pool is too small to retain min_keep names).
         if illiquid_percentile and float(illiquid_percentile) > 0.0:
             pct = float(illiquid_percentile)
             amt = self.derived("amount").copy()
             amt[~self.member] = np.nan
             liq = F.op_mean(amt, int(liquidity_window), min_periods=max(1, int(liquidity_window) // 4))
-            liq_masked = np.where(eligible & np.isfinite(liq), liq, np.nan)
+            liq_masked = np.where(eligible & np.isfinite(liq) & (liq > 0.0), liq, np.nan)
             illiquid = np.zeros((t_len, n_cols), dtype=bool)
+            keep_floor = max(int(min_keep), 5)
             for t in range(t_len):
                 row = liq_masked[t]
                 valid = np.isfinite(row)
-                if int(valid.sum()) >= 5:
+                n_val = int(valid.sum())
+                if n_val > keep_floor:
                     cutoff = float(np.quantile(row[valid], pct))
-                    illiquid[t] = valid & (row < cutoff)
+                    cand = valid & (row < cutoff)
+                    if n_val - int(cand.sum()) >= keep_floor:
+                        illiquid[t] = cand
             hit = eligible & illiquid
             reasons[hit] = 4
             eligible &= ~hit
@@ -846,15 +872,21 @@ class SignalPanel:
         return eligible, reasons
 
     def economic_prices(self):
-        """One original share, split-adjusted quantity and accumulated *cash* distributions."""
+        """One original share, split-adjusted quantity and accumulated *cash* distributions in base currency."""
         def calculate():
             mp, mv = self.fields["mp"], self.fields["mv"]
+            fx = self.fx
             units = mv / mv[:1]
-            close = self.fields["raw_close"] * units
-            held = pd.DataFrame(close).ffill().to_numpy()
-            dividends = np.zeros_like(close)
-            dividends[1:] = np.nan_to_num(held[:-1]) * (1 - (mp[:-1] / mp[1:]) * (mv[1:] / mv[:-1]))
-            return close, self.fields["raw_open"] * units, np.cumsum(dividends, axis=0), held
+            close_local = self.fields["raw_close"] * units
+            open_local = self.fields["raw_open"] * units
+            held_local = pd.DataFrame(close_local).ffill().to_numpy()
+            dividends_local = np.zeros_like(close_local)
+            dividends_local[1:] = np.nan_to_num(held_local[:-1]) * (1 - (mp[:-1] / mp[1:]) * (mv[1:] / mv[:-1]))
+            close_base = close_local * fx
+            open_base = open_local * fx
+            dividends_base = dividends_local * fx
+            held_base = held_local * fx
+            return close_base, open_base, np.cumsum(dividends_base, axis=0), held_base
         return self.cached("economic_prices", calculate)
 
     def trade_schedule(self, return_clock: str, delay: int, holding: int):
@@ -885,6 +917,9 @@ class SignalPanel:
         close, opened, cash, held = self.economic_prices()
         next_open = normalize_return_clock(return_clock) == "next_open_to_next_open"
         prices = opened if next_open else close
+        vol_bearing = self.volume_bearing_mask()
+        raw_vol = self.fields["raw_volume"]
+        vol_ok = (~vol_bearing[None, :]) | (np.isfinite(raw_vol) & (raw_vol > 0.0))
         first, last = self.trade_schedule(return_clock, delay, holding)
         length, n = self.shape
         out = np.full(self.shape, np.nan)
@@ -898,6 +933,7 @@ class SignalPanel:
                 end_price = held[b, j].copy()
             mature = stop < length
             delisted = self.delisted_ms[j]
+            early = np.zeros(length, dtype=bool)
             if self.columns[j] in self.delisted_last_bar:
                 at = self.delisted_last_bar[self.columns[j]]
                 early = ((self.bar_opens if next_open else self.bar_closes)[a, j] < delisted) & (
@@ -907,7 +943,15 @@ class SignalPanel:
                 b[early] = at
                 mature |= early
                 mature &= (self.bar_opens if next_open else self.bar_closes)[a, j] < delisted
-            valid = self.member[:, j] & (start < length) & mature & (prices[a, j] > 0) & np.isfinite(end_price)
+            tradable_ok = (vol_ok[a, j] & (vol_ok[b, j] | early)) if next_open else True
+            valid = (
+                self.member[:, j]
+                & (start < length)
+                & mature
+                & tradable_ok
+                & (prices[a, j] > 0)
+                & np.isfinite(end_price)
+            )
             with np.errstate(divide="ignore", invalid="ignore"):
                 ret = (end_price + cash[b, j] - cash[a, j]) / prices[a, j] - 1
             out[valid, j] = ret[valid]

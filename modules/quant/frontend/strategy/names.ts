@@ -6,6 +6,8 @@ import type { Parameter } from "../objects";
 const PARAM_TEXT: Record<string, () => string> = {
   "Fast window": () => t("Fast window"),
   "Signal snapshot": () => t("Signal snapshot"),
+  "Allocation snapshot": () => t("Allocation snapshot"),
+  "Weight scale": () => t("Weight scale"),
   "Slow window": () => t("Slow window"),
   "Trade the short side": () => t("Trade the short side"),
   "Target weight": () => t("Target weight"),
@@ -79,8 +81,8 @@ const NAMES: Record<string, string> = {
   "benchmark.kind": t("Benchmark"), "benchmark.symbol": t("Benchmark symbol"), limitThroughTicks: t("Limit orders, ticks through"),
   "exchange.leverage": t("Leverage, ×"), "exchange.maxLeverage": t("Leverage cap, ×"), "exchange.marginModel": t("Margin"), "exchange.liquidation": t("Liquidate below maintenance"),
   "exchange.maintenancePct": t("Maintenance, %"), "exchange.stopTrigger": t("Stop trigger"), "exchange.shortMaintenancePct": t("Short maintenance"),
-  "costs.feePct": t("Taker fee, %"), "costs.makerPct": t("Maker fee, %"), "costs.feeSource": t("Fees"), "costs.commissionBps": t("Commission, bps"), "costs.marginInterestPct": t("Margin interest"), "costs.halfSpreadAbs": t("Half spread, price"), "costs.halfSpreadBps": t("Half spread, bps"),
-  "costs.impact": t("Impact, σ√q"), "costs.volumeCapPct": t("Volume cap, % ADV"), "costs.funding": t("Funding"), "costs.borrowPct": t("Borrow, % a year"),
+  "costs.feePct": t("Taker fee, %"), "costs.makerPct": t("Maker fee, %"), "costs.feeSource": t("Fees"), "costs.commissionBps": t("Commission, bps"), "costs.commissionPerLot": t("Commission / lot"), "costs.marginInterestPct": t("Margin interest"), "costs.halfSpreadAbs": t("Half spread, price"), "costs.halfSpreadBps": t("Half spread, bps"), "costs.slippageBps": t("Slippage, bps"),
+  "costs.impact": t("Impact, σ√q"), "costs.volumeCapPct": t("Volume cap, % ADV"), "costs.funding": t("Funding"), "costs.swap": t("Overnight swap"), "costs.borrowPct": t("Borrow, % a year"),
   executionMode: t("Execution mode"), shorting: t("Shorting"), halted: t("Halted names"), "riskFree.basis": t("Risk-free"), "riskFree.pct": t("Risk-free rate, %"),
   "data.since": t("From"), "data.until": t("To"), "data.timeframe": t("Timeframe"), "data.fillBars": t("Fill bars"), code: t("Code"),
 };

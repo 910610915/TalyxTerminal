@@ -387,11 +387,12 @@ def test_single_identity_reaches_all_consumers(tmp_path):
             with pytest.raises(ContractError) as caught:
                 await service.freeze_bars(**{**spec, "symbols": names + ["vi2_" + "f" * 32]})
             assert caught.value.code == "not_found" and "vi2_" in caught.value.message
-            for kind, orient in (("swap", "inverse"), ("future", "linear"), ("cfd", "none")):
-                invalid = ctx.spot("okx", marketType=kind, contractOrientation=orient)
-                with pytest.raises(ContractError) as caught:
-                    await service.freeze_bars(**{**spec, "symbols": [invalid.instrumentId]})
-                assert caught.value.code == "unsupported"
+            # v0.3.9 C1: freeze_bars is decoupled from Strategy admission (options remain blocked at freeze;
+            # inverse swap, futures, and non-MT5 CFD are blocked at Strategy admission rather than freeze).
+            opt = ctx.spot("okx", marketType="option")
+            with pytest.raises(ContractError) as caught:
+                await service.freeze_bars(**{**spec, "symbols": [opt.instrumentId]})
+            assert caught.value.code == "unsupported"
         finally:
             store.close()
             await ctx.market.close()

@@ -13,9 +13,10 @@ import { TxButton, TxCheckbox, TxIcon } from "@talyx/sdk";
 import { TxParamGroup, TxParamLayer, TxParams } from "../ui";
 import type { LibraryItemSummary, ObjectRef, Parameter, ParameterError, ParamValue } from "../objects";
 import { Check, NumberBox, Row } from "../shared/SettingRows";
-import type { RunSettingsView, StrategyRun } from "./api";
+import type { RunSettings, RunSettingsView, StrategyRun } from "./api";
 import { RangeBox } from "./validation/RangeBox";
 import { EVERY } from "./validation/ranges";
+import type { WalkUnit } from "./validation/types";
 import type { WalkSettings } from "./validation/useValidation";
 import { paramLabel, presetText } from "./names";
 
@@ -44,6 +45,39 @@ export function differing(now: unknown, before: unknown, prefix = ""): Set<strin
 }
 
 export { paramLabel };
+
+/** Sync `maxPosition` when raising leverage unless the user explicitly set a distinct position cap. */
+export function leveragePatch(
+  run: Pick<RunSettings, "maxPosition" | "exchange">,
+  storedMaxPosition: unknown,
+  nextLeverage: number,
+): Record<string, unknown> {
+  const patch: Record<string, unknown> = {exchange: {leverage: nextLeverage}};
+  const prevLev = run.exchange.leverage;
+  if (nextLeverage > prevLev && (storedMaxPosition === undefined || Math.abs(run.maxPosition - prevLev) < 1e-6)) {
+    patch.maxPosition = nextLeverage;
+  }
+  return patch;
+}
+
+/** Check whether a cost field is applicable to the current Strategy universe. */
+export function showsCostField(view: RunSettingsView | null, field: string): boolean {
+  if (!view) return false;
+  if (Array.isArray(view.applicable.costs)) return view.applicable.costs.includes(field);
+  const kind = view.kind;
+  switch (field) {
+    case "commissionBps": return kind === "stock" || kind === "fx";
+    case "commissionPerLot": return kind === "cfd";
+    case "feePct": case "makerPct": return kind === "spot" || kind === "perpetual";
+    case "halfSpreadBps": return true;
+    case "halfSpreadAbs": return kind === "fx" || kind === "cfd";
+    case "marginInterestPct": return view.effective.costs.marginInterestPct !== undefined;
+    case "borrowPct": return view.effective.costs.borrowPct !== undefined;
+    case "funding": return view.effective.costs.funding !== undefined;
+    case "swap": return kind === "cfd" || view.effective.costs.swap !== undefined;
+    default: return true;
+  }
+}
 
 export function SettingsColumn({
   view,
@@ -91,9 +125,9 @@ export function SettingsColumn({
   onWalk?(patch: Partial<WalkSettings>): void;
 }) {
   const run = view?.effective;
-  const kind = view?.kind ?? "stock";
   const [naming, setNaming] = useState(false);
   const shows = (field: string) => view?.applicable.exchange.includes(field) ?? false;
+  const showsCost = (field: string) => showsCostField(view, field);
   const set = (group: "exchange" | "costs", key: string, value: unknown) => onRun({[group]: {[key]: value}});
   const mark = (...keys: string[]) => keys.some(key => changed.has(key));
   const restoreRun = (path: string) => {
@@ -273,31 +307,42 @@ export function SettingsColumn({
     </div>
     {!parameters.length && !errors.length && <div className="fx-paramnone">{t("No declared parameters")}</div>}
 
-    {walk && onWalk && combinations !== undefined && combinations > 1 && <>
-      <TxParamLayer title={t("Walk-forward")} />
-      <div className="tx-params-group">
-        <Row id="walk:type" label={t("Window type")} changed={false}>
-          <PropertySelect aria-label={t("Window type")} value={walk.windowType} onChange={event => onWalk({windowType: event.target.value as "anchored" | "rolling"})}>
-            <option value="rolling">{t("Rolling")}</option>
-            <option value="anchored">{t("Anchored")}</option>
-          </PropertySelect>
-        </Row>
-        <Row id="walk:pickOn" label={t("Train window")} changed={false}>
-          <NumberBox label={t("Train window")} value={walk.pickOn} unit={t.c("unit", "mo")} integer min={1} onValue={next => next !== null && onWalk({pickOn: next})} />
-        </Row>
-        <Row id="walk:trade" label={t("Test window")} changed={false}>
-          <NumberBox label={t("Test window")} value={walk.trade} unit={t.c("unit", "mo")} integer min={1} onValue={next => next !== null && onWalk({trade: next})} />
-        </Row>
-        <Row id="walk:pickBy" label={t("Pick by")} changed={false}>
-          <PropertySelect aria-label={t("Pick by")} value={walk.pickBy} onChange={event => onWalk({pickBy: event.target.value as "sharpe" | "cagr" | "calmar"})}>
-            <option value="sharpe">{t("Sharpe")}</option>
-            <option value="cagr">{t("CAGR")}</option>
-            <option value="calmar">{t("Calmar")}</option>
-          </PropertySelect>
-        </Row>
-      </div>
-      <p className="sv-walknote">{t("Re-picks from the ranges above across {combinations} combinations per window", { combinations })}</p>
-    </>}
+    {walk && onWalk && combinations !== undefined && combinations > 1 && (() => {
+      const unit: WalkUnit = walk.unit ?? "month";
+      const unitLabel = unit === "day" ? t.c("unit", "d") : unit === "week" ? t.c("unit", "wk") : t.c("unit", "mo");
+      return <>
+        <TxParamLayer title={t("Walk-forward")} />
+        <div className="tx-params-group">
+          <Row id="walk:type" label={t("Window type")} changed={false}>
+            <PropertySelect aria-label={t("Window type")} value={walk.windowType} onChange={event => onWalk({windowType: event.target.value as "anchored" | "rolling"})}>
+              <option value="rolling">{t("Rolling")}</option>
+              <option value="anchored">{t("Anchored")}</option>
+            </PropertySelect>
+          </Row>
+          <Row id="walk:unit" label={t("Window unit")} changed={false}>
+            <PropertySelect aria-label={t("Window unit")} value={unit} onChange={event => onWalk({unit: event.target.value as WalkUnit})}>
+              <option value="day">{t("Days")}</option>
+              <option value="week">{t("Weeks")}</option>
+              <option value="month">{t("Months")}</option>
+            </PropertySelect>
+          </Row>
+          <Row id="walk:pickOn" label={t("Train window")} changed={false}>
+            <NumberBox label={t("Train window")} value={walk.pickOn} unit={unitLabel} integer min={1} onValue={next => next !== null && onWalk({pickOn: next})} />
+          </Row>
+          <Row id="walk:trade" label={t("Test window")} changed={false}>
+            <NumberBox label={t("Test window")} value={walk.trade} unit={unitLabel} integer min={1} onValue={next => next !== null && onWalk({trade: next})} />
+          </Row>
+          <Row id="walk:pickBy" label={t("Pick by")} changed={false}>
+            <PropertySelect aria-label={t("Pick by")} value={walk.pickBy} onChange={event => onWalk({pickBy: event.target.value as "sharpe" | "cagr" | "calmar"})}>
+              <option value="sharpe">{t("Sharpe")}</option>
+              <option value="cagr">{t("CAGR")}</option>
+              <option value="calmar">{t("Calmar")}</option>
+            </PropertySelect>
+          </Row>
+        </div>
+        <p className="sv-walknote">{t("Re-picks from the ranges above across {combinations} combinations per window", { combinations })}</p>
+      </>;
+    })()}
 
     {run && view && <>
       <TxParamLayer title={t("Run settings")} changed={[...changed].filter(key => !key.startsWith("param:")).length} />
@@ -305,6 +350,15 @@ export function SettingsColumn({
         <Row id="capital" label={t("Capital")} changed={changed.has("capital")} onRevert={() => restoreRun("capital")}>
           <NumberBox label={t("Capital")} value={run.capital} unit={run.currency} min={0} exclusiveMin onValue={next => next !== null && onRun({capital: next})} />
         </Row>
+        {view.isMultiCurrency && view.currencies && view.currencies.length > 1 && (
+          <Row id="currency" label={t("Currency")} changed={changed.has("currency")} onRevert={() => restoreRun("currency")}>
+            <PropertySelect aria-label={t("Currency")} value={run.currency} onChange={event => onRun({currency: event.target.value})}>
+              {[...new Set([run.currency, ...view.currencies])].map(code => (
+                <option key={code} value={code}>{code}</option>
+              ))}
+            </PropertySelect>
+          </Row>
+        )}
         <Row id="fill" label={t("Fill at")} changed={changed.has("fill")} onRevert={() => restoreRun("fill")}>
           <PropertySelect aria-label={t("Fill at")} value={run.fill} onChange={event => onRun({fill: event.target.value})}>
             <option value="nextOpen">{t("Next bar open")}</option>
@@ -358,7 +412,7 @@ export function SettingsColumn({
             <NumberBox label={t("Risk-free rate")} value={run.riskFree.pct ?? 0} unit={t("% a year")} boundsUnit="%" min={-5} max={50} onValue={next => next !== null && onRun({riskFree: {basis: "fixed", pct: next}})} />
           </Row>
         )}
-        {kind === "stock" || kind === "fx" ? (
+        {showsCost("commissionBps") && (
           <Row id="commission" label={t("Commission")}
             hint={view.commission ? t("Enter basis points to replace per-share commission. Clear to restore the default.") : undefined}
             changed={changed.has("costs.commissionBps")} onRevert={() => restoreRun("costs.commissionBps")}>
@@ -370,26 +424,34 @@ export function SettingsColumn({
               min={0} max={500}
               allowEmpty onValue={next => set("costs", "commissionBps", next)} />
           </Row>
-        ) : (
-          <>
-            <Row id="feePct" label={t("Taker fee")} changed={changed.has("costs.feePct")} onRevert={() => restoreRun("costs.feePct")}>
-              <NumberBox label={t("Taker fee")} value={run.costs.feePct} unit="%" min={0} max={5} allowEmpty onValue={next => set("costs", "feePct", next)} />
-            </Row>
-            <Row id="makerPct" label={t("Maker fee")} changed={changed.has("costs.makerPct")} onRevert={() => restoreRun("costs.makerPct")}>
-              <NumberBox label={t("Maker fee")} value={run.costs.makerPct} unit="%" min={0} max={5} allowEmpty onValue={next => set("costs", "makerPct", next)} />
-            </Row>
-          </>
         )}
-        <Row id="halfSpread" label={t("Half spread")} changed={changed.has("costs.halfSpreadBps")} onRevert={() => restoreRun("costs.halfSpreadBps")}>
-          <NumberBox label={t("Half spread")} value={run.costs.halfSpreadBps} unit={t("bps")} min={0} max={1000} onValue={next => next !== null && set("costs", "halfSpreadBps", next)} />
-        </Row>
+        {showsCost("commissionPerLot") && (
+          <Row id="commissionPerLot" label={t("Commission / lot")} changed={changed.has("costs.commissionPerLot")} onRevert={() => restoreRun("costs.commissionPerLot")}>
+            <NumberBox label={t("Commission / lot")} value={run.costs.commissionPerLot} unit={run.currency} min={0} max={1000} allowEmpty onValue={next => set("costs", "commissionPerLot", next)} />
+          </Row>
+        )}
+        {showsCost("feePct") && (
+          <Row id="feePct" label={t("Taker fee")} changed={changed.has("costs.feePct")} onRevert={() => restoreRun("costs.feePct")}>
+            <NumberBox label={t("Taker fee")} value={run.costs.feePct} unit="%" min={0} max={5} allowEmpty onValue={next => set("costs", "feePct", next)} />
+          </Row>
+        )}
+        {showsCost("makerPct") && (
+          <Row id="makerPct" label={t("Maker fee")} changed={changed.has("costs.makerPct")} onRevert={() => restoreRun("costs.makerPct")}>
+            <NumberBox label={t("Maker fee")} value={run.costs.makerPct} unit="%" min={0} max={5} allowEmpty onValue={next => set("costs", "makerPct", next)} />
+          </Row>
+        )}
+        {showsCost("halfSpreadBps") && (
+          <Row id="halfSpread" label={t("Half spread")} changed={changed.has("costs.halfSpreadBps")} onRevert={() => restoreRun("costs.halfSpreadBps")}>
+            <NumberBox label={t("Half spread")} value={run.costs.halfSpreadBps} unit={t("bps")} min={0} max={1000} onValue={next => next !== null && set("costs", "halfSpreadBps", next)} />
+          </Row>
+        )}
       </div>
 
       <TxParamGroup
         defaultOpen={false}
         title={t("Advanced")}
         summary={advancedSummary}
-        changed={mark("maxPosition", "shorting", "limitThroughTicks", "exchange.leverage", "exchange.liquidation", "exchange.maintenancePct", "exchange.stopTrigger", "exchange.shortMaintenancePct", "costs.marginInterestPct", "costs.halfSpreadAbs", "costs.slippageBps", "costs.impact", "costs.volumeCapPct", "costs.borrowPct", "costs.funding")}
+        changed={mark("maxPosition", "shorting", "limitThroughTicks", "exchange.leverage", "exchange.liquidation", "exchange.maintenancePct", "exchange.stopTrigger", "exchange.shortMaintenancePct", "costs.marginInterestPct", "costs.halfSpreadAbs", "costs.slippageBps", "costs.impact", "costs.volumeCapPct", "costs.borrowPct", "costs.funding", "costs.swap", "costs.commissionPerLot")}
       >
         <Row id="maxPosition" label={t("Max position")} changed={changed.has("maxPosition")} onRevert={() => restoreRun("maxPosition")}>
           <NumberBox label={t("Max position")} value={Math.round(run.maxPosition * 10000) / 100} unit={t("% of equity")} boundsUnit="%" min={0} exclusiveMin max={10000} onValue={next => next !== null && onRun({maxPosition: next / 100})} />
@@ -406,7 +468,7 @@ export function SettingsColumn({
         )}
         {shows("leverage") && (
           <Row id="leverage" label={t("Leverage")} changed={changed.has("exchange.leverage")} onRevert={() => restoreRun("exchange.leverage")}>
-            <NumberBox label={t("Leverage")} value={run.exchange.leverage} unit="×" min={0} exclusiveMin max={200} onValue={next => next !== null && set("exchange", "leverage", next)} />
+            <NumberBox label={t("Leverage")} value={run.exchange.leverage} unit="×" min={0} exclusiveMin max={200} onValue={next => next !== null && onRun(leveragePatch(run, view.stored.maxPosition, next))} />
           </Row>
         )}
         {shows("liquidation") && <>
@@ -434,7 +496,7 @@ export function SettingsColumn({
         <Row id="slippage" label={t("Slippage")} changed={changed.has("costs.slippageBps")} onRevert={() => restoreRun("costs.slippageBps")}>
           <NumberBox label={t("Slippage")} value={run.costs.slippageBps} unit={t("bps")} min={0} max={1000} onValue={next => next !== null && set("costs", "slippageBps", next)} />
         </Row>
-        {kind === "fx" && (
+        {showsCost("halfSpreadAbs") && (
           <Row id="halfSpreadAbs" label={t("Half spread, price")} changed={changed.has("costs.halfSpreadAbs")} onRevert={() => restoreRun("costs.halfSpreadAbs")}>
             <NumberBox label={t("Half spread, price")} value={run.costs.halfSpreadAbs} allowEmpty unit={run.costs.halfSpreadAbs == null ? t("By instrument") : run.currency} boundsUnit={run.currency} min={0} max={1000}
               onValue={next => set("costs", "halfSpreadAbs", next)} />
@@ -458,18 +520,24 @@ export function SettingsColumn({
         <Row id="volumeCap" label={t("Volume cap")} changed={changed.has("costs.volumeCapPct")} onRevert={() => restoreRun("costs.volumeCapPct")}>
           <NumberBox label={t("Volume cap")} value={run.costs.volumeCapPct} unit={t("% of volume")} boundsUnit="%" min={0} exclusiveMin max={100} allowEmpty onValue={next => set("costs", "volumeCapPct", next)} />
         </Row>
-        {run.costs.marginInterestPct !== undefined && (
+        {showsCost("marginInterestPct") && run.costs.marginInterestPct !== undefined && (
           <Row id="marginInterest" label={t("Margin interest")} changed={changed.has("costs.marginInterestPct")} onRevert={() => restoreRun("costs.marginInterestPct")}>
             <NumberBox label={t("Margin interest")} value={run.costs.marginInterestPct} unit={t("% a year")} boundsUnit="%" min={0} max={100} onValue={next => next !== null && set("costs", "marginInterestPct", next)} />
           </Row>
         )}
-        {run.costs.borrowPct !== undefined && (
+        {showsCost("borrowPct") && run.costs.borrowPct !== undefined && (
           <Row id="borrow" label={t("Borrow")} changed={changed.has("costs.borrowPct")} onRevert={() => restoreRun("costs.borrowPct")}>
             <NumberBox label={t("Borrow")} value={run.costs.borrowPct} unit={t("% a year")} boundsUnit="%" min={0} max={100} onValue={next => next !== null && set("costs", "borrowPct", next)} />
           </Row>
         )}
-        {run.costs.funding !== undefined && (
+        {showsCost("funding") && run.costs.funding !== undefined && (
           <Check label={t("Funding")} checked={run.costs.funding} changed={changed.has("costs.funding")} onRevert={() => restoreRun("costs.funding")} onChange={next => set("costs", "funding", next)} />
+        )}
+        {showsCost("swap") && (
+          <Check label={t("Overnight swap")} checked={run.costs.swap !== false} changed={changed.has("costs.swap")} onRevert={() => restoreRun("costs.swap")} onChange={next => set("costs", "swap", next)} />
+        )}
+        {view.notes && view.notes.length > 0 && (
+          <div className="fx-paramnone">{view.notes.join(" · ")}</div>
         )}
       </TxParamGroup>
     </>}

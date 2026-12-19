@@ -62,12 +62,15 @@ class WatchlistEnrichmentService:
         return b._wl_1y_cache
 
     async def _load_1y_entry(self, rec: dict[str, Any], *, timeout: float) -> dict[str, Any] | None:
+        from ..sources.precious import canonical_precious_code
+
         sym = str(rec.get("symbol") or "")
         venue = str(rec.get("venueId") or "")
         if rec.get("identityVersion") == 1:
             return await self._load_1y_crypto(venue, sym, timeout=timeout)
-        if venue == "FX" and sym.upper() in ("XAUUSD", "XAGUSD"):
-            return await self._load_1y_precious(sym.upper(), timeout=timeout)
+        p_code = canonical_precious_code(sym) if venue.upper() == "FX" else None
+        if p_code:
+            return await self._load_1y_precious(p_code, timeout=timeout)
         return await self._load_1y_yahoo(venue, sym, timeout=timeout)
 
     async def _load_1y_crypto(self, venue: str, sym: str, *, timeout: float) -> dict[str, Any] | None:

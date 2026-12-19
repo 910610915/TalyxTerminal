@@ -561,7 +561,7 @@ class Mt5Source(Source):
         "settings": [
             {"name": "terminalPath", "label": mark("Terminal"), "type": "string", "secret": False, "required": False},
             {"name": "timezoneRule", "label": mark("Server timezone rule"), "type": "choice",
-             "choices": list(TZ_CHOICES), "secret": False, "required": False},
+             "choices": list(TZ_CHOICES), "secret": False, "required": False, "default": "auto"},
         ],
     }
 

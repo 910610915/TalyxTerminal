@@ -247,6 +247,10 @@ class RunController:
                 filename = "signal" + source_file.suffix
                 shutil.copyfile(source_file, root / filename)
                 args = {**args, "tempSignal": {**temp, "path": filename}}
+            if saved is not None and saved.get("id"):
+                saved_sr = self.store.run_dir(saved["id"]) / "strategy_returns"
+                if saved_sr.is_dir():
+                    shutil.copytree(saved_sr, root / "strategy_returns", dirs_exist_ok=True)
             bindings = adapter.extract_refs(settings)
             entry = obj.get("entry") or adapter.default_entry
             picks, _ = pick_bindings(root / "source", entry, settings, services.library.store)
@@ -269,13 +273,18 @@ class RunController:
                     current = self.store.records.find("qobject", obj["id"])
                     if current is None or current["version"] != obj["version"] or current["deleted"]:
                         raise ContractError("conflict", t("This object was edited in another window."))
+                extra_run = {
+                    "state": QUEUED, "stage": QUEUED, "executionId": run_id, "bindings": bindings,
+                    "objectVersion": obj.get("version"), "entry": entry, "dataRequest": data,
+                    "sourceIdentity": source_id, "environment": environment,
+                    "commonCodeSnapshot": {"files": [{"path": k, "sha256": v} for k, v in common_id.items()]},
+                    "invocation": args,
+                }
+                if saved is not None and saved.get("workspaceStrategyRefs"):
+                    extra_run["workspaceStrategyRefs"] = saved["workspaceStrategyRefs"]
                 run = self.store.create_record(
                     object_record=obj, run_kind=mode, settings=settings, run_id=run_id,
-                    extra={"state": QUEUED, "stage": QUEUED, "executionId": run_id, "bindings": bindings,
-                           "objectVersion": obj.get("version"), "entry": entry, "dataRequest": data,
-                           "sourceIdentity": source_id, "environment": environment,
-                           "commonCodeSnapshot": {"files": [{"path": k, "sha256": v} for k, v in common_id.items()]},
-                           "invocation": args},
+                    extra=extra_run,
                 )
                 _bind(services.library.store, run, "run_pending")
             return run
@@ -436,6 +445,8 @@ class RunController:
                 work = Path(temporary)
                 capture(folder / "source", work / "source", run["sourceIdentity"])
                 capture(folder / "common", work / "common", common_identity(run["commonCodeSnapshot"]))
+                if (folder / "strategy_returns").is_dir():
+                    shutil.copytree(folder / "strategy_returns", work / "strategy_returns", dirs_exist_ok=True)
                 temp = run["invocation"].get("tempSignal")
                 if temp:
                     path = work / temp["path"]

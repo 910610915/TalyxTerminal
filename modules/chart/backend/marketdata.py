@@ -117,16 +117,37 @@ class Market:
         return await self.ctx.subscribe("market.session", {"instrument": instrument, "series": series,
                                                            "warmup": warmup})
 
-    async def older(self, instrument: dict, series: dict, before_ms: int, limit: int) -> dict:
+    async def older(self, instrument: dict, series: dict, before_ms: int, limit: int, *, fill: str = "await") -> dict:
         """One page of closed bars before a time (Market fetches from its source when needed)."""
-        return await self.client.read_series({"instrumentId": instrument["instrumentId"], "series": series, "before": str(before_ms * 1_000_000),
-                                     "limit": limit, "fill": "await"})
+        return await self.client.read_series({
+            "instrumentId": instrument["instrumentId"],
+            "series": series,
+            "before": str(before_ms * 1_000_000),
+            "limit": limit,
+            "fill": fill,
+        })
 
-    async def span(self, instrument: dict, series: dict, start_ms: int, end_ms: int) -> dict:
+    async def newer(self, instrument: dict, series: dict, start_ms: int, end_ms: int, limit: int, *, fill: str = "await") -> dict:
+        """One forward page of closed bars in [start_ms, end_ms), oldest first (up to ``limit`` rows)."""
+        return await self.client.read_series({
+            "instrumentId": instrument["instrumentId"],
+            "series": series,
+            "start": str(start_ms * 1_000_000),
+            "end": str(end_ms * 1_000_000),
+            "limit": limit,
+            "fill": fill,
+        })
+
+    async def span(self, instrument: dict, series: dict, start_ms: int, end_ms: int, *, limit: int = 10_000, fill: str = "await") -> dict:
         """The closed bars in [start, end) (Market fetches from its source what it still misses)."""
-        return await self.client.read_series({"instrumentId": instrument["instrumentId"], "series": series,
-                                              "start": str(start_ms * 1_000_000), "before": str(end_ms * 1_000_000),
-                                              "limit": 10_000, "fill": "await"})
+        return await self.client.read_series({
+            "instrumentId": instrument["instrumentId"],
+            "series": series,
+            "start": str(start_ms * 1_000_000),
+            "before": str(end_ms * 1_000_000),
+            "limit": limit,
+            "fill": fill,
+        })
 
     async def derived_catalog(
         self,

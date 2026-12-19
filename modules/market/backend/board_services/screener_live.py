@@ -45,12 +45,14 @@ class ScreenerLiveService:
                     row["last"] = sp["last"]
                 if sp.get("pct") is not None:
                     row["pct"] = sp["pct"]
-                if sp.get("spark") and not row.get("spark"):
-                    row["spark"] = sp["spark"]
+                if sp.get("spark") and not row.get("intradaySpark"):
+                    row["intradaySpark"] = sp.get("intradaySpark") or sp["spark"]
+                    row["spark"] = row["intradaySpark"]
             elif r.get("identityVersion") == 1:
                 sp_c = b._crypto_sparks.get(f"{v}:{sym}")
-                if sp_c and sp_c.get("spark") and not row.get("spark"):
-                    row["spark"] = sp_c["spark"]
+                if sp_c and sp_c.get("spark") and not row.get("intradaySpark"):
+                    row["intradaySpark"] = sp_c.get("intradaySpark") or sp_c["spark"]
+                    row["spark"] = row["intradaySpark"]
             rows.append(row)
         return rows
 

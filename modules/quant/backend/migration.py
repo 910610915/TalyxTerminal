@@ -146,9 +146,22 @@ def _sanitize_exported_work_records(dst_db: Path, exported_runs_dir: Path | None
                 record = json.loads(raw)
             except ValueError:
                 continue
-            if isinstance(record, dict) and record.get("developer") is not None:
-                record["developer"] = None
-                updates.append((_encoded_record(record), obj_id))
+            if isinstance(record, dict):
+                dirty = False
+                if record.get("developer") is not None:
+                    record["developer"] = None
+                    dirty = True
+                if record.get("kind") == "allocation":
+                    pool = ((record.get("settings") or {}).get("params") or {}).get("pool")
+                    if isinstance(pool, list):
+                        for row in pool:
+                            if isinstance(row, dict) and row.get("resolvedRunId") and (
+                                exported_runs_dir is None or not (exported_runs_dir / str(row["resolvedRunId"])).is_dir()
+                            ):
+                                row.pop("resolvedRunId", None)
+                                dirty = True
+                if dirty:
+                    updates.append((_encoded_record(record), obj_id))
         if updates:
             conn.executemany("UPDATE records SET content=? WHERE kind='qobject' AND id=?", updates)
 

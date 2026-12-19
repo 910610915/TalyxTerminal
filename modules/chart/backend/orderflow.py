@@ -38,7 +38,7 @@ from .pine.symbols import color_param
 LOG = logging.getLogger(__name__)
 _SELF_PATH = Path(__file__).resolve()
 _DAY_MS = 86_400_000
-MAX_INFERRED_DELTAS = 30_000
+MAX_INFERRED_DELTAS = 50_000
 MAX_LTF_PAGES = 10
 
 __all__ = [

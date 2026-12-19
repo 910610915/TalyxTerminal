@@ -161,8 +161,9 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
     rates = np.array([cost_bps(settings, a) / 1e4 for a in assets])
     groups = groups_of(settings)
     initial = settings.get("initial_weights")
-    portfolio = PortfolioBook(returns, rates, initial)
-    equal = PortfolioBook(returns, rates)
+    cash_rf = 0.0 if settings.get("risk_free", "zero") == "zero" else risk_free
+    portfolio = PortfolioBook(returns, rates, initial, cash_rate=cash_rf)
+    equal = PortfolioBook(returns, rates, cash_rate=cash_rf)
     periods, warnings = [], []
     used, dropped, notices = set(), {}, set()
     initial_day = pd.Timestamp(since) if since else None
@@ -239,23 +240,39 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
                                 previous=before, benchmark=bench, delisted_assets=delisted,
                                 stale_assets=excluded - delisted, locked=fixed)
             weights = result["weights"]
-        # A surprise suspension at execution cannot be backdated to the decision.
-        # Wait for tradable quotes until the next scheduled decision supersedes this order.
+        # A surprise suspension at execution locks ONLY the halted symbol(s) while letting
+        # all other tradable symbols rebalance immediately on ``start``.
+        # Only defer the execution day if NO required symbol trades on ``start`` (full halt).
         next_pos = schedule[number + 1]["decisionPos"] if number + 1 < len(schedule) else len(index) - 1
         required = [a for a in assets if a not in halted | delisted and
                     (a in active or portfolio.has_position(a))]
-        if traded_mask is not None:
-            while start <= next_pos and not traded_mask.iloc[start][required].all():
+        need_any = (
+            active_names
+            if (active_names and float(weights.loc[active_names].abs().sum()) > EPS)
+            else required
+        )
+        exec_halted: set[str] = set()
+        if traded_mask is not None and need_any:
+            while start <= next_pos and not traded_mask.iloc[start][need_any].any():
                 start += 1
             if start > next_pos:
                 warnings.append({"kind": "halted", "message": t("No common execution day after {date}.", date=str(date.date()))})
                 continue
+            exec_halted = {a for a in required if not bool(traded_mask.iloc[start][a])}
         if start != sched["effectivePos"]:
             sched["deferralNotice"] = t("Rebalance deferred to the next common trading session on {date}.",
                                         date=str(index[start].date()))
         used.update(active_names)
         if sched["deferralNotice"]:
             warnings.append({"kind": "holiday_deferral", "date": str(index[start].date()), "message": sched["deferralNotice"]})
+        for h_asset in sorted(exec_halted):
+            warnings.append({
+                "kind": "asset_halted_execution",
+                "asset": h_asset,
+                "date": str(index[start].date()),
+                "message": t("{asset} halted at execution on {date}; position locked while other assets rebalanced.",
+                             asset=h_asset, date=str(index[start].date())),
+            })
         for row in removed:
             identity = row["asset"], row["reason"]
             if identity in notices or row["reason"] == "outside_pool":
@@ -265,17 +282,28 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
                              "message": t("{asset} excluded on {date} ({reason}).", asset=row["asset"],
                                           date=str(date.date()), reason=row["reason"])})
         planned = weights.to_numpy() - (before if before is not None else 0.)
-        execution = portfolio.trade(start, weights, fixed.index, settings, active_names)
+        exec_locked_idx = pd.Index(list(dict.fromkeys([*fixed.index, *sorted(exec_halted)])))
+        exec_active_names = [a for a in active_names if a not in exec_halted]
+        execution = portfolio.trade(start, weights, exec_locked_idx, settings, exec_active_names)
         equal_prev = equal.visible(visible)
+        equal_locked_set = set(halted) | set(exec_halted)
         equal_fixed = (
             pd.Series(dtype=float)
             if equal_prev is None
-            else equal_prev.loc[[a for a in assets if a in halted and abs(equal_prev[a]) > EPS]]
+            else equal_prev.loc[[a for a in assets if a in equal_locked_set and abs(equal_prev[a]) > EPS]]
         )
-        equal_target = pd.Series(0., index=assets)
-        equal_target.loc[equal_fixed.index] = equal_fixed
-        equal_target.loc[active_names] = (1 - equal_fixed.sum()) / len(active_names)
-        equal.trade(start, equal_target, equal_fixed.index, {}, active_names)
+        equal_exec_locked = pd.Index(list(dict.fromkeys([*equal_fixed.index, *sorted(exec_halted)])))
+        equal_exec_active = [a for a in active_names if a not in exec_halted]
+        if equal_exec_active:
+            equal_target = pd.Series(0., index=assets)
+            equal_target.loc[equal_fixed.index] = equal_fixed
+            rem = max(0.0, 1.0 - float(equal_fixed.sum()))
+            equal_target.loc[equal_exec_active] = rem / len(equal_exec_active)
+            equal.trade(start, equal_target, equal_exec_locked, {}, equal_exec_active)
+        elif equal.weights is None:
+            equal.trade(start, pd.Series(0., index=assets), pd.Index([]), {}, [])
+        # When all active assets are halted at execution and equal already holds a book,
+        # hold existing locked positions unchanged until the next tradable rebalance.
         available = decisions.iloc[start] if decisions is not None else None
         if known_at is not None:
             available = max(available, known_at.iloc[start].max())
@@ -284,8 +312,8 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
             "decisionAt": stamp, "availableAt": available, "previous": prev,
             "plan": weights, "plannedTurnover": float(np.abs(planned).sum()) / 2,
             "plannedCost": trade_cost(weights, before, rates), "initial": prev is None,
-            "locked": list(fixed.index), "used": active_names, "dropped": removed,
-            "turnoverReason": "initial" if prev is None else "locked" if len(fixed) else "drift",
+            "locked": list(exec_locked_idx), "used": active_names, "dropped": removed,
+            "turnoverReason": "initial" if prev is None else "locked" if len(exec_locked_idx) else "drift",
             "covFreq": freq, "covSampleObs": len(active), "deferralNotice": sched["deferralNotice"],
         }
         periods.append(period)

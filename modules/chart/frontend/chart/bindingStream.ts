@@ -253,6 +253,7 @@ export interface FeedFlushHost {
   showFocus(): void;
   resendView(): void;
   onBarsReplaced(): void;
+  updateAwayFromLatest?(): void;
   clearLabelHover?(): void;
 }
 
@@ -278,12 +279,14 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     // documentChanged already rebuilt the view directly on the replaced feed.bars (including centerOn/resetView/indicators).
     const awaitingBackfill = host.keepCenterAt !== null
       && feed.bars.time.length > 0
-      && host.keepCenterAt < feed.bars.time[0]
-      && feed.hasMoreBefore
-      && !feed.limitReached;
+      && (
+        (host.keepCenterAt < feed.bars.time[0] && feed.hasMoreBefore)
+        || (host.keepCenterAt > feed.bars.time[feed.bars.time.length - 1] && feed.hasMoreAfter)
+      );
     if (!awaitingBackfill) host.backfilling = false;
     syncCalendarAfterReplace();
     if (feed.bars.time.length > 0) host.onBarsReplaced();
+    host.updateAwayFromLatest?.();
     return;
   }
   if (replace && host.scaleStale()) {
@@ -300,11 +303,13 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
       host.barsInstrument = host.document?.series.instrumentId ?? "";
       host.barsBrick = host.document ? BRICK_CHART_TYPES.has(host.document.chartType) : false;
       const awaitingBackfill = host.keepCenterAt !== null
-        && host.keepCenterAt < feed.bars.time[0]
-        && feed.hasMoreBefore
-        && !feed.limitReached;
+        && (
+          (host.keepCenterAt < feed.bars.time[0] && feed.hasMoreBefore)
+          || (host.keepCenterAt > feed.bars.time[feed.bars.time.length - 1] && feed.hasMoreAfter)
+        );
       if (!awaitingBackfill) host.clearKeepCenter();
       host.onBarsReplaced();
+      host.updateAwayFromLatest?.();
     }
     syncCalendarAfterReplace();
     return;
@@ -337,7 +342,7 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     if (center !== null && readyWindow) {
       const earliest = feed.bars.time[0];
       const latest = feed.bars.time[feed.bars.time.length - 1];
-      if (center < earliest && feed.hasMoreBefore && !feed.limitReached && host.fetchOlder) {
+      if ((center < earliest && feed.hasMoreBefore || center > latest && feed.hasMoreAfter) && host.fetchOlder) {
         host.setKeepCenter?.(center);
         awaitingBackfill = true;
       } else {
@@ -366,6 +371,7 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     host.showFocus();
     host.resendView();
     if (hasBars) host.onBarsReplaced();
+    host.updateAwayFromLatest?.();
   } else if (bars) {
     host.view.barsChanged();
     if (feed.bars.time.length) host.ensureFutureCoverage?.(feed.bars.time[feed.bars.time.length - 1]);

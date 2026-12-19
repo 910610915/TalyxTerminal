@@ -1,6 +1,6 @@
 import { t } from "../i18n";
-import { Fragment, useMemo, useState } from "react";
-import { TxButton, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxInspector, TxSection, TxSelect, TxSplit, TxStatus, TxSwitch, TxTable, TxTag, TxTd, TxTh, TxToolbar } from "@talyx/sdk";
+import { Fragment, useEffect, useMemo, useState } from "react";
+import { TxButton, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxInspector, TxSection, TxSelect, TxSplit, TxStatus, TxSwitch, TxTable, TxTag, TxTd, TxTextarea, TxTh, TxToolbar } from "@talyx/sdk";
 import {
   errorText, formatBytes, groupOf, heldBySource, kindLabel, listOf, marketCall, panelCall, testResultOf,
   type CoverageRow, type Library, type SelectionRow, type Source, type SourceTest, type TestResult,
@@ -227,44 +227,87 @@ function TestLine({ result, testing }: { result?: TestResult; testing: boolean }
 export function SourceFields({ source, result, testing, onSave }: {
   source: Source; result?: TestResult; testing: boolean; onSave: (settings: Record<string, unknown>) => Promise<void>;
 }) {
-  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [draft, setDraft] = useState<Record<string, string | boolean>>({});
   const fields = source.settings.schema;
   const secrets = fields.filter(item => item.secret), plain = fields.filter(item => !item.secret);
+  const configuredSet = new Set(source.settings.configuredSecrets ?? (source.keySet && secrets.length === 1 ? [secrets[0]!.name] : []));
   const keyed = source.key === "optional" || source.key === "required";
+  const resetKey = JSON.stringify([
+    source.id,
+    Object.entries(source.settings.values ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+    [...configuredSet].sort(),
+  ]);
+  useEffect(() => {
+    setDraft({});
+  }, [resetKey]);
   const save = () => {
     const values: Record<string, unknown> = {};
     for (const item of fields) {
-      const text = draft[item.name];
-      if (text === undefined || text === "") continue;
-      if (item.type === "integer") {
+      const raw = draft[item.name];
+      if (raw === undefined) continue;
+      if (item.secret) {
+        if (typeof raw === "string" && raw.trim().length > 0) values[item.name] = raw.trim();
+        continue;
+      }
+      const baseVal = source.settings.values[item.name] ?? item.default ?? null;
+      const baseText = baseVal !== null && baseVal !== undefined ? String(baseVal) : "";
+      if (item.type === "boolean") {
+        values[item.name] = Boolean(raw);
+      } else if (item.type === "integer") {
+        const text = String(raw).trim();
+        if (!text) {
+          if (!item.required && baseText !== "") values[item.name] = null;
+          continue;
+        }
         const parsed = Number(text);
-        if (!Number.isInteger(parsed)) continue;
-        values[item.name] = parsed;
+        if (!Number.isInteger(parsed) || (item.name === "requestsPerMinute" && parsed < 1)) continue;
+        if (baseVal === null || baseVal === undefined || parsed !== Number(baseVal)) {
+          values[item.name] = parsed;
+        }
       } else {
-        values[item.name] = text;
+        const text = item.choices ? String(raw) : String(raw).trim();
+        if (text === "") {
+          if (!item.required && baseText !== "") values[item.name] = null;
+          continue;
+        }
+        if (text !== baseText) values[item.name] = text;
       }
     }
     if (!Object.keys(values).length) return;
     void onSave(values).then(() => setDraft({}));
   };
-  const clearKey = () => {
-    const cleared = Object.fromEntries(secrets.map(item => [item.name, null]));
+  const clearKey = (fieldName?: string) => {
+    const cleared = fieldName
+      ? { [fieldName]: null }
+      : Object.fromEntries(secrets.map(item => [item.name, null]));
     void onSave(cleared).then(() => setDraft({}));
   };
   const showResult = Boolean(testing || (result && !(source.status === "needs-key" && result.tone === "off")));
   return <>
-    {secrets.map(item => <div key={item.name} className="market-key-row">
-      <TxInput type="password" aria-label={t(item.label)} value={draft[item.name] ?? ""} placeholder={source.keySet ? t("•••••••••••••••• (set)") : t("Paste {label}", { label: t(item.label) })}
-        autoComplete="off" onChange={event => setDraft({ ...draft, [item.name]: event.target.value })} />
-    </div>)}
-    {plain.map(item => <TxField key={item.name} label={t(item.label)}>{item.choices
-      ? <TxSelect value={draft[item.name] ?? String(source.settings.values[item.name] ?? "")} onChange={event => setDraft({ ...draft, [item.name]: event.target.value })}>
-        {item.choices.map(choice => <option key={choice} value={choice}>{settingChoiceLabel(item.name, choice)}</option>)}</TxSelect>
-      : <TxInput numeric={item.type === "integer"} value={draft[item.name] ?? String(source.settings.values[item.name] ?? "")}
-        onChange={event => setDraft({ ...draft, [item.name]: event.target.value })} />}</TxField>)}
+    {secrets.map(item => {
+      const isSet = configuredSet.has(item.name);
+      return <div key={item.name} className="market-key-row">
+        {item.multiline
+          ? <TxTextarea aria-label={t(item.label)} rows={4} value={String(draft[item.name] ?? "")}
+              placeholder={isSet ? t("Stored — paste to replace") : t("Paste PEM private key")}
+              onChange={event => setDraft({ ...draft, [item.name]: event.target.value })} />
+          : <TxInput type="password" aria-label={t(item.label)} value={String(draft[item.name] ?? "")}
+              placeholder={isSet ? t("•••••••••••••••• (set)") : t("Paste {label}", { label: t(item.label) })}
+              autoComplete="new-password" onChange={event => setDraft({ ...draft, [item.name]: event.target.value })} />}
+        {isSet && secrets.length > 1 && <TxButton size="sm" variant="quiet" disabled={testing} onClick={() => clearKey(item.name)}>{t("Clear {label}", { label: t(item.label) })}</TxButton>}
+      </div>;
+    })}
+    {plain.map(item => <TxField key={item.name} label={t(item.label)}>{item.type === "boolean"
+      ? <TxSwitch hideLabel label={t(item.label)} checked={Boolean(draft[item.name] ?? source.settings.values[item.name] ?? item.default ?? false)}
+          onCheckedChange={next => setDraft({ ...draft, [item.name]: next })} />
+      : item.choices
+        ? <TxSelect value={String(draft[item.name] ?? source.settings.values[item.name] ?? item.default ?? "")} onChange={event => setDraft({ ...draft, [item.name]: event.target.value })}>
+          {item.choices.map(choice => <option key={choice} value={choice}>{settingChoiceLabel(item.name, choice)}</option>)}</TxSelect>
+        : <TxInput numeric={item.type === "integer"} value={String(draft[item.name] ?? source.settings.values[item.name] ?? item.default ?? "")}
+          onChange={event => setDraft({ ...draft, [item.name]: event.target.value })} />}</TxField>)}
     <div className="market-key-actions">
       <TxButton size="sm" variant={source.keySet || !keyed ? "default" : "primary"} loading={testing} onClick={save}>{t("Save and test")}</TxButton>
-      {source.keySet && secrets.length > 0 && <TxButton size="sm" variant="quiet" disabled={testing} onClick={clearKey}>{t("Clear key")}</TxButton>}
+      {configuredSet.size > 0 && secrets.length === 1 && <TxButton size="sm" variant="quiet" disabled={testing} onClick={() => clearKey()}>{t("Clear key")}</TxButton>}
     </div>
     {showResult && <TestLine result={result} testing={testing} />}
   </>;

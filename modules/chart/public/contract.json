@@ -1500,7 +1500,7 @@
     "bars": {
      "anyOf": [
       {
-       "maximum": 30000,
+       "maximum": 50000,
        "minimum": 1,
        "type": "integer"
       },
@@ -1510,6 +1510,15 @@
      ],
      "default": null,
      "title": "Bars"
+    },
+    "direction": {
+     "default": "backward",
+     "enum": [
+      "backward",
+      "forward"
+     ],
+     "title": "Direction",
+     "type": "string"
     }
    },
    "required": [
@@ -1520,7 +1529,7 @@
   },
   "BackfillResult": {
    "additionalProperties": false,
-   "description": "``reachedStart``: Market has nothing older. ``limitReached``: the window is at 30,000 bars;\n``to`` was not reached when either is true.",
+   "description": "``reachedStart``: Market has nothing older. ``limitReached``: always False on sliding windows.\n``hasMoreAfter``: newer bars exist after this historical window. ``reattached``: forward slide\nsmoothly re-attached to live updates.",
    "properties": {
     "loaded": {
      "title": "Loaded",
@@ -1531,14 +1540,24 @@
      "type": "boolean"
     },
     "limitReached": {
+     "default": false,
      "title": "Limitreached",
+     "type": "boolean"
+    },
+    "hasMoreAfter": {
+     "default": false,
+     "title": "Hasmoreafter",
+     "type": "boolean"
+    },
+    "reattached": {
+     "default": false,
+     "title": "Reattached",
      "type": "boolean"
     }
    },
    "required": [
     "loaded",
-    "reachedStart",
-    "limitReached"
+    "reachedStart"
    ],
    "title": "BackfillResult",
    "type": "object"

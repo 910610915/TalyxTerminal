@@ -123,9 +123,17 @@ export interface AnchoredVwapPoint {
   missingVolumeCount: number;
 }
 
+export interface AnchoredVwapPrefix {
+  cumPV: number;
+  cumV: number;
+  missingVolumeCount: number;
+  hasGap?: boolean;
+}
+
 export interface AnchoredVwapAccumulator {
   anchor: number;
   anchorIndex: number;
+  prefix?: AnchoredVwapPrefix | null;
   points: AnchoredVwapPoint[];
 }
 
@@ -146,12 +154,15 @@ function appendVwapPoint(
   dataIndex: number,
 ): void {
   const previous = accumulator.points[accumulator.points.length - 1];
+  const baseVolume = previous ? previous.cumulativeVolume : (accumulator.prefix?.cumV ?? 0);
+  const baseWeighted = previous ? previous.cumulativeWeightedVolume : (accumulator.prefix?.cumPV ?? 0);
+  const baseMissing = previous ? previous.missingVolumeCount : (accumulator.prefix?.missingVolumeCount ?? 0);
   const missing = bar.volume == null || !Number.isFinite(bar.volume) || bar.volume < 0;
   const volume = missing ? 0 : bar.volume ?? 0;
-  const cumulativeVolume = (previous?.cumulativeVolume ?? 0) + volume;
-  const cumulativeWeightedVolume = (previous?.cumulativeWeightedVolume ?? 0) +
+  const cumulativeVolume = baseVolume + volume;
+  const cumulativeWeightedVolume = baseWeighted +
     ((bar.high + bar.low + bar.close) / 3) * volume;
-  const missingVolumeCount = (previous?.missingVolumeCount ?? 0) + (missing ? 1 : 0);
+  const missingVolumeCount = baseMissing + (missing ? 1 : 0);
   accumulator.points.push({
     dataIndex,
     timestamp: bar.time,
@@ -167,10 +178,12 @@ function appendVwapPoint(
 export function createAnchoredVwapAccumulator(
   points: readonly OverlayPoint[],
   bars: readonly Bar[],
+  prefix?: AnchoredVwapPrefix | null,
 ): AnchoredVwapAccumulator {
   const anchor = points[0]?.timestamp ?? Number.POSITIVE_INFINITY;
   const anchorIndex = firstBarAtOrAfter(bars, anchor);
-  const accumulator: AnchoredVwapAccumulator = { anchor, anchorIndex, points: [] };
+  const activePrefix = prefix && anchorIndex === 0 && bars.length > 0 && anchor < bars[0].time ? prefix : null;
+  const accumulator: AnchoredVwapAccumulator = { anchor, anchorIndex, prefix: activePrefix, points: [] };
   for (let index = anchorIndex; index < bars.length; index += 1) {
     appendVwapPoint(accumulator, bars[index], index);
   }

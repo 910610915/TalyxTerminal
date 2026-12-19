@@ -52,6 +52,7 @@ def render_market_data_source(identifier: str, name: str, *, author: str | None 
                                 "label": "API key",  # i18n: ignore
                                 "type": "string",
                                 "secret": True,
+                                "multiline": False,
                                 "required": False,
                             }
                         ],

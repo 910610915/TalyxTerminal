@@ -97,6 +97,26 @@ function mergeEffective(effective: RunSettings, patch: Record<string, any>): Run
   return next as RunSettings;
 }
 
+export function pruneRunForView(stored: Record<string, any>, view: Pick<RunSettingsView, "applicable"> | null): Record<string, any> {
+  if (!view || !stored || typeof stored !== "object") return stored;
+  const out: Record<string, any> = {...stored};
+  if (out.shorting === "allowed" && !view.applicable.shorting) delete out.shorting;
+  if (out.benchmark && typeof out.benchmark === "object" && out.benchmark.kind && !view.applicable.benchmark.includes(out.benchmark.kind)) {
+    delete out.benchmark;
+  }
+  if (out.exchange && typeof out.exchange === "object") {
+    const allowedEx = new Set(view.applicable.exchange);
+    const ex = Object.fromEntries(Object.entries(out.exchange).filter(([key]) => allowedEx.has(key)));
+    if (Object.keys(ex).length) out.exchange = ex; else delete out.exchange;
+  }
+  if (out.costs && typeof out.costs === "object" && Array.isArray(view.applicable.costs)) {
+    const allowedCosts = new Set([...view.applicable.costs, "slippageBps", "impact", "volumeCapPct"]);
+    const costs = Object.fromEntries(Object.entries(out.costs).filter(([key]) => allowedCosts.has(key)));
+    if (Object.keys(costs).length) out.costs = costs; else delete out.costs;
+  }
+  return out;
+}
+
 export function stored_of(run: Partial<RunSettings>, view: RunSettingsView | null): Record<string, any> {
   if (view === null) return run as Record<string, any>;
   const out: Record<string, any> = {};
@@ -136,6 +156,7 @@ const RUN_FIELD_LABELS: Record<string, string> = {
   "exchange.shortMaintenancePct": t("Short maintenance"),
   "exchange.stopTrigger": t("Stop trigger"),
   "costs.commissionBps": t("Commission"),
+  "costs.commissionPerLot": t("Commission / lot"),
   "costs.feePct": t("Taker fee"),
   "costs.makerPct": t("Maker fee"),
   "costs.halfSpreadBps": t("Half spread"),
@@ -144,6 +165,7 @@ const RUN_FIELD_LABELS: Record<string, string> = {
   "costs.impact": t("Price impact"),
   "costs.volumeCapPct": t("Volume cap"),
   "costs.funding": t("Funding"),
+  "costs.swap": t("Overnight swap"),
   "costs.marginInterestPct": t("Margin interest"),
   "costs.borrowPct": t("Borrow rate"),
 };
@@ -274,9 +296,14 @@ export function StrategyPage({
     finally { setExpanding(null); }
   };
 
-  const workRead = useProjection(runSummary?.state === "completed" &&
-    (runSummary.kind === "single" || runSummary.kind === "notebook_backtest") ? runSummary.id : "",
-    () => sapi.work(runSummary!.id));
+  const workRead = useProjection(
+    runSummary?.state === "completed" && (
+      runSummary.kind === "single"
+      || runSummary.kind === "notebook_backtest"
+      || (runSummary.kind === "walk_forward" && runSummary.reportBuilt !== false)
+    ) ? runSummary.id : "",
+    () => sapi.work(runSummary!.id),
+  );
   const work = workRead.value?.reportBuilt ? workRead.value.work : null;
   useEffect(() => {
     if (summary.error || workRead.error) fail(summary.error ?? workRead.error);
@@ -316,11 +343,13 @@ export function StrategyPage({
   useEffect(() => { if (!draft.dirty) setStoredRun(detail.settings.run ?? {}); }, [detail, draft]);
   const settingsView = useMemo<RunSettingsView | null>(() => {
     const view = defaults.value?.strategy;
-    return view ? {...view, objectId: detail.id, stored: storedRun, effective: mergeEffective(view.defaults, storedRun)} : null;
+    if (!view) return null;
+    const pruned = pruneRunForView(storedRun, view);
+    return {...view, objectId: detail.id, stored: pruned, effective: mergeEffective(view.defaults, pruned)};
   }, [detail.id, defaults.value, storedRun]);
 
   const editRun = (patch: Record<string, unknown>) => {
-    const next = mergeRun(storedRun, patch);
+    const next = pruneRunForView(mergeRun(storedRun, patch), defaults.value?.strategy ?? null);
     setStoredRun(next);
     draft.change({run: runPatch(detail.settings.run ?? {}, next)});
   };
@@ -489,8 +518,14 @@ export function StrategyPage({
 
   // ── Results + On-demand Analyses (by_year, strategy_cost_sensitivity, monte_carlo, lookahead) ──
   const [checkingLookaheadId, setCheckingLookaheadId] = useState<string | null>(null);
+  const wfHasFullReport = Boolean(
+    selected?.kind === "walk_forward" && selected.state === "completed" && work !== null,
+  );
   const canReadResults = selected !== null && selected.state === "completed" && (
-    selected.kind === "single" || selected.kind === "notebook_backtest" || preview !== null
+    selected.kind === "single"
+    || selected.kind === "notebook_backtest"
+    || wfHasFullReport
+    || preview !== null
   );
   const activeCompare = selected && usable(selected) ? compareRow : null;
   const analysisKey = pageView === "results" && canReadResults && selected
@@ -618,10 +653,14 @@ export function StrategyPage({
     : [];
 
   // ── Work detail tabs ──
-  const workTabs = single
+  const baseWorkTabs = single
     ? [{id: "trades", label: t("Trades")}, {id: "log", label: t("Log")}]
     : [{id: "trades", label: t("Trades")}, {id: "rebalances", label: t("Rebalances")}, {id: "contributions", label: t("Contributors")}, {id: "log", label: t("Log")}];
-  const activeWorkTab = workTabs.some(item => item.id === state.tab) ? state.tab! : "trades";
+  const workTabs = wfHasFullReport
+    ? [{id: "walk", label: t("Walk-forward")}, ...baseWorkTabs]
+    : baseWorkTabs;
+  const defaultWorkTab = wfHasFullReport ? "walk" : "trades";
+  const activeWorkTab = workTabs.some(item => item.id === state.tab) ? state.tab! : defaultWorkTab;
 
   // ── Overflow menu & FirstRun lines ──
   const blocked = !codeDirty && detail.errors.length > 0 ? t("Fix the code error shown next to the settings first") : null;
@@ -844,7 +883,14 @@ export function StrategyPage({
                 <NoResultsYet lines={firstLines} toWork={() => switchView("work")} />
               ) : selected && validationPane && (!canReadResults || choosing === selected.id) ? (
                 <div className="qx-work-scroll">
-                  <div className="qx-work-head"><b>#{selected.number}</b>{when(selected.createdAt)}</div>
+                  <div className="qx-work-head">
+                    {canReadResults && choosing === selected.id && (
+                      <TxButton size="sm" variant="quiet" onClick={() => setChoosing(null)}>
+                        <TxIcon name="arrow-left" />{t("Results")}
+                      </TxButton>
+                    )}
+                    <b>#{selected.number}</b>{when(selected.createdAt)}
+                  </div>
                   {validationPane}
                 </div>
               ) : selected && !canReadResults ? (
@@ -874,6 +920,7 @@ export function StrategyPage({
                       }))}
                     />
                     {run.kind === "sweep" && <TxButton size="sm" variant="quiet" onClick={() => setChoosing(run.id)} title={chosenParams || t("Combinations")}><span className="qw-cell-name">{chosenParams || t("Combinations")}</span><TxIcon name="chevron-down" /></TxButton>}
+                    {run.kind === "walk_forward" && <TxButton size="sm" variant="quiet" onClick={() => setChoosing(run.id)}>{t("Windows")}</TxButton>}
                     </>
                   }
                   onStar={() => void sapi.annotate(run.id, {starred: !run.starred}).then(() => loadRuns(), fail)}
@@ -953,7 +1000,7 @@ export function StrategyPage({
                         />
                       )}
                     </>
-                  ) : (selected.kind === "sweep" || selected.kind === "walk_forward") && !inspecting ? (
+                  ) : (selected.kind === "sweep" || (selected.kind === "walk_forward" && !wfHasFullReport)) && !inspecting ? (
                     validationPane
                   ) : isActive(selected) ? (
                     <div className="fx-empty" role="status">
@@ -1038,6 +1085,7 @@ export function StrategyPage({
                           />
                         </div>
                         <div className="qx-detail-body">
+                          {activeWorkTab === "walk" && wfHasFullReport && validationPane}
                           {activeWorkTab === "trades" && (
                             <TradesTable
                               key={`${selected.id}:${activeWorkCell ?? "single"}:${selected.state}`}
@@ -1046,6 +1094,7 @@ export function StrategyPage({
                               cell={activeWorkCell}
                               currency={activeWork.currency}
                               multi={!single}
+                              projection={activeWork.reportProjection}
                               picked={pickedTrade?.id ?? null}
                               onPick={pickTrade}
                               during={drawdownSpan}
@@ -1186,7 +1235,7 @@ export function StrategyPage({
       }
     >
       <div className="qx-publish-form">
-        <p className="qx-muted">{t("Creates an immutable strategy_returns snapshot version in the global library from run #{number}.", { number: selected?.number ?? "" })}</p>
+        <p className="qx-muted">{t("Creates an immutable strategy returns snapshot version in the global library from run #{number}.", { number: selected?.number ?? "" })}</p>
         <p>{[chosenParams, universeText(run?.settings.data ?? {}, null),
           run?.settings.data.since, run?.dataTo].filter(Boolean).join(" · ")}</p>
         <div className="qx-data-grid">

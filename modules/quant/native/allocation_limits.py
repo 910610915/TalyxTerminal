@@ -12,7 +12,7 @@ from .allocation_holdings import groups_of
 from .i18n import t
 
 EPS = 1e-6
-PER_YEAR = {"weekly": 52, "monthly": 12, "quarterly": 4, "yearly": 1}
+PER_YEAR = {"daily": 252, "weekly": 52, "monthly": 12, "quarterly": 4, "yearly": 1}
 
 
 class SettingsError(ValueError):
@@ -45,7 +45,7 @@ def _to_float(val: Any, field_name: str) -> float:
 
 DEFAULTS = O.SPEC["defaults"]
 SHARED = {"currency", "pool", "costs", "lookback", "frequency", "align", "benchmark",
-          "risk_free", "risk_free_pct", "capital"}
+          "risk_free", "risk_free_pct", "capital", "net"}
 LIMITS = {"long_cap", "short_cap", "net", "max_weight", "min_weight", "max_turnover", "group_limits"}
 METHOD_FIELDS = {
     "assetBounds": ("min_weight", "max_weight"), "groupBounds": ("group_limits",),
@@ -192,8 +192,9 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
             raise SettingsError("long_cap must be non-negative.", ["long_cap"])
 
     net = _to_float(out["net"], "net") if _is_set(out.get("net")) else 100.0
-    if abs(net - 100.0) > 1e-9 and not caps["net"]:
-        raise SettingsError(f"Objective '{objective}' does not support custom net exposure.", ["net"])
+    if not caps["net"]:
+        if net < -EPS or net > 100.0 + EPS:
+            raise SettingsError(f"Objective '{objective}' only supports net exposure between 0% and 100% (remainder held in cash).", ["net"])
 
     # 5. max_turnover capability + budget == 0 guard for homogeneous objectives.
     max_to_key = (
@@ -362,11 +363,20 @@ def check_feasible(settings, assets):
 
 
 def check_target(weights: pd.Series, settings, active, previous=None):
-    """Verify solver and code output after reinserting locked and liquidated names."""
+    """Verify solver and code output after reinserting locked and liquidated names.
+
+    Holding cash is allowed: ``sum(w) <= net`` (with ``short_cap == 0`` requiring ``sum(w) >= 0``;
+    with ``short_cap > 0`` requiring ``sum(w) >= -short_cap``).
+    """
     if not np.isfinite(weights).all():
         raise ValueError(t("Allocation returned non-finite weights."))
     net = (float(settings["net"]) if _is_set(settings.get("net")) else 100.0) / 100
-    if abs(weights.sum() - net) > EPS:
+    short_cap_val = (float(settings["short_cap"]) if _is_set(settings.get("short_cap")) else 0.0) / 100
+    w_sum = float(weights.sum())
+    if w_sum > net + EPS:
+        _infeasible("net")
+    min_allowed_net = -short_cap_val if short_cap_val > EPS else min(0.0, net)
+    if w_sum < min_allowed_net - EPS:
         _infeasible("net")
     for field, sign in (("long_cap", 1), ("short_cap", -1)):
         default_cap = 100.0 if sign == 1 else 0.0
@@ -391,19 +401,29 @@ def check_target(weights: pd.Series, settings, active, previous=None):
 
 
 def residual_limits(settings, locked: pd.Series):
-    """Subtract the fixed book. Unit-budget solvers operate on fractions of the remaining net."""
-    if locked.empty:
+    """Subtract the fixed book and handle cash holding (net < 100%).
+
+    Unit-budget solvers operate on fractions of the remaining net and are scaled proportionally,
+    leaving ``1 - net/100`` in cash.
+    """
+    net_raw = float(settings["net"]) if _is_set(settings.get("net")) else 100.0
+    custom = O.SPEC["methods"][settings["objective"]]["net"]
+    if locked.empty and (custom or abs(net_raw - 100.0) <= 1e-9):
         return settings, 1.0
     out = dict(settings)
-    long = (float(out["long_cap"]) if _is_set(out.get("long_cap")) else 100.0) - 100 * locked.clip(lower=0).sum()
-    short = (float(out["short_cap"]) if _is_set(out.get("short_cap")) else 0.0) + 100 * locked.clip(upper=0).sum()
-    net = (float(out["net"]) if _is_set(out.get("net")) else 100.0) - 100 * locked.sum()
+    locked_long = 100.0 * float(locked.clip(lower=0).sum()) if not locked.empty else 0.0
+    locked_short = 100.0 * float((-locked.clip(upper=0)).sum()) if not locked.empty else 0.0
+    locked_net = 100.0 * float(locked.sum()) if not locked.empty else 0.0
+    long = (float(out["long_cap"]) if _is_set(out.get("long_cap")) else 100.0) - locked_long
+    short = (float(out["short_cap"]) if _is_set(out.get("short_cap")) else 0.0) - locked_short
+    net = net_raw - locked_net
     if min(long, short) < -EPS:
         _infeasible("locked")
-    custom = O.SPEC["methods"][out["objective"]]["net"]
-    scale = 1.0 if custom else net / 100
-    if scale <= EPS:
+    scale = 1.0 if custom else net / 100.0
+    if not custom and scale < -EPS:
         _infeasible("net")
+    if not custom and scale <= EPS:
+        return out, 0.0
     if custom:
         out.update(net=net, long_cap=max(0.0, long), short_cap=max(0.0, short))
     else:
@@ -415,7 +435,7 @@ def residual_limits(settings, locked: pd.Series):
     groups = groups_of(out)
     rows = []
     for row in out.get("group_limits") or []:
-        used = 100 * sum(w for a, w in locked.items() if groups.get(a) == row["group"])
+        used = 100.0 * sum(float(w) for a, w in locked.items() if groups.get(a) == row["group"]) if not locked.empty else 0.0
         rows.append({**row, **{k: (float(row[k]) - used) / scale for k in ("min", "max") if _is_set(row.get(k))}})
     out["group_limits"] = rows
     return out, scale

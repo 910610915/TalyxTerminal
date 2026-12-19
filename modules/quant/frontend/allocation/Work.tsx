@@ -14,6 +14,7 @@ import { ThisPeriod } from "./ThisPeriod";
 import {
   allocationNotices,
   assetLabel,
+  cashRateLabel,
   covariancePeriod,
   buildPortfolioEquityFigure,
   buildWeightEvolutionFigure, flatWeightLabel,
@@ -151,7 +152,7 @@ export function AllocationWork({
   const activePeriodMeta = weightsSec?.periods.find(p => p.date === effectiveDate) ?? null;
   const activeRows: ThisPeriodRow[] = useMemo(() => {
     if (!weightsSec || !effectiveDate) return [];
-    const byAsset = new Map(pool.map(row => [row.versionId ?? row.ticker, row.group]));
+    const byAsset = new Map(pool.map(row => [row.versionId ?? row.strategyObjectId ?? row.ticker, row.group]));
     const latest = new Map(weightsSec.thisPeriod.map(row => [row.asset, row]));
     return Object.entries(weightsSec.weights[effectiveDate]).map(([asset, weight]) => ({
       asset, label: assetLabel(pool, asset), weight,
@@ -193,6 +194,11 @@ export function AllocationWork({
             {unionAnn && Math.abs(unionAnn - 252) > 1 && (
               <span className="fx-t3">
                 {t("Union calendar annualization: {days} d/yr", { days: Math.round(unionAnn) })}
+              </span>
+            )}
+            {metrics.cashWeight != null && Math.abs(metrics.cashWeight) > 1e-4 && (
+              <span className="fx-t3">
+                {t("Cash")}: <b className="fx-num">{pct(metrics.cashWeight, 1)}</b> ({cashRateLabel(metrics.cashRateBasis)})
               </span>
             )}
             {lhText && (
@@ -267,6 +273,7 @@ export function AllocationWork({
           capital={capital}
           currency={currency}
           costs={costs}
+          cashRateBasis={metrics?.cashRateBasis}
           onClearPicked={() => onPickDate(null)}
         />
       )}

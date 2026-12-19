@@ -43,6 +43,11 @@ from .types import (
 DAY_NS = 86_400_000_000_000
 
 
+def _norm_ccy(code: str | None) -> str:
+    c = str(code or "").strip().upper()
+    return "USD" if c in ("USDT", "USDC", "BUSD") else c
+
+
 class ClockEngine:
     """Market-agnostic 4-phase deterministic bar-level backtest engine."""
 
@@ -60,41 +65,61 @@ class ClockEngine:
         if not data.specs:
             raise ValueError("MarketData must contain at least one instrument.")
 
-        # Validate single-market / single-currency v1 boundary (E3)
-        markets = {s.market for s in data.specs}
-        if len(markets) > 1:
-            raise ValueError(
-                f"Single-strategy multi-symbol runs must share one market; got {sorted(markets)}. "
-                "Use Allocation for cross-market portfolios."
-            )
-        currencies = {s.currency.upper() for s in data.specs}
-        if len(currencies) > 1:
-            raise ValueError(
-                f"Single-strategy multi-symbol runs must share one currency; got {sorted(currencies)}. "
-                "Use Allocation for multi-currency portfolios."
-            )
-        self.rules: MarketRules = rules if rules is not None else rules_for_market(data.specs[0].market)
-        acct_ccy = self.config.currency.upper()
-        if next(iter(currencies)) != acct_ccy:
-            if self.rules.strict_quote_currency:
-                raise ValueError(
-                    f"Instrument quote currency ({next(iter(currencies))}) must match account currency ({acct_ccy})."
-                )
-            self.config.currency = next(iter(currencies))
+        # Per-symbol MarketRules & CapitalModel dispatch (multi-market & multi-currency support)
+        self.rules_by_sym: list[MarketRules] = [
+            rules if rules is not None else rules_for_market(s.market)
+            for s in data.specs
+        ]
+        self.rules: MarketRules = self.rules_by_sym[0]
 
-        first_spec = data.specs[0]
-        self.capital_model: str = self.rules.capital_model(
-            first_spec,
-            shorting=self.config.shorting,
-            leverage=max(s.leverage for s in data.specs),
+        raw_currencies = {s.currency.upper() for s in data.specs}
+        norm_currencies = {_norm_ccy(c) for c in raw_currencies}
+        acct_ccy = self.config.currency.upper()
+        norm_acct = _norm_ccy(acct_ccy)
+        if data.fx_rates is None:
+            if len(norm_currencies) > 1:
+                raise ValueError(
+                    f"Multi-currency strategy requires causal fx_rates in MarketData; got currencies {sorted(raw_currencies)}."
+                )
+            only_norm = next(iter(norm_currencies))
+            if only_norm != norm_acct:
+                only_raw = next(iter(raw_currencies))
+                if any(r.strict_quote_currency for r in self.rules_by_sym):
+                    raise ValueError(
+                        f"Instrument quote currency ({only_raw}) must match account currency ({acct_ccy})."
+                    )
+                self.config.currency = only_raw
+            else:
+                self.config.currency = acct_ccy
+        else:
+            self.config.currency = acct_ccy
+
+        self.capital_models: list[str] = [
+            self.rules_by_sym[i].capital_model(
+                spec,
+                shorting=self.config.shorting,
+                leverage=spec.leverage,
+            )
+            for i, spec in enumerate(data.specs)
+        ]
+        self.capital_model: str = self.capital_models[0]
+        self._is_uniform_capital_model: bool = len(set(self.capital_models)) == 1
+        self._is_uniform_rules: bool = len({type(r) for r in self.rules_by_sym}) == 1
+        self._has_fx: bool = data.fx_rates is not None
+        self._has_tax_fx: bool = data.tax_fx_rates is not None
+        self._has_margin_fx: bool = data.margin_fx_rates is not None
+        self._is_multi_calendar: bool = (data.bar_open_times_ns is not None) or (
+            len({(s.calendar_id, s.timezone, s.day_start) for s in data.specs}) > 1
         )
 
-        # Ledger state (multi-currency dict seam preserved for E3 future upgrade)
+        # Ledger state (single base-currency cash pool with causal FX conversion)
         self.cash: float = float(self.config.initial_capital)
         self.cash_by_ccy: dict[str, float] = {self.config.currency: self.cash}
         self.bankrupt: bool = False
         self.bankruptcy_deficit: float = 0.0
         self.bankrupt_bar: int | None = None
+        self.pending_liquidation_syms: set[int] = set()
+        self._warmup_mode: bool = False
 
         # Positions keyed by (symbol_idx, position_side) — seam for future hedge mode;
         # flat list _net_positions provides O(1) hot-path indexing without tuple allocation.
@@ -104,12 +129,24 @@ class ClockEngine:
         self.positions: dict[tuple[int, int], Position] = {
             (s, PositionSide.NET): pos for s, pos in enumerate(self._net_positions)
         }
-        self._has_funding: bool = any(bool(ev) for ev in data.funding_events) and self.rules.supports_funding and self.config.funding_enabled
+        self._has_funding: bool = (
+            any(bool(ev) for ev in data.funding_events)
+            and any(r.supports_funding for r in self.rules_by_sym)
+            and self.config.funding_enabled
+        )
+        self._has_swap: bool = (
+            any(spec.market == "MT5_CFD" and spec.cfd_swap_mode != 0 and spec.cfd_swap_enabled for spec in data.specs)
+            and self.config.swap_enabled
+        )
+        self._has_t_plus_1: bool = any(r.is_t_plus_1 for r in self.rules_by_sym)
         self._has_ca: bool = any(bool(acts) for acts in data.corporate_actions)
         self._has_delistings: bool = any(spec.delisted_at_ns is not None for spec in data.specs)
-        self._liquidation_possible: bool = self.config.liquidation_enabled and self.capital_model != CapitalModel.CASH
-        self._needs_interest_close: bool = (
-            self.rules.has_session_close_hook and self.capital_model == CapitalModel.STOCK_MARGIN
+        self._liquidation_possible: bool = self.config.liquidation_enabled and any(
+            cm != CapitalModel.CASH for cm in self.capital_models
+        )
+        self._needs_interest_close: bool = any(
+            r.has_session_close_hook and cm == CapitalModel.STOCK_MARGIN
+            for r, cm in zip(self.rules_by_sym, self.capital_models, strict=True)
         )
         self._day_iso_cache: dict[int, str] = {}
         self._n_syms: int = data._n_symbols
@@ -119,6 +156,24 @@ class ClockEngine:
             if self._has_funding
             else (1 << 62)
         )
+
+        # Precompute per-symbol session-end flags for staggered calendars
+        n_bars_init = data.n_bars
+        n_syms_init = data.n_symbols
+        if n_bars_init > 0 and n_syms_init > 0:
+            sym_se = np.zeros((n_bars_init, n_syms_init), dtype=np.bool_)
+            for s in range(n_syms_init):
+                valid_idx = np.flatnonzero(data.valid[:, s])
+                if len(valid_idx) > 0:
+                    sids = data.session_ids[valid_idx, s]
+                    change = np.ones(len(valid_idx), dtype=np.bool_)
+                    change[:-1] = sids[1:] != sids[:-1]
+                    sym_se[valid_idx[change], s] = True
+                elif not self._is_multi_calendar:
+                    sym_se[:, s] = data.session_ends
+            self._sym_session_ends = sym_se
+        else:
+            self._sym_session_ends = np.zeros((n_bars_init, n_syms_init), dtype=np.bool_)
 
         # Order books & short-circuit flags (E5)
         self.open_orders: list[Order] = []
@@ -150,10 +205,16 @@ class ClockEngine:
         self.total_spread: float = 0.0
         self.total_impact: float = 0.0
         self.total_funding: float = 0.0
+        self.total_swap: float = 0.0
         self.total_borrow: float = 0.0
+        self.total_margin_interest: float = 0.0
         self.total_traded_notional: float = 0.0
         self.closed_pnls: list[float] = []
-        self._use_mark = self.rules.supports_funding and data.mark_open is not None
+        self._use_mark_by_sym: list[bool] = [
+            r.supports_funding and data.mark_open is not None for r in self.rules_by_sym
+        ]
+        self._use_mark = any(self._use_mark_by_sym)
+        self._all_use_mark = bool(self._use_mark_by_sym) and all(self._use_mark_by_sym)
         self._volume_caps = any(sp.volume_cap_pct for sp in data.specs)
         self._volume_used: dict[int, float] = {}
         self._note: dict[int, tuple[str, float, float]] = {}
@@ -163,6 +224,15 @@ class ClockEngine:
         self._event_prices = None
         self.capture_bar = -1
         self.order_snapshot = None
+        self._margin_interest_charged_bar: int = -1
+
+        # Bar-level intraday risk peak trackers
+        self._peak_bar_equity: float = float(self.config.initial_capital)
+        self._intraday_max_dd: float = 0.0
+        self._intraday_peak_gross: float = 0.0
+        self._intraday_peak_net_abs: float = 0.0
+        self._intraday_peak_margin: float = 0.0
+        self._intraday_peak_maint_margin: float = 0.0
 
         # Reusable scratch arrays & bar views (zero per-bar allocs!)
         self.current_bar: int = -1
@@ -171,7 +241,12 @@ class ClockEngine:
         self._bar_views = [BarView(s, spec.symbol, spec.instrument_id) for s, spec in enumerate(data.specs)]
         self._bars_slice = BarsSlice(self._bar_views, data)
 
-        # Strategy callback presence cache (handles __slots__ classes and skips q.Strategy base no-ops)
+        self._bind_strategy_callbacks(strategy)
+        self.ctx = StrategyContext(self, self.config.params)
+
+    def _bind_strategy_callbacks(self, strategy: Any) -> None:
+        self.strategy = strategy
+
         def _is_active_cb(fn: Any) -> bool:
             if not callable(fn):
                 return False
@@ -197,7 +272,148 @@ class ClockEngine:
         self._has_on_order_rejected = _has_cb("on_order_rejected")
         self._has_on_corporate_action = _has_cb("on_corporate_action")
 
-        self.ctx = StrategyContext(self, self.config.params)
+    # ── Per-symbol dispatch & causal FX helpers ───────────────────────────────
+
+    def rules_for(self, sym_idx: int) -> MarketRules:
+        return self.rules_by_sym[sym_idx]
+
+    def capital_model_for(self, sym_idx: int) -> str:
+        return self.capital_models[sym_idx]
+
+    def fx_rate_at(self, bar_idx: int, sym_idx: int) -> float:
+        """Causal FX multiplier converting instrument ``sym_idx`` currency -> account base currency."""
+        if not self._has_fx:
+            return 1.0
+        fx = self.data.fx_rates
+        if 0 <= bar_idx < self.data.n_bars:
+            val = float(fx[bar_idx, sym_idx])
+            if math.isfinite(val) and val > 0.0:
+                return val
+        pos = self._net_positions[sym_idx]
+        if pos.last_valid_fx > 0.0 and math.isfinite(pos.last_valid_fx):
+            return pos.last_valid_fx
+        return 1.0
+
+    def tax_fx_rate_at(self, bar_idx: int, sym_idx: int) -> float:
+        """Causal FX multiplier converting stamp-duty/tax currency -> account base currency."""
+        if self._has_tax_fx and 0 <= bar_idx < self.data.n_bars:
+            val = float(self.data.tax_fx_rates[bar_idx, sym_idx])
+            if math.isfinite(val) and val > 0.0:
+                return val
+        return self.fx_rate_at(bar_idx, sym_idx)
+
+    def margin_fx_rate_at(self, bar_idx: int, sym_idx: int, price: float = 0.0) -> float:
+        """Causal FX multiplier converting MT5 CFD margin currency -> account base currency."""
+        spec = self.data.specs[sym_idx]
+        m_ccy = _norm_ccy(spec.cfd_currency_margin)
+        if not m_ccy:
+            return self.fx_rate_at(bar_idx, sym_idx)
+        if m_ccy == _norm_ccy(self.config.currency):
+            return 1.0
+        if self._has_margin_fx and 0 <= bar_idx < self.data.n_bars:
+            val = float(self.data.margin_fx_rates[bar_idx, sym_idx])
+            if math.isfinite(val) and val > 0.0:
+                return val
+        if spec.cfd_currency_base and m_ccy == _norm_ccy(spec.cfd_currency_base) and math.isfinite(price) and price > 0.0:
+            return price * self.fx_rate_at(bar_idx, sym_idx)
+        return self.fx_rate_at(bar_idx, sym_idx)
+
+    def deposit_fx_rate_at(self, bar_idx: int, sym_idx: int, price: float = 0.0) -> float | None:
+        """Causal FX multiplier converting MT5 CFD deposit currency (tickValueCurrency) -> account base currency."""
+        spec = self.data.specs[sym_idx]
+        tv_ccy = _norm_ccy(spec.cfd_tick_value_currency)
+        acct_ccy = _norm_ccy(self.config.currency)
+        if not tv_ccy or not acct_ccy or tv_ccy == acct_ccy:
+            return 1.0
+        if tv_ccy == _norm_ccy(spec.currency):
+            return self.fx_rate_at(bar_idx, sym_idx)
+        if (
+            self._has_margin_fx
+            and spec.cfd_currency_margin
+            and tv_ccy == _norm_ccy(spec.cfd_currency_margin)
+            and 0 <= bar_idx < self.data.n_bars
+        ):
+            val = float(self.data.margin_fx_rates[bar_idx, sym_idx])
+            if math.isfinite(val) and val > 0.0:
+                return val
+        if spec.cfd_currency_base and tv_ccy == _norm_ccy(spec.cfd_currency_base) and math.isfinite(price) and price > 0.0:
+            return price * self.fx_rate_at(bar_idx, sym_idx)
+        if 0 <= bar_idx < self.data.n_bars:
+            if self._has_fx:
+                for other_s, other_spec in enumerate(self.data.specs):
+                    if other_s != sym_idx and _norm_ccy(other_spec.currency) == tv_ccy:
+                        val = float(self.data.fx_rates[bar_idx, other_s])
+                        if math.isfinite(val) and val > 0.0:
+                            return val
+            if self._has_margin_fx:
+                for other_s, other_spec in enumerate(self.data.specs):
+                    if (
+                        other_s != sym_idx
+                        and other_spec.cfd_currency_margin
+                        and _norm_ccy(other_spec.cfd_currency_margin) == tv_ccy
+                    ):
+                        val = float(self.data.margin_fx_rates[bar_idx, other_s])
+                        if math.isfinite(val) and val > 0.0:
+                            return val
+            if self._has_tax_fx:
+                for other_s, other_spec in enumerate(self.data.specs):
+                    if (
+                        other_s != sym_idx
+                        and other_spec.tax_currency
+                        and _norm_ccy(other_spec.tax_currency) == tv_ccy
+                    ):
+                        val = float(self.data.tax_fx_rates[bar_idx, other_s])
+                        if math.isfinite(val) and val > 0.0:
+                            return val
+        return None
+
+    def _mark_row(self, mark_row: np.ndarray | None, raw_row: np.ndarray) -> np.ndarray:
+        """Blend per-symbol mark prices for perpetuals with raw prices for non-perpetual symbols."""
+        if not self._use_mark or mark_row is None:
+            return raw_row
+        if self._all_use_mark:
+            return mark_row
+        out = raw_row.copy()
+        for s, use_m in enumerate(self._use_mark_by_sym):
+            if use_m:
+                out[s] = mark_row[s]
+        return out
+
+    def portfolio_maintenance_margin(self, prices: Any) -> float:
+        """Total portfolio maintenance margin in account currency dispatched per symbol."""
+        if not self.has_positions:
+            return 0.0
+        total = 0.0
+        bar_idx = self.current_bar
+        net_pos = self._net_positions
+        for s in self._active_pos_syms:
+            pos = net_pos[s]
+            if pos.qty == 0.0:
+                continue
+            px = float(prices[s]) if (isinstance(prices, dict) and s in prices) or not isinstance(prices, dict) else pos.last_valid_price
+            if not math.isfinite(px) or px <= 0.0:
+                px = pos.last_valid_price
+            fx = self.fx_rate_at(bar_idx, s)
+            total += self.rules_by_sym[s].position_maintenance_margin(self, s, pos, px, fx)
+        return total
+
+    def portfolio_initial_margin(self, prices: Any) -> float:
+        """Total portfolio initial margin in account currency dispatched per symbol."""
+        if not self.has_positions:
+            return 0.0
+        total = 0.0
+        bar_idx = self.current_bar
+        net_pos = self._net_positions
+        for s in self._active_pos_syms:
+            pos = net_pos[s]
+            if pos.qty == 0.0:
+                continue
+            px = float(prices[s]) if (isinstance(prices, dict) and s in prices) or not isinstance(prices, dict) else pos.last_valid_price
+            if not math.isfinite(px) or px <= 0.0:
+                px = pos.last_valid_price
+            fx = self.fx_rate_at(bar_idx, s)
+            total += self.rules_by_sym[s].position_initial_margin(self, s, pos, px, fx)
+        return total
 
     # ── Ledger & equity helpers ───────────────────────────────────────────────
 
@@ -213,75 +429,52 @@ class ClockEngine:
         return total
 
     def portfolio_equity_row(self, price_row: np.ndarray, valid_row: np.ndarray) -> float:
-        """Fast O(|held|) mark-to-market equity directly from a bar's price row."""
+        """Fast O(|held|) mark-to-market equity in account base currency dispatched per symbol."""
         if not self.has_positions:
             return self.cash
-        cm = self.capital_model
         specs = self.data.specs
         net_pos = self._net_positions
         all_valid = self.data.all_valid
-
-        if cm == CapitalModel.MARGIN_WALLET:
-            upnl = 0.0
-            for s in self._active_pos_syms:
-                pos = net_pos[s]
-                px = float(price_row[s]) if (all_valid or valid_row[s]) else pos.last_valid_price
-                upnl += pos.qty * specs[s].contract_multiplier * (px - pos.avg_entry_price)
-            return self.cash + upnl
-
-        if cm == CapitalModel.STOCK_MARGIN:
-            eq = self.cash
-            for s in self._active_pos_syms:
-                pos = net_pos[s]
-                px = float(price_row[s]) if (all_valid or valid_row[s]) else pos.last_valid_price
-                eq += pos.locked_short_proceeds + pos.qty * specs[s].contract_multiplier * px
-            return eq
-
-        # CapitalModel.CASH
-        mv = 0.0
+        bar_idx = self.current_bar
+        cms = self.capital_models
+        eq = self.cash
         for s in self._active_pos_syms:
             pos = net_pos[s]
             px = float(price_row[s]) if (all_valid or valid_row[s]) else pos.last_valid_price
-            mv += pos.qty * specs[s].contract_multiplier * px
-        return self.cash + mv
+            fx = self.fx_rate_at(bar_idx, s)
+            cm = cms[s]
+            if cm == CapitalModel.MARGIN_WALLET:
+                eq += pos.qty * specs[s].contract_multiplier * (px - pos.avg_entry_price) * fx
+            elif cm == CapitalModel.STOCK_MARGIN:
+                eq += pos.locked_short_proceeds + pos.qty * specs[s].contract_multiplier * px * fx
+            else:
+                eq += pos.qty * specs[s].contract_multiplier * px * fx
+        return eq
 
-    def portfolio_equity_at(self, prices: np.ndarray) -> float:
-        """Compute mark-to-market equity across all open positions under the active capital model."""
+    def portfolio_equity_at(self, prices: Any) -> float:
+        """Compute mark-to-market equity across all open positions in account base currency."""
         if not self.has_positions:
             return self.cash
-        cm = self.capital_model
         specs = self.data.specs
         net_pos = self._net_positions
-
-        if cm == CapitalModel.MARGIN_WALLET:
-            upnl = 0.0
-            for s in self._active_pos_syms:
-                pos = net_pos[s]
-                px = float(prices[s])
-                if not math.isfinite(px) or px <= 0.0:
-                    px = pos.last_valid_price
-                upnl += pos.qty * specs[s].contract_multiplier * (px - pos.avg_entry_price)
-            return self.cash + upnl
-
-        if cm == CapitalModel.STOCK_MARGIN:
-            eq = self.cash
-            for s in self._active_pos_syms:
-                pos = net_pos[s]
-                px = float(prices[s])
-                if not math.isfinite(px) or px <= 0.0:
-                    px = pos.last_valid_price
-                eq += pos.locked_short_proceeds + pos.qty * specs[s].contract_multiplier * px
-            return eq
-
-        # CapitalModel.CASH
-        mv = 0.0
+        bar_idx = self.current_bar
+        cms = self.capital_models
+        eq = self.cash
+        is_dict = isinstance(prices, dict)
         for s in self._active_pos_syms:
             pos = net_pos[s]
-            px = float(prices[s])
+            px = float(prices[s]) if (not is_dict or s in prices) else pos.last_valid_price
             if not math.isfinite(px) or px <= 0.0:
                 px = pos.last_valid_price
-            mv += pos.qty * specs[s].contract_multiplier * px
-        return self.cash + mv
+            fx = self.fx_rate_at(bar_idx, s)
+            cm = cms[s]
+            if cm == CapitalModel.MARGIN_WALLET:
+                eq += pos.qty * specs[s].contract_multiplier * (px - pos.avg_entry_price) * fx
+            elif cm == CapitalModel.STOCK_MARGIN:
+                eq += pos.locked_short_proceeds + pos.qty * specs[s].contract_multiplier * px * fx
+            else:
+                eq += pos.qty * specs[s].contract_multiplier * px * fx
+        return eq
 
     def current_equity(self) -> float:
         if self.bankrupt:
@@ -301,8 +494,17 @@ class ClockEngine:
         return float(self._event_prices[s])
 
     def eligible(self, order: Order, bar: int) -> bool:
-        return (bar >= order.active_bar and
-                (order.parent_id != 0 or order.created_time_ns <= self.data.open_times_ns[bar]))
+        if bar < order.active_bar:
+            return False
+        if order.parent_id != 0:
+            return True
+        s = order.symbol_idx
+        bar_open = (
+            int(self.data.bar_open_times_ns[bar, s])
+            if self.data.bar_open_times_ns is not None
+            else int(self.data.open_times_ns[bar])
+        )
+        return order.created_time_ns <= bar_open
 
 
     def _day_iso(self, session_ord: int) -> str:
@@ -357,9 +559,12 @@ class ClockEngine:
         is_liquidation: bool = False,
         allow_same_bar_phase2: bool = False,
     ) -> Order | None:
+        if self._warmup_mode:
+            return None
         if self.bankrupt and not is_liquidation:
             return None
         spec = self.data.specs[symbol_idx]
+        rules = self.rules_by_sym[symbol_idx]
         pos = self.positions[(symbol_idx, position_side)]
 
         if self.data.membership is not None and not is_liquidation and not is_delisting_exit:
@@ -381,7 +586,7 @@ class ClockEngine:
 
         # Automatic lot-size floor rounding (E4: odd-lot allowed ONLY on full close; < 1 lot skipped & logged)
         if not is_liquidation and not is_delisting_exit:
-            rounded_qty, skip_reason = self.rules.round_qty(
+            rounded_qty, skip_reason = rules.round_qty(
                 spec,
                 qty,
                 is_full_close=is_full_close,
@@ -514,18 +719,20 @@ class ClockEngine:
     def _fees(self, order, qty, price, day, is_maker, *, commit=False):
         # One contract note per order and trading day. Partial fills pay only
         # the incremental rounded duty, not a fresh minimum at every match.
-        spec = self.data.specs[order.symbol_idx]
+        s = order.symbol_idx
+        spec = self.data.specs[s]
+        rules = self.rules_by_sym[s]
         multiple = self.config.cost_multiple
-        fee, tax = self.rules.commission_and_tax(spec, order.side, qty, price, day,
-                                                 is_maker=is_maker, cost_multiple=multiple)
-        if self.rules.tax_rounding(spec, day):
+        fee, tax = rules.commission_and_tax(spec, order.side, qty, price, day,
+                                            is_maker=is_maker, cost_multiple=multiple)
+        if rules.tax_rounding(spec, day):
             previous = self._note.get(order.order_id)
             value = price * qty * spec.contract_multiplier
             prior = 0.0
             if previous and previous[0] == day:
                 value += previous[1]
                 prior = previous[2]
-                _, tax = self.rules.commission_and_tax(
+                _, tax = rules.commission_and_tax(
                     spec, order.side, 1.0, value / spec.contract_multiplier, day,
                     is_maker=is_maker, cost_multiple=multiple,
                 )
@@ -548,6 +755,7 @@ class ClockEngine:
     ) -> bool:
         s = order.symbol_idx
         spec = self.data.specs[s]
+        rules = self.rules_by_sym[s]
         pos = self.positions[(s, order.position_side)]
         qty = order.remaining_qty
         if self.bankrupt or qty <= 0.0:
@@ -575,10 +783,9 @@ class ClockEngine:
 
         # T+1 sellable_qty gate (blocks same-day sell AND same-day Bracket stop-loss on A-shares!)
         if order.side == OrderSide.SELL and pos.qty > 0.0 and not order.is_delisting_exit and not order.is_liquidation:
-            sellable = self.rules.sellable_qty(self, s, order)
+            sellable = rules.sellable_qty(self, s, order)
             if sellable <= 1e-12:
                 if keep_open_on_block:
-                    # Log T+1 block while keeping cross-day risk order alive for next session!
                     if not self.config.lightweight:
                         self.ctx.log(
                             f"Order #{order.order_id} ({order.tag or OrderType.label(order.order_type)}) blocked: t_plus_1_locked",
@@ -591,11 +798,11 @@ class ClockEngine:
                     return False
                 self._reject_order(order, "t_plus_1_locked")
                 return False
-            if qty > sellable and (self.rules.is_t_plus_1 or order.reduce_only):
+            if qty > sellable and (rules.is_t_plus_1 or order.reduce_only):
                 qty = sellable
 
         # Market rules can_fill gate (daily limit-up / limit-down / halted)
-        can, block_reason = self.rules.can_fill(self, order, bar_idx, base_price, phase=phase)
+        can, block_reason = rules.can_fill(self, order, bar_idx, base_price, phase=phase)
         if not can:
             if keep_open_on_block:
                 return False
@@ -610,7 +817,7 @@ class ClockEngine:
             if bar_vol > 0.0:
                 max_vol_qty = bar_vol * (spec.volume_cap_pct / 100.0) - self._volume_used.get(s, 0.0)
                 if qty > max_vol_qty:
-                    capped, _ = self.rules.round_qty(
+                    capped, _ = rules.round_qty(
                         spec,
                         max_vol_qty,
                         is_full_close=False,
@@ -625,7 +832,7 @@ class ClockEngine:
                     qty = capped
 
         # Compute execution price with spread & market impact
-        exec_px, spread_cost, impact_cost = self.rules.execution_price(
+        exec_px, spread_cost, impact_cost = rules.execution_price(
             spec,
             order.side,
             base_price,
@@ -642,6 +849,8 @@ class ClockEngine:
 
         day_iso = date.fromordinal(int(self.data.session_ids[bar_idx, s])).isoformat()
         fee, tax = self._fees(order, qty, exec_px, day_iso, is_maker)
+        fx = self.fx_rate_at(bar_idx, s)
+        tax_fx = self.tax_fx_rate_at(bar_idx, s)
 
         # Affordability / margin check for position-increasing AND reversal orders (E4)
         signed_delta = qty if order.side == OrderSide.BUY else -qty
@@ -658,9 +867,9 @@ class ClockEngine:
         if increasing_qty > 0.0 and not order.is_liquidation and not order.is_delisting_exit:
             equity = self.current_equity()
             held = 0.0 if closing_qty else abs(pos.qty)
-            allowed = equity * self.config.max_position / (spec.contract_multiplier * exec_px) - held
+            allowed = equity * self.config.max_position / (spec.contract_multiplier * exec_px * fx) - held
             if increasing_qty > allowed + 1e-10:
-                increasing_qty, _ = self.rules.round_qty(spec, allowed, side=order.side)
+                increasing_qty, _ = rules.round_qty(spec, allowed, side=order.side)
                 order.reason = "max_position"
                 if increasing_qty <= 0 and not closing_qty:
                     if keep_open_on_block:
@@ -674,7 +883,7 @@ class ClockEngine:
                 order.side,
                 increasing_qty,
                 exec_px,
-                fee + tax,
+                fee * fx + tax * tax_fx,
                 bar_idx,
                 phase=phase,
                 sym_idx=s,
@@ -689,11 +898,12 @@ class ClockEngine:
                     return False
                 self._reject_order(order, aff_reason or "insufficient_funds")
                 return False
+            elif aff_reason:
+                order.reason = aff_reason
             adj_total = closing_qty + adj_inc_qty
             if adj_total < qty - 1e-12:
                 qty = adj_total
-                # Recompute costs for adjusted quantity
-                exec_px, spread_cost, impact_cost = self.rules.execution_price(
+                exec_px, spread_cost, impact_cost = rules.execution_price(
                     spec, order.side, base_price, qty, bar_idx, s, self.data, is_maker=is_maker, cost_multiple=self.config.cost_multiple
                 )
                 fee, tax = self._fees(order, qty, exec_px, day_iso, is_maker)
@@ -702,7 +912,7 @@ class ClockEngine:
             return False
         if spec.volume_cap_pct:
             self._volume_used[s] = self._volume_used.get(s, 0.0) + qty
-        if self.rules.tax_rounding(spec, day_iso):
+        if rules.tax_rounding(spec, day_iso):
             self._fees(order, qty, exec_px, day_iso, is_maker, commit=True)
         # Execute fill and update position & cash IMMEDIATELY!
         self._apply_fill(order, bar_idx, qty, exec_px, base_price, fee, tax, spread_cost, impact_cost, phase=phase)
@@ -715,7 +925,7 @@ class ClockEngine:
         side: int,
         increasing_qty: float,
         exec_px: float,
-        est_cost: float,
+        est_cost_base: float,
         bar_idx: int,
         *,
         phase: int,
@@ -723,23 +933,24 @@ class ClockEngine:
         base_price: float,
         closing_qty: float = 0.0,
     ) -> tuple[bool, float, str | None]:
-        """Verify cash or margin availability on the net increasing portion using execution-phase prices."""
-        cm = self.capital_model
+        """Verify cash or margin availability on the net increasing portion (symmetric floor rounding in CASH & margin)."""
+        cm = self.capital_models[sym_idx]
+        rules = self.rules_by_sym[sym_idx]
         mult = spec.contract_multiplier
-        notional = increasing_qty * mult * exec_px
+        fx = self.fx_rate_at(bar_idx, sym_idx)
+        notional_base = increasing_qty * mult * exec_px * fx
 
         if cm == CapitalModel.CASH:
             if side == OrderSide.SELL:
                 return True, increasing_qty, None
-            needed = notional + est_cost
+            needed = notional_base + est_cost_base
             if needed <= self.cash + 1e-9:
                 return True, increasing_qty, None
-            # Attempt affordable floor sizing if strategy slightly overshot due to fee/open gap
             if self.cash <= 0.0:
                 return False, 0.0, "insufficient_cash"
-            unit = mult * exec_px * (1.0 + max(spec.commission_rate, spec.taker_fee))
-            raw_aff = max(0.0, (self.cash - spec.commission_min) / unit) if unit > 0.0 else 0.0
-            rounded, _ = self.rules.round_qty(spec, raw_aff, current_pos_qty=pos.qty, side=side)
+            unit = mult * exec_px * fx * (1.0 + max(spec.commission_rate, spec.taker_fee))
+            raw_aff = max(0.0, (self.cash - spec.commission_min * fx) / unit) if unit > 0.0 else 0.0
+            rounded, _ = rules.round_qty(spec, raw_aff, current_pos_qty=pos.qty, side=side)
             if rounded <= 0.0:
                 return False, 0.0, "insufficient_cash"
             return True, rounded, None
@@ -752,27 +963,67 @@ class ClockEngine:
         eq = self.portfolio_equity_at(prices)
         if eq <= 0.0:
             return False, 0.0, "insufficient_margin"
-        used_im = self.rules.initial_margin(self, prices)
+        used_im = self.portfolio_initial_margin(prices)
         lev = max(spec.leverage, 1.0)
+        if spec.market == "MT5_CFD" and spec.cfd_margin_initial > 0.0:
+            im_per_unit = spec.cfd_margin_initial * self.margin_fx_rate_at(bar_idx, sym_idx, exec_px)
+        elif spec.market == "MT5_CFD" and spec.cfd_margin_rate > 0.0:
+            im_per_unit = mult * exec_px * fx * spec.cfd_margin_rate
+        else:
+            im_per_unit = mult * exec_px * fx / lev
 
         # Closing an existing opposite position in a reversal releases its initial margin (and short proceeds)
-        closed_im = (closing_qty * mult * float(prices[sym_idx]) / lev) if closing_qty > 0.0 else 0.0
+        if closing_qty > 0.0:
+            ref_px = float(prices[sym_idx]) if (math.isfinite(float(prices[sym_idx])) and float(prices[sym_idx]) > 0.0) else pos.last_valid_price
+            if spec.market == "MT5_CFD" and spec.cfd_margin_initial > 0.0:
+                closed_im = closing_qty * spec.cfd_margin_initial * self.margin_fx_rate_at(bar_idx, sym_idx, ref_px)
+            elif spec.market == "MT5_CFD" and spec.cfd_margin_rate > 0.0:
+                closed_im = closing_qty * mult * ref_px * fx * spec.cfd_margin_rate
+            else:
+                closed_im = closing_qty * mult * ref_px * fx / lev
+        else:
+            closed_im = 0.0
         free_im = eq - (used_im - closed_im)
 
+        fee_rate = max(spec.commission_rate, spec.taker_fee) * self.config.cost_multiple
+        per_unit_fee = (mult * exec_px * fee_rate + spec.commission_per_lot * self.config.cost_multiple + spec.commission_per_share * self.config.cost_multiple) * fx
+        min_fee_base = spec.commission_min * self.config.cost_multiple * fx
+
+        max_budget = free_im
         if cm == CapitalModel.STOCK_MARGIN and side == OrderSide.BUY and lev <= 1.0:
-            # Leverage 1x stock margin: short proceeds of OTHER shorts stay LOCKED; closing THIS short releases its proceeds
             post_close_cash = self.cash
             if closing_qty > 0.0 and pos.qty < 0.0:
                 frac = min(1.0, closing_qty / abs(pos.qty))
-                post_close_cash += pos.locked_short_proceeds * frac - closing_qty * mult * exec_px
-            if notional + est_cost > post_close_cash + 1e-9:
+                post_close_cash += pos.locked_short_proceeds * frac - closing_qty * mult * exec_px * fx
+            if post_close_cash <= 0.0:
                 return False, 0.0, "insufficient_free_cash_short_proceeds_locked"
-            # Must STILL enforce req_im <= free_im so shorting 1x + buying 1x cannot reach 2x gross!
+            if notional_base + est_cost_base > post_close_cash + 1e-9:
+                # Check if free_im is also exhausted first
+                if free_im <= 1e-9:
+                    return False, 0.0, "insufficient_margin"
+                max_budget = min(max_budget, post_close_cash)
 
-        req_im = notional / lev + est_cost
-        if req_im <= free_im + 1e-6:
+        req_im = increasing_qty * im_per_unit + est_cost_base
+        if req_im <= max_budget + 1e-6:
             return True, increasing_qty, None
-        return False, 0.0, "insufficient_margin"
+
+        # Symmetric floor rounding to max affordable quantity on margin accounts (matches CASH behavior)
+        if max_budget <= 1e-9:
+            return False, 0.0, "insufficient_margin"
+        unit_req = im_per_unit + per_unit_fee
+        raw_aff = max(0.0, (max_budget - min_fee_base) / unit_req) if unit_req > 0.0 else 0.0
+        rounded, _ = rules.round_qty(spec, raw_aff, current_pos_qty=pos.qty, side=side)
+        if rounded <= 0.0:
+            return False, 0.0, "insufficient_margin"
+        # Verify rounded quantity fits within budget
+        if rounded * im_per_unit + max(min_fee_base, rounded * per_unit_fee) > max_budget + 1e-6:
+            step = spec.qty_step if spec.qty_step > 0.0 else spec.min_qty
+            if step > 0.0:
+                rounded = max(0.0, rounded - step)
+                rounded, _ = rules.round_qty(spec, rounded, current_pos_qty=pos.qty, side=side)
+        if rounded <= 0.0:
+            return False, 0.0, "insufficient_margin"
+        return True, rounded, "insufficient_margin"
 
     def _apply_fill(
         self,
@@ -790,20 +1041,32 @@ class ClockEngine:
     ) -> None:
         s = order.symbol_idx
         spec = self.data.specs[s]
+        rules = self.rules_by_sym[s]
         pos = self.positions[(s, order.position_side)]
         mult = spec.contract_multiplier
-        cm = self.capital_model
+        cm = self.capital_models[s]
         signed_qty = qty if order.side == OrderSide.BUY else -qty
 
-        open_ns = int(self.data.open_times_ns[bar_idx])
+        open_ns = (
+            int(self.data.bar_open_times_ns[bar_idx, s])
+            if self.data.bar_open_times_ns is not None
+            else int(self.data.open_times_ns[bar_idx])
+        )
         fill_time_ns = self.event_ns
+        fx = self.fx_rate_at(bar_idx, s)
+        tax_fx = self.tax_fx_rate_at(bar_idx, s)
 
-        total_fee = fee + tax
-        self.total_fees += fee
-        self.total_tax += tax
-        self.total_spread += spread_cost
-        self.total_impact += impact_cost
-        self.total_traded_notional += abs(qty * mult * exec_px)
+        fee_base = fee * fx
+        tax_base = tax * tax_fx
+        spread_base = spread_cost * fx
+        impact_base = impact_cost * fx
+        total_fee_base = fee_base + tax_base
+
+        self.total_fees += fee_base
+        self.total_tax += tax_base
+        self.total_spread += spread_base
+        self.total_impact += impact_base
+        self.total_traded_notional += abs(qty * mult * exec_px * fx)
 
         old_qty = pos.qty
         new_qty = old_qty + signed_qty
@@ -816,57 +1079,48 @@ class ClockEngine:
         if old_qty == 0.0:
             opened_qty = abs(signed_qty)
         elif old_qty * signed_qty > 0.0:
-            # Adding to existing side
             opened_qty = abs(signed_qty)
         else:
-            # Reducing, closing, or reversing
             if abs(signed_qty) <= abs(old_qty) + 1e-12:
                 closed_qty = abs(signed_qty)
             else:
                 closed_qty = abs(old_qty)
                 opened_qty = abs(signed_qty) - abs(old_qty)
 
-        # Update cash & locked_short_proceeds according to Capital Model
+        # Update cash & locked_short_proceeds in account base currency according to per-symbol Capital Model
         if cm == CapitalModel.MARGIN_WALLET:
-            # Wallet realizes PnL on closed portion, pays fees immediately
             if closed_qty > 0.0:
                 sign_old = 1.0 if old_qty > 0.0 else -1.0
-                realized = sign_old * closed_qty * mult * (exec_px - pos.avg_entry_price)
+                realized = sign_old * closed_qty * mult * (exec_px - pos.avg_entry_price) * fx
                 self.adjust_cash(realized)
                 pos.trade_realized_partial += realized
-            self.adjust_cash(-total_fee)
+            self.adjust_cash(-total_fee_base)
         elif cm == CapitalModel.STOCK_MARGIN:
             if old_qty >= 0.0 and signed_qty > 0.0:
-                # Opening / adding long: spend free cash
-                self.adjust_cash(-(qty * mult * exec_px) - total_fee)
+                self.adjust_cash(-(qty * mult * exec_px * fx) - total_fee_base)
             elif old_qty > 0.0 and signed_qty < 0.0:
-                # Closing long (and maybe opening short)
                 if closed_qty > 0.0:
-                    self.adjust_cash(closed_qty * mult * exec_px)
+                    self.adjust_cash(closed_qty * mult * exec_px * fx)
                 if opened_qty > 0.0:
-                    # Short sale proceeds go into LOCKED proceeds (NOT free cash!)
-                    pos.locked_short_proceeds += opened_qty * mult * exec_px
-                self.adjust_cash(-total_fee)
+                    pos.locked_short_proceeds += opened_qty * mult * exec_px * fx
+                self.adjust_cash(-total_fee_base)
             elif old_qty <= 0.0 and signed_qty < 0.0:
-                # Opening / adding short: lock short sale proceeds, pay fee from free cash
-                pos.locked_short_proceeds += qty * mult * exec_px
-                self.adjust_cash(-total_fee)
+                pos.locked_short_proceeds += qty * mult * exec_px * fx
+                self.adjust_cash(-total_fee_base)
             else:
-                # Closing short (old_qty < 0, signed_qty > 0) and maybe opening long
                 if closed_qty > 0.0:
                     frac = closed_qty / abs(old_qty)
                     released = pos.locked_short_proceeds * frac
                     pos.locked_short_proceeds -= released
-                    self.adjust_cash(released - closed_qty * mult * exec_px)
+                    self.adjust_cash(released - closed_qty * mult * exec_px * fx)
                 if opened_qty > 0.0:
-                    self.adjust_cash(-(opened_qty * mult * exec_px))
-                self.adjust_cash(-total_fee)
+                    self.adjust_cash(-(opened_qty * mult * exec_px * fx))
+                self.adjust_cash(-total_fee_base)
         else:
-            # CapitalModel.CASH
             if order.side == OrderSide.BUY:
-                self.adjust_cash(-(qty * mult * exec_px) - total_fee)
+                self.adjust_cash(-(qty * mult * exec_px * fx) - total_fee_base)
             else:
-                self.adjust_cash(qty * mult * exec_px - total_fee)
+                self.adjust_cash(qty * mult * exec_px * fx - total_fee_base)
 
         # Pro-rate transaction costs between closed and newly opened portions on reversal fills
         if closed_qty > 0.0 and opened_qty > 0.0 and qty > 0.0:
@@ -881,28 +1135,25 @@ class ClockEngine:
 
         # Update trade / position state & record closed trades
         if closed_qty > 0.0:
-            # Compute exit bar excursion bounded at actual exec_px BEFORE closing!
             if pos.excursion_anchor > 0.0:
                 self._update_excursion_at_price(pos, exec_px)
                 if phase == 2 and self.data.valid[bar_idx, s]:
-                    # Also include bar open on exit bar (since price started at open before reaching exit)
                     op = float(self.data.raw_open[bar_idx, s])
                     if pos.entry_bar < bar_idx:
                         self._update_excursion_at_price(pos, op)
 
-            pos.trade_fees += total_fee * close_share
-            pos.trade_spread += spread_cost * close_share
-            pos.trade_impact += impact_cost * close_share
+            pos.trade_fees += fee_base * close_share
+            pos.trade_tax += tax_base * close_share
+            pos.trade_spread += spread_base * close_share
+            pos.trade_impact += impact_base * close_share
 
             if new_qty == 0.0 or (old_qty * new_qty < 0.0):
-                # Position fully closed (or reversed) -> emit TradeRecord
                 sign_old = 1.0 if old_qty > 0.0 else -1.0
                 if cm == CapitalModel.MARGIN_WALLET:
-                    net_pnl = pos.trade_realized_partial - pos.trade_fees - pos.trade_funding - pos.trade_borrow
+                    net_pnl = pos.trade_realized_partial - pos.trade_fees - pos.trade_tax - pos.trade_funding - pos.trade_swap - pos.trade_borrow
                 else:
-                    # Exact cash-flow PnL across corporate actions (dividends + cash-in-lieu included!)
                     if old_qty > 0.0:
-                        close_proceeds = closed_qty * mult * exec_px
+                        close_proceeds = closed_qty * mult * exec_px * fx
                         net_pnl = (
                             pos.trade_realized_partial
                             + close_proceeds
@@ -910,12 +1161,13 @@ class ClockEngine:
                             + pos.trade_dividends
                             + pos.trade_cash_in_lieu
                             - pos.trade_fees
+                            - pos.trade_tax
                             - pos.trade_borrow
                             - pos.trade_funding
+                            - pos.trade_swap
                         )
                     else:
-                        # Short trade: proceeds received on entry minus cost to cover + dividends (negative) + cil
-                        cover_cost = closed_qty * mult * exec_px
+                        cover_cost = closed_qty * mult * exec_px * fx
                         net_pnl = (
                             pos.trade_realized_partial
                             + pos.cost_basis
@@ -923,8 +1175,10 @@ class ClockEngine:
                             + pos.trade_dividends
                             + pos.trade_cash_in_lieu
                             - pos.trade_fees
+                            - pos.trade_tax
                             - pos.trade_borrow
                             - pos.trade_funding
+                            - pos.trade_swap
                         )
 
                 self.closed_pnls.append(net_pnl)
@@ -961,6 +1215,8 @@ class ClockEngine:
                             bars=max(1, bar_idx - pos.entry_bar + (1 if phase >= 2 else 0)),
                             days=(fill_time_ns - pos.entry_time_ns) / DAY_NS if pos.entry_time_ns else 0.0,
                             exit_by=exit_by,
+                            swap=pos.trade_swap,
+                            tax=pos.trade_tax,
                         )
                     )
                     self._next_trade_id += 1
@@ -971,17 +1227,14 @@ class ClockEngine:
                 pos.reset_trade_state()
                 pos.locked_short_proceeds = saved_locked if new_qty < 0.0 else 0.0
             else:
-                # Partial close
                 frac_closed = closed_qty / abs(old_qty)
                 if cm != CapitalModel.MARGIN_WALLET:
                     if old_qty > 0.0:
-                        pos.trade_realized_partial += closed_qty * mult * exec_px - pos.cost_basis * frac_closed
+                        pos.trade_realized_partial += closed_qty * mult * exec_px * fx - pos.cost_basis * frac_closed
                     else:
-                        pos.trade_realized_partial += pos.cost_basis * frac_closed - closed_qty * mult * exec_px
+                        pos.trade_realized_partial += pos.cost_basis * frac_closed - closed_qty * mult * exec_px * fx
                     pos.cost_basis *= (1.0 - frac_closed)
                 pos.qty = new_qty
-                # An old stop must never grow back when a later entry adds
-                # inventory after a discretionary reduction.
                 for attached in self.open_orders:
                     if attached.symbol_idx == s and attached.parent_id and attached is not order:
                         attached.qty = min(attached.qty, attached.filled_qty + abs(new_qty))
@@ -989,44 +1242,46 @@ class ClockEngine:
                     pos.sellable_qty = max(0.0, pos.sellable_qty - closed_qty)
 
         if opened_qty > 0.0:
-            pos.trade_invested += opened_qty * mult * exec_px
+            opened_notional_base = opened_qty * mult * exec_px * fx
+            pos.trade_invested += opened_notional_base
             if pos.qty == 0.0:
                 pos.qty = opened_qty if order.side == OrderSide.BUY else -opened_qty
                 pos.avg_entry_price = exec_px
                 pos.excursion_anchor = exec_px
-                pos.cost_basis = opened_qty * mult * exec_px
+                pos.cost_basis = opened_notional_base
                 pos.entry_bar = bar_idx
                 pos.entry_time_ns = fill_time_ns
                 pos.entry_bar_open_ns = open_ns
                 pos.peak_qty = opened_qty
                 pos.mae = 0.0
                 pos.mfe = 0.0
-                pos.trade_fees = total_fee * open_share
-                pos.trade_spread = spread_cost * open_share
-                pos.trade_impact = impact_cost * open_share
+                pos.trade_fees = fee_base * open_share
+                pos.trade_tax = tax_base * open_share
+                pos.trade_spread = spread_base * open_share
+                pos.trade_impact = impact_base * open_share
                 pos.entry_tag = order.tag
-                # T+1: today's buys have sellable_qty == 0 on T+1 rules; T+0 markets unlock immediately
-                if self.rules.is_t_plus_1:
+                if rules.is_t_plus_1:
                     pos.sellable_qty = 0.0
                 else:
                     pos.sellable_qty = opened_qty if pos.qty > 0.0 else 0.0
             else:
-                # Adding to existing position
                 prev_abs = abs(pos.qty)
                 tot_abs = prev_abs + opened_qty
                 pos.avg_entry_price = (pos.avg_entry_price * prev_abs + exec_px * opened_qty) / tot_abs
                 pos.excursion_anchor = pos.avg_entry_price
-                pos.cost_basis += opened_qty * mult * exec_px
+                pos.cost_basis += opened_notional_base
                 pos.qty = tot_abs if pos.qty > 0.0 else -tot_abs
                 pos.peak_qty = max(pos.peak_qty, tot_abs)
-                pos.trade_fees += total_fee
-                pos.trade_spread += spread_cost
-                pos.trade_impact += impact_cost
-                if not self.rules.is_t_plus_1 and pos.qty > 0.0:
+                pos.trade_fees += fee_base
+                pos.trade_tax += tax_base
+                pos.trade_spread += spread_base
+                pos.trade_impact += impact_base
+                if not rules.is_t_plus_1 and pos.qty > 0.0:
                     pos.sellable_qty = pos.qty
 
         pos.last_valid_price = exec_px
         pos.last_valid_bar = bar_idx
+        pos.last_valid_fx = fx
         self._recompute_has_positions()
 
         # Update order status (weighted average fill price across partial fills + immediate reduce_only completion)
@@ -1192,21 +1447,40 @@ class ClockEngine:
             if not self.config.lightweight:
                 self.all_orders.append(order)
             day_iso = self._day_iso(int(self.data.session_ids[bar_idx, s]))
-            fee, tax = self.rules.commission_and_tax(
+            fee, tax = self.rules_by_sym[s].commission_and_tax(
                 spec, side, qty, liq_px, day_iso, is_maker=False, cost_multiple=self.config.cost_multiple
             )
             self._apply_fill(order, bar_idx, qty, liq_px, liq_px, fee, tax, 0.0, 0.0, phase=phase)
 
-    def liquidate_all_positions(self, bar_idx: int, liq_prices: dict[int, float], *, phase: int) -> None:
-        """Close all open positions at liquidation prices, cancel open orders, check immediate bankruptcy."""
-        self._close_all_for_liquidation(bar_idx, liq_prices, phase=phase)
+    def liquidate_all_positions(
+        self,
+        bar_idx: int,
+        liq_prices: dict[int, float],
+        *,
+        phase: int,
+        deferred_syms: list[int] | None = None,
+    ) -> None:
+        """Close open held positions at liquidation prices, queue closed symbols for next open, cancel open orders."""
+        if liq_prices:
+            self._close_all_for_liquidation(bar_idx, liq_prices, phase=phase)
+            for s in liq_prices:
+                self.pending_liquidation_syms.discard(s)
+        if deferred_syms:
+            for s in deferred_syms:
+                if self._net_positions[s].qty != 0.0:
+                    self.pending_liquidation_syms.add(s)
 
         # Cancel all remaining open/queued orders after liquidation
         self.cancel_all_orders(reason="liquidation")
 
-        # Check immediate bankruptcy (equity <= 0 -> bankrupt=True permanently!)
-        if self.cash <= 0.0:
-            self._trigger_bankruptcy(bar_idx, self.cash, phase=phase)
+        # Check immediate bankruptcy only when no deferred positions remain (or equity already <= 0)
+        if not self.pending_liquidation_syms:
+            if self.cash <= 0.0:
+                self._trigger_bankruptcy(bar_idx, self.cash, phase=phase)
+        else:
+            eq_now = self.portfolio_equity_at(self._event_prices) if self._event_prices is not None else self.cash
+            if eq_now <= 0.0 and not self.has_positions:
+                self._trigger_bankruptcy(bar_idx, eq_now, phase=phase)
 
     def _trigger_bankruptcy(self, bar_idx: int, raw_equity: float, *, phase: int = 3) -> None:
         if self.bankrupt:
@@ -1260,12 +1534,15 @@ class ClockEngine:
         prev_sess_arr = self._prev_session_id
 
         # 1a. Session boundary detection, causal intraday session close rollover, rules.on_session_open & stale tracking
-        if not data.all_valid or self._has_ca or self.rules.is_t_plus_1:
+        if not data.all_valid or self._has_ca or self._has_t_plus_1 or self._has_swap:
             changed_pairs: list[tuple[int, int, int]] = []
             for s in range(n_syms):
                 curr_sess = int(sess_row[s])
                 prev_sess = prev_sess_arr[s]
                 pos = net_pos[s]
+                if self._is_multi_calendar and not valid_row[s]:
+                    # On staggered union timelines, another market's bar does not advance this symbol's session/stale count.
+                    continue
                 if prev_sess == -1:
                     if self._has_ca:
                         actions = data.corporate_actions[s]
@@ -1293,19 +1570,37 @@ class ClockEngine:
                     pos.interest_halted = False
 
             for s, prev_sess, curr_sess in changed_pairs:
-                self.rules.on_session_open(self, s, t, prev_sess, curr_sess)
+                self.rules_by_sym[s].on_session_open(self, s, t, prev_sess, curr_sess)
+
+        # 1a-0. Execute deferred staggered-calendar liquidations as soon as each queued symbol opens!
+        if self.pending_liquidation_syms:
+            ready_liq: dict[int, float] = {}
+            for s in list(self.pending_liquidation_syms):
+                if self._net_positions[s].qty == 0.0:
+                    self.pending_liquidation_syms.discard(s)
+                    continue
+                if valid_row[s]:
+                    ready_liq[s] = float(raw_open[s])
+            if ready_liq:
+                self._close_all_for_liquidation(t, ready_liq, phase=1)
+                for s in ready_liq:
+                    self.pending_liquidation_syms.discard(s)
+                if not self.pending_liquidation_syms and self.cash <= 0.0:
+                    self._trigger_bankruptcy(t, self.cash, phase=1)
 
         # 1a-bis. Settle opening-boundary periodic cashflows (e.g. 00:00 funding on 1d bars or
         # 00:00/08:00/16:00 on 1h bars) on the OLD position held entering bar t!
-        # Always advance funding cursor even when flat so past events are never retroactively applied.
         if self._has_funding:
             open_ns = int(data.open_times_ns[t])
             if open_ns >= self._next_funding_ns:
-                self.rules.settle_periodic(self, t, open_ns, inclusive=True)
+                for r in self.rules_by_sym:
+                    if r.supports_funding:
+                        r.settle_periodic(self, t, open_ns, inclusive=True)
+                        break
 
         if self.bankrupt:
             return
-        marks = data.mark_open[t] if self._use_mark else raw_open
+        marks = self._mark_row(data.mark_open[t] if data.mark_open is not None else None, raw_open)
         matching.check_margin(self, t, marks, raw_open, 1)
         if self.open_orders:
             matching.opening_orders(self, t)
@@ -1315,7 +1610,10 @@ class ClockEngine:
     def _phase2_intraday(self, t: int) -> None:
         close_ns = int(self.data.close_times_ns[t])
         if self._has_funding and close_ns > self._next_funding_ns:
-            self.rules.settle_periodic(self, t, close_ns)
+            for r in self.rules_by_sym:
+                if r.supports_funding:
+                    r.settle_periodic(self, t, close_ns)
+                    break
         # Intrabar ordering is simulated, so decisions cannot use these fills
         # before the bar is complete.
         self.event_ns = close_ns
@@ -1326,9 +1624,10 @@ class ClockEngine:
             pos = self._net_positions[0]
             lo, hi = data.raw_low[t], data.raw_high[t]
             worst = lo if pos.qty > 0 else hi
-            valuation = (data.mark_low[t] if pos.qty > 0 else data.mark_high[t]) if self._use_mark else worst
+            use_m0 = self._use_mark_by_sym[0]
+            valuation = (data.mark_low[t] if pos.qty > 0 else data.mark_high[t]) if use_m0 else worst
             if not matching.check_margin(self, t, valuation, worst, 2,
-                                         previous=data.mark_open[t] if self._use_mark else data.raw_open[t],
+                                         previous=data.mark_open[t] if use_m0 else data.raw_open[t],
                                          previous_raw=data.raw_open[t]):
                 self._update_excursion_at_price(pos, float(lo[0]))
                 self._update_excursion_at_price(pos, float(hi[0]))
@@ -1397,7 +1696,7 @@ class ClockEngine:
                     "message": _delisted_warning_message(spec.symbol, f"{exit_px:.6g}"),
                 })
 
-        # Update last_valid_price for active positions (O(|held|) instead of O(S)!)
+        # Update last_valid_price & last_valid_fx for active positions (O(|held|) instead of O(S)!)
         if self.has_positions:
             all_valid = data.all_valid
             for s in self._active_pos_syms:
@@ -1405,6 +1704,7 @@ class ClockEngine:
                     pos = net_pos[s]
                     pos.last_valid_price = float(raw_close[s])
                     pos.last_valid_bar = t
+                    pos.last_valid_fx = self.fx_rate_at(t, s)
 
         if self.config.exit_at_end and t == data.n_bars - 1:
             for s in self._active_pos_syms.copy():
@@ -1416,15 +1716,69 @@ class ClockEngine:
                     self._try_fill_order(order, t, float(raw_close[s]), phase=3)
                 if pos.qty:
                     raise ValueError(f"{pos.symbol}: cannot close position at walk-forward handoff")
-        if data.session_ends[t] and (self.has_open_orders or (self._needs_interest_close and self.has_positions)):
-            self.rules.on_session_close(self, t, list(range(n_syms)))
 
-        # 3e. Generic equity <= 0 check -> EOD equity
+        if self.has_open_orders or (self._needs_interest_close and self.has_positions):
+            if not self._is_multi_calendar and self._is_uniform_rules:
+                if data.session_ends[t]:
+                    self.rules.on_session_close(self, t, list(range(n_syms)))
+            else:
+                closed_by_rule: dict[int, tuple[MarketRules, list[int]]] = {}
+                se_row = self._sym_session_ends[t]
+                for s in range(n_syms):
+                    if se_row[s]:
+                        r = self.rules_by_sym[s]
+                        key = id(type(r))
+                        if key not in closed_by_rule:
+                            closed_by_rule[key] = (r, [])
+                        closed_by_rule[key][1].append(s)
+                for r, syms in closed_by_rule.values():
+                    r.on_session_close(self, t, syms)
+
+        # 3e. Generic equity <= 0 check -> bar-end equity & bar-level intraday peak risk tracking
         raw_eq = self.portfolio_equity_row(raw_close, valid_row) if self.has_positions else self.cash
         if raw_eq <= 0.0:
             self._trigger_bankruptcy(t, raw_eq, phase=3)
             return 0.0
+        self._update_intraday_peaks(t, raw_eq, raw_close, valid_row)
         return raw_eq
+
+    def _update_intraday_peaks(self, bar_idx: int, eq: float, raw_close: np.ndarray, valid_row: np.ndarray) -> None:
+        if eq > self._peak_bar_equity:
+            self._peak_bar_equity = eq
+        elif self._peak_bar_equity > 0.0:
+            dd = (eq / self._peak_bar_equity) - 1.0
+            if dd < self._intraday_max_dd:
+                self._intraday_max_dd = dd
+        if not self.has_positions or eq <= 0.0:
+            return
+        long_mv = 0.0
+        short_mv = 0.0
+        prices = self._scratch_prices_b
+        specs = self.data.specs
+        net_pos = self._net_positions
+        all_valid = self.data.all_valid
+        for s in self._active_pos_syms:
+            pos = net_pos[s]
+            px = float(raw_close[s]) if (all_valid or valid_row[s]) else pos.last_valid_price
+            prices[s] = px
+            mv = abs(pos.qty) * specs[s].contract_multiplier * px * self.fx_rate_at(bar_idx, s)
+            if pos.qty > 0.0:
+                long_mv += mv
+            elif pos.qty < 0.0:
+                short_mv += mv
+        gross = (long_mv + short_mv) / eq
+        net_abs = abs(long_mv - short_mv) / eq
+        if gross > self._intraday_peak_gross:
+            self._intraday_peak_gross = gross
+        if net_abs > self._intraday_peak_net_abs:
+            self._intraday_peak_net_abs = net_abs
+        if self._liquidation_possible:
+            im = self.portfolio_initial_margin(prices)
+            mm = self.portfolio_maintenance_margin(prices)
+            if im > self._intraday_peak_margin:
+                self._intraday_peak_margin = im
+            if mm > self._intraday_peak_maint_margin:
+                self._intraday_peak_maint_margin = mm
 
     def _phase4_strategy(self, t: int) -> None:
         if self.bankrupt or t < self.config.trade_from_bar:
@@ -1454,13 +1808,201 @@ class ClockEngine:
                 if bv.is_valid:
                     self.strategy.on_bar(self.ctx, bv)
 
-    # ── Main execution loop ───────────────────────────────────────────────────
+    # ── Main execution loop & continuous Walk-Forward segments ────────────────
 
     def run(self) -> RunResult:
         from .loader import _bind_q_params
 
         with _bind_q_params(self.config.params, needed="talyx_quant" in sys.modules):
             return self._simulate()
+
+    def run_continuous_segments(
+        self,
+        segments: list[tuple[int, int, Any, dict[str, Any], int]],
+    ) -> RunResult:
+        """Execute contiguous Walk-Forward OOS segments on ONE carried-position ClockEngine.
+
+        Each segment is ``(te_start, te_end, strategy_instance, params_dict, warmup_bars)``:
+        - Carries real cash, open positions, cost basis, and CN T+1 ``sellable_qty`` across boundaries.
+        - Cancels any leftover unfilled pending orders at each ``te_start`` (``walk_forward_handoff``).
+        - Runs pure indicator & strategy-state warmup on ``[max(0, te_start - warmup_bars), te_start)``
+          with ``_warmup_mode = True`` (no orders submitted, no ledger mutations).
+        - Produces a single complete ``RunResult`` with full ``trades``, ``orders``, ``fills``, ``daily_equity``.
+        """
+        from .loader import _bind_q_params
+
+        if not segments:
+            return self.run()
+
+        data = self.data
+        n_bars = data.n_bars
+        n_syms = data.n_symbols
+        light = self.config.lightweight
+        first_te_s = int(segments[0][0])
+        last_te_e = int(segments[-1][1])
+        self.config.trade_from_bar = first_te_s
+
+        day_ids = (
+            ((data.close_times_ns - 1) // DAY_NS + 719163).astype(np.int32)
+            if self._is_multi_calendar and n_bars > 0
+            else (data.session_ids[:, 0] if n_bars > 0 else np.empty(0, dtype=np.int32))
+        )
+        if n_bars > 0:
+            session_ends = np.empty(n_bars, dtype=np.bool_)
+            session_ends[:-1] = day_ids[1:] != day_ids[:-1]
+            session_ends[-1] = True
+            session_ends[:first_te_s] = False
+            session_ends[last_te_e:] = False
+            if last_te_e > first_te_s:
+                session_ends[last_te_e - 1] = True
+            n_days = int(session_ends.sum())
+        else:
+            session_ends = np.empty(0, dtype=np.bool_)
+            n_days = 0
+
+        equity_curve = np.full(n_bars, self.config.initial_capital, dtype=np.float64)
+        daily_times_ns = np.empty(n_days, dtype=np.int64)
+        daily_close_times_ns = np.empty(n_days, dtype=np.int64)
+        daily_known_times_ns = np.empty(n_days, dtype=np.int64)
+        daily_session_ids = np.empty(n_days, dtype=np.int32)
+        daily_equity = np.empty(n_days + 1, dtype=np.float64)
+        daily_equity[0] = self.config.initial_capital
+
+        if not light:
+            gross_arr = np.zeros(n_days, dtype=np.float64)
+            net_arr = np.zeros(n_days, dtype=np.float64)
+            margin_arr = np.zeros(n_days, dtype=np.float64)
+            maint_arr = np.zeros(n_days, dtype=np.float64)
+            cash_arr = np.zeros(n_days, dtype=np.float64)
+            holdings_arr = np.zeros((n_days, n_syms), dtype=np.float64)
+        else:
+            gross_arr = net_arr = margin_arr = maint_arr = cash_arr = holdings_arr = None
+
+        day_cursor = 0
+        shared_plots = self.ctx._plots
+        shared_logs = self.ctx._logs
+        shared_stats = self.ctx._stats
+        need_q = "talyx_quant" in sys.modules
+
+        for seg_idx, (te_s, te_e, seg_strategy, seg_params, warmup_bars) in enumerate(segments):
+            if seg_idx > 0 and self.has_open_orders:
+                self.cancel_all_orders(reason="walk_forward_handoff")
+
+            self.config.params = dict(seg_params)
+            self._bind_strategy_callbacks(seg_strategy)
+            self.ctx = StrategyContext(self, self.config.params)
+            self.ctx._plots = shared_plots
+            self.ctx._logs = shared_logs
+            self.ctx._stats = shared_stats
+
+            with _bind_q_params(self.config.params, needed=need_q):
+                if self._has_on_start:
+                    self.strategy.on_start(self.ctx)
+
+                # Pure indicator & Python-state warmup on [te_s - warmup, te_s) without mutating orders/ledger
+                eff_warmup = max(int(warmup_bars), int(self.ctx.indicators.max_lookback))
+                w_start = max(0, te_s - eff_warmup)
+                if w_start < te_s and (self._has_on_bars or self._has_on_bar) and not self.bankrupt:
+                    saved_bar = self.current_bar
+                    saved_vis = self.visible_bar
+                    saved_ev_ns = self.event_ns
+                    saved_ev_px = self._event_prices
+                    self._warmup_mode = True
+                    try:
+                        for wb in range(w_start, te_s):
+                            self.current_bar = wb
+                            self.visible_bar = wb
+                            self.event_ns = int(data.known_times_ns[wb])
+                            self._event_prices = data.raw_close[wb]
+                            if data.signals:
+                                self.ctx.signals.advance_to(self.event_ns)
+                            bs = self._bars_slice
+                            bs.bar_idx = wb
+                            bs.open_time_ns = int(data.open_times_ns[wb])
+                            bs.close_time_ns = int(data.close_times_ns[wb])
+                            if self._has_on_bars:
+                                self.strategy.on_bars(self.ctx, bs)
+                            elif self._has_on_bar:
+                                bs._ensure_populated()
+                                for bv in self._bar_views:
+                                    if bv.is_valid:
+                                        self.strategy.on_bar(self.ctx, bv)
+                    finally:
+                        self._warmup_mode = False
+                        self.current_bar = saved_bar
+                        self.visible_bar = saved_vis
+                        self.event_ns = saved_ev_ns
+                        self._event_prices = saved_ev_px
+
+                # Advance pre-test corporate action / funding / session cursors on very first segment
+                if seg_idx == 0 and te_s > 0:
+                    for s in range(n_syms):
+                        if data.valid[:te_s, s].any():
+                            last_pre = int(np.flatnonzero(data.valid[:te_s, s])[-1])
+                            self._prev_session_id[s] = int(data.session_ids[last_pre, s])
+                        else:
+                            self._prev_session_id[s] = int(data.session_ids[te_s - 1, s])
+                        if self._has_ca:
+                            actions = data.corporate_actions[s]
+                            idx = self._next_ca_idx[s]
+                            cutoff_sess = self._prev_session_id[s]
+                            while idx < len(actions) and actions[idx].ex_session_id <= cutoff_sess:
+                                idx += 1
+                            self._next_ca_idx[s] = idx
+                        if self._has_funding:
+                            open_te = int(data.open_times_ns[te_s])
+                            events = data.funding_events[s]
+                            fidx = self._next_funding_idx[s]
+                            while fidx < len(events) and events[fidx].time_ns < open_te:
+                                fidx += 1
+                            self._next_funding_idx[s] = fidx
+                    if self._has_funding:
+                        self._next_funding_ns = min(
+                            (data.funding_events[s][self._next_funding_idx[s]].time_ns
+                             for s in range(n_syms) if self._next_funding_idx[s] < len(data.funding_events[s])),
+                            default=1 << 62,
+                        )
+
+                # Execute live carried-position trading across [te_s, te_e)
+                for bar in range(te_s, te_e):
+                    self.current_bar = bar
+                    if self.bankrupt:
+                        eq = 0.0
+                    else:
+                        self._phase1_open(bar)
+                        if not self.bankrupt:
+                            self._phase2_intraday(bar)
+                        eq = self._phase3_close(bar)
+                        if not self.bankrupt:
+                            self._phase4_strategy(bar)
+                    equity_curve[bar] = eq
+                    if session_ends[bar]:
+                        daily_times_ns[day_cursor] = int(data.open_times_ns[bar])
+                        daily_close_times_ns[day_cursor] = int(data.close_times_ns[bar])
+                        daily_known_times_ns[day_cursor] = int(data.known_times_ns[bar])
+                        daily_session_ids[day_cursor] = int(day_ids[bar])
+                        daily_equity[day_cursor + 1] = eq
+                        if not light:
+                            self._record_daily_snapshot(
+                                day_cursor, bar, eq, gross_arr, net_arr, margin_arr, maint_arr, cash_arr, holdings_arr
+                            )
+                        day_cursor += 1
+
+        return self._build_run_result(
+            last_bar=last_te_e - 1,
+            equity_curve=equity_curve,
+            daily_times_ns=daily_times_ns[:day_cursor],
+            daily_close_times_ns=daily_close_times_ns[:day_cursor],
+            daily_known_times_ns=daily_known_times_ns[:day_cursor],
+            daily_session_ids=daily_session_ids[:day_cursor],
+            daily_equity=daily_equity[:day_cursor + 1],
+            gross_arr=gross_arr[:day_cursor] if gross_arr is not None else None,
+            net_arr=net_arr[:day_cursor] if net_arr is not None else None,
+            margin_arr=margin_arr[:day_cursor] if margin_arr is not None else None,
+            maint_arr=maint_arr[:day_cursor] if maint_arr is not None else None,
+            cash_arr=cash_arr[:day_cursor] if cash_arr is not None else None,
+            holdings_arr=holdings_arr[:day_cursor] if holdings_arr is not None else None,
+        )
 
     def _simulate(self) -> RunResult:
         """Run the complete deterministic 4-phase simulation and return ``RunResult``."""
@@ -1474,12 +2016,15 @@ class ClockEngine:
             self.strategy.on_start(self.ctx)
 
         equity_curve = np.empty(n_bars, dtype=np.float64)
-        # Daily session-end snapshots (indexed by unique session ordinals of symbol 0)
-        sess_col0 = data.session_ids[:, 0]
-        # Precompute session end bar indices in O(T)
+        # Daily session-end snapshots (union UTC trading-day boundary for staggered calendars, symbol 0 otherwise)
+        day_ids = (
+            ((data.close_times_ns - 1) // DAY_NS + 719163).astype(np.int32)
+            if self._is_multi_calendar and n_bars > 0
+            else (data.session_ids[:, 0] if n_bars > 0 else np.empty(0, dtype=np.int32))
+        )
         if n_bars > 0:
             session_ends = np.empty(n_bars, dtype=np.bool_)
-            session_ends[:-1] = sess_col0[1:] != sess_col0[:-1]
+            session_ends[:-1] = day_ids[1:] != day_ids[:-1]
             session_ends[-1] = True
             session_ends[:self.config.trade_from_bar] = False
             n_days = int(session_ends.sum())
@@ -1506,14 +2051,24 @@ class ClockEngine:
 
         day_cursor = 0
 
-        quiet = (n_syms == 1 and data.all_valid and not self._has_ca and not self._has_delistings
-                 and not self._needs_interest_close and not self.rules.is_t_plus_1 and not self._use_mark
-                 and not self.config.exit_at_end)
+        quiet = (
+            n_syms == 1
+            and data.all_valid
+            and not self._has_ca
+            and not self._has_delistings
+            and not self._needs_interest_close
+            and not self._has_t_plus_1
+            and not self._has_swap
+            and not self._has_fx
+            and not self._is_multi_calendar
+            and not self._use_mark
+            and not self.config.exit_at_end
+        )
         if quiet:
             pos = self._net_positions[0]
             mult = data.specs[0].contract_multiplier
             mmr = data.specs[0].maintenance_margin_rate if self._liquidation_possible else 0
-            wallet = self.capital_model == CapitalModel.MARGIN_WALLET
+            wallet = self.capital_models[0] == CapitalModel.MARGIN_WALLET
             op, hi, lo, cl = (x[:, 0].tolist() for x in (data.raw_open, data.raw_high, data.raw_low, data.raw_close))
             close_times = data.close_times_ns.tolist()
 
@@ -1522,14 +2077,15 @@ class ClockEngine:
             if self.bankrupt:
                 eq = 0.0
             elif bar < self.config.trade_from_bar:
-                # Indicator matrices include warm-up. No account event, order,
-                # accrual or user decision is allowed to cross this boundary.
                 eq = self.cash
                 self.visible_bar = bar
             else:
-                # Skip matching only on an event-free interval with a provably safe
-                # lower equity bound. Both report and sweep use the same guard.
-                safe = quiet and not self.has_open_orders and close_times[bar] <= self._next_funding_ns
+                safe = (
+                    quiet
+                    and not self.has_open_orders
+                    and not self.pending_liquidation_syms
+                    and close_times[bar] <= self._next_funding_ns
+                )
                 if safe and pos.qty:
                     units = pos.qty * mult
                     base = self.cash - units * pos.avg_entry_price if wallet else self.cash
@@ -1543,6 +2099,7 @@ class ClockEngine:
                         pos.last_valid_price = cl[bar]
                         pos.last_valid_bar = bar
                         eq = base + units * cl[bar]
+                    self._update_intraday_peaks(bar, eq, data.raw_close[bar], data.valid[bar])
                 else:
                     self._phase1_open(bar)
                     if not self.bankrupt:
@@ -1561,7 +2118,7 @@ class ClockEngine:
                 daily_times_ns[day_cursor] = int(data.open_times_ns[bar])
                 daily_close_times_ns[day_cursor] = int(data.close_times_ns[bar])
                 daily_known_times_ns[day_cursor] = int(data.known_times_ns[bar])
-                daily_session_ids[day_cursor] = int(sess_col0[bar])
+                daily_session_ids[day_cursor] = int(day_ids[bar])
                 daily_equity[day_cursor + 1] = eq
                 if not light:
                     self._record_daily_snapshot(
@@ -1569,22 +2126,121 @@ class ClockEngine:
                     )
                 day_cursor += 1
 
+        return self._build_run_result(
+            last_bar=n_bars - 1,
+            equity_curve=equity_curve,
+            daily_times_ns=daily_times_ns,
+            daily_close_times_ns=daily_close_times_ns,
+            daily_known_times_ns=daily_known_times_ns,
+            daily_session_ids=daily_session_ids,
+            daily_equity=daily_equity,
+            gross_arr=gross_arr,
+            net_arr=net_arr,
+            margin_arr=margin_arr,
+            maint_arr=maint_arr,
+            cash_arr=cash_arr,
+            holdings_arr=holdings_arr,
+        )
+
+    def _finalize_rebalance_records(self) -> None:
+        """Populate truthful ``actual``, ``unfilled``, and ``skipped`` on each rebalance record."""
+        if not self.rebalance_calls:
+            return
+        orders_by_id = {o.order_id: o for o in self.all_orders}
+        data = self.data
+        specs = data.specs
+        for rec in self.rebalance_calls:
+            order_map: dict[str, int] = rec.get("_order_ids") or {}
+            pre_weights: dict[str, float] = rec.get("_pre_weights") or {}
+            fill_eq = float(rec.get("_equity") or 0.0)
+            actual: dict[str, float] = {}
+            unfilled: list[dict[str, Any]] = list(rec.get("unfilled") or [])
+            seen_unfilled = {u.get("name") for u in unfilled}
+            targets = rec.get("targets") or {}
+            all_syms = list(dict.fromkeys([*targets.keys(), *pre_weights.keys(), *order_map.keys()]))
+            for sym in all_syms:
+                oid = order_map.get(sym)
+                if oid is None:
+                    # No order was submitted: either already at target or skipped on submit
+                    if sym in pre_weights and sym not in seen_unfilled:
+                        actual[sym] = round(float(pre_weights[sym]), 6)
+                    continue
+                order = orders_by_id.get(oid)
+                if order is None:
+                    continue
+                s = order.symbol_idx
+                spec = specs[s]
+                fx = self.fx_rate_at(order.filled_bar if order.filled_bar >= 0 else order.created_bar, s)
+                base_w = float(pre_weights.get(sym, 0.0))
+                if order.filled_qty > 0.0 and fill_eq > 0.0:
+                    signed_filled = order.filled_qty if order.side == OrderSide.BUY else -order.filled_qty
+                    fill_px = order.avg_fill_price if order.avg_fill_price > 0.0 else float(data.raw_close[order.created_bar, s])
+                    delta_w = (signed_filled * spec.contract_multiplier * fill_px * fx) / fill_eq
+                    actual[sym] = round(base_w + delta_w, 6)
+                else:
+                    actual[sym] = round(base_w, 6)
+                if order.status in (OrderStatus.REJECTED, OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.UNFILLED_AT_END):
+                    if sym not in seen_unfilled:
+                        unfilled.append({"name": sym, "reason": order.reason or OrderStatus.label(order.status)})
+                        seen_unfilled.add(sym)
+                elif order.status == OrderStatus.PARTIALLY_FILLED and order.remaining_qty > 1e-9:
+                    if sym not in seen_unfilled:
+                        unfilled.append({"name": sym, "reason": order.reason or "partially_filled"})
+                        seen_unfilled.add(sym)
+            rec["actual"] = actual
+            rec["unfilled"] = unfilled
+            if unfilled and not rec.get("skipped"):
+                all_missed = all(
+                    (orders_by_id.get(order_map[sym]) is None or orders_by_id[order_map[sym]].filled_qty <= 0.0)
+                    for sym in order_map
+                )
+                if order_map and all_missed:
+                    rec["skipped"] = unfilled[0].get("reason") or "unfilled"
+
+    def _build_run_result(
+        self,
+        *,
+        last_bar: int,
+        equity_curve: np.ndarray,
+        daily_times_ns: np.ndarray,
+        daily_close_times_ns: np.ndarray,
+        daily_known_times_ns: np.ndarray,
+        daily_session_ids: np.ndarray,
+        daily_equity: np.ndarray,
+        gross_arr: np.ndarray | None,
+        net_arr: np.ndarray | None,
+        margin_arr: np.ndarray | None,
+        maint_arr: np.ndarray | None,
+        cash_arr: np.ndarray | None,
+        holdings_arr: np.ndarray | None,
+    ) -> RunResult:
+        data = self.data
+        n_syms = data.n_symbols
+        light = self.config.lightweight
+
         # Post-run: mark remaining open orders as UNFILLED_AT_END and record open-at-end trades + tail stale warnings
         if not light:
             for bucket in (self.open_orders, self._queued_open_orders, self._queued_close_orders):
                 for order in bucket:
                     if order.status in (OrderStatus.OPEN, OrderStatus.TRIGGERED):
                         order.status = OrderStatus.UNFILLED_AT_END
-            self._finalize_open_trades(n_bars - 1)
-            self._check_tail_shortfall_warnings(n_bars - 1)
+            self._finalize_rebalance_records()
+            self._finalize_open_trades(last_bar)
+            self._check_tail_shortfall_warnings(last_bar)
 
-        # Compute canonical metrics via native/metrics.py
         daily_ret_64 = M.returns_of(daily_equity)
-        daily_ret = daily_ret_64
         total_trades = len(self.closed_pnls) + sum(
             1 for s in range(n_syms) if self.positions[(s, PositionSide.NET)].qty != 0.0
         )
-        total_costs = self.total_fees + self.total_tax + self.total_spread + self.total_impact + self.total_funding + self.total_borrow
+        total_costs = (
+            self.total_fees
+            + self.total_tax
+            + self.total_spread
+            + self.total_impact
+            + self.total_funding
+            + self.total_swap
+            + self.total_borrow
+        )
         stats = M.run_statistics(
             daily_equity,
             self.config.annualization,
@@ -1603,6 +2259,9 @@ class ClockEngine:
                                                stops=self.assumptions["stopFirst"], joint=self.assumptions["jointExtremes"])})
         stats["bankrupt"] = self.bankrupt
         stats["bankruptcyDeficit"] = self.bankruptcy_deficit if self.bankrupt else 0.0
+        stats["intradayMaxDrawdown"] = self._intraday_max_dd
+        stats["intradayPeakGrossExposure"] = self._intraday_peak_gross
+        stats["intradayPeakMargin"] = self._intraday_peak_margin
 
         final_eq = float(daily_equity[-1]) if len(daily_equity) else self.config.initial_capital
         net_pnl = final_eq - self.config.initial_capital
@@ -1612,12 +2271,24 @@ class ClockEngine:
             "spread": self.total_spread,
             "impact": self.total_impact,
             "funding": self.total_funding,
+            "swap": self.total_swap,
             "borrow": self.total_borrow,
+            "shortBorrow": max(0.0, self.total_borrow - self.total_margin_interest),
+            "marginInterest": self.total_margin_interest,
             "total": total_costs,
             "gross": net_pnl + total_costs,
             "net": net_pnl,
             "incomplete": [w for w in self.warnings if w.get("code") == "funding_gap" and self.config.funding_enabled],
-            "fundingIncluded": self.config.funding_enabled and self.rules.supports_funding,
+            "fundingIncluded": self.config.funding_enabled and any(r.supports_funding for r in self.rules_by_sym),
+            "swapIncluded": self.config.swap_enabled and any(sp.market == "MT5_CFD" for sp in data.specs),
+        }
+        intraday_metrics = {
+            "maxDrawdown": self._intraday_max_dd,
+            "peakGrossExposure": self._intraday_peak_gross,
+            "peakNetExposureAbs": self._intraday_peak_net_abs,
+            "peakMarginUsed": self._intraday_peak_margin,
+            "peakMaintMargin": self._intraday_peak_maint_margin,
+            "barCount": max(0, last_bar + 1 - self.config.trade_from_bar),
         }
 
         return RunResult(
@@ -1632,7 +2303,7 @@ class ClockEngine:
             equity_curve=equity_curve,
             daily_times_ns=daily_times_ns,
             daily_equity=daily_equity,
-            daily_returns=daily_ret,
+            daily_returns=daily_ret_64,
             stats=stats,
             costs=costs_summary,
             warnings=self.warnings,
@@ -1656,6 +2327,7 @@ class ClockEngine:
             daily_session_ids=daily_session_ids,
             traded_notional=self.total_traded_notional,
             closed_pnls=list(self.closed_pnls),
+            intraday_metrics=intraday_metrics,
         )
 
     def _record_daily_snapshot(
@@ -1679,54 +2351,60 @@ class ClockEngine:
             holdings_arr[day_idx, s] = pos.qty
             px = float(data.raw_close[bar_idx, s]) if data.valid[bar_idx, s] else pos.last_valid_price
             prices[s] = px
+            fx = self.fx_rate_at(bar_idx, s)
             if pos.qty > 0.0:
-                long_mv += pos.qty * spec.contract_multiplier * px
+                long_mv += pos.qty * spec.contract_multiplier * px * fx
             elif pos.qty < 0.0:
-                short_mv += abs(pos.qty) * spec.contract_multiplier * px
+                short_mv += abs(pos.qty) * spec.contract_multiplier * px * fx
         if eq > 0.0:
             gross_arr[day_idx] = (long_mv + short_mv) / eq
             net_arr[day_idx] = (long_mv - short_mv) / eq
         cash_arr[day_idx] = self.cash
-        margin_arr[day_idx] = self.rules.initial_margin(self, prices)
-        maint_arr[day_idx] = self.rules.maintenance_margin(self, prices)
+        margin_arr[day_idx] = self.portfolio_initial_margin(prices)
+        maint_arr[day_idx] = self.portfolio_maintenance_margin(prices)
 
     def _finalize_open_trades(self, last_bar: int) -> None:
         if last_bar < 0:
             return
         data = self.data
         end_ns = int(data.close_times_ns[last_bar])
-        cm = self.capital_model
         for s, spec in enumerate(data.specs):
             pos = self.positions[(s, PositionSide.NET)]
             if pos.qty == 0.0:
                 continue
+            cm = self.capital_models[s]
             mark_px = float(data.raw_close[last_bar, s]) if data.valid[last_bar, s] else pos.last_valid_price
+            fx = self.fx_rate_at(last_bar, s)
             mult = spec.contract_multiplier
             if cm == CapitalModel.MARGIN_WALLET:
                 sign = 1.0 if pos.qty > 0.0 else -1.0
-                unreal = sign * abs(pos.qty) * mult * (mark_px - pos.avg_entry_price)
-                pnl = pos.trade_realized_partial + unreal - pos.trade_fees - pos.trade_funding - pos.trade_borrow
+                unreal = sign * abs(pos.qty) * mult * (mark_px - pos.avg_entry_price) * fx
+                pnl = pos.trade_realized_partial + unreal - pos.trade_fees - pos.trade_tax - pos.trade_funding - pos.trade_swap - pos.trade_borrow
             elif pos.qty > 0.0:
                 pnl = (
                     pos.trade_realized_partial
-                    + pos.qty * mult * mark_px
+                    + pos.qty * mult * mark_px * fx
                     - pos.cost_basis
                     + pos.trade_dividends
                     + pos.trade_cash_in_lieu
                     - pos.trade_fees
+                    - pos.trade_tax
                     - pos.trade_borrow
                     - pos.trade_funding
+                    - pos.trade_swap
                 )
             else:
                 pnl = (
                     pos.trade_realized_partial
                     + pos.cost_basis
-                    - abs(pos.qty) * mult * mark_px
+                    - abs(pos.qty) * mult * mark_px * fx
                     + pos.trade_dividends
                     + pos.trade_cash_in_lieu
                     - pos.trade_fees
+                    - pos.trade_tax
                     - pos.trade_borrow
                     - pos.trade_funding
+                    - pos.trade_swap
                 )
             entry_notional = pos.trade_invested
             self.trades.append(
@@ -1758,6 +2436,8 @@ class ClockEngine:
                     bars=max(1, last_bar - pos.entry_bar + 1),
                     days=(end_ns - pos.entry_time_ns) / DAY_NS if pos.entry_time_ns else 0.0,
                     exit_by="open at the end",
+                    swap=pos.trade_swap,
+                    tax=pos.trade_tax,
                 )
             )
             self._next_trade_id += 1

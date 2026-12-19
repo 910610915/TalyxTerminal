@@ -812,6 +812,7 @@ def _official(market: Market) -> list:
     from .sources.databento import DatabentoSource
     from .sources.eastmoney import EastmoneySource
     from .sources.fugle import FugleSource
+    from .sources.futu_openapi import FutuOpenApiSource
     from .sources.gateways import FutuSource, IbSource
     from .sources.hkex import HkexListings
     from .sources.indices import Sp500History
@@ -830,4 +831,5 @@ def _official(market: Market) -> list:
             NasdaqListings(market), Sp500History(market), SecFilings(market), CoinGecko(market),
             BaostockSource(market), TushareSource(market), FugleSource(market), HkexListings(market),
             AlpacaSource(market),
-            SharadarSource(market), DatabentoSource(market), IbSource(market), FutuSource(market)]
+            SharadarSource(market), DatabentoSource(market), IbSource(market), FutuSource(market),
+            FutuOpenApiSource(market)]

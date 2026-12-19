@@ -243,11 +243,30 @@ class ObjectStore:
             )
 
         if args.get("fromVersion") and self.library is not None:
-            if self.library.store.get_version(args["fromVersion"]) is None:
+            ver = self.library.store.get_version(args["fromVersion"])
+            if ver is None:
                 raise ContractError(
                     "not_found",
                     t("Snapshot version {version_id} was not found.", version_id=args["fromVersion"]),
                 )
+            item = self.library.store.get_item(item_id=ver["itemId"])
+            ver_kind = item["kind"] if item else None
+            ver_settings = (ver.get("meta") or {}).get("settings") or {}
+            ver_data = dict(ver_settings.get("data") or {})
+            inherited_data: dict[str, Any] = {}
+            for key in ("symbols", "list", "listId", "index", "timeframe", "since", "start", "until", "end"):
+                if ver_data.get(key):
+                    inherited_data[key] = ver_data[key]
+            if ver_kind == "allocation" and not any(inherited_data.get(k) for k in ("symbols", "list", "listId", "index")):
+                pool = (ver_settings.get("params") or {}).get("pool") or []
+                market_syms = [
+                    r.get("instrumentId") or r.get("ticker")
+                    for r in pool
+                    if isinstance(r, dict) and not r.get("versionId") and not r.get("strategyObjectId") and (r.get("instrumentId") or r.get("ticker"))
+                ]
+                if market_syms:
+                    inherited_data["symbols"] = market_syms
+            args = {**args, "_fromVersionKind": ver_kind, "_fromVersionData": inherited_data}
 
         preset = None
         if args.get("preset"):
@@ -362,6 +381,25 @@ class ObjectStore:
             run = self.records.find(RUN, record["settings"]["fromRun"]["runId"])
             if not run or run.get("deleted") or run["workspaceId"] != record["workspaceId"]:
                 raise ContractError("conflict", t("The original run for this review notebook is missing."))
+        if record["kind"] == "allocation":
+            pool = (record.get("settings") or {}).get("params", {}).get("pool") or []
+            for row in pool:
+                if isinstance(row, dict) and row.get("strategyObjectId") and not row.get("versionId"):
+                    soid = str(row["strategyObjectId"])
+                    target_obj = self.records.find(OBJECT, soid)
+                    if (
+                        target_obj is None
+                        or target_obj.get("deleted")
+                        or target_obj.get("kind") != "strategy"
+                        or target_obj.get("workspaceId") != record["workspaceId"]
+                    ):
+                        raise ContractError(
+                            "conflict" if restoring else "not_found",
+                            t("Referenced workspace strategy '{object_id}' was not found.", object_id=soid),
+                        )
+                    row.setdefault("name", target_obj["name"])
+                    row.setdefault("ticker", soid)
+                    row.setdefault("group", "Strategies")
         bindings = self.bindings(record)
         missing = self.references.missing_versions([vid for vid, _ in bindings])
         if missing:
@@ -432,6 +470,42 @@ class ObjectStore:
                     next_settings[section] = _merge_settings(next_settings[section], args[section])
                 else:
                     next_settings[section] = args[section]
+
+        if current["kind"] == "strategy":
+            from ..native import capabilities as CAP
+            from . import strategy_settings as SS
+
+            prev_run = dict(before_settings.get("run") or {})
+            next_run = dict(next_settings.get("run") or {})
+            if "data" in args and isinstance(next_settings.get("data"), dict):
+                syms = next_settings["data"].get("symbols") or []
+                if isinstance(syms, list) and syms:
+                    inferred_markets: list[str] = []
+                    for item in syms:
+                        if isinstance(item, dict) and isinstance(item.get("instrument"), dict):
+                            rec = item["instrument"]
+                        elif isinstance(item, dict):
+                            rec = item
+                        else:
+                            rec = {"symbol": str(item)}
+                        try:
+                            cap = CAP.classify_instrument(rec)
+                            if cap.market and cap.market != "OTHER":
+                                inferred_markets.append(cap.market)
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                    if inferred_markets:
+                        pruned_run, _ = CAP.prune_run_settings_for_markets(next_run, inferred_markets)
+                        next_run = pruned_run
+            if (
+                isinstance(args.get("run"), dict)
+                and isinstance(args["run"].get("exchange"), dict)
+                and "leverage" in args["run"]["exchange"]
+                and "maxPosition" not in args["run"]
+            ):
+                next_run = SS.sync_max_position_with_leverage(prev_run, next_run)
+            if next_run:
+                next_settings["run"] = next_run
 
         validated_settings = adapter.validate_settings(next_settings, mode=next_mode)
         next_name = _clean_name(args["name"], current["name"]) if args.get("name") is not None else current["name"]
@@ -526,6 +600,28 @@ class ObjectStore:
                 record = self.get(object_id)
                 if self.has_active_runs(object_id):
                     raise ContractError("busy", t("Cannot delete {name} while it has an active run.", name=record["name"]))
+                if record["kind"] == "strategy":
+                    referencing = [
+                        obj["name"]
+                        for obj in self.records.list(OBJECT)
+                        if not obj.get("deleted")
+                        and obj.get("kind") == "allocation"
+                        and obj.get("workspaceId") == record["workspaceId"]
+                        and any(
+                            isinstance(r, dict) and r.get("strategyObjectId") == object_id and not r.get("versionId")
+                            for r in ((obj.get("settings") or {}).get("params") or {}).get("pool") or []
+                        )
+                    ]
+                    if referencing:
+                        raise ContractError(
+                            "conflict",
+                            t(
+                                "Cannot delete strategy '{name}' because it is referenced by Allocation object(s): {owners}.",
+                                name=record["name"],
+                                owners=", ".join(referencing[:10]),
+                            ),
+                            {"referencingObjects": referencing},
+                        )
                 if expected is not None and expected != record:
                     raise ContractError("conflict", t("The project changed before deletion."))
                 refs = self.references.owner_refs(object_id) if self.references is not None else []

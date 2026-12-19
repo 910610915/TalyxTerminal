@@ -56,7 +56,9 @@ def simulate(panel, groups, *, count, holding, delay, return_clock, cost_bps, bo
     at_open = normalize_return_clock(return_clock) == "next_open_to_next_open"
     times = panel.bar_opens if at_open else panel.bar_closes
     price = opened if at_open else close
-    available = (price > 0) & (at_open | (panel.fields["volume"] > 0))
+    vol_bearing = panel.volume_bearing_mask()
+    vol_ok = np.where(vol_bearing[None, :], np.isfinite(panel.fields["volume"]) & (panel.fields["volume"] > 0), True)
+    available = (price > 0) & vol_ok
     settlement = np.zeros_like(available)
     times, price = times.copy(), price.copy()
     for j, name in enumerate(panel.columns):

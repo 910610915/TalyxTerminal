@@ -24,6 +24,8 @@ import {
   type SignalSections,
 } from "./api";
 import { signalKeyNumbers } from "./SignalWork";
+import { TABULAR_ML_HYPERPARAMS } from "./SignalSetup";
+import { flattenSignalSettings } from "./SignalResults";
 
 describe("Signal Research 4-mode logic & projections", () => {
   it("exposes all 4 modes with canonical labels", () => {
@@ -295,5 +297,78 @@ describe("Signal Research 4-mode logic & projections", () => {
       codeDirty: false,
     }, finished, { projectDigest: "aaa", bindings: [["ver_1", "input:f1"]] });
     expect(persistedDiff.map(d => d.label)).toEqual(["Rolling window", "Holding", "f1", "Code"]);
+  });
+
+  it("wires formula capability warnings, Tabular ML hyperparams, and translated settings snapshot", async () => {
+    const call = vi.fn(async () => ({
+      valid: true,
+      errors: [],
+      warnings: [{ code: "missing_field", severity: "warning", fields: ["$vwap"], symbols: ["US:AAPL"], count: 1, message: "$vwap unavailable on 1 symbol" }],
+      operators: ["CSRank"],
+      fields: ["$vwap"],
+    }));
+    const res = await signalApi({ actions: { call } } as unknown as ModuleContext).validateFormula("CSRank($vwap)", "obj_1");
+    expect(res.valid).toBe(true);
+    expect(res.warnings).toHaveLength(1);
+    expect(res.warnings[0].message).toContain("$vwap");
+
+    expect(TABULAR_ML_HYPERPARAMS.lightgbm.map(h => h.key)).toContain("n_estimators");
+    expect(TABULAR_ML_HYPERPARAMS.xgboost.map(h => h.key)).toContain("max_depth");
+    expect(TABULAR_ML_HYPERPARAMS.catboost.map(h => h.key)).toContain("iterations");
+    expect(TABULAR_ML_HYPERPARAMS.ridge.map(h => h.key)).toEqual(["alpha"]);
+    expect(TABULAR_ML_HYPERPARAMS.lasso.map(h => h.key)).toEqual(["alpha"]);
+    expect(TABULAR_ML_HYPERPARAMS.linear).toEqual([]);
+
+    const rows = flattenSignalSettings({
+      returnClock: "next_open_to_next_open",
+      extremes: "mad3",
+      filters: { halted: true, newListingDays: 60 },
+      hyperparams: { learning_rate: 0.05 },
+    });
+    expect(rows).toEqual([
+      ["Return clock", "Next open → Next open"],
+      ["Extremes", "MAD × 3"],
+      ["Exclude halted bars", "On"],
+      ["Min listing age", "60"],
+      ["Learning rate", "0.05"],
+    ]);
+
+    // Checkpoint 2 regression: zero raw internal keys (data.adjustment, data.start, minNames, formula) in settings snapshot
+    const fullSnap = flattenSignalSettings({
+      mode: "formula",
+      data: {
+        adjustment: "split_dividend",
+        since: "2024-01-01",
+        start: "2024-01-01",
+        until: "latest",
+        end: "latest",
+        timeframe: "1d",
+        symbols: ["US:SPY", "US:QQQ"],
+        candidates: { index: { instrument: { instrumentId: "idx_sp500", symbol: "^GSPC", displaySymbol: "S&P 500" } } },
+        freezeId: "frz_123",
+      },
+      minNames: 3,
+      params: { weighting: "rolling_ic", algorithm: "ridge", featureSet: "alpha158" },
+    });
+    const keys = fullSnap.map(([k]) => k);
+    expect(keys).not.toContain("data.adjustment");
+    expect(keys).not.toContain("data.start");
+    expect(keys).not.toContain("data.since");
+    expect(keys).not.toContain("data.end");
+    expect(keys).not.toContain("data.until");
+    expect(keys).not.toContain("data.symbols");
+    expect(keys).not.toContain("data.timeframe");
+    expect(keys).not.toContain("data.candidates.index.instrument.instrumentId");
+    expect(keys).not.toContain("minNames");
+    expect(keys).not.toContain("data.freezeId");
+    expect(fullSnap).toContainEqual(["Mode", "Formula"]);
+    expect(fullSnap).toContainEqual(["Prices", "Split & dividend"]);
+    expect(fullSnap).toContainEqual(["From", "2024-01-01"]);
+    expect(fullSnap).toContainEqual(["To", "Latest close"]);
+    expect(fullSnap).toContainEqual(["Interval", "Daily"]);
+    expect(fullSnap).toContainEqual(["Symbols", "SPY, QQQ"]);
+    expect(fullSnap).toContainEqual(["Candidates", "S&P 500"]);
+    expect(fullSnap).toContainEqual(["Min names", "3"]);
+    expect(fullSnap).toContainEqual(["Weighting", "Rolling IC"]);
   });
 });

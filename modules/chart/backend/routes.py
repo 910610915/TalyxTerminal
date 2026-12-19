@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator
 import orjson
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from talyx_sdk import ContractError, wire
 from talyx_sdk.i18n import t
 
@@ -93,6 +93,13 @@ def router(app) -> FastAPI:
 
         routes.add_api_route(path, endpoint_for(), methods=["POST"], response_model=response_model,
                              response_model_exclude_unset=False)
+
+    async def download_export(download_id: str, request: Request):
+        workspace = _workspace(request.headers)
+        path, media_type, filename = app.export_download(workspace, download_id)
+        return FileResponse(path, media_type=media_type, filename=filename)
+
+    routes.add_api_route("/charts/export/{download_id}", download_export, methods=["GET"])
 
     @routes.exception_handler(ContractError)
     async def failed(_request, error: ContractError):

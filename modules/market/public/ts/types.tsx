@@ -2481,6 +2481,8 @@ type: ("string" | "integer" | "boolean" | "choice")
 choices?: (string[] | null)
 secret: boolean
 required: boolean
+multiline?: boolean
+default?: (string | number | boolean | null)
 }
 
 export const MODULE = "market";

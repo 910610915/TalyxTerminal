@@ -105,10 +105,13 @@ def test_run_statistics_need_sixty_daily_returns_and_a_trade():
     equity = list(100 * np.cumprod(np.concatenate([[1.0], 1 + rng.normal(0.001, 0.01, 59)])))
     short = M.run_statistics(equity, 252, 0.0, pnls=[1.0], trades=1)
     assert short["days"] == 59
-    assert all(short[key] is None for key in ("cagr", "volatility", "sharpe", "sortino", "calmar", "turnover", "costsAYear"))
+    # v0.3.9: Short samples (< 60 days) compute full metrics with shortSample flag instead of blanking to None.
+    assert short["shortSample"] is True
+    assert all(short[key] is not None for key in ("cagr", "volatility", "sharpe", "sortino", "calmar"))
     assert short["totalReturn"] is not None and short["maxDrawdown"] is not None
     equity.append(equity[-1] * 1.001)
     enough = M.run_statistics(equity, 252, 0.0, pnls=[1.0], trades=1)
+    assert enough["shortSample"] is False
     assert enough["sharpe"] == pytest.approx(M.sharpe(M.returns_of(equity), 252))
     idle = M.run_statistics(equity, 252, 0.0, pnls=[], trades=0)
     assert idle["sharpe"] is None and idle["cagr"] == enough["cagr"]

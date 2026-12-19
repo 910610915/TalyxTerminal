@@ -258,12 +258,15 @@ export type SourceStatus = "ok" | "untested" | "cooling" | "unreachable" | "need
 
 export interface Source {
   id: string; name: string; status: SourceStatus; statusText: string; retrying?: boolean; needsAction?: boolean; key: "none" | "optional" | "required" | "local";
-  keySet?: boolean; enabled: boolean; paid: boolean; coverage: CoverageRow[]; settings: { schema: SettingSpec[]; values: Record<string, Json> };
+  keySet?: boolean; enabled: boolean; paid: boolean; coverage: CoverageRow[]; settings: { schema: SettingSpec[]; values: Record<string, Json>; configuredSecrets?: string[] };
   lastTest: SourceTest | null;
 }
 export interface CoverageRow { scope: { markets?: string[]; venues?: string[]; assetClasses?: string[]; marketTypes?: string[] }; kind: string;
   periods?: { timeframe: string; depth: string }[]; priceBases?: string[]; live: string; historyRole?: string; delisted?: boolean }
-export interface SettingSpec { name: string; label: string; type: string; secret: boolean; required: boolean; choices?: string[] }
+export interface SettingSpec {
+  name: string; label: string; type: string; secret: boolean; required: boolean;
+  choices?: string[]; multiline?: boolean; default?: string | number | boolean | null;
+}
 
 export interface SourceRow {
   source: { sourceId: string; name: string }; state: string; problem: { code: string; message: string; status?: number | null; retryAt?: string | null } | null;

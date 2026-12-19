@@ -1,6 +1,6 @@
 [project]
 name = "talyx"
-version = "0.3.81"
+version = "0.3.90"
 description = "TALYX — local-first modular workspace (new-era repository)"
 requires-python = ">=3.11"
 dependencies = [
@@ -50,6 +50,7 @@ dependencies = [
     "socksio==1.0.0",
     "pysocks==1.7.1",
     "futu-api>=10,<11",
+    "cryptography>=50,<51",
     "MetaTrader5>=5.0,<6; sys_platform == 'win32'",
     "skfolio>=1.15.10",
     "lightgbm>=4.6",

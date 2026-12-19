@@ -187,7 +187,10 @@ export async function executeChartNavigation(
       if (typeof command.at !== "number" || !Number.isFinite(command.at)) {
         throw failure("invalid_input", t("goto_time requires a timestamp"));
       }
-      backfilling = times.length > 0 && command.at < times[0] && entry.feed.hasMoreBefore && !entry.feed.limitReached;
+      backfilling = times.length > 0 && (
+        (command.at < times[0] && entry.feed.hasMoreBefore)
+        || (command.at > times[times.length - 1] && entry.feed.hasMoreAfter)
+      );
       focusChart(chartId, { at: command.at });
       break;
     }
@@ -195,7 +198,10 @@ export async function executeChartNavigation(
       if (typeof command.from !== "number" || !Number.isFinite(command.from)) {
         throw failure("invalid_input", t("goto_range requires a start timestamp"));
       }
-      backfilling = times.length > 0 && command.from < times[0] && entry.feed.hasMoreBefore && !entry.feed.limitReached;
+      backfilling = times.length > 0 && (
+        (command.from < times[0] && entry.feed.hasMoreBefore)
+        || (command.from > times[times.length - 1] && entry.feed.hasMoreAfter)
+      );
       focusChart(chartId, { from: command.from, to: command.to ?? null });
       break;
     }

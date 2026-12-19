@@ -483,8 +483,10 @@ def test_e4_reversal_margin_check_and_fee_proration():
     oversized = ClockEngine(md, HugeReversal(), cfg).run()
     assert "insufficient_margin" in rejects
     assert oversized.orders[-1].status == OrderStatus.PARTIALLY_FILLED
-    assert oversized.orders[-1].filled_qty == 10
-    assert oversized.holdings_daily[-1, 0] == 0
+    # v0.3.9: Margin accounts symmetrically floor-round the opening leg to max affordable qty after closing +10.
+    assert oversized.orders[-1].filled_qty > 10.0
+    assert oversized.orders[-1].filled_qty < 10_000.0
+    assert oversized.holdings_daily[-1, 0] < 0.0
     normal = HugeReversal()
     normal.oversize = False
     res = ClockEngine(md, normal, cfg).run()

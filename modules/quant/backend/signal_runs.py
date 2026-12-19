@@ -15,6 +15,7 @@ import pandas as pd
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from ..native import capabilities as CAP
 from ..native.market_facts import column_aliases, released_indices
 from ..native.signal_engine import (
     SignalPanel,
@@ -57,10 +58,16 @@ def _load_freeze_panel(services, freeze_id: str, *, adjustment: str = "split_div
         for j, code in enumerate(codes):
             if code == "USD":
                 continue
-            key = f"FX:{code}_USD"
-            if not fx or key not in fx["byInstrument"]:
+            by_inst = (fx or {}).get("byInstrument") or {}
+            cand_keys = [f"FX:{code}_USD"]
+            if code == "CNH":
+                cand_keys.append("FX:CNY_USD")
+            elif code == "CNY":
+                cand_keys.append("FX:CNH_USD")
+            key = next((k for k in cand_keys if k in by_inst), None)
+            if key is None:
                 raise ContractError("no_data", t("No exchange rate is available for {code} and USD.", code=code))
-            leg = fx["byInstrument"][key]
+            leg = by_inst[key]
             rows = leg["rows"]
             pos = released_indices([r["knownAt"] for r in rows], cutoff)
             if not rows or ((pos < 0) & np.isfinite(panel.fields["raw_close"][:, j])).any():
@@ -130,7 +137,29 @@ async def prepare_signal(run, args, services, call) -> str:
     data_cfg = settings.get("data") or {}
     raw_end = data_cfg.get("end") or data_cfg.get("until")
     extras = set(data_cfg.get("extras") or [])
-    extras.update(("industry", "shares"))
+
+    # On-demand industry & shares fetching: only request equity metadata when actually needed
+    mode = str(settings.get("mode") or "formula")
+    resolved = resolve(settings, mode)
+    run_cfg = resolved["run"]
+    params_cfg = resolved["params"]
+    code_text = None
+    if mode == "code" and run.get("directory") and run.get("entry"):
+        entry_path = Path(run["directory"]) / str(run["entry"])
+        if entry_path.is_file():
+            code_text = entry_path.read_text(encoding="utf-8", errors="replace")
+    probe_cfg = {
+        "mode": mode,
+        "formula": settings.get("formula") or "",
+        "labelFormula": params_cfg.get("labelFormula") or "",
+        "neutralize": run_cfg.get("neutralize") or "none",
+    }
+    extras.update(CAP.required_signal_extras(probe_cfg, code_text=code_text))
+    if mode == "tabular_ml" and "styles" in str(params_cfg.get("featureSet") or ""):
+        extras.update(("industry", "shares"))
+    if data_cfg.get("universe") == "code":
+        extras.update(("shares", "st", "fx"))
+
     res = await services.freeze.freeze_bars(
         **universe_request(data_cfg),
         timeframe=data_cfg.get("timeframe", "1d"),
@@ -145,9 +174,13 @@ async def prepare_signal(run, args, services, call) -> str:
 
 def _eligible(panel, run):
     filters = run["filters"]
-    panel.eligible, _ = panel.filter_mask(filter_halted=filters["halted"],
-                                          new_listing_days=filters["newListingDays"],
-                                          illiquid_percentile=filters["illiquidPercentile"])
+    min_keep = max(int(run.get("groups") or 5), int(run.get("minNames") or 5))
+    panel.eligible, _ = panel.filter_mask(
+        filter_halted=filters["halted"],
+        new_listing_days=filters["newListingDays"],
+        illiquid_percentile=filters["illiquidPercentile"],
+        min_keep=min_keep,
+    )
     return panel.eligible
 
 
@@ -213,6 +246,16 @@ def _execute_signal_pipeline(
         )
     elif mode == "tabular_ml":
         gen = _model(panel, params_cfg, upstream_factors, fwd_returns, decision_times, settlement_times)
+        if extremes != "none" or scale != "none" or neutralize_mode != "none":
+            gen["raw"] = gen["signal"].copy()
+            gen["signal"] = preprocess_cross_section(
+                gen["signal"],
+                eligible,
+                extremes=extremes,
+                scale=scale,
+                neutralize_mode=neutralize_mode,
+                panel=panel,
+            )
     elif mode == "code":
         if not code_source:
             raise ValueError("Signal code mode requires a source file defining compute(data).")

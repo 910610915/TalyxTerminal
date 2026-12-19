@@ -35,6 +35,7 @@ import {
   signalModeLabel,
   SIGNAL_MODES,
   type FormulaError,
+  type FormulaWarning,
   type SignalInputsPreflight,
   type SignalLibraryCandidate,
   type SignalMode,
@@ -112,6 +113,7 @@ export function SignalPage({
   // ── Local draft state for formula, params, run, libraryInputs ──
   const [formula, setFormula] = useState<string>(detail.settings.formula ?? "");
   const [formulaErr, setFormulaErr] = useState<FormulaError | null>(null);
+  const [formulaWarnings, setFormulaWarnings] = useState<FormulaWarning[]>([]);
   const [validatingFormula, setValidatingFormula] = useState(false);
   const [writingCode, setWritingCode] = useState(false);
 
@@ -132,9 +134,10 @@ export function SignalPage({
   const scheduleSave = draft.change;
   const [offerCopy, setOfferCopy] = useState(false);
 
-  // Instant debounced formula validation in formula mode
+  // Instant debounced formula validation in formula mode (including capability pre-check warnings)
+  const dataKey = JSON.stringify(data);
   useEffect(() => {
-    if (mode !== "formula") { setFormulaErr(null); setValidatingFormula(false); return; }
+    if (mode !== "formula") { setFormulaErr(null); setFormulaWarnings([]); setValidatingFormula(false); return; }
     let live = true;
     setValidatingFormula(true);
     const timer = setTimeout(() => {
@@ -142,17 +145,19 @@ export function SignalPage({
         res => {
           if (!live) return;
           setFormulaErr(res.valid ? null : (res.errors[0] ?? { kind: "syntax", at: 0, length: 0, message: t("Invalid formula") }));
+          setFormulaWarnings(res.warnings ?? []);
           setValidatingFormula(false);
         },
         reason => {
           if (!live) return;
           setFormulaErr({ kind: "syntax", at: 0, length: 0, message: reason instanceof Error ? reason.message : String(reason) });
+          setFormulaWarnings([]);
           setValidatingFormula(false);
         },
       );
     }, 220);
     return () => { live = false; clearTimeout(timer); };
-  }, [mode, formula, detail.id, sapi]);
+  }, [mode, formula, detail.id, dataKey, sapi]);
 
   const handleFormulaChange = (next: string) => {
     setFormula(next);
@@ -533,6 +538,7 @@ export function SignalPage({
             <SignalFormulaBar
               value={formula}
               error={formulaErr}
+              warnings={formulaWarnings}
               validating={validatingFormula}
               operators={options?.operatorSpecs ?? []}
               fields={options?.fields ?? []}

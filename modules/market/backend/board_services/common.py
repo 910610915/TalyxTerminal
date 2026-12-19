@@ -101,7 +101,13 @@ def is_market_closed(rec: dict[str, Any]) -> bool:
 
 
 def market_code_for_venue(venue: str) -> str:
-    return "CN" if venue == "CN" else "HK" if venue == "HK" else "US" if venue == "US" else "FX" if venue == "FX" else "CR"
+    v = (venue or "").strip()
+    vu = v.upper()
+    if vu in ("CN", "HK", "US", "TW", "FX"):
+        return vu
+    if v.lower().startswith("mt5:"):
+        return "FX"
+    return "CR"
 
 
 def annualized_volatility_pct(
@@ -157,14 +163,16 @@ def compute_adjusted_metrics(
     last_adj = float(a_c[-1])
     out: dict[str, Any] = {
         "last": last_raw,
-        "spark": [round(float(x), 6 if x < 1 else 4) for x in a_c[-60:].tolist()],
+        "dailySpark": [round(float(x), 6 if x < 1 else 4) for x in a_c[-60:].tolist()],
     }
     if len(a_c) >= 2 and a_c[-2] > 0:
-        prev_raw = float(r_c[-2])
         prev_adj = float(a_c[-2])
-        out["prev"] = prev_raw
+        # Map adjusted prior close into ``last_raw``'s price space so ``prev``, ``chg``, and ``pct``
+        # stay mutually consistent on ex-dividend and split days (where ``prev_raw != prev_adj``).
+        prev_equiv = round(last_raw * (prev_adj / last_adj), 6) if last_adj > 0 else float(r_c[-2])
+        out["prev"] = prev_equiv
         out["pct"] = round((last_adj / prev_adj - 1.0) * 100.0, 2)
-        out["chg"] = round(last_raw - prev_raw, 6)
+        out["chg"] = round(last_raw - prev_equiv, 6)
 
     def _ret_back(bars_back: int) -> float | None:
         if len(a_c) > bars_back:
@@ -288,14 +296,15 @@ def overlay_tencent_with_spark_guard(entry: dict[str, Any], tc: dict[str, Any]) 
         entry["pct"] = tc_pct
     elif entry.get("last") is not None and entry.get("prev") and entry["prev"] > 0:
         entry["pct"] = round((entry["last"] / entry["prev"] - 1.0) * 100.0, 2)
-    spark_pts = entry.get("spark") or []
-    if spark_pts and entry.get("last") is not None and entry.get("prev") and entry["prev"] > 0:
-        sp_last = spark_pts[-1]
-        rel_diff = abs(sp_last - entry["last"]) / max(abs(entry["last"]), 1e-6)
-        sp_dir = sp_last - entry["prev"]
-        tc_dir = entry["last"] - entry["prev"]
-        if rel_diff > 0.005 or (abs(tc_dir) > 1e-6 and sp_dir * tc_dir < 0):
-            entry["spark"] = []
+    for skey in ("intradaySpark", "spark"):
+        spark_pts = entry.get(skey) or []
+        if spark_pts and entry.get("last") is not None and entry.get("prev") and entry["prev"] > 0:
+            sp_last = spark_pts[-1]
+            rel_diff = abs(sp_last - entry["last"]) / max(abs(entry["last"]), 1e-6)
+            sp_dir = sp_last - entry["prev"]
+            tc_dir = entry["last"] - entry["prev"]
+            if rel_diff > 0.005 or (abs(tc_dir) > 1e-6 and sp_dir * tc_dir < 0):
+                entry[skey] = []
 
 
 def compute_breadth_buckets(pcts: list[float], *, cn_limits: bool = False) -> dict[str, Any]:

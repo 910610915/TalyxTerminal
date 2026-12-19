@@ -340,9 +340,10 @@ def test_walk_forward_anchored_and_rolling_with_warmup_and_handoff_cost(window_t
         assert wf["windows"][1]["trainFrom"] == wf["windows"][0]["trainFrom"]
     else:
         assert wf["windows"][1]["trainFrom"] > wf["windows"][0]["trainFrom"]
-    # Because AlwaysLong holds an open position at OOS window end, handoff close cost MUST be > 0!
-    assert wf["totalHandoffCloseCost"] > 0.0
-    assert all(w["handoffCloseCost"] > 0.0 for w in wf["windows"])
+    # Continuous carried-position Walk-Forward (v0.3.9): carries positions across window boundaries with 0 forced close cost!
+    assert wf["handoff"] == "continuous_carry"
+    assert wf["totalHandoffCloseCost"] == 0.0
+    assert all(w["handoffCloseCost"] == 0.0 for w in wf["windows"])
     assert len(wf["stitched"]) > 20
     # Neutral efficiency ratio check (no pass/fail labels)
     assert wf["efficiency"] is None or isinstance(wf["efficiency"], float)
@@ -743,7 +744,7 @@ def test_b3a_cold_start_defaults_and_presets_populate_valid_2y_range():
 
     # 3) Preset list carries label + valid since/until
     presets = preset_list()
-    assert len(presets) == 5
+    assert len(presets) == 6
     for p in presets:
         assert p["label"] and p["name"]
         assert p["data"]["since"] == expected_since

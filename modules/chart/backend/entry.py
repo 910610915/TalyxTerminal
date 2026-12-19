@@ -303,7 +303,12 @@ async def backfill_chart(input: m.BackfillChart, call: Call) -> w.BackfillResult
     history with read_data or export_chart. Returns loaded, reachedStart and limitReached."""
     if (input.to is None) == (input.bars is None):
         raise ContractError("invalid_input", t("Give exactly one of to and bars"))
-    body = w.Backfill(chartId=input.chartId, bars=input.bars, to=actions.ms_of(input.to, "to") if input.to is not None else None)
+    body = w.Backfill(
+        chartId=input.chartId,
+        bars=input.bars,
+        to=actions.ms_of(input.to, "to") if input.to is not None else None,
+        direction=input.direction,
+    )
     return await app.backfill(actions.workspace_of(call), body)
 
 

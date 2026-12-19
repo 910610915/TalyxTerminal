@@ -27,6 +27,12 @@ export function walkNumbers(walk: Walk) {
   };
 }
 
+export function walkUnitShort(unit?: Walk["unit"]): string {
+  if (unit === "day") return t.c("unit", "d");
+  if (unit === "week") return t.c("unit", "wk");
+  return t.c("unit", "mo");
+}
+
 export function WalkView({detail}: {detail: SweepDetail}) {
   const walk = detail.walk;
   if (!walk || walk.windows.length === 0) {
@@ -35,19 +41,31 @@ export function WalkView({detail}: {detail: SweepDetail}) {
   const n = walkNumbers(walk);
   const eff = walk.efficiency;
   const modeLabel = walk.windowType === "anchored" ? t("Anchored") : t("Rolling");
+  const unitShort = walkUnitShort(walk.unit);
+  const continuousCarry = walk.handoff === "continuous_carry";
+  const windowDelta = continuousCarry
+    ? t("positions carried continuously")
+    : walk.totalHandoffCloseCost
+      ? t("handoff cost {cost}", { cost: nf(walk.totalHandoffCloseCost, 2) })
+      : undefined;
   const items = [
     {label: t("Return, out of sample"), value: sgnPc(n.total, 1), tone: n.total == null ? undefined : n.total < 0 ? "down" as const : "up" as const, delta: n.from && n.to ? `${monthYear(n.from)} – ${monthYear(n.to)}` : undefined},
     {label: t("Sharpe, out of sample"), value: nf(n.sharpeOut, 2)},
     {label: t("Sharpe, picked on"), value: nf(n.sharpeIn, 2), delta: t("mean of the windows")},
     {label: t("Efficiency"), value: eff == null ? "—" : nf(eff, 2), delta: modeLabel},
-    {label: t("Windows"), value: String(walk.windows.length), delta: walk.totalHandoffCloseCost ? t("handoff cost {cost}", { cost: nf(walk.totalHandoffCloseCost, 2) }) : undefined},
+    {label: t("Windows"), value: String(walk.windows.length), delta: windowDelta},
     {label: t("Max drawdown"), value: sgnPc(n.maxDrawdown, 1), delta: t("out of sample")},
   ];
   return <div className="sv-walk">
     <TxKeyNumbers items={items} />
     <TxRegionHead
-      title={t("Out of sample, stitched")}
-      sub={t("{mode} · train {pickOn}m / test {trade}m", { mode: modeLabel, pickOn: walk.pickOn, trade: walk.trade })}
+      title={continuousCarry ? t("Out of sample, continuous carry") : t("Out of sample, stitched")}
+      sub={t("{mode} · train {pickOn}{unit} / test {trade}{unit}", {
+        mode: modeLabel,
+        pickOn: walk.trainLength ?? walk.pickOn,
+        trade: walk.testLength ?? walk.trade,
+        unit: unitShort,
+      })}
     />
     <Fig fig={detail.figures.walk} label={t("Walk-forward equity")} />
     <TxRegionHead title={t("Windows")} sub={String(walk.windows.length)} />

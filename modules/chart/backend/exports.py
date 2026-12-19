@@ -28,30 +28,52 @@ BAR_COLUMNS = ("time", "closeTime", "open", "high", "low", "close", "volume")
 MEDIA = {"csv": "text/csv", "json": "application/json", "parquet": "application/vnd.apache.parquet"}
 
 
-def table(flow: ChartFlow) -> dict[str, list]:
+def snapshot(flow: ChartFlow) -> tuple[dict[str, list], list[tuple[str, list, dict[str, list]]]]:
+    """Cheaply snapshot raw bar/indicator lists on the event loop so alignment & encoding run off-loop."""
     feed = flow.shown
     if not flow.current or feed is None or not feed.ready.is_set():
         raise ContractError("unavailable", t("The chart has no bars yet"))
-    columns = {name: list(feed.columns[name]) for name in BAR_COLUMNS}
-    row_of = {time: index for index, time in enumerate(columns["time"])}
+    bar_columns = {name: list(feed.columns[name]) for name in BAR_COLUMNS}
     bindings = flow.replay_bindings if flow.replay else flow.bindings
+    indicators: list[tuple[str, list, dict[str, list]]] = []
     for binding in bindings.values():
         output = binding.instance.output if binding.instance is not None else None
         if output is None:
             continue
         label = binding.ref["id"].removesuffix(".py")
-        for key, values in output["values"].items():
-            if key.startswith(ALERT_CONDITION):
-                continue
+        values_copy = {
+            key: list(values)
+            for key, values in output["values"].items()
+            if not key.startswith(ALERT_CONDITION)
+        }
+        if values_copy:
+            indicators.append((label, list(output["time"]), values_copy))
+    return bar_columns, indicators
+
+
+def assemble_table(
+    bar_columns: dict[str, list],
+    indicators: list[tuple[str, list, dict[str, list]]],
+) -> dict[str, list]:
+    columns = {name: list(values) for name, values in bar_columns.items()}
+    row_of = {bar_time: index for index, bar_time in enumerate(columns["time"])}
+    n_rows = len(columns["time"])
+    for label, ind_times, ind_values in indicators:
+        for key, values in ind_values.items():
             name, suffix = f"{label}: {key}", 2
             while name in columns:
                 name, suffix = f"{label} ({suffix}): {key}", suffix + 1
-            column = [None] * len(columns["time"])
-            for bar_time, value in zip(output["time"], values, strict=True):
-                if bar_time in row_of:
-                    column[row_of[bar_time]] = value
+            column = [None] * n_rows
+            for bar_time, value in zip(ind_times, values, strict=True):
+                idx = row_of.get(bar_time)
+                if idx is not None:
+                    column[idx] = value
             columns[name] = column
     return columns
+
+
+def table(flow: ChartFlow) -> dict[str, list]:
+    return assemble_table(*snapshot(flow))
 
 
 def encode(columns: dict[str, list], chart_format: str) -> bytes:

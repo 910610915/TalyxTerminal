@@ -366,14 +366,24 @@ export interface DataDefaults {
   canShort: {allowed: boolean; blockedBy: string[]};
   instruments: {instrumentId: string; symbol: string; venue: string; venueLabel: string; marketType: string; assetClass: string; quote: string; timeframe: string; history: CoverageItem}[];
   account: {currency: string; capital: number; leverage: number; fee: {maker: number; taker: number} | null; defaults: {capital: number; leverage: number; fee: {maker: number; taker: number} | null}};
-  strategy?: Pick<import("./strategy/api").RunSettingsView, "defaults" | "kind" | "applicable" | "commission">;
+  strategy?: Pick<
+    import("./strategy/api").RunSettingsView,
+    "defaults" | "kind" | "applicable" | "commission" | "markets" | "currencies" | "isMultiMarket" | "isMultiCurrency" | "capabilities" | "reportProjection" | "notes"
+  >;
   market?: string;
+  markets?: string[];
+  currencies?: string[];
+  isMultiMarket?: boolean;
+  isMultiCurrency?: boolean;
   timezone?: string;
   dayStart?: string;
   fill?: string;
   shorting?: boolean;
   costs?: Record<string, unknown>;
   exchange?: Record<string, unknown>;
+  capabilities?: Record<string, unknown>;
+  reportProjection?: import("./strategy/api").ReportProjection;
+  notes?: string[];
 }
 
 export type SweepMetric = "totalReturn" | "dailySharpe" | "finalEquity" | "equityChange" | "winRate" | "orders";
@@ -763,18 +773,55 @@ export const api = (ctx: ModuleContext) => {
     },
     defaults: async (id: string): Promise<DataDefaults> => {
       const res = (await quant.read_object({objectId: id, part: "data_defaults"})) as Record<string, unknown>;
-      const def = res.defaults as {market: string; run: import("./strategy/api").RunSettings;
-        kind: import("./strategy/api").MarketKind; applicable: import("./strategy/api").RunSettingsView["applicable"];
-        commission: import("./strategy/api").RunSettingsView["commission"]; timezone?: string; dayStart?: string};
+      const def = res.defaults as {
+        market: string;
+        markets?: string[];
+        currencies?: string[];
+        isMultiMarket?: boolean;
+        isMultiCurrency?: boolean;
+        run: import("./strategy/api").RunSettings;
+        kind: import("./strategy/api").MarketKind;
+        applicable: import("./strategy/api").RunSettingsView["applicable"];
+        commission: import("./strategy/api").RunSettingsView["commission"];
+        capabilities?: Record<string, unknown>;
+        reportProjection?: import("./strategy/api").ReportProjection;
+        notes?: string[];
+        timezone?: string;
+        dayStart?: string;
+      };
       const {currency, capital, exchange, costs, fill, shorting} = def.run;
       const account = {capital, leverage: exchange.leverage, fee: null};
       return {
         canShort: {allowed: def.applicable.shorting, blockedBy: []},
         instruments: [],
         account: {...account, currency, defaults: account},
-        market: def.market, timezone: def.timezone, dayStart: def.dayStart,
-        fill, shorting: shorting === "allowed", costs, exchange,
-        strategy: {defaults: def.run, applicable: def.applicable, kind: def.kind, commission: def.commission},
+        market: def.market,
+        markets: def.markets,
+        currencies: def.currencies,
+        isMultiMarket: def.isMultiMarket,
+        isMultiCurrency: def.isMultiCurrency,
+        timezone: def.timezone,
+        dayStart: def.dayStart,
+        fill,
+        shorting: shorting === "allowed",
+        costs,
+        exchange,
+        capabilities: def.capabilities,
+        reportProjection: def.reportProjection,
+        notes: def.notes,
+        strategy: {
+          defaults: def.run,
+          applicable: def.applicable,
+          kind: def.kind,
+          commission: def.commission,
+          markets: def.markets,
+          currencies: def.currencies,
+          isMultiMarket: def.isMultiMarket,
+          isMultiCurrency: def.isMultiCurrency,
+          capabilities: def.capabilities,
+          reportProjection: def.reportProjection,
+          notes: def.notes,
+        },
       };
     },
     run: async (runId: string, cell?: number | null): Promise<RunView> => {

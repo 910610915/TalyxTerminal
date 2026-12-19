@@ -23,6 +23,7 @@ EASTMONEY_FIN_SUMMARY_URL = EM_DATACENTER_URL
 YAHOO_SPARK_URL = "https://query1.finance.yahoo.com/v8/finance/spark"
 YAHOO_CHART_URL = "https://query2.finance.yahoo.com/v8/finance/chart"
 TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q="
+TENCENT_MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
 
 NON_THEME_CONCEPTS: frozenset[str] = frozenset({
     "昨日涨停", "昨日连板", "昨日触板", "昨日涨停_含一字", "昨日连板_含一字",
@@ -201,6 +202,8 @@ _MARKET_CALENDAR = {
     "US": "XNYS",
     "hk": "XHKG",
     "HK": "XHKG",
+    "tw": "XTAI",
+    "TW": "XTAI",
     "crypto": "24_7",
     "CR": "24_7",
     "FX": "FX_24_5",

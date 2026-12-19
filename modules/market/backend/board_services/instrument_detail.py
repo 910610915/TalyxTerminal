@@ -11,10 +11,17 @@ import numpy as np
 from talyx_sdk.i18n import language as active_language
 from talyx_sdk.i18n import t
 
+from vocabulary.instruments import MarketInstrument, ohlcv_series
+
 from .. import bars, calendars
 from ..common import DAY_NS, NS, MarketError, iso_of_ns, now_ns
 from ..intel import parse_eastmoney_financial_summary
-from ..routing import in_worker
+from ..routing import BILLING, in_worker
+from ..sources.precious import (
+    canonical_precious_code,
+    precious_point_scale,
+    precious_price_decimals,
+)
 from ..store import SeriesKey
 from .common import _opt_float, _to_yahoo_symbol, market_code_for_venue
 from .constants import _MARKET_CALENDAR, KNOWN_BENCHMARK_NAMES
@@ -48,13 +55,21 @@ class InstrumentDetailService:
             return {"found": False, "instrument": None}
 
         result = await in_worker(self._build_local_payload, rec)
+        intraday_fresh = bool(result.pop("_intradayFresh", False))
         venue = str(rec.get("venueId") or "")
         inst = result["instrument"]
+
+        # Tier 2: when local store lacks fresh intraday bars, attempt normal market.data fill (billing="free").
+        if not intraday_fresh and rec.get("instrumentId"):
+            filled_pts, filled_fresh = await self._fill_intraday_via_market_data(rec)
+            if filled_pts:
+                result["intraday"] = filled_pts
+                intraday_fresh = filled_fresh
 
         if inst.get("crypto"):
             await self._enrich_crypto_detail(rec, venue, result)
         else:
-            await self._enrich_non_crypto_detail(rec, venue, result)
+            await self._enrich_non_crypto_detail(rec, venue, result, intraday_fresh=intraday_fresh)
 
         self._attach_candle_stats(rec, result)
         if venue == "US" and rec.get("assetClass") == "equity":
@@ -89,13 +104,14 @@ class InstrumentDetailService:
         v = (
             "CN" if raw_s.endswith((".SH", ".SZ", ".BJ"))
             else "HK" if raw_s.endswith(".HK")
+            else "TW" if raw_s.endswith((".TW", ".TWO"))
             else "FX" if raw_s.endswith("=X") or raw_s.upper() == "DX-Y.NYB"
             else "US"
         )
         return {
             "instrumentId": None, "symbol": raw_s, "venueId": v, "identityVersion": 2,
             "assetClass": "index" if raw_s.startswith("^") or raw_s.upper() == "DX-Y.NYB" else "fx" if v == "FX" or raw_s.endswith("=F") else "equity",
-            "currency": "CNY" if v == "CN" else "HKD" if v == "HK" else "USD",
+            "currency": "CNY" if v == "CN" else "HKD" if v == "HK" else "TWD" if v == "TW" else "USD",
             "calendarId": _MARKET_CALENDAR.get(v, "XNYS"), "name": raw_s,
         }
 
@@ -105,12 +121,13 @@ class InstrumentDetailService:
         session_scope = "continuous" if rec.get("identityVersion") == 1 else "regular"
         daily_candles: list[dict[str, Any]] = []
         intra_bars: list[dict[str, Any]] = []
+        intraday_fresh = False
         fin_rows: list[dict[str, Any]] = []
         linked_events: list[dict[str, Any]] = []
         derivs: dict[str, Any] = {"funding8h": None, "fundingAnnual": None, "oi": None, "oiUsd": False}
 
         if iid:
-            daily_candles, intra_bars = self._load_local_candles(rec, iid, session_scope)
+            daily_candles, intra_bars, intraday_fresh = self._load_local_candles(rec, iid, session_scope)
             fin_rows = self._load_local_financials(iid)
             linked_events = self._query_local_filings(rec, iid, bool(summary.get("crypto")))
             if rec.get("marketType") == "swap":
@@ -121,6 +138,7 @@ class InstrumentDetailService:
             "instrument": {**summary, **derivs},
             "daily": daily_candles,
             "intraday": intra_bars,
+            "_intradayFresh": intraday_fresh,
             "financials": fin_rows,
             "filings": [self._format_filing(ev) for ev in linked_events],
         }
@@ -137,7 +155,7 @@ class InstrumentDetailService:
                 "base": rec.get("base"), "venue": venue, "market": mkt_code,
                 "kind": "index" if rec.get("assetClass") == "index" else "fx" if mkt_code == "FX" else "perp" if rec.get("marketType") == "swap" else "spot" if mkt_code == "CR" else "equity",
                 "ccy": rec.get("currency") or "USD", "dp": 4 if mkt_code == "FX" else 2, "last": None, "prev": None, "pct": None,
-                "turnover": None, "volume": None, "spark": [], "sym": mkt_code in ("US", "CR"),
+                "turnover": None, "volume": None, "spark": [], "intradaySpark": [], "dailySpark": [], "sym": mkt_code in ("US", "CR"),
                 "crypto": mkt_code == "CR", "industry": "", "closed": False,
             }
         sym_lookup = str(rec.get("symbol") or "").upper()
@@ -147,9 +165,68 @@ class InstrumentDetailService:
             summary["name"] = t(known_label)
         return summary
 
+    @staticmethod
+    def _latest_session_bounds(calendar_id: str, now_t: int) -> tuple[int, np.datetime64 | None]:
+        """Return ``(session_open_ns, latest_trading_day)`` for the latest session started at or before ``now_t``."""
+        cal = calendars.canonical(calendar_id or "24_7")
+        if cal == calendars.CONTINUOUS:
+            return now_t - DAY_NS, None
+        today = datetime.fromtimestamp(now_t // NS, UTC).date()
+        try:
+            sess = calendars.sessions(cal, today - timedelta(days=14), today + timedelta(days=1))
+            started = [s for s in (sess.get("sessions") or ()) if int(s["open"]) <= now_t]
+            if started:
+                last_s = started[-1]
+                open_ns = int(last_s["open"])
+                day = calendars.trading_day(cal, np.asarray([open_ns], dtype=np.int64))[0]
+                return open_ns, day
+        except (ValueError, KeyError, RuntimeError):
+            pass
+        return now_t - DAY_NS, None
+
+    def _clip_intraday_columns(
+        self, rec: dict[str, Any], cols: dict[str, np.ndarray], *, now_t: int | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Clip local/filled intraday OHLCV columns strictly to the latest single trading day (or 24h for 24/7)."""
+        times = cols.get("time")
+        if times is None or not len(times):
+            return [], False
+        t_arr = np.asarray(times, dtype=np.int64)
+        closes = np.asarray(cols["close"], dtype=np.float64)
+        vols = np.asarray(cols["volume"], dtype=np.float64) if "volume" in cols else np.zeros(len(t_arr), dtype=np.float64)
+        cal = str(rec.get("calendarId") or "24_7")
+        now_val = now_ns() if now_t is None else now_t
+
+        if calendars.canonical(cal) == calendars.CONTINUOUS:
+            latest_t = int(t_arr[-1])
+            mask = t_arr >= (latest_t - DAY_NS)
+            is_fresh = latest_t >= (now_val - 2 * 3600 * NS)
+        else:
+            days = calendars.trading_day(cal, t_arr)
+            latest_day = days[-1]
+            mask = days == latest_day
+            _open_ns, expected_day = self._latest_session_bounds(cal, now_val)
+            is_fresh = expected_day is None or latest_day >= expected_day
+
+        idx = np.flatnonzero(mask)
+        if not len(idx):
+            return [], False
+        points: list[dict[str, Any]] = []
+        for i in idx.tolist():
+            c_val = float(closes[i])
+            if not np.isfinite(c_val):
+                continue
+            v_val = float(vols[i]) if np.isfinite(vols[i]) else 0.0
+            points.append({
+                "t": iso_of_ns(int(t_arr[i])),
+                "c": c_val,
+                "v": max(0.0, v_val),
+            })
+        return points, is_fresh and len(points) >= 2
+
     def _load_local_candles(
         self, rec: dict[str, Any], iid: str, session_scope: str
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
         store = self.board.market.store
         daily_candles: list[dict[str, Any]] = []
         d_key = SeriesKey(iid, "ohlcv", "last", session_scope, "1d")
@@ -169,17 +246,65 @@ class InstrumentDetailService:
                 })
 
         intra_bars: list[dict[str, Any]] = []
-        for tf in ("1m", "5m", "15m", "1h"):
-            i_cols = store.last_rows(SeriesKey(iid, "ohlcv", "last", session_scope, tf), None, 288)
+        intraday_fresh = False
+        for tf in ("1m", "5m", "15m"):
+            i_cols = store.last_rows(SeriesKey(iid, "ohlcv", "last", session_scope, tf), None, 1500)
             if i_cols and len(i_cols.get("time", ())):
-                for i in range(len(i_cols["time"])):
-                    intra_bars.append({
-                        "t": iso_of_ns(int(i_cols["time"][i])),
-                        "c": float(i_cols["close"][i]),
-                        "v": float(i_cols["volume"][i]) if np.isfinite(i_cols["volume"][i]) else 0.0,
-                    })
-                break
-        return daily_candles, intra_bars
+                clipped, fresh = self._clip_intraday_columns(rec, i_cols)
+                if clipped:
+                    intra_bars = clipped
+                    intraday_fresh = fresh
+                    break
+        return daily_candles, intra_bars, intraday_fresh
+
+    async def _fill_intraday_via_market_data(self, rec: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+        """Tier 2: Fill latest 1 trading day of minute OHLCV via ``market.data`` with ``billing='free'``."""
+        b = self.board
+        iid = rec.get("instrumentId")
+        if not iid:
+            return [], False
+        session_scope = "continuous" if rec.get("identityVersion") == 1 else "regular"
+        now_t = now_ns()
+        cal = str(rec.get("calendarId") or "24_7")
+        session_open, _expected_day = self._latest_session_bounds(cal, now_t)
+        token = BILLING.set("free")
+        try:
+            model = MarketInstrument.from_wire(rec)
+            for tf in ("1m", "5m", "15m"):
+                ranked = b.market.registry.rank(rec, "bars", tf, history=True)
+                free_ranked = [
+                    sid for sid, _r in ranked
+                    if not getattr(b.market.registry.entry(sid).source, "usage_billed", False)
+                ]
+                if not free_ranked:
+                    continue
+                series = ohlcv_series(model, tf, session_scope=session_scope, adjustment="raw")
+                try:
+                    plan = await in_worker(b.market.data.plan, rec, series, session_open)
+                except MarketError:
+                    continue
+                if plan.source_id is None or plan.source_id.startswith("import:"):
+                    continue
+                entry = b.market.registry.entries.get(plan.source_id)
+                if entry is None or getattr(entry.source, "usage_billed", False):
+                    continue
+                try:
+                    await asyncio.wait_for(
+                        b.market.data.fill(plan, session_open, now_t, limit=4),
+                        timeout=4.0,
+                    )
+                except (MarketError, TimeoutError, OSError, ValueError, RuntimeError):
+                    continue
+                cols = await in_worker(b.market.store.last_rows, plan.key, None, 1500)
+                if cols and len(cols.get("time", ())):
+                    clipped, fresh = self._clip_intraday_columns(rec, cols, now_t=now_t)
+                    if len(clipped) >= 2:
+                        return clipped, fresh
+        except (MarketError, ValueError, TypeError, RuntimeError):
+            return [], False
+        finally:
+            BILLING.reset(token)
+        return [], False
 
     def _load_local_financials(self, iid: str) -> list[dict[str, Any]]:
         fin_doc = self.board.market.research.stored(iid, "financials")
@@ -316,27 +441,76 @@ class InstrumentDetailService:
         except (MarketError, OSError, TimeoutError, ValueError, TypeError, RuntimeError, ccxt.BaseError) as exc:
             logger.debug("Live crypto detail fallback failed for %s: %s", rec.get("symbol"), exc)
 
-    async def _enrich_non_crypto_detail(self, rec: dict[str, Any], venue: str, result: dict[str, Any]) -> None:
-        from ..sources.precious import canonical_precious_code
-
+    async def _enrich_non_crypto_detail(
+        self, rec: dict[str, Any], venue: str, result: dict[str, Any], *, intraday_fresh: bool = False
+    ) -> None:
         b = self.board
         p_code = canonical_precious_code(str(rec.get("symbol") or "")) if venue.upper() == "FX" else None
         if p_code:
-            await self._enrich_precious_detail(p_code, result)
+            await self._enrich_precious_detail(p_code, result, intraday_fresh=intraday_fresh)
             return
-        ys = _to_yahoo_symbol(str(rec.get("symbol") or ""), venue)
-        if ys and b._source_enabled("yfinance") and b._can_refresh(b.yahoo_chart_url):
-            await self._enrich_yahoo_detail(rec, ys, result)
 
-    async def _enrich_precious_detail(self, p_code: str, result: dict[str, Any]) -> None:
+        sym = str(rec.get("symbol") or "")
+        inst = result["instrument"]
+        # Tier 3: Free Tencent minute/query for CN & HK when store/market.data has no fresh intraday.
+        # Even when Tier 1/2 already supplied fresh intraday bars, overlay authoritative CN/HK live
+        # quote metadata (including ex-dividend prevClose/change/pct and exact turnover) from Tencent.
+        if venue in ("CN", "HK") and b._source_enabled("tencent"):
+            tc_quote_applied = False
+            if not intraday_fresh:
+                tc_min = await b._fetch_tencent_minute(venue, sym)
+                if tc_min and tc_min.get("points"):
+                    result["intraday"] = tc_min["points"]
+                    intraday_fresh = True
+                    self._apply_tencent_quote(inst, tc_min)
+                    tc_quote_applied = True
+            if not tc_quote_applied and sym:
+                tc_map = await b._fetch_tencent_batch([(venue, sym)])
+                tc_q = tc_map.get(sym)
+                if tc_q:
+                    self._apply_tencent_quote(inst, tc_q)
+
+        ys = _to_yahoo_symbol(sym, venue)
+        if ys and b._source_enabled("yfinance") and b._can_refresh(b.yahoo_chart_url):
+            await self._enrich_yahoo_detail(rec, ys, result, need_intraday=(not intraday_fresh and not result["intraday"]))
+
+    @staticmethod
+    def _apply_tencent_quote(inst: dict[str, Any], src: dict[str, Any]) -> None:
+        last_px = _opt_float(src.get("last") if src.get("last") is not None else src.get("price"))
+        prev_px = _opt_float(src.get("prev") if src.get("prev") is not None else src.get("prevClose"))
+        chg_v = _opt_float(src.get("change"))
+        pct_v = _opt_float(src.get("pct") if src.get("pct") is not None else src.get("changePct"))
+        if last_px is not None and last_px > 0:
+            inst["last"] = last_px
+        if prev_px is not None and prev_px > 0:
+            inst["prev"] = prev_px
+            if chg_v is None and last_px is not None and last_px > 0:
+                chg_v = round(last_px - prev_px, 6)
+            if pct_v is None and last_px is not None and last_px > 0:
+                pct_v = round((last_px / prev_px - 1.0) * 100.0, 2)
+        if chg_v is not None:
+            inst["chg"] = chg_v
+        if pct_v is not None:
+            inst["pct"] = round(pct_v, 2)
+        for fk in ("open", "high", "low", "volume", "turnover"):
+            val = _opt_float(src.get(fk))
+            if val is not None and (fk in ("volume", "turnover") or val > 0):
+                inst[fk] = val
+
+    async def _enrich_precious_detail(
+        self, p_code: str, result: dict[str, Any], *, intraday_fresh: bool = False
+    ) -> None:
         b = self.board
         inst = result["instrument"]
+        scale = precious_point_scale(p_code)
+        dp = precious_price_decimals(p_code)
+        inst["dp"] = dp
         pq = await b._fetch_precious_bbo(p_code, force=False)
         if pq and pq.get("last") is not None:
             for fk in ("last", "bid", "ask", "spread"):
                 inst[fk] = pq.get(fk)
         duk_entry = b.market.registry.entries.get("dukascopy") if b._source_enabled("dukascopy") else None
-        if duk_entry is None or b.market.ctx is None:
+        if duk_entry is None or (b.market.ctx is None and not b._can_refresh(getattr(duk_entry.source, "dukascopy_url", ""))):
             return
         duk = duk_entry.source
         now_t = now_ns()
@@ -346,37 +520,48 @@ class InstrumentDetailService:
                     duk, p_code, now_t - 180 * DAY_NS, now_t, timeout=15.0, max_synth_days=30
                 )
                 result["daily"] = daily_all[-120:]
-                if len(result["daily"]) >= 2 and inst.get("last") is not None:
-                    today_iso = _daily_date_text(calendars.FX_24_5, now_t)
-                    prior = [r for r in result["daily"] if r["t"] < today_iso]
-                    prev_c = prior[-1]["c"] if prior else result["daily"][-2]["c"]
-                    inst["prev"] = prev_c
-                    if prev_c > 0:
-                        inst["pct"] = round((inst["last"] / prev_c - 1.0) * 100.0, 2)
-            if not result["intraday"]:
+            if len(result["daily"]) >= 2 and inst.get("last") is not None:
+                today_iso = _daily_date_text(calendars.FX_24_5, now_t)
+                prior = [r for r in result["daily"] if r["t"] < today_iso]
+                prev_c = prior[-1]["c"] if prior else result["daily"][-2]["c"]
+                inst["prev"] = prev_c
+                if prev_c > 0:
+                    inst["chg"] = round(float(inst["last"]) - prev_c, 6)
+                    inst["pct"] = round((float(inst["last"]) / prev_c - 1.0) * 100.0, 2)
+            if not intraday_fresh:
                 today_d = datetime.fromtimestamp(now_t // NS, UTC).date()
-                ic = await asyncio.wait_for(duk._day_1m(p_code, 1000.0, today_d), timeout=3.5)
-                if ic is None or not len(ic.get("time", ())):
-                    ic = await asyncio.wait_for(duk._day_1m(p_code, 1000.0, today_d - timedelta(days=1)), timeout=3.5)
+                ic = None
+                for offset in range(4):
+                    ic = await asyncio.wait_for(duk._day_1m(p_code, scale, today_d - timedelta(days=offset)), timeout=3.5)
+                    if ic is not None and len(ic.get("time", ())):
+                        break
                 if ic is not None and len(ic.get("time", ())):
                     step = max(1, len(ic["time"]) // 140)
-                    for i in range(0, len(ic["time"]), step):
-                        result["intraday"].append({
+                    fresh_pts = [
+                        {
                             "t": iso_of_ns(int(ic["time"][i])),
-                            "c": round(float(ic["close"][i]), 4),
+                            "c": round(float(ic["close"][i]), dp),
                             "v": float(ic["volume"][i]),
-                        })
+                        }
+                        for i in range(0, len(ic["time"]), step)
+                    ]
+                    if fresh_pts:
+                        result["intraday"] = fresh_pts
         except (MarketError, OSError, TimeoutError, ValueError, RuntimeError):
             pass
 
-    async def _enrich_yahoo_detail(self, rec: dict[str, Any], ys: str, result: dict[str, Any]) -> None:
+    async def _enrich_yahoo_detail(
+        self, rec: dict[str, Any], ys: str, result: dict[str, Any], *, need_intraday: bool = True
+    ) -> None:
         b = self.board
+        inst = result["instrument"]
         if not result["daily"]:
             try:
                 d_data = await b.market.egress.json(
                     "yfinance", f"{b.yahoo_chart_url}/{ys}", params={"range": "6mo", "interval": "1d"}, timeout=8.0
                 )
                 res = (((d_data or {}).get("chart") or {}).get("result") or [{}])[0]
+                meta = res.get("meta") or {}
                 ts_list = res.get("timestamp") or []
                 q = (((res.get("indicators") or {}).get("quote") or [{}])[0])
                 cal = str(rec.get("calendarId") or "24_7")
@@ -396,12 +581,21 @@ class InstrumentDetailService:
                         "c": round(float(c), 4), "v": float(v or 0.0),
                     })
                 result["daily"] = result["daily"][-120:]
+                if inst.get("last") is None:
+                    live_px = _opt_float(meta.get("regularMarketPrice"))
+                    prev_px = _opt_float(meta.get("regularMarketPreviousClose") or meta.get("previousClose"))
+                    if live_px is not None and live_px > 0:
+                        inst["last"] = live_px
+                        if prev_px and prev_px > 0 and inst.get("prev") is None:
+                            inst["prev"] = prev_px
+                            inst["chg"] = round(live_px - prev_px, 6)
+                            inst["pct"] = round((live_px / prev_px - 1.0) * 100.0, 2)
             except (MarketError, OSError, TimeoutError, ValueError, RuntimeError):
                 pass
-        if not result["intraday"]:
-            await self._enrich_yahoo_intraday(ys, result)
+        if need_intraday and not result["intraday"]:
+            await self._enrich_yahoo_intraday(rec, ys, result)
 
-    async def _enrich_yahoo_intraday(self, ys: str, result: dict[str, Any]) -> None:
+    async def _enrich_yahoo_intraday(self, rec: dict[str, Any], ys: str, result: dict[str, Any]) -> None:
         b = self.board
         inst = result["instrument"]
         try:
@@ -411,18 +605,32 @@ class InstrumentDetailService:
             res = (((i_data or {}).get("chart") or {}).get("result") or [{}])[0]
             meta = res.get("meta") or {}
             q = (((res.get("indicators") or {}).get("quote") or [{}])[0])
+            ts_ns_list: list[int] = []
+            c_list: list[float] = []
+            v_list: list[float] = []
             for i, ts in enumerate(res.get("timestamp") or []):
                 c = q.get("close", [None])[i] if i < len(q.get("close") or []) else None
                 if c is None or c != c:
                     continue
                 v = q.get("volume", [0.0])[i] if i < len(q.get("volume") or []) else 0.0
-                result["intraday"].append({"t": iso_of_ns(int(ts) * NS), "c": round(float(c), 4), "v": float(v or 0.0)})
+                ts_ns_list.append(int(ts) * NS)
+                c_list.append(round(float(c), 4))
+                v_list.append(float(v or 0.0))
+            if ts_ns_list:
+                cols = {
+                    "time": np.asarray(ts_ns_list, dtype=np.int64),
+                    "close": np.asarray(c_list, dtype=np.float64),
+                    "volume": np.asarray(v_list, dtype=np.float64),
+                }
+                clipped, _fresh = self._clip_intraday_columns(rec, cols)
+                result["intraday"] = clipped
             live_px = _opt_float(meta.get("regularMarketPrice"))
             prev_px = _opt_float(meta.get("regularMarketPreviousClose") or meta.get("previousClose") or meta.get("chartPreviousClose"))
             if live_px is not None:
                 inst["last"] = live_px
                 if prev_px and prev_px > 0:
                     inst["prev"] = prev_px
+                    inst["chg"] = round(live_px - prev_px, 6)
                     inst["pct"] = round((live_px / prev_px - 1.0) * 100.0, 2)
             for mk, fk in (("regularMarketOpen", "open"), ("regularMarketDayHigh", "high"), ("regularMarketDayLow", "low"), ("regularMarketVolume", "volume")):
                 mv = _opt_float(meta.get(mk))
@@ -433,15 +641,25 @@ class InstrumentDetailService:
 
     @staticmethod
     def _attach_candle_stats(rec: dict[str, Any], result: dict[str, Any]) -> None:
+        inst = result["instrument"]
+        if inst.get("last") is None:
+            if result.get("intraday"):
+                inst["last"] = result["intraday"][-1]["c"]
+            elif result.get("daily"):
+                inst["last"] = result["daily"][-1]["c"]
         if not result["daily"]:
             return
-        inst = result["instrument"]
         latest_c = result["daily"][-1]
         for fk, ck in (("open", "o"), ("high", "h"), ("low", "l")):
             if inst.get(fk) is None:
                 inst[fk] = latest_c[ck]
         if inst.get("prev") is None and len(result["daily"]) >= 2:
             inst["prev"] = result["daily"][-2]["c"]
+        if inst.get("last") is not None and inst.get("prev") is not None and float(inst["prev"]) > 0:
+            if inst.get("chg") is None:
+                inst["chg"] = round(float(inst["last"]) - float(inst["prev"]), 6)
+            if inst.get("pct") is None:
+                inst["pct"] = round((float(inst["last"]) / float(inst["prev"]) - 1.0) * 100.0, 2)
         if inst.get("volume") is None and latest_c.get("v"):
             inst["volume"] = latest_c["v"]
         if inst.get("turnover") is None and inst.get("volume") and inst.get("last"):

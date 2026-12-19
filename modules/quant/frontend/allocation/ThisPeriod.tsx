@@ -6,7 +6,7 @@ import { useState } from "react";
 import { TxButton, TxSegmented } from "@talyx/sdk";
 import { TxRegionHead } from "../ui";
 import { dayText, nf, pct, sgn } from "../shared/format";
-import { groupDisplay } from "./api";
+import { cashRateLabel, groupDisplay } from "./api";
 import type { CostRow, PeriodTableRow, ThisPeriodRow } from "./api";
 
 const dpt = (value: number) =>
@@ -32,6 +32,7 @@ export function ThisPeriod({
   capital,
   currency,
   costs,
+  cashRateBasis,
   onClearPicked,
 }: {
   rows: ThisPeriodRow[];
@@ -42,11 +43,15 @@ export function ThisPeriod({
   capital: number | null;
   currency: string;
   costs: CostRow[];
+  cashRateBasis?: string | null;
   onClearPicked(): void;
 }) {
   const [view, setView] = useState<"weights" | "trades">("weights");
   const costBps = Object.fromEntries(costs.map(c => [c.group, c.bps]));
   const hasDrifted = capital != null && rows.some(r => r.drifted != null);
+  const totalWeight = rows.reduce((s, r) => s + r.weight, 0);
+  const uninvestedCash = Math.max(0, 1 - totalWeight);
+  const hasCash = uninvestedCash > 1e-4;
   const effectiveAssets = (() => {
     const hhi = rows.reduce((s, r) => s + r.weight * r.weight, 0);
     return hhi > 1e-9 ? 1 / hhi : 0;
@@ -173,6 +178,15 @@ export function ThisPeriod({
                   </tr>,
                 ];
               })}
+              {hasCash && (
+                <tr className="al-subtotal">
+                  <td className="l">{groupDisplay("Uninvested cash")}</td>
+                  <td className="l fx-t3">{cashRateLabel(cashRateBasis)}</td>
+                  <td>{pct(uninvestedCash, 2)}</td>
+                  <td>0.0%</td>
+                  <td />
+                </tr>
+              )}
             </tbody>
           </table>
         )}

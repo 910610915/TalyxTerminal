@@ -11,8 +11,9 @@ import pandas as pd
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from ..native import capabilities as CAP
 from . import market_inputs as M
-from . import research_calendar, research_inputs, strategy_settings
+from . import research_calendar, research_inputs
 from .freeze_extras import freeze_auxiliaries
 from .freeze_store import DataFreezeStore, digest, encoded
 from .research_data import column_names, labels_of
@@ -145,7 +146,9 @@ class FreezeService:
         instruments = {}
         for name, match in zip(names, matches, strict=True):
             record = M.require_match(match)["instrument"]
-            strategy_settings.validate_instrument(record)
+            decision = CAP.workbench_admission(record, "freeze")
+            if not decision.allowed:
+                raise ContractError("unsupported", decision.reason or t("Unsupported research instrument {symbol}.", symbol=record.get("symbol", name)))
             iid = record["instrumentId"]
             if name.startswith(("vi1_", "vi2_")) and name != iid and match.get("previousId") != name:
                 raise ContractError("conflict", t("Market returned the wrong instrument for {name}.", name=name))

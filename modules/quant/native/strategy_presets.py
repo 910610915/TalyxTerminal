@@ -214,10 +214,11 @@ class Strategy:
         ctx.broker.rebalance_weights(targets, tag="signal_rebalance")
 '''
 
-STRATEGY_FUNDING_CARRY = '''"""USDT-Margined Perpetual Trend & Funding Strategy.
+STRATEGY_FUNDING_CARRY = '''"""USDT-Margined Perpetual Trend & Funding Carry Strategy.
 
-Follows Donchian channel breakout with ATR stop protection on crypto perpetuals,
-fully accounting for 8-hour funding settlements and Cross Margin liquidation rules.
+Reads real 8-hour funding rates via ``ctx.funding_rate(sym)``, sizes contracts with
+``multiplier=ctx.contract_multiplier(sym)``, and trades Donchian breakouts filtered
+by funding carry with ATR stop protection.
 """
 import math
 
@@ -226,6 +227,7 @@ import talyx_quant as q
 LOOKBACK = q.param("lookback", 48, min=12, max=240, step=6, label="Breakout window (bars)")
 STOP_ATR = q.param("stop_atr", 2.0, min=0.5, max=6.0, step=0.5, label="Stop loss (ATR)")
 RISK_PCT = q.param("risk_pct", 1.0, min=0.1, max=5.0, step=0.25, label="Risk per trade (%)")
+FUNDING_CAP_BPS = q.param("funding_cap_bps", 5.0, min=0.0, max=50.0, step=0.5, label="Max adverse funding (bps / 8h)")
 SHORTS = q.param("shorts", True, label="Trade the short side")
 
 
@@ -234,6 +236,7 @@ class Strategy:
         self.lookback = int(ctx.params.get("lookback", LOOKBACK))
         self.stop_atr = float(ctx.params.get("stop_atr", STOP_ATR))
         self.risk_pct = float(ctx.params.get("risk_pct", RISK_PCT))
+        self.funding_cap = float(ctx.params.get("funding_cap_bps", FUNDING_CAP_BPS)) / 10_000.0
         self.shorts = bool(ctx.params.get("shorts", SHORTS))
         ctx.indicators.donchian_high("ch_hi", self.lookback)
         ctx.indicators.donchian_low("ch_lo", self.lookback)
@@ -246,6 +249,9 @@ class Strategy:
             hi = ctx.indicator("ch_hi", sym)
             lo = ctx.indicator("ch_lo", sym)
             atr = ctx.indicator("atr", sym)
+            funding = ctx.funding_rate(sym)
+            if funding is not None and math.isfinite(funding):
+                ctx.plot("Funding (bps)", funding * 10_000.0, pane="own", instrument=sym)
             prev_hi = self._prev_hi.get(sym)
             prev_lo = self._prev_lo.get(sym)
             self._prev_hi[sym] = hi
@@ -254,14 +260,24 @@ class Strategy:
                 continue
             ctx.plot("ATR", atr, pane="own", instrument=sym)
             pos_qty = ctx.portfolio.position_qty(sym)
+            mult = ctx.contract_multiplier(sym)
             if pos_qty == 0.0 and not ctx.broker.open_orders(sym):
                 stop_dist = self.stop_atr * atr
-                qty = q.risk_size(self.risk_pct, ctx.portfolio.equity, stop_dist, bar.close, ctx.max_position)
+                qty = q.risk_size(
+                    self.risk_pct,
+                    ctx.portfolio.equity,
+                    stop_dist,
+                    bar.close,
+                    ctx.max_position,
+                    multiplier=mult,
+                )
                 if qty <= 0.0:
                     continue
-                if bar.close > prev_hi:
+                long_funding_ok = funding is None or self.funding_cap <= 0.0 or funding <= self.funding_cap
+                short_funding_ok = funding is None or self.funding_cap <= 0.0 or (-funding) <= self.funding_cap
+                if bar.close > prev_hi and long_funding_ok:
                     ctx.broker.bracket(sym, "buy", qty, stop_loss=bar.close - stop_dist, tag="entry:breakout")
-                elif self.shorts and bar.close < prev_lo:
+                elif self.shorts and bar.close < prev_lo and short_funding_ok:
                     ctx.broker.bracket(sym, "sell", qty, stop_loss=bar.close + stop_dist, tag="entry:breakdown")
             elif pos_qty > 0.0 and bar.close < prev_lo:
                 ctx.broker.cancel_all(sym)
@@ -269,6 +285,45 @@ class Strategy:
             elif pos_qty < 0.0 and bar.close > prev_hi:
                 ctx.broker.cancel_all(sym)
                 ctx.broker.close(sym, reason="channel")
+'''
+
+STRATEGY_ALLOCATION_REBALANCE = '''"""Allocation Snapshot Rebalance Strategy.
+
+Consumes target portfolio weights from a published Allocation snapshot via ``ctx.signals``
+and rebalances whenever a new allocation weight timestamp becomes available.
+"""
+import math
+
+import talyx_quant as q
+
+ALLOCATION = q.pick("allocation", kinds=("allocation",), label="Allocation snapshot")
+SCALE = q.param("scale", 1.0, min=0.0, max=5.0, step=0.05, label="Weight scale")
+
+
+class Strategy:
+    def on_start(self, ctx):
+        self.scale = float(ctx.params.get("scale", SCALE))
+        self._last_ts = None
+
+    def on_bars(self, ctx, bars):
+        names = ctx.signals.names()
+        sig_name = "allocation" if "allocation" in names else (names[0] if names else None)
+        if sig_name is None:
+            return
+        ts = ctx.signals.latest_timestamp(sig_name)
+        if ts is None or ts == self._last_ts:
+            return
+        raw_weights = ctx.signals.cross_section(sig_name)
+        if not raw_weights:
+            return
+        targets = {}
+        for sym, w in raw_weights.items():
+            if sym in bars and math.isfinite(w):
+                targets[sym] = float(w) * self.scale
+        if not targets:
+            return
+        self._last_ts = ts
+        ctx.broker.rebalance_weights(targets, tag="allocation_rebalance", close_missing=True)
 '''
 
 DEFAULT_PRESET_ID = "strategy_ma_cross"
@@ -315,12 +370,22 @@ PRESETS: dict[str, dict[str, Any]] = {
         "shortParameter": None,
         "data": {"symbols": ["US:AAPL", "US:MSFT"], "timeframe": "1d"},
     },
+    "strategy_allocation_rebalance": {
+        "id": "strategy_allocation_rebalance",
+        "kind": "strategy",
+        "name": mark("Allocation Rebalance Strategy"),
+        "label": mark("Allocation Rebalance Strategy"),
+        "description": mark("Rebalances to target weights published by an Allocation snapshot."),
+        "source": STRATEGY_ALLOCATION_REBALANCE,
+        "shortParameter": None,
+        "data": {"symbols": ["US:SPY", "US:TLT"], "timeframe": "1d"},
+    },
     "strategy_funding_carry": {
         "id": "strategy_funding_carry",
         "kind": "strategy",
         "name": mark("Perpetual Trend & Funding"),
         "label": mark("Perpetual Trend & Funding"),
-        "description": mark("USDT-margined crypto perpetual strategy accounting for 8-hour funding."),
+        "description": mark("USDT-margined crypto perpetual strategy reading real 8-hour funding rates."),
         "source": STRATEGY_FUNDING_CARRY,
         "shortParameter": "shorts",
         "data": {"symbols": ["OKX:BTC-USDT-SWAP"], "timeframe": "1h"},

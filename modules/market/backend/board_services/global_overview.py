@@ -15,6 +15,11 @@ from .. import calendars
 from ..common import DAY_NS, NS, MarketError, iso_of_ns, now_ns
 from ..library import time_text
 from ..routing import in_worker
+from ..sources.precious import (
+    canonical_precious_code,
+    precious_point_scale,
+    precious_price_decimals,
+)
 from .common import (
     _opt_float,
     _to_yahoo_symbol,
@@ -59,6 +64,8 @@ class GlobalBoardService:
         """Fetch Dukascopy daily bars across year boundaries (supports backward ``fetched_start`` and forward ``next``)."""
         from ..sources.precious import DukascopySource
 
+        scale = precious_point_scale(p_code)
+        dp = precious_price_decimals(p_code)
         out: list[dict[str, Any]] = []
         lo, hi = start_ns, end_ns
         deadline = time.monotonic() + float(timeout)
@@ -70,9 +77,9 @@ class GlobalBoardService:
             if remaining <= 0.05:
                 break
             coro = (
-                duk._daily_history(p_code, 1000.0, lo, hi, max_synth_days=max_synth_days)
+                duk._daily_history(p_code, scale, lo, hi, max_synth_days=max_synth_days)
                 if (max_synth_days is not None and supports_max_synth)
-                else duk._daily_history(p_code, 1000.0, lo, hi)
+                else duk._daily_history(p_code, scale, lo, hi)
             )
             try:
                 h_d = await asyncio.wait_for(coro, timeout=remaining)
@@ -84,10 +91,10 @@ class GlobalBoardService:
             for i in range(len(dc.get("time", ()))):
                 out.append({
                     "t": _daily_date_text(calendars.FX_24_5, int(dc["time"][i])),
-                    "o": round(float(dc["open"][i]), 4),
-                    "h": round(float(dc["high"][i]), 4),
-                    "l": round(float(dc["low"][i]), 4),
-                    "c": round(float(dc["close"][i]), 4),
+                    "o": round(float(dc["open"][i]), dp),
+                    "h": round(float(dc["high"][i]), dp),
+                    "l": round(float(dc["low"][i]), dp),
+                    "c": round(float(dc["close"][i]), dp),
                     "v": float(dc["volume"][i]),
                 })
             f_start = getattr(h_d, "fetched_start", None)
@@ -122,14 +129,15 @@ class GlobalBoardService:
             ask = _opt_float(spreads[0].get("ask"))
             if bid is None or ask is None:
                 raise MarketError("source_unavailable", t("Invalid Swissquote bid/ask"))
-            mid = round((bid + ask) / 2.0, 4)
+            dp = precious_price_decimals(code)
+            mid = round((bid + ask) / 2.0, dp)
             prev_rec = b._precious_quotes.get(code) or {}
             spark = list(prev_rec.get("spark") or [])
             if spark and spark[-1] != mid:
                 spark = [*spark[-59:], mid]
             b._precious_quotes[code] = {
                 **prev_rec, "last": mid, "bid": bid, "ask": ask,
-                "spread": round(ask - bid, 4), "spark": spark,
+                "spread": round(ask - bid, dp), "spark": spark,
             }
 
         await b._run_refresh(key, 10.0, _fetch, wait=True, force=force, timeout=4.0)
@@ -182,20 +190,24 @@ class GlobalBoardService:
         self, duk: Any, code: str, now_t: int, prev_close: float | None
     ) -> tuple[list[float], float | None]:
         spark: list[float] = []
+        scale = precious_point_scale(code)
+        dp = precious_price_decimals(code)
         try:
             today_d = datetime.fromtimestamp(now_t // NS, UTC).date()
-            ic = await asyncio.wait_for(duk._day_1m(code, 1000.0, today_d), timeout=3.0)
-            if ic is None or not len(ic.get("time", ())):
-                ic = await asyncio.wait_for(duk._day_1m(code, 1000.0, today_d - timedelta(days=1)), timeout=3.0)
+            ic = None
+            for offset in range(4):
+                ic = await asyncio.wait_for(duk._day_1m(code, scale, today_d - timedelta(days=offset)), timeout=3.0)
+                if ic is not None and len(ic.get("time", ())):
+                    break
             if ic is not None and len(ic.get("close", ())):
                 closes = [float(x) for x in ic["close"] if np.isfinite(x) and float(x) > 0]
                 if len(closes) >= 2:
                     step = max(1, len(closes) // 48)
-                    spark = [round(closes[i], 4) for i in range(0, len(closes), step)]
-                    if spark[-1] != round(closes[-1], 4):
-                        spark.append(round(closes[-1], 4))
+                    spark = [round(closes[i], dp) for i in range(0, len(closes), step)]
+                    if spark[-1] != round(closes[-1], dp):
+                        spark.append(round(closes[-1], dp))
                     if prev_close is None and closes[0] > 0:
-                        prev_close = round(closes[0], 4)
+                        prev_close = round(closes[0], dp)
         except (MarketError, OSError, TimeoutError, ValueError, RuntimeError):
             pass
         return spark, prev_close
@@ -223,8 +235,8 @@ class GlobalBoardService:
         force = bool((value or {}).get("force", False))
         groups = await in_worker(b.get_global_groups, workspace_id)
         targets = self._collect_global_targets(groups)
-        live_tc = await self._refresh_global_targets(targets, force=force)
-        return await in_worker(self._build_global_payload, groups, targets, live_tc)
+        live_tc, live_tc_min = await self._refresh_global_targets(targets, force=force)
+        return await in_worker(self._build_global_payload, groups, targets, live_tc, live_tc_min)
 
     @staticmethod
     def _collect_global_targets(groups: list[dict[str, Any]]) -> dict[str, Any]:
@@ -237,8 +249,10 @@ class GlobalBoardService:
             for item in grp.get("items") or []:
                 sym = item["symbol"]
                 mkt_hint = str(item.get("market") or "").upper()
-                if sym.upper().startswith(("FX:XAU", "FX:XAG")):
-                    precious_codes.append(sym.split(":", 1)[1].upper())
+                raw_fx = sym.split(":", 1)[1] if sym.upper().startswith("FX:") else (sym if mkt_hint == "FX" else "")
+                p_code = canonical_precious_code(raw_fx) if raw_fx else None
+                if p_code:
+                    precious_codes.append(p_code)
                 elif ":" in sym:
                     cv, _, cc = sym.partition(":")
                     crypto_venues.add(cv)
@@ -259,7 +273,9 @@ class GlobalBoardService:
             "crypto_pairs": crypto_pairs,
         }
 
-    async def _refresh_global_targets(self, targets: dict[str, Any], *, force: bool) -> dict[str, dict[str, Any]]:
+    async def _refresh_global_targets(
+        self, targets: dict[str, Any], *, force: bool
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         b = self.board
         tasks: list[Any] = []
         if targets["y_syms"]:
@@ -273,12 +289,24 @@ class GlobalBoardService:
             tasks.append(b._fetch_crypto_sparklines(targets["crypto_pairs"], force=force, timeout=4.5))
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        return await b._fetch_tencent_batch(targets["tc_pairs"]) if targets["tc_pairs"] else {}
+        live_tc: dict[str, dict[str, Any]] = {}
+        live_tc_min: dict[str, dict[str, Any]] = {}
+        if targets["tc_pairs"]:
+            live_tc, live_tc_min = await asyncio.gather(
+                b._fetch_tencent_batch(targets["tc_pairs"]),
+                b._fetch_tencent_minute_batch(targets["tc_pairs"], force=force),
+            )
+        return live_tc, live_tc_min
 
     def _build_global_payload(
-        self, groups: list[dict[str, Any]], targets: dict[str, Any], live_tc: dict[str, dict[str, Any]]
+        self,
+        groups: list[dict[str, Any]],
+        targets: dict[str, Any],
+        live_tc: dict[str, dict[str, Any]],
+        live_tc_min: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         b = self.board
+        tc_min = live_tc_min or {}
         crypto_by_sym = {
             r["symbol"]: r
             for rows_c in b._crypto_snapshots.values()
@@ -288,7 +316,7 @@ class GlobalBoardService:
             {
                 "name": grp["name"],
                 "table": grp.get("table", 0),
-                "rows": [self._build_global_row(item, crypto_by_sym, live_tc) for item in grp.get("items") or []],
+                "rows": [self._build_global_row(item, crypto_by_sym, live_tc, tc_min) for item in grp.get("items") or []],
             }
             for grp in groups
         ]
@@ -304,21 +332,28 @@ class GlobalBoardService:
         return {"groups": out_groups, "marketOpen": any_open, "refreshedAt": iso_of_ns(now_ns()), "errors": scoped_errors}
 
     def _build_global_row(
-        self, item: dict[str, Any], crypto_by_sym: dict[str, dict[str, Any]], live_tc: dict[str, dict[str, Any]]
+        self,
+        item: dict[str, Any],
+        crypto_by_sym: dict[str, dict[str, Any]],
+        live_tc: dict[str, dict[str, Any]],
+        live_tc_min: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         b = self.board
         sym = item["symbol"]
+        mkt_hint = str(item.get("market") or "").upper()
         rec = self._lookup_global_record(sym, item.get("market"))
         base = b._local_summary(rec) if rec else {
             "instrumentId": None, "code": sym, "symbol": sym, "last": None, "prev": None,
-            "pct": None, "spark": [], "closed": False,
+            "pct": None, "spark": [], "intradaySpark": [], "dailySpark": [], "closed": False,
         }
-        if sym.upper().startswith(("FX:XAU", "FX:XAG")):
-            self._overlay_global_precious(base, sym.split(":", 1)[1].upper())
+        raw_fx = sym.split(":", 1)[1] if sym.upper().startswith("FX:") else (sym if mkt_hint == "FX" else "")
+        p_code = canonical_precious_code(raw_fx) if raw_fx else None
+        if p_code:
+            self._overlay_global_precious(base, p_code)
         elif sym in crypto_by_sym or sym in b._crypto_sparks:
             self._overlay_global_crypto(base, sym, crypto_by_sym)
         else:
-            self._overlay_global_yahoo_tencent(base, sym, item.get("market"), live_tc)
+            self._overlay_global_yahoo_tencent(base, sym, item.get("market"), live_tc, live_tc_min or {})
 
         bp_v = None
         if item.get("isYield") and base.get("last") is not None and base.get("prev") is not None:
@@ -358,8 +393,10 @@ class GlobalBoardService:
             if base.get("last") is not None and p_spark[-1] != base["last"]:
                 p_spark.append(base["last"])
             base["spark"] = p_spark
-        elif pq.get("spark") and len(pq["spark"]) >= 3 and not base.get("spark"):
+            base["intradaySpark"] = p_spark
+        elif pq.get("spark") and len(pq["spark"]) >= 3 and not base.get("intradaySpark"):
             base["spark"] = pq["spark"]
+            base["intradaySpark"] = pq["spark"]
 
     def _overlay_global_crypto(self, base: dict[str, Any], sym: str, crypto_by_sym: dict[str, dict[str, Any]]) -> None:
         ck = crypto_by_sym.get(sym)
@@ -370,13 +407,19 @@ class GlobalBoardService:
         cs = self.board._crypto_sparks.get(sym)
         if cs and cs.get("spark"):
             base["spark"] = cs["spark"]
+            base["intradaySpark"] = cs.get("intradaySpark") or cs["spark"]
             if base.get("prev") is None and cs.get("prev") is not None:
                 base["prev"] = cs["prev"]
             if base.get("last") is None and cs.get("last") is not None:
                 base["last"] = cs["last"]
 
     def _overlay_global_yahoo_tencent(
-        self, base: dict[str, Any], sym: str, market_hint: str | None, live_tc: dict[str, dict[str, Any]]
+        self,
+        base: dict[str, Any],
+        sym: str,
+        market_hint: str | None,
+        live_tc: dict[str, dict[str, Any]],
+        live_tc_min: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         ys = _to_yahoo_symbol(sym, market_hint)
         if ys and ys in self.board._live_spark:
@@ -386,5 +429,14 @@ class GlobalBoardService:
                     base[fld] = sp[fld]
             if sp.get("spark"):
                 base["spark"] = sp["spark"]
+                base["intradaySpark"] = sp.get("intradaySpark") or sp["spark"]
         if sym in live_tc:
             overlay_tencent_with_spark_guard(base, live_tc[sym])
+        tc_min = (live_tc_min or {}).get(sym)
+        if tc_min and tc_min.get("spark"):
+            base["spark"] = tc_min["spark"]
+            base["intradaySpark"] = tc_min["spark"]
+            if base.get("prev") is None and tc_min.get("prev") is not None:
+                base["prev"] = tc_min["prev"]
+            if base.get("last") is None and tc_min.get("last") is not None:
+                base["last"] = tc_min["last"]

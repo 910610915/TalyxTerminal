@@ -32,6 +32,45 @@ export const ALGO_LABELS: Record<string, string> = {
   linear: t("Linear (OLS)"),
 };
 
+export interface HyperparamSpec {
+  key: string;
+  label: () => string;
+  defaultValue: number;
+  integer?: boolean;
+  min: number;
+  max: number;
+}
+
+export const TABULAR_ML_HYPERPARAMS: Record<string, HyperparamSpec[]> = {
+  lightgbm: [
+    { key: "n_estimators", label: () => t("Trees"), defaultValue: 80, integer: true, min: 10, max: 2000 },
+    { key: "learning_rate", label: () => t("Learning rate"), defaultValue: 0.05, min: 0.001, max: 1 },
+    { key: "num_leaves", label: () => t("Max leaves"), defaultValue: 15, integer: true, min: 2, max: 256 },
+    { key: "min_child_samples", label: () => t("Min leaf samples"), defaultValue: 20, integer: true, min: 1, max: 500 },
+    { key: "subsample", label: () => t("Row subsample"), defaultValue: 0.8, min: 0.1, max: 1 },
+    { key: "colsample_bytree", label: () => t("Feature subsample"), defaultValue: 0.8, min: 0.1, max: 1 },
+  ],
+  xgboost: [
+    { key: "n_estimators", label: () => t("Trees"), defaultValue: 80, integer: true, min: 10, max: 2000 },
+    { key: "learning_rate", label: () => t("Learning rate"), defaultValue: 0.05, min: 0.001, max: 1 },
+    { key: "max_depth", label: () => t("Max depth"), defaultValue: 4, integer: true, min: 1, max: 16 },
+    { key: "subsample", label: () => t("Row subsample"), defaultValue: 0.8, min: 0.1, max: 1 },
+    { key: "colsample_bytree", label: () => t("Feature subsample"), defaultValue: 0.8, min: 0.1, max: 1 },
+  ],
+  catboost: [
+    { key: "iterations", label: () => t("Iterations"), defaultValue: 80, integer: true, min: 10, max: 2000 },
+    { key: "learning_rate", label: () => t("Learning rate"), defaultValue: 0.05, min: 0.001, max: 1 },
+    { key: "depth", label: () => t("Tree depth"), defaultValue: 4, integer: true, min: 1, max: 10 },
+  ],
+  ridge: [
+    { key: "alpha", label: () => t("L2 penalty (alpha)"), defaultValue: 10, min: 0, max: 100000 },
+  ],
+  lasso: [
+    { key: "alpha", label: () => t("L1 penalty (alpha)"), defaultValue: 0.001, min: 0.000001, max: 1000 },
+  ],
+  linear: [],
+};
+
 export const FEATURE_SETS: { value: string; label: string }[] = [
   { value: "alpha158", label: t("Alpha158 (157 features)") },
   { value: "styles", label: t("Price Styles v1 (7 features)") },
@@ -137,6 +176,11 @@ export function SignalSetup({
   const stepBars = params.stepBars != null ? Number(params.stepBars) : testBars;
   const expanding = Boolean(params.expanding);
   const seed = Number(params.seed);
+  const hyperparams = (params.hyperparams && typeof params.hyperparams === "object" ? params.hyperparams : {}) as Record<string, unknown>;
+  const hyperparamSpecs = TABULAR_ML_HYPERPARAMS[algorithm] ?? [];
+  const updateHyperparam = (key: string, value: number) => {
+    onParamsChange({ hyperparams: { ...hyperparams, [key]: value } });
+  };
 
   const addFactorInput = (cand: SignalLibraryCandidate) => {
     if (!cand.latestVersionId) return;
@@ -180,8 +224,13 @@ export function SignalSetup({
   const activeLibraryEntries = Object.entries(libraryInputs).filter(([, vid]) => Boolean(vid));
 
   const evalSummary = `${returnClock === "next_open_to_next_open" ? t("Next open") : t("Close")} · ${t("{bars} bars", { bars: holding })} · Q${groups}`;
-  const prepSummary = [extremes === "none" ? "" : extremes, scale === "none" ? "" : scale, neutralize === "none" ? "" : neutralize].filter(Boolean).join(", ") || t("raw");
-  const filterSummary = `${filters.halted !== false ? t("halted off") : t("halted on")}, ${Number(filters.newListingDays)}d, ${Math.round(Number(filters.illiquidPercentile) * 100)}%`;
+  const extremesLabel = extremes === "mad3" ? t("MAD × 3") : extremes === "pct1" ? t("1% / 99% winsorize") : "";
+  const scaleLabel = scale === "zscore" ? t("Z-score") : scale === "rank" ? t("Rank [0, 1]") : "";
+  const neutralizeLabel = neutralize === "industry" ? t("Industry") : neutralize === "size" ? t("Size") : neutralize === "industry+size" ? t("Industry + Size") : "";
+  const prepSummary = [extremesLabel, scaleLabel, neutralizeLabel].filter(Boolean).join(", ") || t("raw");
+  const weightingLabel = weighting === "equal" ? t("Equal") : weighting === "rolling_ic" ? t("Rolling IC") : weighting === "rolling_icir" ? t("Rolling ICIR") : weighting;
+  const featureSetLabel = FEATURE_SETS.find(item => item.value === featureSet)?.label ?? featureSet;
+  const filterSummary = `${filters.halted !== false ? t("exclude halted") : t("include halted")}, ${Number(filters.newListingDays)}d, ${Math.round(Number(filters.illiquidPercentile) * 100)}%`;
 
   return <TxParams
     footer={
@@ -309,7 +358,7 @@ export function SignalSetup({
           </div>
         </div>
 
-        <TxParamGroup title={t("Combination")} summary={weighting === "equal" ? t("Equal") : `${weighting} · ${t("{bars} bars", {bars: mfWindow})}`} defaultOpen>
+        <TxParamGroup title={t("Combination")} summary={weighting === "equal" ? t("Equal") : `${weightingLabel} · ${t("{bars} bars", {bars: mfWindow})}`} defaultOpen>
           <TxParamRow label={t("Weighting")}>
             <PropertySelect
               aria-label={t("Weighting")}
@@ -385,7 +434,7 @@ export function SignalSetup({
     {mode === "tabular_ml" && (
       <>
         <TxParamLayer title={t("Tabular ML")} source={ALGO_LABELS[algorithm] ?? algorithm} />
-        <TxParamGroup title={t("Model & features")} summary={`${ALGO_LABELS[algorithm] ?? algorithm} · ${featureSet}`} defaultOpen>
+        <TxParamGroup title={t("Model & features")} summary={`${ALGO_LABELS[algorithm] ?? algorithm} · ${featureSetLabel}`} defaultOpen>
           <TxParamRow label={t("Algorithm")}>
             <PropertySelect
               aria-label={t("Algorithm")}
@@ -419,6 +468,27 @@ export function SignalSetup({
             />
           </TxParamRow>
         </TxParamGroup>
+
+        {hyperparamSpecs.length > 0 && (
+          <TxParamGroup
+            title={t("Hyperparameters")}
+            summary={hyperparamSpecs.slice(0, 2).map(spec => `${spec.label()} ${Number(hyperparams[spec.key] ?? spec.defaultValue)}`).join(" · ")}
+            defaultOpen={false}
+          >
+            {hyperparamSpecs.map(spec => (
+              <TxParamRow key={spec.key} label={spec.label()}>
+                <NumberBox
+                  label={spec.label()}
+                  value={Number(hyperparams[spec.key] ?? spec.defaultValue)}
+                  integer={spec.integer}
+                  min={spec.min}
+                  max={spec.max}
+                  onValue={v => { if (v !== null) updateHyperparam(spec.key, v); }}
+                />
+              </TxParamRow>
+            ))}
+          </TxParamGroup>
+        )}
 
         <TxParamGroup title={t("Rolling splits")} summary={`${trainBars}/${valBars}/${testBars} · ${expanding ? t("expanding") : t("rolling")}`} defaultOpen>
           <TxParamRow label={t("Train bars")}>
@@ -701,44 +771,42 @@ export function SignalSetup({
       </TxParamRow>
     </TxParamGroup>
 
-    {mode !== "tabular_ml" && (
-      <TxParamGroup title={t("Preprocessing")} summary={prepSummary} defaultOpen={false}>
-        <TxParamRow label={t("Extremes")}>
-          <PropertySelect
-            aria-label={t("Extremes")}
-            value={extremes}
-            onChange={event => onRunChange({ extremes: event.target.value })}
-          >
-            <option value="mad3">{t("MAD × 3")}</option>
-            <option value="pct1">{t("1% / 99% winsorize")}</option>
-            <option value="none">{t("None")}</option>
-          </PropertySelect>
-        </TxParamRow>
-        <TxParamRow label={t("Scale")}>
-          <PropertySelect
-            aria-label={t("Scale")}
-            value={scale}
-            onChange={event => onRunChange({ scale: event.target.value })}
-          >
-            <option value="zscore">{t("Z-score")}</option>
-            <option value="rank">{t("Rank [0, 1]")}</option>
-            <option value="none">{t("None")}</option>
-          </PropertySelect>
-        </TxParamRow>
-        <TxParamRow label={t("Neutralize")}>
-          <PropertySelect
-            aria-label={t("Neutralize")}
-            value={neutralize}
-            onChange={event => onRunChange({ neutralize: event.target.value })}
-          >
-            <option value="none">{t("None")}</option>
-            <option value="industry">{t("Industry")}</option>
-            <option value="size">{t("Size")}</option>
-            <option value="industry+size">{t("Industry + Size")}</option>
-          </PropertySelect>
-        </TxParamRow>
-      </TxParamGroup>
-    )}
+    <TxParamGroup title={t("Preprocessing")} summary={prepSummary} defaultOpen={false}>
+      <TxParamRow label={t("Extremes")}>
+        <PropertySelect
+          aria-label={t("Extremes")}
+          value={extremes}
+          onChange={event => onRunChange({ extremes: event.target.value })}
+        >
+          <option value="mad3">{t("MAD × 3")}</option>
+          <option value="pct1">{t("1% / 99% winsorize")}</option>
+          <option value="none">{t("None")}</option>
+        </PropertySelect>
+      </TxParamRow>
+      <TxParamRow label={t("Scale")}>
+        <PropertySelect
+          aria-label={t("Scale")}
+          value={scale}
+          onChange={event => onRunChange({ scale: event.target.value })}
+        >
+          <option value="zscore">{t("Z-score")}</option>
+          <option value="rank">{t("Rank [0, 1]")}</option>
+          <option value="none">{t("None")}</option>
+        </PropertySelect>
+      </TxParamRow>
+      <TxParamRow label={t("Neutralize")}>
+        <PropertySelect
+          aria-label={t("Neutralize")}
+          value={neutralize}
+          onChange={event => onRunChange({ neutralize: event.target.value })}
+        >
+          <option value="none">{t("None")}</option>
+          <option value="industry">{t("Industry")}</option>
+          <option value="size">{t("Size")}</option>
+          <option value="industry+size">{t("Industry + Size")}</option>
+        </PropertySelect>
+      </TxParamRow>
+    </TxParamGroup>
 
     <TxParamGroup title={t("Universe filters")} summary={filterSummary} defaultOpen={false}>
       <div className="fx-chk">

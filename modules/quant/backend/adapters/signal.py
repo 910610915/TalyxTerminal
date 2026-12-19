@@ -16,6 +16,7 @@ import pandas as pd
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import mark, t
 
+from ...native import capabilities as CAP
 from ...native import formula as F
 from ...native.signal_engine import (
     ALPHA158_NAMES,
@@ -246,7 +247,18 @@ class SignalAdapter(DomainAdapter):
                 formula = (obj.get("settings") or {}).get("formula")
             if formula is None:
                 raise ContractError("invalid_input", t("Provide formula or objectId to validate a signal formula."))
-            return {"mode": "formula", **_check_formula_syntax(formula)}
+            res = {"mode": "formula", **_check_formula_syntax(formula)}
+            # Capability pre-check against universe instruments if available
+            data_cfg = (obj.get("settings") or {}).get("data") if obj else {}
+            syms = (data_cfg or {}).get("symbols") or []
+            caps = [
+                CAP.classify_instrument(item["instrument"])
+                for item in syms
+                if isinstance(item, dict) and isinstance(item.get("instrument"), dict)
+            ]
+            if caps:
+                res["warnings"] = CAP.check_formula_capabilities(formula, caps)
+            return res
 
         if mode == "code":
             code = args.get("code")

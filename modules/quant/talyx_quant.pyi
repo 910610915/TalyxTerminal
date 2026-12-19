@@ -614,7 +614,7 @@ class BrokerView:
     def close_all(self, *, reason: str = "signal", fill_on: str | None = None) -> list[Order]: ...
     def target_value(self, symbol: str, value: float, *, tag: str = "rebalance", fill_on: str | None = None) -> Order | None: ...
     def target_weight(self, symbol: str, weight: float, *, tag: str = "rebalance", fill_on: str | None = None) -> Order | None: ...
-    def rebalance_weights(self, weights: Mapping[str, float], *, tag: str = "rebalance", fill_on: str | None = None) -> list[Order]: ...
+    def rebalance_weights(self, weights: Mapping[str, float], *, tag: str = "rebalance", fill_on: str | None = None, close_missing: bool = True) -> list[Order]: ...
     def open_orders(self, symbol: str | None = None) -> list[Order]: ...
 
 class PortfolioView:
@@ -678,6 +678,9 @@ class StrategyContext:
     def max_position(self) -> float: ...
     def indicator(self, name: str, symbol: str | None = None) -> float: ...
     def indicator_row(self, name: str) -> np.ndarray: ...
+    def spec(self, symbol: str) -> Any: ...
+    def contract_multiplier(self, symbol: str) -> float: ...
+    def funding_rate(self, symbol: str) -> float | None: ...
     def plot(
         self,
         name: str,
@@ -694,8 +697,8 @@ def trading_day(moment_ns: int, *, timezone: str = "UTC", day_start: str = "00:0
     """Exchange-local trading day (`datetime.date`) for an epoch nanosecond timestamp."""
 def rebalance_period_key(day: dt.date, schedule: str) -> Any:
     """Calendar bucket key for a trading day under `week|month|quarter|year`."""
-def risk_size(risk_pct: float, equity: float, stop_distance: float, price: float, max_position: float) -> float: ...
-def fit_size(free: float, price: float, margin: float, fee: float, room: float = 0.01) -> float: ...
+def risk_size(risk_pct: float, equity: float, stop_distance: float, price: float, max_position: float, *, multiplier: float = 1.0) -> float: ...
+def fit_size(free: float, price: float, margin: float, fee: float, room: float = 0.01, *, multiplier: float = 1.0) -> float: ...
 
 
 # --- stateless notebook SDK (quant_api/notebook.py) ---------------------------------------------------------------------
@@ -829,14 +832,53 @@ def data(
 def run(run_id: str, *, cell: int | None = None) -> RunHandle:
     """Read a Quant run's summary and frozen materials via `quant.read_run`."""
 
+class SignalEvaluation(dict[str, Any]):
+    """Structured in-process signal evaluation result with rich notebook summary rendering."""
+
 def backtest(
-    strategy: str,
+    strategy: str | type | Any,
     params: dict[str, Any] | None = None,
     *,
+    data: ResearchData | None = None,
+    symbols: str | Iterable[str] | None = None,
+    timeframe: str = "1d",
+    start: str | None = None,
+    end: str | None = None,
+    list: str | None = None,
+    index: dict[str, Any] | None = None,
+    adjustment: _Adjustment = "split_dividend",
+    run_settings: dict[str, Any] | None = None,
     temp_signal: pd.DataFrame | pd.Series | dict[str, Any] | None = None,
     signal_param: str = "signal",
     timing_rule: _TimingRule = "closeAt",
     available_at_col: str | None = None,
     poll_interval: float = 0.25,
 ) -> RunHandle:
-    """Run a strategy backtest from a notebook via `quant.start_run(mode='notebook_backtest')`."""
+    """Run a strategy backtest from a notebook (remote object ref or in-process Strategy class)."""
+
+def evaluate_signal(
+    signal: pd.DataFrame | pd.Series,
+    research_data: ResearchData,
+    *,
+    holding: int = 5,
+    delay: int = 1,
+    return_clock: str = "close_to_close",
+    groups: int = 5,
+    cost_bps: float = 5.0,
+    borrow_pct: float = 0.0,
+    filter_halted: bool = True,
+    new_listing_days: int = 0,
+    illiquid_percentile: float = 0.0,
+    name: str | None = None,
+) -> SignalEvaluation:
+    """Evaluate a cross-sectional signal DataFrame in-process over ResearchData."""
+
+def show_in_chart(
+    target: RunHandle | dict[str, Any],
+    *,
+    symbol: str | None = None,
+    timeframe: str | None = None,
+    chart_id: str | None = None,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Push a Quant run's trade markers/lines or a custom layer dict into the optional Chart module."""

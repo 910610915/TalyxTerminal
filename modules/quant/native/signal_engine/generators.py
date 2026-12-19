@@ -609,8 +609,10 @@ def generate_tabular_ml(
 ) -> dict[str, Any]:
     """Train & predict rolling native tabular ML model with timestamp-enforced splits & training-only preprocessing."""
     panel.eligible = eligible
+    eval_forward_returns = forward_returns
+    train_target = forward_returns
     if label_formula:
-        forward_returns, settlement_times = panel.training_labels(label_formula)
+        train_target, settlement_times = panel.training_labels(label_formula)
     splits = build_rolling_splits(
         decision_times, settlement_times, train_bars=train_bars, val_bars=val_bars,
         test_bars=test_bars, step_bars=step_bars, expanding=expanding,
@@ -622,7 +624,7 @@ def generate_tabular_ml(
         custom_formulas=custom_formulas, library_features=library_features,
     )
     eligible = eligible & np.isfinite(tensor).any(axis=2)
-    labelled = eligible & np.isfinite(forward_returns)
+    labelled = eligible & np.isfinite(train_target)
     t_len, n_cols, n_feat = tensor.shape
     preds = np.full((t_len, n_cols), np.nan, dtype=np.float64)
     baseline_preds = np.full((t_len, n_cols), np.nan, dtype=np.float64)
@@ -658,7 +660,7 @@ def generate_tabular_ml(
         if preflight:
             continue
         x_tr_raw = tensor[spec.train_bars][tr_mask]
-        y_tr = forward_returns[spec.train_bars][tr_mask]
+        y_tr = train_target[spec.train_bars][tr_mask]
 
         # Fit preprocessing STRICTLY on training window ONLY.
         prep = WindowPreprocessor().fit(x_tr_raw)
@@ -667,7 +669,7 @@ def generate_tabular_ml(
         x_va, y_va = None, None
         if len(spec.val_bars):
             x_va = prep.transform(tensor[spec.val_bars][va_mask])
-            y_va = forward_returns[spec.val_bars][va_mask]
+            y_va = train_target[spec.val_bars][va_mask]
 
         model, imp = _fit_tabular_estimator(algorithm, x_tr, y_tr, x_va, y_va, hyperparams=hyperparams, seed=seed + w_idx)
         # Baseline: Ridge linear model on the exact same leak-free training window.
@@ -691,7 +693,9 @@ def generate_tabular_ml(
         item["predictionSamples"] = int(eligible[used].sum())
         if len(used) and not preflight:
             for target, key in ((preds, "rankIc"), (baseline_preds, "baselineRankIc")):
-                item[key] = M.mean(M.rank_correlation(target[used], forward_returns[used], minimum=MIN_NAMES))
+                item[key] = M.mean(M.rank_correlation(target[used], eval_forward_returns[used], minimum=MIN_NAMES))
+            if label_formula:
+                item["labelRankIc"] = M.mean(M.rank_correlation(preds[used], train_target[used], minimum=MIN_NAMES))
     missing = int((owner[splits[0].test_bars[0]:] < 0).sum())
     if preflight:
         return {"windows": windows_summary, "missingPeriods": missing}

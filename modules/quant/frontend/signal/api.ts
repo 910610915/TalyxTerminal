@@ -45,9 +45,19 @@ export interface FormulaError {
   fix?: string;
 }
 
+export interface FormulaWarning {
+  code: string;
+  severity: string;
+  fields: string[];
+  symbols: string[];
+  count: number;
+  message: string;
+}
+
 export interface FormulaValidation {
   valid: boolean;
   errors: FormulaError[];
+  warnings: FormulaWarning[];
   operators: string[];
   fields: string[];
 }
@@ -649,6 +659,7 @@ export const signalApi = (ctx: ModuleContext) => {
       return {
         valid: Boolean(res.valid),
         errors: Array.isArray(res.errors) ? (res.errors as FormulaError[]) : [],
+        warnings: Array.isArray(res.warnings) ? (res.warnings as FormulaWarning[]) : [],
         operators: Array.isArray(res.operators) ? res.operators.map(String) : [],
         fields: Array.isArray(res.fields) ? res.fields.map(String) : [],
       };

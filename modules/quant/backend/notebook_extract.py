@@ -63,6 +63,72 @@ def literal(node: ast.AST) -> Any:
         return None
 
 
+_UNRESOLVED = object()
+
+
+def _resolve_expr(node: ast.AST, env: dict[str, Any]) -> Any:
+    """Safely evaluate literal expressions and simple references to constant variables bound in ``env``."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        return env.get(node.id, _UNRESOLVED)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        val = _resolve_expr(node.operand, env)
+        if val is _UNRESOLVED or not isinstance(val, (int, float)) or isinstance(val, bool):
+            return _UNRESOLVED
+        return +val if isinstance(node.op, ast.UAdd) else -val
+    if isinstance(node, (ast.List, ast.Tuple)):
+        items = [_resolve_expr(elt, env) for elt in node.elts]
+        if any(item is _UNRESOLVED for item in items):
+            return _UNRESOLVED
+        return list(items) if isinstance(node, ast.List) else tuple(items)
+    if isinstance(node, ast.Dict):
+        out: dict[Any, Any] = {}
+        for k_node, v_node in zip(node.keys, node.values, strict=True):
+            if k_node is None:
+                return _UNRESOLVED
+            kv = _resolve_expr(k_node, env)
+            vv = _resolve_expr(v_node, env)
+            if kv is _UNRESOLVED or vv is _UNRESOLVED:
+                return _UNRESOLVED
+            out[kv] = vv
+        return out
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        lv = _resolve_expr(node.left, env)
+        rv = _resolve_expr(node.right, env)
+        if lv is _UNRESOLVED or rv is _UNRESOLVED:
+            return _UNRESOLVED
+        if isinstance(lv, str) and isinstance(rv, str):
+            return lv + rv
+        if isinstance(lv, list) and isinstance(rv, list):
+            return lv + rv
+        if isinstance(lv, (int, float)) and isinstance(rv, (int, float)) and not isinstance(lv, bool) and not isinstance(rv, bool):
+            return lv + rv
+    return _UNRESOLVED
+
+
+def _collect_cell_env(cells: list[dict[str, Any]]) -> dict[str, Any]:
+    """Collect simple constant/literal variable bindings across chosen code cells in order."""
+    env: dict[str, Any] = {}
+    for cell in cells:
+        if cell.get("type") != "code":
+            continue
+        try:
+            tree = ast.parse(cell["source"])
+        except SyntaxError:
+            continue
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                val = _resolve_expr(node.value, env)
+                if val is not _UNRESOLVED:
+                    env[node.targets[0].id] = val
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                val = _resolve_expr(node.value, env)
+                if val is not _UNRESOLVED:
+                    env[node.target.id] = val
+    return env
+
+
 def q_call(node: ast.AST) -> str | None:
     """Classify a ``q.*`` AST call as ``'run'``, ``'data'``, ``'backtest'``, or ``'library.read'``."""
     if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
@@ -81,13 +147,22 @@ def q_call(node: ast.AST) -> str | None:
     return None
 
 
-def argument(call: ast.Call, position: int, name: str) -> Any:
+def argument(call: ast.Call, position: int, name: str, env: dict[str, Any] | None = None) -> Any:
+    target = None
     if len(call.args) > position:
-        return literal(call.args[position])
-    for keyword in call.keywords:
-        if keyword.arg == name:
-            return literal(keyword.value)
-    return None
+        target = call.args[position]
+    else:
+        for keyword in call.keywords:
+            if keyword.arg == name:
+                target = keyword.value
+                break
+    if target is None:
+        return None
+    if env:
+        val = _resolve_expr(target, env)
+        if val is not _UNRESOLVED:
+            return val
+    return literal(target)
 
 
 def _assigned_targets(tree: ast.AST) -> dict[int, str]:
@@ -145,23 +220,24 @@ def data_settings(cells: list[dict[str, Any]], *, library_store: Any | None = No
     conflicts: list[str] = []
     got: dict[str, Any] = {}
     used_keys: set[str] = set()
+    env = _collect_cell_env(cells)
 
     for cell in cells:
         if cell["type"] != "code":
             continue
         for kind, call, assigned_var in calls_in(cell["source"]):
             if kind == "backtest":
-                strategy = argument(call, 0, "strategy")
+                strategy = argument(call, 0, "strategy", env)
                 if isinstance(strategy, str):
                     runs.append({"strategy": strategy})
             elif kind == "run":
-                run_id = argument(call, 0, "run_id")
+                run_id = argument(call, 0, "run_id", env)
                 if isinstance(run_id, str):
                     runs.append({"runId": run_id})
             elif kind == "library.read":
-                name = argument(call, 0, "name")
-                version = argument(call, 99, "version")
-                version_id = argument(call, 99, "version_id") or argument(call, 99, "versionId")
+                name = argument(call, 0, "name", env)
+                version = argument(call, 99, "version", env)
+                version_id = argument(call, 99, "version_id", env) or argument(call, 99, "versionId", env)
                 ver_int = version if isinstance(version, int) and not isinstance(version, bool) else None
                 ver_id_str = version_id if isinstance(version_id, str) and version_id.strip() else None
                 name_str = name if isinstance(name, str) and name.strip() else None
@@ -175,6 +251,7 @@ def data_settings(cells: list[dict[str, Any]], *, library_store: Any | None = No
                 )
                 entry = {
                     "key": input_key,
+                    "varName": assigned_var,
                     "name": name_str,
                     "version": library_store.get_version(resolved_id)["version"]
                     if resolved_id and library_store is not None else ver_int,
@@ -191,22 +268,22 @@ def data_settings(cells: list[dict[str, Any]], *, library_store: Any | None = No
                         f"q.library.read({desc!r}{ver_suffix}) could not be pinned to a snapshot versionId"
                     )
             else:
-                raw_symbols = argument(call, 0, "symbols")
+                raw_symbols = argument(call, 0, "symbols", env)
                 if isinstance(raw_symbols, str):
                     raw_symbols = [raw_symbols]
-                elif isinstance(raw_symbols, list):
+                elif isinstance(raw_symbols, (list, tuple)):
                     raw_symbols = list(raw_symbols)
                 else:
                     raw_symbols = None
                 values = {
                     "symbols": raw_symbols,
-                    "list": argument(call, 99, "list"),
-                    "index": argument(call, 99, "index"),
-                    "timeframe": argument(call, 1, "timeframe"),
-                    "start": argument(call, 2, "start"),
-                    "end": argument(call, 3, "end"),
-                    "adjustment": argument(call, 99, "adjustment"),
-                    "extras": argument(call, 99, "extras"),
+                    "list": argument(call, 99, "list", env),
+                    "index": argument(call, 99, "index", env),
+                    "timeframe": argument(call, 1, "timeframe", env),
+                    "start": argument(call, 2, "start", env),
+                    "end": argument(call, 3, "end", env),
+                    "adjustment": argument(call, 99, "adjustment", env),
+                    "extras": argument(call, 99, "extras", env),
                 }
                 for key, value in values.items():
                     if value is None:
@@ -319,9 +396,15 @@ def _dependencies(code):
     return required - defined - set(dir(builtins)) - {"__name__", "__file__"}
 
 
-def _formal_code(chosen, order, kind, issues):
+def _formal_code(chosen, order, kind, issues, *, library_reads: list[dict[str, Any]] | None = None):
     """Only standalone notebook reads can become settings. Preserve formal callback bodies."""
     positions = {cell["id"]: label(cell, index) for index, cell in enumerate(order)}
+    env = _collect_cell_env(chosen)
+    lib_var_to_key: dict[str, str] = {
+        str(entry["varName"]): str(entry["key"])
+        for entry in (library_reads or [])
+        if entry.get("varName") and entry.get("key")
+    }
     blocks, entries, data_names = [], [], set()
     for cell in chosen:
         number = positions[cell["id"]]
@@ -338,13 +421,19 @@ def _formal_code(chosen, order, kind, issues):
                     if q_call(call) == "data":
                         if (len(call.args) > 4 or any(k.arg not in {"symbols", "list", "index", "timeframe",
                                 "start", "end", "adjustment", "extras", "poll_interval"} for k in call.keywords)
-                                or any(literal(v) is None and not isinstance(v, ast.Constant)
+                                or any(_resolve_expr(v, env) is _UNRESOLVED and not isinstance(v, ast.Constant)
                                        for v in [*call.args, *(k.value for k in call.keywords)])):
                             issues.append(t("Cell {number}: q.data needs literal research inputs.", number=number))
                         data_names.update(_assigned_targets(node).values())
-                    elif any(k.arg in {"name", "version_id", "version"} and literal(k.value) is None
-                             for k in call.keywords):
-                        issues.append(t("Cell {number}: move the notebook call out of the formal code.", number=number))
+                    else:
+                        bad_pos = bool(call.args and _resolve_expr(call.args[0], env) is _UNRESOLVED)
+                        bad_kw = any(
+                            k.arg in {"name", "version_id", "versionId", "version"}
+                            and _resolve_expr(k.value, env) is _UNRESOLVED
+                            for k in call.keywords
+                        )
+                        if bad_pos or bad_kw:
+                            issues.append(t("Cell {number}: move the notebook call out of the formal code.", number=number))
                     continue
                 if isinstance(node, ast.Expr) and (
                     isinstance(call, (ast.Name, ast.Attribute))
@@ -357,6 +446,16 @@ def _formal_code(chosen, order, kind, issues):
             if kind == "strategy" and isinstance(node, ast.ClassDef):
                 if any(isinstance(fn, ast.FunctionDef) and fn.name in {"on_bar", "on_bars"} for fn in node.body):
                     entries.append(node.name)
+                    for fn in node.body:
+                        if isinstance(fn, ast.FunctionDef) and fn.name in {"on_bar", "on_bars"}:
+                            fn_args = [*fn.args.posonlyargs, *fn.args.args]
+                            ctx_arg = fn_args[1].arg if len(fn_args) >= 2 else "ctx"
+                            used_libs = sorted(set(lib_var_to_key) & (names_used(fn) - names_bound(fn)))
+                            for lib_var in reversed(used_libs):
+                                fn.body.insert(
+                                    0,
+                                    ast.parse(f"{lib_var} = {ctx_arg}.signals.cross_section({lib_var_to_key[lib_var]!r})").body[0],
+                                )
             if isinstance(node, ast.FunctionDef) and node.name == {"signal": "compute", "allocation": "weights"}.get(kind):
                 entries.append(node.name)
                 args = [*node.args.posonlyargs, *node.args.args]
@@ -364,11 +463,17 @@ def _formal_code(chosen, order, kind, issues):
                 if len(args) < required or len(args) - len(node.args.defaults) > (1 if kind == "signal" else 3):
                     issues.append(t("Cell {number}: check the arguments of {name}.", number=number, name=node.name))
                 elif kind == "signal":
-                    for data_name in sorted(data_names & (names_used(node) - names_bound(node))):
+                    unbound = names_used(node) - names_bound(node)
+                    for lib_var in sorted(set(lib_var_to_key) & unbound):
+                        node.body.insert(
+                            0,
+                            ast.parse(f"{lib_var} = {args[0].arg}.library({lib_var_to_key[lib_var]!r})").body[0],
+                        )
+                    for data_name in sorted(data_names & unbound):
                         node.body.insert(0, ast.parse(f"{data_name} = {args[0].arg}").body[0])
             for sub in ast.walk(node):
                 if (q_call(sub) or isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
-                        and ast.unparse(sub.func) in {"q.allocate", "q.library.list", "q.library.publish"}):
+                        and ast.unparse(sub.func) in {"q.allocate", "q.library.list", "q.library.publish", "q.evaluate_signal", "q.show_in_chart"}):
                     issues.append(t("Cell {number}: move the notebook call out of the formal code.", number=number))
             keep.append(node)
         blocks.append({**cell, "source": "\n\n".join(ast.unparse(node) for node in keep)})
@@ -422,7 +527,7 @@ def preview(
         issues.append(t("Specify one universe, a start date and a valid adjustment."))
     elif kind == "allocation" and data.get("timeframe", "1d") != "1d":
         issues.append(t("Allocation requires daily observations."))
-    code = _formal_code(chosen, order, kind, issues)
+    code = _formal_code(chosen, order, kind, issues, library_reads=extracted["libraryReads"])
     declarations = read_parameters(code)
     issues.extend(err["message"] for err in declarations["errors"])
     create_payload: dict[str, Any] = {

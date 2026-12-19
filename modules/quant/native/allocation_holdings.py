@@ -6,15 +6,31 @@ import pandas as pd
 from .i18n import t
 
 
-def hold_period(weights, returns):
-    """Opening weights per bar, gross returns, and closing weights after the final bar."""
+def _cash_rate_array(cash_rate, index, length: int) -> np.ndarray:
+    if cash_rate is None:
+        return np.zeros(length, dtype=np.float64)
+    if isinstance(cash_rate, pd.Series):
+        arr = cash_rate.reindex(index).to_numpy(dtype=np.float64) if index is not None else cash_rate.to_numpy(dtype=np.float64)
+        return np.where(np.isfinite(arr), arr, 0.0)
+    if np.isscalar(cash_rate):
+        val = float(cash_rate)
+        return np.full(length, val if np.isfinite(val) else 0.0, dtype=np.float64)
+    arr = np.asarray(cash_rate, dtype=np.float64)
+    return np.where(np.isfinite(arr), arr, 0.0)
+
+
+def hold_period(weights, returns, cash_rate=0.0):
+    """Opening weights per bar, gross returns (including optional cash interest), and closing weights after the final bar."""
     held = np.asarray(weights, dtype=float).copy()
+    idx = returns.index if isinstance(returns, pd.DataFrame) else None
     rows = np.nan_to_num(np.asarray(returns, dtype=float))
+    rf = _cash_rate_array(cash_rate, idx, len(rows))
     opening = np.empty_like(rows)
     gross = np.empty(len(rows))
     for i, row in enumerate(rows):
         opening[i] = held
-        gross[i] = held @ row
+        cash_w = 1.0 - float(held.sum())
+        gross[i] = float(held @ row) + cash_w * float(rf[i])
         if 1 + gross[i] != 0:
             held = held * (1 + row) / (1 + gross[i])
     return opening, gross, held
@@ -132,9 +148,11 @@ def _project_constrained_active(
 class PortfolioBook:
     """Carry one drifted book. A decision can revalue it without reading settlement data."""
 
-    def __init__(self, returns, rates, initial=None):
+    def __init__(self, returns, rates, initial=None, cash_rate=0.0):
         self.returns = returns
         self.rates = rates
+        self.cash_rate = cash_rate
+        self._cash_arr = _cash_rate_array(cash_rate, returns.index, len(returns))
         self.weights = pd.Series(initial, index=returns.columns, dtype=float) if initial is not None else None
         self.initial = self.weights
         self.orders = []
@@ -151,7 +169,8 @@ class PortfolioBook:
         if self.weights is None:
             return None
         book = self._visible_book(visible)
-        _, _, held = hold_period(book.weights, visible.iloc[book.last + 1:])
+        span = slice(book.last + 1, len(visible))
+        _, _, held = hold_period(book.weights, visible.iloc[book.last + 1:], cash_rate=self._cash_arr[span])
         return pd.Series(held, index=self.returns.columns)
 
     def _visible_book(self, visible):
@@ -160,7 +179,7 @@ class PortfolioBook:
             return self
         if not (visible.iloc[:self.last + 1].isna() & self.returns.iloc[:self.last + 1].notna()).any().any():
             return self
-        book = PortfolioBook(visible, self.rates, self.initial)
+        book = PortfolioBook(visible, self.rates, self.initial, cash_rate=self._cash_arr[:len(visible)])
         for pos, target, locked, settings, active in self.orders:
             book.trade(pos, target, locked, settings, active)
         return book
@@ -171,7 +190,8 @@ class PortfolioBook:
         if self.weights is None:
             return history
         book = self._visible_book(visible)
-        _, recent, _ = hold_period(book.weights, visible.iloc[self.last + 1:])
+        span = slice(self.last + 1, len(visible))
+        _, recent, _ = hold_period(book.weights, visible.iloc[self.last + 1:], cash_rate=self._cash_arr[span])
         values = book.gross[self.start:len(visible)].copy()
         values[self.last - self.start + 1:] = recent
         fees = book.cost[self.start:len(visible)]
@@ -182,7 +202,9 @@ class PortfolioBook:
         if self.weights is None:
             return None
         span = slice(self.last + 1, pos + 1)
-        self.opening[span], self.gross[span], held = hold_period(self.weights, self.returns.iloc[span])
+        self.opening[span], self.gross[span], held = hold_period(
+            self.weights, self.returns.iloc[span], cash_rate=self._cash_arr[span]
+        )
         if np.any(self.gross[span] <= -1):
             raise ValueError(t("The portfolio has exhausted its capital."))
         return pd.Series(held, index=self.returns.columns)
@@ -195,10 +217,14 @@ class PortfolioBook:
         weights = target.copy()
         if len(locked):
             # A locked position cannot be bought or sold to restore its decision-day share.
-            locked_prev = previous.loc[locked]
+            locked_prev = (
+                pd.Series(0.0, index=locked, dtype=float)
+                if previous is None
+                else previous.loc[locked]
+            )
             weights.loc[locked] = locked_prev
             if not np.allclose(locked_prev.to_numpy(dtype=float), target.loc[locked].to_numpy(dtype=float), atol=1e-12, rtol=0.0):
-                net_target = float(settings["net"]) / 100.0 if _is_set(settings.get("net")) else float(target.sum())
+                net_target = float(target.sum())
                 required = net_target - float(locked_prev.sum())
                 long_cap = float(settings["long_cap"]) / 100.0 if _is_set(settings.get("long_cap")) else 1.0
                 short_cap = float(settings["short_cap"]) / 100.0 if _is_set(settings.get("short_cap")) else 0.0
